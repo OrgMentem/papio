@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -39,6 +40,63 @@ func count(t *testing.T, db *sql.DB, query string, args ...any) int {
 		t.Fatalf("count query %q: %v", query, err)
 	}
 	return n
+}
+
+func TestListBoundWithQuarantine(t *testing.T) {
+	ctx := context.Background()
+	s, err := store.Open(ctx, storetest.DataDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	svc := New(s, nil)
+
+	const created = "2026-01-01T00:00:00Z"
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.DB().ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, state := range []string{"queued", "awaiting_human", "failed"} {
+		requestID, jobID := "request-"+state, "job_"+state
+		exec(`INSERT INTO work_requests(id,created_at) VALUES(?,?)`, requestID, created)
+		exec(`INSERT INTO jobs(id,work_request_id,state,policy_json,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
+			jobID, requestID, state, `{}`, created, created)
+	}
+	for _, row := range []struct {
+		id, jobState, outcome, path, updated string
+	}{
+		{"grab_a_newer", "queued", "job_created", "quarantine/newer.pdf", "2026-01-05T00:00:00Z"},
+		{"grab_b_no_path", "queued", "job_created", "", "2026-01-02T00:00:00Z"},
+		{"grab_c_failed", "failed", "job_created", "quarantine/failed.pdf", "2026-01-03T00:00:00Z"},
+		{"grab_d_older", "awaiting_human", "job_created", "quarantine/older.pdf", "2026-01-04T00:00:00Z"},
+		{"grab_e_owned", "queued", "already_owned", "quarantine/owned.pdf", "2026-01-06T00:00:00Z"},
+	} {
+		exec(`INSERT INTO pdf_grabs(id,url_host,state,outcome,job_id,quarantine_path,created_at,updated_at)
+			VALUES(?,?,'job_created',?,?,?,?,?)`,
+			row.id, "pdf.example.org", row.outcome, "job_"+row.jobState, row.path, created, row.updated)
+	}
+
+	if got, err := svc.ListBoundWithQuarantine(ctx); got != nil || err != nil {
+		t.Fatalf("ListBoundWithQuarantine(no states) = %v, %v; want nil, nil", got, err)
+	}
+	got, err := svc.ListBoundWithQuarantine(ctx, "queued", "awaiting_human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type binding struct{ id, jobID, path string }
+	bindings := make([]binding, 0, len(got))
+	for _, g := range got {
+		bindings = append(bindings, binding{g.ID, g.JobID, g.QuarantinePath})
+	}
+	want := []binding{
+		{"grab_d_older", "job_awaiting_human", "quarantine/older.pdf"},
+		{"grab_a_newer", "job_queued", "quarantine/newer.pdf"},
+	}
+	if !slices.Equal(bindings, want) {
+		t.Fatalf("ListBoundWithQuarantine bindings = %+v, want %+v", bindings, want)
+	}
 }
 
 func TestAllocateEffectSteering(t *testing.T) {

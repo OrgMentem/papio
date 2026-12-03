@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -259,6 +260,57 @@ func TestResolveOversizedBodyFailsClosed(t *testing.T) {
 		_, err := NewWithOptions(Options{Client: srv.Client(), BaseURL: srv.URL, MaxResponseBytes: maxBytes}).
 			Resolve(context.Background(), work.Work{ArXiv: "2101.00001"})
 		return err
+	})
+}
+
+func TestDecodeBoundedAtomEntries(t *testing.T) {
+	const feed = `<feed xmlns="http://www.w3.org/2005/Atom">
+		<entry><title>Missing ID</title></entry>
+		<entry>
+			<id>https://arxiv.org/abs/2101.00001v2</id>
+			<title>  Stars &amp;   galaxies&#x9;
+				in motion  </title>
+			<author><name>  Ada Lovelace  </name></author>
+			<author><name> &#x9; </name></author>
+			<author><name> Emmy Noether </name></author>
+			<published>2021-01-02T03:04:05Z</published>
+		</entry>
+		<entry><id>https://arxiv.org/abs/2101.00002v1</id></entry>
+		<entry>
+			<id>https://arxiv.org/abs/2101.00003</id>
+			<title>Another result</title>
+			<published>2020-12-31T23:59:59Z</published>
+		</entry>
+	</feed>`
+
+	t.Run("valid siblings at the size limit", func(t *testing.T) {
+		got, err := DecodeBoundedAtomEntries(strings.NewReader(feed), int64(len(feed)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []AtomEntry{
+			{ArXivID: "2101.00001v2", BaseID: "2101.00001", Title: "Stars & galaxies in motion", Authors: []string{"Ada Lovelace", "Emmy Noether"}, Year: 2021},
+			{ArXivID: "2101.00003", BaseID: "2101.00003", Title: "Another result", Year: 2020},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("DecodeBoundedAtomEntries() = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("over size limit", func(t *testing.T) {
+		// The complete feed fits, but the response includes one more byte.
+		got, err := DecodeBoundedAtomEntries(strings.NewReader(feed+"\n"), int64(len(feed)))
+		if err == nil || !strings.Contains(err.Error(), "size limit") || len(got) != 0 {
+			t.Fatalf("DecodeBoundedAtomEntries() = %#v, %v; want a size error and no entries", got, err)
+		}
+	})
+
+	t.Run("malformed XML", func(t *testing.T) {
+		body := strings.TrimSuffix(feed, `</feed>`)
+		got, err := DecodeBoundedAtomEntries(strings.NewReader(body), int64(len(feed)))
+		if err == nil || len(got) != 0 {
+			t.Fatalf("DecodeBoundedAtomEntries() = %#v, %v; want an XML error and no entries", got, err)
+		}
 	})
 }
 

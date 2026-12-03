@@ -87,6 +87,75 @@ func TestPromoteIsAtomicIdempotentAndVerifiable(t *testing.T) {
 	}
 }
 
+func TestSyncPublished(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncPublished("not-a-sha"); err == nil || !strings.Contains(err.Error(), "invalid sha256") {
+		t.Fatalf("SyncPublished(invalid hash) = %v, want invalid sha256 error", err)
+	}
+
+	q, err := s.QuarantineDir("job_sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp := filepath.Join(q, "download.tmp")
+	if err := os.WriteFile(temp, []byte("%PDF-1.4 sync fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sha, _, err := HashFile(temp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncPublished(sha); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("SyncPublished(unpublished hash) = %v, want file-not-found error", err)
+	}
+	dest, created, err := s.Promote(temp, sha)
+	if err != nil || !created {
+		t.Fatalf("Promote() created = %t, err = %v", created, err)
+	}
+
+	// Keep these subtests serial while they replace the package hooks.
+	t.Run("flushes artifact and directory", func(t *testing.T) {
+		var filePath, dirPath string
+		origFile, origDir := syncFile, syncDir
+		t.Cleanup(func() { syncFile, syncDir = origFile, origDir })
+		syncFile = func(path string) error {
+			filePath = path
+			return origFile(path)
+		}
+		syncDir = func(path string) error {
+			dirPath = path
+			return origDir(path)
+		}
+		if err := s.SyncPublished(sha); err != nil {
+			t.Fatalf("SyncPublished(promoted hash) = %v", err)
+		}
+		if filePath != dest || dirPath != filepath.Dir(dest) {
+			t.Fatalf("flushed file %q and directory %q, want %q and %q", filePath, dirPath, dest, filepath.Dir(dest))
+		}
+	})
+
+	for _, tt := range []struct {
+		name string
+		hook *func(string) error
+	}{
+		{"file flush fails", &syncFile},
+		{"directory flush fails", &syncDir},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			injected := errors.New(tt.name)
+			original := *tt.hook
+			t.Cleanup(func() { *tt.hook = original })
+			*tt.hook = func(string) error { return injected }
+			if err := s.SyncPublished(sha); !errors.Is(err, injected) {
+				t.Fatalf("SyncPublished() = %v, want wrapped %v", err, injected)
+			}
+		})
+	}
+}
+
 func TestPromoteConcurrentlyConvergesForSameHash(t *testing.T) {
 	s, err := New(t.TempDir())
 	if err != nil {

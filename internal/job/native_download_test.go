@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -76,6 +77,35 @@ func TestNativeDownloadAdmissionUsesLatestDurableBinding(t *testing.T) {
 	}
 	if nativeLedgerCount(t, js, original.JobID, "browser.native_download_admitted") != 1 {
 		t.Fatal("expected exactly one admission")
+	}
+}
+
+func TestNativeDownloadAdmissionByReservation(t *testing.T) {
+	js, reservation, now := nativeReservationFixture(t)
+	ctx := context.Background()
+	if err := js.ReserveNativeDownload(ctx, reservation, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := js.NativeDownloadAdmissionByReservation(ctx, reservation.ReservationID); got != nil || err != nil {
+		t.Fatalf("lookup before admission = %+v, %v; want nil, nil", got, err)
+	}
+
+	want := nativeAdmission(reservation)
+	if err := js.AdmitNativeDownload(ctx, want, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := js.NativeDownloadAdmissionByReservation(ctx, reservation.ReservationID)
+	if err != nil || got == nil || !reflect.DeepEqual(*got, want) {
+		t.Fatalf("lookup after admission = %+v, %v; want %+v, nil", got, err, want)
+	}
+	if got, err := js.NativeDownloadAdmissionByReservation(ctx, "unknown-reservation"); got != nil || err != nil {
+		t.Fatalf("lookup for unknown reservation = %+v, %v; want nil, nil", got, err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got, err := js.NativeDownloadAdmissionByReservation(cancelled, reservation.ReservationID); got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled lookup = %+v, %v; want nil, context.Canceled", got, err)
 	}
 }
 

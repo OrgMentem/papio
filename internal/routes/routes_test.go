@@ -287,6 +287,77 @@ func TestCandidatesForProviderHints(t *testing.T) {
 	}
 }
 
+func TestProviderHintInspection(t *testing.T) {
+	const family = "sage-doi-pdf"
+	const revision = "sage-doi-pdf/1"
+	cases := []struct {
+		hint string
+		want bool
+	}{
+		{family, true},
+		{revision, true},
+		{"unknown-provider", false},
+		{"sage-doi-pdf/2", false},
+		{"sage-doi-pdf/", false},
+		{"SAGE-DOI-PDF", false},
+		{" " + family, false},
+		{"", false},
+	}
+	for _, c := range cases {
+		if got := IsProviderHint(c.hint); got != c.want {
+			t.Errorf("IsProviderHint(%q) = %t, want %t", c.hint, got, c.want)
+		}
+	}
+
+	candidates := CandidatesForIdentifiers(map[string]string{
+		"doi": "10.48612/example",
+		"pii": "S1234567890123456",
+	}, "")
+	if len(candidates) != len(routeTable) {
+		t.Fatalf("test identifiers compiled %d of %d routes", len(candidates), len(routeTable))
+	}
+	want := make(map[string]bool, len(candidates)*2)
+	for _, candidate := range candidates {
+		family, _, _ := strings.Cut(candidate.RouteRevision, "/")
+		want[family] = true
+		want[candidate.RouteRevision] = true
+	}
+
+	names := ProviderHintNames()
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name == "" || !IsProviderHint(name) {
+			t.Errorf("ProviderHintNames returned an invalid hint: %q", name)
+		}
+		if !want[name] {
+			t.Errorf("ProviderHintNames returned a hint outside the compiled routes: %q", name)
+		}
+		if seen[name] {
+			t.Errorf("ProviderHintNames returned a duplicate hint: %q", name)
+		}
+		seen[name] = true
+	}
+	for name := range want {
+		if !seen[name] {
+			t.Errorf("ProviderHintNames omitted %q", name)
+		}
+	}
+	if len(names) == 0 {
+		t.Fatal("ProviderHintNames returned no hints")
+	}
+
+	names[0] = "unknown-provider"
+	for _, name := range ProviderHintNames() {
+		if !seen[name] {
+			t.Errorf("ProviderHintNames returned an unexpected hint after mutation: %q", name)
+		}
+		delete(seen, name)
+	}
+	if len(seen) != 0 {
+		t.Errorf("ProviderHintNames lost hints after mutation: %v", seen)
+	}
+}
+
 func TestCandidatesForIdentifiersRequiresPIIForScienceDirect(t *testing.T) {
 	withoutPII := CandidatesForIdentifiers(map[string]string{"doi": "10.48612/example"}, "")
 	if len(withoutPII) != 2 {

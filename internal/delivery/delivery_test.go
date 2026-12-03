@@ -97,6 +97,56 @@ func TestCreateDuplicateKeyReturnsExistingRow(t *testing.T) {
 	}
 }
 
+func TestBindJobToRequest(t *testing.T) {
+	svc := testService(t, time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC))
+	ctx := t.Context()
+	const owner, target, missing = "job_owner", "job_target", "job_missing"
+	testJob(t, svc, owner)
+	testJob(t, svc, target)
+	req, err := svc.Create(ctx, CreateRequest{
+		JobID: owner, InstitutionProfile: "campus", Provider: "illiad",
+		RequestClass: "digital_journal_article", WorkIdentity: "doi:10.1/x",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := svc.store.DB()
+	assertJob := func(id string, want sql.NullInt64) {
+		t.Helper()
+		var got sql.NullInt64
+		var state string
+		if err := db.QueryRowContext(ctx, `SELECT delivery_request_id, state FROM jobs WHERE id = ?`, id).Scan(&got, &state); err != nil {
+			t.Fatal(err)
+		}
+		if got != want || state != "queued" {
+			t.Fatalf("job %q has delivery_request_id %+v and state %q, want %+v and queued", id, got, state, want)
+		}
+	}
+	bound := sql.NullInt64{Int64: req.ID, Valid: true}
+
+	if err := svc.BindJobToRequest(ctx, missing, req.ID); err == nil || !strings.Contains(err.Error(), `"job_missing" not found`) {
+		t.Fatalf("bind missing job: %v, want job not found", err)
+	}
+	var missingCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE id = ?`, missing).Scan(&missingCount); err != nil {
+		t.Fatal(err)
+	}
+	if missingCount != 0 {
+		t.Fatal("binding a missing job created a job")
+	}
+	assertJob(owner, bound)
+	assertJob(target, sql.NullInt64{})
+
+	if err := svc.BindJobToRequest(ctx, target, req.ID); err != nil {
+		t.Fatalf("bind existing job: %v", err)
+	}
+	assertJob(target, bound)
+	assertJob(owner, bound)
+	if got, err := svc.GetByJobID(ctx, target); err != nil || got == nil || got.ID != req.ID || got.JobID != owner {
+		t.Fatalf("request for %q = %+v, %v, want request %d still owned by %q", target, got, err, req.ID, owner)
+	}
+}
+
 func TestCreateDifferentKeyComponentsAreIndependent(t *testing.T) {
 	svc := testService(t, time.Now())
 	ctx := context.Background()

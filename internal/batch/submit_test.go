@@ -987,6 +987,100 @@ func TestSubmitNamesFailingWorkByInputPosition(t *testing.T) {
 	}
 }
 
+type previewBatchCaller struct {
+	t         *testing.T
+	ownership map[string]zotio.WorkOwnership
+	lookupErr error
+}
+
+func (c previewBatchCaller) Call(_ context.Context, method string, params, result any) error {
+	c.t.Helper()
+	if method != "zotio.lookup_works" {
+		c.t.Fatalf("Preview called unexpected RPC %q", method)
+	}
+	if c.lookupErr != nil {
+		return c.lookupErr
+	}
+	request := params.(zotio.LookupWorksRequest)
+	out := result.(*zotio.LookupWorksResult)
+	for _, work := range request.Works {
+		ownership, ok := c.ownership[work.DOI]
+		if !ok {
+			return fmt.Errorf("unexpected DOI %q", work.DOI)
+		}
+		out.Works = append(out.Works, ownership)
+	}
+	return nil
+}
+
+func TestBatchPreview(t *testing.T) {
+	ctx := context.Background()
+	works := []protocol.WorkRequest{
+		doiWork("preview-owned", "10.1000/owned"),
+		doiWork("preview-new", "10.1000/new"),
+	}
+	oversized := make([]protocol.WorkRequest, 51)
+	for i := range oversized {
+		oversized[i] = doiWork(fmt.Sprintf("preview-work-%d", i), fmt.Sprintf("10.1000/work-%d", i))
+	}
+	bad := works[1]
+	bad.RequestID = "short"
+	for _, tt := range []struct {
+		name string
+		in   []protocol.WorkRequest
+		want string
+	}{
+		{"empty", nil, "selection must contain 1-50 works"},
+		{"oversized", oversized, "selection must contain 1-50 works"},
+		{"invalid work", []protocol.WorkRequest{works[0], bad}, `invalid request_id "short"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Preview(ctx, nil, tt.in, SubmitOptions{})
+			if got != nil || err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Preview() = %+v, %v; want nil and error containing %q", got, err, tt.want)
+			}
+		})
+	}
+
+	t.Run("classifies without submitting", func(t *testing.T) {
+		ownership := map[string]zotio.WorkOwnership{
+			"10.1000/owned": {Status: zotio.OwnershipOwnedWithPDF, ItemKey: "OWNED001"},
+			"10.1000/new":   {Status: zotio.OwnershipNotOwned},
+		}
+		got, err := Preview(ctx, previewBatchCaller{t: t, ownership: ownership}, works, SubmitOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == nil || len(got.Works) != len(works) {
+			t.Fatalf("Preview() = %+v, want one result per work", got)
+		}
+		for i, work := range works {
+			doi := work.Identifiers.DOI
+			if want := ownership[doi]; got.Works[i] != want {
+				t.Errorf("Preview() for %s = %+v, want %+v", doi, got.Works[i], want)
+			}
+		}
+	})
+
+	t.Run("lookup fails", func(t *testing.T) {
+		lookupErr := errors.New("ownership lookup unavailable")
+		got, err := Preview(ctx, previewBatchCaller{t: t, lookupErr: lookupErr}, works, SubmitOptions{})
+		if got != nil || !errors.Is(err, lookupErr) {
+			t.Fatalf("Preview() = %+v, %v; want nil and lookup error", got, err)
+		}
+	})
+
+	t.Run("missing parent item key", func(t *testing.T) {
+		caller := previewBatchCaller{t: t, ownership: map[string]zotio.WorkOwnership{
+			"10.1000/owned": {Status: zotio.OwnershipOwnedMissingPDF},
+		}}
+		got, err := Preview(ctx, caller, works[:1], SubmitOptions{})
+		if got != nil || err == nil || !strings.Contains(err.Error(), "missing its parent item key") {
+			t.Fatalf("Preview() = %+v, %v; want nil and missing parent item key error", got, err)
+		}
+	})
+}
+
 const workRequestDoc = `{"schema_version":"work-request/1","request_id":"caller-req-0001","identifiers":{"doi":"10.1000/example"},"resolver":"library"}`
 
 func TestParseWorkAcceptsWorkRequestAndKeepsRequestID(t *testing.T) {

@@ -47,6 +47,34 @@ func TestNormalizeDOI(t *testing.T) {
 	}
 }
 
+func TestHasDotSegment(t *testing.T) {
+	cases := []struct {
+		doi  string
+		want bool
+	}{
+		{"10.1234/.", true},
+		{"10.1234/%2e", true},
+		{"10.1234/%2E", true},
+		{"10.1234/..", true},
+		{"10.1234/.%2e", true},
+		{"10.1234/%2e.", true},
+		{"10.1234/%2e%2e", true},
+		{"10.1234/a/../b", true},
+		{"10.1234/a/%2E%2e/b", true},
+		{"10.1000/182", false},
+		{"10.1000/182.v1", false},
+		{"10.1234/foo..bar", false},
+		{"10.1234/.hidden", false},
+		{"10.1000/a.b", false},
+		{"10.1234/a/%252e/b", false},
+	}
+	for _, c := range cases {
+		if got := HasDotSegment(c.doi); got != c.want {
+			t.Errorf("HasDotSegment(%q) = %t, want %t", c.doi, got, c.want)
+		}
+	}
+}
+
 func TestNormalizeArXiv(t *testing.T) {
 	cases := []struct {
 		in   string

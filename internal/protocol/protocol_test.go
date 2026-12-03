@@ -2050,6 +2050,76 @@ func TestProviderDirectGetTupleValidation(t *testing.T) {
 		t.Fatal("secret-bearing direct URL accepted")
 	}
 }
+
+func TestProviderDirectGetResultValidation(t *testing.T) {
+	base := ProviderDirectGetResultPayload{
+		DriveAttemptID: "attempt-0001",
+		Ordinal:        1,
+		RouteRevision:  "sage-doi-pdf/1",
+		Outcome:        "success",
+		FinalHost:      "journals.sagepub.com",
+		FinalPath:      "/doi/pdf/10.1234/example",
+		LandingClass:   "pdf",
+	}
+	for _, tc := range []struct {
+		name    string
+		change  func(*ProviderDirectGetResultPayload)
+		wantErr string
+	}{
+		{name: "success"},
+		{name: "timeout without final envelope", change: func(p *ProviderDirectGetResultPayload) {
+			p.Outcome, p.LandingClass = "timeout", "unknown"
+			p.FinalHost, p.FinalPath = "", ""
+		}},
+		{"invalid correlation id", func(p *ProviderDirectGetResultPayload) { p.DriveAttemptID = "attempt with spaces" }, "drive_attempt_id"},
+		{"negative ordinal", func(p *ProviderDirectGetResultPayload) { p.Ordinal = -1 }, "ordinal"},
+		{"ordinal above maximum", func(p *ProviderDirectGetResultPayload) { p.Ordinal = MaxBrowserInteger + 1 }, "ordinal"},
+		{"malformed route revision", func(p *ProviderDirectGetResultPayload) { p.RouteRevision = "sage-doi-pdf" }, "route_revision"},
+		{"invalid outcome", func(p *ProviderDirectGetResultPayload) { p.Outcome = "done" }, "outcome"},
+		{"invalid landing class", func(p *ProviderDirectGetResultPayload) { p.LandingClass = "image" }, "landing_class"},
+		{"uppercase host", func(p *ProviderDirectGetResultPayload) { p.FinalHost = "Journals.sagepub.com" }, "final_host"},
+		{"host with port", func(p *ProviderDirectGetResultPayload) { p.FinalHost += ":443" }, "final_host"},
+		{"path with query", func(p *ProviderDirectGetResultPayload) { p.FinalPath += "?download=true" }, "final_path"},
+		{"path with fragment", func(p *ProviderDirectGetResultPayload) { p.FinalPath += "#page=1" }, "final_path"},
+		{"path with control character", func(p *ProviderDirectGetResultPayload) { p.FinalPath += "\x00" }, "final_path"},
+		{"detail above maximum", func(p *ProviderDirectGetResultPayload) { p.Detail = strings.Repeat("a", 501) }, "detail"},
+		{"success without pdf landing", func(p *ProviderDirectGetResultPayload) { p.LandingClass = "html" }, "success requires pdf landing"},
+		{"success without final host", func(p *ProviderDirectGetResultPayload) { p.FinalHost = "" }, "success requires pdf landing"},
+		{"success without final path", func(p *ProviderDirectGetResultPayload) { p.FinalPath = "" }, "success requires pdf landing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := base
+			if tc.change != nil {
+				tc.change(&payload)
+			}
+			wire, err := json.Marshal(BrowserMessage{
+				Protocol: BrowserProtocolVersion,
+				Type:     MsgProviderDirectGetResult,
+				MsgID:    "msg-direct-1",
+				JobID:    "job-direct-1",
+				Seq:      1,
+				Payload:  payload,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, err := DecodeBrowserMessage(wire)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("DecodeBrowserMessage() error = %v, want error containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := msg.Payload.(*ProviderDirectGetResultPayload); !ok || *got != payload {
+				t.Fatalf("decoded payload = %#v, want %#v", msg.Payload, payload)
+			}
+		})
+	}
+}
+
 func TestInstitutionalMaterializationPayloadsRoundTripAndDisposition(t *testing.T) {
 	generation := int64(0)
 	frames := []struct {

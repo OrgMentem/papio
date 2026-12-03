@@ -5,7 +5,9 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -52,6 +54,127 @@ func TestNotificationLedgerUpsertCoalescesAndReservesOnce(t *testing.T) {
 	if again {
 		t.Fatal("reserved row replayed")
 	}
+}
+
+func TestNotificationLedgerConcurrentUpserts(t *testing.T) {
+	t.Parallel()
+	const writers = 8
+	for _, mode := range []string{"webhook", "desktop"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := Open(ctx, seededDataDir(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			ledger := db.Notifications()
+			now := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)
+			rec := NotificationRecord{
+				Category: "decision_opened", EventKind: "action.opened", AggregateKey: "batch:concurrent",
+				Phase: "opened", WindowStart: now, LastAt: now, PayloadJSON: `{"count":1}`,
+			}
+			upsert := ledger.Upsert
+			wantCount := writers
+			var winner NotificationRecord
+			var changesBefore int
+			if mode == "webhook" {
+				upsert = ledger.UpsertWebhookGeneration
+				wantCount = 1
+				initial, err := upsert(ctx, rec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if claimed, err := ledger.ClaimWebhook(ctx, initial.ID, now); err != nil || !claimed {
+					t.Fatalf("claim winner = %v, %v, want true", claimed, err)
+				}
+				winner, err = upsert(ctx, rec)
+				if err != nil {
+					t.Fatalf("read claimed winner: %v", err)
+				}
+				changesBefore = hideNotificationUntilConflictingInsert(t, db)
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var results [writers]struct {
+				row NotificationRecord
+				err error
+			}
+			for i := range results {
+				wg.Go(func() {
+					<-start
+					results[i].row, results[i].err = upsert(ctx, rec)
+				})
+			}
+			close(start)
+			wg.Wait()
+			for i, result := range results {
+				if result.err != nil {
+					t.Fatalf("upsert %d: %v", i, result.err)
+				}
+			}
+
+			if mode == "webhook" {
+				var changes, markers int
+				if err := db.db.QueryRowContext(ctx, `SELECT total_changes(), COUNT(*) FROM notification_insert_attempt`).Scan(&changes, &markers); err != nil {
+					t.Fatal(err)
+				}
+				if changes != changesBefore+1 || markers != 0 {
+					t.Fatalf("conflict fixture recorded %d attempts with %d committed, want one rolled-back attempt", changes-changesBefore, markers)
+				}
+			}
+			if n := notificationPhaseCount(t, db, rec.AggregateKey, rec.Phase); n != 1 {
+				t.Fatalf("persisted %d rows for the notification identity, want one", n)
+			}
+			stored, err := ledger.getByIdentity(ctx, rec.Category, rec.EventKind, rec.AggregateKey, rec.Phase, rec.WindowStart)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.Count != wantCount {
+				t.Fatalf("persisted count = %d, want %d", stored.Count, wantCount)
+			}
+			if mode == "webhook" && stored != winner {
+				t.Fatalf("persisted row changed: got %+v, want %+v", stored, winner)
+			}
+			for i, result := range results {
+				if result.row.ID != stored.ID || mode == "webhook" && result.row != winner {
+					t.Fatalf("upsert %d returned %+v, want winning row %d", i, result.row, stored.ID)
+				}
+			}
+		})
+	}
+}
+
+func hideNotificationUntilConflictingInsert(t *testing.T, db *Store) int {
+	t.Helper()
+	ctx := t.Context()
+	// Store serializes transactions. Give the first contender a stale read via
+	// a temporary view, but send its insert to the real identity index.
+	var before int
+	if err := db.db.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	// The marker rolls back with the failed insert, but total_changes() still
+	// counts it. The next transaction can then see the committed winner.
+	if _, err := db.db.ExecContext(ctx, fmt.Sprintf(`
+		ALTER TABLE notification_intents RENAME TO persisted_notification_intents;
+		CREATE TEMP TABLE notification_insert_attempt (marker INTEGER);
+		CREATE TEMP VIEW notification_intents AS
+			SELECT * FROM persisted_notification_intents WHERE total_changes() > %d;
+		CREATE TEMP TRIGGER insert_notification_contender
+		INSTEAD OF INSERT ON notification_intents
+		BEGIN
+			INSERT INTO notification_insert_attempt VALUES (1);
+			INSERT INTO persisted_notification_intents
+				(category,event_kind,aggregate_key,phase,window_start,job_id,batch_id,scan_id,
+				 payload_json,first_at,last_at,count,available_at,desktop_state,webhook_state)
+			VALUES (NEW.category,NEW.event_kind,NEW.aggregate_key,NEW.phase,NEW.window_start,
+				NEW.job_id,NEW.batch_id,NEW.scan_id,NEW.payload_json,NEW.first_at,NEW.last_at,
+				NEW.count,NEW.available_at,NEW.desktop_state,NEW.webhook_state);
+		END`, before)); err != nil {
+		t.Fatalf("install notification conflict fixture: %v", err)
+	}
+	return before
 }
 
 func TestNotificationLedgerTerminalReplayIsImmutable(t *testing.T) {

@@ -769,6 +769,83 @@ func TestTransitionAwaitingToValidatingIfAdoptEligible(t *testing.T) {
 	}
 }
 
+func TestTransitionAwaitingToValidatingIfAdoptEligibleAtAttempt(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		retry   bool
+		attempt int64
+		wantErr error
+		want    string
+	}{
+		{name: "initial_attempt", attempt: 1, want: StateValidating},
+		{name: "stale_after_retry", retry: true, attempt: 1, wantErr: ErrMaterializationStale, want: StateAwaitingHuman},
+		{name: "current_after_retry", retry: true, attempt: 2, want: StateValidating},
+		{name: "unfenced_after_retry", retry: true, attempt: 0, want: StateValidating},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := seedAwaitingEligibilityJob(t, js, "wr_attempt_"+tc.name)
+			if _, err := js.OpenHumanAction(ctx, id, ActionKindDocumentDelivery, "download", Access(false, "")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.retry {
+				if err := js.RecordEvent(ctx, id, "job.retry_requested", nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := js.TransitionAwaitingToValidatingIfAdoptEligibleAtAttempt(ctx, id, 41, tc.attempt); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("transition error = %v, want %v", err, tc.wantErr)
+			}
+			if state := eligibilityJobState(t, js, id); state != tc.want {
+				t.Errorf("state after transition = %q, want %q", state, tc.want)
+			}
+		})
+	}
+}
+
+func TestTransitionAwaitingToValidatingForSuppliedPDF(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	eligibleID := seedAwaitingEligibilityJob(t, js, "wr_supplied_eligible")
+	if _, err := js.OpenHumanAction(ctx, eligibleID, ActionKindDocumentDelivery, "download", Access(false, "")); err != nil {
+		t.Fatal(err)
+	}
+
+	fenceErr := errors.New("supplied PDF attempt is stale")
+	reject := func(context.Context, *sql.Tx) error { return fenceErr }
+	if err := js.TransitionAwaitingToValidatingForSuppliedPDF(ctx, eligibleID, 41, reject); !errors.Is(err, fenceErr) {
+		t.Fatalf("guarded transition error = %v, want %v", err, fenceErr)
+	}
+	if state := eligibilityJobState(t, js, eligibleID); state != StateAwaitingHuman {
+		t.Fatalf("state after guard rejection = %q, want %q", state, StateAwaitingHuman)
+	}
+
+	if err := js.TransitionAwaitingToValidatingForSuppliedPDF(ctx, eligibleID, 41, nil); err != nil {
+		t.Fatalf("eligible transition: %v", err)
+	}
+	if state := eligibilityJobState(t, js, eligibleID); state != StateValidating {
+		t.Fatalf("state after eligible transition = %q, want %q", state, StateValidating)
+	}
+	events, err := js.Events(ctx, eligibleID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := events[len(events)-1]
+	detail, _ := last["detail"].(map[string]any)
+	if last["kind"] != "job.transition" || detail["to"] != StateValidating || detail["source"] != CandidateSourceOperator {
+		t.Errorf("last event = %v, want transition to %q with source %q", last, StateValidating, CandidateSourceOperator)
+	}
+
+	ineligibleID := seedAwaitingEligibilityJob(t, js, "wr_supplied_ineligible")
+	if err := js.TransitionAwaitingToValidatingForSuppliedPDF(ctx, ineligibleID, 42, reject); !errors.Is(err, ErrAdoptNotAwaiting) {
+		t.Fatalf("ineligible transition error = %v, want ErrAdoptNotAwaiting", err)
+	}
+	if state := eligibilityJobState(t, js, ineligibleID); state != StateAwaitingHuman {
+		t.Errorf("state after ineligible transition = %q, want %q", state, StateAwaitingHuman)
+	}
+}
+
 func TestAdoptEligibleTxReturnsContextError(t *testing.T) {
 	js := testStore(t)
 	tx, err := js.S.DB().BeginTx(context.Background(), nil)
