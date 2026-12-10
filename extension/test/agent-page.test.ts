@@ -59,9 +59,12 @@ function setup(html = fixture, url = pageURL, shadowMode: "open" | "closed" = "o
   setGlobal("document", win.document);
   setGlobal("papioAgentPage", undefined);
   setGlobal("chrome", undefined);
-  // happy-dom has no layout: every element gets a box unless it says data-zero.
+  // happy-dom has no layout: every element gets a 10x10 box at the top left,
+  // unless it says data-zero (no box) or data-rect="left top width height".
   const getClientRects = function (this: Element) {
-    return (this.hasAttribute("data-zero") ? [] : [{ width: 10, height: 10 }]) as unknown as DOMRectList;
+    if (this.hasAttribute("data-zero")) return [] as unknown as DOMRectList;
+    const [left = 0, top = 0, width = 10, height = 10] = (this.getAttribute("data-rect") ?? "").split(/\s+/).filter(Boolean).map(Number);
+    return [{ left, top, width, height, right: left + width, bottom: top + height }] as unknown as DOMRectList;
   };
   // The element last scrolled into view is what a point at its centre hits,
   // unless the cookie banner is present and the element is outside it.
@@ -120,9 +123,10 @@ test("observe lists the visible page in document order, with banner buttons and 
     "# Find your institution",
     "We use cookies to improve your experience.",
   ]);
+  // aria-hidden alone does not hide from sight: a reader still sees and uses it.
   expect(observation.controls.map(control => `${control.role}:${control.label}`)).toEqual([
     "link:Home", "link:Download PDF", "link:View PDF", "select:Format", "checkbox:Remember me",
-    "textbox:Search articles", "textbox:Institution name", "textbox:Query", "button:Shadow action", "button:Accept all cookies",
+    "textbox:Search articles", "button:Aria hidden button", "textbox:Institution name", "textbox:Query", "button:Shadow action", "button:Accept all cookies",
   ]);
   expect(find(observation, "Download PDF")).toEqual({ id: expect.stringMatching(/^c\d+$/), role: "link", label: "Download PDF", disabled: false, pdf: true, href: "publisher.example/doi/pdf/10.1234/abc" });
   expect(find(observation, "View PDF")).toMatchObject({ new_tab: true, pdf: true, href: "viewer.example/view/10.1234/abc" });
@@ -332,9 +336,118 @@ test("dialog gates keep the v1 meaning, except a bare institution sign-in choose
   expect(chooser.gate).toBeUndefined();
   expect(find(chooser, "Organisation").role).toBe("textbox");
   win.document.getElementById("chooser")!.remove();
-  win.document.querySelector("main")!.insertAdjacentHTML("beforeend", '<dialog open><p>You must accept the terms of use.</p><button>I agree</button></dialog>');
+  // Agreement words without an accept control are no gate.
+  win.document.querySelector("main")!.insertAdjacentHTML("beforeend", '<div role="dialog" id="notice" data-rect="200 100 600 500"><p>By continuing you agree to our terms.</p><button>Continue</button></div>');
+  expect((await observe()).gate).toBeUndefined();
+  win.document.getElementById("notice")!.remove();
+  // A terms dialog over the page centre with an accept control is a gate.
+  win.document.querySelector("main")!.insertAdjacentHTML("beforeend", '<dialog open data-rect="200 100 600 500"><p>You must accept the terms of use.</p><button>I agree</button></dialog>');
   expect((await observe()).gate).toBe("consent_required");
 });
+
+// Reduced from a restricted-access article page of a large platform: a
+// dialog-role side panel parked off-screen to the right holds a collapsed
+// sign-in form; an access dialog offers purchase, sign-in and institutional
+// access side by side; header, sidebar and footer mention passwords.
+const gatePage = `<header><nav><a href="/">Home</a><form><input type="password" aria-label="Header password"></form></nav></header>
+<main><h1>An article</h1><p>Restricted access</p><a href="/purchase">Purchase this article</a><button id="get">Get access</button></main>
+<div role="dialog" aria-modal="true" style="position:fixed" data-rect="1100 0 600 768"><button>Copy citation</button>
+  <div class="accordion"><div style="display:none"><form><label>Password</label><input type="password"></form></div></div><p>Forgot your password?</p></div>
+<div role="dialog" data-rect="700 0 300 768"><h2>Account</h2><p>Enter your password to sign in.</p>
+  <div style="overflow:hidden" data-zero><input type="password" aria-label="Collapsed password"></div></div>
+<aside><p>Sign in</p><input type="password" aria-label="Sidebar password"></aside>
+<template><form><input type="password"></form></template>
+<footer><p>Forgot your password? Subscribe, purchase or buy access below.</p></footer>`;
+
+test("hidden, collapsed, off-screen and chrome sign-in forms and offers raise no gate", async () => {
+  const win = setup(gatePage);
+  // The document is wider than the viewport: only a fixed element is cut off at its edge.
+  patch(win.document.documentElement, "scrollWidth", 3000);
+  const observation = await observe();
+  expect(observation.gate).toBeUndefined();
+  expect(observation.has_password).toBe(false);
+  const labels = observation.controls.map(control => control.label);
+  expect(labels).toContain("Get access");
+  expect(labels).toContain("Purchase this article");
+  expect(labels).not.toContain("Copy citation");
+  // An access dialog over the page that offers several routes is no gate.
+  win.document.body.insertAdjacentHTML("beforeend", `<div role="dialog" aria-modal="true" id="access" data-rect="200 100 600 500"><h2>Get access</h2>
+    <p>Log in with your password, purchase this article, subscribe, or request a copy through interlibrary loan.</p>
+    <button>Access through your institution</button><button>Purchase access</button><button>Sign in</button></div>`);
+  const access = await observe();
+  expect(access.gate).toBeUndefined();
+  expect(access.controls.map(control => control.label)).toContain("Access through your institution");
+  // The same dialog with a password field shown in it asks for credentials.
+  win.document.getElementById("access")!.insertAdjacentHTML("beforeend", '<input type="password" aria-label="Password">');
+  const signIn = await observe();
+  expect(signIn.gate).toBe("credentials_required");
+  expect(signIn.has_password).toBe(true);
+  // A document-delivery notice that offers no other route is a gate.
+  win.document.getElementById("access")!.remove();
+  win.document.body.insertAdjacentHTML("beforeend", '<div role="dialog" data-rect="200 100 600 500"><p>Use document delivery for this item.</p><button>Continue</button></div>');
+  expect((await observe()).gate).toBe("human_action_required");
+});
+
+test("an invisible or form-guarding captcha is no gate; a challenge over the page is", async () => {
+  const win = setup(`<main><h1>An article</h1><a href="/pdf/x.pdf">Download PDF</a></main>
+    <div class="grecaptcha-badge" style="position:fixed" data-rect="900 700 70 60"><iframe src="https://www.google.com/recaptcha/api2/anchor?size=invisible" title="reCAPTCHA"></iframe></div>
+    <main><form><input type="email" aria-label="Your email"><div class="g-recaptcha" data-sitekey="k"></div><button>Contact us</button></form></main>
+    <footer><div class="h-captcha" data-sitekey="k"></div></footer>`);
+  expect((await observe()).gate).toBeUndefined();
+  win.document.body.insertAdjacentHTML("beforeend", '<div role="dialog" aria-hidden="true" id="muted" data-rect="0 0 1024 768"><p>Please complete the security check to continue.</p></div>');
+  expect((await observe()).gate).toBeUndefined();
+  win.document.getElementById("muted")!.remove();
+  win.document.body.insertAdjacentHTML("beforeend", '<div role="dialog" aria-modal="true" data-rect="0 0 1024 768"><p>Please complete the security check to continue.</p><button>Continue</button></div>');
+  expect((await observe()).gate).toBe("challenge_required");
+});
+
+// Reduced from a large article page: a navigation-heavy header, the access
+// controls, a long reference list with citation-service links, the PDF link
+// after the references, a related-articles list and a large footer.
+function articlePage() {
+  const parts = ["<header><nav>"];
+  for (let n = 0; n < 80; n++) parts.push(`<a href="/menu/${n}">Menu entry ${n}</a>`);
+  parts.push('</nav></header><main><h1>The article title</h1><p>Restricted access</p><a href="/action/access">Get access</a>',
+    '<button>Access through your institution</button><p>Abstract: the first lines of the abstract.</p><section><h2>Recommended articles</h2>');
+  for (let n = 0; n < 20; n++) parts.push(`<p>Recommended entry ${n} with its own long title.</p>`);
+  parts.push("</section>");
+  for (let n = 0; n < 150; n++) parts.push(`<p>Body paragraph ${n} of the article text.</p>`);
+  parts.push("<div><ol>");
+  for (let n = 0; n < 60; n++) parts.push(`<li><span>Author ${n}, A. (2001). A cited work number ${n}. A journal, 1, 1-10.</span><a href="https://scholar.example/${n}">Google Scholar</a><a href="https://xref.example/${n}">Crossref</a><a href="https://pm.example/${n}">PubMed</a></li>`);
+  parts.push('</ol></div><a href="/doi/pdf/10.1234/abc">Download PDF</a><p>You do not have access to this content.</p>',
+    '<section><h2>Related articles</h2>');
+  for (let n = 0; n < 20; n++) parts.push(`<a href="/doi/10.1234/rel${n}">A related article ${n}</a>`);
+  parts.push("</section></main><footer>");
+  for (let n = 0; n < 40; n++) parts.push(`<a href="/about/${n}">Footer link ${n}</a>`);
+  parts.push('<a href="/action/ssostart">Institutional login</a></footer>');
+  return parts.join("");
+}
+
+test("selection keeps access, PDF and content controls ahead of references, related lists and chrome", async () => {
+  setup(articlePage(), "https://publisher.example/doi/10.1234/abc");
+  const observation = await observe();
+  const labels = observation.controls.map(control => control.label);
+  expect(labels).toHaveLength(120);
+  for (const label of ["Get access", "Access through your institution", "Download PDF"]) expect(labels).toContain(label);
+  expect(labels.filter(label => /^(?:Google Scholar|Crossref|PubMed)$/.test(label))).toEqual([]);
+  expect(labels.filter(label => label.startsWith("A related article"))).toEqual([]);
+  // Chrome fills what is left, in document order, the end of the footer first
+  // out; a sign-in link at the very end of the footer is useful and stays.
+  expect(labels.filter(label => label.startsWith("Menu entry"))).toHaveLength(80);
+  expect(labels.filter(label => label.startsWith("Footer link"))).toEqual(Array.from({ length: 36 }, (_, n) => `Footer link ${n}`));
+  expect(labels).toContain("Institutional login");
+  // Kept controls stay in document order.
+  expect(labels.indexOf("Get access")).toBeLessThan(labels.indexOf("Download PDF"));
+  expect(labels.indexOf("Download PDF")).toBeLessThan(labels.indexOf("Footer link 0"));
+  // Text: headings and the access notice survive; reference entries go first.
+  expect(observation.text).toHaveLength(120);
+  expect(observation.text).toContain("# The article title");
+  expect(observation.text).toContain("You do not have access to this content.");
+  expect(observation.text).toContain("Abstract: the first lines of the abstract.");
+  expect(observation.text.some(line => line.includes("A cited work") || line.includes("Recommended entry"))).toBe(false);
+  expect(await observe()).toEqual(observation);
+  // happy-dom's first style pass over a large page is slow on a busy machine.
+}, 30000);
 
 test("open and closed shadow roots are observed in place and their buttons are clickable", async () => {
   for (const mode of ["open", "closed"] as const) {
@@ -439,7 +552,13 @@ test("budget trims options, then controls, then text, deterministically", async 
     expect(encodedSize(trimmed)).toBeLessThanOrEqual(maxBytes);
     expect(trimmed.controls.length).toBeLessThan(120);
     expect(trimmed.controls.every(control => control.options === undefined || control.options.length === 0)).toBe(true);
-    expect(trimmed.controls.map(control => control.id)).toEqual(full.controls.slice(0, trimmed.controls.length).map(control => control.id));
+    // The least useful go first: buttons from the end, then the form fields.
+    const fullIDs = full.controls.map(control => control.id);
+    const keptIDs = trimmed.controls.map(control => control.id);
+    expect(keptIDs).toEqual(fullIDs.filter(id => keptIDs.includes(id)));
+    const buttons = (observation: AgentPageObservation) => observation.controls.filter(control => control.role === "button").map(control => control.id);
+    expect(buttons(trimmed)).toEqual(buttons(full).slice(0, buttons(trimmed).length));
+    if (buttons(trimmed).length > 0) expect(trimmed.controls.filter(control => control.role === "select")).toHaveLength(20);
     if (trimmed.text.length < full.text.length) expect(trimmed.controls).toEqual([]);
     expect(trimmed.text).toEqual(full.text.slice(0, trimmed.text.length));
     expect(await observe(maxBytes)).toEqual(trimmed);
@@ -451,7 +570,7 @@ test("budget trims options, then controls, then text, deterministically", async 
   const again = await observe(9000);
   const first = await (async () => { setup(budgetPage(), "https://publisher.example/list"); return observe(9000); })();
   expect({ page: again.page, text: again.text, controls: again.controls }).toEqual({ page: first.page, text: first.text, controls: first.controls });
-});
+}, 30000);
 
 function pdfBody(size: number) {
   const body = new Uint8Array(size);

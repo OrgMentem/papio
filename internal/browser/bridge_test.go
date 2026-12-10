@@ -8912,8 +8912,10 @@ func TestStalledDriveEpochIsSupersededByTheNextOffer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := msg.Payload.(*protocol.JobOfferPayload).DriveAttemptID; got != "" {
-		t.Fatalf("occupying offer minted drive_attempt_id %q, want no tuple", got)
+	// The offer may name the job's own started tuple (the start replays it
+	// exactly), never a successor.
+	if got := msg.Payload.(*protocol.JobOfferPayload).DriveAttemptID; got != attempt {
+		t.Fatalf("occupying offer named drive_attempt_id %q, want the started tuple %q", got, attempt)
 	}
 	next, _, ok := b.latestProviderDriveEpoch(id)
 	if ok && next != attempt {
