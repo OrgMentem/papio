@@ -399,4 +399,24 @@ Each place where the build differs from the text above:
 - **Presence (7).** A requires-auth paper with fresh evidence of a live
   institution session opens without the operator (ADR-0028, amended
   2026-12-11).
+- **No progress, child tabs, sign-in re-check (live run 2026-12-11).**
+  History lines say what the last action did: `opened <host/path> in a new
+  tab; now viewing it`, `navigated to <host/path>`, `page changed`, or `no
+  page change`. "No change" means the same tab, the same host and path, and
+  the same view (text and controls without ids), so a reload that shows the
+  same page is no change. The same action on the same control (role, label
+  and link address) that changes nothing three times since the page last
+  changed ends the attempt as `budget_exhausted`. An attempt holds one child
+  tab: from the child, a new-tab link loads in the child; a tab the child
+  opens replaces it; the attempt closes the tabs it opened when it ends,
+  except the tab a human gate keeps. A child that closes (a download) returns
+  the attempt to the job's tab. `wait` observes again as soon as the page
+  changes, at the latest after 20 seconds. A `sign_in` blocker on a page with
+  no credential field waits up to 30 seconds for the page to change and asks
+  again, at most twice; then the sign-in wait starts unconfirmed: it records
+  no wall and holds no institution until its page asks for credentials. The
+  agent's own failure names no packaged adapter, and the effect slot's lease
+  renews while the attempt runs (it ended every attempt after two minutes as
+  `authority_lost`). An anchor that the page marks as a file is a link even
+  when it claims the button role.
 - **Deferred: screenshots and click-at-point**, as section 1 states.

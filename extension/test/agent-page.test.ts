@@ -244,6 +244,28 @@ test("a link that opens another browsing context is not clicked; link returns th
   expect(await run({ op: "link", id: find(observation, "Accept all cookies").id, revision: observation.revision })).toEqual({ ok: false, reason: "not_link" });
 });
 
+test("an anchor that claims a button role but points at a file is a link with its address; a fragment-only one stays a button", async () => {
+  // The shape of a library platform's "Download PDF" control (live run
+  // 2026-12-11): a role=button anchor with a download attribute that opens
+  // the file on a media host in a new tab, beside a same-page tab link "PDF".
+  setup(`<!doctype html><html><head><title>Document</title></head><body><main><h1>Document</h1>
+<a id="file" role="button" title="Download PDF" download="Document.pdf" target="_blank" href="https://media.publisher.example/media/doc/abc?sig=QSECRET6"><span class="icon"></span></a>
+<a id="tab" href="/docview/1/fulltextPDF">PDF</a>
+<a id="menu" role="menuitem" href="/docview/1/pdf">Get the file</a>
+<a id="toggle" role="button" href="#">Download PDF options</a>
+<a id="script" role="button" href="">Download citation</a>
+</main></body></html>`, "https://publisher.example/docview/1");
+  const observation = await observe();
+  expect(find(observation, "Download PDF")).toEqual({ id: expect.any(String), role: "link", label: "Download PDF", disabled: false,
+    new_tab: true, pdf: true, href: "media.publisher.example/media/doc/abc" });
+  expect(find(observation, "Get the file")).toMatchObject({ role: "link", pdf: true, href: "publisher.example/docview/1/pdf" });
+  expect(find(observation, "Download PDF options")).toEqual({ id: expect.any(String), role: "button", label: "Download PDF options", disabled: false });
+  expect(find(observation, "Download citation").role).toBe("button");
+  expect(await run({ op: "link", id: find(observation, "Download PDF").id, revision: observation.revision }))
+    .toEqual({ ok: true, url: "https://media.publisher.example/media/doc/abc?sig=QSECRET6", new_tab: true });
+  expect(JSON.stringify(observation)).not.toContain("QSECRET6");
+});
+
 test("a password field sets has_password and the gate, never its value, and is never typed into", async () => {
   const win = setup();
   win.document.querySelector("main")!.insertAdjacentHTML("beforeend", '<form><input type="password" id="pw" value="PWSECRET" aria-label="Your password"></form><input id="flip" aria-label="Flip field">');

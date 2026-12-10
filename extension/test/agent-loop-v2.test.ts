@@ -11,7 +11,7 @@ import type { AdapterSpec } from "../src/adapters/types";
 import type { StoreShape } from "../src/state";
 import {
   adapter, articleHTML, cleanup, controlID, doi, epoch, firstDecision, flush, gates, harness, host, jobID, localEpoch,
-  observationOf, tabID, typed, until, url, v1Features, v2Features, type Harness,
+  observationOf, tabID, typed, until, url, usernameFirstHTML, v1Features, v2Features, type Harness,
 } from "./agent-loop-v2-harness";
 
 afterEach(cleanup);
@@ -68,7 +68,7 @@ test("type then click: the typed text reaches the page, history names only its s
   await h.answer(second, { kind: "click", control: controlID(second, "Continue") });
   await h.tick();
   const third = await h.decision(3);
-  expect(observationOf(third).history).toEqual([typeLine, `click ${controlID(second, "Continue")} -> nothing changed`]);
+  expect(observationOf(third).history).toEqual([typeLine, `click ${controlID(second, "Continue")} -> no page change`]);
   await h.answer(third, { kind: "blocked", blocker: "other" });
   await h.settle();
   expect(JSON.stringify(h.frames)).not.toContain(typed);
@@ -197,7 +197,7 @@ for (const [gate, html, followUp] of [
 
 for (const blocker of ["no_access", "sign_in", "challenge", "payment", "terms", "not_found", "other"] as const)
   test(`model blocker ${blocker}: one gate notice naming it and its decision, then its follow-up`, async () => {
-    const h = await harness({ providerHosts: [host] });
+    const h = await harness({ providerHosts: [host], ...(blocker === "sign_in" ? { html: usernameFirstHTML } : {}) });
     const first = await firstDecision(h);
     await h.answer(first, { kind: "blocked", blocker });
     // A result delivered twice is answered once.
@@ -226,6 +226,88 @@ for (const blocker of ["no_access", "sign_in", "challenge", "payment", "terms", 
     expect(h.pageCalls.filter(call => call.op !== "observe")).toHaveLength(0);
   });
 
+// Live run 2026-12-11: a platform PDF viewer still showing its loading shell,
+// with an account button in its header, was reported as a sign-in page and
+// held its institution's next paper for 25 minutes.
+const loadingViewer = `<title>Viewer</title><header><button type="button">MyAccount</button></header>
+<main><p>Loading...</p></main>`;
+
+test("wait on a page that is still loading observes again as soon as the page changes, not after a fixed pause", async () => {
+  const h = await harness({ html: loadingViewer });
+  const first = await firstDecision(h);
+  expect(observationOf(first).text).toContain("Loading...");
+  await h.answer(first, { kind: "wait" });
+  await h.tick();
+  await h.paused();
+  // Still loading after the first second: the model is not asked again.
+  expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+  h.win.document.querySelector("main")!.innerHTML = `<h1>Example article</h1><button type="button">Download</button>`;
+  await h.tick();
+  const second = await h.decision(2);
+  expect(observationOf(second).controls.map(control => control.label)).toContain("Download");
+  expect(observationOf(second).history).toEqual(["wait -> page changed"]);
+  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("a sign_in blocker on a page with no sign-in form waits for the page to change and asks again, at most twice, then waits for the person without holding the institution", async () => {
+  const h = await harness({ html: loadingViewer, providerHosts: [host] });
+  let frame = await firstDecision(h);
+  for (const [n, shown] of [[2, "<p>Loading the document</p>"], [3, "<p>Almost there</p>"]] as const) {
+    await h.answer(frame, { kind: "blocked", blocker: "sign_in" });
+    await h.tick();
+    await h.paused();
+    expect(gates(h)).toHaveLength(0);
+    h.win.document.querySelector("main")!.innerHTML = shown;
+    await h.tick();
+    frame = await h.decision(n);
+    expect(gates(h)).toHaveLength(0);
+    expect(observationOf(frame).history.at(-1)).toBe("blocked sign_in (no sign-in form on this page) -> page changed");
+  }
+  // The re-checks are spent: the next sign_in on a page with no sign-in form
+  // stops at once.
+  await h.answer(frame, { kind: "blocked", blocker: "sign_in" });
+  const result = await h.settle();
+  expect(result.payload["outcome"]).toBe("cancelled");
+  expect(gates(h).map(gate => gate.payload)).toEqual([{ ...epoch, gate: "model_blocked", blocker: "sign_in", request_id: frame.payload["request_id"] }]);
+  await until(() => h.job()?.status === "auth_pending");
+  expect(h.job()).toMatchObject({ status: "auth_pending", signin_unconfirmed: true });
+  expect(h.backend.store.signInWallsByOrigin ?? {}).toEqual({});
+});
+
+test("a sign_in blocker on a page with no sign-in form that stays as it was is accepted once the re-check window passes", async () => {
+  const h = await harness({ html: loadingViewer, providerHosts: [host] });
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "blocked", blocker: "sign_in" });
+  await h.paused();
+  h.advance(30_000);
+  await h.tick();
+  const result = await h.settle();
+  expect(result.payload["outcome"]).toBe("cancelled");
+  expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+  expect(gates(h).map(gate => gate.payload["blocker"])).toEqual(["sign_in"]);
+  expect(h.job()).toMatchObject({ status: "auth_pending", signin_unconfirmed: true });
+});
+
+test("a packaged adapter neither classifies nor reports while the agent drives its host, and the agent's own failure names no adapter", async () => {
+  const h = await harness({ adapters: [adapter], providerHosts: [host] });
+  const first = await firstDecision(h);
+  const plans = h.counts().plans;
+  // A classification retry and a load event for the agent's tab.
+  await h.classify();
+  await h.tabs.onUpdated.emit(tabID, { status: "complete" }, h.tabs.snapshot(tabID)!);
+  await flush();
+  expect(h.counts().plans).toBe(plans);
+  expect(h.of("provider_outcome")).toHaveLength(0);
+  await h.answer(first, { kind: "blocked", blocker: "other" });
+  await h.settle();
+  await until(() => h.of("provider_outcome").length === 1);
+  const outcome = h.of("provider_outcome")[0]!.payload;
+  expect(outcome).toMatchObject({ outcome: "ui_changed", host });
+  expect(outcome["adapter_id"]).toBeUndefined();
+  expect(outcome["adapter_version"]).toBeUndefined();
+});
+
 test("the encoded request stays under the frame cap for a maximum-size page and a full history", async () => {
   const wide = (n: number) => "\u{1D538}".repeat(n); // 4 UTF-8 bytes each
   const text = Array.from({ length: 130 }, (_, i) => `<p>${i} ${wide(300)}</p>`).join("");
@@ -235,12 +317,13 @@ test("the encoded request stays under the frame cap for a maximum-size page and 
   const h = await harness({ html: `<title>${wide(400)}</title><main><button id="cover" type="button">${wide(300)}</button>${text}${controls}</main>`,
     title: wide(400) });
   // Every click is covered by a control with a long label: a full history of
-  // the longest lines the executor writes.
+  // the longest lines the executor writes. A different control each time:
+  // the same one three times would end the attempt (the repeat bound).
   h.win.document.elementFromPoint = (() => h.win.document.getElementById("cover")) as never;
   let frame = await firstDecision(h);
-  const target = observationOf(frame).controls.find(control => control.role === "link")!.id;
   for (let n = 2; n <= 14; n++) {
-    await h.answer(frame, { kind: "click", control: target });
+    const targets = observationOf(frame).controls.filter(control => control.role === "link" || control.role === "select");
+    await h.answer(frame, { kind: "click", control: targets[n % targets.length]!.id });
     frame = await h.decision(n);
   }
   const observation = observationOf(frame);

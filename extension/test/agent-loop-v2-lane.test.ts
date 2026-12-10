@@ -6,8 +6,10 @@
 // pass.
 import { afterEach, expect, test } from "bun:test";
 import { findByJob } from "../src/state";
-import type { BrowserMessage } from "../src/protocol";
-import { cleanup, controlID, epoch, firstDecision, flush, harness, host, jobID, observationOf, tabID, until, type Harness } from "./agent-loop-v2-harness";
+import { INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE, type BrowserMessage } from "../src/protocol";
+import {
+  cleanup, controlID, epoch, firstDecision, flush, harness, host, jobID, observationOf, tabID, until, v2Features, type Harness,
+} from "./agent-loop-v2-harness";
 
 afterEach(cleanup);
 
@@ -291,4 +293,33 @@ test("lane: a start answered stale for a superseded tuple keeps today's handling
   await h.reply(frame, "provider_drive_epoch_start_result", { ...epoch, outcome: "stale", detail: "drive epoch is stale" });
   await until(() => h.of("provider_outcome").length === 1);
   expect(h.timers.some(timer => timer.ms === LANE_RETRY_MS)).toBe(false);
+});
+
+// --- a sign-in wait with no sign-in form holds nothing (live run 2026-12-11) ---
+
+test("lane: a sign-in wait whose page shows no sign-in form holds no institution, and the institution's queued paper opens", async () => {
+  const resolver = "https://resolver.example.edu";
+  const h = await harness({
+    html: `<title>Viewer</title><header><button type="button">MyAccount</button></header><main><p>Loading...</p></main>`,
+    providerHosts: [host, "resolver.example.edu"], features: [...v2Features, INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE],
+    resolverOrigins: [resolver], job: { requires_auth: true, institution_origin: resolver },
+  });
+  // The paper's sign-in passed without input: the institution's session is live.
+  await h.update(store => ({ ...store, authEvidenceByOrigin: { [resolver]: h.now() } }));
+  const first = await firstDecision(h);
+  // The institution's next paper waits for the one drive slot.
+  await h.inbound("job_offer", { openurl: `${resolver}/openurl?id=2`, provider_hosts: ["resolver.example.edu"], access_mode: "delegated",
+    expires_at: "2030-01-01T00:00:00Z", requires_auth: true }, true, queuedJob);
+  await until(() => findByJob(h.backend.store, queuedJob) !== undefined);
+  expect(findByJob(h.backend.store, queuedJob)?.tab_id).toBe(-1);
+  // The model reports a sign-in on the loading viewer; the page does not change.
+  await h.answer(first, { kind: "blocked", blocker: "sign_in" });
+  await h.paused();
+  h.advance(30_000);
+  await h.tick();
+  await h.settle();
+  await until(() => queuedOpened(h));
+  expect(h.tabs.created.map(tab => tab.url)).toEqual([`${resolver}/openurl?id=2`]);
+  expect(h.job()).toMatchObject({ status: "auth_pending", signin_unconfirmed: true });
+  expect(h.backend.store.signInWallsByOrigin ?? {}).toEqual({});
 });

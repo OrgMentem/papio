@@ -8,7 +8,8 @@ import { AGENT_PDF_MAX_BYTES } from "../src/offscreen-save";
 import { jobDownloadFilename, type ActiveJob, type StoreShape } from "../src/state";
 import type { BrowserMessage } from "../src/protocol";
 import {
-  cleanup, controlID, doi, epoch, firstDecision, flush, gates, harness, host, jobID, observationOf, tabID, until, url, type Harness,
+  cleanup, controlID, doi, epoch, firstDecision, flush, gates, harness, host, jobID, observationOf, tabID, until, url, usernameFirstHTML,
+  type Harness,
 } from "./agent-loop-v2-harness";
 
 afterEach(cleanup);
@@ -65,7 +66,7 @@ test("open on a link to another origin binds the new document; a handle from the
   await h.answer(third, { kind: "click", control: accept });
   await h.tick();
   const fourth = await h.decision(4);
-  expect(history(fourth)).toEqual([opened, `click ${accept} -> nothing changed`]);
+  expect(history(fourth)).toEqual([opened, `click ${accept} -> no page change`]);
   expect(h.pageCalls.filter(call => call.op === "click").map(call => call.id)).toEqual([accept]);
   await end(h, fourth);
   expect(gates(h)).toHaveLength(1);
@@ -120,7 +121,7 @@ test("open on a link that names a new tab: the worker opens it inactive beside i
   const second = await h.decision(2);
   expect(h.tabs.created).toEqual([expect.objectContaining({ url: viewer, active: false, openerTabId: tabID })]);
   expect(h.tabs.navigations).toHaveLength(0);
-  expect(history(second)).toEqual([`open ${link} -> opened a new tab to viewer.example/doc`]);
+  expect(history(second)).toEqual([`open ${link} -> opened viewer.example/doc in a new tab; now viewing it`]);
   expect(observationOf(second).page).toMatchObject({ host: "viewer.example", path: "/doc" });
   const child = h.tabs.list().find(tab => tab.url === viewer)!.id!;
   expect(h.pageCalls.at(-1)?.tab).toBe(child);
@@ -145,11 +146,11 @@ for (const opener of ["the bound tab", "another tab"] as const)
     await h.tick();
     const second = await h.decision(2);
     if (opener === "the bound tab") {
-      expect(history(second)).toEqual([`click ${button} -> opened a new tab to viewer.example/doc`]);
+      expect(history(second)).toEqual([`click ${button} -> opened viewer.example/doc in a new tab; now viewing it`]);
       expect(observationOf(second).page.host).toBe("viewer.example");
       expect(h.pageCalls.at(-1)?.tab).toBe(90);
     } else {
-      expect(history(second)).toEqual([`click ${button} -> nothing changed`]);
+      expect(history(second)).toEqual([`click ${button} -> no page change`]);
       expect(observationOf(second).page.host).toBe(host);
       expect(h.pageCalls.every(call => call.tab === tabID)).toBe(true);
     }
@@ -430,7 +431,7 @@ test("an address written in page text reaches no frame with its query", async ()
 });
 
 test("a sign-in stop records the human wait and frees the drive before it settles the epoch", async () => {
-  const h = await harness({ providerHosts: [host] });
+  const h = await harness({ providerHosts: [host], html: usernameFirstHTML });
   const first = await firstDecision(h);
   await h.answer(first, { kind: "blocked", blocker: "sign_in" });
   const result = await h.request("provider_drive_epoch_result_request");
@@ -492,7 +493,7 @@ for (const when of ["existed before the click", "appears with no agent action pe
       await h.answer(first, { kind: "click", control: button });
       await h.tick();
       const second = await h.decision(2);
-      expect(observationOf(second).history).toEqual([`click ${button} -> nothing changed`]);
+      expect(observationOf(second).history).toEqual([`click ${button} -> no page change`]);
       expect(observationOf(second).page.host).toBe(host);
       await end(h, second);
     } else {
@@ -613,3 +614,100 @@ for (const ending of ["complete", "interrupted"] as const)
     expect(track(h)?.ids.size ?? 0).toBe(0);
     await end(h, second);
   });
+
+// --- live run 2026-12-11: open follows, one child tab, no progress ----------
+
+const media = "https://media.publisher.example/media/doc/abc?sig=SIGNED";
+/** A library platform's document page: its "Download PDF" control is an
+ * anchor that claims the button role and opens the file on a media host in
+ * a new tab. */
+const docview = `<title>Document</title><main><h1>Document</h1>
+<a role="button" title="Download PDF" download="Document.pdf" target="_blank" href="${media}"><span></span></a></main>`;
+
+test("open on a new-tab link to a PDF: the next observation is the child's PDF, and save_pdf there makes the job's one download", async () => {
+  const fetched: string[] = [];
+  const h = await harness({ html: docview, sites: { [media]: '<embed type="application/pdf" src="about:blank">' },
+    fetch: async address => { fetched.push(address); return pdfResponse(pdfBody(4096)); } });
+  // The child shows the file in Chrome's PDF viewer.
+  h.setBeforePage((_request, tab) => {
+    if (tab !== tabID) Object.defineProperty(h.pages.get(tab)!.document, "contentType", { value: "application/pdf", configurable: true });
+  });
+  const first = await firstDecision(h);
+  const link = observationOf(first).controls.find(control => control.label === "Download PDF")!;
+  expect(link).toMatchObject({ role: "link", pdf: true, new_tab: true, href: "media.publisher.example/media/doc/abc" });
+  await h.answer(first, { kind: "open", control: link.id });
+  const second = await h.decision(2);
+  const child = h.tabs.list().find(tab => tab.url === media)!.id!;
+  expect(history(second)).toEqual([`open ${link.id} -> opened media.publisher.example/media/doc/abc in a new tab; now viewing it`]);
+  expect(observationOf(second).page).toMatchObject({ host: "media.publisher.example", path: "/media/doc/abc", content_type: "application/pdf" });
+  expect(h.pageCalls.at(-1)?.tab).toBe(child);
+  await h.answer(second, { kind: "save_pdf" });
+  await until(() => h.downloads.started.length === 1);
+  // The child read its own address, with its own credentials.
+  expect(fetched).toEqual([media]);
+  expect(h.pageCalls.filter(call => call.op === "pdf_begin").map(call => call.tab)).toEqual([child]);
+  expect(track(h)?.ids).toEqual(new Set([901]));
+  expect(h.tabs.created).toHaveLength(1);
+  expect(JSON.stringify(h.frames)).not.toContain("SIGNED");
+});
+
+test("open repeated on the same new-tab link with no change ends the attempt at the third repeat; the one child tab is reused, then closed", async () => {
+  // The address answers with the same document page again, as a media link
+  // without its session does.
+  const h = await harness({ workWindow: true, autoNavigate: false, providerHosts: [host], html: docview, sites: { [media]: docview } });
+  const first = await firstDecision(h);
+  const opened = controlID(first, "Download PDF");
+  await h.answer(first, { kind: "open", control: opened });
+  let frame = await h.decision(2);
+  const child = h.tabs.list().find(tab => tab.url === media)!.id!;
+  const lines = [`open ${opened} -> opened media.publisher.example/media/doc/abc in a new tab; now viewing it`];
+  expect(history(frame)).toEqual(lines);
+  for (let repeat = 1; repeat <= 3; repeat++) {
+    const id = controlID(frame, "Download PDF");
+    await h.answer(frame, { kind: "open", control: id });
+    // From the child the address loads in the child: no second tab.
+    await until(() => h.tabs.navigations.length === repeat);
+    expect(h.tabs.navigations[repeat - 1]).toEqual({ tabID: child, url: media });
+    await h.arrive(child, media);
+    await h.tick();
+    if (repeat === 3) break;
+    frame = await h.decision(repeat + 2);
+    lines.push(`open ${id} -> no page change`);
+    expect(history(frame)).toEqual(lines);
+  }
+  // The third open that left the page as it was ends the attempt; the model
+  // is not asked again.
+  const result = await h.settle();
+  expect(result.payload["outcome"]).toBe("unknown");
+  expect(gates(h).map(gate => gate.payload["gate"])).toEqual(["budget_exhausted"]);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(4);
+  await until(() => h.of("provider_outcome").length === 1);
+  expect(String(h.of("provider_outcome")[0]!.payload["detail"])).toContain("the same action on the same control changed nothing three times");
+  // One child tab in all, closed with the attempt; the job keeps its own tab.
+  expect(h.tabs.created).toHaveLength(1);
+  await until(() => h.tabs.removed.includes(child));
+  expect(h.tabs.list().map(tab => tab.id)).toEqual([tabID]);
+});
+
+test("history says what the last action did: the page loaded again is no page change, new content at the same address is a page change", async () => {
+  const page = `<title>Document</title><main><h1>Document</h1><a href="${url}">PDF</a><p id="status">Preparing</p></main>`;
+  const h = await harness({ autoNavigate: false, html: page, sites: { [url]: page } });
+  const first = await firstDecision(h);
+  const same = controlID(first, "PDF");
+  await h.answer(first, { kind: "open", control: same });
+  await until(() => h.tabs.navigations.length === 1);
+  await h.arrive(tabID, url);
+  await h.tick();
+  const second = await h.decision(2);
+  // A new document that shows the same page is not "page changed".
+  expect(observationOf(second).revision).not.toBe(observationOf(first).revision);
+  expect(history(second)).toEqual([`open ${same} -> no page change`]);
+  await h.answer(second, { kind: "wait" });
+  await h.tick();
+  await h.paused();
+  h.pages.get(tabID)!.document.getElementById("status")!.textContent = "Your file is ready";
+  await h.tick();
+  const third = await h.decision(3);
+  expect(history(third)).toEqual([`open ${same} -> no page change`, "wait -> page changed"]);
+  await end(h, third);
+});

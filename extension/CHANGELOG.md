@@ -17,6 +17,17 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Changed
+- **The agent no longer repeats an action that changes nothing.** History
+  lines now say "no page change" when a page loads again unchanged. The same
+  action on the same control that changes nothing three times ends the
+  attempt. An attempt keeps at most one extra tab and closes the tabs it
+  opened when it ends. A "Download PDF" button built as a link to the file is
+  shown to the agent as a PDF link. An attempt is no longer cut off after two
+  minutes, and its failure is no longer reported as the site adapter's.
+- **A loading page is not a sign-in page.** When the agent reports a sign-in
+  on a page with no sign-in form, the extension waits for the page to change
+  and asks again, at most twice. If the page stays as it is, the paper waits
+  for you, but your institution's next papers start.
 - **A cancelled paper's tab closes in an idle browser.** A tab counted as
   "being viewed" whenever it was the active tab of a focused window, also with
   nobody at the computer, and then stayed open with no paper behind it.

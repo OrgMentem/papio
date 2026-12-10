@@ -247,3 +247,19 @@ func TestPromptOffersOnlyResolvedURLSources(t *testing.T) {
 		t.Fatalf("url sources encoded: %s", raw)
 	}
 }
+
+// Live run 2026-12-11: the model reported blocked:sign_in on a PDF viewer
+// still showing its loading shell under a header account button, and repeated
+// open on one link fourteen times while history said only "page changed".
+func TestInstructionsNameSignInLoadingAndRepeats(t *testing.T) {
+	for _, rule := range []string{
+		"even when its header offers an account or sign-in link; such a link is not a blocker",
+		"blocked:sign_in only when the page demands credentials before it shows any content",
+		"a page that is still loading (a loading message or spinner, little or no content yet) calls for wait, not blocked",
+		"when it says no page change, the same action on the same control will not help",
+	} {
+		if !strings.Contains(Instructions, rule) {
+			t.Errorf("Instructions lack %q", rule)
+		}
+	}
+}

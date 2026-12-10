@@ -333,10 +333,27 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       if (title) return title;
       return clean(element.getAttribute("alt") ?? "", 240);
     };
+    // An anchor the page marks as a file (a download attribute, a PDF type,
+    // a PDF path or a PDF label) is a link whatever widget role it claims:
+    // its address is what open and save_pdf use, and a "Download PDF" button
+    // built as such an anchor was reported as a plain button with no pdf
+    // flag while a same-page tab named "PDF" carried one. An empty or
+    // fragment-only address leaves the claimed role alone.
+    const fileLink = (anchor: Element) => {
+      const raw = (anchor.getAttribute("href") ?? "").trim();
+      const url = raw === "" || raw.startsWith("#") ? undefined : webURL(anchor as HTMLAnchorElement);
+      return url !== undefined && (anchor.hasAttribute("download") || /pdf/i.test(anchor.getAttribute("type") ?? "") ||
+        /(?:\.pdf|\/pdf)$/i.test(url.pathname) ||
+        /\bpdf\b/i.test(`${anchor.getAttribute("aria-label") ?? ""} ${anchor.getAttribute("title") ?? ""} ${(anchor.textContent ?? "").slice(0, 400)}`));
+    };
     const classify = (element: Element, style: CSSStyleDeclaration, parentCursor: string, inControl: boolean): ControlV2Role | undefined => {
       const tag = element.localName;
       const aria = ariaRole(element);
-      if (Object.hasOwn(roleMap, aria)) return roleMap[aria];
+      if (Object.hasOwn(roleMap, aria)) {
+        const claimed = roleMap[aria];
+        return (claimed === "button" || claimed === "menuitem" || claimed === "tab") && (tag === "a" || tag === "area") &&
+          element.hasAttribute("href") && fileLink(element) ? "link" : claimed;
+      }
       if ((tag === "a" || tag === "area") && element.hasAttribute("href")) return "link";
       if (tag === "button") return "button";
       if (tag === "input") {

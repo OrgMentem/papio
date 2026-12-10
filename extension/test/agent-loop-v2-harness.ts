@@ -33,6 +33,11 @@ export const articleHTML = `<title>Example article</title><main><h1>Example arti
 <button type="button">Download PDF</button><a href="/article/one/pdf">PDF</a>
 <select aria-label="Empty"></select><select role="combobox" aria-label="Sort"><option>Newest</option></select></main>`;
 export const adapter: AdapterSpec = { id: "test-adapter", version: "1", hosts: [host], classify: [] };
+/** A sign-in page that asks for the account first: its only form is an email
+ * field and a submit button. No password field shows, so no page gate stops
+ * the attempt before the model, and a sign_in blocker on it is confirmed. */
+export const usernameFirstHTML = `<title>Sign in</title><main><h1>Sign in</h1><form action="/session">
+<input type="email" name="email" aria-label="Email"><button type="submit">Next</button></form></main>`;
 
 const saved = new Map<string, PropertyDescriptor | undefined>();
 const restores: (() => void)[] = [];
@@ -82,6 +87,13 @@ export interface HarnessOptions {
   fetch?: (address: string) => Promise<Response>;
   /** An offscreen document a dead worker left open. */
   offscreenLeftOpen?: boolean;
+  /** The daemon's configured institution origins (hello_ack). */
+  resolverOrigins?: string[];
+  /** The tabs live in papio's work window, so papio may close the tabs it
+   * owns there (SurfaceLifecycle.closeOwnedTab). */
+  workWindow?: boolean;
+  /** More fields on the job under test. */
+  job?: Partial<ActiveJob>;
 }
 
 export async function harness(options: HarnessOptions = {}) {
@@ -122,7 +134,7 @@ export async function harness(options: HarnessOptions = {}) {
   if (options.firefox) Reflect.deleteProperty(downloads, "onDeterminingFilename");
   const backend = { store: emptyStore(), load: async () => backend.store, save: async (store: StoreShape) => { backend.store = store; } };
   const pageCalls: (AgentPageRequest & { tab: number })[] = [];
-  let v1Calls = 0, effects = 0;
+  let v1Calls = 0, effects = 0, plans = 0;
   let beforePage: ((request: AgentPageRequest, tab: number) => Promise<void> | void) | undefined;
   let hangPage: ((request: AgentPageRequest) => boolean) | undefined;
   /** A tab arrives at an address: its document, the commit, the load end. */
@@ -180,6 +192,7 @@ export async function harness(options: HarnessOptions = {}) {
       if (injection.func === agentDOM) { v1Calls++; return [{ result: await agentDOM(injection.args![0] as never) }]; }
       if (injection.func === planGeneric) return [{ result: { evidence: [], candidates: options.genericCandidates ?? [] } }];
       if (injection.func === planExecution) {
+        plans++;
         if (options.plan) return [{ result: options.plan() }];
         const [, spec, expected, policy] = injection.args as Parameters<typeof planExecution>;
         return [{ result: planExecution(win.document as unknown as Document, spec, expected, policy) }];
@@ -213,13 +226,15 @@ export async function harness(options: HarnessOptions = {}) {
   });
   backend.store = options.seed ?? emptyStore();
   await bridge.start();
-  await inbound("hello_ack", { daemon_version: MIN_DAEMON_VERSION, role: "holder", browser_holder_generation: 1, features: options.features ?? v2Features }, false);
+  await inbound("hello_ack", { daemon_version: MIN_DAEMON_VERSION, role: "holder", browser_holder_generation: 1, features: options.features ?? v2Features,
+    ...(options.resolverOrigins === undefined ? {} : { resolver_origins: options.resolverOrigins }) }, false);
   const update = (reducer: (store: StoreShape) => StoreShape): Promise<void> => Reflect.get(bridge, "update").call(bridge, reducer);
   const job: ActiveJob = { job_id: jobID, tab_id: tabID, offered_at: now - 20_000, expires_at: now + 3600_000,
     status: "accepted", provider_hosts: options.providerHosts ?? [], access_mode: "delegated",
     expected: { doi, title: options.title ?? "Example article" }, generic_drive_epoch: localEpoch,
-    unknown_count: 1, last_unknown_ms: now - 10_000 };
-  await update(store => ({ ...store, ...(options.seed ?? {}), activeJobs: options.seed?.activeJobs ?? [job] }));
+    unknown_count: 1, last_unknown_ms: now - 10_000, ...options.job };
+  await update(store => ({ ...store, ...(options.seed ?? {}), activeJobs: options.seed?.activeJobs ?? [job],
+    ...(options.workWindow ? { workWindowID: 1 } : {}) }));
   Reflect.get(bridge, "handoffDrives").set(jobID, { tabID, token: {} });
   const of = (type: BrowserMessage["type"]) => frames.filter(frame => frame.type === type);
   const reply = (request: BrowserMessage, type: BrowserMessage["type"], payload: Record<string, unknown>) =>
@@ -284,7 +299,10 @@ export async function harness(options: HarnessOptions = {}) {
     now: () => now,
     job: () => backend.store.activeJobs.find(entry => entry.job_id === jobID),
     drives: () => Reflect.get(bridge, "handoffDrives") as Map<string, unknown>,
-    counts: () => ({ v1Calls, effects }),
+    counts: () => ({ v1Calls, effects, plans }),
+    /** The loop waits on its one-second timer again: the page call it made
+     * after the last tick has finished. */
+    paused: () => until(() => timers.some(timer => timer.ms === 1000)),
     setBeforePage: (fn: (request: AgentPageRequest, tab: number) => Promise<void> | void) => { beforePage = fn; },
     setHangPage: (fn: (request: AgentPageRequest) => boolean) => { hangPage = fn; },
   };
