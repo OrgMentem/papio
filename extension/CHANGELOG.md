@@ -17,6 +17,9 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Changed
+- **A cancelled paper's tab closes in an idle browser.** A tab counted as
+  "being viewed" whenever it was the active tab of a focused window, also with
+  nobody at the computer, and then stayed open with no paper behind it.
 - **The agent sees the controls that matter on a long page.** The page view
   now keeps form fields, dialog and banner buttons, PDF links and controls
   that speak of access, download or sign-in ahead of site navigation, and
@@ -105,11 +108,13 @@ for the full pre-split extension history.
   sign-in creates no tab while the browser is idle or locked, or every window
   is minimized. It waits, durably across worker restarts, and opens when you
   become active or a window gains focus (or when you open it yourself).
-  A paper whose institution session is known to be live (a sign-in landing or
-  a keep-alive check in the last 30 minutes) is the exception: it needs no
-  sign-in page, so it opens while you are away. If the session had lapsed, the
-  one tab waits at the sign-in page and no other paper for that institution
-  opens until you are back.
+  A paper whose institution has fresh evidence of a live session (a sign-in
+  landing or a keep-alive check in the last 30 minutes) opens while you are
+  away, because it should meet no sign-in page. If it meets one anyway, that
+  one tab waits for you, and no other paper of that institution opens a tab
+  until the sign-in is resolved; the library-site check alone does not open
+  another. A sign-in that ends on the identity provider's error page is tried
+  once more in the same tab.
 - **A tab you close stays closed, and the paper stays open.** After you close a
   sign-in tab, *papio* reports it and does not open another until you ask
   (`papio actions open`, the popup). It no longer reports the close as a

@@ -215,7 +215,7 @@ Add trusted input only when a measured failure class needs it.
 Agent reach implementation record (2026-12-10): the amendment above is built as
 "agent actions v2". The spec is `dev/plans/agent-actions-v2/spec.md`; its "As
 built" section lists each place the build differs from its text. Live result:
-see `dev/live-cohort.md`, section 'Agent actions v2: first live run'.
+see `dev/live-cohort.md`, section 'Agent actions v2: first live runs'.
 
 What was built:
 

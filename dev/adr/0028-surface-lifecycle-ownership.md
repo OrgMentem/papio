@@ -309,15 +309,24 @@ Consequences, by owner:
    while the browser is idle or has no non-minimized window. It stays pending,
    durably, and opens on the transition back to active or on an explicit open.
    *Amended 2026-12-11:* the gate guards against a sign-in page that goes
-   stale with nobody there, so it does not apply to a requires-auth job whose
-   institution origin has release-grade evidence of a live session (a tracked
-   institutional landing or a decisive keep-alive probe on that configured
-   resolver origin, less than 30 minutes old and not revoked). Such a job
-   opens subject to every other gate. A drive that meets a sign-in page
-   anyway drops that evidence, so the one tab waits and no other job for that
-   institution opens without the operator. Measured cost of the unamended
-   rule: `dev/live-cohort.md`, "Agent actions v2: first live run" (six of
-   nine papers waited 30 minutes for a person with the session live).
+   stale with nobody there. It does not apply to a requires-auth job whose
+   institution origin has release-grade evidence (a tracked institutional
+   landing, or a decisive keep-alive probe of that configured resolver origin,
+   less than 30 minutes old), unless a job of that institution has met a
+   sign-in page since the institution's last tracked entitled landing (a wall,
+   kept at most 24 hours): a keep-alive probe of the library site does not
+   prove that the publisher route through the redirector passes without a
+   sign-in page. While any job of an institution has an unresolved sign-in (a
+   tab waiting at a sign-in page, or a route papio opened that has not yet
+   settled on a page that is not one), no other requires-auth job of that
+   institution gets a tab by any autonomous path; only the operator's explicit
+   open of that job adds one. A waiting tab that made progress and then
+   settles on an identity-provider page with nothing to do (a stale-request
+   or error page) is re-issued once in the same tab. Measured: the unamended
+   rule kept six of nine papers queued for 30 minutes with nobody present;
+   the first form of this amendment, which trusted library-site evidence and
+   had no per-institution latch, opened four sign-in tabs for one institution
+   (`dev/live-cohort.md`, "Agent actions v2: first live runs").
 3. **Staleness is handled on return, in place.** If the operator returns after
    a long absence (default 15 minutes, a documented constant) and the tab is
    still on an authentication host with no navigation since the absence began,
@@ -331,6 +340,9 @@ Consequences, by owner:
    a tombstone for a later pass. A close that must wait for the operator to
    look away is the wrong close: it fires at the moment the operator steps away
    to finish a sign-in. A close now executes immediately or does not happen.
+   *Amended 2026-12-11:* viewing needs an operator present. An active tab in
+   a focused window of an idle or locked browser is not being viewed, and its
+   close executes.
    This withdraws the deferral for every surface; the content-closing rule of
    2026-09-23 otherwise stands, and its guards remain pinned or moved-out
    cession.
