@@ -87,49 +87,57 @@ func TestBoundObservationFitsAndStaysValid(t *testing.T) {
 	t.Logf("maximum valid observation: %d bytes; bounded: %d bytes, %d controls, %d text lines", original, size, len(bounded.Controls), len(bounded.Text))
 }
 
-// Options go first, then controls from the end that are not PDF links, then
-// text lines from the end, then PDF links from the end; each step stops as
-// soon as the observation fits.
+// The trim order, always from the end: options (each select keeps one),
+// disabled controls that are not PDF links, text lines down to the first 40,
+// enabled controls that are not PDF links, the remaining text lines, then PDF
+// links. A budget equal to the size after a stage yields exactly that stage.
 func TestBoundObservationTrimOrder(t *testing.T) {
 	o := maxObservation()
-	full := encodedSize(o)
-	optionsOnly := o
-	optionsOnly.Controls = slices.Clone(o.Controls)
-	for i := range optionsOnly.Controls {
-		if optionsOnly.Controls[i].Options != nil {
-			optionsOnly.Controls[i].Options = optionsOnly.Controls[i].Options[:1]
+	isPDF := func(c ControlV2) bool { return c.PDF != nil && *c.PDF }
+	for i := range o.Controls {
+		if i%3 == 0 && !isPDF(o.Controls[i]) {
+			o.Controls[i].Disabled = true
 		}
 	}
-	allOptions := encodedSize(optionsOnly)
-
-	// A budget just below the full size drops options from the last select only.
-	b := boundObservation(o, full-1)
-	if len(b.Controls) != MaxControlsV2 || len(b.Text) != MaxTextLines || len(b.Controls[MaxControlsV2-2].Options) != MaxOptions-1 || len(b.Controls[0].Options) != MaxOptions {
-		t.Fatal("a small overrun trimmed more than the last option")
+	keep := func(prev ObservationV2, drop func(ControlV2) bool) ObservationV2 {
+		next := prev
+		next.Controls = slices.DeleteFunc(slices.Clone(prev.Controls), drop)
+		return next
 	}
-	// Once every select is down to one option, non-PDF controls go from the end.
-	b = boundObservation(o, allOptions-1)
-	if len(b.Text) != MaxTextLines || len(b.Controls) != MaxControlsV2-1 || b.Controls[len(b.Controls)-1].ID != o.Controls[MaxControlsV2-1].ID {
-		t.Fatalf("controls=%d text=%d", len(b.Controls), len(b.Text))
-	}
-	// With every non-PDF control gone, text lines go from the end; PDF links stay.
-	noControls := optionsOnly
-	noControls.Controls = slices.DeleteFunc(slices.Clone(optionsOnly.Controls), func(c ControlV2) bool { return c.PDF == nil })
-	b = boundObservation(o, encodedSize(noControls)-1)
-	if len(b.Controls) != MaxControlsV2/10 || len(b.Text) != MaxTextLines-1 {
-		t.Fatalf("controls=%d text=%d", len(b.Controls), len(b.Text))
-	}
-	for _, c := range b.Controls {
-		if c.PDF == nil || !*c.PDF {
-			t.Fatal("a non-PDF control outlived the text")
+	options := o
+	options.Controls = slices.Clone(o.Controls)
+	for i := range options.Controls {
+		if options.Controls[i].Options != nil {
+			options.Controls[i].Options = options.Controls[i].Options[:1]
 		}
 	}
-	// Last, PDF links go from the end.
-	noText := noControls
+	disabled := keep(options, func(c ControlV2) bool { return c.Disabled && !isPDF(c) })
+	text40 := disabled
+	text40.Text = disabled.Text[:40]
+	enabled := keep(text40, func(c ControlV2) bool { return !isPDF(c) })
+	noText := enabled
 	noText.Text = []string{}
-	b = boundObservation(o, encodedSize(noText)-1)
-	if len(b.Text) != 0 || len(b.Controls) != MaxControlsV2/10-1 || b.Controls[0].ID != noControls.Controls[0].ID {
-		t.Fatalf("controls=%d text=%d", len(b.Controls), len(b.Text))
+	none := noText
+	none.Controls = []ControlV2{}
+	for _, stage := range []struct {
+		name string
+		want ObservationV2
+	}{{"options", options}, {"disabled controls", disabled}, {"text to 40 lines", text40}, {"enabled controls", enabled}, {"remaining text", noText}, {"pdf links", none}} {
+		got := boundObservation(o, encodedSize(stage.want))
+		if !reflect.DeepEqual(got, stage.want) {
+			t.Fatalf("%s: got %d controls, %d text lines; want %d, %d", stage.name, len(got.Controls), len(got.Text), len(stage.want.Controls), len(stage.want.Text))
+		}
+		for _, key := range NewPrompt(got).Actions {
+			a, _ := ParseActionKey(key)
+			if a.Control != "" && !slices.ContainsFunc(got.Controls, func(c ControlV2) bool { return c.ID == a.Control }) {
+				t.Fatalf("%s: offered %s for a control not sent", stage.name, key)
+			}
+		}
+	}
+	// One byte less than the options stage drops one disabled control, the last.
+	got := boundObservation(o, encodedSize(options)-1)
+	if len(got.Controls) != len(options.Controls)-1 || len(got.Text) != MaxTextLines {
+		t.Fatalf("controls=%d text=%d", len(got.Controls), len(got.Text))
 	}
 	if small := observationV2(); !reflect.DeepEqual(BoundObservation(small), small) {
 		t.Fatal("an observation within the budget was changed")

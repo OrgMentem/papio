@@ -1090,8 +1090,10 @@ func (a *Agent) validate() error {
 		value, lo, hi int
 	}{
 		{"agent.max_decisions", a.MaxDecisions, 1, 500},
-		{"agent.attempt_seconds", a.AttemptSeconds, 30, 3600},
-		{"agent.request_seconds", a.RequestSeconds, 5, 120},
+		// The extension ends an attempt after 600 s and discards a decision
+		// request after 45 s; a longer ceiling here would never be honored.
+		{"agent.attempt_seconds", a.AttemptSeconds, 30, 600},
+		{"agent.request_seconds", a.RequestSeconds, 5, 40},
 	} {
 		if limit.value != 0 && (limit.value < limit.lo || limit.value > limit.hi) {
 			return fmt.Errorf("%s must be in %d..%d", limit.name, limit.lo, limit.hi)

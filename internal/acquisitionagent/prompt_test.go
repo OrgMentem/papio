@@ -3,6 +3,7 @@
 package acquisitionagent
 
 import (
+	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
@@ -73,6 +74,12 @@ func TestPromptOffersExactlyTheValidActions(t *testing.T) {
 		"full":       observationV2(),
 		"no sources": func() ObservationV2 { o := observationV2(); o.TextSources = []string{}; return o }(),
 		"one source": func() ObservationV2 { o := observationV2(); o.TextSources = []string{TextSourceTitle}; return o }(),
+		"url sources": func() ObservationV2 {
+			o := observationV2()
+			o.URLSources = []string{URLSourceDOI, URLSourceRoute}
+			return o
+		}(),
+		"doi only": func() ObservationV2 { o := observationV2(); o.URLSources = []string{URLSourceDOI}; return o }(),
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := NewPrompt(o)
@@ -106,6 +113,7 @@ func TestPromptOffersExactlyTheValidActions(t *testing.T) {
 
 func TestPromptOrderPutsFixedKeysThenPDFLinks(t *testing.T) {
 	o := observationV2()
+	o.URLSources = []string{URLSourceDOI, URLSourceRoute}
 	o.Controls = []ControlV2{
 		{ID: "first", Role: "button"},
 		{ID: "later_pdf", Role: "link", PDF: new(true)},
@@ -199,5 +207,43 @@ func TestParseAnswer(t *testing.T) {
 	v1 := NewPrompt(observation().V2())
 	if _, err := v1.ParseAnswer([]byte(`{"action":"goto","url":"https://other.example/"}`)); err == nil {
 		t.Error("a v1 prompt accepted a goto address")
+	}
+}
+
+// A goto url_source is offered, and accepted, only when the daemon resolved
+// it for this job.
+func TestPromptOffersOnlyResolvedURLSources(t *testing.T) {
+	o := observationV2()
+	for sources, want := range map[string][]string{"": nil, "doi": {"goto:doi"}, "doi route": {"goto:doi", "goto:route"}, "route": {"goto:route"}} {
+		o.URLSources = strings.Fields(sources)
+		var got []string
+		for _, key := range NewPrompt(o).Actions {
+			if strings.HasPrefix(key, "goto:") {
+				got = append(got, key)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("url sources %q offered %v", sources, got)
+		}
+		for _, source := range []string{URLSourceDOI, URLSourceRoute} {
+			err := ValidateDecisionV2(o, DecisionV2{Action: BackendAction{Kind: ActionGoto, URLSource: source}})
+			if (err == nil) != slices.Contains(o.URLSources, source) {
+				t.Fatalf("url sources %q: goto:%s validation %v", sources, source, err)
+			}
+		}
+	}
+	o.URLSources = []string{URLSourceDOI, URLSourceDOI}
+	if o.Validate() == nil {
+		t.Fatal("accepted a duplicate url source")
+	}
+	o.URLSources = []string{"url"}
+	if o.Validate() == nil {
+		t.Fatal("accepted an unknown url source")
+	}
+	// The field is the daemon's: it never appears in an encoded observation.
+	o.URLSources = []string{URLSourceDOI}
+	raw, _ := json.Marshal(o)
+	if strings.Contains(string(raw), "url_sources") || strings.Contains(string(raw), "URLSources") {
+		t.Fatalf("url sources encoded: %s", raw)
 	}
 }

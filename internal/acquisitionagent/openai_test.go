@@ -40,7 +40,6 @@ type openAIRequestBody struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
 	} `json:"messages"`
-	Temperature    *float64          `json:"temperature"`
 	ResponseFormat map[string]string `json:"response_format"`
 }
 
@@ -69,7 +68,8 @@ func TestOpenAIRequestShapeAndAuth(t *testing.T) {
 		if err := decoder.Decode(&body); err != nil {
 			t.Fatal(err)
 		}
-		if body.Model != "model-a" || body.Temperature == nil || *body.Temperature != 0 || body.ResponseFormat["type"] != "json_object" || len(body.ResponseFormat) != 1 {
+		// No sampling parameter: some models reject any temperature.
+		if body.Model != "model-a" || body.ResponseFormat["type"] != "json_object" || len(body.ResponseFormat) != 1 {
 			t.Fatalf("request settings: %s", raw)
 		}
 		if len(body.Messages) != 2 || body.Messages[0].Role != "system" || body.Messages[1].Role != "user" {

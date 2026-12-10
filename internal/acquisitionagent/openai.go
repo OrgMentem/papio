@@ -133,7 +133,6 @@ func (b *OpenAI) Decide(ctx context.Context, o ObservationV2) (DecisionV2, error
 	body, err := json.Marshal(struct {
 		Model          string            `json:"model"`
 		Messages       []chatMessage     `json:"messages"`
-		Temperature    int               `json:"temperature"`
 		ResponseFormat map[string]string `json:"response_format"`
 	}{
 		Model: b.model,

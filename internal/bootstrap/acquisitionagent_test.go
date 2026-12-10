@@ -69,7 +69,7 @@ func (r *recordingInstaller) SetAgentLimits(maxDecisions int, attempt, request t
 
 func TestInstallAcquisitionAgentConstructsTheConfiguredBackend(t *testing.T) {
 	limits := func(agent *config.Agent) *config.Agent {
-		agent.MaxDecisions, agent.AttemptSeconds, agent.RequestSeconds = 12, 300, 90
+		agent.MaxDecisions, agent.AttemptSeconds, agent.RequestSeconds = 12, 300, 35
 		return agent
 	}
 	for _, tc := range []struct {
@@ -114,7 +114,7 @@ func TestInstallAcquisitionAgentConstructsTheConfiguredBackend(t *testing.T) {
 	cfg := config.Default()
 	cfg.Agent = limits(&config.Agent{Backend: "command", Command: []string{"/bin/true"}})
 	installAcquisitionAgent(&target, cfg, "", io.Discard)
-	if target.maxDecisions != 12 || target.attempt != 5*time.Minute || target.request != 90*time.Second {
+	if target.maxDecisions != 12 || target.attempt != 5*time.Minute || target.request != 35*time.Second {
 		t.Fatalf("configured ceilings not installed: %d %s %s", target.maxDecisions, target.attempt, target.request)
 	}
 }

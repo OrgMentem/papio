@@ -338,12 +338,13 @@ func TestAgentDisclosureNamesWhatIsSentAndWhatIsNot(t *testing.T) {
 			}
 			text := f.diagnostic.String()
 			for _, phrase := range []string{"DOI and title", "host, path and title", "120 lines of visible page text", "control labels with link host and path", "action history",
-				"Query strings, fragments, cookies, typed values, password and card fields, and PDF bytes are never sent"} {
+				"Query strings, fragments, cookies, password and card fields, and PDF bytes are never sent",
+				"names only the source of a typed value", "is sent as page text"} {
 				if !strings.Contains(text, phrase) {
 					t.Fatalf("disclosure lacks %q: %s", phrase, text)
 				}
 			}
-			if strings.Contains(text, "bounded titles") {
+			if strings.Contains(text, "bounded titles") || strings.Contains(text, "typed values,") {
 				t.Fatal("old disclosure printed")
 			}
 		})

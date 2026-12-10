@@ -162,6 +162,7 @@ func TestBackendConformance(t *testing.T) {
 		},
 		History:     []string{},
 		TextSources: []string{acquisitionagent.TextSourceInstitution, acquisitionagent.TextSourceDOI},
+		URLSources:  []string{acquisitionagent.URLSourceDOI, acquisitionagent.URLSourceRoute},
 	}
 	one := 1
 	type action = acquisitionagent.BackendAction

@@ -32,7 +32,7 @@ column lists anything else sent.
 
 | Service | Data sent besides the lookup | Used for | Default |
 | --- | --- | --- | --- |
-| The configured agent backend: `api.typesafe.ai`, the `[agent] base_url` endpoint, or the local `[agent] command` | your key for that backend (none for a command); for each decision, the work's DOI and title, the page's host, path and title, up to 120 lines of visible page text, control labels and states with link host and path, and the attempt's action history. Never query strings, fragments, cookies, typed values, password or card fields, or PDF bytes | Optional agent acquisition decisions | Off — requires explicit `papio config agent set` enrollment or `PAPIO_TYPESAFE_API_KEY` in the daemon environment |
+| The configured agent backend: `api.typesafe.ai`, the `[agent] base_url` endpoint, or the local `[agent] command` | your key for that backend (none for a command); for each decision, the work's DOI and title, the page's host, path and title, up to 120 lines of visible page text, control labels and states with link host and path, and the attempt's action history. Never query strings, fragments, cookies, password or card fields, or PDF bytes. A typed value (institution name, DOI or title) is sent only where the page shows it back as text | Optional agent acquisition decisions | Off — requires explicit `papio config agent set` enrollment or `PAPIO_TYPESAFE_API_KEY` in the daemon environment |
 | `api.unpaywall.org` | your `email` (required by their terms) | Resolving a DOI | **On** |
 | `api.crossref.org` | your `email`, if set | Adding metadata to a title-only request; checking a DOI's registered version relations when other candidates are exhausted | **On** |
 | `api.labs.crossref.org` | your `email`, if configured | Daily retraction checks for papers *papio* acquired (and your wider library when `retraction.scope = "library"`) | **On** |
@@ -180,10 +180,14 @@ backend (TypeSafe, the OpenAI-compatible endpoint at `base_url`, or the local
 - up to 12 history lines that describe the attempt's earlier actions.
 
 The observation never contains query strings, URL fragments, cookies or
-browser storage, the values typed into fields, password or card fields, content
-inside a challenge frame, or PDF bytes. A key-bearing backend also receives your
-key for it; the `command` backend receives no key and no `PAPIO_` environment
-variable. Page text and labels are page-derived; *papio* does not detect every
+browser storage, password or card fields, content inside a challenge frame, or
+PDF bytes. To fill in a field, the model names only the source of the value
+(the institution name, the work's DOI or its title) and *papio* types the text.
+A page that shows that value back, such as an institution's name in its search
+results, shows it as page text, and that text is sent. A key-bearing backend
+also receives your key for it. The `command` backend receives no key and none
+of *papio*'s credential variables, but it inherits your other environment
+variables. Page text and labels are page-derived; *papio* does not detect every
 possible personal text in them.
 
 Saved integration credentials use macOS Keychain, Windows Credential Manager

@@ -202,6 +202,7 @@ func TestTypeSafeModelOverrideAndTimeout(t *testing.T) {
 // link's actions kept although it is the last control.
 func TestTypeSafePrunesChoicesDeterministically(t *testing.T) {
 	o := observationV2()
+	o.URLSources = []string{URLSourceDOI, URLSourceRoute}
 	o.Controls = nil
 	for i := range MaxControlsV2 - 1 {
 		options := make([]string, MaxOptions)
