@@ -5235,10 +5235,10 @@ export class Bridge {
 
   /** A sign-in page for this job stands in `pageTabID`: its own surface, or a
    * child tab the article agent opened. The one sequence every path takes:
-   * `auth_pending` once, the attempt charged, the tab brought forward, and the
-   * drive slot yielded, because the wait is a person's. The job's binding
-   * stays with its own surface; the wait, its renewal and its end read the
-   * page tab. */
+   * `auth_pending` once, the attempt charged, the tab brought forward, the
+   * institution's session evidence dropped, and the drive slot yielded,
+   * because the wait is a person's. The job's binding stays with its own
+   * surface; the wait, its renewal and its end read the page tab. */
   private async enterSignInWait(jobID: string, pageTabID: number): Promise<void> {
     const job = findByJob(this.store, jobID);
     if (job === undefined) return;
@@ -5252,6 +5252,12 @@ export class Bridge {
       await this.noteAuthAttempt(jobID, job.tab_id);
       await this.surfaceWorkTab(pageTabID);
     }
+    // A sign-in page proves the institution's session is not live, whatever
+    // evidence said so: drop it before the slot is yielded, so no sibling for
+    // that institution opens without the operator (sessionLiveWaivesPresence)
+    // or on the strength of that evidence.
+    const origin = this.jobInstitutionOrigin(job);
+    if (origin !== undefined) await this.revokeAuthEvidence(origin);
     await this.yieldDriveForSignIn(jobID);
   }
 
@@ -6575,9 +6581,13 @@ export class Bridge {
           );
           continue;
         }
-        if ((await this.signIn.presenceGate(request.jobID)) !== "open") {
+        if (
+          !this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job)) &&
+          (await this.signIn.presenceGate(request.jobID)) !== "open"
+        ) {
           // ADR-0028 amendment 2026-10-14 item 2: a sign-in surface is not
-          // created while the operator is away. The entry keeps its place in
+          // created while the operator is away, unless the institution's
+          // session is known to be live. The entry keeps its place in
           // line (behind whatever else is waiting, so an OA paper is not
           // stalled by it) and is held durably; the return wakes this drain.
           await this.signIn.holdOffer(request.jobID);
@@ -11056,17 +11066,21 @@ export class Bridge {
     // Opening is presence-gated. A daemon offer for a sign-in that arrives
     // while the operator is away (browser idle or locked, or every window
     // minimized) creates no tab: the job waits, durably, and the next active
-    // transition runs it. A surface the operator closed stays closed until
-    // they open it by name. Nothing here is a clock.
+    // transition runs it, unless the institution's session is known to be
+    // live (sessionLiveWaivesPresence). A surface the operator closed stays
+    // closed until they open it by name. Nothing here is a clock.
     const gated = this.materializationCorrelation(jobID);
-    if (
-      gated !== undefined &&
-      gated.tab_id < 0 &&
-      findByJob(this.store, jobID)?.requires_auth !== false &&
-      (await this.signIn.offerGate(jobID)) !== "open"
-    ) {
-      await this.signIn.holdOffer(jobID);
-      return;
+    const gatedJob = findByJob(this.store, jobID);
+    if (gated !== undefined && gated.tab_id < 0 && gatedJob?.requires_auth !== false) {
+      const gate = await this.signIn.offerGate(jobID);
+      if (
+        gate === "closed" ||
+        (gate === "presence" &&
+          !(gatedJob !== undefined && this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(gatedJob))))
+      ) {
+        await this.signIn.holdOffer(jobID);
+        return;
+      }
     }
     if (this.materializationRuns.has(jobID)) {
       this.materializationReruns.add(jobID);
@@ -16047,11 +16061,26 @@ export class Bridge {
     await this.drainQueuedHandoffs(undefined, fallbackJobID, forceProvider);
   }
 
+  /** The one rule for opening a requires-auth job while the operator is away
+   * (ADR-0028 amendment 2026-10-14, item 2). Presence guards against a
+   * sign-in page that opens with nobody there and goes stale. A job whose
+   * institution origin has release-grade evidence of a live session
+   * (hasHandoffReleaseEvidence: a tracked institutional landing or a decisive
+   * keep-alive probe on that configured resolver origin, within
+   * AUTH_EVIDENCE_TTL_MS, not since revoked) expects no sign-in page, so it
+   * opens without presence. Every other gate (containment, drive slot, effect
+   * governor, cooldowns, leases, the daemon's claim) still applies where this
+   * is consulted. A drive that meets a sign-in page anyway drops the evidence
+   * (enterSignInWait), so no sibling follows it. */
+  private sessionLiveWaivesPresence(origin: string | undefined): boolean {
+    return this.hasHandoffReleaseEvidence(origin, true);
+  }
+
   /** Whether an autonomous sign-in surface may open now: the containment gate
    * and an operator who is there, read the way offerGate reads presence. When
    * only the operator is missing, every queued sign-in this scope could have
-   * released is held durably so the transition back to active wakes it
-   * (ADR-0028 amendment 2026-10-14, item 2). */
+   * released without a live session is held durably so the transition back
+   * to active wakes it (ADR-0028 amendment 2026-10-14, item 2). */
   private async signInMayOpenNow(
     inScope: (job: ActiveJob) => boolean,
   ): Promise<boolean> {
@@ -16061,6 +16090,7 @@ export class Bridge {
         job.status === "queued" &&
         job.requires_auth === true &&
         job.engagement_required !== true &&
+        !this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job)) &&
         inScope(job),
     );
     if (waiting.length === 0) return true;
@@ -16194,10 +16224,12 @@ export class Bridge {
           if (
             candidate.requires_auth === true &&
             !forceProvider &&
+            !this.sessionLiveWaivesPresence(jobOrigin(candidate)) &&
             (await this.signIn.presenceGate(jobID)) !== "open"
           ) {
             // ADR-0028 amendment 2026-10-14 item 2: no sign-in tab while the
-            // operator is away. The job stays queued and is held durably;
+            // operator is away, unless the institution's session is known to
+            // be live. The job stays queued and is held durably;
             // the return wakes a drain, and the periodic expiry sweep forces
             // it again. Nothing here parks it for engagement: the operator
             // did not decline anything.
@@ -16231,7 +16263,10 @@ export class Bridge {
               job.status === "queued" &&
               job.engagement_required !== true &&
               (forceProvider || !this.controlWithholds(job)) &&
-              (job.requires_auth !== true || authMayOpen) &&
+              (job.requires_auth !== true ||
+                authMayOpen ||
+                (this.institutionalAuthGateOpen() &&
+                  this.sessionLiveWaivesPresence(jobOrigin(job)))) &&
               this.hasHandoffReleaseEvidence(
                 jobOrigin(job),
                 job.requires_auth,
@@ -17983,10 +18018,12 @@ export class Bridge {
           }
           if (
             requiresAuth === true &&
+            !this.sessionLiveWaivesPresence(offerOrigin) &&
             (await this.signIn.presenceGate(jobID)) !== "open"
           ) {
-            // ADR-0028 amendment 2026-10-14 item 2: the recreated sign-in tab
-            // waits for the operator, queued with its URL and held durably.
+            // ADR-0028 amendment 2026-10-14 item 2: without a live session
+            // the recreated sign-in tab waits for the operator, queued with
+            // its URL and held durably.
             await this.upsertJobWithOffer(
               {
                 ...existing,
@@ -18250,12 +18287,14 @@ export class Bridge {
 
     // ADR-0028 amendment 2026-10-14, item 2: opening is presence-gated. A
     // requires-auth offer that arrives while the operator is away (browser
-    // idle or locked, every window minimized) creates no tab, evidence or not.
+    // idle or locked, every window minimized) creates no tab unless its
+    // institution's session is known to be live (sessionLiveWaivesPresence).
     // It waits queued, with its URL, held durably: the transition back to
     // active (or a focused window) wakes the drain, and the operator's own
     // open lifts the hold. Nothing parks it for engagement; nobody declined.
     const holdForOperator =
       requiresAuth === true &&
+      !this.sessionLiveWaivesPresence(offerOrigin) &&
       (await this.signIn.presenceGate(jobID)) !== "open";
     const governorQueued =
       !providerParked &&
