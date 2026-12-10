@@ -173,7 +173,8 @@ backend (TypeSafe, the OpenAI-compatible endpoint at `base_url`, or the local
 `command` on its standard input) one observation of the page. It contains:
 
 - the work's DOI and title;
-- the page's host, path and title, its content type and HTTP status;
+- the page's host, path and title, and its content type (an HTTP status
+  field is also present, but the extension always sends `0`, meaning unknown);
 - up to 120 lines of visible page text, each at most 240 characters;
 - up to 120 controls: their labels, roles and states, the option labels of a
   list, and a link's host and path;

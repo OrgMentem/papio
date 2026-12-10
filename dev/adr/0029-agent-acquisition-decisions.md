@@ -323,8 +323,10 @@ What was built:
   exit (a refusal, `ui_changed`, `cancelled`, `rate_limited`, a closed tab)
   releases the entry at once; the two-minute cold-slot wait is gone. An entry
   whose surface still holds an institutional effect stays held until the effect
-  settles. Offers always carry `requires_auth`, and a bind that needs no
-  sign-in skips arbitration.
+  settles, and an entry whose holder a restart fenced waits for the browser's
+  surface reconcile, at most two minutes. Offers always carry `requires_auth`
+  (true for document-delivery retrievals), and a bind that needs no sign-in
+  skips arbitration.
 
 Decided differently from the amendment's text, and why:
 
@@ -369,14 +371,24 @@ search results); that text is sent. This is stated in `docs/privacy.md`.
 
 What the one review round changed (each slice was reviewed once, before merge):
 
-- **Daemon decisions.** A model-supplied `goto` to a private or loopback host is
-  refused; `goto` sources are offered only when they resolve; the 64 KiB bound
-  keeps enabled controls before it trims text past 40 lines; the `openai`
-  request sends no `temperature`; the ceiling ranges match the extension's
-  waits. Not changed: the `command` backend still inherits environment
-  variables other than `PAPIO_*` (disclosed in `docs/privacy.md`), its detached
-  descendants are not contained, and the `title` text source is the job's
-  title, which a page acquisition can supply.
+- **Daemon decisions.** Accepted and fixed: a model-supplied `goto` to a private
+  or loopback host is refused (`private_address`); `goto` sources are offered
+  only when they resolve; the 64 KiB bound keeps enabled controls before it
+  trims text past 40 lines; the `openai` request sends no `temperature`;
+  `request_seconds` is limited to 5 to 40 and `attempt_seconds` to 30 to 600,
+  inside the extension's waits. Decided, not changed:
+  - The `command` backend keeps the user's other environment variables. The
+    command is the user's own program and may need its own variables, such as
+    a model CLI's key; only *papio*'s credential variables (`PAPIO_*`) are
+    removed (`internal/acquisitionagent/command.go:childEnvironment`). This is
+    disclosed in `docs/privacy.md`.
+  - Detached descendants of the command are not contained, for the same
+    reason (it is the user's program), and because no harm was named that is
+    worth the mechanism. The command's own process group is still ended at the
+    deadline.
+  - `title` stays a typed-text source. It names the work the person asked for,
+    and a wrong file that a search for it finds is stopped by the PDF identity
+    check.
 - **Extension loop.** Every page call has a deadline; a worker restart settles
   its exact drive epoch; a click download without a tab is bound to its source
   document by referrer and time; two receipts for one click settle the epoch
@@ -391,14 +403,31 @@ What the one review round changed (each slice was reviewed once, before merge):
   delivered it in the witness's attempt; a fallback opens a fresh action; a
   library-first job's `wrong_work` or terminal `ui_changed` also takes its one
   publisher fallback.
-- **Claim release.** The review asked for a periodic, binding-fenced
-  `wall_observed` while a tab stays on a real sign-in page; that renewal belongs
-  to the extension sign-in lane, which is required to send it every five minutes
-  from the keep-alive alarm. The review's other findings on this slice (a
-  restart-retired holder whose tab is still open, release while a job is
-  `validating`, outcome releases not fenced to their attempt, ILLiad retrievals
-  marked `requires_auth: false`, an undelivered focus that keeps siblings
-  parked) are open.
+- **Claim release.** All six findings are resolved:
+  - A holder-fenced entry (a daemon restart retired the holder's binding while
+    the tab may still be open) keeps the tab's binding and waits for the
+    browser's surface reconcile, bounded at two minutes
+    (`internal/job/authentication_claim_release.go:FencedSurfaceReconcileBound`).
+    A complete reconcile that omits the binding, or the tab's `owner_closed`,
+    frees it sooner; a reconcile that lists it extends the hold to the
+    stranded-entry grace (30 minutes).
+  - `validating`, `fetching` and `needs_review` are not exits: each can return
+    to `awaiting_human` with the sign-in tab open. Only `resolving` and
+    `retry_wait` count as leaving, besides terminal states.
+  - Document-delivery retrievals need the sign-in: they open the institution's
+    request portal, so offers carry `requires_auth: true` and their binds
+    arbitrate (`internal/browser/bridge.go:handoffNeedsSignIn`).
+  - An explicit open's priority over a freed entry is bounded at two minutes;
+    after that an automatic waiter gets it.
+  - Outcome releases are covered by the route fence: a repeated refusal that
+    arrives before the fallback attempt began is superseded before the release
+    runs. After the fallback claims its candidate, a refusal is that attempt's
+    own answer; the wire carries no attempt identity to tell the two apart.
+  - Renewal on one unchanged sign-in page is confirmed: a repeated
+    `wall_observed` with a higher `event_ordinal` extends both the entry and the
+    claim. The extension sends it; the sign-in lane is required to send it
+    every five minutes from the keep-alive alarm, below the 1800-second action
+    expiry.
 
 The extension sign-in lane (spec section 7, items 1, 2 and 4) is required by
 this record: an explicit `requires_auth: false` offer is driven on the next

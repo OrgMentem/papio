@@ -370,5 +370,8 @@ Each place where the build differs from the text above:
   outcome that arrives before the browser began the fallback attempt is
   recorded as `browser.route_outcome_superseded` and changes nothing.
 - **Claim release (7.3).** An outcome release is fenced on the owner job, not
-  the attempt, because a provider outcome carries no binding.
+  the attempt, because a provider outcome carries no binding; the route fence
+  supersedes a repeated refusal before the release runs. After a daemon restart
+  fences the holder, release waits for the browser's surface reconcile, at most
+  two minutes, because the old sign-in tab may still be open.
 - **Deferred: screenshots and click-at-point**, as section 1 states.
