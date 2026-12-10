@@ -3550,6 +3550,8 @@ test("pre-auth handoffs queue behind one visible tab, then release after auth re
   h.clock.now += 1;
   const providerURL = `https://${PROVIDER_HOST}/stable/returned`;
   await h.tabs.userNavigate(activeTabID, providerURL);
+  // The sign-in ends once the returned page settles (spec section 7).
+  await h.tabs.completeNavigation(activeTabID, providerURL);
 
   expect(h.tabs.created).toHaveLength(1);
   expect(h.tabs.created.filter((tab) => !tab.active)).toHaveLength(0);
@@ -9078,10 +9080,13 @@ for (const { label, host, specs } of [
       // The daemon retains 200 bytes: preserve both the agent skip and capture evidence.
       expect(new TextEncoder().encode(outcomes[0]!.payload.detail as string).length).toBeLessThanOrEqual(200);
       expect(outcomes[0]?.payload.adapter_id).toBeUndefined();
-      // A coverage gap neither proves authentication nor authorizes a PDF effect.
-      expect(h.frames().some(frame => frame.type === "auth_returned")).toBe(false);
+      // A coverage gap authorizes no PDF effect. The tab that settled here off
+      // the identity provider is back from sign-in, which is return timing,
+      // not proof of access (spec section 7, settle rule).
+      expect(h.frames().some(frame => frame.type === "auth_returned")).toBe(afterSignIn);
       expect(h.downloads.started).toHaveLength(0);
-      if (afterSignIn) expect(injectedFunctions).not.toContain(planGeneric);
+      // The sign-in ended at the landing, so the generic planner may read it;
+      // it found nothing to download.
       // The daemon opens a manual_download action from exactly this outcome, so the
       // job survives as an inert correlation window rather than being deleted: it
       // detaches from its tab, holds no drive authority, and keeps only the hosts
@@ -9123,8 +9128,11 @@ test("an unsupported post-login landing that returns to the IdP is not captured 
   await retry!.fn();
   expect(h.backend.store.activeJobs[0]?.status).toBe("auth_pending");
   expect(injections).not.toContain(capturePage);
-  expect(injections).not.toContain(planGeneric);
-  expect(h.frames().some(frame => frame.type === "provider_outcome" || frame.type === "auth_returned")).toBe(false);
+  expect(h.frames().some(frame => frame.type === "provider_outcome")).toBe(false);
+  // The landing settled off the identity provider, so that wait ended
+  // (return timing only); the second identity-provider page is a new wait.
+  expect(h.frames().filter(frame => frame.type === "auth_returned")).toHaveLength(1);
+  expect(h.frames().filter(frame => frame.type === "auth_pending")).toHaveLength(2);
   expect(h.downloads.started).toHaveLength(0);
 });
 
@@ -11282,6 +11290,7 @@ test("IdP navigation emits auth_pending once and never leaks the URL/host", asyn
   // Returning to the provider host yields auth_returned with timing only.
   h.clock.now += 4200;
   await h.tabs.userNavigate(tabID, `https://${PROVIDER_HOST}/stable/x`);
+  await h.tabs.completeNavigation(tabID, `https://${PROVIDER_HOST}/stable/x`);
   const authReturned = h.frames().find((f) => f.type === "auth_returned");
   expect(authReturned?.payload["elapsed_ms"]).toBe(4200);
   expect(Object.keys(authReturned?.payload ?? {})).toEqual(["elapsed_ms"]);
@@ -11500,6 +11509,7 @@ test("an auth-flagged resolver hostname omits origin_hint on auth_returned rathe
   await h.tabs.userNavigate(tabID, idpURL);
   await h.tabs.completeNavigation(tabID, idpURL);
   await h.tabs.userNavigate(tabID, `https://${PROVIDER_HOST}/stable/x`);
+  await h.tabs.completeNavigation(tabID, `https://${PROVIDER_HOST}/stable/x`);
 
   const frame = h.frames().find((f) => f.type === "session_evidence");
   expect(frame?.payload).toEqual({
@@ -11540,6 +11550,7 @@ test("auth_returned origin_hint omits an unconfigured provider origin, even thou
   await h.tabs.userNavigate(tabID, idpURL);
   await h.tabs.completeNavigation(tabID, idpURL);
   await h.tabs.userNavigate(tabID, `https://${PROVIDER_HOST}/stable/x`);
+  await h.tabs.completeNavigation(tabID, `https://${PROVIDER_HOST}/stable/x`);
 
   const frame = h.frames().find((f) => f.type === "session_evidence");
   expect(frame?.payload).toEqual({
@@ -11575,6 +11586,7 @@ test("auth_returned origin_hint carries a configured resolver origin", async () 
   await h.tabs.userNavigate(tabID, idpURL);
   await h.tabs.completeNavigation(tabID, idpURL);
   await h.tabs.userNavigate(tabID, `https://${PROVIDER_HOST}/stable/x`);
+  await h.tabs.completeNavigation(tabID, `https://${PROVIDER_HOST}/stable/x`);
 
   const frame = h.frames().find((f) => f.type === "session_evidence");
   expect(frame?.payload).toEqual({
@@ -14328,6 +14340,7 @@ test("closing the tab before auth cancels; after auth (awaiting_download) does n
   post.tabs.seed({ id: postTab, url: `https://${PROVIDER_HOST}/x` });
   await post.tabs.userNavigate(postTab, "https://idp.example.edu/sso");
   await post.tabs.userNavigate(postTab, `https://${PROVIDER_HOST}/y`);
+  await post.tabs.completeNavigation(postTab, `https://${PROVIDER_HOST}/y`);
   expect(post.backend.store.activeJobs[0]?.status).toBe("awaiting_download");
   await post.tabs.userClose(postTab);
   expect(post.frames().some((f) => f.type === "provider_outcome")).toBe(false);
@@ -31774,4 +31787,116 @@ test("lane: a wall renewal whose page read races the end of the wait sends nothi
   expect(raced).toBe(true);
   expect(findByJob(h.backend.store, ids.jobID)?.status).not.toBe("auth_pending");
   expect(walls()).toHaveLength(1);
+});
+
+/** Acks every claim_observation not acked yet with `fields` over the echo the
+ * daemon would send (the occurrence it now holds, a lease deadline). */
+async function ackClaimObservationsWith(h: Harness, acked: Set<string>, fields: Record<string, unknown>): Promise<void> {
+  for (let pass = 0; pass < 5; pass += 1) {
+    await settle();
+    const pending = h.frames().filter((frame) =>
+      frame.type === "claim_observation" && !acked.has(String(frame.payload["request_id"])));
+    if (pending.length === 0) return;
+    for (const frame of pending) {
+      acked.add(String(frame.payload["request_id"]));
+      await h.port.inbound(observationAck(frame.job_id ?? "", frame.payload["request_id"], {
+        outcome: "applied", gate_occurrence_id: frame.payload["gate_occurrence_id"], browser_holder_generation: 1, ...fields,
+      }));
+    }
+  }
+}
+
+test("lane: renewals after a worker restart report under the claim occurrence the daemon last acknowledged", async () => {
+  const ids = { jobID: "job_lane_rolled", candidateID: "cand_lane_rolled", claimID: "claim_lane_rolled", bindingID: "bind_lane_rolled" };
+  const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  const { acked } = await signInAtIdP(h, ids);
+  const walls = () => h.frames().filter((frame) =>
+    frame.type === "claim_observation" && frame.payload["event_kind"] === "wall_observed");
+  h.clock.now += 5.5 * 60_000;
+  await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  // The daemon rolled the claim to a new occurrence and says so in its ack.
+  await ackClaimObservationsWith(h, acked, { gate_occurrence_id: "occ_rolled" });
+  expect(walls()).toHaveLength(2);
+  const next = restartWorker(h);
+  await next.bridge.start();
+  await next.port.inbound(helloAck({ features: CLAIM_SURFACE_FEATURES, resolver_origins: ["https://resolver.example.edu"], browser_holder_generation: 1 }));
+  await settle();
+  h.clock.now += 5.5 * 60_000;
+  await next.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  await ackClaimObservationsWith(next, acked, { gate_occurrence_id: "occ_rolled" });
+  expect(walls()).toHaveLength(3);
+  expect(walls()[2]!.payload).toMatchObject({ gate_occurrence_id: "occ_rolled", binding_id: ids.bindingID });
+});
+
+test("lane: a short configured lease brings the renewal forward to a third of the time left", async () => {
+  const ids = { jobID: "job_lane_short_lease", candidateID: "cand_lane_short_lease", claimID: "claim_lane_short_lease", bindingID: "bind_lane_short_lease" };
+  const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: CLAIM_SURFACE_FEATURES, resolver_origins: ["https://resolver.example.edu"], browser_holder_generation: 1 }));
+  const tabID = await navigatedClaimSurface(h, ids, `https://${PROVIDER_HOST}/stable/sign-in`, ["resolver.example.edu", PROVIDER_HOST]);
+  await h.tabs.completeNavigation(tabID, "https://idp.example.edu/sso");
+  // action_expiry_seconds = 240: the wall report's ack sets the lease four
+  // minutes out.
+  const acked = new Set<string>();
+  await ackClaimObservationsWith(h, acked, { lease_until: new Date(h.clock.now + 240_000).toISOString() });
+  const walls = () => h.frames().filter((frame) =>
+    frame.type === "claim_observation" && frame.payload["event_kind"] === "wall_observed");
+  expect(walls()).toHaveLength(1);
+  h.clock.now += 60_000;
+  await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  await ackClaimObservationsWith(h, acked, {});
+  expect(walls()).toHaveLength(1);
+  h.clock.now += 60_000;
+  await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  await ackClaimObservationsWith(h, acked, {});
+  // 120 s in: past a third of 240 s, well before the deadline.
+  expect(walls()).toHaveLength(2);
+});
+
+test("lane: closing the child tab that shows a claim-bound job's sign-in page reports owner_closed under the parent's binding", async () => {
+  const ids = { jobID: "job_lane_child_close", candidateID: "cand_lane_child_close", claimID: "claim_lane_child_close", bindingID: "bind_lane_child_close" };
+  const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  const { tabID, acked } = await signInAtIdP(h, ids);
+  // The article agent had moved to a child tab, which now shows the sign-in.
+  h.tabs.seed({ id: 300, url: "https://viewer.example/session/login", status: "complete", openerTabId: tabID });
+  await (Reflect.get(h.bridge, "enterSignInWait") as (jobID: string, tab: number) => Promise<void>).call(h.bridge, ids.jobID, 300);
+  const closeAt = h.port.posted.length;
+  await h.tabs.userClose(300);
+  await ackClaimObservations(h, acked);
+  const closed = h.frames().slice(closeAt).filter((frame) =>
+    frame.type === "claim_observation" && frame.payload["event_kind"] === "owner_closed");
+  expect(closed).toHaveLength(1);
+  expect(closed[0]!.payload["binding_id"]).toBe(ids.bindingID);
+  expect(findByJob(h.backend.store, ids.jobID)).toBeUndefined();
+  expect(h.frames().some((frame) => frame.type === "auth_returned")).toBe(false);
+});
+
+test("lane: the page a child tab settles on after sign-in reports under the parent's claim binding", async () => {
+  const ids = { jobID: "job_lane_child_land", candidateID: "cand_lane_child_land", claimID: "claim_lane_child_land", bindingID: "bind_lane_child_land" };
+  const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  const { tabID, acked } = await signInAtIdP(h, ids);
+  h.tabs.seed({ id: 300, url: "https://idp.example.edu/sso", status: "complete", openerTabId: tabID });
+  await (Reflect.get(h.bridge, "enterSignInWait") as (jobID: string, tab: number) => Promise<void>).call(h.bridge, ids.jobID, 300);
+  const landedAt = h.port.posted.length;
+  const article = `https://${PROVIDER_HOST}/stable/article`;
+  await h.tabs.userNavigate(300, article);
+  await h.tabs.completeNavigation(300, article);
+  await ackClaimObservations(h, acked);
+  expect(findByJob(h.backend.store, ids.jobID)).toMatchObject({ tab_id: 300, claim_tab_id: tabID });
+  // An adapter's article verdict on the child reports the landing for the job
+  // tab it now drives.
+  const emit = Reflect.get(h.bridge, "emitClaimObservation") as (jobID: string, tab: number, kind: string, latch: boolean) => Promise<void>;
+  await emit.call(h.bridge, ids.jobID, 300, "entitled_landing", true);
+  await ackClaimObservations(h, acked);
+  const landed = h.frames().slice(landedAt).filter((frame) =>
+    frame.type === "claim_observation" && frame.payload["event_kind"] === "entitled_landing");
+  expect(landed).toHaveLength(1);
+  expect(landed[0]!.payload["binding_id"]).toBe(ids.bindingID);
 });

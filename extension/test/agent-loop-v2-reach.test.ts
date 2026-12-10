@@ -472,3 +472,144 @@ test("a download click waits for its receipt before the model is asked again, an
   expect(history(second)).toEqual([`click ${button} -> no download started`]);
   await end(h, second);
 });
+
+// --- reach and lane review (second round) ---------------------------------------
+
+const openViewerHTML = `<title>Example article</title><main><h1>Example article</h1><button type="button">Open viewer</button></main>`;
+
+for (const when of ["existed before the click", "appears with no agent action pending"] as const)
+  test(`a tab with the bound tab as opener that ${when} is not adopted`, async () => {
+    const viewer = "https://viewer.example/doc";
+    const h = await harness({ html: openViewerHTML, sites: { [viewer]: "<title>Viewer</title><main><p>Viewer</p></main>" } });
+    if (when === "existed before the click") await h.pageOpens(91, viewer);
+    const first = await firstDecision(h);
+    if (when === "existed before the click") {
+      const button = controlID(first, "Open viewer");
+      // The person's old tab from this page reloads while the click runs.
+      h.setBeforePage(async request => {
+        if (request.op === "click") await h.tabs.onUpdated.emit(91, { status: "complete" }, h.tabs.snapshot(91)!);
+      });
+      await h.answer(first, { kind: "click", control: button });
+      await h.tick();
+      const second = await h.decision(2);
+      expect(observationOf(second).history).toEqual([`click ${button} -> nothing changed`]);
+      expect(observationOf(second).page.host).toBe(host);
+      await end(h, second);
+    } else {
+      // The person opens a tab from the page while the model thinks.
+      await h.pageOpens(92, viewer);
+      await h.answer(first, { kind: "scroll", direction: "down" });
+      await h.tick();
+      const second = await h.decision(2);
+      expect(observationOf(second).page.host).toBe(host);
+      expect(h.pageCalls.every(call => call.tab === tabID)).toBe(true);
+      await end(h, second);
+    }
+  });
+
+for (const referrer of ["origin", "document"] as const)
+  test(`a click download with a${referrer === "origin" ? "n origin-only" : " document"} referrer while the person has another tab on that origin is ${referrer === "origin" ? "not claimed" : "claimed"}`, async () => {
+    const h = await harness();
+    h.tabs.seed({ id: 55, url: `https://${host}/another/article`, status: "complete" });
+    const first = await firstDecision(h);
+    h.setBeforePage(async request => {
+      if (request.op === "click") await h.downloads.onCreated.emit({ id: 950, url: "https://cdn.files.example/x.pdf",
+        referrer: referrer === "origin" ? `https://${host}/` : `https://${host}/article/one?session=QSECRET`,
+        startTime: new Date(h.now()).toISOString(), state: "in_progress" });
+    });
+    await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") });
+    await until(() => h.pageCalls.some(call => call.op === "click"));
+    await flush();
+    expect(track(h)?.ids.has(950) ?? false).toBe(referrer === "document");
+  });
+
+test("a goto that loads a direct attachment binds its download by the address it loaded and ends the navigation wait", async () => {
+  const attachment = "https://cdn.files.example/paper.pdf?sig=SIGNED";
+  const h = await harness();
+  const first = await firstDecision(h);
+  // Chrome starts a download and commits no page: the tab stays where it was.
+  h.tabs.update = (async (id: number) => {
+    await h.downloads.onCreated.emit({ id: 950, url: attachment, startTime: new Date(h.now()).toISOString(), state: "in_progress" });
+    return h.tabs.snapshot(id)!;
+  }) as typeof h.tabs.update;
+  await h.answer(first, { kind: "goto", url: attachment });
+  await until(() => track(h)?.ids.has(950) === true);
+  h.downloads.items.set(950, { id: 950, url: attachment, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 99, mime: "application/pdf", state: "complete" });
+  const completing = h.downloads.onChanged.emit({ id: 950, state: { current: "complete" } });
+  const result = await h.settle();
+  await completing;
+  expect(result.payload["outcome"]).toBe("success");
+  expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+  expect(JSON.stringify(h.frames)).not.toContain("SIGNED");
+});
+
+test("the agent's own Back to a history entry Chrome keeps as typed does not end the attempt", async () => {
+  const previous = `https://${host}/article/previous`;
+  const h = await harness({ backTo: previous, backTransition: "typed", sites: { [previous]: "<title>Previous</title><main><p>Earlier</p></main>" } });
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "back" });
+  const second = await h.decisionAfterWaits(2);
+  expect(observationOf(second).history).toEqual([`back -> navigated to ${host}/article/previous`]);
+  expect(gates(h)).toHaveLength(0);
+  await end(h, second);
+});
+
+test("a download the person starts while save_pdf reads the PDF stays theirs", async () => {
+  const h = await harness({ fetch: async () => pdfResponse(pdfBody(4096)) });
+  pdfTab(h);
+  const first = await firstDecision(h);
+  h.setBeforePage(async request => {
+    if (request.op === "pdf_begin") await h.downloads.onCreated.emit({ id: 950, tabId: tabID, url: `https://${host}/supplement.pdf`,
+      referrer: `https://${host}/article/one?session=QSECRET`, startTime: new Date(h.now()).toISOString(), state: "in_progress" });
+  });
+  await h.answer(first, { kind: "save_pdf" });
+  await until(() => h.downloads.started.length === 1);
+  await until(() => h.pageCalls.some(call => call.op === "pdf_end"));
+  expect(track(h)?.ids).toEqual(new Set([901]));
+  expect(track(h)?.ambiguous).toBe(false);
+});
+
+test("a cancel during the chunk transfer starts no download and drops the bytes", async () => {
+  const h = await harness({ fetch: async () => pdfResponse(pdfBody(3.5 * 1024 * 1024)) });
+  pdfTab(h);
+  const first = await firstDecision(h);
+  h.setBeforePage(async request => {
+    if (request.op === "pdf_chunk" && request.index === 1) await h.inbound("cancel", {});
+  });
+  await h.answer(first, { kind: "save_pdf" });
+  await until(() => h.pageCalls.some(call => call.op === "pdf_end"));
+  await flush();
+  expect(h.downloads.started).toHaveLength(0);
+  // No chunk moves after the cancel.
+  expect(h.pageCalls.filter(call => call.op === "pdf_chunk").map(call => call.index)).toEqual([0, 1]);
+  expect(h.offscreen.open).toBe(false);
+  expect(h.offscreen.blobs.size).toBe(0);
+});
+
+for (const ending of ["complete", "interrupted"] as const)
+  test(`a save download that is ${ending} before downloads.download returns releases the blob at once${ending === "interrupted" ? " and leaves no receipt" : ""}`, async () => {
+    const h = await harness({ fetch: async () => pdfResponse(pdfBody(4096)) });
+    pdfTab(h);
+    const first = await firstDecision(h);
+    h.downloads.afterCreate = async (id) => {
+      const item = h.downloads.items.get(id)!;
+      await h.downloads.onCreated.emit(item);
+      if (ending === "complete")
+        h.downloads.items.set(id, { ...item, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 4096, mime: "application/pdf", state: "complete" });
+      // Chrome does not wait for the handlers before download() resolves.
+      void h.downloads.onChanged.emit({ id, state: { current: ending } });
+      await flush();
+    };
+    await h.answer(first, { kind: "save_pdf" });
+    await until(() => h.downloads.started.length === 1);
+    await until(() => !h.offscreen.open);
+    expect(h.offscreen.blobs.size).toBe(0);
+    if (ending === "complete") {
+      expect((await h.settle()).payload["outcome"]).toBe("success");
+      return;
+    }
+    const second = await h.decisionAfterWaits(2);
+    expect(observationOf(second).history).toEqual(["save_pdf -> download started", "download -> interrupted"]);
+    expect(track(h)?.ids.size ?? 0).toBe(0);
+    await end(h, second);
+  });

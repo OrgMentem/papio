@@ -270,6 +270,23 @@ test("a password field sets has_password and the gate, never its value, and is n
   expect(JSON.stringify(card)).not.toContain("4111CARD");
 });
 
+test("a username-first sign-in form is reported; institution search, site search and newsletter email fields are not", async () => {
+  const body = (inner: string) => `<!doctype html><html><head><title>Sign in</title></head><body><main>${inner}</main></body></html>`;
+  const cases: [string, string, boolean, boolean][] = [
+    ["autocomplete username", '<form action="/auth/next"><label>Account <input autocomplete="username" name="acct"></label><button>Next</button></form>', true, true],
+    ["email field named email", '<form><input type="email" name="email" aria-label="Email"><button type="submit">Continue</button></form><form id="other"><input id="query" aria-label="Query"></form>', true, false],
+    ["institution search box", '<form><input id="institution" aria-label="Institution name"><button>Find</button></form>', false, false],
+    ["site search box", '<form role="search"><input type="email" name="email" aria-label="Search"><button>Go</button></form>', false, false],
+    ["newsletter email form", '<form class="newsletter-signup"><p>Get table of contents alerts</p><input type="email" name="email" aria-label="Email"><button>Subscribe</button></form>', false, false],
+  ];
+  for (const [label, inner, hasUsername, onlyForm] of cases) {
+    setup(body(inner), "https://login.example.edu/auth/login");
+    const observation = await observe();
+    expect([label, observation.has_username]).toEqual([label, hasUsername]);
+    expect([label, observation.username_only_form]).toEqual([label, onlyForm]);
+    expect(observation.has_password).toBe(false);
+  }
+});
 test("a challenge frame sets the gate and contributes no control and no text", async () => {
   const win = setup();
   const main = win.document.querySelector("main")!;

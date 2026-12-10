@@ -56,6 +56,11 @@ export interface AgentPageObservation {
   revision: string;
   gate?: AgentPageGate;
   has_password: boolean;
+  /** A visible username or email field in a form that is not a search,
+   * newsletter or alert form: the first step of a username-first sign-in. */
+  has_username: boolean;
+  /** The page's only form is that one field plus a submit control. */
+  username_only_form: boolean;
 }
 
 export interface AgentPagePDF {
@@ -184,6 +189,22 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         ["type", "name", "id", "autocomplete"].map(key => node.getAttribute(key) ?? "").join(" ")));
     const cardField = (node: Element) => /cc-number|cc-csc|cc-exp|credit.?card|card.?number|cvv|cvc/i.test(
       ["type", "name", "id", "autocomplete"].map(key => node.getAttribute(key) ?? "").join(" "));
+    // The first step of a username-first sign-in: an account name or email
+    // field, never a search box. Counted only inside a form that is not a
+    // search, newsletter or alert form (see signInForm below).
+    const usernameField = (node: Element) => {
+      if (node.localName !== "input" || node.closest("[role=search]") !== null) return false;
+      const type = (node.getAttribute("type") ?? "text").trim().toLowerCase();
+      if (type !== "text" && type !== "email" && type !== "") return false;
+      if (/(?:^|\s)username(?:\s|$)/i.test(node.getAttribute("autocomplete") ?? "") || type === "email") return true;
+      return [node.getAttribute("name"), node.getAttribute("id")].some(value => /^(?:user|username|login|email)$/i.test((value ?? "").trim()));
+    };
+    const signInForm = (form: Element | null): form is HTMLFormElement => form !== null && form.localName === "form" &&
+      form.getAttribute("role") !== "search" &&
+      !/newsletter|alert|subscri|search/i.test([
+        ...["id", "class", "name", "action", "aria-label"].map(key => form.getAttribute(key) ?? ""),
+        (form.textContent ?? "").slice(0, 400),
+      ].join(" "));
     // Port of the v1 challenge detection (agent-dom.ts): Turnstile, reCAPTCHA
     // and hCaptcha frames and their containers.
     const challengeElement = (element: Element) => {
@@ -349,6 +370,10 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       controls: ControlV2[];
       gate?: AgentPageGate;
       hasPassword: boolean;
+      /** A visible username or email field inside a sign-in-shaped form. */
+      hasUsername: boolean;
+      /** The page's only form is such a field plus a submit control. */
+      usernameOnlyForm: boolean;
       source: string;
       targets: Map<string, Element>;
       /** Every listed control found, before the limits, in document order. */
@@ -370,6 +395,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       let password = false;
       let card = false;
       let challenge = false;
+      const usernames: Element[] = [];
       const walk = (element: Element, inControl: boolean, heading: boolean, parentCursor: string) => {
         const tag = element.localName;
         if (skipTags.has(tag) && !challengeElement(element)) return;
@@ -386,6 +412,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           if (shown) { if (cardField(element)) card = true; else password = true; }
           return;
         }
+        if (shown && usernameField(element)) usernames.push(element);
         const aria = ariaRole(element);
         if (shown && (tag === "dialog" || aria === "dialog" || aria === "alertdialog" || element.getAttribute("aria-modal") === "true")) dialogs.push(element);
         if (tag === "br") { if (heading) buffer += " "; else flush(); return; }
@@ -499,8 +526,16 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         extras.push(entry.extra);
       }
       const source = JSON.stringify([current.document, where.href, document.baseURI, gate ?? "", password, page, text, controls, extras]);
+      const forms = Array.from(document.forms);
+      const usernameForms = usernames.map(field => field.closest("form")).filter(signInForm);
+      const only = forms.length === 1 ? forms[0]! : undefined;
+      const usernameOnlyForm = only !== undefined && usernameForms.includes(only) &&
+        Array.from(only.elements).filter(field => field.localName !== "button" && field.localName !== "fieldset" &&
+          !/^(?:hidden|submit|button|image|reset)$/i.test(field.getAttribute("type") ?? "")).length === 1 &&
+        Array.from(only.elements).some(field => (field.localName === "button" && !/^(?:button|reset)$/i.test(field.getAttribute("type") ?? "")) ||
+          /^(?:submit|image)$/i.test(field.getAttribute("type") ?? ""));
       return {
-        page, text, controls, hasPassword: password, source, targets,
+        page, text, controls, hasPassword: password, hasUsername: usernameForms.length > 0, usernameOnlyForm, source, targets,
         all: new Map(found.map(entry => [entry.element, entry.control])),
         ...(gate ? { gate } : {}),
       };
@@ -537,6 +572,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           return {
             ok: true, page: snap.page, text: snap.text, controls: snap.controls, revision,
             ...(snap.gate ? { gate: snap.gate } : {}), has_password: snap.hasPassword,
+            has_username: snap.hasUsername, username_only_form: snap.usernameOnlyForm,
           };
         })().catch(failure);
       }
