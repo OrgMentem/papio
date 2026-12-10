@@ -25,7 +25,8 @@
     "tabGroups",
     "webNavigation",
     "idle",
-    "declarativeNetRequestWithHostAccess"
+    "declarativeNetRequestWithHostAccess",
+    "offscreen"
   ],
   "host_permissions": [
     "https://*.alma.exlibrisgroup.com/*",

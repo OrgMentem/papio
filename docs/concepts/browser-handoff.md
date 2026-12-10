@@ -284,6 +284,12 @@ whose content type is PDF, and are removed when the job has its download or
 ends. Chrome applies them only on hosts *papio* already has access to, and
 the permission adds no install warning. The rules need Chrome 128 or later;
 Firefox does not request this permission.
+On Chrome, `offscreen` lets *papio* save a PDF that the page fetched: when the
+article agent reads a PDF from inside a job's page, *papio* hands those bytes to
+an offscreen document, which turns them into a local download address for the
+job's one download into its folder. The offscreen document has no visible
+surface; *papio* opens it only while that save runs and closes it when the
+download ends. It adds no install warning, and Firefox does not request it.
 On Firefox, `webRequest`, `webRequestBlocking`, and `webRequestFilterResponse`
 do the same job in a different way, and Chrome does not request them. For the
 same tabs and the same signed PDF responses, *papio* reads the response as it
