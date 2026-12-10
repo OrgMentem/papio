@@ -59,8 +59,10 @@ Notifications use `notify.webhook_credential_ref`. Moving the config or data
 directory preserves this binding. Copying config to another machine does not
 copy its secrets. To share a record deliberately, use
 `papio config credentials bind TARGET REFERENCE`. The record's kind must match
-the target. Binding TypeSafe also enables cloud decisions for that profile;
-a key stored for another profile does not enable them.
+the target. Binding `agent.typesafe` also enables cloud decisions for that
+profile: it keeps an `openai` backend, which then sends that key to its endpoint,
+and otherwise selects `typesafe`. A key stored for another profile does not
+enable them.
 
 For headless use, bind `env:YOUR_SECRET_VARIABLE`. Single-key integrations read
 the variable as a key; OpenAIRE and webhooks read the JSON shapes above. The
@@ -93,11 +95,19 @@ credential's state. Unrelated acquisition remains available.
 
 ## Agent acquisition
 
-Run `papio config agent set` to enable TypeSafe/Jev for delegated browser
-acquisition when packaged and generic routes fail. It reads your key at a hidden
-prompt and saves it in macOS Keychain, Windows Credential Manager or Linux
-Secret Service. A secret manager can pipe the key into
-`papio config agent set --key-stdin`; avoid literal keys in shell commands.
+Run `papio config agent set` to enable decisions for delegated browser
+acquisition when packaged and generic routes fail. `--backend` chooses who
+decides: `typesafe` (TypeSafe/Jev, the default for a profile without a
+backend), `openai` (any OpenAI-compatible chat-completions endpoint, with
+`--base-url` and `--model`), or `command` (a local program, with `--command`
+repeated once for each argument). For `typesafe` and `openai` the command reads
+your key at a hidden prompt and saves it in macOS Keychain, Windows Credential
+Manager or Linux Secret Service. A secret manager can pipe the key into
+`papio config agent set --key-stdin`; avoid literal keys in shell commands. An
+`openai` endpoint on a loopback host may take an empty key. Each `set` asks for
+a new key, so a key saved for one endpoint never follows a changed backend to
+another. Without `--backend`, `set` keeps the profile's backend and its
+settings, unless a flag replaces one.
 These commands are compatibility entry points to the shared credential service
 above. New setup writes an explicit reference, so moving the profile preserves
 its key binding. Existing path-derived records remain readable until migration.
@@ -108,18 +118,21 @@ a daemon started there cannot use the saved key. This is a
 not a missing key. Use a local terminal or let the browser's native host start
 the daemon.
 
-Supplying the key opts into sending the article DOI, bounded title and sanitized
-control descriptions to TypeSafe; see [Privacy](../privacy.md#agent-acquisition).
-The credential never enters TOML, the extension or job history. Setup stores
-`backend = "typesafe"` and a non-secret `credential_ref` in the `[agent]` section. Empty or absent `backend` disables
-stored-key lookup; other backend values are currently rejected. This new section
-requires a compatible daemon and native host before it is added to an older
-installation's config.
+Choosing a backend opts into sending each observation to it: the article DOI and
+title, the tab's host and path, the page's visible text and its control
+descriptions; see [Privacy](../privacy.md#agent-acquisition). The `command`
+backend receives the same observation on its standard input. The credential
+never enters TOML, the extension or job history. Setup stores the settings and a
+non-secret `credential_ref` in the `[agent]` section below. Empty or absent
+`backend` disables stored-key lookup. This section requires a compatible daemon
+and native host before it is added to an older installation's config.
 
 Run `papio daemon stop` after setup; the next ordinary command starts the daemon
-with the new setting. `papio config agent status` reports saved configuration,
-credential availability and the current command's environment override, without
-printing a key or claiming the running daemon reloaded. `papio config agent remove`
+with the new setting. `papio config agent status` reports the backend, its model,
+the endpoint's host and the command's program, credential availability and the
+current command's environment override, without printing a key, the endpoint's
+path or the command's arguments, or claiming the running daemon reloaded.
+`papio config agent remove`
 detaches the key and disables enrollment without deleting the stored record;
 restart afterward. Use `papio config credentials delete REFERENCE --yes` for explicit
 record deletion; without `--yes` it only describes the deletion, and it refuses a
@@ -128,7 +141,8 @@ is unavailable, agent inference is disabled with a daemon diagnostic, while
 ordinary acquisition remains available.
 
 `PAPIO_TYPESAFE_API_KEY` in the **daemon's environment** remains a legacy override
-when no `agent.credential_ref` is configured, and does not require `[agent]`.
+for TypeSafe when no `agent.credential_ref` is configured, and does not require
+`[agent]`. The `openai` and `command` backends never read it.
 An explicitly empty legacy value disables Jev even when an old saved key exists.
 A new explicit reference takes precedence over this legacy variable. Removing the variable restores the profile's configured behavior
 after restart. To disable Jev completely, remove both enrollment and any launch
@@ -153,14 +167,44 @@ An HTML PDF wrapper can be followed when it exposes one matching file. This is
 distinct from saving a document already loaded in the native PDF viewer; signed
 viewer URLs are not replayed to simulate that capability.
 The daemon and decision contract are shared across operating systems.
-It allows up to 60 decisions in ten minutes per drive permit and 30 seconds per
-model call. Failures consume their call reservation; retries do not reset the
-budget. These limits are implementation defaults, not TOML settings.
+By default it allows up to 60 decisions in ten minutes per drive permit and 30
+seconds per backend call; `[agent]` sets these ceilings. Failures consume their
+call reservation; retries do not reset the budget.
 
 The daemon removes the key from its process environment after reading it, before
-starting PDF workers, hooks or other integrations. The backend interface supports
-local implementations without a key or network;
-no local model runtime ships yet. Credential setup is currently a CLI command.
+starting PDF workers, hooks or other integrations. A `command` backend inherits
+the daemon's other environment variables, so your program can read its own, such
+as its model service's key; only *papio*'s credential variables (`PAPIO_`
+variables and any variable a credential reference names) are removed.
+Credential setup is a CLI command.
+
+### `[agent]`
+
+| Key | Type | Default | Effect and constraints |
+| --- | --- | --- | --- |
+| `backend` | string | empty | `typesafe`, `openai` or `command`; empty disables stored-key lookup. A backend that cannot start (for example `openai` without a key for a remote endpoint) disables only agent decisions, with a daemon diagnostic. |
+| `model` | string | empty | Required for `openai`; for `typesafe` it replaces `jev-latest`. At most 200 characters of letters, digits and `. _ : / @ + -`, starting with a letter or digit. Not allowed for `command`. |
+| `base_url` | URL string | empty | Required for `openai`, and only for it: the API root, such as `https://api.example.org/v1`. The daemon posts to `<base_url>/chat/completions`. It must use `https`, or `http` only for a loopback host (`localhost`, `127.0.0.1`, `[::1]`), and carry no userinfo, query or fragment. |
+| `command` | list of strings | empty | Required for `command`, and only for it: the program and its arguments, run once for each decision with no shell. The first element is an absolute path; a leading `~/` is allowed. The program reads `{"instructions", "observation", "actions"}` as JSON on standard input and writes one answer object on standard output, at most 64 KiB, within `request_seconds`. A non-zero exit or any other output is an unusable answer. |
+| `credential_ref` | string | empty | The key's reference, written by `papio config agent set`; allowed with `typesafe` and `openai` only. |
+| `max_decisions` | integer | `60` | Decisions per drive permit, 1 to 500. `0` or absent uses the default. |
+| `attempt_seconds` | integer seconds | `600` | Wall time of one drive attempt from its first decision, 30 to 600; the extension ends an attempt after 600 seconds. `0` or absent uses the default. |
+| `request_seconds` | integer seconds | `30` | Deadline of one backend call, 5 to 40; the extension discards a decision request after 45 seconds. `0` or absent uses the default. |
+
+Each observation is trimmed to at most 64 KiB of JSON before it is sent, always
+from the end and only as far as needed: options (each list keeps one), disabled
+controls, text lines down to the first 40, enabled controls, the remaining text
+lines, and last the links marked as PDF; the offered actions always match the
+controls sent. `goto:doi` and `goto:route` are offered only when the daemon can
+resolve them to a valid address for the job.
+
+An answer from `openai` or `command` is one JSON object: `{"action": "KEY"}`,
+where `KEY` is one of the offered action keys, or `{"action": "goto", "url":
+"https://…"}`. Extra fields, a key that was not offered, or a `goto` address
+that is not `https`, has userinfo or is longer than 2,000 bytes make the answer
+unusable. A `goto` address whose host is inside your own network (`localhost`,
+a `.local`, `.localhost`, `.internal` or `.home.arpa` name, or a loopback,
+private, link-local or unspecified IP address) is also unusable.
 
 ## Top-level keys
 

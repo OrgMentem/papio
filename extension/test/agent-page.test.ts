@@ -32,17 +32,23 @@ const fixture = `<!doctype html><html><head><title>Article page</title></head><b
 <div id="banner" role="dialog" aria-label="Cookie consent"><p id="banner-text">We use cookies to improve your experience.</p><button id="accept">Accept all cookies</button></div>
 </body></html>`;
 
-const saved = new Map<string, PropertyDescriptor | undefined>();
+// happy-dom's element classes are shared by every Window in the process, and
+// other test files leave their own layout stubs on HTMLElement.prototype. Each
+// test installs its stubs as own properties of the classes it reads and puts
+// back exactly what was there before.
+const saved: [object, string, PropertyDescriptor | undefined][] = [];
 const windows: Window[] = [];
+function patch(target: object, key: string, value: unknown) {
+  saved.push([target, key, Object.getOwnPropertyDescriptor(target, key)]);
+  Object.defineProperty(target, key, { value, writable: true, configurable: true });
+}
 function setGlobal(key: string, value: unknown) {
-  if (!saved.has(key)) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-  Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  patch(globalThis, key, value);
 }
 afterEach(async () => {
-  for (const [key, descriptor] of saved) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
+  for (const [target, key, descriptor] of saved.splice(0).reverse()) {
+    if (descriptor) Object.defineProperty(target, key, descriptor); else Reflect.deleteProperty(target, key);
   }
-  saved.clear();
   for (const win of windows.splice(0)) { await win.happyDOM.abort(); win.close(); }
 });
 
@@ -54,13 +60,17 @@ function setup(html = fixture, url = pageURL, shadowMode: "open" | "closed" = "o
   setGlobal("papioAgentPage", undefined);
   setGlobal("chrome", undefined);
   // happy-dom has no layout: every element gets a box unless it says data-zero.
-  win.Element.prototype.getClientRects = function (this: Element) {
+  const getClientRects = function (this: Element) {
     return (this.hasAttribute("data-zero") ? [] : [{ width: 10, height: 10 }]) as unknown as DOMRectList;
-  } as never;
+  };
   // The element last scrolled into view is what a point at its centre hits,
   // unless the cookie banner is present and the element is outside it.
   let scrolled: Element | null = null;
-  win.Element.prototype.scrollIntoView = function (this: Element) { scrolled = this as unknown as Element; } as never;
+  const scrollIntoView = function (this: Element) { scrolled = this; };
+  for (const prototype of [win.Element.prototype, win.HTMLElement.prototype]) {
+    patch(prototype, "getClientRects", getClientRects);
+    patch(prototype, "scrollIntoView", scrollIntoView);
+  }
   win.document.elementFromPoint = (() => {
     const banner = win.document.getElementById("banner");
     if (banner && scrolled && !banner.contains(scrolled as never)) return win.document.getElementById("banner-text");

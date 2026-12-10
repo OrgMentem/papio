@@ -73,9 +73,11 @@ type pendingAgentDecision struct {
 	permitID   string
 	deadline   time.Time
 	request    agentRequest
-	// texts holds the resolved value of each text source offered to the
-	// backend. It lives only in this mailbox and never in a receipt.
+	// texts and urls hold the resolved value of each text and url source
+	// offered to the backend. They live only in this mailbox, never in a
+	// receipt.
 	texts  map[string]string
+	urls   map[string]string
 	cancel context.CancelFunc
 	result *agentOutcome
 }
@@ -277,10 +279,10 @@ func (b *Bridge) agentDecideRequest(ctx context.Context, sessionID, jobID string
 	if len(b.agentDecisions) >= maxOutstandingOffers {
 		return b.agentReply(jobID, req, agentResult("unavailable", "The decision backend is busy."))
 	}
-	var texts map[string]string
+	var texts, urls map[string]string
 	if req.wire == 2 {
 		// The backend is offered only the sources this job can resolve, so a
-		// model never names one that cannot be typed.
+		// model never names one that cannot be typed or loaded.
 		texts = b.agentTexts(row)
 		offered := make([]string, 0, len(req.observation.TextSources))
 		for _, source := range req.observation.TextSources {
@@ -289,6 +291,13 @@ func (b *Bridge) agentDecideRequest(ctx context.Context, sessionID, jobID string
 			}
 		}
 		req.observation.TextSources = offered
+		urls = b.agentURLs(ctx, row)
+		req.observation.URLSources = nil
+		for _, source := range []string{acquisitionagent.URLSourceDOI, acquisitionagent.URLSourceRoute} {
+			if _, ok := urls[source]; ok {
+				req.observation.URLSources = append(req.observation.URLSources, source)
+			}
+		}
 	}
 	err = b.jobs.S.AppendEvent(ctx, jobID, "browser.agent_decision_requested", map[string]any{
 		"permit_id": permit.ID, "request_id": req.requestID, "observation_revision": req.observation.Revision,
@@ -299,7 +308,7 @@ func (b *Bridge) agentDecideRequest(ctx context.Context, sessionID, jobID string
 	}
 	requestContext, cancel := context.WithTimeout(context.Background(), min(b.agentRequestLimit, deadline.Sub(b.now())))
 	pending := &pendingAgentDecision{sessionID: sessionID, jobID: jobID, generation: b.arbitration.generation(), permitID: permit.ID,
-		deadline: deadline, request: *req, texts: texts, cancel: cancel}
+		deadline: deadline, request: *req, texts: texts, urls: urls, cancel: cancel}
 	if b.agentDecisions == nil {
 		b.agentDecisions = make(map[string]*pendingAgentDecision)
 	}
@@ -358,7 +367,7 @@ func (b *Bridge) runAgentDecision(ctx context.Context, pending *pendingAgentDeci
 	} else if !b.now().Before(pending.deadline) {
 		result = agentResult("exhausted", "The acquisition attempt reached its time budget.")
 	} else if err == nil && ctx.Err() == nil {
-		if answer, ok := b.agentAnswer(checkCtx, pending, decision, detail); ok {
+		if answer, ok := b.agentAnswer(pending, decision, detail); ok {
 			result = answer
 		}
 	}
@@ -382,9 +391,11 @@ func (b *Bridge) runAgentDecision(ctx context.Context, pending *pendingAgentDeci
 // backend saw and resolves its sources. It writes the action's kind and
 // references to receipt, plus a refusal code when the answer is unusable:
 // invalid_decision, not_v1_action (a v1 request answered with an action v1
-// cannot carry), or source_unavailable. A model-supplied URL is recorded by
+// cannot carry), source_unavailable, or private_address (a model-supplied
+// goto naming a host inside the user's network: page text is untrusted and
+// must not steer the browser there). A model-supplied URL is recorded by
 // host only; typed text is never recorded.
-func (b *Bridge) agentAnswer(ctx context.Context, pending *pendingAgentDecision, decision acquisitionagent.DecisionV2, receipt map[string]any) (agentOutcome, bool) {
+func (b *Bridge) agentAnswer(pending *pendingAgentDecision, decision acquisitionagent.DecisionV2, receipt map[string]any) (agentOutcome, bool) {
 	a := decision.Action
 	if !acquisitionagent.IsActionKind(a.Kind) {
 		receipt["refusal"] = "invalid_decision"
@@ -408,6 +419,10 @@ func (b *Bridge) agentAnswer(ctx context.Context, pending *pendingAgentDecision,
 	}
 	if a.URL != "" {
 		receipt["url_host"], _ = acquisitionagent.GotoURLHost(a.URL)
+		if acquisitionagent.PrivateGotoHost(a.URL) {
+			receipt["refusal"] = "private_address"
+			return agentOutcome{}, false
+		}
 	}
 	if pending.request.wire == 1 {
 		v1, _ := decision.V1()
@@ -423,7 +438,7 @@ func (b *Bridge) agentAnswer(ctx context.Context, pending *pendingAgentDecision,
 		}
 		action.Text = text
 	case a.URLSource != "":
-		target, ok := b.agentSourceURL(ctx, pending, a.URLSource)
+		target, ok := pending.urls[a.URLSource]
 		if !ok {
 			receipt["refusal"] = "source_unavailable"
 			return agentOutcome{}, false
@@ -437,36 +452,31 @@ func (b *Bridge) agentAnswer(ctx context.Context, pending *pendingAgentDecision,
 	return agentOutcome{outcome: "decision", action: action}, true
 }
 
-// agentSourceURL resolves a goto url_source. doi is https://doi.org/<doi> for
-// the job's work. route is the address the bridge offers for the job's open
-// handoff, built by the same handoffURL every job_offer uses.
-func (b *Bridge) agentSourceURL(ctx context.Context, pending *pendingAgentDecision, source string) (string, bool) {
-	row, err := b.jobs.Get(ctx, pending.jobID)
-	if err != nil {
-		return "", false
+// agentURLs resolves every goto url source this job can supply to a valid
+// goto address: doi is https://doi.org/<doi> for the job's work; route is the
+// address the bridge offers for the job's open handoff, built by the same
+// handoffURL every job_offer uses. A source whose address is not a valid goto
+// address (for example a route past 2000 bytes) is left out.
+func (b *Bridge) agentURLs(ctx context.Context, row *job.Row) map[string]string {
+	urls := make(map[string]string, 2)
+	add := func(source, target string) {
+		if _, ok := acquisitionagent.GotoURLHost(target); ok {
+			urls[source] = target
+		}
 	}
-	target := ""
-	switch source {
-	case acquisitionagent.URLSourceDOI:
-		doi, err := work.NormalizeDOI(row.Work.DOI)
-		if err != nil || work.HasDotSegment(doi) {
-			return "", false
-		}
-		target = (&url.URL{Scheme: "https", Host: "doi.org", Path: "/" + doi}).String()
-	case acquisitionagent.URLSourceRoute:
-		actions, err := b.jobs.ListOpenHumanActionsForJobs(ctx, []string{pending.jobID})
-		if err != nil {
-			return "", false
-		}
+	if doi, err := work.NormalizeDOI(row.Work.DOI); err == nil && !work.HasDotSegment(doi) {
+		add(acquisitionagent.URLSourceDOI, (&url.URL{Scheme: "https", Host: "doi.org", Path: "/" + doi}).String())
+	}
+	actions, err := b.jobs.ListOpenHumanActionsForJobs(ctx, []string{row.ID})
+	if err == nil {
 		for _, action := range actions {
-			if action.JobID == pending.jobID && action.Kind == handoffActionKind && action.Status == "open" {
-				target = b.handoffURL(*row, action)
+			if action.JobID == row.ID && action.Kind == handoffActionKind && action.Status == "open" {
+				add(acquisitionagent.URLSourceRoute, b.handoffURL(*row, action))
 				break
 			}
 		}
 	}
-	_, ok := acquisitionagent.GotoURLHost(target)
-	return target, ok
+	return urls
 }
 
 func (b *Bridge) drainAgentDecisions(ctx context.Context, sessionID string) ([]json.RawMessage, error) {

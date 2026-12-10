@@ -24,6 +24,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"papio/internal/acquisitionagent"
 	"papio/internal/bibparse"
 	"papio/internal/credential"
 	"papio/internal/routes"
@@ -978,10 +979,127 @@ func (d Drive) validate() error {
 }
 
 // Agent enrolls this profile in optional acquisition decisions. Credentials
-// remain in the OS credential store, never in this configuration.
+// remain in the OS credential store, never in this configuration. A zero
+// limit means its default, so a section written by an older papio loads
+// unchanged and Save never adds keys an older binary would reject.
 type Agent struct {
-	Backend       string `toml:"backend,omitempty"`
-	CredentialRef string `toml:"credential_ref,omitempty"`
+	// Backend is "", "typesafe", "openai" or "command"; empty disables
+	// stored-key lookup.
+	Backend string `toml:"backend,omitempty"`
+	// Model is required for openai and overrides jev-latest for typesafe.
+	Model string `toml:"model,omitempty"`
+	// BaseURL is the openai API root: https, or http for a loopback host.
+	BaseURL string `toml:"base_url,omitempty"`
+	// Command is the command backend's argv; no shell, absolute program.
+	Command        []string `toml:"command,omitempty"`
+	CredentialRef  string   `toml:"credential_ref,omitempty"`
+	MaxDecisions   int      `toml:"max_decisions,omitempty"`
+	AttemptSeconds int      `toml:"attempt_seconds,omitempty"`
+	RequestSeconds int      `toml:"request_seconds,omitempty"`
+}
+
+// Agent backends and limit defaults.
+const (
+	AgentBackendTypeSafe = "typesafe"
+	AgentBackendOpenAI   = "openai"
+	AgentBackendCommand  = "command"
+
+	DefaultAgentMaxDecisions   = 60
+	DefaultAgentAttemptSeconds = 600
+	DefaultAgentRequestSeconds = 30
+)
+
+// AgentLimits are the effective ceilings of one drive attempt and of one
+// backend request.
+type AgentLimits struct {
+	MaxDecisions int
+	Attempt      time.Duration
+	Request      time.Duration
+}
+
+// Limits returns the effective ceilings; a nil section uses every default.
+func (a *Agent) Limits() AgentLimits {
+	l := AgentLimits{DefaultAgentMaxDecisions, DefaultAgentAttemptSeconds * time.Second, DefaultAgentRequestSeconds * time.Second}
+	if a == nil {
+		return l
+	}
+	if a.MaxDecisions > 0 {
+		l.MaxDecisions = a.MaxDecisions
+	}
+	if a.AttemptSeconds > 0 {
+		l.Attempt = time.Duration(a.AttemptSeconds) * time.Second
+	}
+	if a.RequestSeconds > 0 {
+		l.Request = time.Duration(a.RequestSeconds) * time.Second
+	}
+	return l
+}
+
+// CommandArgv returns the command with a leading "~/" in its program
+// expanded at run time; the configuration keeps argv as written.
+func (a *Agent) CommandArgv() []string {
+	if a == nil || len(a.Command) == 0 {
+		return nil
+	}
+	argv := slices.Clone(a.Command)
+	argv[0] = expandHome(argv[0])
+	return argv
+}
+
+// validate checks the section's own keys; credential_ref is checked with the
+// other references. Messages name the key and never quote its value.
+func (a *Agent) validate() error {
+	if a == nil {
+		return nil
+	}
+	switch a.Backend {
+	case "", AgentBackendTypeSafe, AgentBackendOpenAI, AgentBackendCommand:
+	default:
+		return errors.New("agent.backend must be empty, typesafe, openai or command")
+	}
+	if a.Model != "" && a.Backend != AgentBackendTypeSafe && a.Backend != AgentBackendOpenAI {
+		return errors.New("agent.model requires backend typesafe or openai")
+	}
+	if a.Model != "" && !acquisitionagent.IsModelName(a.Model) {
+		return errors.New("agent.model must be at most 200 characters of letters, digits and . _ : / @ + -, starting with a letter or digit")
+	}
+	if a.Backend == AgentBackendOpenAI && a.Model == "" {
+		return errors.New("agent.model is required for backend openai")
+	}
+	if a.BaseURL != "" && a.Backend != AgentBackendOpenAI {
+		return errors.New("agent.base_url requires backend openai")
+	}
+	if a.Backend == AgentBackendOpenAI {
+		if a.BaseURL == "" {
+			return errors.New("agent.base_url is required for backend openai")
+		}
+		if _, err := acquisitionagent.ValidateBaseURL(a.BaseURL); err != nil {
+			return fmt.Errorf("agent.base_url %w", err)
+		}
+	}
+	if a.Command != nil && a.Backend != AgentBackendCommand {
+		return errors.New("agent.command requires backend command")
+	}
+	if a.Backend == AgentBackendCommand {
+		if err := validateLibraryCommandArgv(a.Command); err != nil {
+			return errors.New("agent.command must be a non-empty argv whose first element is an absolute program path (a leading \"~/\" is allowed), with no NUL byte")
+		}
+	}
+	for _, limit := range []struct {
+		name          string
+		value, lo, hi int
+	}{
+		{"agent.max_decisions", a.MaxDecisions, 1, 500},
+		// The extension ends an attempt after 600 s and discards a decision
+		// request after 45 s; a longer ceiling here would never be honored.
+		{"agent.attempt_seconds", a.AttemptSeconds, 30, 600},
+		{"agent.request_seconds", a.RequestSeconds, 5, 40},
+	} {
+		if limit.value != 0 && (limit.value < limit.lo || limit.value > limit.hi) {
+			return fmt.Errorf("%s must be in %d..%d", limit.name, limit.lo, limit.hi)
+		}
+	}
+	return nil
 }
 
 // Filing enables the durable, replay-safe folder destination. Empty disables it.
@@ -1329,8 +1447,8 @@ func (c *Config) validate() error {
 	if err := c.validateCredentialReferences(); err != nil {
 		return err
 	}
-	if c.Agent != nil && c.Agent.Backend != "" && c.Agent.Backend != "typesafe" {
-		return errors.New("agent.backend must be empty or typesafe")
+	if err := c.Agent.validate(); err != nil {
+		return err
 	}
 	switch c.AccessMode {
 	case "", ModeConservative, ModeAssisted, ModeDelegated:

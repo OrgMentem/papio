@@ -387,7 +387,7 @@ func setCredential(cmd *cobra.Command, opt *options, deps credentialConfigDepend
 		return credentialConfigResult{}, err
 	}
 	if target == "agent.typesafe" {
-		_, _ = fmt.Fprintln(opt.errOut, "Enabling TypeSafe/Jev sends article DOIs, bounded titles and sanitized control descriptions to TypeSafe.")
+		_, _ = fmt.Fprintln(opt.errOut, agentDisclosure(agentKeyRecipient(cfg)))
 	}
 	structured := target == "sources.openaire" || target == "notify.webhook"
 	if structured && !stdin {

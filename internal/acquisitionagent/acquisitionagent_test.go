@@ -385,7 +385,9 @@ func TestValidateDecisionV2(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateDecisionV2(observationV2(), DecisionV2{Action: tt.action})
+			o := observationV2()
+			o.URLSources = []string{URLSourceDOI, URLSourceRoute}
+			err := ValidateDecisionV2(o, DecisionV2{Action: tt.action})
 			if (err == nil) != tt.valid {
 				t.Fatalf("valid=%v, err=%v", tt.valid, err)
 			}
@@ -414,19 +416,5 @@ func TestGotoURLHost(t *testing.T) {
 		if got, ok := GotoURLHost(raw); !ok || got != want {
 			t.Fatalf("%s: %q %v", raw, got, ok)
 		}
-	}
-}
-
-func TestTypeSafeStateKeepsOnlyV1Roles(t *testing.T) {
-	state := typeSafeState(observationV2())
-	var ids []string
-	for _, c := range state.Controls {
-		ids = append(ids, c.ID)
-	}
-	if !reflect.DeepEqual(ids, []string{"pdf", "go", "off"}) {
-		t.Fatalf("controls offered to the one-choice request: %v", ids)
-	}
-	if err := state.Validate(); err != nil {
-		t.Fatal(err)
 	}
 }

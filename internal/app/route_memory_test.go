@@ -14,7 +14,6 @@ import (
 const (
 	routeMemoryOpenURL      = "https://openurl.example.edu/resolve"
 	routeMemoryOtherOpenURL = "https://other-openurl.example.edu/resolve"
-	routeMemoryPlainOpenURL = "https://plain-openurl.example.edu/resolve"
 )
 
 func routeMemoryService(t *testing.T) (*Service, *job.Store) {
@@ -24,7 +23,6 @@ func routeMemoryService(t *testing.T) (*Service, *job.Store) {
 	svc.Config.Browser.Resolvers = map[string]config.Institution{
 		"example": {OpenURLBase: routeMemoryOpenURL, OpenAthensDomain: "example.edu"},
 		"other":   {OpenURLBase: routeMemoryOtherOpenURL, OpenAthensDomain: "example.edu"},
-		"plain":   {OpenURLBase: routeMemoryPlainOpenURL},
 	}
 	return svc, jobs
 }
@@ -75,34 +73,67 @@ func firstRouteOf(t *testing.T, jobs *job.Store, jobID string) (detail string, p
 	return actions[0].Detail, publisherFirst, libraryFirst
 }
 
-// teachLibraryFirst runs one job through a publisher refusal and a validated
-// library PDF, which is what route memory learns from.
-func teachLibraryFirst(t *testing.T, svc *Service, jobs *job.Store, doi string) {
+// teachLibraryFirst runs one job through a publisher refusal and a library
+// PDF that the browser delivered and validation accepted, which is what
+// route memory learns from.
+func teachLibraryFirst(t *testing.T, svc *Service, jobs *job.Store, requestID, doi string) {
 	t.Helper()
 	ctx := context.Background()
-	row := exhaustRouteMemoryJob(t, svc, jobs, "wr_route_memory_teacher", "example", "", &protocol.Identifiers{DOI: doi})
+	row := exhaustRouteMemoryJob(t, svc, jobs, requestID, "example", "", &protocol.Identifiers{DOI: doi})
 	if detail, _, _ := firstRouteOf(t, jobs, row.ID); detail != job.PublisherFirstHandoffDetail {
 		t.Fatalf("teacher first route = %q, want publisher first", detail)
 	}
 	if fell, err := jobs.FallBackFromPublisherFirstHandoff(ctx, row.ID, InstitutionalOpenURLHandoffDetail, "no_entitlement"); err != nil || !fell {
 		t.Fatalf("teacher fallback=%v err=%v", fell, err)
 	}
-	if err := jobs.UpsertArtifact(ctx, job.Artifact{SHA256: "sha-route-memory-teacher", SizeBytes: 1, MIME: "application/pdf", IdentityResult: "pass", Path: "/artifacts/teacher"}); err != nil {
+	sha := "sha-" + requestID
+	if err := jobs.UpsertArtifact(ctx, job.Artifact{SHA256: sha, SizeBytes: 1, MIME: "application/pdf", IdentityResult: "pass", Path: "/artifacts/" + sha}); err != nil {
 		t.Fatal(err)
 	}
-	for _, step := range [][2]string{{job.StateAwaitingHuman, job.StateFetching}, {job.StateFetching, job.StateValidating}} {
-		if err := jobs.Transition(ctx, row.ID, step[0], step[1], nil); err != nil {
-			t.Fatal(err)
+	key := "browser-adopt:sha256:" + sha
+	if _, err := jobs.InsertCandidates(ctx, row.ID, []job.Candidate{{
+		JobID: row.ID, Source: "browser", URLRedacted: "browser://adopted-download", URLKey: key, Version: "unknown",
+		AccessBasis: "manual", ReuseLicense: "unknown", ExpectedMIME: "application/pdf", Direct: true, IdentityConfidence: 0.5,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := jobs.CandidateIDByKey(ctx, row.ID, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.Transition(ctx, row.ID, job.StateAwaitingHuman, job.StateFetching, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.Transition(ctx, row.ID, job.StateFetching, job.StateValidating, nil, job.WithCandidate(candidate)); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.Transition(ctx, row.ID, job.StateValidating, job.StateReady, nil, job.WithArtifact(sha)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertFirstRoute(t *testing.T, jobs *job.Store, jobID string, wantLibraryFirst, wantPublisherFirst bool) {
+	t.Helper()
+	detail, publisherFirst, libraryFirst := firstRouteOf(t, jobs, jobID)
+	switch {
+	case wantLibraryFirst:
+		if detail != InstitutionalOpenURLHandoffDetail || libraryFirst != 1 || publisherFirst != 0 {
+			t.Fatalf("first route = %q, publisher-first=%d library-first=%d; want the library first", detail, publisherFirst, libraryFirst)
 		}
-	}
-	if err := jobs.Transition(ctx, row.ID, job.StateValidating, job.StateReady, nil, job.WithArtifact("sha-route-memory-teacher")); err != nil {
-		t.Fatal(err)
+	case wantPublisherFirst:
+		if detail != job.PublisherFirstHandoffDetail || publisherFirst != 1 || libraryFirst != 0 {
+			t.Fatalf("first route = %q, publisher-first=%d library-first=%d; want publisher first as before", detail, publisherFirst, libraryFirst)
+		}
+	default:
+		if detail != InstitutionalOpenURLHandoffDetail || publisherFirst != 0 || libraryFirst != 0 {
+			t.Fatalf("first route = %q, publisher-first=%d library-first=%d; want the resolver as before", detail, publisherFirst, libraryFirst)
+		}
 	}
 }
 
 func TestRouteMemoryPutsTheLibraryFirstOnlyForItsProfileAndPrefix(t *testing.T) {
 	svc, jobs := routeMemoryService(t)
-	teachLibraryFirst(t, svc, jobs, "10.1016/j.teacher.2026.01")
+	teachLibraryFirst(t, svc, jobs, "wr_route_memory_teacher", "10.1016/j.teacher.2026.01")
 
 	for i, tc := range []struct {
 		name, resolver, mode string
@@ -114,28 +145,27 @@ func TestRouteMemoryPutsTheLibraryFirstOnlyForItsProfileAndPrefix(t *testing.T) 
 		{"same profile, another prefix", "example", "", &protocol.Identifiers{DOI: "10.1080/0144929x.2026.1"}, false, true},
 		{"another profile, same prefix", "other", "", &protocol.Identifiers{DOI: "10.1016/j.other.2026.03"}, false, true},
 		{"assisted job keeps publisher first", "example", config.ModeAssisted, &protocol.Identifiers{DOI: "10.1016/j.assisted.2026.04"}, false, true},
-		{"profile without an OpenAthens domain", "plain", "", &protocol.Identifiers{DOI: "10.1176/appi.ajp.2026.1"}, false, true},
 		{"no DOI keeps the resolver", "example", "", &protocol.Identifiers{PMID: "31234567"}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			row := exhaustRouteMemoryJob(t, svc, jobs, fmt.Sprintf("wr_route_memory_%d", i), tc.resolver, tc.mode, tc.ids)
-			detail, publisherFirst, libraryFirst := firstRouteOf(t, jobs, row.ID)
-			switch {
-			case tc.wantLibraryFirst:
-				if detail != InstitutionalOpenURLHandoffDetail || libraryFirst != 1 || publisherFirst != 0 {
-					t.Fatalf("first route = %q, publisher-first=%d library-first=%d; want the library first", detail, publisherFirst, libraryFirst)
-				}
-			case tc.wantPublisherFirst:
-				if detail != job.PublisherFirstHandoffDetail || publisherFirst != 1 || libraryFirst != 0 {
-					t.Fatalf("first route = %q, publisher-first=%d library-first=%d; want publisher first as before", detail, publisherFirst, libraryFirst)
-				}
-			default:
-				if detail != InstitutionalOpenURLHandoffDetail || publisherFirst != 0 || libraryFirst != 0 {
-					t.Fatalf("first route = %q, publisher-first=%d library-first=%d; want the resolver as before", detail, publisherFirst, libraryFirst)
-				}
-			}
+			assertFirstRoute(t, jobs, row.ID, tc.wantLibraryFirst, tc.wantPublisherFirst)
 		})
 	}
+}
+
+// Route memory applies only with a valid OpenAthens domain. A profile that
+// learned library-first for a prefix and then lost its domain offers that
+// prefix's packaged publisher route first, as before route memory.
+func TestRouteMemoryNeedsTheOpenAthensDomain(t *testing.T) {
+	svc, jobs := routeMemoryService(t)
+	teachLibraryFirst(t, svc, jobs, "wr_route_memory_teacher_ajp", "10.1176/appi.ajp.2026.10")
+	trained := exhaustRouteMemoryJob(t, svc, jobs, "wr_route_memory_trained", "example", "", &protocol.Identifiers{DOI: "10.1176/appi.ajp.2026.11"})
+	assertFirstRoute(t, jobs, trained.ID, true, false)
+
+	svc.Config.Browser.Resolvers["example"] = config.Institution{OpenURLBase: routeMemoryOpenURL}
+	row := exhaustRouteMemoryJob(t, svc, jobs, "wr_route_memory_no_domain", "example", "", &protocol.Identifiers{DOI: "10.1176/appi.ajp.2026.12"})
+	assertFirstRoute(t, jobs, row.ID, false, true)
 }
 
 // After both routes refuse, exhaustion ends the job no_entitlement, unless an
@@ -150,7 +180,7 @@ func TestBothRoutesRefusingEndsNoEntitlementUnlessOpenAccessRemains(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, jobs := routeMemoryService(t)
-			teachLibraryFirst(t, svc, jobs, "10.1016/j.teacher.2026.05")
+			teachLibraryFirst(t, svc, jobs, "wr_route_memory_teacher", "10.1016/j.teacher.2026.05")
 			row := exhaustRouteMemoryJob(t, svc, jobs, "wr_route_memory_both", "example", "", &protocol.Identifiers{DOI: "10.1016/j.both.2026.06"})
 			if fell, err := jobs.FallBackToPublisherAfterLibraryFirst(ctx, row.ID, InstitutionalOpenURLHandoffDetail, "no_entitlement"); err != nil || !fell {
 				t.Fatalf("library refusal fallback=%v err=%v", fell, err)

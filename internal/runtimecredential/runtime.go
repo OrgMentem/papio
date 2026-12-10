@@ -127,20 +127,28 @@ func TakeEnvironment(cfg config.Config) (*EnvironmentSnapshot, error) {
 // Resolve reads only the records explicitly bound to this profile. Legacy
 // literals keep their old client semantics until explicit migration. The old
 // TypeSafe path-derived record and environment override remain compatibility
-// inputs only when this profile has no new reference.
+// inputs only when this profile has no new reference, and only for TypeSafe:
+// they never reach an openai or command backend.
 func Resolve(ctx context.Context, cfg config.Config, reader credential.Reader, legacy LegacyLoader, env LookupEnv) *Runtime {
 	if env == nil {
 		env = func(string) (string, bool) { return "", false }
 	}
 	r := &Runtime{cfg: cfg, resolved: credential.Resolve(ctx, cfg.CredentialBindings(), reader, env)}
 	r.agentStatus = credential.Status{Target: "agent.typesafe", Source: "none", State: "not_configured"}
+	backend := ""
+	if cfg.Agent != nil {
+		backend = cfg.Agent.Backend
+	}
 	if cfg.Agent != nil && cfg.Agent.CredentialRef != "" {
 		// A reference never enrolls an otherwise disabled backend.
-		if cfg.Agent.Backend == "typesafe" {
+		if backend == config.AgentBackendTypeSafe || backend == config.AgentBackendOpenAI {
 			if record, ok := r.resolved.Record("agent.typesafe"); ok {
 				r.agentKey = record.APIKey
 			}
 		}
+		return r
+	}
+	if backend == config.AgentBackendOpenAI || backend == config.AgentBackendCommand {
 		return r
 	}
 	key, overridden := env(legacyAgentEnv)
@@ -151,7 +159,7 @@ func Resolve(ctx context.Context, cfg config.Config, reader credential.Reader, l
 			return r
 		} // Legacy empty override explicitly disables.
 	} else {
-		if cfg.Agent == nil || cfg.Agent.Backend != "typesafe" {
+		if backend != config.AgentBackendTypeSafe {
 			return r
 		}
 		r.agentStatus.Source = "legacy"

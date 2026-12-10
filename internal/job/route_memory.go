@@ -83,10 +83,21 @@ func (k RouteMemoryKey) valid() bool {
 }
 
 // LibraryFirst reports whether route memory puts the library route first for
-// key: the newest witness whose job holds a validated main artifact records
-// a library route that followed a publisher refusal. A newer validated
-// publisher-first witness clears it. The read uses the witness index, never
-// job history.
+// key: the newest witness whose route produced a validated main artifact
+// records a library route that followed a publisher refusal. A newer
+// validated publisher-first witness clears it. The read starts from the
+// witness index; the only job history it reads is one job's events between
+// its witness and its artifact.
+//
+// The artifact counts for the witness's route only when the route produced
+// it: the browser delivered it (an adopted browser download, not a fetched
+// candidate or a supplied file), after the witness was written, and in the
+// same route attempt. Between the witness and the artifact the job started no
+// new attempt (job.retry_requested: a fallback, an operator redrive or an
+// explicit publisher retry), never went back to rediscovery (a transition to
+// resolving, after which open access or another handoff may supply the PDF),
+// and was offered no provider direct GET, whose PDF comes from the publisher
+// and not from the library.
 func (js *Store) LibraryFirst(ctx context.Context, key RouteMemoryKey) (bool, error) {
 	if !key.valid() {
 		return false, nil
@@ -95,8 +106,14 @@ func (js *Store) LibraryFirst(ctx context.Context, key RouteMemoryKey) (bool, er
 	err := js.S.DB().QueryRowContext(ctx, `SELECT w.route FROM route_memory_witnesses w
 		JOIN jobs j ON j.id = w.job_id
 		JOIN job_artifacts a ON a.job_id = w.job_id AND a.role = 'main' AND a.artifact_sha256 = j.artifact_sha256
+		JOIN candidates c ON c.id = a.candidate_id AND c.job_id = w.job_id
 		WHERE w.institution_profile = ? AND w.doi_prefix = ? AND a.identity_result IN ('pass','user_confirmed')
-		ORDER BY a.created_at DESC, w.job_id DESC LIMIT 1`, key.Profile, key.DOIPrefix).Scan(&route)
+		AND c.source = 'browser' AND a.created_at >= w.updated_at
+		AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = w.job_id AND e.at > w.updated_at AND e.at <= a.created_at AND (
+			e.kind = 'job.retry_requested'
+			OR (e.kind = 'job.transition' AND json_extract(e.detail_json, '$.to') = ?)
+			OR (e.kind = 'browser.direct_route' AND json_extract(e.detail_json, '$.phase') = 'offered')))
+		ORDER BY a.created_at DESC, w.job_id DESC LIMIT 1`, key.Profile, key.DOIPrefix, StateResolving).Scan(&route)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -104,6 +121,47 @@ func (js *Store) LibraryFirst(ctx context.Context, key RouteMemoryKey) (bool, er
 		return false, err
 	}
 	return route == routeWitnessLibraryAfterRefusal, nil
+}
+
+// RouteFallbackAwaitingBrowser reports whether the job's current attempt is a
+// route fallback (publisher-first to library, or library-first to publisher)
+// that the browser has not begun yet. The provider outcome carries no attempt
+// identity, so a refusal that arrives in this window is a repeat of the
+// refusal that installed the fallback, not the new route's answer.
+//
+// The browser has begun the new attempt once it acknowledged the new offer
+// (browser.job_accept, sent for every job_offer before its tab is driven and
+// ordered after anything the extension sent for the old route), started the
+// new attempt's generic drive epoch, or claimed a materialization candidate
+// of the new attempt (the claim-paced offer, which sends no job_accept, cannot
+// navigate without one).
+func (js *Store) RouteFallbackAwaitingBrowser(ctx context.Context, jobID string) (bool, error) {
+	var waiting bool
+	err := js.S.DB().QueryRowContext(ctx, `WITH f AS (
+			SELECT seq, json_extract(detail_json, '$.reason') AS reason FROM events
+			WHERE job_id = ? AND kind = 'job.retry_requested' ORDER BY seq DESC LIMIT 1)
+		SELECT EXISTS (SELECT 1 FROM f WHERE reason IN (?, ?))
+		AND NOT EXISTS (SELECT 1 FROM events e, f WHERE e.job_id = ? AND e.seq > f.seq
+			AND e.kind IN ('browser.job_accept', 'browser.provider_drive_epoch_started'))
+		AND NOT EXISTS (SELECT 1 FROM materialization_claims m JOIN browser_candidates c ON c.id = m.candidate_id
+			WHERE c.job_id = ? AND c.job_attempt_revision =
+				(SELECT COUNT(*) + 1 FROM events WHERE job_id = ? AND kind = 'job.retry_requested'))`,
+		jobID, PublisherFirstFallbackReason, LibraryFirstFallbackReason, jobID, jobID, jobID).Scan(&waiting)
+	return waiting, err
+}
+
+// CurrentAttemptIsLibraryFallback reports whether the job's current attempt is
+// the library route that follows a publisher-first refusal. That attempt is
+// offered through the institution's resolver only: provider evidence from the
+// refused publisher attempt must not turn it into a publisher direct GET.
+func (js *Store) CurrentAttemptIsLibraryFallback(ctx context.Context, jobID string) (bool, error) {
+	var reason sql.NullString
+	err := js.S.DB().QueryRowContext(ctx, `SELECT json_extract(detail_json, '$.reason') FROM events
+		WHERE job_id = ? AND kind = 'job.retry_requested' ORDER BY seq DESC LIMIT 1`, jobID).Scan(&reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return reason.String == PublisherFirstFallbackReason, err
 }
 
 // RecordPublisherFirstOffer records the job's one publisher-first offer and,
@@ -155,13 +213,14 @@ func (js *Store) RecordLibraryFirstOffer(ctx context.Context, jobID, adapterID s
 }
 
 // FallBackToPublisherAfterLibraryFirst hands a library-first job whose
-// library route refused to the publisher route, once. In one transaction it
-// replaces the open institutional handoff with the publisher-first handoff,
-// records the publisher-first offer and its witness, and starts the next
-// materialization attempt. It reports false, changing nothing, when the job
-// is not library-first, its publisher route was already offered, the
-// institutional route already proved empty, or its open handoff is not the
-// institutional route.
+// library route ended without a PDF to the publisher route, once. In one
+// transaction it resolves the open institutional handoff, opens a fresh
+// publisher-first handoff (its own creation time, so offer pacing does not
+// treat it as already old), records the publisher-first offer and its
+// witness, and starts the next materialization attempt. It reports false,
+// changing nothing, when the job is not library-first, its publisher route
+// was already offered, the institutional route already proved empty, or its
+// open handoff is not the institutional route.
 func (js *Store) FallBackToPublisherAfterLibraryFirst(ctx context.Context, jobID, institutionalDetail, failure string) (bool, error) {
 	tx, err := js.S.DB().BeginTx(ctx, nil)
 	if err != nil {
@@ -196,6 +255,10 @@ func (js *Store) FallBackToPublisherAfterLibraryFirst(ctx context.Context, jobID
 		return false, err
 	}
 	now := store.Now()
+	if _, err := tx.ExecContext(ctx, `UPDATE human_actions SET status='resolved', resolved_at=?
+		WHERE job_id=? AND kind='openurl_handoff' AND status='open'`, now, jobID); err != nil {
+		return false, err
+	}
 	if _, err := js.OpenHumanActionTx(ctx, tx, jobID, "openurl_handoff", PublisherFirstHandoffDetail, now, Access(true, "paywall")); err != nil {
 		return false, err
 	}

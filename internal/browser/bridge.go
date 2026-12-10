@@ -8610,6 +8610,20 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 	if job.Terminal(rowForEvidence.State) {
 		return nil
 	}
+	if routeEndingOutcome(p.Outcome) {
+		// A route fallback installed by an earlier outcome is a new attempt.
+		// The outcome names no attempt, so one that arrives before the
+		// browser began the new attempt repeats the old route's ending (two
+		// page callbacks can classify one refusal page): record it and change
+		// nothing, or it would close the fallback before it ran.
+		awaiting, err := b.jobs.RouteFallbackAwaitingBrowser(ctx, jobID)
+		if err != nil {
+			return err
+		}
+		if awaiting {
+			return b.jobs.RecordEvent(ctx, jobID, "browser.route_outcome_superseded", map[string]any{"outcome": p.Outcome})
+		}
+	}
 	if (p.Outcome == "human_auth_required" || p.Outcome == "terms_acceptance_required") &&
 		!rowForEvidence.Work.HasFetchableIdentifier() {
 		if err := b.resolveHandoff(ctx, jobID, "resolved"); err != nil {
@@ -8804,11 +8818,19 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 			}
 		}
 		// A failed publisher-first DOI offer is not the job's last route: the
-		// institution's resolver is next. A PDF viewer means the DOI route
-		// reached the paper, so that outcome keeps its manual step.
-		if publisherFirst && driveEnded && p.Outcome != "native_viewer_download_required" {
-			if fellBack, err := b.fallbackOAHandoff(ctx, jobID, p.Outcome); err != nil || fellBack {
-				return err
+		// institution's resolver is next. A library-first job's failed library
+		// route likewise hands the job to its one publisher fallback. A PDF
+		// viewer means the route reached the paper, so that outcome keeps its
+		// manual step.
+		if driveEnded && p.Outcome != "native_viewer_download_required" {
+			if publisherFirst {
+				if fellBack, err := b.fallbackOAHandoff(ctx, jobID, p.Outcome); err != nil || fellBack {
+					return err
+				}
+			} else if !publisherRoute {
+				if fellBack, err := b.fallbackLibraryFirstHandoff(ctx, jobID, p.Outcome); err != nil || fellBack {
+					return err
+				}
 			}
 		}
 		if err := b.resolveHandoff(ctx, jobID, "resolved"); err != nil {
@@ -13119,8 +13141,14 @@ func (b *Bridge) offerableAccessMode(row job.Row) (string, bool) {
 // directRouteCandidates loads the public identifiers that the compiled route
 // table can consume. Direct routes are provider-scoped: a missing provider
 // hint is deliberately not treated as "all providers", because that would
-// turn an arbitrary DOI into an unrelated provider navigation.
+// turn an arbitrary DOI into an unrelated provider navigation. The library
+// attempt that follows a publisher-first refusal has none: it goes through
+// the institution's resolver, and the refused publisher's own evidence must
+// not turn it into a publisher direct GET.
 func (b *Bridge) directRouteCandidates(ctx context.Context, row job.Row) ([]routes.Candidate, error) {
+	if libraryFallback, err := b.jobs.CurrentAttemptIsLibraryFallback(ctx, row.ID); err != nil || libraryFallback {
+		return nil, err
+	}
 	identifiers := make(map[string]string, 2)
 	if row.Work.DOI != "" {
 		identifiers["doi"] = row.Work.DOI
@@ -14000,11 +14028,22 @@ func (b *Bridge) handoffOutcome(ctx context.Context, jobID string, p *protocol.H
 	return nil
 }
 
+// routeEndingOutcome reports whether a provider outcome ends the current
+// route attempt and can therefore move the job to its next route.
+func routeEndingOutcome(outcome string) bool {
+	switch outcome {
+	case "no_entitlement", "document_delivery_available", "wrong_work", "ui_changed", "native_viewer_download_required":
+		return true
+	default:
+		return false
+	}
+}
+
 // fallbackLibraryFirstHandoff hands a library-first job whose library route
-// refused to its publisher route, once (spec agent-actions-v2 section 8.2).
-// The publisher route is a new attempt: the publisher-first event it records
-// makes providerDriveEpochForOffer supersede the library epoch and offer a
-// fresh generic one.
+// ended without a PDF to its publisher route, once (spec agent-actions-v2
+// section 8.2). The publisher route is a new attempt in a fresh action: the
+// publisher-first event it records makes providerDriveEpochForOffer
+// supersede the library epoch and offer a fresh generic one.
 func (b *Bridge) fallbackLibraryFirstHandoff(ctx context.Context, jobID, failure string) (bool, error) {
 	fellBack, err := b.jobs.FallBackToPublisherAfterLibraryFirst(ctx, jobID, app.InstitutionalOpenURLHandoffDetail, failure)
 	if err != nil || !fellBack {

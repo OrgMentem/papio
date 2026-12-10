@@ -47,17 +47,36 @@ func publisherFirstJob(t *testing.T, js *Store, reqID string, key RouteMemoryKey
 }
 
 // validatedArtifact moves a parked job through validation with a main
-// artifact whose identity check gave identity.
+// artifact that the browser delivered and whose identity check gave
+// identity.
 func validatedArtifact(t *testing.T, js *Store, jobID, sha, identity string) {
+	t.Helper()
+	artifactFrom(t, js, jobID, StateAwaitingHuman, "browser", sha, identity)
+}
+
+// artifactFrom moves a job from state through fetching and validation with a
+// main artifact of a candidate from source.
+func artifactFrom(t *testing.T, js *Store, jobID, from, source, sha, identity string) {
 	t.Helper()
 	ctx := context.Background()
 	if err := js.UpsertArtifact(ctx, Artifact{SHA256: sha, SizeBytes: 1, MIME: "application/pdf", IdentityResult: identity, Path: "/artifacts/" + sha}); err != nil {
 		t.Fatal(err)
 	}
-	if err := js.Transition(ctx, jobID, StateAwaitingHuman, StateFetching, nil); err != nil {
+	key := source + ":sha256:" + sha
+	if _, err := js.InsertCandidates(ctx, jobID, []Candidate{{
+		JobID: jobID, Source: source, URLRedacted: source + "://" + sha, URLKey: key, Version: "unknown",
+		AccessBasis: "manual", ReuseLicense: "unknown", ExpectedMIME: "application/pdf", Direct: true, IdentityConfidence: 0.5,
+	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := js.Transition(ctx, jobID, StateFetching, StateValidating, nil); err != nil {
+	candidate, err := js.CandidateIDByKey(ctx, jobID, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := js.Transition(ctx, jobID, from, StateFetching, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := js.Transition(ctx, jobID, StateFetching, StateValidating, nil, WithCandidate(candidate)); err != nil {
 		t.Fatal(err)
 	}
 	to := StateReady
@@ -264,4 +283,160 @@ func TestExplicitPublisherRetryDropsTheRouteWitness(t *testing.T) {
 	if err := js.S.DB().QueryRow(`SELECT COUNT(*) FROM route_memory_witnesses WHERE job_id=?`, id).Scan(&witnesses); err != nil || witnesses != 0 {
 		t.Fatalf("witnesses=%d err=%v", witnesses, err)
 	}
+}
+
+// teachLibrary writes route memory for key through a refused publisher and a
+// validated library PDF.
+func teachLibrary(t *testing.T, js *Store, reqID string, key RouteMemoryKey) {
+	t.Helper()
+	id := publisherFirstJob(t, js, reqID, key)
+	if fell, err := js.FallBackFromPublisherFirstHandoff(context.Background(), id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
+		t.Fatalf("fallback=%v err=%v", fell, err)
+	}
+	validatedArtifact(t, js, id, "sha-"+reqID, "pass")
+	assertLibraryFirst(t, js, key, true)
+}
+
+// Route memory counts an artifact for a witness only when the witness's
+// route, in the witness's attempt, produced it.
+func TestRouteMemoryBindsTheArtifactToTheWitnessRouteAndAttempt(t *testing.T) {
+	ctx := context.Background()
+	t.Run("operator redrive replaces the publisher route", func(t *testing.T) {
+		js := testStore(t)
+		teachLibrary(t, js, "teacher", routeMemoryElsevier)
+		// A library-first job's publisher fallback could not drive its page,
+		// so it parked a manual download on the publisher route with the
+		// publisher witness in place.
+		id := routeMemoryJob(t, js, "redriven", "example", "10.1016/redriven", routeMemoryInstitutional)
+		if recorded, err := js.RecordLibraryFirstOffer(ctx, id, "sciencedirect", routeMemoryElsevier); err != nil || !recorded {
+			t.Fatalf("library-first recorded=%v err=%v", recorded, err)
+		}
+		if fell, err := js.FallBackToPublisherAfterLibraryFirst(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
+			t.Fatalf("library-first fallback=%v err=%v", fell, err)
+		}
+		if _, err := js.S.DB().ExecContext(ctx, `UPDATE human_actions SET status='resolved' WHERE job_id=? AND status='open'`, id); err != nil {
+			t.Fatal(err)
+		}
+		manual, err := js.OpenHumanAction(ctx, id, "manual_download", "papio could not drive the provider page", Access(true, "landing_page"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		openURL := func(string) (string, bool) { return "https://openurl.example.edu/resolve", true }
+		noOA := func(string) bool { return false }
+		if _, err := js.RedriveInstitutionalHandoff(ctx, id, 1, openURL, noOA, false, routeMemoryInstitutional); err != nil {
+			t.Fatalf("redrive manual action %d: %v", manual, err)
+		}
+		// The PDF came from the library route the redrive opened, not from
+		// the publisher route the witness records: it must not clear memory.
+		validatedArtifact(t, js, id, "sha-redriven", "pass")
+		assertLibraryFirst(t, js, routeMemoryElsevier, true)
+	})
+	t.Run("rediscovery after the library witness", func(t *testing.T) {
+		js := testStore(t)
+		id := publisherFirstJob(t, js, "rediscovered", routeMemoryElsevier)
+		if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
+			t.Fatalf("fallback=%v err=%v", fell, err)
+		}
+		if err := js.Transition(ctx, id, StateAwaitingHuman, StateResolving, map[string]any{"reason": "proven_empty_route_repair"}); err != nil {
+			t.Fatal(err)
+		}
+		// Rediscovery parks the job on an open-access browser handoff, and the
+		// browser delivers that copy.
+		if err := js.ParkWithHumanAction(ctx, id, StateResolving, StateAwaitingHuman, "openurl_handoff", "open-access route",
+			map[string]any{"reason": "open_access_browser_handoff"}, Access(false, "anti_bot")); err != nil {
+			t.Fatal(err)
+		}
+		validatedArtifact(t, js, id, "sha-open-access", "pass")
+		assertLibraryFirst(t, js, routeMemoryElsevier, false)
+	})
+	t.Run("a fetched candidate in the library attempt", func(t *testing.T) {
+		js := testStore(t)
+		id := publisherFirstJob(t, js, "fetched", routeMemoryElsevier)
+		if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
+			t.Fatalf("fallback=%v err=%v", fell, err)
+		}
+		artifactFrom(t, js, id, StateAwaitingHuman, "unpaywall", "sha-fetched", "pass")
+		assertLibraryFirst(t, js, routeMemoryElsevier, false)
+	})
+	t.Run("a provider direct GET in the library attempt", func(t *testing.T) {
+		js := testStore(t)
+		id := publisherFirstJob(t, js, "direct-get", routeMemoryElsevier)
+		if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
+			t.Fatalf("fallback=%v err=%v", fell, err)
+		}
+		if err := js.RecordEvent(ctx, id, "browser.direct_route", map[string]any{"phase": "offered", "route_revision": "sciencedirect-pii-pdf/1"}); err != nil {
+			t.Fatal(err)
+		}
+		validatedArtifact(t, js, id, "sha-direct-get", "pass")
+		assertLibraryFirst(t, js, routeMemoryElsevier, false)
+	})
+}
+
+// A route fallback is a new attempt that the browser has not begun until it
+// acknowledges the new offer, starts the new attempt's drive epoch, or claims
+// a materialization candidate of the new attempt.
+func TestRouteFallbackAwaitsTheBrowser(t *testing.T) {
+	ctx := context.Background()
+	js := testStore(t)
+	awaiting := func(id string, want bool) {
+		t.Helper()
+		got, err := js.RouteFallbackAwaitingBrowser(ctx, id)
+		if err != nil || got != want {
+			t.Fatalf("RouteFallbackAwaitingBrowser = %v, %v; want %v", got, err, want)
+		}
+	}
+	plain := routeMemoryJob(t, js, "plain", "example", "10.1016/plain", routeMemoryInstitutional)
+	awaiting(plain, false)
+	for _, marker := range []string{"browser.job_accept", "browser.provider_drive_epoch_started"} {
+		id := publisherFirstJob(t, js, "fence-"+marker, routeMemoryElsevier)
+		if err := js.RecordEvent(ctx, id, marker, map[string]any{}); err != nil {
+			t.Fatal(err)
+		}
+		if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
+			t.Fatalf("fallback=%v err=%v", fell, err)
+		}
+		// The publisher attempt's own marker does not begin the new attempt.
+		awaiting(id, true)
+		if err := js.RecordEvent(ctx, id, marker, map[string]any{}); err != nil {
+			t.Fatal(err)
+		}
+		awaiting(id, false)
+	}
+	// The claim-paced offer sends no job_accept: a materialization claim on a
+	// candidate of the new attempt begins it, and one of the old attempt
+	// does not.
+	claimed := publisherFirstJob(t, js, "fence-claim", routeMemoryElsevier)
+	seedInstitutionProfile(t, js, "fence-claim-profile")
+	claim := func(candidate string, attempt int) {
+		t.Helper()
+		if _, err := js.S.DB().ExecContext(ctx, `INSERT INTO browser_candidates
+			(id, job_id, job_attempt_revision, institution_profile_id, institution_profile_revision, route_revision, route_class,
+			 identifier_strategy, pre_route_safety_key, safety_domain_id, adapter_revision, effect_contract_id, status, created_at, updated_at)
+			VALUES (?, ?, ?, 'fence-claim-profile', 1, 1, 'institutional', 'doi', 'pre-route', 'domain', 'adapter-1', 'effect-1', 'claimed', ?, ?)`,
+			candidate, claimed, attempt, store.Now(), store.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := js.S.DB().ExecContext(ctx, `INSERT INTO materialization_claims
+			(id, candidate_id, browser_holder_generation, materialization_kind, binding_id, phase, created_at, updated_at)
+			VALUES (?, ?, 1, 'browser_tab', ?, 'claimed', ?, ?)`,
+			candidate+"-claim", candidate, candidate+"-binding", store.Now(), store.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claim("fence-claim-publisher", 1)
+	if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, claimed, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
+		t.Fatalf("fallback=%v err=%v", fell, err)
+	}
+	awaiting(claimed, true)
+	claim("fence-claim-library", 2)
+	awaiting(claimed, false)
+	// An operator redrive after the fallback is not a route fallback.
+	redriven := publisherFirstJob(t, js, "fence-redrive", routeMemoryElsevier)
+	if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, redriven, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
+		t.Fatalf("fallback=%v err=%v", fell, err)
+	}
+	if err := js.RecordEvent(ctx, redriven, "job.retry_requested", map[string]any{"reason": "operator_redrive"}); err != nil {
+		t.Fatal(err)
+	}
+	awaiting(redriven, false)
 }

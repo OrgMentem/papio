@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -124,4 +125,228 @@ func TestAgentConfigSecretArgumentsAndFailedRemove(t *testing.T) {
 		t.Fatal("failed removal changed config or credential")
 	}
 	f.assertNoSecret(err, "private-file-error")
+}
+
+func agentResult(t *testing.T, f *credentialCLIFixture) agentConfigResult {
+	t.Helper()
+	var result agentConfigResult
+	decoder := json.NewDecoder(strings.NewReader(f.out.String()))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&result); err != nil {
+		t.Fatalf("result %q: %v", f.out.String(), err)
+	}
+	return result
+}
+
+func TestAgentConfigSetOpenAIStoresKeyAndReportsOnlyTheHost(t *testing.T) {
+	f := newCredentialCLIFixture(t)
+	f.env["PAPIO_TYPESAFE_API_KEY"] = "legacy-private"
+	args := []string{"set", "--backend", "openai", "--model", "gpt-4.1-mini", "--base-url", "https://llm.example/v1/private-path", "--key-stdin"}
+	if err := f.runAgent(args, "openai-private\n"); err != nil {
+		t.Fatal(err)
+	}
+	ref := f.reference("agent.typesafe")
+	want := config.Agent{Backend: "openai", Model: "gpt-4.1-mini", BaseURL: "https://llm.example/v1/private-path", CredentialRef: ref}
+	if got := f.config().Agent; got == nil || !reflect.DeepEqual(*got, want) || f.store.records[ref] != (credential.Record{Kind: credential.KindTypeSafe, APIKey: "openai-private"}) {
+		t.Fatalf("agent=%+v record=%+v", got, f.store.records[ref])
+	}
+	result := agentResult(t, f)
+	if result.Backend != "openai" || result.Model != "gpt-4.1-mini" || result.EndpointHost != "llm.example" || result.Credential != "stored" || result.Reference != ref || result.EnvironmentOverride != "ignored" {
+		t.Fatalf("set result %+v", result)
+	}
+	if !strings.Contains(f.diagnostic.String(), "llm.example") {
+		t.Fatal("set did not name the recipient")
+	}
+	f.assertNoSecret(nil, "openai-private", "legacy-private", "private-path")
+	if err := f.runAgent([]string{"status"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	status := agentResult(t, f)
+	if status.Backend != "openai" || status.Model != "gpt-4.1-mini" || status.EndpointHost != "llm.example" || status.Credential != "stored" || status.EnvironmentOverride != "ignored" {
+		t.Fatalf("status %+v", status)
+	}
+	f.assertNoSecret(nil, "openai-private", "legacy-private", "private-path")
+}
+
+func TestAgentConfigSetOpenAILoopbackWithoutKey(t *testing.T) {
+	f := newCredentialCLIFixture(t)
+	args := []string{"set", "--backend", "openai", "--model", "qwen2.5:7b", "--base-url", "http://127.0.0.1:11434/v1", "--key-stdin"}
+	if err := f.runAgent(args, "\n"); err != nil {
+		t.Fatal(err)
+	}
+	got := f.config().Agent
+	if got == nil || got.Backend != "openai" || got.CredentialRef != "" || f.store.saved != 0 {
+		t.Fatalf("agent=%+v saved=%d", got, f.store.saved)
+	}
+	if result := agentResult(t, f); result.Credential != "not_configured" || result.EndpointHost != "127.0.0.1:11434" || result.Reference != "" {
+		t.Fatalf("result %+v", result)
+	}
+	// A non-loopback endpoint refuses an empty key and changes nothing.
+	before := f.bytes()
+	err := f.runAgent([]string{"set", "--backend", "openai", "--model", "m", "--base-url", "https://llm.example/v1", "--key-stdin"}, "\n")
+	if !errors.Is(err, credential.ErrInvalidRecord) || string(f.bytes()) != string(before) || f.store.saved != 0 {
+		t.Fatalf("empty key for a remote endpoint: %v", err)
+	}
+}
+
+func TestAgentConfigSetCommandUsesNoKey(t *testing.T) {
+	f := newCredentialCLIFixture(t)
+	if err := f.runAgent([]string{"set", "--key-stdin"}, "typesafe-private\n"); err != nil {
+		t.Fatal(err)
+	}
+	old := f.reference("agent.typesafe")
+	f.deps.readSecret = func(io.Reader) ([]byte, error) { t.Fatal("command backend prompted for a key"); return nil, nil }
+	if err := f.runAgent([]string{"set", "--backend", "command", "--command", "/usr/local/bin/agent", "--command", "--private-flag"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	want := config.Agent{Backend: "command", Command: []string{"/usr/local/bin/agent", "--private-flag"}}
+	if got := f.config().Agent; got == nil || !reflect.DeepEqual(*got, want) || f.store.saved != 1 || f.store.deleted != 0 {
+		t.Fatalf("agent=%+v saved=%d deleted=%d", got, f.store.saved, f.store.deleted)
+	}
+	result := agentResult(t, f)
+	if result.Credential != "not_used" || result.Command != "/usr/local/bin/agent" || result.PreviousReference != old || result.Reference != "" {
+		t.Fatalf("result %+v", result)
+	}
+	if err := f.runAgent([]string{"status"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if status := agentResult(t, f); status.Backend != "command" || status.Command != "/usr/local/bin/agent" || status.Credential != "not_used" {
+		t.Fatalf("status %+v", status)
+	}
+	f.assertNoSecret(nil, "typesafe-private", "--private-flag")
+}
+
+// A changed backend never inherits the old key: the openai endpoint gets a
+// fresh record, and the TypeSafe record is only retained.
+func TestAgentConfigBackendChangeAsksForANewKey(t *testing.T) {
+	f := newCredentialCLIFixture(t)
+	if err := f.runAgent([]string{"set", "--model", "jev-1.13.0", "--key-stdin"}, "typesafe-private\n"); err != nil {
+		t.Fatal(err)
+	}
+	old := f.reference("agent.typesafe")
+	if got := f.config().Agent; got.Backend != "typesafe" || got.Model != "jev-1.13.0" {
+		t.Fatalf("typesafe set: %+v", got)
+	}
+	if err := f.runAgent([]string{"set", "--backend", "openai", "--model", "m", "--base-url", "https://llm.example/v1", "--key-stdin"}, "openai-private\n"); err != nil {
+		t.Fatal(err)
+	}
+	ref := f.reference("agent.typesafe")
+	if ref == old || f.store.records[ref].APIKey != "openai-private" || f.store.records[old].APIKey != "typesafe-private" || agentResult(t, f).PreviousReference != old {
+		t.Fatal("openai backend reused or lost the TypeSafe record")
+	}
+	// Without --backend the profile keeps openai and its settings.
+	if err := f.runAgent([]string{"set", "--key-stdin"}, "rotated-private\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.config().Agent; got.Backend != "openai" || got.Model != "m" || got.BaseURL != "https://llm.example/v1" || f.store.records[got.CredentialRef].APIKey != "rotated-private" {
+		t.Fatalf("rotation changed settings: %+v", got)
+	}
+	// A backend change starts from a clean section.
+	if err := f.runAgent([]string{"set", "--backend", "typesafe", "--key-stdin"}, "typesafe-again-private\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.config().Agent; got.Backend != "typesafe" || got.Model != "" || got.BaseURL != "" {
+		t.Fatalf("openai settings followed the change to typesafe: %+v", got)
+	}
+	f.assertNoSecret(nil, "typesafe-private", "openai-private", "rotated-private")
+}
+
+func TestAgentConfigSetRejectsInvalidSettingsBeforeAnyPrompt(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args []string
+		key  string
+	}{
+		"openai without base url": {[]string{"--backend", "openai", "--model", "m"}, "agent.base_url"},
+		"openai without model":    {[]string{"--backend", "openai", "--base-url", "https://llm.example/v1"}, "agent.model"},
+		"openai remote http":      {[]string{"--backend", "openai", "--model", "m", "--base-url", "http://llm.example/v1"}, "agent.base_url"},
+		"openai userinfo":         {[]string{"--backend", "openai", "--model", "m", "--base-url", "https://u:private@llm.example/v1"}, "agent.base_url"},
+		"command for typesafe":    {[]string{"--command", "/usr/local/bin/agent"}, "agent.command"},
+		"base url for typesafe":   {[]string{"--base-url", "https://llm.example/v1"}, "agent.base_url"},
+		"relative command":        {[]string{"--backend", "command", "--command", "agent"}, "agent.command"},
+		"command without argv":    {[]string{"--backend", "command"}, "agent.command"},
+		"model for command":       {[]string{"--backend", "command", "--command", "/bin/agent", "--model", "m"}, "agent.model"},
+		"unknown backend":         {[]string{"--backend", "local"}, "agent.backend"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCredentialCLIFixture(t)
+			f.deps.readSecret = func(io.Reader) ([]byte, error) { t.Fatal("prompted before validation"); return nil, nil }
+			before := f.bytes()
+			err := f.runAgent(append([]string{"set"}, tc.args...), "")
+			var usage *usageError
+			if !errors.As(err, &usage) || !strings.Contains(err.Error(), tc.key) || string(f.bytes()) != string(before) || f.store.saved != 0 {
+				t.Fatalf("err=%v", err)
+			}
+			f.assertNoSecret(err, "private")
+		})
+	}
+}
+
+// `config credentials status` reports the legacy TypeSafe variable as the
+// profile's backend sees it: openai and command never read it.
+func TestCredentialStatusEnvironmentOverrideFollowsTheBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		agent *config.Agent
+		want  string
+	}{
+		{"typesafe", &config.Agent{Backend: "typesafe"}, "enabled"},
+		{"no section", nil, "enabled"},
+		{"openai", &config.Agent{Backend: "openai", Model: "m", BaseURL: "https://llm.example/v1"}, "ignored"},
+		{"command", &config.Agent{Backend: "command", Command: []string{"/usr/local/bin/agent"}}, "ignored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCredentialCLIFixture(t)
+			cfg := f.config()
+			cfg.Agent = tc.agent
+			f.write(cfg)
+			f.env["PAPIO_TYPESAFE_API_KEY"] = "legacy-private"
+			if err := f.run([]string{"status", "agent.typesafe"}, ""); err != nil {
+				t.Fatal(err)
+			}
+			var envelope struct {
+				Credentials []credentialStatusRow `json:"credentials"`
+			}
+			if err := json.Unmarshal(f.out.Bytes(), &envelope); err != nil || len(envelope.Credentials) != 1 || envelope.Credentials[0].EnvironmentOverride != tc.want {
+				t.Fatalf("status %s: %v", f.out.String(), err)
+			}
+			f.assertNoSecret(nil, "legacy-private")
+		})
+	}
+}
+
+// Every path that enables agent decisions states what leaves the machine and
+// what never does, before it reads a key.
+func TestAgentDisclosureNamesWhatIsSentAndWhatIsNot(t *testing.T) {
+	for name, run := range map[string]func(*credentialCLIFixture) error{
+		"agent set typesafe": func(f *credentialCLIFixture) error {
+			return f.runAgent([]string{"set", "--key-stdin"}, "private-key\n")
+		},
+		"agent set openai": func(f *credentialCLIFixture) error {
+			return f.runAgent([]string{"set", "--backend", "openai", "--model", "m", "--base-url", "https://llm.example/v1", "--key-stdin"}, "private-key\n")
+		},
+		"agent set command": func(f *credentialCLIFixture) error {
+			return f.runAgent([]string{"set", "--backend", "command", "--command", "/usr/local/bin/agent"}, "")
+		},
+		"credentials set": func(f *credentialCLIFixture) error {
+			return f.run([]string{"set", "agent.typesafe", "--key-stdin"}, "private-key\n")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCredentialCLIFixture(t)
+			if err := run(f); err != nil {
+				t.Fatal(err)
+			}
+			text := f.diagnostic.String()
+			for _, phrase := range []string{"DOI and title", "host, path and title", "120 lines of visible page text", "control labels with link host and path", "action history",
+				"Query strings, fragments, cookies, password and card fields, and PDF bytes are never sent",
+				"names only the source of a typed value", "is sent as page text"} {
+				if !strings.Contains(text, phrase) {
+					t.Fatalf("disclosure lacks %q: %s", phrase, text)
+				}
+			}
+			if strings.Contains(text, "bounded titles") || strings.Contains(text, "typed values,") {
+				t.Fatal("old disclosure printed")
+			}
+		})
+	}
 }
