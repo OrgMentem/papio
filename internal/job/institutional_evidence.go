@@ -1224,7 +1224,12 @@ func reserveAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, in Authentic
 			if err != nil {
 				return nil, err
 			}
-			if occupied {
+			// A holder fence left this entry waiting on a surface nobody has
+			// reported gone (awaitSurfaceReconcile): its sign-in tab may still
+			// be open, and a replacement would be the institution's second.
+			fencedPending := current.State == AuthenticationEntryLeaseExpired &&
+				current.LeaseUntil != "" && current.LeaseUntil > nowText
+			if occupied || fencedPending {
 				expired = false
 			}
 		}

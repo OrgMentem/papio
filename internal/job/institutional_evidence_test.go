@@ -1158,11 +1158,28 @@ func TestGenerationFenceReleasesBoundHumanSlotUnlessInstitutionalEffectIsUnresol
 				t.Fatal(err)
 			}
 			if tc.wantReleased {
+				// The occupancy ends at once, but the fenced session never
+				// reported its tab, so the entry waits for the current
+				// holder's reconcile (or the bounded fallback) before anyone
+				// else may take it.
 				if count != 1 || gotClaim.Phase != "abandoned" ||
-					lease.State != AuthenticationEntryLeaseExpired || lease.OwnerBindingID != "" ||
-					lease.OwnerTabHint != nil || lease.LeaseUntil != "" {
-					t.Fatalf("fenced claim=%+v count=%d lease=%+v; want abandoned and free immediately",
+					lease.State != AuthenticationEntryLeaseExpired || lease.OwnerBindingID != claim.BindingID ||
+					lease.LeaseUntil == "" {
+					t.Fatalf("fenced claim=%+v count=%d lease=%+v; want abandoned and waiting on its surface",
 						gotClaim, count, lease)
+				}
+				if _, err := js.ReserveAuthenticationEntryLease(ctx, AuthenticationEntryLeaseInput{
+					AuthenticationClaimID: "claim-fenced-slot", LeaseID: "lease-next", OwnerID: "job-next",
+					BrowserHolderGeneration: 8, LeaseUntil: now.Add(time.Minute),
+				}); !errors.Is(err, ErrAuthenticationEntryLeaseBusy) {
+					t.Fatalf("reserve before the reconcile err=%v, want busy", err)
+				}
+				if freed, err := js.SettleFencedEntrySurfaces(ctx, nil, true, time.Now().UTC()); err != nil || freed != 1 {
+					t.Fatalf("reconcile without the tab freed %d, %v; want 1", freed, err)
+				}
+				if lease, _, err := js.GetAuthenticationEntryLease(ctx, "claim-fenced-slot"); err != nil ||
+					lease.OwnerBindingID != "" || lease.OwnerTabHint != nil || lease.LeaseUntil != "" {
+					t.Fatalf("lease after the reconcile = %+v, %v; want free", lease, err)
 				}
 			} else if count != 0 || gotClaim.Phase != "claimed" ||
 				lease.State != AuthenticationEntryLeaseHuman || lease.OwnerBindingID != claim.BindingID {

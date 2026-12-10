@@ -1846,10 +1846,12 @@ func (js *Store) AbandonStaleMaterializations(ctx context.Context, currentGenera
 	if err := consumeCloseAuthorizationsTx(ctx, tx, retiredBindings, now); err != nil {
 		return 0, err
 	}
-	// The retired binding no longer names a live surface. Release its entry
-	// in this transaction, just as expiry and terminal retirement do. Claims
-	// with an in-flight institutional permit were excluded above.
-	if err := releaseEntryLeasesForBindingsTx(ctx, tx, retiredBindings, ClaimReleaseHolderFenced, now); err != nil {
+	// The retired binding no longer names a live claim, but the fenced session
+	// reported nothing about its tab. Release its entry in this transaction,
+	// held until the current holder reconciles that surface
+	// (releaseEntryLeasesForFencedBindingsTx). Claims with an in-flight
+	// institutional permit were excluded above.
+	if err := releaseEntryLeasesForFencedBindingsTx(ctx, tx, retiredBindings, now); err != nil {
 		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE browser_candidates

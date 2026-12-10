@@ -427,9 +427,10 @@ func (js *Store) HandoffQueueBlocker(ctx context.Context, jobID string, requires
 		    OR (l.state IN ('reserved','expired') AND EXISTS (SELECT 1 FROM effect_permits e
 		        WHERE e.binding_id=l.owner_binding_id AND e.effect_kind='institutional'
 		          AND e.status IN ('held','unknown_completion')))
+		    OR (l.state='expired' AND l.lease_until > ? AND COALESCE(l.owner_binding_id,'')<>'')
 		  )
 		ORDER BY c.created_at, c.id LIMIT 1`,
-		jobID, now).Scan(&blocker.JobID, &blocker.Phase, &blocker.Since)
+		jobID, now, now).Scan(&blocker.JobID, &blocker.Phase, &blocker.Since)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

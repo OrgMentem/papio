@@ -482,6 +482,16 @@ type Bridge struct {
 	// explicit-open path several times a second. A new FocusHandoffs request
 	// clears it, so asking again sends it again.
 	focusSent map[string]bool
+	// focusPriorityFrom records when automatic admission first deferred an
+	// institution's freed sign-in to an owed focus request. The deferral lasts
+	// at most job.AuthenticationEntryBindDeadline: a focus that never reaches
+	// the extension, or never turns into a reservation, must not park the
+	// institution's other papers behind it.
+	focusPriorityFrom map[string]time.Time
+	// reconcilePagedGeneration is the holder generation whose reconcile
+	// handshake sent a full page of bindings. That browser's list is longer
+	// than one request, so an omission from any one page proves nothing.
+	reconcilePagedGeneration int64
 	// materializationScheduleCursor is daemon-side keyset state. It is only
 	// advanced after a scheduler query completes while this holder is still
 	// current; DB scheduling itself never runs under b.mu.
@@ -757,6 +767,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		deliveryContexts:       map[browserDownloadKey]pendingDeliveryContext{},
 		focusPending:           map[string]bool{},
 		focusSent:              map[string]bool{},
+		focusPriorityFrom:      map[string]time.Time{},
 		pendingCaptures:        map[string]*pendingPageCapture{},
 		materializationOffered: map[string]materializationOffer{},
 		presence:               map[string]presenceLease{},
@@ -1809,7 +1820,7 @@ func (b *Bridge) termsPendingJobs(ctx context.Context, ids []string) (map[string
 func (b *Bridge) operatorClosedSignIns(ctx context.Context, ids []string, handoff map[string]job.HumanAction, inFlight map[string]bool) (map[string]bool, error) {
 	candidates := make([]string, 0, len(ids))
 	for _, id := range ids {
-		if action, ok := handoff[id]; ok && action.RequiresAuth &&
+		if action, ok := handoff[id]; ok && handoffNeedsSignIn(action) &&
 			!b.focusPending[id] && !b.reofferPending[id] && !inFlight[id] {
 			candidates = append(candidates, id)
 		}
@@ -2240,7 +2251,7 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 	// requires_auth false, so refusing it here would count it against a claim
 	// it never joined (spec agent-actions-v2 §7 item 1).
 	if action != nil {
-		if _, openAccess := app.OABrowserHandoffURL(action.Detail); openAccess || !action.RequiresAuth {
+		if _, openAccess := app.OABrowserHandoffURL(action.Detail); openAccess || !handoffNeedsSignIn(*action) {
 			authenticationClaimID = ""
 		}
 	}
@@ -2698,6 +2709,27 @@ func (b *Bridge) institutionalReconcile(ctx context.Context, p *protocol.Institu
 				Phase: phase, TabID: tabID,
 			})
 
+		}
+	}
+	// The handshake is also how entries a holder fence left waiting on their
+	// sign-in tab learn whether that tab still exists. A listed binding is an
+	// open tab and keeps its entry until its owner_closed; an omitted one is
+	// gone and frees its entry, but only when this request is the browser's
+	// whole list: the extension pages more than 32 bindings, and an omission
+	// from one page of a longer list proves nothing.
+	if p != nil && result.Outcome == "reconciled" {
+		const reconcilePage = 32
+		generation := b.arbitration.generation()
+		if len(p.Bindings) >= reconcilePage {
+			b.reconcilePagedGeneration = generation
+		}
+		reported := make([]string, 0, len(p.Bindings))
+		for _, binding := range p.Bindings {
+			reported = append(reported, binding.BindingID)
+		}
+		complete := len(p.Bindings) < reconcilePage && b.reconcilePagedGeneration != generation
+		if _, err := b.jobs.SettleFencedEntrySurfaces(ctx, reported, complete, time.Now().UTC()); err != nil {
+			log.Printf("papio: settling holder-fenced sign-in entries after reconcile: %v", err)
 		}
 	}
 	frame, err := b.frame(protocol.MsgInstitutionalReconcileResponse, "", result)
@@ -11777,7 +11809,7 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 				continue
 			}
 			if action, ok := handoff[candidate.JobID]; ok &&
-				(!action.RequiresAuth || !b.institutionSignInHeldElsewhere(ctx, candidate)) {
+				(!handoffNeedsSignIn(action) || !b.institutionSignInHeldElsewhere(ctx, candidate)) {
 				deferReoffers = true
 				break
 			}
@@ -12009,7 +12041,7 @@ jobLoop:
 		}
 		if err := b.jobs.S.AppendEvent(ctx, row.ID, "browser.handoff_offered",
 			map[string]any{
-				"requires_auth": action.RequiresAuth,
+				"requires_auth": handoffNeedsSignIn(action),
 				"safety_domain": actionSafetyDomain(b.cfg, row, action),
 			}); err != nil {
 			log.Printf("papio: recording browser.handoff_offered for %s: %v", row.ID, err)
@@ -12305,7 +12337,7 @@ jobLoop:
 				}
 				if err := b.jobs.S.AppendEvent(ctx, id, "browser.handoff_offered",
 					map[string]any{
-						"requires_auth": handoff[id].RequiresAuth,
+						"requires_auth": handoffNeedsSignIn(handoff[id]),
 						"safety_domain": actionSafetyDomain(b.cfg, *row, handoff[id]),
 					}); err != nil {
 					log.Printf("papio: recording focused handoff offer for %s: %v", id, err)
@@ -12640,7 +12672,7 @@ func (b *Bridge) serviceMaterializationCandidate(
 	// holder's 30-minute lease lasted. The refusal's own comment claimed "the
 	// scheduler re-offers this candidate once the institution is free"; that is
 	// only true if the offer waits for it, which is what this does.
-	if action.RequiresAuth && b.institutionSignInHeldElsewhere(ctx, candidate) {
+	if handoffNeedsSignIn(action) && b.institutionSignInHeldElsewhere(ctx, candidate) {
 		return nil, nil
 	}
 	now := b.now()
@@ -12685,7 +12717,7 @@ func (b *Bridge) serviceMaterializationCandidate(
 		ExpiresAt:     expiresAt.UTC().Format(time.RFC3339),
 		ProviderHosts: hosts, Expected: expected, AccessMode: accessMode,
 		LoginEntityID: inst.ShibbolethEntityID, ProquestAccountID: inst.ProquestAccountID,
-		RequiresAuth: action.RequiresAuth,
+		RequiresAuth: handoffNeedsSignIn(action),
 	}
 	attemptID, ordinal, epochErr := b.providerDriveEpochForOffer(*row, action, events, false)
 	if epochErr != nil {
@@ -12839,10 +12871,29 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 	// A paper the operator opened by name is served by the explicit-focus loop,
 	// not here, and its offer arbitrates through authentication_claim_request.
 	// It must not lose an ended occupancy to an automatic waiter in the same
-	// poll, so its institution's fresh arbitration is left to it.
+	// poll, so its institution's fresh arbitration is left to it - but only
+	// for a bounded window. The deferral applies only while the entry is free
+	// (the focused paper has not reserved it), and a focus that has not turned
+	// into a reservation within job.AuthenticationEntryBindDeadline (its
+	// handoff_focus frame was lost, or the operator closed the surface it
+	// built) stops parking the institution's other papers.
 	focusedClaims := map[string]bool{}
+	now := b.now()
+	for id := range b.focusPriorityFrom {
+		if !b.focusPending[id] {
+			delete(b.focusPriorityFrom, id)
+		}
+	}
 	for _, descriptor := range scheduled {
-		if !b.focusPending[descriptor.JobID] || !handoff[descriptor.JobID].RequiresAuth {
+		if !b.focusPending[descriptor.JobID] || !handoffNeedsSignIn(handoff[descriptor.JobID]) {
+			continue
+		}
+		from, seen := b.focusPriorityFrom[descriptor.JobID]
+		if !seen {
+			from = now
+			b.focusPriorityFrom[descriptor.JobID] = now
+		}
+		if now.Sub(from) >= job.AuthenticationEntryBindDeadline {
 			continue
 		}
 		if profile, err := b.jobs.GetInstitutionProfile(ctx, descriptor.InstitutionProfileID); err == nil &&
@@ -12859,7 +12910,7 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 		if !hasAction {
 			continue
 		}
-		if !action.RequiresAuth {
+		if !handoffNeedsSignIn(action) {
 			// Admission spends a transport slot exactly like the reserving
 			// branch below, so it obeys the same budget. Only the lease
 			// maintenance above is deliberately uncapped.
@@ -12994,12 +13045,17 @@ func (b *Bridge) institutionSignInHeldElsewhere(ctx context.Context, candidate j
 	switch lease.State {
 	case job.AuthenticationEntryLeaseExpired:
 		// An ended occupancy is free, except while the retired surface still
-		// holds an institutional effect: the release kept that binding on the
-		// row so Reserve refuses every replacement until the effect settles,
-		// and offering a sibling now would only build a scaffold the bind then
-		// refuses. A read error withholds nothing.
+		// holds an institutional effect, or while a holder fence waits for the
+		// current holder to reconcile a sign-in tab the fenced session never
+		// reported gone: the release kept that binding on the row so Reserve
+		// refuses every replacement, and offering a sibling now would only
+		// build a scaffold the bind then refuses. A read error withholds
+		// nothing.
 		if lease.OwnerBindingID == "" {
 			return false
+		}
+		if lease.LeaseUntil != "" && lease.LeaseUntil > store.Now() {
+			return true
 		}
 		inFlight, err := b.jobs.InstitutionalEffectInFlight(ctx, lease.OwnerBindingID)
 		return err == nil && inFlight
@@ -13112,6 +13168,21 @@ func (b *Bridge) providerDriveEpochAvailable() bool {
 		return false
 	}
 	return compareVersion(b.arbitration.holderSession().ExtensionVersion, ProviderDirectGetMinExtensionVersion) >= 0
+}
+
+// handoffNeedsSignIn is the one answer to "does this handoff's route need the
+// institution's sign-in". Automatic admission, the sign-in gate, the bind and
+// the requires_auth every offer carries all read it, so the wire never says
+// "no sign-in" for a route the bind would arbitrate, or the reverse. A
+// document-delivery retrieval opens the institution's request-management
+// portal, which needs an authenticated patron session, although the action
+// is stored with RequiresAuth=false.
+func handoffNeedsSignIn(action job.HumanAction) bool {
+	if action.RequiresAuth {
+		return true
+	}
+	_, retrieval := app.DocumentDeliveryRetrievalHandoffURL(action.Detail)
+	return retrieval
 }
 
 // offerableAccessMode resolves the access mode to advertise for one handoff.
@@ -13688,7 +13759,7 @@ func (b *Bridge) offerAtURL(row job.Row, action job.HumanAction, accessMode, dir
 		ProviderHosts: hosts,
 		Expected:      expected,
 		AccessMode:    accessMode,
-		RequiresAuth:  action.RequiresAuth,
+		RequiresAuth:  handoffNeedsSignIn(action),
 		ExpiresAt:     b.now().Add(b.actionExpiry()).UTC().Format(time.RFC3339),
 	}
 	if action.Kind == manualDownloadActionKind {
