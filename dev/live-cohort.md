@@ -299,3 +299,56 @@ the regression and can allow duplicate work.
 
 No measurement imports into Zotero. This Track 2 run plus the separate PLOS
 probe leave fourteen additional ready jobs; papio still has no discard verb.
+
+## Failed-works baseline, 2026-12-10
+
+Run `20261210T033851Z` uses a private cohort, `dev/scratch/failed-v1.json`:
+30 works whose latest job had failed for the operator (parked, in review,
+unavailable, or cancelled after a browser step), with no `ready` or `imported`
+job for the same DOI. 128 works qualified; the cohort takes at most three per
+publisher. Unpaywall on the run date judges 10 `autonomous_ready` and 20
+`ready_after_human_boundary`. It is the cohort to re-run after each acquisition
+change, with the same flags:
+
+```
+go run ./cmd/live-cohort -cohort dev/scratch/failed-v1.json -force \
+  -budget 30m -park-settle 20m -json -out dev/scratch/<name>.json
+
+WRONG ACCEPTS          0       (expectation-based, not a PDF identity audit)
+autonomous ready       1 of 30    3.3%
+ready, nobody present  2 of 30    6.7%   (autonomous_ready 1, assisted_ready 1)
+expectation met        14 of 30   46.7%
+outcomes               human_boundary 16, timed_out 8, identity_review 4,
+                       assisted_ready 1, autonomous_ready 1
+```
+
+Both retained PDFs carry the requested work's title on their first pages.
+
+The windows are long on purpose. A delegated job parks first and is driven
+afterwards, so a 60-second confirmation scores a later browser completion as
+a human boundary (the MDPI work above). One work here parked on
+`open_access_browser_handoff`, was driven 42 seconds later, and reached
+`ready` with no intervention recorded. The report calls it `assisted_ready`
+because an action was opened. In an unattended run nobody answers an action,
+so `autonomous_ready + assisted_ready` is the count of papers acquired with
+nobody present; `autonomous ready` alone is the stricter "never asked" count.
+
+The job events give the first missed step for each of the 30 works:
+
+| works | first missed step |
+|---|---|
+| 15 | `browser.handoff_offered` with `requires_auth: true`, accepted as `queued`, never driven: no tab, no page, no agent decision. Institution evidence in the window was `inconclusive` only, and the paced drive was paused. |
+| 8 | driven by the browser. One PDF, after the agent chose a control. Seven stopped: no public DOI on the page or a conflicting one (3), no usable control (2), the observation changed after the choice (1), the model answered `BLOCKED` (1). |
+| 4 | the daemon fetched a PDF and identity review held it: `conclusive_doi_mismatch` (2), `semantic_or_identity_review` (2). |
+| 2 | an offer that needed no sign-in was never driven; one records `challenge_blocked`. |
+| 1 | none: direct daemon fetch reached `ready` in 61 seconds. |
+
+The agent decided in 3 of 30 jobs. Half the cohort never reached a page, so
+this run measures entry, not decision quality.
+
+Two conditions limit the comparison with later runs. The extension had been
+reinstalled minutes earlier with empty storage, so it held no sign-in evidence
+for the institution; a run after one completed sign-in is the fairer baseline
+for the paywalled works. And 13 works already had a parked job, so `-force`
+minted a second job for each; cleanup cancelled all 28 jobs that produced no
+artifact.
