@@ -325,6 +325,10 @@ func applyClaimObservationTx(ctx context.Context, tx *sql.Tx, in ApplyClaimObser
 		if _, err := retireAuthenticationEntryLeaseAfterOwnerCloseTx(ctx, tx, in.AuthenticationClaimID, in.BindingID, in.Now); err != nil {
 			return fail("error", "authentication entry lease owner binding could not be cleared")
 		}
+		// The tab a holder fence left the entry waiting on is gone.
+		if err := clearFencedEntrySurfaceTx(ctx, tx, in.BindingID, nowText); err != nil {
+			return fail("error", "authentication entry lease owner binding could not be cleared")
+		}
 		if err := consumeCloseAuthorizationTx(ctx, tx, in.BindingID, nowText); err != nil {
 			return fail("error", "close authorization could not be consumed")
 		}
