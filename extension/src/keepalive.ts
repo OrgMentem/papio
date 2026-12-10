@@ -243,7 +243,12 @@ const DEFAULT_OBSERVE_MS = 15_000;
  * a redirect, a client render) before papio reads it. The article agent's
  * first observation reuses it. */
 export const DEFAULT_RELOAD_SETTLE_MS = 1_000;
+/** Path words that suggest a sign-in step but prove nothing: publishers serve
+ * refusal pages, organisation choosers and author pages under `/login`,
+ * `/auth/` and `/sso`. Such a page is a sign-in only when it shows a credential
+ * field (see isSignInPathURL). */
 const LOGIN_ROUTE = /login|auth|sso|idp|shibboleth|signon/i;
+/** Exact hostname labels of a dedicated identity-provider host. */
 const AUTH_HOST_SEGMENTS: Record<string, true> = {
   idp: true,
   sso: true,
@@ -253,6 +258,22 @@ const AUTH_HOST_SEGMENTS: Record<string, true> = {
   shibboleth: true,
   openathens: true,
 };
+/** Registrable domains whose every host is an identity provider (OpenAthens
+ * hosts the profile's OpenAthens sign-in; the others are the hosted
+ * single-sign-on services institutions put in front of SAML). The OpenAthens
+ * link redirector is excluded by name below. */
+const IDENTITY_PROVIDER_DOMAINS: readonly string[] = [
+  "openathens.net",
+  "microsoftonline.com",
+  "okta.com",
+  "onelogin.com",
+];
+/** Path shapes only an identity provider serves: a Shibboleth or SAML IdP
+ * endpoint, CAS, ADFS, a PingFederate or OAuth/OpenID Connect authorize
+ * endpoint. These name the protocol step itself, so they hold on any host,
+ * including the profile's own SAML host. */
+const IDENTITY_PROVIDER_PATH =
+  /^\/(?:idp\/|simplesaml\/|saml2?\/(?:idp|sso)\b|cas\/login\b|adfs\/ls\b|as\/(?:[^?#]*\/)?authorization\.(?:oauth2|ping)\b|oauth2?\/(?:v2\.0\/)?authorize\b|(?:auth\/)?realms\/[^/]+\/protocol\/openid-connect\/auth\b)/i;
 
 /** The OpenAthens link redirector for one institution:
  * `https://go.openathens.net/redirector/<domain>?url=<destination>`. It answers
@@ -279,22 +300,42 @@ export function isOpenAthensRedirectorURL(rawURL: string): boolean {
   }
 }
 
-/** Shared conservative detector for login/IdP routes. */
+/** A page of an identity provider, by its URL alone: a Duo tenant prompt, a
+ * dedicated identity-provider host (an exact `idp`/`sso`/`login`/... label, or
+ * a hosted single-sign-on domain such as OpenAthens), or an identity-provider
+ * protocol endpoint on any host. Login-like words in the path of any other
+ * host prove nothing (measured 2026-12-10: a publisher page saying the
+ * organisation was not recognised held the lane for 30 minutes as a sign-in
+ * wait); that page is a sign-in only if it shows a credential field, which
+ * the caller asks the page (isSignInPathURL). */
 export function isAuthenticationURL(rawURL: string): boolean {
   try {
     const url = new URL(rawURL);
+    const host = url.hostname.toLowerCase();
     // Duo's tenant-hosted push prompt has no login/auth path segment. It
     // remains a sign-in step, never a provider landing or capture target.
-    if (/^api-[a-z0-9]+\.duosecurity\.com$/i.test(url.hostname)) return true;
+    if (/^api-[a-z0-9]+\.duosecurity\.com$/.test(host)) return true;
     // A redirect hop is not a sign-in step, whatever its tenant domain spells:
-    // a domain such as "associates.example" would otherwise match LOGIN_ROUTE.
+    // a domain such as "associates.example" would otherwise match a login word.
     if (isOpenAthensRedirectorURL(rawURL)) return false;
     if (isEbookCentralSignInRefusalURL(rawURL)) return false;
-    const hostnameHasAuthSegment = url.hostname
-      .toLowerCase()
-      .split(".")
-      .some((segment) => AUTH_HOST_SEGMENTS[segment] === true);
-    return LOGIN_ROUTE.test(url.pathname) || hostnameHasAuthSegment;
+    if (host.split(".").some((segment) => AUTH_HOST_SEGMENTS[segment] === true)) return true;
+    if (IDENTITY_PROVIDER_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`))) return true;
+    return IDENTITY_PROVIDER_PATH.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** A page whose path only suggests a sign-in (`/login`, `/auth/...`, `/sso`)
+ * on a host that is not an identity provider. It starts a sign-in wait only
+ * when the page shows a visible credential field; otherwise it is a provider
+ * page (a refusal, an organisation chooser) that the article agent reads. */
+export function isSignInPathURL(rawURL: string): boolean {
+  try {
+    const url = new URL(rawURL);
+    return !isAuthenticationURL(rawURL) && !isOpenAthensRedirectorURL(rawURL) &&
+      !isEbookCentralSignInRefusalURL(rawURL) && LOGIN_ROUTE.test(url.pathname);
   } catch {
     return false;
   }

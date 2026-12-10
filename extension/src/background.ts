@@ -208,6 +208,7 @@ import {
   initKeepalive,
   isAuthenticationURL,
   isNonLandingURL,
+  isSignInPathURL,
   isEbookCentralSignInRefusalURL,
 } from "./keepalive";
 import type {
@@ -437,6 +438,10 @@ const KEEPALIVE_ALARM_MINUTES = 1;
 /** Chrome can deliver the same keepalive wake twice when start() re-registers
  * the alarm; ignore a second handler inside one period minus slack. */
 const KEEPALIVE_ALARM_DEDUPE_MS = KEEPALIVE_ALARM_MINUTES * 60_000 - 5_000;
+/** How often a sign-in page that is still on screen renews its wall report.
+ * Well inside the daemon's action expiry (1800 s by default), so a person who
+ * takes long on one page keeps the institution's entry. */
+const SIGN_IN_WALL_RENEWAL_MS = 5 * 60_000;
 /** Bound a foreground runtime request without retaining it past the worker's
  * lifetime. Native frames themselves are bounded by the protocol parser. */
 const TRIAGE_REQUEST_TIMEOUT_MS = 15_000;
@@ -3196,6 +3201,21 @@ export class Bridge {
   /** Jobs whose drive slot a sign-in surface yielded and has not yet taken
    * back. Worker memory only: a restart re-registers drives from the store. */
   private readonly signInYieldedDrives = new Set<string>();
+  /** Jobs whose sign-in wait a commit already ended (endSignInWait) and whose
+   * landing still owes the rest of finalizeAuthReturn: session evidence, the
+   * federated redrive, classification. Value: the tab that returned. */
+  private readonly signInReturnLandings = new Map<string, number>();
+  /** A sign-in page shown in a tab other than the job's own surface (a child
+   * tab the article agent opened). The wait, its renewal and its end follow
+   * that tab; the job's binding stays with its own surface. Mirrored durably
+   * in the sign-in record (page_tab_id). */
+  private readonly signInPageTabs = new Map<string, number>();
+  /** The next wall-renewal ordinal per gate occurrence, so a fresh grant for
+   * the same occurrence never reuses one a renewal spent. Hydrated from the
+   * sign-in records at start. */
+  private readonly wallRenewalOrdinals = new Map<string, number>();
+  /** When a job without a sign-in record last renewed its wall report. */
+  private readonly wallRenewedAt = new Map<string, number>();
   /** Sign-in re-issues deferred because signed adapter control withheld their
    * job; onControlChanged replays them (the fence is re-checked then). */
   private readonly signInReissuesHeldForControl = new Map<
@@ -5194,6 +5214,44 @@ export class Bridge {
       this.signInEvent(this.resumeHandoffAfterManual(jobID));
   }
 
+  /** A sign-in page for this job stands in `pageTabID`: its own surface, or a
+   * child tab the article agent opened. The one sequence every path takes:
+   * `auth_pending` once, the attempt charged, the tab brought forward, and the
+   * drive slot yielded, because the wait is a person's. The job's binding
+   * stays with its own surface; the wait, its renewal and its end read the
+   * page tab. */
+  private async enterSignInWait(jobID: string, pageTabID: number): Promise<void> {
+    const job = findByJob(this.store, jobID);
+    if (job === undefined) return;
+    if (pageTabID !== job.tab_id) {
+      this.signInPageTabs.set(jobID, pageTabID);
+      await this.signIn.notePageTab(jobID, pageTabID);
+    }
+    if (job.status !== "auth_pending") {
+      await this.update((s) => patchJob(s, jobID, { status: "auth_pending", auth_started_ms: this.deps.now() }));
+      this.send("auth_pending", {}, jobID);
+      await this.noteAuthAttempt(jobID, job.tab_id);
+      await this.surfaceWorkTab(pageTabID);
+    }
+    await this.yieldDriveForSignIn(jobID);
+  }
+
+  /** Whether the page in `tabID` shows a visible credential field, read by the
+   * article agent's page function. Unreadable reads as no. */
+  private async pageShowsCredentialField(tabID: number): Promise<boolean> {
+    try {
+      const results = await this.within(this.deps.scripting.executeScript({
+        target: { tabId: tabID },
+        func: agentPage,
+        args: [{ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES }],
+      }), AGENT_V2_CALL_MS, []);
+      const page = results[0]?.result as AgentPageResult | undefined;
+      return page?.ok === true && "has_password" in page && page.has_password;
+    } catch {
+      return false;
+    }
+  }
+
   /** A sign-in surface waits for a human, not for papio, so it does not hold
    * the provider drive slot while it waits: an unrelated queued paper
    * proceeds. The surface, the job and the authentication claim stay;
@@ -5368,6 +5426,15 @@ export class Bridge {
       await this.reconcileNavigationErrorMarkers();
     });
     await this.signIn.restore();
+    // A sign-in page in a child tab, and the ordinals its wall renewals
+    // spent, outlive the worker in its record.
+    for (const record of Object.values(await this.signIn.snapshot())) {
+      if (record.page_tab_id !== undefined && !this.signInPageTabs.has(record.job_id))
+        this.signInPageTabs.set(record.job_id, record.page_tab_id);
+      if (record.renewal_occurrence !== undefined && record.renewal_next_ordinal !== undefined)
+        this.wallRenewalOrdinals.set(record.renewal_occurrence,
+          Math.max(this.wallRenewalOrdinals.get(record.renewal_occurrence) ?? 0, record.renewal_next_ordinal));
+    }
     // §4.5 corrective: a restarted worker must replay any outstanding
     // claim_observation before any lease-renewing action runs, but
     // draining it INSIDE the barrier above deadlocked the inbound FIFO —
@@ -7612,6 +7679,9 @@ export class Bridge {
       n.onCommitted?.addListener((d) => {
         if (d.frameId !== 0) return;
         for (const watch of this.agentV2Watches.values()) if (watch.tabID === d.tabId) watch.committed(d);
+        // The first commit that takes a waiting tab off the identity provider
+        // ends the sign-in wait, before any load event or classification.
+        this.signInEvent(this.onSignInCommit(d.tabId, d.url));
         for (const pending of this.agentNavigations.values()) {
           if (pending.tabID !== d.tabId) continue;
           pending.departed = true;
@@ -9116,7 +9186,9 @@ export class Bridge {
     authenticationClaimID: string,
     gateOccurrenceID: string,
   ): void {
-    let nextOrdinal = 0;
+    // A renewal may have counted further than the outbox shows; its ordinals
+    // for this occurrence are spent.
+    let nextOrdinal = this.wallRenewalOrdinals.get(gateOccurrenceID) ?? 0;
     for (const entry of this.claimObservationOutboxEntries.values()) {
       if (
         entry.gate_occurrence_id === gateOccurrenceID &&
@@ -9472,6 +9544,65 @@ export class Bridge {
     }
     keys.add(key);
     return true;
+  }
+
+  /** Spec section 7, item 4: while a job still shows a real sign-in page, its
+   * binding renews the wall report every SIGN_IN_WALL_RENEWAL_MS, from the
+   * keep-alive alarm so that a worker restart does not stop it. Each report
+   * carries the binding that holds the entry, the current occurrence and a
+   * higher ordinal, and extends the entry and the claim by one action expiry.
+   * A page that left sign-in, or a tab that is gone, renews nothing: the claim
+   * then lapses at its own deadline. */
+  private async renewSignInWalls(): Promise<void> {
+    const generation = this.lastKnownBrowserHolderGeneration;
+    if (generation === undefined) return;
+    const records = await this.signIn.snapshot();
+    const ledger = await this.surfaces.snapshotTabLedger();
+    for (const job of [...this.store.activeJobs]) {
+      if (job.status !== "auth_pending" || job.tab_id < 0) continue;
+      const surface = ledger[String(job.tab_id)];
+      const grant = this.claimGrants.get(job.job_id);
+      const claim = grant !== undefined
+        ? { authentication_claim_id: grant.authenticationClaimID, gate_occurrence_id: grant.gateOccurrenceID }
+        : surface?.claim;
+      if (surface?.binding_id === undefined || claim === undefined) continue;
+      const record = records[job.job_id];
+      const now = this.deps.now();
+      const since = record?.renewed_at ?? this.wallRenewedAt.get(job.job_id) ?? job.auth_started_ms;
+      if (since !== undefined && now - since < SIGN_IN_WALL_RENEWAL_MS) continue;
+      const pageTab = this.signInPageTabs.get(job.job_id) ?? job.tab_id;
+      let url: string | undefined;
+      try {
+        url = (await this.deps.tabs.get(pageTab)).url;
+      } catch {
+        continue;
+      }
+      if (url === undefined || !(isAuthenticationURL(url) || (isSignInPathURL(url) && (await this.pageShowsCredentialField(pageTab)))))
+        continue;
+      // The wait may have ended while the page was read.
+      if (findByJob(this.store, job.job_id)?.status !== "auth_pending") continue;
+      const occurrence = claim.gate_occurrence_id;
+      let ordinal = Math.max(grant?.nextOrdinal ?? 0, this.wallRenewalOrdinals.get(occurrence) ?? 0);
+      for (const entry of this.claimObservationOutboxEntries.values())
+        if (entry.gate_occurrence_id === occurrence && entry.event_ordinal >= ordinal) ordinal = entry.event_ordinal + 1;
+      if (grant !== undefined) grant.nextOrdinal = ordinal + 1;
+      this.wallRenewalOrdinals.set(occurrence, ordinal + 1);
+      this.wallRenewedAt.set(job.job_id, now);
+      const entry: ClaimObservationOutboxEntry = {
+        observation_id: this.deps.randomUUID(),
+        job_id: job.job_id,
+        authentication_claim_id: claim.authentication_claim_id,
+        binding_id: surface.binding_id,
+        browser_holder_generation: generation,
+        gate_occurrence_id: occurrence,
+        event_ordinal: ordinal,
+        event_kind: "wall_observed",
+      };
+      this.claimObservationOutboxEntries.set(entry.observation_id, entry);
+      await this.commitClaimObservationOutbox();
+      this.scheduleObservationOutboxDrain();
+      await this.signIn.noteWallRenewal(job.job_id, now, occurrence, ordinal + 1);
+    }
   }
 
   /** Resolve a claim-owned tab's binding id from the birth-certificate
@@ -14054,6 +14185,11 @@ export class Bridge {
     void this.recheckUnclassifiedLandings().catch((e: unknown) => {
       console.error("papio: landing recheck failed", e);
     });
+    // A sign-in still on screen renews its wall report, so a person who takes
+    // long on one page keeps the institution's entry. Same not-awaited reason.
+    void this.renewSignInWalls().catch((e: unknown) => {
+      console.error("papio: sign-in renewal failed", e);
+    });
     if (
       this.hasCurrentHello() &&
       (this.store.daemonFeatures ?? []).includes(TRIAGE_SNAPSHOT_FEATURE)
@@ -14461,6 +14597,9 @@ export class Bridge {
     this.federatedLoginOperatorNavigated.delete(jobID);
     this.federatedLoginRouteSettled.delete(jobID);
     this.federatedReDriven.delete(jobID);
+    this.signInPageTabs.delete(jobID);
+    this.signInReturnLandings.delete(jobID);
+    this.wallRenewedAt.delete(jobID);
     this.handoffOutcomeSent.delete(`${jobID}:stale_sso`);
     this.handoffOutcomeSent.delete(`${jobID}:auth_error`);
     this.handoffOutcomeSent.delete(`${jobID}:ui_changed`);
@@ -14490,6 +14629,11 @@ export class Bridge {
       const withoutJob = clearPendingDelivery(removeJob(s, jobID), jobID);
       return reduceMaterialization(withoutJob, jobID, { type: "clear" });
     });
+    // A v2 attempt still waiting on the daemon for this job holds the
+    // browser's one effect slot until it wakes. The job is gone, so the slot
+    // is free now and the queue below drains in this same pass.
+    const effectOwner = this.effectGovernorOwner;
+    if (effectOwner?.jobID === jobID) this.releaseEffectGovernor(jobID, effectOwner.token, false);
     if (providerKey !== undefined)
       await this.releaseProviderDrainWhenUnused(providerKey);
     await this.dropStaleHandoffGroup();
@@ -14674,6 +14818,10 @@ export class Bridge {
     origin: string | undefined,
     requiresAuth: boolean | undefined,
   ): boolean {
+    // The daemon says no sign-in is needed (claims handoff, item 1): nothing
+    // to prove about any institution session. The drive slot, the effect
+    // permit and the provider holds still apply wherever this is consulted.
+    if (requiresAuth === false) return true;
     const known = this.knownResolverOrigins();
     const originAllowed =
       origin !== undefined &&
@@ -18561,8 +18709,14 @@ export class Bridge {
         patchJob(s, job.job_id, { adapter_id: adapter.id }),
       );
     }
+    // A page whose path only spells a login word (`/login`, `/auth/...`) on a
+    // host that is no identity provider is a sign-in only when it shows a
+    // credential field. Otherwise it is a provider page, such as a refusal or
+    // an organisation chooser, and classification (the article agent) reads it.
+    const credentialSignIn =
+      change.status === "complete" && isSignInPathURL(url) && (await this.pageShowsCredentialField(tabID));
     const successfulLanding =
-      change.status === "complete" && !isNonLandingURL(url);
+      change.status === "complete" && !isNonLandingURL(url) && !credentialSignIn;
     // Navigation-error precedence (dev/adr/0028-surface-lifecycle-ownership.md
     // Slice 1): a
     // failed top-frame load lands here as an unsuccessful document, same as
@@ -18598,7 +18752,7 @@ export class Bridge {
         this.deps.now(),
       );
       if (!institutionalSession) await this.recordOpenAccessLanding(job);
-    } else if (documentSettled && isAuthenticationURL(url)) {
+    } else if ((documentSettled && isAuthenticationURL(url)) || credentialSignIn) {
       // §2.2.1 wall_observed (Slice 3): the tracked landing-on-the-wall
       // path. Latched so a settled tab sitting still never re-fires it.
       void this.emitClaimObservation(job.job_id, tabID, "wall_observed", true);
@@ -18699,26 +18853,16 @@ export class Bridge {
       // still the resolver's provider result. Give it the same bounded
       // no-adapter evidence window instead of leaving a permanent spinner.
       if (successfulLanding) {
+        // A return the commit already ended has nothing left to finalize off
+        // the provider: the landing is classified like any other.
+        this.signInReturnLandings.delete(job.job_id);
         await this.maybeClassify(job.job_id, host);
         return;
       }
-      if (isAuthenticationURL(url)) {
-        if (job.status !== "auth_pending") {
-          // Only an authentication route starts a sign-in wait. Loading an
-          // unregistered provider is ordinary navigation, not an IdP visit.
-          await this.update((s) =>
-            patchJob(s, job.job_id, {
-              status: "auth_pending",
-              auth_started_ms: this.deps.now(),
-            }),
-          );
-          this.send("auth_pending", {}, job.job_id);
-          await this.noteAuthAttempt(job.job_id, tabID);
-          await this.surfaceWorkTab(tabID);
-        }
-        // The wait is the operator's: free the drive slot for other work.
-        await this.yieldDriveForSignIn(job.job_id);
-      }
+      // Only an identity-provider page, or a page that shows a credential
+      // field, starts a sign-in wait. Loading an unregistered provider is
+      // ordinary navigation, not an IdP visit.
+      if (isAuthenticationURL(url) || credentialSignIn) await this.enterSignInWait(job.job_id, tabID);
       return;
     }
     let currentFederatedClassification = false;
@@ -18763,7 +18907,7 @@ export class Bridge {
     // download_initiated), or a redrive was blocked and its retry is already
     // scheduled.
     if (
-      job.status === "auth_pending" &&
+      (job.status === "auth_pending" || this.signInReturnLandings.get(job.job_id) === tabID) &&
       (await this.finalizeAuthReturn(
         job.job_id,
         tabID,
@@ -18847,20 +18991,40 @@ export class Bridge {
     }, CLASSIFY_RETRY_MS);
   }
 
-  private async finalizeAuthReturn(
-    jobID: string,
-    tabID: number,
-    url: string,
-    host: string,
-    currentFederatedClassification: boolean,
-  ): Promise<boolean> {
+  /** A top-frame commit in `tabID`. A tab that waits at sign-in stands on a
+   * sign-in page (only such a page starts the wait), so the first commit to a
+   * page that is not an identity-provider page ends the local wait at once,
+   * whatever that page turns out to be (an article or a refusal): return
+   * timing is not proof of access, which classification decides afterwards.
+   * A second identity-provider hop keeps the wait. The status is durable, so
+   * this holds after a worker restart too. */
+  private async onSignInCommit(tabID: number, url: string | undefined): Promise<void> {
+    if (url === undefined || isNonLandingURL(url)) return;
+    await this.ready;
+    const job = findByTab(this.store, tabID) ?? this.jobWaitingInPageTab(tabID);
+    if (job === undefined || job.status !== "auth_pending") return;
+    await this.endSignInWait(job.job_id, tabID);
+  }
+
+  /** The job whose sign-in page stands in `tabID` when that is not the job's
+   * own surface (a child tab the article agent opened). */
+  private jobWaitingInPageTab(tabID: number): ActiveJob | undefined {
+    for (const [jobID, pageTab] of this.signInPageTabs)
+      if (pageTab === tabID) return findByJob(this.store, jobID);
+    return undefined;
+  }
+
+  /** End the local sign-in wait of a job whose page in `tabID` left the
+   * identity provider: the job leaves `auth_pending`, `auth_returned` carries
+   * the elapsed time, the drive slot comes back (or queues), and the sign-in
+   * record and its renewal stop. False when this is not that wait any more. */
+  private async endSignInWait(jobID: string, tabID: number): Promise<boolean> {
     const job = findByJob(this.store, jobID);
-    if (!job || job.status !== "auth_pending" || job.tab_id !== tabID)
-      return false;
+    if (!job || job.status !== "auth_pending") return false;
+    if (job.tab_id !== tabID && this.signInPageTabs.get(jobID) !== tabID) return false;
     this.classifyRetries.delete(jobID);
     const started = job.auth_started_ms ?? this.deps.now();
-    const now = this.deps.now();
-    const elapsed = Math.max(0, now - started);
+    const elapsed = Math.max(0, this.deps.now() - started);
     this.deliverySessionEvidence.set(jobID, "fresh_auth");
     this.authReturnsInFlight.add(tabID);
     try {
@@ -18878,6 +19042,8 @@ export class Bridge {
     // A close during persistence wins over the stale provider landing.
     if (!this.authReturnsInFlight.delete(tabID)) return false;
     this.send("auth_returned", { elapsed_ms: elapsed }, jobID);
+    this.signInReturnLandings.set(jobID, job.tab_id);
+    this.signInPageTabs.delete(jobID);
     // A sign-in that outlived the drive timeout comes back to a paper whose
     // drive was released and parked. The returned surface is papio's to drive
     // again: without the drive, the generic candidate, the ScienceDirect CDN
@@ -18887,9 +19053,25 @@ export class Bridge {
     // whose drive is still live is unchanged.
     await this.resumeHandoffAfterManual(jobID);
     this.noteSignInReturned(jobID);
-    const authReturnedOriginHint = this.jobInstitutionOrigin(job);
-    this.emitSessionEvidence("auth_returned", authReturnedOriginHint);
-    await this.recollapseHandoffGroup(tabID);
+    this.emitSessionEvidence("auth_returned", this.jobInstitutionOrigin(job));
+    await this.recollapseHandoffGroup(job.tab_id);
+    return true;
+  }
+
+  private async finalizeAuthReturn(
+    jobID: string,
+    tabID: number,
+    url: string,
+    host: string,
+    currentFederatedClassification: boolean,
+  ): Promise<boolean> {
+    // The wait ends here unless a commit already ended it; either way the
+    // landing on this tab finishes the return.
+    if (!(await this.endSignInWait(jobID, tabID)) && this.signInReturnLandings.get(jobID) !== tabID) return false;
+    this.signInReturnLandings.delete(jobID);
+    const job = findByJob(this.store, jobID);
+    if (job === undefined || job.tab_id !== tabID) return false;
+    const now = this.deps.now();
     const institutionalSession = await this.recordInstitutionalSession(
       job,
       url,
@@ -22299,16 +22481,9 @@ export class Bridge {
         return;
       }
       case "sign_in":
-        // The steps a tracked authentication page takes (onTabUpdated): the
-        // wait is the user's, so the tab stays and the drive slot goes to
-        // other work.
-        if (job.status !== "auth_pending") {
-          await this.update(s => patchJob(s, jobID, { status: "auth_pending", auth_started_ms: this.deps.now() }));
-          this.send("auth_pending", {}, jobID);
-          await this.noteAuthAttempt(jobID, job.tab_id);
-          await this.surfaceWorkTab(bound.tabID);
-        }
-        await this.yieldDriveForSignIn(jobID);
+        // The same sign-in wait a tracked authentication page starts, on the
+        // tab that shows the sign-in page (the agent may be bound to a child).
+        await this.enterSignInWait(jobID, bound.tabID);
         return;
       case "challenge":
         // The confirmed-challenge path. The page function saw the challenge
