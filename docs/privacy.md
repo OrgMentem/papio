@@ -240,13 +240,12 @@ extension to read the relevant library and publisher pages. On Firefox only,
 `webRequest`, `webRequestBlocking` and `webRequestFilterResponse` let the
 extension keep a copy of a publisher's one-time PDF response in a tab *papio*
 opened for a paper, and save it to your download folder; the bytes do not leave
-your computer. `cookies` lets the extension remove the cookies of one
-identity-provider site when a sign-in tab *papio* opened ends on that site's
-"stale request" or error page; an old session cookie there makes every later
-sign-in fail the same way. *papio* removes them at most once per sign-in, only
-for that exact site and only with access to it, then opens the sign-in route
-again. It never reads or sends a cookie value, and it logs only how many it
-removed. The extension store listing explains each permission in detail.
+your computer. The `cookies` permission lets *papio* recover from a stale
+sign-in request. Before retrying, it can remove session cookies for the exact
+identity-provider host in the sign-in tab's cookie store. It does this at most
+once per sign-in, and only with host access. It keeps persistent cookies and
+leaves cookies alone on other errors. It does not log or send cookie values.
+The extension store listing explains each permission in detail.
 
 ## Third parties
 

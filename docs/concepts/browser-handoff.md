@@ -298,12 +298,11 @@ job's folder with the `downloads` permission. The listener returns at once for
 every other response. It does not change, block, or redirect a request, and
 Firefox reports responses to it only on hosts *papio* already has access to.
 The PDF bytes go only to your download folder.
-`cookies` lets *papio* recover a sign-in that ends on an identity provider's
-"stale request" or error page after progress: before it opens the sign-in
-route again in that tab, once per sign-in, it removes the cookies of exactly
-that page's host in the tab's own cookie store. Cookies of the parent domain
-and of other subdomains stay, a provider or library host is never cleared, and
-without host access to that site nothing is removed. It reads no cookie value.
+When a sign-in tab shows the identity provider's “stale request” page, *papio*
+can use the `cookies` permission before it retries the route. At most once per
+sign-in, it removes session cookies for that exact host in the tab's cookie
+store. It keeps persistent cookies and cookies for parent or sibling domains.
+It skips removal on acquisition sites, on other errors, and without host access.
 
 Host access splits into two tiers. Three host permissions are required and
 granted at install on Chrome: `https://*.alma.exlibrisgroup.com/*` and

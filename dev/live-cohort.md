@@ -671,3 +671,23 @@ not from a new drive; no run had a person present; the signed-in publisher
 pages, the library discovery page and the two library platforms (ProQuest,
 EBSCO) were not reached. The jobs of each run that produced no PDF were
 cancelled at its end.
+
+### Signed-in retry
+
+After the operator signed in, six of the same nine works reached `ready`.
+Three were already available. Three came back through browser handoffs; the
+run counted those as assisted. A fresh sign-in helped, but this was not a
+six-paper autonomous run. We did not clear the working session to test recovery.
+
+Build `7742aabc` then ran just the three remaining works, with a 30-minute
+budget and a 15-minute wait for parked jobs. None reached `ready`:
+
+- On one ProQuest work the agent tried `save_pdf` three times on the same
+  control. The repeat limit stopped it. The job asked for a manual download.
+- The other ProQuest job received a PDF. The identity check reported
+  `conclusive_doi_mismatch` and sent it for review instead of accepting it.
+- The EBSCO job stopped at an institutional handoff with no model decision.
+
+The runner cancelled these three jobs after recording their outcomes. This
+run tested the repeat limit live. It did not establish that a platform PDF
+can be acquired on either route or that cookie removal repairs a stale sign-in.
