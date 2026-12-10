@@ -429,33 +429,36 @@ returned in 1 to 10 seconds where the identity provider did not ask again:
 On the seven pages where the agent got a turn it acquired nothing: three
 `BLOCKED`, three stopped by the identity gate before any action, one action
 with no download. Both challenges appeared on landing, before any page action
-by papio.
+by *papio*.
 
-Faults in papio that this pass showed, none fixed here:
+Faults in *papio* that this pass showed, none fixed here:
 
 - **A page nobody can answer holds the lane.** The ASCO page stayed
-  `auth_pending` for 30 minutes; the ScienceDirect job, opened 3 minutes after
+  `auth_pending` for 30 minutes; the ScienceDirect job, opened 4 minutes after
   it, was first driven 26 minutes later, and three other opened jobs got no
   browser action in six minutes each. Closing the stuck tab by hand started
   the next queued job within seconds.
 - **Closing a job's tab by hand cancelled the job** (`browser_cancelled`).
-- **`papio actions open` reports `opened 1 handoffs` when nothing opens.** Seen
-  three times on a job whose earlier tab was parked or already closed: a
-  `handoff.opened` event and no browser event after it.
-- **The extension held every offer until the library discovery site itself
-  was signed in.** The popup read "Institution sign-in not confirmed" while
-  the OpenAthens session was live and the daemon had re-offered the jobs with
-  `institutional_session_live`. No offer was driven in the nine minutes
-  between the first completed sign-in and the discovery-site sign-in; the
-  first was driven four minutes after it.
+- **`papio actions open` reports `opened 1 handoffs` when nothing opens.** The
+  Wiley job's tab sat on a dead identity-provider page; the open wrote
+  `handoff.opened`, the tab was not navigated, and no browser event followed.
+- **The extension appears to hold offers until the library discovery site
+  itself is signed in.** The popup read "Institution sign-in not confirmed"
+  while the OpenAthens session was live and the daemon had re-offered the jobs
+  with `institutional_session_live`. A re-offer and an opened handoff made in
+  that window were not driven; the first handoff opened after the
+  discovery-site sign-in was driven in 2 seconds. One observation, not a
+  controlled test.
 - **A no-sign-in handoff re-offered by `actions open` on a manual-download
   park needs a second open.** Five such jobs went back to resolving, parked
   again as `open_access_browser_handoff`, and stayed unopened.
 
-One fault outside papio that it has to survive: at this institution a sign-in
-flow that includes a password and second-factor step ended at the identity
-provider's "Stale Request" page, three times out of three. Flows that needed
-only an account choice returned. Deleting the identity provider's cookies and
-restarting the route worked once. The cause is not established. A parked
-sign-in tab that a person answers minutes later is exactly the failing case,
-so the route has to be restarted after the sign-in, not resumed.
+One fault outside *papio* that it has to survive: at this institution, three
+of the four sign-in flows that went out to the upstream sign-in service ended
+at the identity provider's "Stale Request" page: two with a password and
+second-factor step, one with only an account choice. The one that returned
+followed deleting the identity provider's cookies and restarting the route.
+Routes that found the identity provider's session live returned in 1 to 10
+seconds. The cause is not established. A parked sign-in tab that a person
+answers minutes later is a failing case, so the route has to be restarted
+after the sign-in, not resumed.
