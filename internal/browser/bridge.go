@@ -13804,26 +13804,18 @@ func (b *Bridge) offerAtURL(row job.Row, action job.HumanAction, accessMode, dir
 // providerDriveEpochForOffer gives both candidate and legacy offers the same
 // authority. A publisher retry may supersede a consumed tuple; ordinary
 // refreshes retain it. A nil ordinal means this offer grants no generic drive.
+//
+// An offered tuple is not authority: provider_drive_epoch_start is the only
+// grant, and job.AcquireEffectPermit refuses it as busy while any permit is
+// held or of unknown completion and while any legacy effect blocker is
+// unresolved (an exact legacy tuple stays fenced by its own blocker). The
+// offer therefore carries the tuple whatever the lane holds now. Withholding
+// it left every paper offered during another paper's drive without a tuple
+// for good, because a job_offer is not re-sent: measured 2026-12-10, nine
+// delegated jobs, only the first reached the agent.
 func (b *Bridge) providerDriveEpochForOffer(row job.Row, action job.HumanAction, events []map[string]any, forceNewEpoch bool) (string, *int64, error) {
-	// Manual downloads belong to the operator, and occupancy is global across
-	// effect kinds, including permits whose completion is still unknown.
+	// Manual downloads belong to the operator.
 	if action.Kind == manualDownloadActionKind || !b.providerDriveEpochAvailable() {
-		return "", nil, nil
-	}
-	driveAllowed := true
-	if b.jobs != nil {
-		if live, err := b.jobs.LiveEffectPermit(context.Background()); err != nil {
-			return "", nil, fmt.Errorf("read effect permit occupancy: %w", err)
-		} else if live != nil {
-			driveAllowed = false
-		}
-		if blockers, err := b.jobs.UnresolvedLegacyEffectBlockerCount(context.Background()); err != nil {
-			return "", nil, fmt.Errorf("read legacy effect blockers: %w", err)
-		} else if blockers > 0 {
-			driveAllowed = false
-		}
-	}
-	if !driveAllowed {
 		return "", nil, nil
 	}
 	b.providerDriveEpochMu.Lock()
