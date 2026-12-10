@@ -133,7 +133,11 @@ func TestPublisherRetryConsumedOAEpochCandidateWire(t *testing.T) {
 	}
 }
 
-func TestPublisherRetryEpochOffersWaitForGlobalPermit(t *testing.T) {
+// An offer built while another job's permit occupies the global lane still
+// carries the retry's fresh tuple: the start handshake, not the offer, waits
+// for the lane. A held occupier that settles lets the tuple start; one whose
+// completion is unknown keeps it waiting.
+func TestPublisherRetryEpochOffersCarryTheirTupleWhileTheLaneIsOccupied(t *testing.T) {
 	for _, status := range []job.EffectPermitStatus{job.Held, job.UnknownCompletion} {
 		t.Run(string(status), func(t *testing.T) {
 			b, jobs, id := publisherRetryAfterConsumedOA(t)
@@ -146,7 +150,8 @@ func TestPublisherRetryEpochOffersWaitForGlobalPermit(t *testing.T) {
 			}
 			other := park(t, jobs, "publisher-occupier", handoffWork())
 			effectPermitOffer(t, jobs, other, "occupier", "other:provider")
-			if frames, err := b.providerDriveEpochStart(ctx, other, &protocol.ProviderDriveEpochStartRequestPayload{DriveAttemptID: "occupier", Ordinal: 0, Strategy: "generic", Revision: "1"}); err != nil || permitOutcome(t, frames) != "started" {
+			occupier := &protocol.ProviderDriveEpochStartRequestPayload{DriveAttemptID: "occupier", Ordinal: 0, Strategy: "generic", Revision: "1"}
+			if frames, err := b.providerDriveEpochStart(ctx, other, occupier); err != nil || permitOutcome(t, frames) != "started" {
 				t.Fatalf("occupier start: %v", err)
 			}
 			permit, err := jobs.LiveEffectPermit(ctx)
@@ -171,8 +176,9 @@ func TestPublisherRetryEpochOffersWaitForGlobalPermit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if p := candidate.Payload.(*protocol.InstitutionalCandidateOfferPayload); p.DriveAttemptID != "" || p.DriveOrdinal != nil {
-				t.Fatalf("occupied candidate offered epoch: %+v", p)
+			p := candidate.Payload.(*protocol.InstitutionalCandidateOfferPayload)
+			if p.DriveAttemptID == "" || p.DriveAttemptID == "consumed-oa" || p.DriveOrdinal == nil || *p.DriveOrdinal != 0 {
+				t.Fatalf("occupied candidate offer = %+v, want the retry's fresh tuple", p)
 			}
 			raw, err = b.offer(*row, action, config.ModeDelegated)
 			if err != nil {
@@ -182,15 +188,27 @@ func TestPublisherRetryEpochOffersWaitForGlobalPermit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ordinary.Payload.(*protocol.JobOfferPayload).DriveAttemptID != "" {
-				t.Fatal("occupied ordinary offer gained epoch")
+			if got := ordinary.Payload.(*protocol.JobOfferPayload).DriveAttemptID; got != p.DriveAttemptID {
+				t.Fatalf("ordinary offer tuple %q, want the candidate's %q", got, p.DriveAttemptID)
 			}
-			if attempt, _, _ := b.latestProviderDriveEpoch(id); attempt != "consumed-oa" {
-				t.Fatalf("occupied offer minted %q", attempt)
+			start := &protocol.ProviderDriveEpochStartRequestPayload{DriveAttemptID: p.DriveAttemptID, Ordinal: 0, Strategy: "generic", Revision: "1"}
+			if got := startOutcome(t, b, id, start); got != "stale" {
+				t.Fatalf("start while the lane is occupied = %q, want stale", got)
 			}
 			live, err := jobs.LiveEffectPermit(ctx)
 			if err != nil || live == nil || live.ID != permit.ID || live.Status != status {
 				t.Fatalf("occupier changed: %+v %v", live, err)
+			}
+			if status != job.Held {
+				return
+			}
+			if frames, err := b.providerDriveEpochResult(ctx, other, &protocol.ProviderDriveEpochResultRequestPayload{
+				DriveAttemptID: "occupier", Ordinal: 0, Strategy: "generic", Revision: "1", Outcome: "unknown",
+			}); err != nil || permitOutcome(t, frames) != "applied" {
+				t.Fatalf("occupier result: %v", err)
+			}
+			if got := startOutcome(t, b, id, start); got != "started" {
+				t.Fatalf("start after the occupier settled = %q, want started", got)
 			}
 		})
 	}
