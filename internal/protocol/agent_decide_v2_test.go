@@ -116,3 +116,43 @@ func TestAgentActionV2TypedTextIsNeverTruncated(t *testing.T) {
 		t.Fatal("accepted 513 code points of typed text")
 	}
 }
+
+// The daemon validates each action it builds before framing it, so a field of
+// another kind is caught in the struct too, not only in an inbound frame.
+func TestAgentActionV2ValidateRejectsForeignFields(t *testing.T) {
+	for _, a := range []AgentActionV2{
+		{Kind: acquisitionagent.ActionClick, Control: "control-1", Text: "x"},
+		{Kind: acquisitionagent.ActionWait, Control: "control-1"},
+		{Kind: acquisitionagent.ActionGoto, URL: "https://doi.org/10.1000/x", Option: new(0)},
+		{Kind: acquisitionagent.ActionScroll, Direction: "down", Submit: true},
+		{Kind: acquisitionagent.ActionBlocked, Blocker: "other", URL: "https://doi.org/"},
+		{Kind: acquisitionagent.ActionType, Control: "control-2"},
+	} {
+		if a.Validate() == nil {
+			t.Fatalf("accepted %+v", a)
+		}
+	}
+}
+
+// A Go caller that builds a request must send arrays: a nil list encodes as
+// null, which every peer rejects.
+func TestAgentDecideRequestV2ValidateRequiresArrays(t *testing.T) {
+	base := AgentDecideRequestV2Payload{RequestID: "request-agent-v2-001", DriveAttemptID: "attempt-agent-001", Strategy: "generic", Revision: "1",
+		Observation: acquisitionagent.ObservationV2{Revision: strings.Repeat("a", 64), DOI: "10.1000/example",
+			Text: []string{}, Controls: []acquisitionagent.ControlV2{}, History: []string{}, TextSources: []string{}}}
+	if err := base.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, clear := range []func(*acquisitionagent.ObservationV2){
+		func(o *acquisitionagent.ObservationV2) { o.Text = nil },
+		func(o *acquisitionagent.ObservationV2) { o.Controls = nil },
+		func(o *acquisitionagent.ObservationV2) { o.History = nil },
+		func(o *acquisitionagent.ObservationV2) { o.TextSources = nil },
+	} {
+		p := base
+		clear(&p.Observation)
+		if p.Validate() == nil {
+			t.Fatal("accepted a nil list")
+		}
+	}
+}

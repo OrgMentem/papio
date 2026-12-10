@@ -5426,15 +5426,9 @@ func decodeAgentDecideResultV2(data []byte, p *AgentDecideResultV2Payload) error
 	if err != nil {
 		return err
 	}
-	var outcome string
-	if err := json.Unmarshal(fields["outcome"], &outcome); err != nil {
-		return fmt.Errorf("%s.outcome must be a string", what)
-	}
-	raw, present := fields["action"]
-	if present != (outcome == "decision") {
-		return fmt.Errorf("%s.action is required when outcome is decision and forbidden otherwise", what)
-	}
-	if present {
+	// Validate owns "action exactly when outcome is decision"; the decoder
+	// owns the action's per-kind keys, which a struct cannot see.
+	if raw, present := fields["action"]; present {
 		action, err := agentDecideObjectFields(raw, what+".action", []string{"kind"},
 			"control", "text", "submit", "option", "url", "direction", "blocker")
 		if err != nil {
