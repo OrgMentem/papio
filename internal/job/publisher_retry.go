@@ -24,11 +24,10 @@ func IsPublisherHandoff(action HumanAction) bool {
 	return action.Detail == PublisherHandoffDetail || strings.HasPrefix(action.Detail, PublisherHandoffDetail+"\n")
 }
 
-// PublisherFirstHandoffDetail is the automatic DOI route papio offers before
-// the institution's resolver when a packaged adapter drives the publisher page
-// (routes.PublisherFirstAdapter). It is a PublisherHandoffDetail variant, so
-// every DOI-route rule applies; the exact detail is the durable discriminator
-// that lets a failure fall back once to the resolver route.
+// PublisherFirstHandoffDetail identifies the automatic DOI route papio offers
+// before the institution's resolver. It is a PublisherHandoffDetail variant,
+// so every DOI-route rule applies. Keep the exact text: the store uses it to
+// recognize existing handoffs and fall back once to the resolver.
 const PublisherFirstHandoffDetail = PublisherHandoffDetail + "\npackaged publisher adapter: papio tries the paper's DOI before your institution's resolver"
 
 // PublisherFirstFallbackReason is the job.retry_requested reason recorded when

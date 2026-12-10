@@ -2822,30 +2822,31 @@ func (s *Service) OpenAccessRouteRemains(ctx context.Context, jobID string) (boo
 // and daemon restarts, and it starts a fresh drive epoch for the DOI route.
 const PublisherFirstEventKind = "handoff.publisher_first"
 
-// publisherFirstAdapter reports the packaged adapter that should receive this
-// job's DOI before the institution's resolver, when the job has not already
-// had that offer. An institution with an OpenAthens domain also gets its DOI
-// offered first for the prefixes in routes.PublisherFirstAdapter's OpenAthens
-// table: the offer is then the institution's redirector (PublisherHandoffURL).
-func (s *Service) publisherFirstAdapter(ctx context.Context, row *job.Row) (string, bool) {
-	inst, _ := s.Config.InstitutionFor(row.Policy.Resolver)
+// SelectInstitutionalHandoffDetail chooses the first institutional access
+// route for a job with a resolver. It records a publisher-first offer before
+// the caller opens the action, so a failed open cannot repeat the DOI.
+func SelectInstitutionalHandoffDetail(ctx context.Context, cfg *config.Config, jobs *job.Store, row *job.Row, mode string) (string, error) {
+	inst, _ := cfg.InstitutionFor(row.Policy.Resolver)
 	openAthens := inst.OpenAthensDomain != "" && config.ValidateOpenAthensDomain(inst.OpenAthensDomain) == nil
-	adapterID, ok := routes.PublisherFirstAdapter(row.Work.DOI, openAthens)
+	adapterID, ok := routes.PublisherFirstAdapter(row.Work.DOI, openAthens, mode == config.ModeDelegated)
 	if !ok {
-		return "", false
+		return InstitutionalOpenURLHandoffDetail, nil
 	}
-	events, err := s.Jobs.Events(ctx, row.ID)
+	events, err := jobs.Events(ctx, row.ID)
 	if err != nil {
 		// Fail toward the ordinary resolver route: an unreadable history
 		// cannot prove the DOI offer has not already been spent.
-		return "", false
+		return InstitutionalOpenURLHandoffDetail, nil
 	}
 	for _, event := range events {
 		if kind, _ := event["kind"].(string); kind == PublisherFirstEventKind {
-			return "", false
+			return InstitutionalOpenURLHandoffDetail, nil
 		}
 	}
-	return adapterID, true
+	if err := jobs.RecordEvent(ctx, row.ID, PublisherFirstEventKind, map[string]any{"adapter_id": adapterID}); err != nil {
+		return "", err
+	}
+	return job.PublisherFirstHandoffDetail, nil
 }
 
 // handoffGate reports whether this work carries an identifier a human handoff
@@ -2960,7 +2961,7 @@ func (s *Service) exhaustedCandidates(ctx context.Context, row *job.Row, from, r
 				decision.Blocker = job.InstitutionCutoverBlockerNoLegalRoute
 			}
 		case hasBase && base != "" && !institutionalExhausted:
-			detail := InstitutionalOpenURLHandoffDetail
+			var detail string
 			if !row.Work.HasFetchableIdentifier() && row.Work.ISBN != "" {
 				// ISBN is an assisted-only rescue: persist the narrower
 				// ceiling before opening the action so a restarted bridge
@@ -2972,16 +2973,12 @@ func (s *Service) exhaustedCandidates(ctx context.Context, row *job.Row, from, r
 				}
 				row.Policy.AccessMode = config.ModeAssisted
 				detail = InstitutionalBookOpenURLHandoffDetail
-			} else if adapterID, ok := s.publisherFirstAdapter(ctx, row); ok {
-				// A packaged adapter drives this DOI's publisher page, while
-				// the resolver is known to miss it. Offer the DOI once, first;
-				// the bridge falls back to this same institutional detail when
-				// that route fails. The event is written first so a failed open
-				// can only ever fall toward the resolver, never repeat the DOI.
-				if err := s.Jobs.RecordEvent(ctx, row.ID, PublisherFirstEventKind, map[string]any{"adapter_id": adapterID}); err != nil {
+			} else {
+				var err error
+				detail, err = SelectInstitutionalHandoffDetail(ctx, &s.Config, s.Jobs, row, mode)
+				if err != nil {
 					return err
 				}
-				detail = job.PublisherFirstHandoffDetail
 			}
 			return s.parkWithAction(ctx, row.ID, from, "openurl_handoff", detail,
 				job.WithCutoverDecision(

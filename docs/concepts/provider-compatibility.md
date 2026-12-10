@@ -14,8 +14,11 @@ runs an adapter only after the user has granted its provider host permission.
 The agent fallback also handles publishers with **no adapter**. In delegated
 mode, after packaged and generic routes fail, it can select visible controls on
 an already bound article with matching DOI metadata. It needs effective browser
-access to that site, but no publisher entry in the adapter registry. The
-implementation supports in-page menus and download controls. With a compatible
+access to that site. With an OpenAthens domain, *papio* tries the publisher first
+for every valid DOI in delegated mode, even when the registry has no adapter.
+The institution's OpenURL route stays the fallback.
+
+The implementation supports in-page menus and download controls. With a compatible
 daemon, it can also follow an observed same-origin link in the same tab and
 continue after verifying the destination's DOI. It stops on an unexpected
 redirect or human gate. New tabs, cross-origin navigation, publisher search and

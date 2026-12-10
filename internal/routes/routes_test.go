@@ -653,52 +653,58 @@ func TestPublisherFirstAdapterMatchesOnlyTheRegistrantPrefix(t *testing.T) {
 		{"10.1176", ""},
 		{"", ""},
 	} {
-		got, ok := PublisherFirstAdapter(tc.doi, false)
+		got, ok := PublisherFirstAdapter(tc.doi, false, false)
 		if got != tc.adapter || ok != (tc.adapter != "") {
 			t.Errorf("PublisherFirstAdapter(%q) = %q, %v; want %q", tc.doi, got, ok, tc.adapter)
 		}
 	}
 }
 
-// With an OpenAthens domain the packaged-adapter prefixes join the DOI-first
-// set; without one they stay with the institutional resolver. A prefix with no
-// packaged adapter (10.1287 INFORMS, 10.1007 Springer's measured plain-DOI
-// answer) is never offered first, because the one DOI attempt would be wasted.
-func TestPublisherFirstAdapterOpenAthensAddsPackagedAdapterPrefixes(t *testing.T) {
+func TestPublisherFirstAdapterWithOpenAthens(t *testing.T) {
 	for _, tc := range []struct {
-		doi, adapter string
+		doi, packaged string
+		wantGeneric   bool
 	}{
-		{"10.1016/j.jval.2022.04.1227", "sciencedirect"},
-		{"10.1080/0144929x.2019.1578828", "tandfonline"},
-		{"10.1177/0018720814547570", "sage"},
-		{"10.1037/xge0001234", "psycnet"},
-		{"10.1002/example", "wiley"},
-		{"10.1111/example", "wiley"},
-		{"10.1093/example", "oup"},
-		{"10.1017/example", "cambridge"},
-		{"10.1038/example", "nature"},
-		{"https://doi.org/10.1016/j.jval.2022.04.1227", "sciencedirect"},
-		{"10.1176/appi.ajp.2010.09111680", "psychiatryonline"},
-		{"10.1021/acs.jcim.6c00481", "acs"},
-		{"10.1287/isre.2024.0857", ""},
-		{"10.1007/s11121-020-01111-w", ""},
-		{"10.10160/example", ""},
-		{"10.1016", ""},
-		{"", ""},
+		{"10.1016/j.jval.2022.04.1227", "sciencedirect", false},
+		{"10.1080/0144929x.2019.1578828", "tandfonline", false},
+		{"10.1177/0018720814547570", "sage", false},
+		{"10.1037/xge0001234", "psycnet", false},
+		{"10.1002/example", "wiley", false},
+		{"10.1111/example", "wiley", false},
+		{"10.1093/example", "oup", false},
+		{"10.1017/example", "cambridge", false},
+		{"10.1038/example", "nature", false},
+		{"https://doi.org/10.1016/j.jval.2022.04.1227", "sciencedirect", false},
+		{"10.1176/appi.ajp.2010.09111680", "psychiatryonline", false},
+		{"10.1021/acs.jcim.6c00481", "acs", false},
+		{"10.1287/isre.2024.0857", "", true},
+		{"10.1007/s11121-020-01111-w", "", true},
+		{"10.10160/example", "", true},
+		{"10.1234/foo?bar#baz", "", true},
+		{"10.1016", "", false},
+		{"10.1016/../example", "", false},
+		{"10.1287/%2E/example", "", false},
+		{"", "", false},
 	} {
-		got, ok := PublisherFirstAdapter(tc.doi, true)
-		if got != tc.adapter || ok != (tc.adapter != "") {
-			t.Errorf("PublisherFirstAdapter(%q, true) = %q, %v; want %q", tc.doi, got, ok, tc.adapter)
+		for _, delegated := range []bool{false, true} {
+			want := tc.packaged
+			if delegated && tc.wantGeneric {
+				want = GenericPublisherFirstAdapter
+			}
+			got, ok := PublisherFirstAdapter(tc.doi, true, delegated)
+			if got != want || ok != (want != "") {
+				t.Errorf("PublisherFirstAdapter(%q, true, %v) = %q, %v; want %q", tc.doi, delegated, got, ok, want)
+			}
 		}
-		// Without a domain only the three unconditional prefixes match.
+		// Without a domain only the unconditional prefixes match in either mode.
 		want := ""
-		switch tc.adapter {
-		case "psychiatryonline", "acs", "science":
-			want = tc.adapter
+		switch tc.packaged {
+		case "psychiatryonline", "acs":
+			want = tc.packaged
 		}
-		got, ok = PublisherFirstAdapter(tc.doi, false)
+		got, ok := PublisherFirstAdapter(tc.doi, false, true)
 		if got != want || ok != (want != "") {
-			t.Errorf("PublisherFirstAdapter(%q, false) = %q, %v; want %q", tc.doi, got, ok, want)
+			t.Errorf("PublisherFirstAdapter(%q, false, true) = %q, %v; want %q", tc.doi, got, ok, want)
 		}
 	}
 }

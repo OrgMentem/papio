@@ -3596,6 +3596,60 @@ func TestOABrowserHandoffOffersCandidateThenFallsBackToInstitution(t *testing.T)
 	}
 }
 
+func TestOABrowserFailureUsesPublisherFirstOnce(t *testing.T) {
+	const oaURL = "https://oa.example.org/articles/blocked-paper.pdf"
+	const doi = "10.1287/isre.2024.0857"
+	for _, tc := range []struct {
+		name       string
+		alreadyHad bool
+		wantDetail string
+	}{
+		{"first offer", false, job.PublisherFirstHandoffDetail},
+		{"offer already spent", true, app.InstitutionalOpenURLHandoffDetail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, jobs, _, _ := newBridgeWithHoldingsAndZotio(t, nil, nil, func(c *config.Config) {
+				c.Browser.OpenAthensDomain = "example.edu"
+			})
+			ctx := context.Background()
+			id := parkOpenAccessHandoff(t, jobs, "wr_oa_publisher_first", work.Work{DOI: doi}, oaURL)
+			if tc.alreadyHad {
+				if err := jobs.RecordEvent(ctx, id, app.PublisherFirstEventKind, map[string]any{"adapter_id": "generic"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			msgs, _ := runSync(t, b, hello())
+			offer := firstOfType(msgs, protocol.MsgJobOffer)
+			if offer == nil || offer.Payload.(*protocol.JobOfferPayload).OpenURL != oaURL {
+				t.Fatalf("first offer = %+v, want OA URL %q", offer, oaURL)
+			}
+			runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "no_entitlement"}))
+			if details := openHandoffDetails(t, jobs, id); len(details) != 1 || details[0] != tc.wantDetail {
+				t.Fatalf("open handoffs after OA failure = %q, want only %q", details, tc.wantDetail)
+			}
+			events, err := jobs.Events(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, event := range events {
+				if event["kind"] != app.PublisherFirstEventKind {
+					continue
+				}
+				count++
+				detail, _ := event["detail"].(map[string]any)
+				if detail["adapter_id"] != "generic" {
+					t.Errorf("publisher-first event detail = %v, want adapter_id generic", detail)
+				}
+			}
+			if count != 1 {
+				t.Errorf("publisher-first events = %d, want 1", count)
+			}
+		})
+	}
+}
+
 // TestDocumentDeliveryRetrievalHandoffOffersFormPDFURL proves the
 // 2026-08-07 ADR-0017 amendment's browser-side wiring: an openurl_handoff
 // action carrying app.DocumentDeliveryRetrievalHandoffDetail offers the

@@ -106,22 +106,17 @@ var publisherFirstTable = []struct {
 	{doiPrefix: "10.1126", adapterID: "science"},
 }
 
-// openAthensFirstTable names DOI registrant prefixes whose publisher page a
-// packaged extension adapter drives and which are offered first only when the
-// institution has an OpenAthens domain. The route is the OpenAthens redirector
-// (go.openathens.net/redirector/<domain>?url=https://doi.org/<doi>), which
-// answers with the publisher's own single-sign-on start for the institution
-// and then the article page, so an entitled paper reaches its page without
-// the library's discovery layer. A prefix belongs here only when the adapter's
-// hosts are where the redirector lands: a destination with no packaged adapter
-// would spend the one DOI offer on a page papio cannot drive, so it is left
-// to the institutional resolver. Measured 2026-10-14 against a live tenant:
-// 10.1016 (Elsevier, through ScienceDirect), 10.1080, 10.1177, 10.1037,
-// 10.1002, 10.1093, 10.1017 and 10.1038 each answered 302 to that publisher's
-// SSO start for the tenant's identity provider. 10.1111 shares Wiley's host
-// with 10.1002 and is covered by the same adapter. 10.1007 and 10.1287 were
-// measured and answered the plain DOI (the redirector had no SSO setup for
-// them), so they have no gain over the resolver and stay out.
+// openAthensFirstTable names the packaged adapters for DOI prefixes that
+// qualify for a publisher-first offer when the institution has an OpenAthens
+// domain. Since 2026-12-10, delegated jobs with that domain get the offer for
+// every valid DOI: generic extraction and the decision model can drive pages
+// without a packaged adapter. Assisted jobs keep the two prefix lists.
+//
+// On 2026-10-14, the redirector started publisher single sign-on for the
+// listed prefixes, with 10.1111 sharing Wiley's host with 10.1002. Without
+// single sign-on setup, as measured for 10.1007 and 10.1287, the offer lands
+// on the plain publisher page and falls back to the resolver after one failed
+// drive.
 var openAthensFirstTable = []struct {
 	doiPrefix string
 	adapterID string
@@ -137,20 +132,30 @@ var openAthensFirstTable = []struct {
 	{doiPrefix: "10.1038", adapterID: "nature"},
 }
 
-// PublisherFirstAdapter reports the packaged adapter that drives doi's
-// publisher landing page when the DOI route must be offered before the
-// institution's resolver. openAthens says the institution has an OpenAthens
-// domain, which adds the openAthensFirstTable prefixes. Only the registrant
-// prefix is matched; a malformed DOI never matches.
-func PublisherFirstAdapter(doi string, openAthens bool) (string, bool) {
-	canonical, ok := canonicalDOI(doi)
-	if !ok {
+// GenericPublisherFirstAdapter labels a publisher-first offer with no prefix
+// in either table. It is not the ID of a packaged adapter.
+const GenericPublisherFirstAdapter = "generic"
+
+// PublisherFirstAdapter reports the adapter ID for a DOI to offer before the
+// institutional resolver. openAthens says the institution has a valid domain.
+// Since 2026-12-10, with that domain and delegated access, every valid DOI
+// without a dot segment qualifies. Listed prefixes keep their packaged IDs;
+// the rest use generic extraction and the decision model. Without redirector
+// single sign-on setup (measured 2026-10-14 for 10.1007 and 10.1287), the
+// offer lands on the plain publisher page and falls back to the resolver
+// after one failed drive. Other jobs still use only the listed prefixes.
+func PublisherFirstAdapter(doi string, openAthens, delegated bool) (string, bool) {
+	genericEligible := openAthens && delegated
+	canonical, err := work.NormalizeDOI(doi)
+	if err != nil || work.HasDotSegment(canonical) {
 		return "", false
 	}
-	prefix, _, ok := strings.Cut(canonical, "/")
-	if !ok {
+	// Keep the legacy prefix rules outside delegated OpenAthens. The
+	// redirector builds an escaped URL path, not a direct route template.
+	if !genericEligible && (!safeIdentifier(doi) || !safeIdentifier(canonical)) {
 		return "", false
 	}
+	prefix, _, _ := strings.Cut(canonical, "/")
 	for _, route := range publisherFirstTable {
 		if prefix == route.doiPrefix {
 			return route.adapterID, true
@@ -161,6 +166,9 @@ func PublisherFirstAdapter(doi string, openAthens bool) (string, bool) {
 			if prefix == route.doiPrefix {
 				return route.adapterID, true
 			}
+		}
+		if genericEligible {
+			return GenericPublisherFirstAdapter, true
 		}
 	}
 	return "", false

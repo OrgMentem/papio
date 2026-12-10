@@ -11,6 +11,7 @@ execution records kept during the initial build.
 ## [Unreleased]
 
 ### Changed
+- **Papers go to the publisher first with an OpenAthens domain and delegated mode.** *papio* tries the publisher for any valid DOI, even when the extension has no adapter for the publisher. The library page stays the fallback if the publisher attempt fails.
 - **`zotio tags reconcile` is now hidden from MCP.** It writes Zotero tags immediately with no preview, so it stays a terminal-only command. The daemon already runs the same pass automatically.
 - **`papio` exit statuses now tell a usage error and an unreachable daemon apart.** A bad flag, a wrong argument count, or a missing `--config` file exits `2`. A command that finds no running daemon exits `3`. Every other failure, including an error the daemon returns, still exits `1`. The `--json` error codes and the output text do not change. `papio --help` lists the statuses.
 - **A DOI or OpenAthens handoff now names your library to the browser.** The offer for a DOI route (`https://doi.org/…` or the OpenAthens redirector) already listed the publisher hosts. It now also lists your library's resolver host, last, as the LibKey route already did. The extension uses it to find the library whose live session may release the paper; without it a fresh publisher-first paper was accepted as queued with no tab. No new field crosses the native-messaging wire.
@@ -30,8 +31,8 @@ execution records kept during the initial build.
 - **An OpenAthens domain sends DOI handoffs through your library's redirector.**
   Set `openathens_domain` (for example `example.edu`: the segment after
   `go.openathens.net/redirector/` on your library's links) under `[browser]`, or
-  under `[browser.resolvers.<name>]` for one profile. For a DOI whose publisher
-  has a packaged adapter (Elsevier, Taylor & Francis, SAGE, APA, Wiley, Oxford,
+  under `[browser.resolvers.<name>]` for one profile. In assisted mode, for a DOI
+  whose publisher has a packaged adapter (Elsevier, Taylor & Francis, SAGE, APA, Wiley, Oxford,
   Cambridge and Nature prefixes, and the three prefixes that were already
   DOI-first), *papio* now offers
   `https://go.openathens.net/redirector/<domain>?url=https://doi.org/<doi>` before
@@ -43,9 +44,8 @@ execution records kept during the initial build.
   from the configured domain and the job's validated DOI. A bad domain (a URL,
   a port, uppercase, a single label) is rejected when the config loads. An
   explicit `papio actions retry-publisher` uses the redirector too. The new key is
-  strict-mode: deploy the binary before you add it to your config. Papers whose
-  DOI prefix has no packaged adapter, and a DOI the redirector only passes
-  through (measured for 10.1007 and 10.1287), keep the OpenURL route first.
+  strict-mode: deploy the binary before you add it to your config. In assisted
+  mode, unlisted DOI prefixes keep the OpenURL route first.
 - **`papio acquire --isbn` can fetch an open-access book.** A new `open_books`
   source looks an ISBN up in the open repositories that list it: the DSpace 7
   servers in `open_books.dspace_servers` (the World Health Organization's IRIS

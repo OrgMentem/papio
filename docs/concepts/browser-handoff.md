@@ -329,20 +329,21 @@ provider's login jump straight to your institution's sign-in page instead of
 stopping at a “Where are you from?” chooser. A ProQuest account ID causes *papio* to append `?accountid=` to
 the resolver link, which can unlock the institution's ProQuest route.
 
-An `openathens_domain` adds nine DOI registrant prefixes to the publisher-first
-routes. PsychiatryOnline `10.1176`, ACS `10.1021`, and Science `10.1126` already
-go before the OpenURL route without OpenAthens. The additional prefixes cover
-publisher pages with measured redirector support: Elsevier `10.1016`, T&F
-`10.1080`, SAGE `10.1177`, APA PsycNet `10.1037`, Wiley `10.1002`/`10.1111`,
-OUP `10.1093`, Cambridge `10.1017`, and Nature `10.1038`. Other publishers with
-packaged adapters still start at the OpenURL route.
+With an `openathens_domain`, *papio* tries the publisher first for every
+valid DOI in delegated mode, even without a packaged adapter. In assisted
+mode, the domain adds only the prefixes with measured redirector support:
+Elsevier `10.1016`, T&F `10.1080`, SAGE `10.1177`, APA PsycNet `10.1037`,
+Wiley `10.1002`/`10.1111`, OUP `10.1093`, Cambridge `10.1017`, and Nature
+`10.1038`. PsychiatryOnline `10.1176`, ACS `10.1021`, and Science `10.1126`
+already go before the OpenURL route without OpenAthens.
 
 With an `openathens_domain`, *papio* wraps all these publisher-first routes in
 `https://go.openathens.net/redirector/<domain>?url=https://doi.org/<doi>`.
 It builds the URL from the configured domain and the job's validated DOI,
-never from a page. The redirector is a server redirect: it signs in to the publisher with
-your institution's identity provider and then opens the article. The extension
-treats that URL as a hop, not a sign-in page; `login.openathens.net`,
+never from a page. When the publisher supports your institution's single
+sign-on through OpenAthens, the redirector starts sign-in. Otherwise it opens
+the plain publisher page. The extension treats the redirector as a hop, not a
+sign-in page; `login.openathens.net`,
 `connect.openathens.net` and identity-provider pages remain sign-in pages. When the
 redirector route ends without a PDF, *papio* moves the job to the OpenURL route in
 a new attempt. An explicit `papio actions retry-publisher` uses the redirector too.

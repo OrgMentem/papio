@@ -13945,11 +13945,10 @@ func (b *Bridge) handoffOutcome(ctx context.Context, jobID string, p *protocol.H
 	return nil
 }
 
-// fallbackOAHandoff replaces the one-time OA browser offer, or the one-time
-// publisher-first DOI offer, with the ordinary institutional resolver offer
-// while keeping the job parked. The action's detail is the durable offer
-// discriminator, so a restart cannot re-open the first route and alternate
-// forever.
+// fallbackOAHandoff advances a failed OA browser offer to institutional access
+// or a failed publisher-first DOI offer to the resolver. The action detail
+// identifies the current route, and the publisher-first event prevents a
+// second DOI offer.
 func (b *Bridge) fallbackOAHandoff(ctx context.Context, jobID, failure string) (bool, error) {
 	row, err := b.jobs.Get(ctx, jobID)
 	if err != nil {
@@ -13995,7 +13994,14 @@ func (b *Bridge) fallbackOAHandoff(ctx context.Context, jobID, failure string) (
 			}
 			return true, nil
 		}
-		if _, err := b.jobs.OpenHumanAction(ctx, jobID, handoffActionKind, app.InstitutionalOpenURLHandoffDetail, job.Access(true, "paywall")); err != nil {
+		detail := app.InstitutionalOpenURLHandoffDetail
+		if mode := b.cfg.EffectiveAccessMode(row.Policy.AccessMode); mode == config.ModeDelegated {
+			detail, err = app.SelectInstitutionalHandoffDetail(ctx, &b.cfg, b.jobs, row, mode)
+			if err != nil {
+				return false, err
+			}
+		}
+		if _, err := b.jobs.OpenHumanAction(ctx, jobID, handoffActionKind, detail, job.Access(true, "paywall")); err != nil {
 			return false, err
 		}
 		if err := b.jobs.RecordEvent(ctx, jobID, "browser.oa_handoff_fallback", map[string]any{"reason": failure}); err != nil {

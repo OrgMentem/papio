@@ -75,30 +75,36 @@ func TestPublisherHandoffURLUsesTheRedirectorOnlyWithAValidDomain(t *testing.T) 
 	}
 }
 
-// With an OpenAthens domain, a DOI whose destination has a packaged adapter is
-// offered through the redirector before the institution's OpenURL (Primo)
-// route; the OpenURL route stays the one-shot fallback. Without a domain, with
-// no DOI, or for a destination with no packaged adapter, nothing changes.
+// Delegated DOI jobs try the configured OpenAthens redirector first, even
+// without a packaged adapter. Assisted jobs keep the prefix lists.
 func TestExhaustedCandidatesOffersOpenAthensRedirectorBeforeOpenURL(t *testing.T) {
 	const primo = "https://example.primo.exlibrisgroup.com/nde/openurl?institution=61EXU_INST&vid=61EXU_INST:61EXU_NDE"
 	const redirector = "https://go.openathens.net/redirector/example.edu?url="
+	const unlistedDOI = "10.1287/isre.2024.0857"
 	for _, tc := range []struct {
 		name         string
 		ids          *protocol.Identifiers
 		domain       string
+		mode         string
 		otherProfile bool
 		want         string // wanted first offer; empty means the Primo resolver
+		adapter      string
 	}{
-		{"elsevier through the redirector", &protocol.Identifiers{DOI: "10.1016/j.jval.2022.04.1227"}, "example.edu", false,
-			redirector + "https%3A%2F%2Fdoi.org%2F10.1016%2Fj.jval.2022.04.1227"},
-		{"taylor and francis through the redirector", &protocol.Identifiers{DOI: "10.1080/0144929x.2019.1578828"}, "example.edu", false,
-			redirector + "https%3A%2F%2Fdoi.org%2F10.1080%2F0144929x.2019.1578828"},
-		{"existing publisher-first prefix also uses it", &protocol.Identifiers{DOI: "10.1021/acs.jcim.6c00481"}, "example.edu", false,
-			redirector + "https%3A%2F%2Fdoi.org%2F10.1021%2Facs.jcim.6c00481"},
-		{"no domain keeps the resolver first", &protocol.Identifiers{DOI: "10.1016/j.jval.2022.04.1227"}, "", false, ""},
-		{"no packaged adapter keeps the resolver first", &protocol.Identifiers{DOI: "10.1287/isre.2024.0857"}, "example.edu", false, ""},
-		{"no DOI keeps the resolver first", &protocol.Identifiers{PMID: "31234567"}, "example.edu", false, ""},
-		{"another profile's domain does not apply", &protocol.Identifiers{DOI: "10.1016/j.jval.2022.04.1227"}, "example.edu", true, ""},
+		{"elsevier through the redirector", &protocol.Identifiers{DOI: "10.1016/j.jval.2022.04.1227"}, "example.edu", "", false,
+			redirector + "https%3A%2F%2Fdoi.org%2F10.1016%2Fj.jval.2022.04.1227", "sciencedirect"},
+		{"assisted listed prefix through the redirector", &protocol.Identifiers{DOI: "10.1080/0144929x.2019.1578828"}, "example.edu", config.ModeAssisted, false,
+			redirector + "https%3A%2F%2Fdoi.org%2F10.1080%2F0144929x.2019.1578828", "tandfonline"},
+		{"existing publisher-first prefix also uses it", &protocol.Identifiers{DOI: "10.1021/acs.jcim.6c00481"}, "example.edu", "", false,
+			redirector + "https%3A%2F%2Fdoi.org%2F10.1021%2Facs.jcim.6c00481", "acs"},
+		{"unlisted prefix through the redirector", &protocol.Identifiers{DOI: unlistedDOI}, "example.edu", "", false,
+			redirector + "https%3A%2F%2Fdoi.org%2F10.1287%2Fisre.2024.0857", "generic"},
+		{"unlisted assisted job keeps the resolver first", &protocol.Identifiers{DOI: unlistedDOI}, "example.edu", config.ModeAssisted, false, "", ""},
+		{"unlisted job without a domain keeps the resolver first", &protocol.Identifiers{DOI: unlistedDOI}, "", "", false, "", ""},
+		{"invalid domain keeps the resolver first", &protocol.Identifiers{DOI: unlistedDOI}, "https://example.edu", "", false, "", ""},
+		{"OpenAthens-only prefix without a domain keeps the resolver first", &protocol.Identifiers{DOI: "10.1016/j.jval.2022.04.1227"}, "", "", false, "", ""},
+		{"no DOI keeps the resolver first", &protocol.Identifiers{PMID: "31234567"}, "example.edu", "", false, "", ""},
+		{"ISBN stays on the assisted catalogue route", &protocol.Identifiers{ISBN: "9781576753484"}, "example.edu", "", false, "", ""},
+		{"another profile's domain does not apply", &protocol.Identifiers{DOI: "10.1016/j.jval.2022.04.1227"}, "example.edu", "", true, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -116,6 +122,7 @@ func TestExhaustedCandidatesOffersOpenAthensRedirectorBeforeOpenURL(t *testing.T
 			id, err := svc.Submit(ctx, protocol.WorkRequest{
 				SchemaVersion: protocol.WorkRequestSchemaVersion, RequestID: "wr_openathens_first",
 				Identifiers: tc.ids, DesiredVersion: "any", Resolver: resolver,
+				AccessModeOverride: tc.mode,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -134,13 +141,46 @@ func TestExhaustedCandidatesOffersOpenAthensRedirectorBeforeOpenURL(t *testing.T
 			if len(actions) != 1 {
 				t.Fatalf("handoff actions = %+v, want one", actions)
 			}
+			assertPublisherFirstEvents := func() {
+				t.Helper()
+				events, err := jobs.Events(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				count := 0
+				for _, event := range events {
+					if event["kind"] != PublisherFirstEventKind {
+						continue
+					}
+					count++
+					detail, _ := event["detail"].(map[string]any)
+					if got := detail["adapter_id"]; got != tc.adapter {
+						t.Errorf("publisher-first event adapter_id = %v, want %q", got, tc.adapter)
+					}
+				}
+				wantCount := 0
+				if tc.adapter != "" {
+					wantCount = 1
+				}
+				if count != wantCount {
+					t.Errorf("publisher-first event count = %d, want %d", count, wantCount)
+				}
+			}
+			assertPublisherFirstEvents()
 			got, ok := ResolveHumanActionURL(actions[0], *row, svc.Config.InstitutionFor)
 			if !ok {
 				t.Fatalf("handoff %+v has no URL", actions[0])
 			}
 			if tc.want == "" {
-				if actions[0].Detail != InstitutionalOpenURLHandoffDetail || !strings.HasPrefix(got, primo) {
-					t.Fatalf("first offer = %q (%q), want the Primo resolver", got, actions[0].Detail)
+				wantDetail := InstitutionalOpenURLHandoffDetail
+				if tc.ids.ISBN != "" {
+					wantDetail = InstitutionalBookOpenURLHandoffDetail
+					if row.Policy.AccessMode != config.ModeAssisted {
+						t.Errorf("ISBN policy mode = %q, want assisted", row.Policy.AccessMode)
+					}
+				}
+				if actions[0].Detail != wantDetail || !strings.HasPrefix(got, primo) {
+					t.Fatalf("first offer = %q (%q), want the Primo resolver with detail %q", got, actions[0].Detail, wantDetail)
 				}
 				return
 			}
@@ -169,6 +209,7 @@ func TestExhaustedCandidatesOffersOpenAthensRedirectorBeforeOpenURL(t *testing.T
 			if got, ok := ResolveHumanActionURL(actions[0], *row, svc.Config.InstitutionFor); !ok || !strings.HasPrefix(got, primo) {
 				t.Fatalf("fallback URL = %q, %v; want the Primo resolver", got, ok)
 			}
+			assertPublisherFirstEvents()
 		})
 	}
 }
