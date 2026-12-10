@@ -374,4 +374,12 @@ Each place where the build differs from the text above:
   supersedes a repeated refusal before the release runs. After a daemon restart
   fences the holder, release waits for the browser's surface reconcile, at most
   two minutes, because the old sign-in tab may still be open.
+- **Sign-in wait end (7.2)** is built as a settle rule, not on the first
+  commit: the wait ends when the tab has settled on a page that is not a
+  sign-in page (load complete, or no further top-frame commit for three
+  seconds) and the page shows no credential field. Reason: a redirect relay
+  between identity-provider pages commits non-sign-in addresses; ending the
+  wait there would report the sign-in as returned while the person still signs
+  in, and the daemon could then admit a second sign-in tab. A refusal page
+  still ends the wait as soon as it loads, before it is classified.
 - **Deferred: screenshots and click-at-point**, as section 1 states.

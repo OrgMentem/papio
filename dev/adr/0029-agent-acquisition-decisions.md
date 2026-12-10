@@ -369,7 +369,8 @@ page text steers the model. Protections:
 A value *papio* typed can come back as page text (an institution's name in its
 search results); that text is sent. This is stated in `docs/privacy.md`.
 
-What the one review round changed (each slice was reviewed once, before merge):
+What the review rounds changed (each slice was reviewed before merge; the reach
+and lane slices were reviewed again after the lane merged):
 
 - **Daemon decisions.** Accepted and fixed: a model-supplied `goto` to a private
   or loopback host is refused (`private_address`); `goto` sources are offered
@@ -391,7 +392,8 @@ What the one review round changed (each slice was reviewed once, before merge):
     check.
 - **Extension loop.** Every page call has a deadline; a worker restart settles
   its exact drive epoch; a click download without a tab is bound to its source
-  document by referrer and time; two receipts for one click settle the epoch
+  document by referrer and time (later narrowed, see the reach and lane round
+  below); two receipts for one click settle the epoch
   without choosing a file; `no_access` reports once per drive epoch; a decision
   about a document that changed is not applied; an address in page text loses
   its query; a sign-in stop records the human wait before it settles the epoch;
@@ -427,7 +429,34 @@ What the one review round changed (each slice was reviewed once, before merge):
     `wall_observed` with a higher `event_ordinal` extends both the entry and the
     claim. The extension sends it from the keep-alive alarm
     (`extension/src/background.ts:renewSignInWalls`), at most every five
-    minutes (`SIGN_IN_WALL_RENEWAL_MS`), below the 1800-second action expiry.
+    minutes (`SIGN_IN_WALL_RENEWAL_MS`), and sooner when the claim's lease is
+    shorter: at a third of the time left before the `lease_until` that the last
+    `claim_observation_ack` returned. The occurrence and next ordinal from each
+    ack are persisted, so renewals after a worker restart continue under them.
+- **Reach and lane (extension).** A second review covered the reach and lane
+  slices; twelve of thirteen findings were fixed:
+  - A child tab is adopted only when it appears after a click or `open`, inside
+    that action's window, with the bound tab as opener, and was not open
+    before.
+  - A click download with an origin-only referrer binds only when no tab
+    outside the job shows that origin at dispatch and the download arrives
+    inside the click's window; otherwise the referrer must be the document
+    address, and the strict rule applies when the tab query is unavailable.
+  - `save_pdf` owns its download before the first PDF read, so a download the
+    person starts meanwhile stays theirs; the job, epoch and effect slot are
+    rechecked before each chunk and before the download starts; a terminal
+    download event that arrives before `downloads.download` returns is handled.
+  - The agent's own Back does not count as the person's navigation, even when
+    Chrome marks the entry typed. `open` and `goto` bind a direct attachment's
+    download by the address they loaded.
+  - The sign-in wait ends by a settle rule, a username-first sign-in form is a
+    sign-in page, a sign-in that ends in a child tab lands there, and renewals
+    follow the acknowledged lease (all in the lane list below).
+  - Rejected: ending the attempt on a navigation the agent did not start. Pages
+    navigate by themselves through redirects and sign-on hops, and the tab is
+    *papio*'s own, so such a navigation is still followed. A navigation the
+    person makes (a typed address, a bookmark, an unrequested Back or Forward)
+    still ends the attempt.
 
 The extension sign-in lane (spec section 7, items 1, 2 and 4), as built in
 `extension/src/background.ts` and `extension/src/keepalive.ts`:
@@ -440,17 +469,23 @@ The extension sign-in lane (spec section 7, items 1, 2 and 4), as built in
   (`extension/src/keepalive.ts:isAuthenticationURL`: a Duo tenant, a host label
   such as `idp`, `sso` or `login`, a hosted single-sign-on domain, or an SAML,
   CAS, ADFS, PingFederate, OAuth or OpenID Connect endpoint path), or by a
-  visible password field on a login-like path on another host
-  (`extension/src/keepalive.ts:isSignInPathURL` plus the page's
-  `has_password`). A login-like path with no credential field is a provider page
-  (a refusal, an organisation chooser), and the v2 loop reads it.
+  visible password field, or a username-first sign-in form, on a login-like
+  path on another host (`extension/src/keepalive.ts:isSignInPathURL` plus the
+  page's `has_password`, `has_username` and `username_only_form`); a page whose
+  only form is a username field and a submit counts anywhere. Search, newsletter
+  and alert forms do not count. A login-like path with no credential field is a
+  provider page (a refusal, an organisation chooser), and the v2 loop reads it.
 - Every sign-in wait starts through one sequence
-  (`extension/src/background.ts:enterSignInWait`). The first top-frame commit
-  to a page that is neither a sign-in page nor the redirector ends the wait
-  (`onSignInCommit`, `endSignInWait`) before the page is classified, whether it
-  grants access or refuses; a second identity-provider hop keeps it. The wait
-  status is durable, so this also holds after a worker restart. A refusal after
-  the wait records no entitled landing.
+  (`extension/src/background.ts:enterSignInWait`). The wait ends only when the
+  tab has settled on a page that is neither a sign-in page nor the redirector:
+  its load completes, or no further top-frame commit follows for three seconds
+  (`SIGN_IN_SETTLE_MS`, in `onSignInCommit` and `settleSignInPage`), and the
+  page shows no credential field. A redirect relay between identity-provider
+  pages therefore does not end it, a second identity-provider hop or a
+  publisher credential form keeps it, and a refusal page ends it as soon as it
+  loads, before it is classified. The wait status is durable, so this also
+  holds after a worker restart. A refusal after the wait records no entitled
+  landing.
 - A dead end releases the drive slot in the same pass and sends the daemon one
   claim-releasing message: a closed tab sends `cancelled`, `blocked: no_access`
   sends `no_entitlement`, an exhausted budget sends `ui_changed`; a daemon
@@ -460,7 +495,9 @@ The extension sign-in lane (spec section 7, items 1, 2 and 4), as built in
   page, and no renewal; their claim lapses at its own deadline.
 - A real sign-in page keeps its tab and is renewed as above; the daemon's
   arbitration keeps a second sign-in tab for the same institution from opening.
-- A sign-in in a child tab the loop opened keeps the job's binding on the job's
-  own tab; the wait, the renewal and the end of the wait read the child. Known
-  limit: after that sign-in ends, the v2 loop does not resume in the child; the
-  next drive starts from the daemon's successor offer on the job's own tab.
+- A sign-in in a child tab the loop opened keeps the claim binding on the
+  job's own tab (`claim_tab_id`, persisted); the wait, the renewal and the end
+  of the wait read the child. When the wait ends there, the child becomes the
+  job's tab and its landing is classified there. If the child closes while it
+  shows the sign-in page, the extension sends `owner_closed` under the parent's
+  binding and removes the job.
