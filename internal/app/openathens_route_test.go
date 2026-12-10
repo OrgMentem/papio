@@ -149,7 +149,7 @@ func TestExhaustedCandidatesOffersOpenAthensRedirectorBeforeOpenURL(t *testing.T
 				}
 				count := 0
 				for _, event := range events {
-					if event["kind"] != PublisherFirstEventKind {
+					if event["kind"] != job.PublisherFirstEventKind {
 						continue
 					}
 					count++

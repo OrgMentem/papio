@@ -31,7 +31,7 @@ func TestOpenAthensRedirectorOfferFallsBackToOpenURL(t *testing.T) {
 			ctx := context.Background()
 			w := work.Work{DOI: "10.1016/j.jval.2022.04.1227", Title: "A health technology assessment", Authors: []string{"Example, A."}, Year: 2022}
 			id := parkInstitutional(t, jobs, "openathens-first", w, "")
-			if err := jobs.RecordEvent(ctx, id, app.PublisherFirstEventKind, map[string]any{"adapter_id": "sciencedirect"}); err != nil {
+			if err := jobs.RecordEvent(ctx, id, job.PublisherFirstEventKind, map[string]any{"adapter_id": "sciencedirect"}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, job.PublisherFirstHandoffDetail, job.Access(true, "paywall")); err != nil {

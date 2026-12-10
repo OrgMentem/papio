@@ -28,7 +28,7 @@ func parkPublisherFirst(t *testing.T, jobs *job.Store, reqID string) (string, wo
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := jobs.RecordEvent(ctx, id, app.PublisherFirstEventKind, map[string]any{"adapter_id": "psychiatryonline"}); err != nil {
+	if err := jobs.RecordEvent(ctx, id, job.PublisherFirstEventKind, map[string]any{"adapter_id": "psychiatryonline"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, job.PublisherFirstHandoffDetail, job.Access(true, "paywall")); err != nil {
@@ -171,7 +171,7 @@ func TestPublisherRouteOfferKeepsItsJobsResolverHostLast(t *testing.T) {
 			w := work.Work{DOI: "10.1176/appi.ajp.2010.09111680", Title: "Personalized Medicine for Depression", Authors: []string{"Simon, Gregory E."}, Year: 2010}
 			id := parkInstitutional(t, jobs, "publisher-host-"+strings.ReplaceAll(tc.name, " ", "-"), w, tc.profile)
 			if tc.publisher {
-				if err := jobs.RecordEvent(ctx, id, app.PublisherFirstEventKind, map[string]any{"adapter_id": "psychiatryonline"}); err != nil {
+				if err := jobs.RecordEvent(ctx, id, job.PublisherFirstEventKind, map[string]any{"adapter_id": "psychiatryonline"}); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, job.PublisherFirstHandoffDetail, job.Access(true, "paywall")); err != nil {

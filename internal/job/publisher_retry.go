@@ -39,24 +39,32 @@ const PublisherFirstFallbackReason = "publisher_first_fallback"
 // FallBackFromPublisherFirstHandoff replaces an open publisher-first handoff
 // with the institutional handoff detail and starts the next materialization
 // attempt in the same transaction. It reports false, changing nothing, when
-// the job's open handoff is not the publisher-first route.
+// the job's open handoff is not the publisher-first route, or when the job
+// was library-first: its library route already had its turn, so the
+// publisher route was the fallback and no third attempt follows. A
+// publisher refusal turns the job's route-memory witness into a library
+// witness; any other failure drops it.
 func (js *Store) FallBackFromPublisherFirstHandoff(ctx context.Context, jobID, institutionalDetail, failure string) (bool, error) {
 	tx, err := js.S.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var open int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM human_actions
-		WHERE job_id=? AND kind='openurl_handoff' AND status='open' AND detail=?`,
-		jobID, PublisherFirstHandoffDetail).Scan(&open); err != nil {
+	var eligible bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM human_actions WHERE job_id=? AND kind='openurl_handoff' AND status='open' AND detail=?)
+		AND NOT EXISTS (SELECT 1 FROM events WHERE job_id=? AND kind=?)`,
+		jobID, PublisherFirstHandoffDetail, jobID, LibraryFirstEventKind).Scan(&eligible); err != nil {
 		return false, err
 	}
-	if open == 0 {
+	if !eligible {
 		return false, nil
 	}
 	now := store.Now()
 	if _, err := js.OpenHumanActionTx(ctx, tx, jobID, "openurl_handoff", institutionalDetail, now, Access(true, "paywall")); err != nil {
+		return false, err
+	}
+	if err := settleRouteWitnessAfterPublisherFirstTx(ctx, tx, jobID, failure, now); err != nil {
 		return false, err
 	}
 	detail, _ := json.Marshal(map[string]any{"reason": PublisherFirstFallbackReason, "failure": failure})
@@ -195,6 +203,11 @@ func (js *Store) RetryPublisherHandoff(ctx context.Context, actionID, revision i
 		return "", err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE human_actions SET status='resolved', resolved_at=? WHERE id=?`, now, actionID); err != nil {
+		return "", err
+	}
+	// An operator-chosen route is outside the automatic route order: its
+	// artifact must not count for or against route memory.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM route_memory_witnesses WHERE job_id=?`, jobID); err != nil {
 		return "", err
 	}
 	handoffDetail := PublisherHandoffDetail
