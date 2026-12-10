@@ -2234,8 +2234,13 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 	// bind with neither field legal ("an institution with no authentication
 	// claim has neither"). It also correctly denies an OA tab the owner-binding
 	// side channel, whose close retires everyone's session.
+	//
+	// The same holds for any handoff the daemon itself classified as needing
+	// no sign-in: admission exempts it from arbitration and its offer says
+	// requires_auth false, so refusing it here would count it against a claim
+	// it never joined (spec agent-actions-v2 §7 item 1).
 	if action != nil {
-		if _, openAccess := app.OABrowserHandoffURL(action.Detail); openAccess {
+		if _, openAccess := app.OABrowserHandoffURL(action.Detail); openAccess || !action.RequiresAuth {
 			authenticationClaimID = ""
 		}
 	}
@@ -3827,6 +3832,7 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		b.cancelSent[msg.JobID] = true
 		b.cancelAnnounced[msg.JobID] = true
 		b.clearMaterializationTracking(msg.JobID)
+		b.releaseAuthenticationClaimsHeldByJob(ctx, msg.JobID, job.ClaimReleaseOwnerClosed)
 		if err := b.cancelJob(ctx, msg.JobID, job.TerminalReasonBrowserCancelled); err != nil {
 			log.Printf("papio: cancelling browser job: %v", err)
 		}
@@ -8690,6 +8696,7 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 			return err
 		}
 		b.cancelSent[jobID] = true
+		b.releaseAuthenticationClaimsHeldByJob(ctx, jobID, p.Outcome)
 		return b.cancelJob(ctx, jobID, job.TerminalReasonBrowserCancelled)
 
 	case "no_entitlement", "document_delivery_available":
@@ -8933,9 +8940,14 @@ func hostSafetyDomain(prefix, target string) string {
 	return prefix + ":" + strings.ToLower(parsed.Hostname())
 }
 
-// retireFinishedProviderBinding releases the completed route's occupancy.
-// Effect permits are untouched: an unresolved effect still prevents a retry.
+// retireFinishedProviderBinding releases the completed route's occupancy: the
+// job's live materialization claim and every institution sign-in its drive
+// held without an entitled landing, so the papers waiting on that sign-in are
+// admitted on the next scheduling pass (spec agent-actions-v2 §7 item 3). The
+// outcome is recorded as the reason. Effect permits are untouched: an
+// unresolved effect still prevents a retry and keeps the entry occupied.
 func (b *Bridge) retireFinishedProviderBinding(ctx context.Context, jobID, outcome string) {
+	bindingID := ""
 	if !b.materializationGenerationUnavailable.Load() {
 		attempt, attemptErr := b.jobs.MaterializationAttemptRevision(ctx, jobID)
 		if attemptErr != nil {
@@ -8946,11 +8958,25 @@ func (b *Bridge) retireFinishedProviderBinding(ctx context.Context, jobID, outco
 			case claimErr != nil:
 				log.Printf("papio: reading materialization claim after %s for %s: %v", outcome, jobID, claimErr)
 			case claim != nil:
-				if retireErr := b.jobs.RetireMaterializationBindingAfterOutcome(ctx, claim.BindingID); retireErr != nil {
-					log.Printf("papio: retiring materialization binding after %s for %s: %v", outcome, jobID, retireErr)
-				}
+				bindingID = claim.BindingID
 			}
 		}
+	}
+	if retireErr := b.jobs.RetireMaterializationBindingAfterOutcome(ctx, jobID, bindingID, outcome); retireErr != nil {
+		log.Printf("papio: retiring materialization binding after %s for %s: %v", outcome, jobID, retireErr)
+	}
+}
+
+// releaseAuthenticationClaimsHeldByJob ends the sign-in a job's drive held
+// when the drive ends without one of the outcomes that retire its binding.
+// Best-effort like retireFinishedProviderBinding: the job's own transition
+// still has to happen, and the terminal sweep retries on the next poll.
+func (b *Bridge) releaseAuthenticationClaimsHeldByJob(ctx context.Context, jobID, reason string) {
+	if b.jobs == nil {
+		return
+	}
+	if _, err := b.jobs.ReleaseAuthenticationClaimsHeldByJob(ctx, jobID, reason); err != nil {
+		log.Printf("papio: releasing the institution sign-in held by %s after %s: %v", jobID, reason, err)
 	}
 }
 
@@ -11461,6 +11487,14 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 		if _, err := b.jobs.RetireTerminalAuthenticationEntryLeases(ctx, b.now()); err != nil {
 			log.Printf("papio: retiring terminal authentication entry leases: %v", err)
 		}
+		// A paper that left awaiting_human without finishing (a requeue, a
+		// retry wait, a review) waits on nothing in the browser, so its
+		// unshared sign-in holds the institution for no one. Durable state
+		// decides, so a restart between the departure and this pass still
+		// releases the papers behind it.
+		if _, err := b.jobs.RetireDepartedAuthenticationEntryLeases(ctx, b.now()); err != nil {
+			log.Printf("papio: retiring departed authentication entry leases: %v", err)
+		}
 		// Same class, other half: an entry that never bound a surface cannot
 		// be a sign-in in progress, and one such entry refused 71 binds on
 		// the operator's own machine while reporting exactly that.
@@ -12693,14 +12727,20 @@ func (b *Bridge) claimBoundAutomaticMaterializationEnabled() bool {
 // (dev/active/claim-observation-protocol.md §4) rather than re-deriving
 // claim ownership:
 //
-//   - no lease yet for the claim: the daemon reserves one for exactly this
-//     job right here — the architecture ruling's "consult → open_new means
-//     the lease is reserved for the job" — so the single-admission fence is
-//     durable across polls instead of a per-call in-memory map (the
-//     scheduler can return several same-claim, different-domain descriptors
-//     in one pass, and a fresh reservation each poll would let each of them
-//     win a separate poll in turn). A reservation failure (raced busy, or a
-//     genuine store error) parks this descriptor for a later poll;
+//   - no lease yet for the claim, or a lease whose last occupancy has ended
+//     (`expired`): the daemon reserves one for exactly this job right here —
+//     the architecture ruling's "consult → open_new means the lease is
+//     reserved for the job" — so the single-admission fence is durable across
+//     polls instead of a per-call in-memory map (the scheduler can return
+//     several same-claim, different-domain descriptors in one pass, and a
+//     fresh reservation each poll would let each of them win a separate poll
+//     in turn). This is the fresh arbitration that follows an owner's
+//     unsuccessful exit: one waiter becomes the new owner on the next pass,
+//     the rest park behind it (spec agent-actions-v2 §7 item 3). A
+//     reservation refusal parks this descriptor for a later poll: either
+//     another descriptor won the race, or the retired owner's surface still
+//     holds an institutional effect and Reserve vetoes every replacement until
+//     it settles;
 //   - the lease is reserved to this exact job: stays admitted, so its offer
 //     keeps refreshing until bound or resolved. At most one descriptor for
 //     that job is admitted per poll even here — a job with several eligible
@@ -12714,10 +12754,9 @@ func (b *Bridge) claimBoundAutomaticMaterializationEnabled() bool {
 //     (ADR-0022 Decision 6: "successful resolution resumes eligible
 //     siblings through normal daemon scheduling");
 //   - any other state (reserved by a different job, human-but-not-yet-
-//     entitled, expired/retired after owner_closed, or a lookup failure):
-//     parked — this job is a dependent of an unresolved (or just-retired)
-//     claim and stays tabless until the daemon observes entitled_landing or
-//     grants a fresh arbitration.
+//     entitled, or a lookup failure): parked — this job is a dependent of an
+//     unresolved claim and stays tabless until the daemon observes
+//     entitled_landing or the owner's occupancy ends.
 //
 // A descriptor already carrying a live legacy handoff offer (b.offered) is
 // skipped outright: a job migrates from the legacy URL-bearing offer to the
@@ -12775,6 +12814,20 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 		}
 		admitted[jobID] = true
 	}
+	// A paper the operator opened by name is served by the explicit-focus loop,
+	// not here, and its offer arbitrates through authentication_claim_request.
+	// It must not lose an ended occupancy to an automatic waiter in the same
+	// poll, so its institution's fresh arbitration is left to it.
+	focusedClaims := map[string]bool{}
+	for _, descriptor := range scheduled {
+		if !b.focusPending[descriptor.JobID] || !handoff[descriptor.JobID].RequiresAuth {
+			continue
+		}
+		if profile, err := b.jobs.GetInstitutionProfile(ctx, descriptor.InstitutionProfileID); err == nil &&
+			profile != nil && profile.AuthenticationClaimID != "" {
+			focusedClaims[profile.AuthenticationClaimID] = true
+		}
+	}
 	for _, descriptor := range scheduled {
 		canAdmit := inFlight[descriptor.JobID] || fresh < limit
 		if descriptor.JobID == "" || b.focusPending[descriptor.JobID] || b.offered[descriptor.JobID] {
@@ -12805,8 +12858,24 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 			continue
 		}
 		switch {
-		case !found:
-			if claimSlotUsed[claimID] || !canAdmit {
+		case !found || lease.State == job.AuthenticationEntryLeaseExpired:
+			// No occupancy, or the last one has ended: fresh arbitration.
+			// Nothing offered an `expired` row to Reserve once, so an
+			// institution froze the moment one appeared - 129 papers behind a
+			// single retired row, measured 2026-08-21. A two-minute "cold"
+			// wait replaced that freeze and still held every waiter after an
+			// owner's refusal, close or cancel. It is gone: the release that
+			// wrote this row recorded why, and the one thing that must still
+			// defer the next owner - an institutional effect in flight on the
+			// retired surface - is Reserve's own veto (the release keeps that
+			// binding on the row), answered below by parking.
+			if claimSlotUsed[claimID] || focusedClaims[claimID] {
+				// Another waiter won this poll's arbitration, or an explicit
+				// open is about to; this one waits on it.
+				parked[descriptor.JobID] = true
+				continue
+			}
+			if !canAdmit {
 				continue
 			}
 			leaseID := evidenceObservationID("authentication_claim_lease", claimID, descriptor.JobID, strconv.FormatInt(b.arbitration.generation(), 10))
@@ -12814,31 +12883,11 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 				AuthenticationClaimID: claimID, LeaseID: leaseID, OwnerID: descriptor.JobID,
 				BrowserHolderGeneration: b.arbitration.generation(), LeaseUntil: b.now().Add(b.actionExpiry()),
 			}); reserveErr != nil {
-				continue
-			}
-			claimSlotUsed[claimID] = true
-		case lease.State == job.AuthenticationEntryLeaseExpired && b.retiredSlotIsCold(lease):
-			// A COLD retired slot is free. Nothing offered an `expired` row to
-			// Reserve, so an institution froze the moment one appeared - 129
-			// papers behind a single retired row, measured 2026-08-21. Reserve
-			// already replaces an expired row through a fenced reset, so the
-			// whole fix is asking it to.
-			//
-			// Cold, not merely expired: a freshly retired row must NOT be
-			// admissible, and that is not a timer for its own sake.
-			// TestAutomaticCandidateOfferGatesOnEntitledLandingAndOwnerCloseRetiresClaim
-			// pins it - after owner_closed, a dependent must wait for fresh
-			// arbitration instead of riding the entitlement that just ended. It
-			// caught this exact change taking the row immediately, which is why
-			// the row's age carries the decision.
-			if claimSlotUsed[claimID] || !canAdmit {
-				continue
-			}
-			leaseID := evidenceObservationID("authentication_claim_lease", claimID, descriptor.JobID, strconv.FormatInt(b.arbitration.generation(), 10))
-			if _, reserveErr := b.jobs.ReserveAuthenticationEntryLease(ctx, job.AuthenticationEntryLeaseInput{
-				AuthenticationClaimID: claimID, LeaseID: leaseID, OwnerID: descriptor.JobID,
-				BrowserHolderGeneration: b.arbitration.generation(), LeaseUntil: b.now().Add(b.actionExpiry()),
-			}); reserveErr != nil {
+				// Refused: a retired surface's effect is still in flight, or
+				// the slot changed hands. Either way the claim is spoken for
+				// this poll, and the legacy loop must not offer around it.
+				claimSlotUsed[claimID] = true
+				parked[descriptor.JobID] = true
 				continue
 			}
 			claimSlotUsed[claimID] = true
@@ -12888,34 +12937,6 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 	return admitted, parked
 }
 
-// retiredSlotIsCold reports whether an `expired` entry-lease row has sat
-// untouched long enough that nothing can still be waiting for it, so an
-// ordinary Reserve may replace it.
-//
-// The threshold is job.AuthenticationEntryBindDeadline - the SAME window that
-// already bounds "a reservation that has not become a bound sign-in" - rather
-// than a new tunable. A retired row older than the interval in which a
-// legitimate fresh arbitration would have claimed it is not deferring to
-// anyone. This deliberately does NOT distinguish why the row was retired: an
-// owner_closed retirement and a phantom-holder retirement produce the same
-// shape (the plan's "expired rows are not all the same shape" is about the
-// binding column, which neither path can be relied on to set), so age is the
-// only honest discriminator.
-//
-// An unparseable or empty timestamp answers false: a row papio cannot date is
-// never declared cold, because wrongly reusing a live institution's entry is
-// the outcome this subsystem exists to prevent.
-func (b *Bridge) retiredSlotIsCold(lease *job.AuthenticationEntryLease) bool {
-	if lease == nil || strings.TrimSpace(lease.UpdatedAt) == "" {
-		return false
-	}
-	updated, err := time.Parse(time.RFC3339Nano, lease.UpdatedAt)
-	if err != nil {
-		return false
-	}
-	return b.now().UTC().Sub(updated.UTC()) >= job.AuthenticationEntryBindDeadline
-}
-
 // institutionSignInHeldElsewhere reports whether this candidate's institution
 // has a live entry slot held by a DIFFERENT job, so a sign-in surface for this
 // candidate would be refused at bind. It is the read-only half of the switch in
@@ -12949,6 +12970,17 @@ func (b *Bridge) institutionSignInHeldElsewhere(ctx context.Context, candidate j
 	// this whole subsystem exists to protect, and a deadline comparison here
 	// did exactly that until it was removed.
 	switch lease.State {
+	case job.AuthenticationEntryLeaseExpired:
+		// An ended occupancy is free, except while the retired surface still
+		// holds an institutional effect: the release kept that binding on the
+		// row so Reserve refuses every replacement until the effect settles,
+		// and offering a sibling now would only build a scaffold the bind then
+		// refuses. A read error withholds nothing.
+		if lease.OwnerBindingID == "" {
+			return false
+		}
+		inFlight, err := b.jobs.InstitutionalEffectInFlight(ctx, lease.OwnerBindingID)
+		return err == nil && inFlight
 	case job.AuthenticationEntryLeaseHuman:
 		return lease.EntitledAt == ""
 	case job.AuthenticationEntryLeaseReserved:
@@ -12977,7 +13009,7 @@ func (b *Bridge) institutionSignInHeldElsewhere(ctx context.Context, candidate j
 		// side. The expiry is fenced on holder and lease id, so it cannot
 		// disturb a slot that changed hands under us.
 		if expireErr := b.jobs.ExpireAuthenticationEntryLease(
-			ctx, profile.AuthenticationClaimID, lease.BrowserHolderGeneration, lease.LeaseID,
+			ctx, profile.AuthenticationClaimID, lease.BrowserHolderGeneration, lease.LeaseID, job.ClaimReleaseHolderCannotBind,
 		); expireErr != nil {
 			// A stale error means the slot changed hands between our read and
 			// this expiry — so it is HELD by someone new, not free. Answering

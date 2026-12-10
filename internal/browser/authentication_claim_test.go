@@ -1787,7 +1787,7 @@ func TestFocusedCandidateWaitsWhileAnotherJobHoldsTheSignIn(t *testing.T) {
 	if leaseErr != nil || !found {
 		t.Fatalf("the holder's slot was never reserved: err=%v found=%v", leaseErr, found)
 	}
-	if err := jobs.ExpireAuthenticationEntryLease(ctx, claimID, lease.BrowserHolderGeneration, lease.LeaseID); err != nil {
+	if err := jobs.ExpireAuthenticationEntryLease(ctx, claimID, lease.BrowserHolderGeneration, lease.LeaseID, job.ClaimReleaseReservationDeadline); err != nil {
 		t.Fatalf("free the slot: %v", err)
 	}
 	freed, _ := runSync(t, b)
@@ -1883,7 +1883,7 @@ func TestSlotArbitrationRunsWithNoOfferBudget(t *testing.T) {
 		t.Fatalf("read lease: %v", err)
 	} else if found {
 		if err := jobs.ExpireAuthenticationEntryLease(ctx, claimID,
-			lease.BrowserHolderGeneration, lease.LeaseID); err != nil {
+			lease.BrowserHolderGeneration, lease.LeaseID, job.ClaimReleaseReservationDeadline); err != nil {
 			t.Fatalf("free the slot: %v", err)
 		}
 	}
@@ -1995,9 +1995,9 @@ func TestLegacySessionAutomaticPathStaysDarkWithoutMaterializationFeature(t *tes
 // resume dependents — only a fenced entitled_landing observation is, since
 // state='human' alone only proves an IdP round trip happened, not that it
 // reached entitled content. And owner_closed, even after entitled_landing
-// already fired, fully retires the claim's current occupancy: dependents
-// park again until a fresh arbitration grants a new reservation, never
-// resuming on the stale entitlement alone.
+// already fired, fully retires the claim's current occupancy: the dependent
+// proceeds on the next poll only through a fresh reservation of its own
+// (spec agent-actions-v2 §7 item 3), never on the stale entitlement.
 func TestAutomaticCandidateOfferGatesOnEntitledLandingAndOwnerCloseRetiresClaim(t *testing.T) {
 	b, jobs, _, _ := newBridge(t)
 	owner := parkInstitutional(t, jobs, "auto-claim-gate-owner", handoffWork(), "")
@@ -2051,20 +2051,23 @@ func TestAutomaticCandidateOfferGatesOnEntitledLandingAndOwnerCloseRetiresClaim(
 	}
 
 	// Checkpoint 3: owner_closed retires the claim's current occupancy even
-	// though entitled_landing already fired. Any dependent still parked (or
-	// re-parked by this retirement) must wait for a fresh arbitration
-	// rather than resuming on the now-stale entitlement.
+	// though entitled_landing already fired. The dependent is released on the
+	// next poll, but through a fresh arbitration that makes it the entry's
+	// new owner, not by riding the entitlement that just ended.
 	closed, _ := runSync(t, b, claimObservationFrame(t, owner, "auto-claim-gate-obs-closed",
 		"auto-claim-gate-shared", bindingID, grant.GateOccurrenceID,
 		"auto-claim-gate-observation-closed", b.arbitration.generation(), 2, "owner_closed"))
 	if ack := claimObservationAckPayload(t, closed); ack.Outcome != "applied" {
 		t.Fatalf("owner_closed outcome = %+v, want applied", ack)
 	}
-	for range 2 {
-		polled, _ := runSync(t, b)
-		if offer := firstOfType(polled, protocol.MsgInstitutionalCandidateOffer); offer != nil && offer.JobID == dependent {
-			t.Fatalf("dependent received a candidate offer after owner_closed retired the claim: %v", polled)
-		}
+	runSync(t, b)
+	lease, found, err := jobs.GetAuthenticationEntryLease(context.Background(), "auto-claim-gate-shared")
+	if err != nil || !found {
+		t.Fatalf("lease after owner_closed: found=%v err=%v", found, err)
+	}
+	if lease.State != job.AuthenticationEntryLeaseReserved || lease.OwnerID != dependent ||
+		lease.EntitledAt != "" || lease.HumanOwnerID != "" {
+		t.Fatalf("lease after owner_closed = %+v; want a fresh reservation owned by the dependent", lease)
 	}
 	// A fresh arbitration (a new authentication_claim_request) must be able
 	// to grant again — the retired lease is fully available, not merely

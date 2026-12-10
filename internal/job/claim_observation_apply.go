@@ -231,6 +231,13 @@ func applyClaimObservationTx(ctx context.Context, tx *sql.Tx, in ApplyClaimObser
 			lease.OwnerID != ownerJobID {
 			return fail("rejected", "no live reserved entry for this owner")
 		}
+		// Only the surface that occupies the entry is the sign-in it holds. A
+		// report from another binding of the same paper (an older tab, a
+		// replaced scaffold) is not evidence that THIS sign-in is still at the
+		// wall, so it must not extend the hold (spec agent-actions-v2 §7 item 4).
+		if lease.OwnerBindingID != "" && lease.OwnerBindingID != in.BindingID {
+			return fail("rejected", "this surface does not occupy the entry")
+		}
 		renewed, err := reserveAuthenticationEntryLeaseTx(ctx, tx, AuthenticationEntryLeaseInput{
 			AuthenticationClaimID: in.AuthenticationClaimID, LeaseID: lease.LeaseID, OwnerID: ownerJobID,
 			BrowserHolderGeneration: in.Generation, LeaseUntil: in.LeaseUntil,
@@ -242,6 +249,12 @@ func applyClaimObservationTx(ctx context.Context, tx *sql.Tx, in ApplyClaimObser
 			return fail("error", "lease renewal is unavailable")
 		}
 		result.LeaseUntil = renewed.LeaseUntil
+		// The tab is the sign-in: renew its claim with the entry, or
+		// reconciliation abandons the claim at its own deadline and the
+		// extension closes the page the human is typing into.
+		if err := renewMaterializationClaimForBindingTx(ctx, tx, in.BindingID, in.Generation, in.LeaseUntil, nowText); err != nil {
+			return fail("error", "materialization claim renewal is unavailable")
+		}
 	case "auth_returned":
 		if candidate == nil {
 			return fail("rejected", "binding has no live materialization claim")
@@ -309,7 +322,7 @@ func applyClaimObservationTx(ctx context.Context, tx *sql.Tx, in ApplyClaimObser
 			return fail("error", "materialization claim could not be abandoned")
 		}
 		result.SurfaceLost = abandoned
-		if err := retireAuthenticationEntryLeaseAfterOwnerCloseTx(ctx, tx, in.AuthenticationClaimID, in.BindingID, in.Now); err != nil {
+		if _, err := retireAuthenticationEntryLeaseAfterOwnerCloseTx(ctx, tx, in.AuthenticationClaimID, in.BindingID, in.Now); err != nil {
 			return fail("error", "authentication entry lease owner binding could not be cleared")
 		}
 		if err := consumeCloseAuthorizationTx(ctx, tx, in.BindingID, nowText); err != nil {

@@ -1272,6 +1272,21 @@ func reserveAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, in Authentic
 			}
 			return nil, ErrAuthenticationEntryLeaseBusy
 		}
+		// The previous occupancy ends here unless an earlier release already
+		// ended it, so this replacement records why, exactly as every other
+		// release does.
+		if current.State != AuthenticationEntryLeaseExpired {
+			reason := ClaimReleaseReservationDeadline
+			switch {
+			case ownerTerminal:
+				reason = ClaimReleaseJobTerminal
+			case humanRevoked:
+				reason = ClaimReleaseSignInRevoked
+			}
+			if err := recordAuthenticationClaimReleasedTx(ctx, q, current, false, reason, nowText); err != nil {
+				return nil, err
+			}
+		}
 		if _, err := q.ExecContext(ctx, `
 			UPDATE authentication_entry_leases
 			   SET lease_id=?, owner_id=?, browser_holder_generation=?, state='reserved',
@@ -1296,6 +1311,10 @@ func reserveAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, in Authentic
 			return nil, err
 		}
 	}
+	// A new occupancy begins: the start of the hold its released event ends.
+	if err := insertClaimEventTx(ctx, q, in.OwnerID, AuthenticationClaimReservedEvent, map[string]any{}, nowText); err != nil {
+		return nil, err
+	}
 	finalRow := q.QueryRowContext(ctx, authenticationEntryLeaseSelect+` WHERE authentication_claim_id=?`, in.AuthenticationClaimID)
 	final, err := scanAuthenticationEntryLease(finalRow.Scan)
 	if err != nil {
@@ -1308,7 +1327,21 @@ func reserveAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, in Authentic
 // expired reservation before returning it. Human ownership is not erased by
 // an expired reservation and requires an explicit stale/fence transition.
 func (js *Store) GetAuthenticationEntryLease(ctx context.Context, authenticationClaimID string) (*AuthenticationEntryLease, bool, error) {
-	return getAuthenticationEntryLeaseTx(ctx, js.S.DB(), authenticationClaimID)
+	// One transaction, so the expiry and the released event it writes commit
+	// together.
+	tx, err := js.S.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	lease, found, err := getAuthenticationEntryLeaseTx(ctx, tx, authenticationClaimID)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return lease, found, nil
 }
 
 // LiveAuthenticationEntryLeaseForBinding returns the entry lease a surface
@@ -1390,7 +1423,7 @@ func getAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, authenticationCl
 		if occupied {
 			return &l, true, nil
 		}
-		if err := expireAuthenticationEntryLeaseTx(ctx, q, l.AuthenticationClaimID, l.BrowserHolderGeneration, l.LeaseID); err != nil && !errors.Is(err, ErrAuthenticationEntryLeaseStale) {
+		if err := expireAuthenticationEntryLeaseTx(ctx, q, l.AuthenticationClaimID, l.BrowserHolderGeneration, l.LeaseID, ClaimReleaseReservationDeadline); err != nil && !errors.Is(err, ErrAuthenticationEntryLeaseStale) {
 			return nil, false, err
 		}
 		// The fenced expiry may have raced a replacement reservation. Re-read
@@ -1401,26 +1434,31 @@ func getAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, authenticationCl
 }
 
 // ExpireAuthenticationEntryLease releases a reserved lease only when its
-// holder and lease id still match. A human owner is never silently replaced
-// by an expiry callback.
-func (js *Store) ExpireAuthenticationEntryLease(ctx context.Context, authenticationClaimID string, holderGeneration int64, leaseID string) error {
-	return expireAuthenticationEntryLeaseTx(ctx, js.S.DB(), authenticationClaimID, holderGeneration, leaseID)
-}
-
-func expireAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, authenticationClaimID string, holderGeneration int64, leaseID string) error {
-	if authenticationClaimID == "" || leaseID == "" || holderGeneration < 0 {
-		return errors.New("authentication entry lease expiry requires exact fence")
-	}
-	res, err := q.ExecContext(ctx, `
-		UPDATE authentication_entry_leases
-		   SET state='expired', lease_until=NULL, updated_at=?
-		 WHERE authentication_claim_id=? AND lease_id=? AND browser_holder_generation=?
-		   AND state='reserved'`,
-		store.Now(), authenticationClaimID, leaseID, holderGeneration)
+// holder and lease id still match, recording reason on its owner. A human
+// owner is never silently replaced by an expiry callback.
+func (js *Store) ExpireAuthenticationEntryLease(ctx context.Context, authenticationClaimID string, holderGeneration int64, leaseID, reason string) error {
+	tx, err := js.S.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
+	defer func() { _ = tx.Rollback() }()
+	if err := expireAuthenticationEntryLeaseTx(ctx, tx, authenticationClaimID, holderGeneration, leaseID, reason); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// expireAuthenticationEntryLeaseTx keeps the binding: a reservation can lapse
+// while its surface is still live, and the kept binding is what lets
+// reserveAuthenticationEntryLeaseTx veto a replacement if that surface later
+// holds an institutional effect.
+func expireAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, authenticationClaimID string, holderGeneration int64, leaseID, reason string) error {
+	if authenticationClaimID == "" || leaseID == "" || holderGeneration < 0 {
+		return errors.New("authentication entry lease expiry requires exact fence")
+	}
+	n, err := releaseEntryLeasesTx(ctx, q,
+		`authentication_claim_id=? AND lease_id=? AND browser_holder_generation=? AND state='reserved'`,
+		[]any{authenticationClaimID, leaseID, holderGeneration}, keepBinding, reason, store.Now())
 	if err != nil {
 		return err
 	}
@@ -1666,57 +1704,23 @@ func (js *Store) RetireAuthenticationEntryLeaseAfterOwnerClose(ctx context.Conte
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := retireAuthenticationEntryLeaseAfterOwnerCloseTx(ctx, tx, authenticationClaimID, bindingID, now); err != nil {
+	if _, err := retireAuthenticationEntryLeaseAfterOwnerCloseTx(ctx, tx, authenticationClaimID, bindingID, now); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func retireAuthenticationEntryLeaseAfterOwnerCloseTx(ctx context.Context, q dbtx, authenticationClaimID, bindingID string, now time.Time) error {
+// retireAuthenticationEntryLeaseAfterOwnerCloseTx reports whether it ended a
+// live occupancy. A binding that still holds an unresolved institutional
+// effect stays on the expired row, so no replacement takes the entry until
+// that effect settles; the surface itself is gone either way.
+func retireAuthenticationEntryLeaseAfterOwnerCloseTx(ctx context.Context, q dbtx, authenticationClaimID, bindingID string, now time.Time) (bool, error) {
 	if strings.TrimSpace(authenticationClaimID) == "" || strings.TrimSpace(bindingID) == "" {
-		return errors.New("authentication entry lease owner-close retirement requires exact fence")
+		return false, errors.New("authentication entry lease owner-close retirement requires exact fence")
 	}
-	_, err := q.ExecContext(ctx, `
-		UPDATE authentication_entry_leases
-		   SET state='expired', lease_until=NULL, owner_binding_id=NULL,
-		       owner_tab_hint=NULL, entitled_at=NULL, updated_at=?
-		 WHERE authentication_claim_id=? AND owner_binding_id=?
-		   AND state IN ('reserved','human')`,
-		store.FormatTime(now), authenticationClaimID, bindingID)
-	return err
-}
-
-// releaseAuthenticationEntryLeasesForBindingsTx frees every institution slot
-// whose occupying binding has just been retired. Binding ids are minted per
-// claim and globally unique, so a binding alone is an exact fence.
-//
-// A retired claim's surface is gone by definition, and §4.5's unbounded
-// human-paced window is earned by a BOUND surface - so without this, a claim
-// that dies unobserved (its tab closed while the extension was reloading, a
-// browser crash, a kill -9) leaves the entry `human` with a NULL deadline
-// naming a dead tab: held forever, blocking every sibling, with nothing left
-// alive to report the loss. Measured live 2026-08-20: the operator closed
-// papio's tab group during an extension reload, no listener survived to report
-// it, and the claim's own expiry left the library slot occupied.
-//
-// Callers must only pass bindings whose claims carry no unsettled
-// institutional effect permit. Expiry, terminal retirement, and the holder
-// generation fence exclude those claims before releasing the entry.
-func releaseAuthenticationEntryLeasesForBindingsTx(ctx context.Context, q dbtx, bindings []string, nowText string) error {
-	for _, binding := range bindings {
-		if strings.TrimSpace(binding) == "" {
-			continue
-		}
-		if _, err := q.ExecContext(ctx, `
-			UPDATE authentication_entry_leases
-			   SET state='expired', lease_until=NULL, owner_binding_id=NULL,
-			       owner_tab_hint=NULL, entitled_at=NULL, updated_at=?
-			 WHERE owner_binding_id=? AND state IN ('reserved','human')`,
-			nowText, binding); err != nil {
-			return err
-		}
-	}
-	return nil
+	n, err := releaseEntryLeasesTx(ctx, q, `authentication_claim_id=? AND owner_binding_id=?`,
+		[]any{authenticationClaimID, bindingID}, clearBindingUnlessEffect, ClaimReleaseOwnerClosed, store.FormatTime(now))
+	return n > 0, err
 }
 
 // RetireTerminalAuthenticationEntryLeases releases every institution sign-in
@@ -1736,12 +1740,7 @@ func releaseAuthenticationEntryLeasesForBindingsTx(ctx context.Context, q dbtx, 
 // even past a timer, so a navigation genuinely in flight is never retired out
 // from under itself.
 func (js *Store) RetireTerminalAuthenticationEntryLeases(ctx context.Context, now time.Time) (int, error) {
-	result, err := js.S.DB().ExecContext(ctx, `
-		UPDATE authentication_entry_leases
-		   SET state='expired', lease_until=NULL, owner_binding_id=NULL,
-		       owner_tab_hint=NULL, entitled_at=NULL, updated_at=?
-		 WHERE state IN ('reserved','human')
-		   AND EXISTS (
+	return js.releaseEntryLeases(ctx, `EXISTS (
 		     SELECT 1 FROM jobs j
 		      WHERE j.id = authentication_entry_leases.owner_id
 		        AND j.state IN ('cancelled','failed','imported','ready','unavailable')
@@ -1751,16 +1750,7 @@ func (js *Store) RetireTerminalAuthenticationEntryLeases(ctx context.Context, no
 		      WHERE p.binding_id = COALESCE(authentication_entry_leases.owner_binding_id,'')
 		        AND p.effect_kind='institutional'
 		        AND p.status IN ('held','unknown_completion')
-		   )`,
-		store.FormatTime(now))
-	if err != nil {
-		return 0, err
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return int(affected), nil
+		   )`, nil, ClaimReleaseJobTerminal, store.FormatTime(now))
 }
 
 // ExpireUnboundAuthenticationEntryLeases releases every institution slot held
@@ -1778,24 +1768,11 @@ func (js *Store) RetireTerminalAuthenticationEntryLeases(ctx context.Context, no
 // reservation gets, rather than retiring it the instant the daemon starts.
 func (js *Store) ExpireUnboundAuthenticationEntryLeases(ctx context.Context, now time.Time) (int, error) {
 	nowText := store.FormatTime(now)
-	result, err := js.S.DB().ExecContext(ctx, `
-		UPDATE authentication_entry_leases
-		   SET state='expired', lease_until=NULL, owner_tab_hint=NULL,
-		       entitled_at=NULL, updated_at=?
-		 WHERE state IN ('reserved','human')
-		   AND (owner_binding_id IS NULL OR owner_binding_id='')
+	return js.releaseEntryLeases(ctx, `(owner_binding_id IS NULL OR owner_binding_id='')
 		   AND (lease_until IS NULL OR lease_until <= ?)
 		   AND updated_at <= ?`,
-		nowText, nowText,
-		store.FormatTime(now.Add(-AuthenticationEntryBindDeadline)))
-	if err != nil {
-		return 0, err
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return int(affected), nil
+		[]any{nowText, store.FormatTime(now.Add(-AuthenticationEntryBindDeadline))},
+		ClaimReleaseBindDeadline, nowText)
 }
 
 // StrandedBoundEntryGrace bounds how long a BOUND entry may keep its
@@ -1836,14 +1813,8 @@ const StrandedBoundEntryGrace = 30 * time.Minute
 // never retired out from under itself. papio must never start a second attempt
 // across an irreversible effect.
 func (js *Store) ExpireStrandedBoundAuthenticationEntryLeases(ctx context.Context, now time.Time) (int, error) {
-	nowText := store.FormatTime(now)
 	staleBefore := store.FormatTime(now.Add(-StrandedBoundEntryGrace))
-	result, err := js.S.DB().ExecContext(ctx, `
-		UPDATE authentication_entry_leases
-		   SET state='expired', lease_until=NULL, owner_binding_id=NULL,
-		       owner_tab_hint=NULL, entitled_at=NULL, updated_at=?
-		 WHERE state IN ('reserved','human')
-		   AND owner_binding_id IS NOT NULL AND owner_binding_id<>''
+	return js.releaseEntryLeases(ctx, `owner_binding_id IS NOT NULL AND owner_binding_id<>''
 		   AND NOT EXISTS (
 		     SELECT 1 FROM materialization_claims m
 		      WHERE m.binding_id = authentication_entry_leases.owner_binding_id
@@ -1869,14 +1840,5 @@ func (js *Store) ExpireStrandedBoundAuthenticationEntryLeases(ctx context.Contex
 		            AND m.updated_at > ?
 		       )
 		     )
-		   )`,
-		nowText, staleBefore, staleBefore)
-	if err != nil {
-		return 0, err
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return int(affected), nil
+		   )`, []any{staleBefore, staleBefore}, ClaimReleaseSurfaceStranded, store.FormatTime(now))
 }

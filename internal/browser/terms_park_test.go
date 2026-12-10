@@ -103,8 +103,12 @@ func TestTermsAfterSignInParksTheClaimAndFreesTheInstitution(t *testing.T) {
 
 	f.terms(t)
 
-	if lease := f.lease(t); lease.State == job.AuthenticationEntryLeaseHuman ||
-		lease.State == job.AuthenticationEntryLeaseReserved || lease.OwnerBindingID != "" {
+	// The owner's returned sign-in no longer holds the institution. The same
+	// poll may already have handed the entry to the sibling through a fresh
+	// reservation (spec agent-actions-v2 §7 item 3); it must not be the
+	// owner's, nor name the owner's parked tab.
+	if lease := f.lease(t); lease.OwnerID == f.owner || lease.HumanOwnerID == f.owner ||
+		lease.OwnerBindingID == f.ownerBinding {
 		t.Fatalf("lease after terms = %+v; the returned sign-in still holds the institution", lease)
 	}
 	claim := f.ownerClaim(t)

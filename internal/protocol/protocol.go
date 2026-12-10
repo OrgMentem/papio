@@ -1105,6 +1105,12 @@ const InstitutionalMaterializationFeature = "institutional_materialization_v1"
 // job_id; reconcile is session-scoped and has no job_id.
 // InstitutionalCandidateOfferPayload is the daemon's URL-free, job-scoped
 // offer of one explicit browser-tab materialization candidate.
+//
+// RequiresAuth is always on the wire, true or false: an explicit false is how
+// the extension tells a handoff that needs no sign-in from one whose need is
+// unknown, and an omitted field read as unknown held open-access work behind
+// another paper's sign-in (spec agent-actions-v2 §7 item 1). Every released
+// parser already accepts the boolean.
 type InstitutionalCandidateOfferPayload struct {
 	CandidateID         string            `json:"candidate_id"`
 	MaterializationKind string            `json:"materialization_kind"`
@@ -1114,7 +1120,7 @@ type InstitutionalCandidateOfferPayload struct {
 	AccessMode          string            `json:"access_mode,omitempty"`
 	LoginEntityID       string            `json:"login_entity_id,omitempty"`
 	ProquestAccountID   string            `json:"proquest_account_id,omitempty"`
-	RequiresAuth        bool              `json:"requires_auth,omitempty"`
+	RequiresAuth        bool              `json:"requires_auth"`
 	DriveAttemptID      string            `json:"drive_attempt_id,omitempty"`
 	DriveOrdinal        *int64            `json:"drive_ordinal,omitempty"`
 	DriveStrategy       string            `json:"drive_strategy,omitempty"`
@@ -1722,6 +1728,7 @@ type PdfGrabConfirmResponsePayload struct {
 }
 
 // JobOfferPayload asks the extension to open one OpenURL-resolved job.
+// RequiresAuth is always on the wire, as on InstitutionalCandidateOfferPayload.
 type JobOfferPayload struct {
 	OpenURL           string            `json:"openurl"`
 	ProviderHosts     []string          `json:"provider_hosts"`
@@ -1729,7 +1736,7 @@ type JobOfferPayload struct {
 	AccessMode        string            `json:"access_mode,omitempty"`
 	LoginEntityID     string            `json:"login_entity_id,omitempty"`
 	ProquestAccountID string            `json:"proquest_account_id,omitempty"`
-	RequiresAuth      bool              `json:"requires_auth,omitempty"`
+	RequiresAuth      bool              `json:"requires_auth"`
 	DriveAttemptID    string            `json:"drive_attempt_id,omitempty"`
 	DriveOrdinal      *int64            `json:"drive_ordinal,omitempty"`
 	DriveStrategy     string            `json:"drive_strategy,omitempty"`

@@ -798,7 +798,7 @@ func evictLostSurfaceClaimTx(ctx context.Context, tx *sql.Tx,
 	}
 	// The surface is gone, so its institution must not stay held — the same
 	// reason the expiry and terminal paths release it.
-	if err := releaseAuthenticationEntryLeasesForBindingsTx(ctx, tx, bindings, stamp); err != nil {
+	if err := releaseEntryLeasesForBindingsTx(ctx, tx, bindings, ClaimReleaseSurfaceLost, stamp); err != nil {
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE browser_candidates SET status='eligible', updated_at=?
@@ -910,7 +910,7 @@ func (js *Store) ClaimMaterialization(ctx context.Context, in MaterializationCla
 		// the release the authentication lease stays bound to a dead surface
 		// and every sibling job at that institution reads a sign-in already
 		// in progress until the stranded-bound grace sweep runs.
-		if err := releaseAuthenticationEntryLeasesForBindingsTx(ctx, tx, []string{expiringBindingID.String}, now); err != nil {
+		if err := releaseEntryLeasesForBindingsTx(ctx, tx, []string{expiringBindingID.String}, ClaimReleaseClaimExpired, now); err != nil {
 			return nil, err
 		}
 	}
@@ -1634,7 +1634,7 @@ func (js *Store) ReconcileMaterializationClaims(ctx context.Context, now time.Ti
 		return nil, err
 	}
 	// A retired binding's surface is gone; its institution must not stay held.
-	if err := releaseAuthenticationEntryLeasesForBindingsTx(ctx, tx, retiredBindings, stamp); err != nil {
+	if err := releaseEntryLeasesForBindingsTx(ctx, tx, retiredBindings, ClaimReleaseClaimExpired, stamp); err != nil {
 		return nil, err
 	}
 	// Claims protected by any authorized institutional effect remain live
@@ -1754,7 +1754,7 @@ func (js *Store) AbandonTerminalMaterializations(ctx context.Context, now time.T
 	}
 	// Same reason as the expiry path: a retired binding's surface is gone, so
 	// its institution must not stay held.
-	if err := releaseAuthenticationEntryLeasesForBindingsTx(ctx, tx, retiredBindings, stamp); err != nil {
+	if err := releaseEntryLeasesForBindingsTx(ctx, tx, retiredBindings, ClaimReleaseJobTerminal, stamp); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1849,7 +1849,7 @@ func (js *Store) AbandonStaleMaterializations(ctx context.Context, currentGenera
 	// The retired binding no longer names a live surface. Release its entry
 	// in this transaction, just as expiry and terminal retirement do. Claims
 	// with an in-flight institutional permit were excluded above.
-	if err := releaseAuthenticationEntryLeasesForBindingsTx(ctx, tx, retiredBindings, now); err != nil {
+	if err := releaseEntryLeasesForBindingsTx(ctx, tx, retiredBindings, ClaimReleaseHolderFenced, now); err != nil {
 		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE browser_candidates

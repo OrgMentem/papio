@@ -382,8 +382,8 @@ type HandoffQueueBlocker struct {
 // rule, then (only for an action that requires authentication, as in
 // admitAutomaticMaterializationCandidates) the institution's single sign-in
 // slot. The slot reading mirrors institutionSignInHeldElsewhere: an entitled
-// sign-in is shared and a lapsed reservation is free unless an institutional
-// effect is in flight on its binding.
+// sign-in is shared, and a lapsed reservation or an ended occupancy is free
+// unless an institutional effect is still in flight on its binding.
 //
 // It is strictly read-only. GetAuthenticationEntryLease retires a lapsed
 // reservation as a side effect, which a diagnosis must never do, so the lapse
@@ -423,11 +423,10 @@ func (js *Store) HandoffQueueBlocker(ctx context.Context, jobID string, requires
 		  AND l.owner_id<>c.job_id AND COALESCE(l.human_owner_id,'')<>c.job_id
 		  AND (
 		    (l.state='human' AND COALESCE(l.entitled_at,'')='')
-		    OR (l.state='reserved' AND (
-		      l.lease_until IS NULL OR l.lease_until > ?
-		      OR EXISTS (SELECT 1 FROM effect_permits e
+		    OR (l.state='reserved' AND (l.lease_until IS NULL OR l.lease_until > ?))
+		    OR (l.state IN ('reserved','expired') AND EXISTS (SELECT 1 FROM effect_permits e
 		        WHERE e.binding_id=l.owner_binding_id AND e.effect_kind='institutional'
-		          AND e.status IN ('held','unknown_completion'))))
+		          AND e.status IN ('held','unknown_completion')))
 		  )
 		ORDER BY c.created_at, c.id LIMIT 1`,
 		jobID, now).Scan(&blocker.JobID, &blocker.Phase, &blocker.Since)

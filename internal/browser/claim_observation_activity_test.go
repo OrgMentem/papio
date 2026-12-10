@@ -128,7 +128,7 @@ func TestClaimObservationOwnerClosedAfterOutcomeRecordsNoLostSurface(t *testing.
 
 	// The provider outcome path: this route is finished, so the binding and
 	// its institution occupancy retire now.
-	if err := jobs.RetireMaterializationBindingAfterOutcome(ctx, bindingID); err != nil {
+	if err := jobs.RetireMaterializationBindingAfterOutcome(ctx, jobID, bindingID, "no_entitlement"); err != nil {
 		t.Fatalf("retire binding after outcome: %v", err)
 	}
 
