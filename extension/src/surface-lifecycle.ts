@@ -243,6 +243,9 @@ export interface SurfaceLifecycleContext {
   /** A sign-in surface that is still the operator's to finish: no close
    * path may retire it on its own authority. */
   signInHoldsTab(tabID: number): Promise<boolean>;
+  /** Whether an operator is at the browser, read as the sign-in gate reads
+   * it: not idle, not locked, and a window on screen. Unknown is yes. */
+  operatorPresent(): Promise<boolean>;
   /** A handoff_parked close was refused or skipped because a sign-in holds
    * this surface. `daemonRefused` says the daemon, not papio's own record,
    * said so: the surface is then (re)entered into the sign-in lifecycle. */
@@ -413,13 +416,16 @@ export class SurfaceLifecycle {
   }
 
   /** Whether the operator is looking at this tab right now: it is the
-   * selected tab of the window that has focus. Chrome reports `active` for
-   * the selected tab of EVERY window, the minimized work window included, so
-   * `active` alone does not mean anyone is looking. A focus papio cannot read
-   * counts as looking: the close waits for a later pass rather than taking a
-   * tab out from under the operator. */
+   * selected tab of the window that has focus, and someone is at the
+   * browser. Chrome reports `active` for the selected tab of EVERY window,
+   * the minimized work window included, so `active` alone does not mean
+   * anyone is looking; nor does a focused window of an idle or locked
+   * browser (a remote session can bring the window forward with nobody
+   * there). A focus papio cannot read counts as looking: the close waits for
+   * a later pass rather than taking a tab out from under the operator. */
   private async operatorIsViewing(tab: TabInfo): Promise<boolean> {
     if (tab.active !== true) return false;
+    if (!(await this.ctx.operatorPresent())) return false;
     const windows = this.deps.windows;
     if (windows === undefined || tab.windowId === undefined) return true;
     try {

@@ -725,3 +725,16 @@ test("the in-page toast defaults on but respects opt-out and storage failure", a
     }),
   ).toBe(false);
 });
+
+test("sign-in walls by origin survive a reload and drop URL-shaped or non-numeric entries", () => {
+  const migrated = migrateManagedState({
+    version: MANAGED_STATE_VERSION,
+    activeJobs: [migrationJob()],
+    signInWallsByOrigin: {
+      "https://resolver.example.edu": 1_700_000_000_000,
+      "https://resolver.example.edu/openurl?secret=1": 1_700_000_000_000,
+      "https://other.example.edu": "yesterday",
+    },
+  });
+  expect(migrated.signInWallsByOrigin).toEqual({ "https://resolver.example.edu": 1_700_000_000_000 });
+});

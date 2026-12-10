@@ -874,6 +874,11 @@ export interface StoreShape {
   lastAuthReturnedAt?: number;
   /** Release-grade evidence by configured resolver origin. */
   authEvidenceByOrigin?: Record<string, number>;
+  /** Configured resolver origin -> when a job of that institution last met a
+   * sign-in page. While set, keep-alive evidence for the origin does not
+   * waive the operator-presence gate; a tracked entitled landing clears it,
+   * and it lapses SIGN_IN_WALL_TTL_MS after it was set. */
+  signInWallsByOrigin?: Record<string, number>;
   /** Per-job authentication attempt counts. */
   authAttempts?: Record<string, number>;
   /** Per-provider drain leases keyed by canonical provider host. */
@@ -1674,6 +1679,9 @@ function migratedState(raw: UnknownRecord): StoreShape {
   const authEvidenceByOrigin = migratedOriginMap(raw.authEvidenceByOrigin);
   if (authEvidenceByOrigin !== undefined)
     output.authEvidenceByOrigin = authEvidenceByOrigin;
+  const signInWallsByOrigin = migratedOriginMap(raw.signInWallsByOrigin);
+  if (signInWallsByOrigin !== undefined)
+    output.signInWallsByOrigin = signInWallsByOrigin;
   const authAttempts = migratedNumberMap(raw.authAttempts);
   if (authAttempts !== undefined) output.authAttempts = authAttempts;
   const providerDrainLeases = migratedLeaseMap(raw.providerDrainLeases);
