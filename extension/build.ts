@@ -3,6 +3,7 @@
 // extension root in firefox/. Bun is a build tool here only — both shipped
 // artifacts are plain browser JavaScript with zero runtime dependencies.
 //   dist/{history,inbox,materialize,options,page-bulk,popup,toast}.{js,html} Chrome pages
+//   dist/offscreen.{js,html}                    Chrome-only offscreen document (agent save_pdf)
 //   firefox/dist/{...same...}.{js,html} Firefox extension pages
 //
 // Pass --watch to rebuild on changes to src/, icons/, or manifest.json — the
@@ -69,6 +70,9 @@ async function copyExtensionPages(outdir: string): Promise<void> {
 async function build(entrypoints: string[], outdir: string, format: "esm" | "iife"): Promise<number> {
   const result = await Bun.build({
     entrypoints,
+    // Every entry point lives in src/; name the root, or Bun derives it from
+    // the whole module graph and can nest the bundles under dist/src/.
+    root: "src",
     outdir,
     target: "browser",
     format,
@@ -88,13 +92,20 @@ async function build(entrypoints: string[], outdir: string, format: "esm" | "iif
 
 async function buildAll(): Promise<void> {
   const chromeBundles = await build(
-    ["src/background.ts", "src/history.ts", "src/inbox.ts", "src/materialize.ts", "src/options.ts", "src/page-bulk.ts", "src/popup.ts", "src/toast.ts"],
+    ["src/background.ts", "src/history.ts", "src/inbox.ts", "src/materialize.ts", "src/offscreen.ts", "src/options.ts", "src/page-bulk.ts", "src/popup.ts", "src/toast.ts"],
     "dist",
     "esm",
   );
   await copyExtensionPages("dist");
+  // Chrome only: the offscreen document that turns a PDF the page fetched
+  // into a blob URL for the agent's save_pdf (src/offscreen.ts). Firefox has
+  // no chrome.offscreen, and agent actions v2 stays off there.
+  await cp("src/offscreen.html", "dist/offscreen.html");
   await assertExtensionPages("dist");
-  console.log(`built Chrome: ${chromeBundles} bundles + ${extensionPageNames.length} html shells into dist/`);
+  if ((await readFile("dist/offscreen.js", "utf8")).includes("innerHTML")) {
+    throw new Error("dist/offscreen.js must not contain innerHTML; use textContent instead");
+  }
+  console.log(`built Chrome: ${chromeBundles} bundles + ${extensionPageNames.length + 1} html shells into dist/`);
 
   await mkdir(firefoxDist, { recursive: true });
   const firefoxBackgroundBundles = await build(["src/background.ts"], firefoxDist, "iife");
@@ -124,10 +135,11 @@ async function buildAll(): Promise<void> {
   // papio's armed handoff tabs with a StreamFilter and saves it under the job
   // (src/viewer-stream-capture.ts). That needs a blocking onHeadersReceived
   // listener and filterResponseData, which Chrome has no equivalent of, so
-  // these three permissions are Firefox-only.
+  // these three permissions are Firefox-only. `offscreen` serves only the
+  // Chrome agent's save_pdf; Firefox has no such API and does not ask for it.
   firefoxManifest.permissions = [
     ...(chromeManifest.permissions as string[]).filter(
-      (permission) => permission !== "declarativeNetRequestWithHostAccess",
+      (permission) => permission !== "declarativeNetRequestWithHostAccess" && permission !== "offscreen",
     ),
     "webRequest",
     "webRequestBlocking",
