@@ -29,7 +29,13 @@ Read this reference before work in this area. Paths in code spans and commands a
   the browser reserves one native download before dispatch and admits it only
   on an unambiguous fresh download with the exact original article referrer.
   Don't "fix" a Firefox click adapter by widening generic correlation; the
-  daemon would acknowledge a file it can never adopt.
+  daemon would acknowledge a file it can never adopt. The same reservation is why
+  Firefox keeps the v1 agent loop (one document, one control id): agent actions v2
+  crosses origins and opens child tabs, which breaks the exact-referrer match. The
+  extension adds `agent_actions_v2` to `hello` only when the browser is not Firefox
+  (`extension/src/background.ts:agentActionsV2Negotiated` checks the same), so a
+  Firefox job never gets a v2 decision. Enable v2 on Firefox only together with a
+  download-ownership rule that survives a cross-origin step.
 - **Tab-group handoff now runs on Firefox 139+ (`tabGroups` API), not just Chrome.**
   `build.ts` keeps the `tabGroups` permission in `firefox/manifest.json`; the bridge
   is dep-driven (`chrome.tabGroups`/`chrome.tabs.group` runtime-detected), never gated

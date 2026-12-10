@@ -534,7 +534,8 @@ timer, which is the guess every earlier attempt made and paid for.
 adapters. The daemon owns inference, credentials, cancellation and durable budget
 reservations. The extension observes the bound article and executes only a fresh
 observed control under the existing job and effect permit. Decisions carry no
-code, selectors or URLs. TypeSafe is the first backend; the shared interface also
+code or selectors (since the amendment below, an address the model supplies
+must be https and not on a private network). TypeSafe is the first backend; the shared interface also
 accepts local implementations without cloud credentials. Supplying a key for
 this feature is the cloud opt-in. PDF adoption and validation remain unchanged.
 
@@ -550,14 +551,26 @@ existing download reservation. It preserves the original baseline, expiry,
 permit and inference budget. Unexpected redirects stop the continuation.
 Browser-store acceptance remains unverified.
 
-A 2026-11-05 amendment, decided but not yet implemented, widens the agent's
-reach: it may run before the adapters have failed, choose its own action (a
-click, typing, scrolling, a link to another site or tab, going back) and follow
-the library-resolver-publisher chain across sites, new tabs and PDF viewers.
+A 2026-11-05 amendment, implemented on 2026-12-10, widens the agent's reach.
+On Chrome, with a compatible daemon, the agent runs as soon as the
+deterministic routes have no immediate answer. It sees the page's visible
+text, its controls and form fields, and where the tab is (host and path), and
+it chooses an action: click, type, select, open a link, go to an address,
+save the PDF from inside its tab, scroll, wait, go back, done, or blocked with
+a named reason. One attempt can cross sites and the one tab a page opens.
+Typed text comes from named sources that the daemon fills in (the
+institution's name, the work's DOI or title); the model never supplies it.
 The per-page DOI check before each action is dropped, because the PDF identity
 check after the download already decides whether *papio* has the right paper.
-Credentials, CAPTCHAs, purchases and the one-owner-per-download rule are
-unchanged, and every agent refusal will name the rule that refused.
+Page text goes to the backend the user configured (TypeSafe, an
+OpenAI-compatible endpoint, or a local command), bounded and without query
+strings, field values, password or card fields. Credentials, CAPTCHAs,
+purchases and the one-owner-per-download rule are unchanged, human gates keep
+the tab for the user, and every agent refusal names the gate that refused.
+Screenshots stay deferred, and Firefox keeps the earlier behavior. A publisher
+refusal hands the job to the library route once, and *papio* remembers which
+route served an institution and DOI prefix.
+
 
 ## One credential service for configured integrations
 

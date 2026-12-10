@@ -718,19 +718,24 @@ Each paced open is recorded on its job as `drive.paced_open`, so
 The limits above are defaults you can change; see
 [`[drive]` in the configuration reference](../reference/config-reference.md#drive).
 
-### Let an article agent choose the download control
+### Let an acquisition agent drive the page
 
 Some publisher pages have no packaged *papio* adapter, or the page changed and
-the adapter no longer works. In delegated mode, the optional article agent can
-continue there. It sends a short list of the buttons and links on the article
-page to Jev, a model that TypeSafe runs, and Jev chooses one. The agent runs
-only after the packaged and generic routes have failed.
+the adapter no longer works. In delegated mode, the optional acquisition agent
+can continue there. It sends a description of the page to a model you choose,
+and the model picks the next step. On Chrome with a compatible extension, the
+agent starts as soon as the packaged routes have no immediate answer. On
+Firefox, or with an older extension, it keeps its earlier behavior: it runs
+only after the packaged and generic routes have failed and picks one control
+on the article page.
 
 You need:
 
 - `access_mode = "delegated"`;
-- a TypeSafe API key, which is a paid service;
-- site access for that publisher in the extension; and
+- an agent backend: a TypeSafe API key (a paid service, the default), an
+  OpenAI-compatible endpoint, or a local command (see the
+  [configuration reference](../reference/config-reference.md#agent-acquisition));
+- site access in the extension for each site the agent visits; and
 - a daemon and extension that both support the agent. With an older
   extension, the page stays assisted.
 
@@ -748,28 +753,34 @@ Windows Credential Manager, or Linux Secret Service, and writes only a
 reference to it in your configuration. `papio config credentials` manages the
 same record under the target `agent.typesafe`.
 
-What leaves your machine: for each decision, TypeSafe receives your key, the
-article's DOI, a title of at most 400 characters, and at most 80 visible
-controls, each with a label of at most 240 characters, its role, and whether it
-is disabled. Page addresses, page text, form values, cookies, passwords, and
-other tabs are not sent. [Privacy](../privacy.md#agent-acquisition) lists the
-details.
+What leaves your machine: on Chrome, for each decision, the backend receives
+the paper's DOI and title, the page's host, path and title, up to 120 lines of
+visible page text, up to 120 controls with their labels and states (with a
+link's host and path), and the steps the attempt already took, at most 64 KiB
+in all. A key-bearing backend also receives your key. Query strings,
+fragments, form values, cookies, passwords, card fields and PDF bytes are not
+sent. On Firefox the agent sends only the DOI, the title and at most 80
+controls with their labels, roles and disabled state.
+[Privacy](../privacy.md#agent-acquisition) lists the details.
 
-What the model can do: it answers with exactly one of these:
+What the model can do on Chrome: it picks one action from the ones offered.
+It can click a control, type into a field, choose a list option, open a link,
+go to an address, save a PDF from inside its tab, scroll, wait, go back, say it
+is done, or stop with a named reason (no access, sign-in, challenge, payment,
+terms, not found, other). When it types, it names only what to type (your
+institution's name, the paper's DOI or its title), and *papio* fills in the
+text. An address it supplies must be `https`, and *papio* refuses one on your
+own network. It cannot run code or choose a control that is not on the page,
+and *papio* refuses any other answer. The agent never types into a password
+field and never clicks inside a challenge. At a sign-in, challenge, payment or
+consent page it stops and keeps the tab for you. On Firefox it answers with
+one enabled control, `WAIT` or `BLOCKED`. Either way the downloaded file goes
+through the same PDF and identity checks as every other file.
 
-- one enabled control from the list it received;
-- `WAIT`, when the page is still loading; or
-- `BLOCKED`, when a person must act (a sign-in, a challenge, a payment, or
-  terms), or when no safe control moves toward the PDF.
-
-It cannot type text, supply an address, run code, or choose a control that is
-not on the page. *papio* refuses any other answer. The extension clicks the
-chosen control in *papio*'s own tab, and the downloaded file goes through the
-same PDF and identity checks as every other file.
-
-Each decision is one paid TypeSafe request. For one download attempt, *papio*
-allows at most 60 decisions in ten minutes and 30 seconds for each model call.
-You cannot change these limits in the configuration.
+Each decision is one backend request; with TypeSafe it is paid. For one
+download attempt, *papio* allows at most 60 decisions in ten minutes and 30
+seconds for each model call by default. `[agent] max_decisions`,
+`attempt_seconds` and `request_seconds` change these limits.
 
 To see what the agent did, run `papio jobs get <job-id>`. When the agent chose
 the control that produced the file, the `artifact.producer` line says

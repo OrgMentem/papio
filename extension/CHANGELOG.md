@@ -17,6 +17,34 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Changed
+- **On Chrome, the acquisition agent reads the page and chooses what to do.**
+  With a daemon that offers agent actions v2, the agent sees the page's visible
+  text, its buttons, links and form fields, and where the tab is (host and
+  path). It can click, type, choose from a list, open a link or go to an
+  address on another site, save a PDF from inside its tab, scroll, wait, go
+  back, or stop with a named reason. It takes over as soon as an adapter has no
+  immediate answer: no adapter for the page, a page the adapter does not
+  recognize, a download that did not start, or a download that returned a web
+  page. It no longer needs the page to name the paper's DOI; the daemon's PDF
+  identity check decides. One attempt can move across sites and into the one
+  tab a page opens, which becomes the paper's tab. A cookie banner is a button
+  the agent can dismiss. The agent never types into a password field and never
+  clicks inside a challenge. A navigation you make in the tab ends the attempt.
+  Firefox keeps the earlier agent.
+- **A sign-in, challenge, payment or consent page stops the agent and keeps the
+  tab for you.** Before, the earlier agent reported the page as changed, which
+  closed the tab. Each stop is reported to the daemon with its reason.
+- **What the agent sends to the daemon now includes page text.** Each
+  observation carries up to 120 lines of visible text and up to 120 controls
+  with their labels, states and a link's host and path. Addresses lose their
+  query and fragment, also inside page text; e-mail addresses are replaced.
+  Field values, password and card fields, and anything inside a challenge
+  frame are never sent. The daemon passes this to the agent backend you chose.
+- **New Chrome permission: `offscreen`.** When the agent saves a PDF from
+  inside a paper's tab, the extension hands the bytes to an offscreen document,
+  which has no visible surface, to make a local download address for the
+  paper's one download into its folder. The document exists only while that
+  save runs. It adds no install warning, and Firefox does not request it.
 - **A sign-in tab is no longer closed on a clock.** The three-minute drive
   timeout used to start when the tab opened, park the paper, detach the job and
   ask to close the tab; the five-minute reconcile pass then removed it as soon

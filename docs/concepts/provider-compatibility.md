@@ -5,24 +5,31 @@ every title, institution, entitlement, or browser session will work. A row marke
 **Verified working** records an individually live-verified observation; it is not
 a success rate. We do not invent aggregate rates or denominators: where there is
 no measured population, none is implied. Unknown or changed provider UI remains
-assisted behavior unless the optional agent fallback is configured.
+assisted behavior unless the optional acquisition agent is configured.
 
 The registered adapter list is intentionally narrower than the web. A provider
 appears here only when there is a useful observed route to report; the extension
 runs an adapter only after the user has granted its provider host permission.
 
-The agent fallback also handles publishers with **no adapter**. In delegated
-mode, after packaged and generic routes fail, it can select visible controls on
-an already bound article with matching DOI metadata. It needs effective browser
-access to that site. With an OpenAthens domain, *papio* tries the publisher first
-for every valid DOI in delegated mode, even when the registry has no adapter.
-The institution's OpenURL route stays the fallback.
+The agent also handles publishers with **no adapter**. In delegated mode, on
+Chrome with a compatible daemon, it takes over as soon as the packaged routes
+have no immediate answer. It reads the page's visible text and controls and
+chooses an action: click, type a value *papio* supplies, choose from a list,
+open a link or an address on another site, save a PDF from inside its tab,
+scroll, wait or go back. It does not need the page to name the DOI; the PDF
+identity check after the download decides. It stops at sign-in, challenge,
+payment and consent pages and keeps the tab for you. It needs effective browser
+access to each site it visits. With an OpenAthens domain, *papio* tries the
+publisher first for every valid DOI in delegated mode, even when the registry
+has no adapter. When the publisher has no access, the institution's library
+route is tried once, and a prefix the library served goes to the library first
+next time.
 
-The implementation supports in-page menus and download controls. With a compatible
-daemon, it can also follow an observed same-origin link in the same tab and
-continue after verifying the destination's DOI. It stops on an unexpected
-redirect or human gate. New tabs, cross-origin navigation, publisher search and
-native PDF viewer saving remain future work.
+On Firefox the agent keeps its earlier behavior: it selects visible controls on
+an already bound article with matching DOI metadata, and with a compatible
+daemon it can follow an observed same-origin link in the same tab after
+verifying the destination's DOI. It stops on an unexpected redirect or human
+gate.
 An HTML wrapper that exposes one matching PDF is supported; this does not save
 bytes already held inside the browser's native PDF viewer.
 Chrome uses filename steering. Firefox uses a matching original article referrer

@@ -66,6 +66,44 @@ Read this reference before work in this area. Paths in code spans and commands a
   itself forward must check `queuedOffers` — the session-evidence sweep's source
   exemption in `reofferInstitutionalSiblings` did not, and stranded the only waiting
   paper after a sign-in until `papio actions open`.
+- **`requires_auth` is always on the wire, and an explicit `false` means no sign-in.**
+  `JobOfferPayload.RequiresAuth` and `InstitutionalCandidateOfferPayload.RequiresAuth`
+  (`internal/protocol/protocol.go`) have no `omitempty`. The value is the handoff's
+  own classification. An absent field means an older daemon, so the value is unknown
+  and the extension keeps its old admission. The extension is required to drive an
+  explicit-`false` offer on the next pass whenever a drive slot is free, without
+  resolver evidence, a prior landing or a presence change; slot and effect checks
+  stay. On the daemon side, `institutionalBind` skips sign-in arbitration for any
+  handoff with `!RequiresAuth`, not only open-access ones. Measured cost of the old
+  rule (`dev/live-cohort.md`, "Signed-in pass over the kept run"): a no-sign-in
+  handoff waited six minutes until a person signed in to the library discovery site.
+- **An institution's sign-in entry is released at once when its owner dead-ends,
+  and every release records why.** All changes of an entry from reserved or human to
+  expired go through `internal/job/authentication_claim_release.go:releaseEntryLeasesTx`,
+  which writes `browser.authentication_claim_released` (`reason`, `state`, `bound`,
+  `effect_in_flight`, `waiting`) on the owner job in the same transaction;
+  `browser.authentication_claim_reserved` marks the start of an occupancy. Sum the pair
+  to count what a hold cost. Before this, a refusal page reported as
+  `browser.auth_pending` held the next job for 30 minutes (same live-cohort section).
+  - **What releases.** The current holder sends, for the owner job: `provider_outcome`
+    `no_entitlement`, `ui_changed` (a detail without "captcha" or "security"),
+    `cancelled` or `rate_limited`, or `claim_observation` `owner_closed` with the
+    owner's `binding_id`. An outcome release is fenced on the owner job, because a
+    provider outcome carries no binding; `owner_closed` is fenced on the binding.
+    `agent_gate_v2` releases nothing. The poll also retires the entry of an owner that
+    left `awaiting_human` without going terminal
+    (`RetireDepartedAuthenticationEntryLeases`). The two-minute cold-slot wait is gone:
+    admission reserves an expired entry at once for one waiter and parks the others,
+    and a paper the operator opened by name goes first.
+  - **What holds.** An entry whose surface still holds an institutional effect keeps
+    its binding on the expired row, and reserve refuses every replacement until the
+    effect settles. An entitled sign-in is not released by the owner's own exit.
+    `wall_observed`, `login_started`, `mfa` and `challenge` reports renew the owner's
+    claim too, but only from the surface that holds the entry; a report from another
+    binding is `rejected`. A tab that stays on a real sign-in page must keep reporting
+    inside the action expiry (default 1800 s); the extension sign-in lane is required
+    to send a binding-fenced `wall_observed` every five minutes from the keep-alive
+    alarm, and to stop when the page is no longer a sign-in page.
 - **Arbitration state is `b.mu`-guarded except what adoption must read.** Adoption
   ingestion (`ingestAdoptedFile` and everything under it) runs without `b.mu` by design,
   because it does file I/O and `b.mu` must never be held across that (TCC). Yet
