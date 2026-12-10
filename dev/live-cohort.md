@@ -397,3 +397,65 @@ adapter id `generic`. None was driven, because each offer still waits for
 sign-in evidence. The run's jobs were kept (`-keep`) and one was opened so the
 sign-in page is up; what those fifteen do after one sign-in is the next
 measurement, and the first that can say whether the agent needs more reach.
+
+## Signed-in pass over the kept run, 2026-12-10
+
+The jobs of run `20261210T064023Z` were kept and driven again after the
+institution sign-in, with the same scratch driver opening each parked job once.
+A person was present throughout: one sign-in, one route restarted by hand, one
+bot challenge answered. Nothing here is an unattended number.
+
+End states over the 30 works: 7 `ready` (5 before the sign-in), 6
+`needs_review` (4 before), 16 `awaiting_human`, 1 `cancelled`.
+
+What the fifteen sign-in routes did once the session was live. Sign-in itself
+returned in 1 to 10 seconds where the identity provider did not ask again:
+
+| publisher page | result |
+|---|---|
+| Wiley | `ready`, after the route was restarted by hand (see below) |
+| HICSS | `ready`, no help |
+| Nature (news item) | PDF downloaded, held `needs_review` |
+| JAMA | reCAPTCHA page on landing, 7 s after sign-in returned |
+| ScienceDirect | Cloudflare challenge on landing, 9 s after sign-in returned; then a forced re-authentication that failed (below) |
+| APA PsycNet, two works | agent decision `BLOCKED` |
+| Nature (article) | generic candidate returned HTML; agent decision `BLOCKED` |
+| IEEE, ISHS | agent stopped `identity_missing` before acting |
+| SAGE | agent stopped `identity_conflicting` before acting |
+| Thieme | agent chose one candidate; no download started; landed on the publisher's profile sign-in host |
+| ASCO | publisher page says the organisation is not recognised; reported as `browser.auth_pending` |
+| Human Kinetics, IEEE (second work) | opened, never driven by the browser |
+
+On the seven pages where the agent got a turn it acquired nothing: three
+`BLOCKED`, three stopped by the identity gate before any action, one action
+with no download. Both challenges appeared on landing, before any page action
+by papio.
+
+Faults in papio that this pass showed, none fixed here:
+
+- **A page nobody can answer holds the lane.** The ASCO page stayed
+  `auth_pending` for 30 minutes; the ScienceDirect job, opened 3 minutes after
+  it, was first driven 26 minutes later, and three other opened jobs got no
+  browser action in six minutes each. Closing the stuck tab by hand started
+  the next queued job within seconds.
+- **Closing a job's tab by hand cancelled the job** (`browser_cancelled`).
+- **`papio actions open` reports `opened 1 handoffs` when nothing opens.** Seen
+  three times on a job whose earlier tab was parked or already closed: a
+  `handoff.opened` event and no browser event after it.
+- **The extension held every offer until the library discovery site itself
+  was signed in.** The popup read "Institution sign-in not confirmed" while
+  the OpenAthens session was live and the daemon had re-offered the jobs with
+  `institutional_session_live`. No offer was driven in the nine minutes
+  between the first completed sign-in and the discovery-site sign-in; the
+  first was driven four minutes after it.
+- **A no-sign-in handoff re-offered by `actions open` on a manual-download
+  park needs a second open.** Five such jobs went back to resolving, parked
+  again as `open_access_browser_handoff`, and stayed unopened.
+
+One fault outside papio that it has to survive: at this institution a sign-in
+flow that includes a password and second-factor step ended at the identity
+provider's "Stale Request" page, three times out of three. Flows that needed
+only an account choice returned. Deleting the identity provider's cookies and
+restarting the route worked once. The cause is not established. A parked
+sign-in tab that a person answers minutes later is exactly the failing case,
+so the route has to be restarted after the sign-in, not resumed.
