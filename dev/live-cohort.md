@@ -462,3 +462,46 @@ Routes that found the identity provider's session live returned in 1 to 10
 seconds. The cause is not established. A parked sign-in tab that a person
 answers minutes later is a failing case, so the route has to be restarted
 after the sign-in, not resumed.
+
+## Comparison arm: an agent in a second browser, 2026-12-10
+
+The same day, a coding agent tried the 17 works of the kept run that *papio*
+had not acquired (16 `awaiting_human`, 1 `cancelled`). It drove a separate
+Chrome through a credential tool, with the same institution account and the
+same network address, starting each work at the OpenAthens redirector. It is
+not *papio* and not unattended; it shows what was reachable that day.
+
+It retained 6 PDFs of 17, each a valid PDF with the requested title on its
+first pages. *papio* retained none of the 17.
+
+| outcome | works | detail |
+|---|---|---|
+| PDF retained | 6 | JAMA, ScienceDirect, Cambridge, Taylor & Francis, Ovid, SAGE (one of three) |
+| publisher has no access for this institution, library offers only a request | 7 | ASCO, IEEE (two), ISHS, SAGE (one), Nature (article), Thieme |
+| publisher has no access, library resolver names another platform | 3 | APA PsycNet (two) to ProQuest, Human Kinetics to EBSCO |
+| publisher restricted, library record says open access | 1 | SAGE; the record's PDF button produced no file |
+
+What the six took:
+
+- The sign-in was one password entry and a stored second-factor key, about
+  15 seconds, and it returned. No "Stale Request".
+- JAMA and ScienceDirect showed the same challenges as in *papio*'s browser.
+  One checkbox click passed each. So the challenge follows the network
+  address or the request rate, not the extension.
+- ScienceDirect then needed its organisation chooser: type the institution,
+  pick it from the list. No second sign-in.
+- The rest were a cookie banner to dismiss, a PDF link, and the PDF viewer's
+  own download button.
+- Four of the six (Cambridge, Taylor & Francis, Ovid, SAGE) were among the
+  five no-sign-in handoffs that *papio* re-offered and nobody opened.
+
+What it says about the routes:
+
+- Eleven of the seventeen are restricted at the publisher for this
+  institution. No page-driving design gets those there.
+- For three of them the library resolver redirects to the platform that holds
+  the work. `7bfad564` offers the publisher first for every DOI, which sends
+  these three to a page that cannot serve them. The resolver's target should
+  win where it names one.
+- The agent did not get into ProQuest: its institution sign-in returned to its
+  own chooser twice. EBSCO was not tried.
