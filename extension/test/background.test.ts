@@ -6262,8 +6262,8 @@ test("a sign-in waiting for the operator yields the drive slot to an unrelated p
     claimID: "claim_signin_yields_slot",
     bindingID: "bind_signin_yields_slot",
   };
-  // Recent release evidence for the institution lets an unrelated paper's
-  // handoff open as soon as a drive slot is free.
+  // Seeded release evidence for the institution: the wall below drops it, so
+  // only a paper that needs no sign-in opens in the freed slot.
   const h = makeHarness(
     {
       ...emptyStore(),
@@ -6280,7 +6280,9 @@ test("a sign-in waiting for the operator yields the drive slot to an unrelated p
   };
   expect(internals.handoffDrives.has(ids.jobID)).toBe(false);
 
-  await h.port.inbound(jobOffer("job_unrelated_paper"));
+  const unrelated = jobOffer("job_unrelated_paper") as { payload: Record<string, unknown> };
+  unrelated.payload["requires_auth"] = false;
+  await h.port.inbound(unrelated);
   await settle();
   expect(findByJob(h.backend.store, "job_unrelated_paper")?.tab_id).toBeGreaterThanOrEqual(0);
   expect(internals.handoffDrives.has("job_unrelated_paper")).toBe(true);
@@ -6489,7 +6491,10 @@ test("a worker restart mid-sign-in leaves the drive slot free for an unrelated p
   expect(internals.handoffDrives.size).toBe(0);
   expect(restarted.timers.filter((timer) => timer.ms === 180_000).length).toBe(timersBefore);
 
-  await restarted.port.inbound(jobOffer("job_unrelated_after_restart"));
+  // A paper that needs no sign-in: the wall dropped the institution's evidence.
+  const unrelated = jobOffer("job_unrelated_after_restart") as { payload: Record<string, unknown> };
+  unrelated.payload["requires_auth"] = false;
+  await restarted.port.inbound(unrelated);
   await settle();
   expect(findByJob(restarted.backend.store, "job_unrelated_after_restart")?.tab_id)
     .toBeGreaterThanOrEqual(0);
@@ -19802,13 +19807,14 @@ test("a challenge cooldown on the resolver does not hold a publisher route, but 
   expect(resolverRoute.tabs.created).toEqual([]);
 });
 
-// ADR-0028 amendment 2026-10-14, item 2: opening is presence-gated. The
-// gate that decided whether an autonomous sign-in surface may open read only
-// the network, so an offer or an evidence release created a tab in a browser
-// nobody was looking at; only the materialization pipeline asked presence.
+// ADR-0028 amendment 2026-10-14, item 2: opening a sign-in is presence-gated,
+// because a sign-in page that opens while nobody is there goes stale. A
+// requires-auth job whose institution has release-grade evidence of a live
+// session expects no sign-in page, so it opens without presence; every other
+// gate still applies. Without that evidence the presence gate is unchanged.
 const OPEN_AUTH_OFFER_HOSTS = ["resolver.example.edu", PROVIDER_HOST];
 
-test("an evidenced requires-auth offer that arrives while the browser is idle opens no tab until the operator is back", async () => {
+test("an evidenced requires-auth offer that arrives while the browser is idle opens at once: a live session shows no sign-in page", async () => {
   const jobID = "job_presence_idle_offer";
   const h = await evidencedInstitutionHarness(
     EVIDENCED_ORIGIN,
@@ -19820,27 +19826,14 @@ test("an evidenced requires-auth offer that arrives while the browser is idle op
 
   await offerRequiringAuth(h, jobID, OPEN_AUTH_OFFER_HOSTS, OPENURL);
 
-  expect(h.tabs.created).toEqual([]);
-  expect(findByJob(h.backend.store, jobID)).toMatchObject({
-    status: "queued",
-    tab_id: -1,
-  });
-  expect(findByJob(h.backend.store, jobID)?.engagement_required).not.toBe(true);
-  expect(h.frames().find((f) => f.type === "job_accept")?.payload).toEqual({
-    disposition: "queued",
-  });
-
-  // The held offer is durable and opens on the transition back to active.
-  await h.idle!.set("active");
-  await settle();
   expect(h.tabs.created.map((tab) => tab.url)).toEqual([OPENURL]);
-  expect(findByJob(h.backend.store, jobID)).toMatchObject({
-    status: "accepted",
-  });
+  expect(findByJob(h.backend.store, jobID)).toMatchObject({ status: "accepted" });
   expect(findByJob(h.backend.store, jobID)?.tab_id).toBeGreaterThanOrEqual(0);
+  // Nothing was held for the operator.
+  expect(h.signInRecords.current ?? {}).not.toHaveProperty(jobID);
 });
 
-test("an evidenced requires-auth offer waits while every window is minimized and opens when one is focused", async () => {
+test("an evidenced requires-auth offer opens at once while every window is minimized", async () => {
   const jobID = "job_presence_minimized_offer";
   const h = await evidencedInstitutionHarness(
     EVIDENCED_ORIGIN,
@@ -19851,15 +19844,10 @@ test("an evidenced requires-auth offer waits while every window is minimized and
   h.windows!.userWindowState = "minimized";
 
   await offerRequiringAuth(h, jobID, OPEN_AUTH_OFFER_HOSTS, OPENURL);
-  expect(h.tabs.created).toEqual([]);
-
-  h.windows!.userWindowState = "normal";
-  await h.windows!.onFocusChanged.emit(1);
-  await settle();
   expect(h.tabs.created.map((tab) => tab.url)).toEqual([OPENURL]);
 });
 
-test("session evidence that arrives while the browser is idle does not release a queued sign-in", async () => {
+test("session evidence that arrives while the browser is idle releases a queued sign-in on that pass", async () => {
   const jobID = "job_presence_idle_evidence";
   const h = makeHarness(undefined, { windows: true, idle: true });
   await h.bridge.start();
@@ -19877,24 +19865,76 @@ test("session evidence that arrives while the browser is idle does not release a
 
   await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
   await settle();
-  expect(h.tabs.created).toEqual([]);
-  expect(findByJob(h.backend.store, jobID)).toMatchObject({
-    status: "queued",
-    tab_id: -1,
-  });
+  expect(h.tabs.created.map((tab) => tab.url)).toEqual([OPENURL]);
+  expect(findByJob(h.backend.store, jobID)?.tab_id).toBeGreaterThanOrEqual(0);
+});
 
-  await h.idle!.set("active");
+test("a pass over a mixed queue while the browser is idle opens the evidenced sign-in and holds the unevidenced one", async () => {
+  const [live, cold] = ["job_presence_mixed_live", "job_presence_mixed_cold"] as [string, string];
+  const other = "https://other.example.edu";
+  const h = makeHarness(undefined, { windows: true, idle: true });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: [AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN, other] }));
+  await h.idle!.set("idle");
+  await offerRequiringAuth(h, live, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  const coldURL = "https://other.example.edu/openurl?id=cold";
+  await offerRequiringAuth(h, cold, ["other.example.edu", "other-provider.example"], coldURL);
+  expect(h.tabs.created).toEqual([]);
+  // Test seams: evidence lands without its own scoped drain, then one
+  // unscoped pass (a freed slot, a sweep) runs over both.
+  const internals = h.bridge as unknown as {
+    update(change: (s: StoreShape) => StoreShape): Promise<void>;
+    releaseQueuedHandoffs(): Promise<void>;
+  };
+  await internals.update((s) => ({ ...s, authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: h.clock.now } }));
+  await internals.releaseQueuedHandoffs();
+  await settle();
+  expect(h.tabs.created.map((tab) => tab.url)).toEqual([OPENURL]);
+  expect(findByJob(h.backend.store, cold)).toMatchObject({ status: "queued", tab_id: -1 });
+  expect(h.signInRecords.current).toMatchObject({ [cold]: { phase: "offered" } });
+});
+
+test("a forced release of an evidenced sign-in while the browser is idle opens it once its route cools down", async () => {
+  const jobID = "job_presence_forced_live";
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, jobID, { windows: true, idle: true });
+  await h.idle!.set("idle");
+  // The route is cooling for 30 s: the offer queues behind it.
+  h.backend.store.challengeCooldowns = { "example.edu": h.clock.now + 30_000 };
+  await offerRequiringAuth(h, jobID, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  expect(h.tabs.created).toEqual([]);
+  const fallback = h.timers.find((timer) => timer.ms === 45_000);
+  expect(fallback).toBeDefined();
+  h.clock.now += 46_000;
+  await fallback!.fn();
   await settle();
   expect(h.tabs.created.map((tab) => tab.url)).toEqual([OPENURL]);
 });
 
-test("the operator's explicit open still opens a held sign-in while the browser is idle", async () => {
-  const jobID = "job_presence_explicit_open";
+test("an unevidenced requires-auth offer that arrives while the browser is idle stays held until the operator is back", async () => {
+  const jobID = "job_presence_idle_unevidenced";
+  // Evidence exists only for another institution.
   const h = await evidencedInstitutionHarness(
-    EVIDENCED_ORIGIN,
+    "https://other.example.edu",
     undefined,
     jobID,
     { windows: true, idle: true },
+  );
+  await h.idle!.set("idle");
+  await offerRequiringAuth(h, jobID, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  await settle();
+  expect(h.tabs.created).toEqual([]);
+  expect(findByJob(h.backend.store, jobID)).toMatchObject({ status: "queued", tab_id: -1 });
+});
+
+test("the operator's explicit open still opens a held sign-in while the browser is idle", async () => {
+  const jobID = "job_presence_explicit_open";
+  const h = makeHarness(undefined, { windows: true, idle: true });
+  await h.bridge.start();
+  await h.port.inbound(
+    helloAck({
+      features: [AUTH_CLAIM],
+      resolver_origins: [EVIDENCED_ORIGIN],
+    }),
   );
   await h.idle!.set("idle");
   await offerRequiringAuth(h, jobID, OPEN_AUTH_OFFER_HOSTS, OPENURL);
@@ -19906,7 +19946,72 @@ test("the operator's explicit open still opens a held sign-in while the browser 
   expect(h.tabs.created.map((tab) => tab.url)).toEqual([OPENURL]);
 });
 
-test("a requires-auth offer for a job whose sign-in tab is gone waits for the operator instead of recreating it while the browser is idle", async () => {
+test("an evidenced institutional candidate offer that arrives while the browser is idle starts its claim at once", async () => {
+  const ids = {
+    jobID: "job_signin_offer_live",
+    candidateID: "cand_signin_offer_live",
+    claimID: "claim_signin_offer_live",
+    bindingID: "bind_signin_offer_live",
+  };
+  const h = makeHarness(
+    { ...emptyStore(), authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 } },
+    { windows: true, idle: true },
+  );
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  await h.port.inbound(helloAck({
+    features: CLAIM_SURFACE_FEATURES,
+    resolver_origins: [EVIDENCED_ORIGIN],
+    browser_holder_generation: 1,
+  }));
+  await h.idle!.set("idle");
+  const offeredAt = h.port.posted.length;
+  // The resolver host binds the candidate to the evidenced institution.
+  await h.port.inbound(claimSurfaceOffer(ids, [PROVIDER_HOST, "resolver.example.edu"]));
+  const claim = await h.port.waitForFrame("institutional_claim_request", offeredAt);
+  expect(claim.payload["candidate_id"]).toBe(ids.candidateID);
+});
+
+test("a drive on live evidence that meets a sign-in page anyway waits in one tab, drops the evidence, and the queue goes on with work that needs no sign-in", async () => {
+  const [first, sibling, open] = ["job_live_lapsed_a", "job_live_lapsed_b", "job_live_lapsed_oa"] as [string, string, string];
+  const h = await evidencedInstitutionHarness(
+    EVIDENCED_ORIGIN,
+    undefined,
+    first,
+    { windows: true, idle: true },
+  );
+  await h.idle!.set("idle");
+  await offerRequiringAuth(h, first, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  expect(h.tabs.created).toHaveLength(1);
+  const tabID = findByJob(h.backend.store, first)!.tab_id;
+
+  // The session had lapsed: the route lands on the identity provider.
+  const idp = "https://idp.example.edu/idp/profile/SAML2/Redirect/SSO";
+  await h.tabs.userNavigate(tabID, idp);
+  await h.tabs.completeNavigation(tabID, idp);
+  await settle();
+  expect(findByJob(h.backend.store, first)?.status).toBe("auth_pending");
+  expect(h.frames().filter((frame) => frame.type === "auth_pending")).toHaveLength(1);
+  expect(h.backend.store.authEvidenceByOrigin?.[EVIDENCED_ORIGIN]).toBeUndefined();
+
+  // A second paper for that institution opens no second sign-in tab.
+  await offerRequiringAuth(h, sibling, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+  expect(findByJob(h.backend.store, sibling)).toMatchObject({ status: "queued", tab_id: -1 });
+
+  // A paper that needs no sign-in still opens.
+  const openURL = "https://open.example.org/paper";
+  const offer = jobOfferForHosts(open, ["open.example.org"], openURL) as { payload: Record<string, unknown> };
+  offer.payload["requires_auth"] = false;
+  await h.port.inbound(offer);
+  await settle();
+  expect(h.tabs.created.map((tab) => tab.url)).toEqual([OPENURL, openURL]);
+  // The waiting tab is kept.
+  expect(findByJob(h.backend.store, first)).toMatchObject({ status: "auth_pending", tab_id: tabID });
+});
+
+test("an evidenced requires-auth offer for a job whose sign-in tab is gone recreates it while the browser is idle", async () => {
   const jobID = "job_presence_dead_tab";
   const h = makeHarness(
     {
@@ -19940,14 +20045,8 @@ test("a requires-auth offer for a job whose sign-in tab is gone waits for the op
 
   await offerRequiringAuth(h, jobID, OPEN_AUTH_OFFER_HOSTS, OPENURL);
 
-  expect(h.tabs.created).toEqual([]);
-  expect(findByJob(h.backend.store, jobID)).toMatchObject({
-    status: "queued",
-    tab_id: -1,
-  });
-  await h.idle!.set("active");
-  await settle();
   expect(h.tabs.created.map((tab) => tab.url)).toEqual([OPENURL]);
+  expect(findByJob(h.backend.store, jobID)?.tab_id).toBeGreaterThanOrEqual(0);
 });
 
 test("the 45 second fallback does not open a sign-in tab while the browser is idle, and a later sweep does once the operator is back", async () => {
@@ -19985,7 +20084,7 @@ test("the 45 second fallback does not open a sign-in tab while the browser is id
   expect(h.tabs.created.map((tab) => tab.url)).toEqual([OPENURL]);
 });
 
-test("a sign-in waiting in the drive queue is not opened by a freed slot while the browser is idle", async () => {
+test("an evidenced sign-in waiting in the drive queue is opened by a freed slot while the browser is idle", async () => {
   const [first, second] = ["job_presence_queue_a", "job_presence_queue_b"] as [
     string,
     string,
@@ -20006,11 +20105,6 @@ test("a sign-in waiting in the drive queue is not opened by a freed slot while t
 
   await h.idle!.set("idle");
   await h.bridge.requestCancel(first);
-  await settle();
-  expect(h.tabs.created).toHaveLength(1);
-  expect(findByJob(h.backend.store, second)?.tab_id).toBe(-1);
-
-  await h.idle!.set("active");
   await settle();
   expect(h.tabs.created).toHaveLength(2);
   expect(findByJob(h.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
@@ -31899,4 +31993,54 @@ test("lane: the page a child tab settles on after sign-in reports under the pare
     frame.type === "claim_observation" && frame.payload["event_kind"] === "entitled_landing");
   expect(landed).toHaveLength(1);
   expect(landed[0]!.payload["binding_id"]).toBe(ids.bindingID);
+});
+
+// A daemon restart re-offers every queued job. An offer built while another
+// paper's attempt held its permit carried no drive tuple; the repeat does.
+const REOFFER_TUPLE = { drive_attempt_id: "attempt-reoffer", drive_ordinal: 0, drive_strategy: "generic", drive_revision: "rev-1" };
+
+test("a queued job from an offer without a drive tuple adopts the tuple of a repeated job_offer", async () => {
+  const h = makeHarness({ ...emptyStore(), authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 } });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+  // The first paper holds the drive slot, so the second queues.
+  await h.port.inbound(jobOffer("job_reoffer_holder", "https://resolver.example.edu/openurl?id=holder"));
+  const offer = (tuple: boolean) => {
+    const message = jobOffer("job_reoffer_queued", "https://resolver.example.edu/openurl?id=queued") as { msg_id: string; payload: Record<string, unknown> };
+    message.msg_id = `offer_${crypto.randomUUID().replace(/-/g, "")}`;
+    if (tuple) Object.assign(message.payload, REOFFER_TUPLE);
+    return message;
+  };
+  await h.port.inbound(offer(false));
+  expect(findByJob(h.backend.store, "job_reoffer_queued")?.tab_id).toBe(-1);
+  expect(findByJob(h.backend.store, "job_reoffer_queued")?.generic_drive_epoch).toBeUndefined();
+
+  await h.port.inbound(offer(true));
+  expect(findByJob(h.backend.store, "job_reoffer_queued")?.generic_drive_epoch).toMatchObject({
+    drive_attempt_id: "attempt-reoffer", ordinal: 0, strategy: "generic", revision: "rev-1",
+  });
+});
+
+test("a job from a candidate offer without a drive tuple adopts the tuple of a repeated candidate offer", async () => {
+  const ids = { jobID: "job_reoffer_candidate", candidateID: "cand_reoffer_candidate", claimID: "claim_reoffer_candidate", bindingID: "bind_reoffer_candidate" };
+  const h = makeHarness(undefined, { windows: true, idle: true });
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: CLAIM_SURFACE_FEATURES, resolver_origins: [EVIDENCED_ORIGIN], browser_holder_generation: 1 }));
+  // Held for the operator: the job waits with no tab.
+  await h.idle!.set("idle");
+  const offer = (tuple: boolean) => {
+    const message = claimSurfaceOffer(ids, [PROVIDER_HOST]) as { payload: Record<string, unknown> };
+    for (const field of Object.keys(REOFFER_TUPLE)) delete message.payload[field];
+    if (tuple) Object.assign(message.payload, REOFFER_TUPLE);
+    return message;
+  };
+  await h.port.inbound(offer(false));
+  await settle();
+  expect(findByJob(h.backend.store, ids.jobID)?.generic_drive_epoch).toBeUndefined();
+  await h.port.inbound(offer(true));
+  await settle();
+  expect(findByJob(h.backend.store, ids.jobID)?.generic_drive_epoch).toMatchObject({
+    drive_attempt_id: "attempt-reoffer", ordinal: 0, strategy: "generic", revision: "rev-1",
+  });
 });

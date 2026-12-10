@@ -263,6 +263,14 @@ export const MIN_DAEMON_VERSION = "0.18.0";
 
 const AUTH_EVIDENCE_TTL_MS = 30 * 60_000;
 const QUEUED_HANDOFF_RELEASE_MS = 45_000;
+/** The daemon answers a drive-epoch start `stale` with this detail while
+ * another permit holds the one effect lane or has not settled it. The
+ * attempt waits for the lane; it has not failed. */
+const EFFECT_LANE_OCCUPIED = "effect lane is occupied";
+/** A tuple whose start met an occupied lane is asked again after this. */
+const AGENT_LANE_RETRY_MS = 5_000;
+/** How long one tuple may keep waiting for the lane: the attempt deadline. */
+const AGENT_LANE_WAIT_MS = 10 * 60_000;
 /** At most one papio-created handoff tab may drive an effect at once during
  * stabilization. Descriptor/offer counts remain independent of this cap. */
 const HANDOFF_DRIVE_LIMIT = 1;
@@ -1651,6 +1659,9 @@ interface AgentJobState {
   agent_fallback_detail?: string;
   /** Wait for a page-triggered download across a worker restart, never click. */
   agent_fallback_pending_until?: number;
+  /** The tuple whose start met an occupied effect lane, and until when it
+   * may keep waiting for the lane (AGENT_LANE_WAIT_MS from the first). */
+  agent_lane_wait?: { key: string; until: number };
 }
 
 /** A started generic epoch's terminal result that has not been sent yet. */
@@ -5235,10 +5246,10 @@ export class Bridge {
 
   /** A sign-in page for this job stands in `pageTabID`: its own surface, or a
    * child tab the article agent opened. The one sequence every path takes:
-   * `auth_pending` once, the attempt charged, the tab brought forward, and the
-   * drive slot yielded, because the wait is a person's. The job's binding
-   * stays with its own surface; the wait, its renewal and its end read the
-   * page tab. */
+   * `auth_pending` once, the attempt charged, the tab brought forward, the
+   * institution's session evidence dropped, and the drive slot yielded,
+   * because the wait is a person's. The job's binding stays with its own
+   * surface; the wait, its renewal and its end read the page tab. */
   private async enterSignInWait(jobID: string, pageTabID: number): Promise<void> {
     const job = findByJob(this.store, jobID);
     if (job === undefined) return;
@@ -5252,6 +5263,12 @@ export class Bridge {
       await this.noteAuthAttempt(jobID, job.tab_id);
       await this.surfaceWorkTab(pageTabID);
     }
+    // A sign-in page proves the institution's session is not live, whatever
+    // evidence said so: drop it before the slot is yielded, so no sibling for
+    // that institution opens without the operator (sessionLiveWaivesPresence)
+    // or on the strength of that evidence.
+    const origin = this.jobInstitutionOrigin(job);
+    if (origin !== undefined) await this.revokeAuthEvidence(origin);
     await this.yieldDriveForSignIn(jobID);
   }
 
@@ -6575,9 +6592,13 @@ export class Bridge {
           );
           continue;
         }
-        if ((await this.signIn.presenceGate(request.jobID)) !== "open") {
+        if (
+          !this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job)) &&
+          (await this.signIn.presenceGate(request.jobID)) !== "open"
+        ) {
           // ADR-0028 amendment 2026-10-14 item 2: a sign-in surface is not
-          // created while the operator is away. The entry keeps its place in
+          // created while the operator is away, unless the institution's
+          // session is known to be live. The entry keeps its place in
           // line (behind whatever else is waiting, so an OA paper is not
           // stalled by it) and is held durably; the return wakes this drain.
           await this.signIn.holdOffer(request.jobID);
@@ -11056,17 +11077,21 @@ export class Bridge {
     // Opening is presence-gated. A daemon offer for a sign-in that arrives
     // while the operator is away (browser idle or locked, or every window
     // minimized) creates no tab: the job waits, durably, and the next active
-    // transition runs it. A surface the operator closed stays closed until
-    // they open it by name. Nothing here is a clock.
+    // transition runs it, unless the institution's session is known to be
+    // live (sessionLiveWaivesPresence). A surface the operator closed stays
+    // closed until they open it by name. Nothing here is a clock.
     const gated = this.materializationCorrelation(jobID);
-    if (
-      gated !== undefined &&
-      gated.tab_id < 0 &&
-      findByJob(this.store, jobID)?.requires_auth !== false &&
-      (await this.signIn.offerGate(jobID)) !== "open"
-    ) {
-      await this.signIn.holdOffer(jobID);
-      return;
+    const gatedJob = findByJob(this.store, jobID);
+    if (gated !== undefined && gated.tab_id < 0 && gatedJob?.requires_auth !== false) {
+      const gate = await this.signIn.offerGate(jobID);
+      if (
+        gate === "closed" ||
+        (gate === "presence" &&
+          !(gatedJob !== undefined && this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(gatedJob))))
+      ) {
+        await this.signIn.holdOffer(jobID);
+        return;
+      }
     }
     if (this.materializationRuns.has(jobID)) {
       this.materializationReruns.add(jobID);
@@ -16047,11 +16072,26 @@ export class Bridge {
     await this.drainQueuedHandoffs(undefined, fallbackJobID, forceProvider);
   }
 
+  /** The one rule for opening a requires-auth job while the operator is away
+   * (ADR-0028 amendment 2026-10-14, item 2). Presence guards against a
+   * sign-in page that opens with nobody there and goes stale. A job whose
+   * institution origin has release-grade evidence of a live session
+   * (hasHandoffReleaseEvidence: a tracked institutional landing or a decisive
+   * keep-alive probe on that configured resolver origin, within
+   * AUTH_EVIDENCE_TTL_MS, not since revoked) expects no sign-in page, so it
+   * opens without presence. Every other gate (containment, drive slot, effect
+   * governor, cooldowns, leases, the daemon's claim) still applies where this
+   * is consulted. A drive that meets a sign-in page anyway drops the evidence
+   * (enterSignInWait), so no sibling follows it. */
+  private sessionLiveWaivesPresence(origin: string | undefined): boolean {
+    return this.hasHandoffReleaseEvidence(origin, true);
+  }
+
   /** Whether an autonomous sign-in surface may open now: the containment gate
    * and an operator who is there, read the way offerGate reads presence. When
    * only the operator is missing, every queued sign-in this scope could have
-   * released is held durably so the transition back to active wakes it
-   * (ADR-0028 amendment 2026-10-14, item 2). */
+   * released without a live session is held durably so the transition back
+   * to active wakes it (ADR-0028 amendment 2026-10-14, item 2). */
   private async signInMayOpenNow(
     inScope: (job: ActiveJob) => boolean,
   ): Promise<boolean> {
@@ -16061,6 +16101,7 @@ export class Bridge {
         job.status === "queued" &&
         job.requires_auth === true &&
         job.engagement_required !== true &&
+        !this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job)) &&
         inScope(job),
     );
     if (waiting.length === 0) return true;
@@ -16194,10 +16235,12 @@ export class Bridge {
           if (
             candidate.requires_auth === true &&
             !forceProvider &&
+            !this.sessionLiveWaivesPresence(jobOrigin(candidate)) &&
             (await this.signIn.presenceGate(jobID)) !== "open"
           ) {
             // ADR-0028 amendment 2026-10-14 item 2: no sign-in tab while the
-            // operator is away. The job stays queued and is held durably;
+            // operator is away, unless the institution's session is known to
+            // be live. The job stays queued and is held durably;
             // the return wakes a drain, and the periodic expiry sweep forces
             // it again. Nothing here parks it for engagement: the operator
             // did not decline anything.
@@ -16231,7 +16274,10 @@ export class Bridge {
               job.status === "queued" &&
               job.engagement_required !== true &&
               (forceProvider || !this.controlWithholds(job)) &&
-              (job.requires_auth !== true || authMayOpen) &&
+              (job.requires_auth !== true ||
+                authMayOpen ||
+                (this.institutionalAuthGateOpen() &&
+                  this.sessionLiveWaivesPresence(jobOrigin(job)))) &&
               this.hasHandoffReleaseEvidence(
                 jobOrigin(job),
                 job.requires_auth,
@@ -17983,10 +18029,12 @@ export class Bridge {
           }
           if (
             requiresAuth === true &&
+            !this.sessionLiveWaivesPresence(offerOrigin) &&
             (await this.signIn.presenceGate(jobID)) !== "open"
           ) {
-            // ADR-0028 amendment 2026-10-14 item 2: the recreated sign-in tab
-            // waits for the operator, queued with its URL and held durably.
+            // ADR-0028 amendment 2026-10-14 item 2: without a live session
+            // the recreated sign-in tab waits for the operator, queued with
+            // its URL and held durably.
             await this.upsertJobWithOffer(
               {
                 ...existing,
@@ -18250,12 +18298,14 @@ export class Bridge {
 
     // ADR-0028 amendment 2026-10-14, item 2: opening is presence-gated. A
     // requires-auth offer that arrives while the operator is away (browser
-    // idle or locked, every window minimized) creates no tab, evidence or not.
+    // idle or locked, every window minimized) creates no tab unless its
+    // institution's session is known to be live (sessionLiveWaivesPresence).
     // It waits queued, with its URL, held durably: the transition back to
     // active (or a focused window) wakes the drain, and the operator's own
     // open lifts the hold. Nothing parks it for engagement; nobody declined.
     const holdForOperator =
       requiresAuth === true &&
+      !this.sessionLiveWaivesPresence(offerOrigin) &&
       (await this.signIn.presenceGate(jobID)) !== "open";
     const governorQueued =
       !providerParked &&
@@ -21204,6 +21254,8 @@ export class Bridge {
     let effectToken: string | undefined;
     let leaseOwner: string | undefined;
     let started = false;
+    // The daemon's lane is busy with another permit: wait, do not settle.
+    let laneWait = false;
     let exitDetail = "Article agent fallback stopped because its page or authority became stale.";
     // A handed-over generic result keeps its evidence in the one detail the
     // daemon receives for this tuple and in the provider outcome.
@@ -21490,7 +21542,11 @@ export class Bridge {
         start.payload?.["ordinal"] === epoch.ordinal && start.payload?.["strategy"] === "generic" &&
         start.payload?.["revision"] === epoch.revision;
       if (!authorized()) return;
-      if (!started) { if (start.kind !== "response") exitDetail = unavailableDetail; return; }
+      if (!started) {
+        if (start.kind !== "response") exitDetail = unavailableDetail;
+        else laneWait = this.mayWaitForEffectLane(jobID, key, start.payload);
+        return;
+      }
       if (!(await awaitPageReady())) return;
       let identityReobserved = false;
       let refusalRechecked = false;
@@ -21757,7 +21813,7 @@ export class Bridge {
       // Exact browser IDs are the only success signal. Never mark a job ready,
       // infer completion from a click, or settle a still-pending download.
       try {
-        if (!downloaded()) {
+        if (!downloaded() && !laneWait) {
           if (track !== undefined && this.downloads.get(jobID) === track) this.downloads.delete(jobID);
           if (started) await this.sendGenericEpochResult(jobID, epoch, "unknown", reportDetail());
           else if (held !== undefined) await this.sendGenericEpochResult(jobID, epoch, held.outcome, reportDetail());
@@ -21779,7 +21835,8 @@ export class Bridge {
         }
       }
       const current = sameEpoch();
-      if (!downloaded() && current !== undefined && this.handoffDrives.get(jobID) === drive &&
+      if (laneWait) await this.waitForEffectLane(jobID, key, drive);
+      else if (!downloaded() && current !== undefined && this.handoffDrives.get(jobID) === drive &&
         (current.status === "accepted" || current.status === "awaiting_download" || current.status === "auth_pending")) {
         if (providerRefused && entryURL !== undefined) await this.reportProviderBlock(current, new URL(entryURL).hostname, entryURL);
         else await this.emitGenericUnknown(jobID, reportDetail(), epoch);
@@ -21812,6 +21869,8 @@ export class Bridge {
     // Another path took the job's download while this attempt waited for
     // the effect slot; that path owns the job.
     let yielded = false;
+    // The daemon's lane is busy with another permit: wait, do not settle.
+    let laneWait = false;
     let track = undefined as DownloadTrack | undefined;
     let bound = { tabID: job.tab_id, url: undefined as URL | undefined };
     let stop = undefined as AgentV2Stop | undefined;
@@ -22354,6 +22413,9 @@ export class Bridge {
       if (!authorized()) return;
       if (!started) {
         if (start.kind !== "response") stopAt("backend_unavailable");
+        // An occupied lane settles nothing: no gate, no epoch result and no
+        // provider outcome; the same tuple is asked again on a later pass.
+        else if (this.mayWaitForEffectLane(jobID, key, start.payload)) yielded = laneWait = true;
         return;
       }
       if (!(await awaitPageReady())) return;
@@ -22524,6 +22586,59 @@ export class Bridge {
       // stays.
       if (followed === false && this.handoffDrives.get(jobID) === drive)
         await this.within(this.parkHandoffForManual(jobID), AGENT_V2_CALL_MS, undefined);
+      if (laneWait) await this.waitForEffectLane(jobID, key, drive);
+    }
+  }
+
+  /** Whether this tuple's start answer means "wait for the effect lane": the
+   * daemon answered `stale` because another permit holds the one lane or has
+   * not settled it, and this tuple has not yet waited AGENT_LANE_WAIT_MS for
+   * it. Any other `stale` (a superseded tuple), or a lane that never frees,
+   * keeps the failed-attempt handling. */
+  private mayWaitForEffectLane(jobID: string, key: string, payload: Record<string, unknown> | undefined): boolean {
+    if (payload?.["outcome"] !== "stale" || payload["detail"] !== EFFECT_LANE_OCCUPIED) return false;
+    const wait = (findByJob(this.store, jobID) as (ActiveJob & AgentJobState) | undefined)?.agent_lane_wait;
+    return wait === undefined || wait.key !== key || this.deps.now() < wait.until;
+  }
+
+  /** The agent attempt for tuple `key` met an occupied effect lane. As a
+   * generic candidate does (retainGenericCandidate), it keeps its tuple and
+   * gives the lane back: the attempt latch is cleared, the drive slot goes
+   * to the next queued paper, and after AGENT_LANE_RETRY_MS the job queues
+   * for a drive again, which classifies its page and asks for the same
+   * tuple. The provider drain lease and the effect slot were released by the
+   * attempt itself. */
+  private async waitForEffectLane(jobID: string, key: string, drive: unknown): Promise<void> {
+    const job = findByJob(this.store, jobID) as (ActiveJob & AgentJobState) | undefined;
+    if (job?.generic_drive_epoch === undefined || this.genericEpochKey(jobID, job.generic_drive_epoch) !== key) return;
+    const until = job.agent_lane_wait?.key === key ? job.agent_lane_wait.until : this.deps.now() + AGENT_LANE_WAIT_MS;
+    await this.update((s) => ({
+      ...s,
+      activeJobs: s.activeJobs.map((current) => {
+        if (current.job_id !== jobID) return current;
+        const next: ActiveJob & AgentJobState = { ...current, agent_lane_wait: { key, until } };
+        if (next.agent_fallback_attempt === key) delete next.agent_fallback_attempt;
+        return next;
+      }),
+    }));
+    if (this.handoffDrives.get(jobID) === drive) this.releaseHandoffDrive(jobID);
+    this.deps.setTimeout(() => {
+      void this.retryAfterEffectLane(jobID, key);
+    }, AGENT_LANE_RETRY_MS);
+    await this.drainHandoffDriveQueue();
+  }
+
+  private async retryAfterEffectLane(jobID: string, key: string): Promise<void> {
+    try {
+      await this.ready;
+      const job = findByJob(this.store, jobID);
+      if (job === undefined || job.tab_id < 0 || job.generic_drive_epoch === undefined ||
+        this.genericEpochKey(jobID, job.generic_drive_epoch) !== key ||
+        (job.status !== "accepted" && job.status !== "awaiting_download")) return;
+      this.enqueueHandoffDrive({ jobID, purpose: "handoff", focusExisting: false });
+      await this.drainHandoffDriveQueue();
+    } catch (error) {
+      console.error("papio: effect-lane retry failed", error);
     }
   }
 
