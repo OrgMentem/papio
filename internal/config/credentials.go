@@ -130,8 +130,10 @@ func (c Config) validateCredentialReferences() error {
 		if err := validate("agent", c.Agent.CredentialRef, false); err != nil {
 			return err
 		}
-		if c.Agent.CredentialRef != "" && c.Agent.Backend != "typesafe" {
-			return errors.New("agent.credential_ref requires backend typesafe")
+		// The command backend holds no credential; empty backend disables
+		// stored-key lookup.
+		if c.Agent.CredentialRef != "" && c.Agent.Backend != AgentBackendTypeSafe && c.Agent.Backend != AgentBackendOpenAI {
+			return errors.New("agent.credential_ref requires backend typesafe or openai")
 		}
 	}
 	if err := validate("notify.webhook", c.Notify.WebhookCredentialRef, c.Notify.WebhookURL != "" || c.Notify.WebhookSecret != ""); err != nil {
@@ -160,7 +162,9 @@ func (c Config) validateCredentialReferences() error {
 // WithCredentialReference binds or detaches exactly one catalog target. It
 // deep-copies configuration and clears that target's legacy credential fields.
 // Detaching the agent also disables enrollment, preventing a fallback to its old
-// path-derived credential. No store writes or deletions occur here.
+// path-derived credential. Binding the agent keeps an openai backend and its
+// settings; any other backend becomes typesafe, as binding a TypeSafe key
+// always enrolled it. No store writes or deletions occur here.
 func (c Config) WithCredentialReference(target, ref string) (Config, error) {
 	found := false
 	for _, b := range c.CredentialBindings() {
@@ -193,9 +197,17 @@ func (c Config) WithCredentialReference(target, ref string) (Config, error) {
 	case target == "agent.typesafe":
 		if ref == "" {
 			out.Agent = nil
-		} else {
-			out.Agent = &Agent{Backend: "typesafe", CredentialRef: ref}
+			break
 		}
+		agent := Agent{}
+		if out.Agent != nil {
+			agent = *out.Agent
+		}
+		if agent.Backend != AgentBackendOpenAI {
+			agent.Backend, agent.BaseURL, agent.Command = AgentBackendTypeSafe, "", nil
+		}
+		agent.CredentialRef = ref
+		out.Agent = &agent
 	case target == "notify.webhook":
 		out.Notify.WebhookCredentialRef = ref
 		out.Notify.WebhookURL, out.Notify.WebhookSecret = "", ""
@@ -205,6 +217,22 @@ func (c Config) WithCredentialReference(target, ref string) (Config, error) {
 		name := strings.TrimSuffix(strings.TrimPrefix(target, "browser.resolvers."), ".document_delivery")
 		dd := out.Browser.Resolvers[name].DocumentDelivery
 		dd.CredentialRef, dd.APIKey = ref, ""
+	}
+	if err := out.validate(); err != nil {
+		return Config{}, err
+	}
+	return out, nil
+}
+
+// WithAgent replaces the [agent] section, nil removing it, in a deep copy and
+// validates the result. Callers stage any credential the section names first.
+func (c Config) WithAgent(agent *Agent) (Config, error) {
+	out := c.clone()
+	out.Agent = nil
+	if agent != nil {
+		next := *agent
+		next.Command = slices.Clone(agent.Command)
+		out.Agent = &next
 	}
 	if err := out.validate(); err != nil {
 		return Config{}, err
@@ -233,6 +261,7 @@ func (c Config) clone() Config {
 	c.IgnoredKeys = slices.Clone(c.IgnoredKeys)
 	if c.Agent != nil {
 		agent := *c.Agent
+		agent.Command = slices.Clone(c.Agent.Command)
 		c.Agent = &agent
 	}
 	return c

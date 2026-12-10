@@ -154,6 +154,7 @@ func TestRuntimeDeliveryBindingsRemainInstitutionSpecific(t *testing.T) {
 func TestRuntimeAgentLegacyAndReferencePrecedence(t *testing.T) {
 	for _, tc := range []struct {
 		name, ref, env, stored string
+		backend                string // "" with enrolled means typesafe
 		envSet, enrolled       bool
 		wantKey, wantState     string
 		wantLegacy             bool
@@ -170,13 +171,23 @@ func TestRuntimeAgentLegacyAndReferencePrecedence(t *testing.T) {
 		{name: "explicit ref authoritative", ref: testRef(1), enrolled: true, envSet: true, env: "ignored-env", stored: "old-key", wantKey: "new-key", wantState: "ready"},
 		{name: "missing ref never falls back", ref: testRef(2), enrolled: true, envSet: true, env: "ignored-env", stored: "old-key", wantState: "missing"},
 		{name: "wrong kind never falls back", ref: testRef(3), enrolled: true, wantState: "invalid"},
+		// The legacy variable and record are TypeSafe's alone.
+		{name: "openai reference", backend: "openai", ref: testRef(1), enrolled: true, envSet: true, env: "env-key", wantKey: "new-key", wantState: "ready"},
+		{name: "openai missing reference", backend: "openai", ref: testRef(2), enrolled: true, envSet: true, env: "env-key", stored: "old-key", wantState: "missing"},
+		{name: "openai ignores legacy", backend: "openai", enrolled: true, envSet: true, env: "env-key", stored: "old-key", wantState: "not_configured"},
+		{name: "openai ignores legacy record", backend: "openai", enrolled: true, stored: "old-key", wantState: "not_configured"},
+		{name: "command ignores legacy", backend: "command", enrolled: true, envSet: true, env: "env-key", stored: "old-key", wantState: "not_configured"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Default()
 			cfg.Path = filepath.Join(t.TempDir(), "config.toml")
 			cfg.DataDir = t.TempDir()
 			if tc.enrolled {
-				cfg.Agent = &config.Agent{Backend: "typesafe", CredentialRef: tc.ref}
+				backend := tc.backend
+				if backend == "" {
+					backend = "typesafe"
+				}
+				cfg.Agent = &config.Agent{Backend: backend, CredentialRef: tc.ref}
 			}
 			legacyCalls := 0
 			r := Resolve(context.Background(), cfg, readerFunc(func(_ context.Context, ref string) (credential.Record, error) {
