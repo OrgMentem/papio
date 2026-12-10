@@ -568,3 +568,106 @@ second pass reused the session the first pass left; the driver was a
 general-purpose model with free-form tool use, not the one-choice decision
 backend. *papio*'s own jobs for these works were not touched and stayed
 `awaiting_human`.
+
+## Agent actions v2: first live runs, 2026-12-11
+
+The build of `dev/plans/agent-actions-v2/spec.md` ran against a private cohort
+of nine works, `dev/scratch/aav2-nine.json`: the six works of the extension
+spike above and the three works that the library holds on another platform
+(the comparison arm above). *papio* had acquired none of the nine in the kept
+run of 2026-12-10. All runs below used delegated mode, the real daemon and the
+dev-loaded extension, with nobody at the computer (the middle of the night).
+
+```
+go run ./cmd/live-cohort -cohort dev/scratch/aav2-nine.json -force \
+  -budget 30m -park-settle 20m -json -out dev/scratch/<name>.json
+```
+
+| run | build | agent | ready | how |
+|---|---|---|---|---|
+| `20261210T161504Z` | `acaa816d` | off (`[agent]` removed) | 0 of 9 | budget 10m, park-settle 3m |
+| `20261210T162548Z` | `acaa816d` | on | 1 of 9 | one PDF by the v2 loop |
+| `20261210T173352Z` | `48dc0238` | on | 3 of 9 | two more PDFs by the v2 loop; the first reused |
+| `20261210T182452Z` | `0c0d08f3` | on | 3 of 9 | all three reused from the store |
+
+The agent-off run had a shorter budget than the others, and resolving alone
+took four to six minutes of it. Read it with the kept run of 2026-12-10 (30
+minutes, the older build, 0 of these nine), not alone.
+
+**What the v2 loop acquired, with nobody present.** Three PDFs. Each passed
+the daemon's identity check, and each first page carries the requested title.
+
+| publisher platform | decisions | actions | time from the drive start | input tokens |
+|---|---|---|---|---|
+| Taylor & Francis | 7 | goto, click, wait (4), click | 25 s | 35,499 |
+| Ovid (a Lippincott journal) | 1 | save_pdf | 4 s | 18,403 |
+| a repository page, then Cambridge | 7 | open, click, goto, goto, click, click, save_pdf | 19 s | 112,934 |
+
+At the backend's listed price for input tokens, the three cost less than one
+US cent together. Output tokens are not priced here.
+
+A fourth work reached a restricted article page on SAGE through an
+open-access link. The model answered `blocked: no_access`, the extension
+reported `no_entitlement` once, and the daemon moved the work to the
+institution route at once. That is the route change of spec section 8 working;
+the work then waited behind the sign-in below.
+
+**Faults the runs found, and what changed.** Each was fixed and deployed
+before the next run.
+
+- *A gate with nothing to see.* On a restricted article page, a side panel
+  with the dialog role sat off-screen and held a collapsed sign-in form. The
+  page function read its hidden text, raised `credentials_required`, and the
+  paper parked as a sign-in wait. A gate now needs a field or a dialog that
+  is seen and in the way.
+- *The wrong 120 controls.* The same page has 392 links and buttons. The
+  first 120 in document order were the site header and about 80 reference
+  links. "Get access", "Access through your institution" and "Download PDF"
+  were at positions 143 to 345. Controls and text now compete by usefulness
+  before the caps, and reference lists go last.
+- *A paper offered during another paper's attempt lost the agent.* Its offer
+  carried no drive tuple, and the extension parked it with "the daemon has
+  not authorized a fresh browser attempt". Every delegated offer now carries
+  a tuple, and a start refused for an occupied lane is a wait.
+- *Six papers queued for 30 minutes.* A requires-auth offer opened no tab
+  with nobody present. The first change let fresh evidence of the library
+  site's session waive that rule. It was wrong: the publisher route through
+  the redirector ended on the identity provider's account chooser each time,
+  the library-site probe wrote the evidence again every few minutes, and the
+  next run opened four sign-in tabs for one institution. The rule is now one
+  unresolved sign-in per institution, by every autonomous path, and a sign-in
+  page met since the last entitled landing stops library-site evidence from
+  waiving presence (ADR-0028, amended 2026-12-11). The last run held one
+  sign-in tab for 30 minutes and opened no second one.
+- *A cancelled paper's tab stayed open.* The tab was the active tab of a
+  focused window in an idle browser, which counted as "being viewed". Viewing
+  now needs an operator present.
+
+**The sign-in half is not measured.** Six of the nine works need the
+institution's sign-in on the publisher route. This institution asks for the
+password and a second factor on that route even when the account is already
+signed in. A stand-in for the operator completed that sign-in twice in the
+one tab (password manager fill, passkey). Both times the institution's
+identity provider answered with its "stale request" page: once when the
+sign-in was answered 11 minutes after the tab opened, and once within about a
+minute of a re-issued route. *papio* re-issued the route once in the same tab,
+as built, and then kept the tab. No paper came back from the sign-in, so the
+v2 loop never saw a signed-in publisher page in these runs.
+
+Inference, not verified: the identity provider's session cookie is older than
+two minutes by the time the account provider posts back, the browser does not
+send such a cookie on a cross-site POST, and every later sign-in fails the
+same way until that host's cookies are removed. The signed-in pass of
+2026-12-10 cleared the same page by removing that host's cookies. Doing that
+is a deletion in the operator's browser; it was not done here without him.
+If the inference holds, the repair that fits the product is for the extension
+to remove that one host's session cookies before it re-issues the route. That
+needs the `cookies` permission and is the operator's decision.
+
+Limits of the evidence: nine works, one institution, one night; the three
+agent-on runs used three builds; the Taylor & Francis PDF in the second and
+third agent-on runs, and all three PDFs in the last run, came from the store,
+not from a new drive; no run had a person present; the signed-in publisher
+pages, the library discovery page and the two library platforms (ProQuest,
+EBSCO) were not reached. The jobs of each run that produced no PDF were
+cancelled at its end.
