@@ -117,21 +117,33 @@ Read this reference before work in this area. Paths in code spans and commands a
     tab that stays on a real sign-in page must keep reporting inside the action expiry
     (default 1800 s). The extension does: `renewSignInWalls` runs from the one-minute
     keep-alive alarm and sends a binding-fenced `wall_observed` at most every five
-    minutes (`SIGN_IN_WALL_RENEWAL_MS`) while the job is `auth_pending` and its page
-    tab still shows a sign-in page; it stops when either ends.
+    minutes (`SIGN_IN_WALL_RENEWAL_MS`), and sooner, at a third of the time left, when
+    the `lease_until` of the last `claim_observation_ack` is closer. It persists the
+    occurrence and next ordinal from each ack, so a restarted worker renews under them.
+    It renews only while the job is `auth_pending` and its page tab still shows a
+    sign-in page, and stops when either ends.
 - **The extension's sign-in wait, as built.** A page is a sign-in page by its URL
   (`extension/src/keepalive.ts:isAuthenticationURL`: identity-provider host labels and
-  hosted domains, or identity-provider endpoint paths), or by a visible password field
-  on a login-like path of another host (`isSignInPathURL` plus `has_password` from the
-  `agentPage` observe call; an unreadable page counts as no field). All waits enter
-  through `enterSignInWait`; the first top-frame commit to a page that is neither a
-  sign-in page nor the redirector ends it (`onSignInCommit` → `endSignInWait`) before
-  classification, so a refusal page goes to the v2 loop, not to a wait. A second
-  identity-provider hop keeps the wait; `auth_pending` is durable, so a restarted worker
-  keeps it without opening a second tab. A sign-in in a child tab keeps the job's
-  binding on its own tab; the wait reads the child (`page_tab_id` in the sign-in
-  record). Pages kept for a person other than sign-in (challenge, consent, payment)
-  send no release and no renewal, and their claim lapses at its deadline.
+  hosted domains, or identity-provider endpoint paths), or by what the `agentPage`
+  observe call reports (`pageShowsCredentialField`; an unreadable page counts as no):
+  a visible password field; on a login-like path of another host (`isSignInPathURL`),
+  a username field in a sign-in form; anywhere, a page whose only form is a username
+  field and a submit (`username_only_form`). Search, newsletter and alert forms do not
+  count. All waits enter through `enterSignInWait`. The wait ends only when the tab has
+  settled on a page that is neither a sign-in page nor the redirector: its load
+  completes, or no further top-frame commit follows for `SIGN_IN_SETTLE_MS` (3 s), and
+  the page shows no credential field (`onSignInCommit` → `settleSignInPage`). Keep the
+  settle rule: a redirect relay that ended the wait would send `auth_returned` while
+  the person still signs in, and the daemon could admit a second sign-in tab. A refusal
+  page ends the wait at load and goes to the v2 loop, not to a wait; a second
+  identity-provider hop or a publisher credential form keeps it. `auth_pending` is
+  durable, so a restarted worker keeps the wait without opening a second tab. A
+  sign-in in a child tab keeps the claim binding on the job's own tab (`claim_tab_id`);
+  the wait reads the child (`page_tab_id` in the sign-in record), and when it ends
+  there the child becomes `job.tab_id` and its landing is classified. A child closed
+  on the sign-in page sends `owner_closed` under the parent's binding. Pages kept for
+  a person other than sign-in (challenge, consent, payment) send no release and no
+  renewal, and their claim lapses at its deadline.
 - **Arbitration state is `b.mu`-guarded except what adoption must read.** Adoption
   ingestion (`ingestAdoptedFile` and everything under it) runs without `b.mu` by design,
   because it does file I/O and `b.mu` must never be held across that (TCC). Yet
