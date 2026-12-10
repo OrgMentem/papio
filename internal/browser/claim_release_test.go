@@ -37,9 +37,12 @@ type claimReleaseFixture struct {
 	siblingCandidates []string
 }
 
+// releaseWork is a distinct work per paper, under a DOI prefix no direct route
+// serves, so a sibling the claim-paced gate failed to park would reach the
+// legacy URL offer rather than a direct-route path.
 func releaseWork(prefix string, n int) work.Work {
 	w := handoffWork()
-	w.DOI = fmt.Sprintf("10.1002/%s.%d", prefix, n)
+	w.DOI = fmt.Sprintf("10.5555/%s.%d", prefix, n)
 	return w
 }
 
@@ -55,26 +58,24 @@ func newClaimReleaseFixtureBound(t *testing.T, prefix string, bound bool) *claim
 	b, jobs, cfg, _ := newBridge(t)
 	f := &claimReleaseFixture{b: b, jobs: jobs, cfg: cfg}
 	f.owner = parkInstitutional(t, jobs, "wr_"+prefix+"_owner", releaseWork(prefix, 0), "")
-	for i := 1; i <= 2; i++ {
-		f.siblings = append(f.siblings, parkInstitutional(t, jobs,
-			fmt.Sprintf("wr_%s_sibling_%d", prefix, i), releaseWork(prefix, i), ""))
-	}
 	runSync(t, b, authClaimHello(t))
 	// The institution profile the daemon derives from its own config, so a
 	// restarted bridge reconciles it unchanged and the candidates stay current.
 	f.claimID = settleInstitutionProfiles(t, b, jobs)
 	f.ownerCandidate = explicitMaterializationCandidate(t, jobs, f.owner, prefix+"-owner")
-	for i, sibling := range f.siblings {
+	// The first poll ran before the owner's candidate existed and may have
+	// sent it a legacy offer; a job joins the claim-paced path only once that
+	// retires. The siblings arrive after it, so nothing but the claim-paced
+	// gate decides whether they get a sign-in tab.
+	b.mu.Lock()
+	delete(b.offered, f.owner)
+	b.mu.Unlock()
+	for i := 1; i <= 2; i++ {
+		sibling := parkInstitutional(t, jobs, fmt.Sprintf("wr_%s_sibling_%d", prefix, i), releaseWork(prefix, i), "")
+		f.siblings = append(f.siblings, sibling)
 		f.siblingCandidates = append(f.siblingCandidates,
 			explicitMaterializationCandidate(t, jobs, sibling, fmt.Sprintf("%s-sibling-%d", prefix, i)))
 	}
-	// The first poll ran before any candidate existed and may have sent legacy
-	// offers; a job joins the claim-paced path only once those retire.
-	b.mu.Lock()
-	for _, id := range append([]string{f.owner}, f.siblings...) {
-		delete(b.offered, id)
-	}
-	b.mu.Unlock()
 	grant := authClaimResponse(t, mustSync(t, b, inFrame(t, protocol.MsgAuthenticationClaimRequest, f.owner,
 		protocol.AuthenticationClaimRequestPayload{
 			RequestID: prefix + "-owner-consult", CandidateID: f.ownerCandidate,
@@ -265,64 +266,78 @@ func TestClaimReleaseOnUnsuccessfulExitAdmitsOneWaiterOnTheNextPass(t *testing.T
 
 // The released entry must not be handed over while the retired surface still
 // holds an institutional effect: something may be happening at the provider.
-// Once the effect settles, the next pass admits a waiter without any other
-// event.
+// Once the effect settles, the next pass releases the waiters without any
+// other event. The automatic case runs through admission, where a refused
+// reservation must park the waiter rather than let the legacy loop offer it;
+// the opened case runs through the explicit-focus loop's own gate.
 func TestClaimReleaseWithEffectInFlightAdmitsNoWaiterUntilItSettles(t *testing.T) {
-	ctx := context.Background()
-	f := newClaimReleaseFixture(t, "release-effect")
-	claim, err := f.jobs.MaterializationClaimByBindingID(ctx, f.ownerBinding)
-	if err != nil || claim == nil {
-		t.Fatalf("owner claim = %+v, %v", claim, err)
-	}
-	now := time.Now().UTC()
-	if _, err := f.jobs.S.DB().ExecContext(ctx, `
-		INSERT INTO effect_permits
-		  (id, job_id, job_attempt_revision, browser_holder_generation, safety_domain_id, effect_kind,
-		   claim_id, binding_id, effect_ordinal, institutional_request_id, status, lease_until, created_at, updated_at)
-		VALUES ('release-effect-permit', ?, 1, ?, 'release-effect-owner', 'institutional',
-		        ?, ?, 1, 'institutional-request-release-effect', 'held', ?, ?, ?)`,
-		f.owner, f.b.arbitration.generation(), claim.ID, f.ownerBinding,
-		now.Add(time.Hour).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
-		t.Fatal(err)
-	}
+	for _, opened := range []bool{false, true} {
+		name := "automatic waiters"
+		if opened {
+			name = "a waiter opened by name"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newClaimReleaseFixture(t, fmt.Sprintf("release-effect-%v", opened))
+			claim, err := f.jobs.MaterializationClaimByBindingID(ctx, f.ownerBinding)
+			if err != nil || claim == nil {
+				t.Fatalf("owner claim = %+v, %v", claim, err)
+			}
+			now := time.Now().UTC()
+			if _, err := f.jobs.S.DB().ExecContext(ctx, `
+				INSERT INTO effect_permits
+				  (id, job_id, job_attempt_revision, browser_holder_generation, safety_domain_id, effect_kind,
+				   claim_id, binding_id, effect_ordinal, institutional_request_id, status, lease_until, created_at, updated_at)
+				VALUES ('release-effect-permit', ?, 1, ?, 'release-effect-owner', 'institutional',
+				        ?, ?, 1, 'institutional-request-release-effect', 'held', ?, ?, ?)`,
+				f.owner, f.b.arbitration.generation(), claim.ID, f.ownerBinding,
+				now.Add(time.Hour).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
+				t.Fatal(err)
+			}
+			if opened {
+				if _, live, err := f.b.FocusHandoffs(ctx, []string{f.siblings[0]}); err != nil || !live {
+					t.Fatalf("focus sibling: live=%v err=%v", live, err)
+				}
+			}
 
-	// A sibling the operator opened by name waits too: an explicit open is
-	// not arbitrated by admission, so its own gate must read the kept binding.
-	if _, live, err := f.b.FocusHandoffs(ctx, []string{f.siblings[0]}); err != nil || !live {
-		t.Fatalf("focus sibling: live=%v err=%v", live, err)
-	}
-	exit := f.outcome(t, f.owner, "no_entitlement")
-	if offered := f.siblingOffers(append(exit, mustSync(t, f.b)...)); len(offered) != 0 {
-		t.Fatalf("siblings %v were offered while the owner's institutional effect was in flight", offered)
-	}
-	if lease := f.lease(t); lease.State != job.AuthenticationEntryLeaseExpired || lease.OwnerBindingID != f.ownerBinding {
-		t.Fatalf("lease with an effect in flight = %+v; want the occupancy ended and the binding kept", lease)
-	}
-	if reasons := releaseReasons(t, f.jobs, f.owner); !slices.Contains(reasons, "no_entitlement") {
-		t.Fatalf("owner's released events = %v, want the exit recorded at once", reasons)
-	}
+			exit := f.outcome(t, f.owner, "no_entitlement")
+			if offered := f.siblingOffers(append(exit, mustSync(t, f.b)...)); len(offered) != 0 {
+				t.Fatalf("siblings %v were offered while the owner's institutional effect was in flight", offered)
+			}
+			if lease := f.lease(t); lease.State != job.AuthenticationEntryLeaseExpired || lease.OwnerBindingID != f.ownerBinding {
+				t.Fatalf("lease with an effect in flight = %+v; want the occupancy ended and the binding kept", lease)
+			}
+			if reasons := releaseReasons(t, f.jobs, f.owner); !slices.Contains(reasons, "no_entitlement") {
+				t.Fatalf("owner's released events = %v, want the exit recorded at once", reasons)
+			}
 
-	if _, err := f.jobs.S.DB().ExecContext(ctx,
-		`UPDATE effect_permits SET status='settled' WHERE id='release-effect-permit'`); err != nil {
-		t.Fatal(err)
-	}
-	// The next pass releases the waiters with no other event. The explicitly
-	// opened sibling is the one offered; the automatic one waits for it, and
-	// the extension's authentication_claim_request makes it the new owner.
-	if offered := f.siblingOffers(mustSync(t, f.b)); !slices.Equal(offered, []string{f.siblings[0]}) {
-		t.Fatalf("siblings offered after the effect settled = %v, want only the opened %s", offered, f.siblings[0])
-	}
-	var outcomes []string
-	for i, sibling := range f.siblings {
-		response := authClaimResponse(t, mustSync(t, f.b, inFrame(t, protocol.MsgAuthenticationClaimRequest, sibling,
-			protocol.AuthenticationClaimRequestPayload{
-				RequestID: fmt.Sprintf("release-effect-consult-%d", i), CandidateID: f.siblingCandidates[i],
-				MaterializationKind: "browser_tab", Trigger: "explicit",
-			})))
-		outcomes = append(outcomes, response.Outcome)
-	}
-	if !slices.Equal(outcomes, []string{"open_new", "park"}) {
-		t.Fatalf("sibling arbitration after the effect settled = %v, want one new owner and one parked", outcomes)
+			if _, err := f.jobs.S.DB().ExecContext(ctx,
+				`UPDATE effect_permits SET status='settled' WHERE id='release-effect-permit'`); err != nil {
+				t.Fatal(err)
+			}
+			if !opened {
+				f.requireOneWaiterAdmitted(t, nil)
+				return
+			}
+			// The opened sibling is the one offered; the automatic one waits
+			// for it, and the extension's authentication_claim_request makes
+			// the opened one the new owner.
+			if offered := f.siblingOffers(mustSync(t, f.b)); !slices.Equal(offered, []string{f.siblings[0]}) {
+				t.Fatalf("siblings offered after the effect settled = %v, want only the opened %s", offered, f.siblings[0])
+			}
+			var outcomes []string
+			for i, sibling := range f.siblings {
+				response := authClaimResponse(t, mustSync(t, f.b, inFrame(t, protocol.MsgAuthenticationClaimRequest, sibling,
+					protocol.AuthenticationClaimRequestPayload{
+						RequestID: fmt.Sprintf("release-effect-consult-%d", i), CandidateID: f.siblingCandidates[i],
+						MaterializationKind: "browser_tab", Trigger: "explicit",
+					})))
+				outcomes = append(outcomes, response.Outcome)
+			}
+			if !slices.Equal(outcomes, []string{"open_new", "park"}) {
+				t.Fatalf("sibling arbitration after the effect settled = %v, want one new owner and one parked", outcomes)
+			}
+		})
 	}
 }
 
