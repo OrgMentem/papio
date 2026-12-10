@@ -17,6 +17,14 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Changed
+- **The agent sees the controls that matter on a long page.** The page view
+  now keeps form fields, dialog and banner buttons, PDF links and controls
+  that speak of access, download or sign-in ahead of site navigation, and
+  drops reference lists first. A hidden sign-in form in a collapsed or
+  off-screen panel no longer stops the agent as a sign-in page.
+- **A paper offered while another paper is being driven keeps its turn.** It
+  used to be parked with "the daemon has not authorized a fresh browser
+  attempt". The extension now waits for the lane and retries.
 - **On Chrome, the acquisition agent reads the page and chooses what to do.**
   With a daemon that offers agent actions v2, the agent sees the page's visible
   text, its buttons, links and form fields, and where the tab is (host and
@@ -97,6 +105,11 @@ for the full pre-split extension history.
   sign-in creates no tab while the browser is idle or locked, or every window
   is minimized. It waits, durably across worker restarts, and opens when you
   become active or a window gains focus (or when you open it yourself).
+  A paper whose institution session is known to be live (a sign-in landing or
+  a keep-alive check in the last 30 minutes) is the exception: it needs no
+  sign-in page, so it opens while you are away. If the session had lapsed, the
+  one tab waits at the sign-in page and no other paper for that institution
+  opens until you are back.
 - **A tab you close stays closed, and the paper stays open.** After you close a
   sign-in tab, *papio* reports it and does not open another until you ask
   (`papio actions open`, the popup). It no longer reports the close as a

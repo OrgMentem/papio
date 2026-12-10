@@ -308,6 +308,16 @@ Consequences, by owner:
 2. **Opening is presence-gated.** A requires-auth offer does not create a tab
    while the browser is idle or has no non-minimized window. It stays pending,
    durably, and opens on the transition back to active or on an explicit open.
+   *Amended 2026-12-11:* the gate guards against a sign-in page that goes
+   stale with nobody there, so it does not apply to a requires-auth job whose
+   institution origin has release-grade evidence of a live session (a tracked
+   institutional landing or a decisive keep-alive probe on that configured
+   resolver origin, less than 30 minutes old and not revoked). Such a job
+   opens subject to every other gate. A drive that meets a sign-in page
+   anyway drops that evidence, so the one tab waits and no other job for that
+   institution opens without the operator. Measured cost of the unamended
+   rule: `dev/live-cohort.md`, "Agent actions v2: first live run" (six of
+   nine papers waited 30 minutes for a person with the session live).
 3. **Staleness is handled on return, in place.** If the operator returns after
    a long absence (default 15 minutes, a documented constant) and the tab is
    still on an authentication host with no navigation since the absence began,

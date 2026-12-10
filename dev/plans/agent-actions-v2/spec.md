@@ -382,4 +382,21 @@ Each place where the build differs from the text above:
   wait there would report the sign-in as returned while the person still signs
   in, and the daemon could then admit a second sign-in tab. A refusal page
   still ends the wait as soon as it loads, before it is classified.
+- **Observation selection (3.1)** is by usefulness, not "the first 120 in
+  document order" and not "from the end": form fields, controls of a shown
+  dialog or banner, PDF links and controls with access words come first, then
+  main content, then page chrome, then reference and related lists; the byte
+  budget drops the least useful entries first. Reason (first live run): on a
+  large publisher page the first 120 controls were the header and the
+  reference list, and the access controls were at positions 143 to 345.
+- **Page gates (6)** need something seen and in the way: a credential or card
+  field with a box, a challenge widget, or a dialog that covers the page, read
+  from its rendered text. Reason: a collapsed sign-in form in an off-screen
+  panel stopped the agent on an article page.
+- **Drive tuples (1.4).** Every delegated offer carries a tuple, also while
+  another permit is live; a start refused with "effect lane is occupied" is a
+  wait in the extension.
+- **Presence (7).** A requires-auth paper with fresh evidence of a live
+  institution session opens without the operator (ADR-0028, amended
+  2026-12-11).
 - **Deferred: screenshots and click-at-point**, as section 1 states.
