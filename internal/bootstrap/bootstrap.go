@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"papio/internal/acquisitionagent"
@@ -277,10 +278,6 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	credentials := runtimecredential.Resolve(ctx, cfg, credential.NewStore(), agentcredential.NewStore().Load, environment.Lookup(cfg))
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	var agentBackend acquisitionagent.Backend
-	if key := credentials.AgentKey(); key != "" {
-		agentBackend, _ = acquisitionagent.NewTypeSafe(key, nil)
 	}
 	for _, status := range credentials.Statuses() {
 		if status.State == "missing" || status.State == "unavailable" || status.State == "invalid" {
@@ -668,7 +665,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	bridge := browser.NewBridge(jobs, service, triageService, watchRunner, previewServer, captureStore, holdings, browserZotio, cfg, version)
 	// Only a resolved, explicitly configured backend reaches the browser.
 	// Credential values remain in the daemon; they never enter browser IPC.
-	bridge.SetAcquisitionBackend(agentBackend)
+	installAcquisitionAgent(bridge, cfg, credentials.AgentKey(), os.Stderr)
 	bridge.SetAdapterControl(controlService)
 	router.SetPresence(bridge.PresenceProvider())
 	pacer.Browser = bridge
@@ -981,4 +978,55 @@ func openAdapterControl(cfg config.Config) (*adaptercontrol.Service, *adaptercon
 	}
 	service.SetFetchURL(endpoint)
 	return service, &adaptercontrol.Runner{Service: service, URL: endpoint}, nil
+}
+
+// agentInstaller is the part of the browser bridge that receives the
+// acquisition backend and its ceilings.
+type agentInstaller interface {
+	SetAcquisitionBackend(acquisitionagent.Backend)
+	SetAgentLimits(maxDecisions int, attempt, request time.Duration)
+}
+
+// installAcquisitionAgent installs the configured backend, or none, and the
+// configured ceilings. A backend that cannot be constructed disables only
+// optional inference: ordinary acquisition never depends on it.
+func installAcquisitionAgent(target agentInstaller, cfg config.Config, key string, diagnostics io.Writer) {
+	backend, err := newAcquisitionBackend(cfg, key)
+	if err != nil {
+		_, _ = fmt.Fprintf(diagnostics, "papio: agent backend is disabled: %v; check papio config agent status and restart after fixing setup\n", err)
+		backend = nil
+	}
+	limits := cfg.Agent.Limits()
+	target.SetAcquisitionBackend(backend)
+	target.SetAgentLimits(limits.MaxDecisions, limits.Attempt, limits.Request)
+}
+
+// newAcquisitionBackend constructs the backend [agent] backend selects. The
+// key is the resolved agent credential: TypeSafe's, or the openai endpoint's
+// when that backend is configured. TypeSafe without a key, and an empty
+// backend without the legacy override, install nothing.
+func newAcquisitionBackend(cfg config.Config, key string) (acquisitionagent.Backend, error) {
+	agent := cfg.Agent
+	if agent == nil {
+		agent = &config.Agent{}
+	}
+	timeout := agent.Limits().Request
+	var backend acquisitionagent.Backend
+	var err error
+	switch agent.Backend {
+	case config.AgentBackendOpenAI:
+		backend, err = acquisitionagent.NewOpenAI(acquisitionagent.OpenAIConfig{BaseURL: agent.BaseURL, Model: agent.Model, APIKey: key, Timeout: timeout})
+	case config.AgentBackendCommand:
+		backend, err = acquisitionagent.NewCommand(acquisitionagent.CommandConfig{Argv: agent.CommandArgv(), Timeout: timeout})
+	default:
+		if key == "" {
+			return nil, nil
+		}
+		backend, err = acquisitionagent.NewTypeSafe(acquisitionagent.TypeSafeConfig{APIKey: key, Model: agent.Model, Timeout: timeout})
+	}
+	if err != nil {
+		// Never a typed nil inside a non-nil interface.
+		return nil, err
+	}
+	return backend, nil
 }
