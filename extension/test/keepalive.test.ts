@@ -13,6 +13,7 @@ import {
   collectResolverMarkers,
   isAuthenticationURL,
   isNonLandingURL,
+  isSignInPathURL,
   isOpenAthensRedirectorURL,
   isEbookCentralSignInRefusalURL,
   keepaliveModeFromStorage,
@@ -1668,8 +1669,38 @@ test("authentication URL detection ignores query strings and uses exact hostname
   expect(isAuthenticationURL("https://resolver.example.edu/account?next=login")).toBe(false);
   expect(isAuthenticationURL("https://idp.example.edu/saml/return")).toBe(true);
   expect(isAuthenticationURL("https://login.example.edu/")).toBe(true);
-  expect(isAuthenticationURL("https://example.edu/auth/callback")).toBe(true);
   expect(isAuthenticationURL("https://notidp.example.edu/account")).toBe(false);
+});
+
+// Measured 2026-12-10: a publisher page that said the organisation was not
+// recognised held the next paper for 30 minutes as a sign-in wait, because its
+// path spelled a login word. A path word on a host that is not an identity
+// provider is only a hint; the page must show a credential field.
+test("login words in a publisher path are a hint, not an identity-provider page", () => {
+  for (const hint of [
+    "https://www.example-publisher.com/action/showLogin?redirectUri=%2Fdoi%2F10.1000%2Fx",
+    "https://www.example-publisher.com/user/login?error=organisation_not_recognised",
+    "https://example.edu/auth/callback",
+    "https://journals.example.org/authors/guidelines",
+    "https://ebookcentral.proquest.com/auth/lib/example/login.action?returnURL=https%3A%2F%2Febookcentral.proquest.com%2F",
+  ]) {
+    expect(isAuthenticationURL(hint)).toBe(false);
+    expect(isNonLandingURL(hint)).toBe(false);
+    expect(isSignInPathURL(hint)).toBe(true);
+  }
+  for (const identityProvider of [
+    "https://shib.example.edu/idp/profile/SAML2/Redirect/SSO?execution=e1s1",
+    "https://weblogin.example.edu/cas/login?service=https%3A%2F%2Fresolver.example.edu",
+    "https://fs.example.edu/adfs/ls/?SAMLRequest=abc",
+    "https://example.okta.com/app/example/sso/saml",
+    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=x",
+    "https://keycloak.example.edu/realms/example/protocol/openid-connect/auth?client_id=x",
+    "https://my.openathens.net/?passiveLogin=false",
+  ]) {
+    expect(isAuthenticationURL(identityProvider)).toBe(true);
+    expect(isSignInPathURL(identityProvider)).toBe(false);
+  }
+  expect(isSignInPathURL("https://www.example-publisher.com/doi/full/10.1000/x")).toBe(false);
 });
 
 test("Duo tenant prompts remain authentication pages without a login path", () => {
@@ -1695,7 +1726,8 @@ test("Ebook Central's sign-in refusal page is not an authentication page", () =>
     "https://connect.openathens.net/ebrary.com/00000000-0000-0000-0000-000000000000/login?entity=https%3A%2F%2Fidp.example.edu%2Fentity",
     "https://idp.example.edu/idp/profile/SAML2/Redirect/SSO?execution=e1s1",
   ]) {
-    expect(isAuthenticationURL(signIn)).toBe(true);
+    // Ebook Central's own login form is a path hint; the page decides.
+    expect(isAuthenticationURL(signIn)).toBe(!signIn.includes("ebookcentral"));
     expect(isEbookCentralSignInRefusalURL(signIn)).toBe(false);
   }
   for (const other of [

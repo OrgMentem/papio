@@ -31635,3 +31635,143 @@ test("a worker emitError before hydrate completes does not erase the stored mark
     tab_id: stored.tab_id,
   });
 });
+
+// --- extension lane (spec section 7) -------------------------------------
+
+/** A legacy job offer carrying the daemon's explicit `requires_auth`. */
+function laneOffer(jobID: string, requiresAuth: boolean | undefined, openurl = `https://${PROVIDER_HOST}/stable/${jobID}`): unknown {
+  const offer = jobOffer(jobID, openurl) as { msg_id: string; payload: Record<string, unknown> };
+  offer.msg_id = `offer_${jobID}`;
+  if (requiresAuth !== undefined) offer.payload["requires_auth"] = requiresAuth;
+  return offer;
+}
+
+for (const requiresAuth of [false, undefined] as const)
+  test(`lane: an offer with requires_auth ${requiresAuth === false ? "false is driven at once" : "absent waits for release evidence"} while another paper waits at sign-in`, async () => {
+    const ids = {
+      jobID: "job_lane_signin_owner",
+      candidateID: "cand_lane_signin_owner",
+      claimID: "claim_lane_signin_owner",
+      bindingID: "bind_lane_signin_owner",
+    };
+    // No release evidence for any origin, no open-access landing yet.
+    // Tabs open in the operator's window: no test path here creates one.
+    const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+    installManagedTabLedger(h, {});
+    await h.bridge.start();
+    await signInAtIdP(h, ids);
+    const internals = h.bridge as unknown as { handoffDrives: Map<string, unknown> };
+    expect(internals.handoffDrives.has(ids.jobID)).toBe(false);
+    const timersBefore = h.timers.length;
+
+    await h.port.inbound(laneOffer("job_lane_open_access", requiresAuth));
+    await settle();
+    const job = findByJob(h.backend.store, "job_lane_open_access");
+    if (requiresAuth === false) {
+      expect(job?.tab_id).toBeGreaterThanOrEqual(0);
+      expect(job?.status).toBe("accepted");
+      expect(internals.handoffDrives.has("job_lane_open_access")).toBe(true);
+      expect(h.tabs.snapshot(job!.tab_id)?.url).toBe(`https://${PROVIDER_HOST}/stable/job_lane_open_access`);
+      // Nothing waited on a timer, a probe or a presence change.
+      expect(h.timers.slice(timersBefore).filter((timer) => timer.ms === 45_000)).toHaveLength(0);
+    } else {
+      expect(job?.tab_id).toBe(-1);
+      expect(job?.status).toBe("queued");
+      expect(internals.handoffDrives.has("job_lane_open_access")).toBe(false);
+    }
+    expect(h.windows?.created).toEqual([]);
+  });
+
+test("lane: a sign-in page still on screen renews its wall report every five minutes, across a worker restart, and stops when the page leaves sign-in", async () => {
+  const ids = {
+    jobID: "job_lane_renewal",
+    candidateID: "cand_lane_renewal",
+    claimID: "claim_lane_renewal",
+    bindingID: "bind_lane_renewal",
+  };
+  const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  const { tabID, acked } = await signInAtIdP(h, ids);
+  const walls = () => h.frames().filter((frame) =>
+    frame.type === "claim_observation" && frame.payload["event_kind"] === "wall_observed");
+  const wake = async (harness: Harness, minutes: number) => {
+    h.clock.now += minutes * 60_000;
+    await harness.alarms.onAlarm.emit({ name: "papio-keepalive" });
+    for (let i = 0; i < 3; i += 1) await ackClaimObservations(harness, acked);
+  };
+  expect(walls()).toHaveLength(1);
+  // A person typing on the page for minutes: nothing is due before five.
+  await wake(h, 4);
+  expect(walls()).toHaveLength(1);
+  await wake(h, 1.5);
+  expect(walls()).toHaveLength(2);
+  await wake(h, 5.5);
+  expect(walls()).toHaveLength(3);
+  const ordinals = walls().map((frame) => frame.payload["event_ordinal"] as number);
+  expect(ordinals[1]!).toBeGreaterThan(ordinals[0]!);
+  expect(ordinals[2]!).toBeGreaterThan(ordinals[1]!);
+  for (const frame of walls()) {
+    expect(frame.payload["binding_id"]).toBe(ids.bindingID);
+    expect(frame.payload["gate_occurrence_id"]).toBe(`occ_${ids.claimID}`);
+  }
+
+  // A worker restart keeps the wait, opens no second tab, and keeps renewing
+  // with higher ordinals.
+  const tabsBefore = h.tabs.created.length;
+  const next = restartWorker(h);
+  await next.bridge.start();
+  await next.port.inbound(helloAck({
+    features: CLAIM_SURFACE_FEATURES,
+    resolver_origins: ["https://resolver.example.edu"],
+    browser_holder_generation: 1,
+  }));
+  await settle();
+  expect(findByJob(next.backend.store, ids.jobID)).toMatchObject({ tab_id: tabID, status: "auth_pending" });
+  await wake(next, 5.5);
+  expect(walls()).toHaveLength(4);
+  expect(walls()[3]!.payload["event_ordinal"] as number).toBeGreaterThan(ordinals[2]!);
+  expect(walls()[3]!.payload["binding_id"]).toBe(ids.bindingID);
+  expect(h.tabs.created).toHaveLength(tabsBefore);
+
+  // The page leaves sign-in: the wait ends, and nothing renews it any more.
+  await next.tabs.completeNavigation(tabID, `https://${PROVIDER_HOST}/stable/article`);
+  await ackClaimObservations(next, acked);
+  expect(findByJob(next.backend.store, ids.jobID)?.status).not.toBe("auth_pending");
+  await wake(next, 6);
+  expect(walls()).toHaveLength(4);
+  expect(h.windows?.created).toEqual([]);
+});
+
+test("lane: a wall renewal whose page read races the end of the wait sends nothing", async () => {
+  const ids = {
+    jobID: "job_lane_renewal_race",
+    candidateID: "cand_lane_renewal_race",
+    claimID: "claim_lane_renewal_race",
+    bindingID: "bind_lane_renewal_race",
+  };
+  const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  const { tabID, acked } = await signInAtIdP(h, ids);
+  const walls = () => h.frames().filter((frame) =>
+    frame.type === "claim_observation" && frame.payload["event_kind"] === "wall_observed");
+  // The renewal reads the tab while it still shows the identity provider;
+  // the return lands before the read answers.
+  const get = h.tabs.get.bind(h.tabs);
+  let raced = false;
+  h.tabs.get = (async (id: number) => {
+    const before = await get(id);
+    if (id === tabID && !raced && h.clock.now > 1_700_000_000_000 + 5 * 60_000) {
+      raced = true;
+      await h.tabs.completeNavigation(tabID, `https://${PROVIDER_HOST}/stable/article`);
+    }
+    return before;
+  }) as typeof h.tabs.get;
+  h.clock.now += 6 * 60_000;
+  await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  for (let i = 0; i < 3; i += 1) await ackClaimObservations(h, acked);
+  expect(raced).toBe(true);
+  expect(findByJob(h.backend.store, ids.jobID)?.status).not.toBe("auth_pending");
+  expect(walls()).toHaveLength(1);
+});

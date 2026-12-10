@@ -205,8 +205,8 @@ export async function harness(options: HarnessOptions = {}) {
     } }),
   };
   const bridge = new Bridge(deps);
-  const inbound = async (type: BrowserMessage["type"], payload: Record<string, unknown>, scoped = true) => port.onMessage.emit({
-    protocol: "papio-browser/1", type, msg_id: `agent-v2-test-${seq}`, seq: seq++, ...(scoped ? { job_id: jobID } : {}), payload,
+  const inbound = async (type: BrowserMessage["type"], payload: Record<string, unknown>, scoped = true, job = jobID) => port.onMessage.emit({
+    protocol: "papio-browser/1", type, msg_id: `agent-v2-test-${seq}`, seq: seq++, ...(scoped ? { job_id: job } : {}), payload,
   });
   backend.store = options.seed ?? emptyStore();
   await bridge.start();
