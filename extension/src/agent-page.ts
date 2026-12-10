@@ -1,0 +1,770 @@
+// Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+
+// Page functions for agent actions v2 (dev/plans/agent-actions-v2/spec.md,
+// sections 3.1, 5 and 6). `agentPage` is injected with
+// `chrome.scripting.executeScript({ func: agentPage, args: [request] })` into
+// the isolated world. Only its own source text reaches the page, so it uses no
+// module-level value at run time; the types below are erased.
+
+/** `ControlV2.role` (spec 3.1). */
+export type ControlV2Role =
+  | "button" | "link" | "menuitem" | "tab" | "textbox" | "combobox" | "select" | "checkbox" | "radio" | "option";
+
+/** One control of an observation, exactly the spec 3.1 `ControlV2` table. */
+export interface ControlV2 {
+  id: string;
+  role: ControlV2Role;
+  label: string;
+  disabled: boolean;
+  checked?: boolean;
+  expanded?: boolean;
+  filled?: boolean;
+  new_tab?: boolean;
+  pdf?: boolean;
+  href?: string;
+  options?: string[];
+}
+
+/** Human gates the page function detects (spec section 6). */
+export type AgentPageGate =
+  | "credentials_required" | "challenge_required" | "consent_required" | "payment_required" | "human_action_required";
+
+/** `ObservationV2.page` without `http_status`, which only the worker knows. */
+export interface AgentPageLocation {
+  host: string;
+  path: string;
+  title: string;
+  content_type: string;
+}
+
+export type AgentPageRequest =
+  | { op: "observe"; maxBytes?: number }
+  | { op: "click"; id: string; revision: string }
+  | { op: "type"; id: string; revision: string; text: string; submit?: boolean }
+  | { op: "select"; id: string; revision: string; option: number }
+  | { op: "scroll"; direction: "down" | "up" }
+  | { op: "link"; id: string; revision: string }
+  | { op: "pdf_begin"; id?: string; revision?: string }
+  | { op: "pdf_chunk"; index: number }
+  | { op: "pdf_end" };
+
+export interface AgentPageObservation {
+  ok: true;
+  page: AgentPageLocation;
+  text: string[];
+  controls: ControlV2[];
+  revision: string;
+  gate?: AgentPageGate;
+  has_password: boolean;
+}
+
+export interface AgentPagePDF {
+  ok: true;
+  is_pdf: boolean;
+  status: number;
+  content_type: string;
+  bytes: number;
+  chunks: number;
+}
+
+/** Refusals. `invalid`: the request has the wrong shape. `stale`: the
+ * revision is not the current one, or the id is not in it. */
+export type AgentPageRefusal =
+  | "invalid" | "stale" | "disabled" | "gate" | "password" | "not_text" | "not_select" | "option_range"
+  | "not_link" | "too_large" | "fetch_failed" | "no_pdf";
+
+export type AgentPageResult =
+  | AgentPageObservation
+  | { ok: true; effect: "clicked" }
+  | { ok: true; effect: "new_tab"; url: string }
+  | { ok: true; chosen: string }
+  | { ok: true; url: string; new_tab: boolean }
+  | AgentPagePDF
+  | { ok: true; base64: string }
+  | { ok: true }
+  | { ok: false; reason: "covered"; by: string }
+  | { ok: false; reason: AgentPageRefusal }
+  | { ok: false; reason: "error"; detail: string };
+
+interface AgentPageState {
+  node: Document;
+  /** Random per document: a new document never reuses a revision. */
+  document: string;
+  ids: WeakMap<Element, string>;
+  next: number;
+  observed?: { revision: string; source: string; maxBytes: number; targets: Map<string, Element> };
+  pdf?: Uint8Array[];
+}
+
+/** Self-contained isolated-world page function. Every op returns a value and
+ * never throws. Observations carry no query string, fragment, form value,
+ * password-field content, cookie, storage or challenge-frame content. */
+export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<AgentPageResult> {
+  const failure = (error: unknown): AgentPageResult => ({
+    ok: false, reason: "error",
+    detail: Array.from(error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 200).join(""),
+  });
+  try {
+    const req = request as unknown as Record<string, unknown>;
+    if (typeof req !== "object" || req === null) return { ok: false, reason: "invalid" };
+    const invalid: AgentPageResult = { ok: false, reason: "invalid" };
+    const stale: AgentPageResult = { ok: false, reason: "stale" };
+    const idShape = /^[A-Za-z0-9_-]{1,64}$/;
+    const revisionShape = /^[0-9a-f]{64}$/;
+    const index = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    const view = (document.defaultView ?? globalThis) as Window & typeof globalThis;
+    const where = document.location;
+    const host = globalThis as typeof globalThis & { papioAgentPage?: AgentPageState };
+    let state = host.papioAgentPage;
+    if (!state || state.node !== document) {
+      state = { node: document, document: crypto.randomUUID(), ids: new WeakMap(), next: 0 };
+      host.papioAgentPage = state;
+    }
+    const current = state;
+    const MiB = 1 << 20;
+
+    const cut = (value: string, limit: number) => {
+      const head = value.length > limit * 2 ? value.slice(0, limit * 2) : value;
+      return Array.from(head).slice(0, limit).join("");
+    };
+    // Page text is data. Strip the query and fragment of any address written
+    // in it, and personal mail addresses; collapse whitespace.
+    const clean = (value: string, limit: number) => cut(value.slice(0, 8000)
+      .replace(/[\u0000-\u001f\u007f]/g, " ")
+      .replace(/\b((?:[a-z][a-z\d+.-]*:\/\/|www\.)[^\s?#]*)[?#]\S*/gi, "$1")
+      .replace(/[?&][^\s=&?#]+=\S*/g, "")
+      .replace(/[^\s@<>()"']+@[^\s@<>()"']+\.[a-z]{2,}/gi, "[email]")
+      .replace(/\s+/g, " ").trim(), limit);
+    const ascii = (value: string, limit: number) => value.replace(/[^\x20-\x7e]/g, "").slice(0, limit);
+    const proto = (node: object, name: string) => {
+      for (let p = Object.getPrototypeOf(node); p; p = Object.getPrototypeOf(p)) {
+        const descriptor = Object.getOwnPropertyDescriptor(p, name);
+        if (descriptor) return descriptor;
+      }
+      return undefined;
+    };
+    const chromeDOM = (globalThis as { chrome?: { dom?: { openOrClosedShadowRoot?: (element: HTMLElement) => ShadowRoot | null } } }).chrome?.dom;
+    const shadowOf = (element: Element): ShadowRoot | null => {
+      try {
+        if (typeof chromeDOM?.openOrClosedShadowRoot === "function") return chromeDOM.openOrClosedShadowRoot(element as HTMLElement) ?? null;
+      } catch { /* not an element that can host a shadow root */ }
+      return element.shadowRoot ?? null;
+    };
+    const composedParent = (node: Node): Element | null => {
+      const parent = node.parentNode;
+      if (!parent) return null;
+      if (parent.nodeType === 11) return (parent as ShadowRoot).host ?? null;
+      return parent.nodeType === 1 ? parent as Element : null;
+    };
+    const composedContains = (ancestor: Element, node: Node) => {
+      for (let current: Node | null = node; current; current = composedParent(current)) if (current === ancestor) return true;
+      return false;
+    };
+    // Rendered children: a shadow root replaces light children, a slot shows
+    // what is assigned to it, a closed <details> shows only its summary.
+    const composedChildren = (element: Element): Node[] => {
+      const root = shadowOf(element);
+      if (root) return Array.from(root.childNodes);
+      if (element.localName === "slot") {
+        const slot = element as HTMLSlotElement;
+        const assigned = typeof slot.assignedNodes === "function" ? slot.assignedNodes() : [];
+        if (assigned.length) return assigned;
+      }
+      if (element.localName === "details" && !element.hasAttribute("open")) {
+        const summary = Array.from(element.children).find(child => child.localName === "summary");
+        return summary ? [summary] : [];
+      }
+      return Array.from(element.childNodes);
+    };
+    const skipTags = new Set(["script", "style", "noscript", "template", "head", "title", "meta", "link", "base", "iframe", "frame", "object", "embed", "datalist"]);
+    const fieldTags = new Set(["input", "textarea", "select"]);
+    const sensitiveField = (node: Element) => fieldTags.has(node.localName) && (
+      (node.getAttribute("type") ?? "").trim().toLowerCase() === "password" ||
+      /password|passcode|credential|one-time-code|cc-number|cc-csc|cc-exp|credit.?card|card.?number|cvv|cvc/i.test(
+        ["type", "name", "id", "autocomplete"].map(key => node.getAttribute(key) ?? "").join(" ")));
+    const cardField = (node: Element) => /cc-number|cc-csc|cc-exp|credit.?card|card.?number|cvv|cvc/i.test(
+      ["type", "name", "id", "autocomplete"].map(key => node.getAttribute(key) ?? "").join(" "));
+    // Port of the v1 challenge detection (agent-dom.ts): Turnstile, reCAPTCHA
+    // and hCaptcha frames and their containers.
+    const challengeElement = (element: Element) => {
+      const tag = element.localName;
+      if (element.hasAttribute("data-sitekey")) return true;
+      if (/captcha|cf-turnstile/i.test(`${element.getAttribute("id") ?? ""} ${element.getAttribute("class") ?? ""}`)) return true;
+      return (tag === "iframe" || tag === "frame") &&
+        /captcha|turnstile|challenge/i.test(["src", "title", "id", "class", "name"].map(key => element.getAttribute(key) ?? "").join(" "));
+    };
+    // v1 dialog gate words, without sign-in words alone: an organisation
+    // chooser ("Sign in via your institution") has no credential field and is
+    // the institution route itself. A credential field is the credentials gate.
+    const gateWords = /\b(password|passcode|credentials?|verification|captcha|challenge|accept|agree|consent|acknowledge|purchase|buy|pay|checkout|subscribe|document delivery|interlibrary|request (?:a |the )?(?:copy|document)|permissions?|authorize|allow access)\b/i;
+    const gateReason = (text: string): AgentPageGate | undefined => {
+      if (!gateWords.test(text)) return undefined;
+      if (/\b(password|passcode|credentials?)\b/i.test(text)) return "credentials_required";
+      if (/\b(verification|captcha|challenge)\b/i.test(text)) return "challenge_required";
+      if (/\b(purchase|buy|pay|checkout|subscribe)\b/i.test(text)) return "payment_required";
+      if (/\b(accept|agree|consent|acknowledge|permissions?|authorize|allow access)\b/i.test(text)) return "consent_required";
+      return "human_action_required";
+    };
+    // A cookie or privacy banner is not a gate; its buttons are controls.
+    const banner = (dialog: Element) => {
+      const text = `${dialog.getAttribute("aria-label") ?? ""} ${dialog.textContent ?? ""}`;
+      return (/\b(cookies?|privacy (?:notice|preferences|settings)|tracking)\b/i.test(text) ||
+        /cookie|onetrust|cookiebot|didomi|usercentrics/i.test(`${dialog.getAttribute("id") ?? ""} ${dialog.getAttribute("class") ?? ""}`)) &&
+        !/\b(terms|licen[cs]e|agreement|purchase|buy|subscribe|password|sign[ -]?in|log[ -]?in)\b/i.test(text);
+    };
+    const emptyClip = (style: CSSStyleDeclaration) => {
+      const rect = /^(?:absolute|fixed)$/.test(style.position) && /^rect\(([^()]*)\)$/.exec(style.clip);
+      if (rect) {
+        const sides = rect[1]!.trim().split(/[,\s]+/).map(value => /^-?(?:\d*\.)?\d+(?:px)?$/.test(value) ? parseFloat(value) : NaN);
+        if (sides.length === 4 && (sides[1]! <= sides[3]! || sides[2]! <= sides[0]!)) return true;
+      }
+      const inset = /^inset\(([^()]*)\)$/.exec(style.clipPath);
+      if (!inset) return false;
+      const values = inset[1]!.split(/\s+round\s+/)[0]!.trim().split(/\s+/);
+      if (values.length < 1 || values.length > 4 || values.some(value => !/^-?(?:\d*\.)?\d+%$|^0(?:px)?$/.test(value))) return false;
+      const [top, right = top, bottom = top, left = right] = values.map(parseFloat);
+      return top! + bottom! >= 100 || right! + left! >= 100;
+    };
+    const roleMap: Record<string, ControlV2Role> = {
+      button: "button", link: "link", menuitem: "menuitem", menuitemcheckbox: "menuitem", menuitemradio: "menuitem",
+      tab: "tab", textbox: "textbox", searchbox: "textbox", combobox: "combobox", checkbox: "checkbox", switch: "checkbox",
+      radio: "radio", option: "option",
+    };
+    const semantic = 'a[href],area[href],button,input,select,textarea,summary,[contenteditable],[role="button"],[role="link"],[role="menuitem"],[role="tab"],[role="checkbox"],[role="radio"],[role="option"],[role="textbox"],[role="combobox"]';
+    const ariaRole = (element: Element) => (element.getAttribute("role") ?? "").trim().toLowerCase().split(/\s+/)[0] ?? "";
+    const anchorOf = (element: Element) => element.closest<HTMLAnchorElement | HTMLAreaElement>("a[href],area[href]");
+    const webURL = (anchor: HTMLAnchorElement | HTMLAreaElement) => {
+      try { const url = new URL(anchor.href); return url.protocol === "https:" || url.protocol === "http:" ? url : undefined; }
+      catch { return undefined; }
+    };
+    const opensNewContext = (anchor: HTMLAnchorElement | HTMLAreaElement) => {
+      const target = (anchor.getAttribute("target") || document.querySelector("base[target]")?.getAttribute("target") || "_self").trim().toLowerCase();
+      if (target === "" || target === "_self" || target === "_top" || target === "_parent") return false;
+      const url = webURL(anchor);
+      return !(anchor.hasAttribute("download") && url !== undefined && url.origin === where.origin);
+    };
+    const textInput = (element: Element) => element.localName === "textarea" || (element.localName === "input" &&
+      /^(text|search|email|url|tel|number|date|datetime-local|month|week|time)$/.test((element as HTMLInputElement).type));
+    const editable = (element: Element) => /^(|true|plaintext-only)$/i.test(element.getAttribute("contenteditable") ?? "x");
+
+    const textOf = (element: Element): string => {
+      const parts: string[] = [];
+      const visit = (node: Element) => {
+        for (const child of composedChildren(node)) {
+          if (parts.length > 400) return;
+          if (child.nodeType === 3) { parts.push(child.textContent ?? ""); continue; }
+          if (child.nodeType !== 1) continue;
+          const item = child as Element;
+          const tag = item.localName;
+          if (skipTags.has(tag) || fieldTags.has(tag) || item.hasAttribute("hidden") || item.getAttribute("aria-hidden") === "true") continue;
+          const style = view.getComputedStyle(item);
+          if (style.display === "none" || /hidden|collapse/.test(style.visibility)) continue;
+          if (tag === "img") { parts.push(` ${item.getAttribute("alt") ?? ""} `); continue; }
+          if (tag === "svg") { parts.push(` ${item.getAttribute("aria-label") ?? item.querySelector("title")?.textContent ?? ""} `); continue; }
+          const block = !/^(inline|contents)/.test(style.display);
+          if (block) parts.push(" ");
+          visit(item);
+          if (block) parts.push(" ");
+        }
+      };
+      visit(element);
+      return parts.join("");
+    };
+    const labelOf = (element: Element, role: ControlV2Role) => {
+      const tag = element.localName;
+      const aria = clean(element.getAttribute("aria-label") ?? "", 240);
+      if (aria) return aria;
+      const labelledBy = (element.getAttribute("aria-labelledby") ?? "").trim();
+      if (labelledBy) {
+        const root = element.getRootNode() as Document | ShadowRoot;
+        const text = clean(labelledBy.split(/\s+/).map(id => {
+          const ref = root.getElementById(id);
+          return ref ? textOf(ref) : "";
+        }).join(" "), 240);
+        if (text) return text;
+      }
+      const field = fieldTags.has(tag) && !(tag === "input" && /^(button|submit|reset|image)$/.test((element as HTMLInputElement).type));
+      if (field) {
+        const labels = new Set<Element>();
+        const own = (element as HTMLInputElement).labels;
+        if (own) for (const label of Array.from(own)) labels.add(label);
+        const id = element.getAttribute("id");
+        if (id) for (const label of Array.from((element.getRootNode() as Document | ShadowRoot).querySelectorAll("label[for]"))) {
+          if (label.getAttribute("for") === id) labels.add(label);
+        }
+        const wrapping = element.closest("label");
+        if (wrapping) labels.add(wrapping);
+        const text = clean(Array.from(labels).map(textOf).join(" "), 240);
+        if (text) return text;
+        const placeholder = clean(element.getAttribute("placeholder") ?? "", 240);
+        if (placeholder) return placeholder;
+      }
+      if (tag === "input" && !field) {
+        const type = (element as HTMLInputElement).type;
+        const shown = clean(type === "image" ? element.getAttribute("alt") || element.getAttribute("value") || "" : element.getAttribute("value") ?? "", 240);
+        if (shown) return shown;
+        if (type === "submit" || type === "image") return "Submit";
+        if (type === "reset") return "Reset";
+      }
+      if (!field && role !== "textbox" && role !== "combobox" && role !== "select") {
+        const text = clean(tag === "svg" ? element.querySelector("title")?.textContent ?? "" : textOf(element), 240);
+        if (text) return text;
+      }
+      const title = clean(element.getAttribute("title") ?? "", 240);
+      if (title) return title;
+      return clean(element.getAttribute("alt") ?? "", 240);
+    };
+    const classify = (element: Element, style: CSSStyleDeclaration, parentCursor: string, inControl: boolean): ControlV2Role | undefined => {
+      const tag = element.localName;
+      const aria = ariaRole(element);
+      if (Object.hasOwn(roleMap, aria)) return roleMap[aria];
+      if ((tag === "a" || tag === "area") && element.hasAttribute("href")) return "link";
+      if (tag === "button") return "button";
+      if (tag === "input") {
+        const type = (element as HTMLInputElement).type;
+        if (/^(button|submit|reset|image)$/.test(type)) return "button";
+        if (type === "checkbox") return "checkbox";
+        if (type === "radio") return "radio";
+        if (textInput(element)) return element.hasAttribute("list") ? "combobox" : "textbox";
+        return undefined;
+      }
+      if (tag === "textarea") return "textbox";
+      if (tag === "select") return "select";
+      if (tag === "summary" && element.parentElement?.localName === "details" &&
+        Array.from(element.parentElement.children).find(child => child.localName === "summary") === element) return "button";
+      if (editable(element)) return "textbox";
+      if (inControl || tag === "html" || tag === "body") return undefined;
+      // Script-driven controls without semantics: a handler attribute, a tab
+      // stop, a popup owner, a button class, or the start of a pointer cursor.
+      const generic = element.hasAttribute("onclick") || element.hasAttribute("aria-haspopup") ||
+        /^(?:0|[1-9]\d*)$/.test((element.getAttribute("tabindex") ?? "").trim()) ||
+        /(?:^|\s)(?:btn|button)(?:\s|$)/i.test(element.getAttribute("class") ?? "") ||
+        (style.cursor === "pointer" && parentCursor !== "pointer");
+      return generic && !element.querySelector(semantic) && (element.textContent ?? "").length <= 200 ? "button" : undefined;
+    };
+
+    interface Snapshot {
+      page: AgentPageLocation;
+      text: string[];
+      controls: ControlV2[];
+      gate?: AgentPageGate;
+      hasPassword: boolean;
+      source: string;
+      targets: Map<string, Element>;
+      /** Every listed control found, before the limits, in document order. */
+      all: Map<Element, ControlV2>;
+    }
+    const snapshot = (maxBytes: number): Snapshot => {
+      const lines: string[] = [];
+      let buffer = "";
+      let bufferHeading = false;
+      const flush = () => {
+        const text = clean(buffer, 240);
+        const line = text ? cut(bufferHeading ? `# ${text}` : text, 240) : "";
+        buffer = "";
+        bufferHeading = false;
+        if (line && lines.length < 120 && lines[lines.length - 1] !== line) lines.push(line);
+      };
+      const found: { element: Element; control: ControlV2; extra: unknown }[] = [];
+      const dialogs: Element[] = [];
+      let password = false;
+      let card = false;
+      let challenge = false;
+      const walk = (element: Element, inControl: boolean, heading: boolean, parentCursor: string) => {
+        const tag = element.localName;
+        if (skipTags.has(tag) && !challengeElement(element)) return;
+        if (element.hasAttribute("hidden") || element.getAttribute("aria-hidden") === "true" ||
+          (tag === "dialog" && !element.hasAttribute("open")) || (tag === "input" && (element as HTMLInputElement).type === "hidden")) return;
+        const style = view.getComputedStyle(element);
+        if (style.display === "none" || emptyClip(style)) return;
+        const boxed = Array.from(element.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
+        const contents = style.display === "contents";
+        if (!boxed && !contents && /hidden|clip|auto|scroll/.test(`${style.overflow} ${style.overflowX} ${style.overflowY}`)) return;
+        const shown = !/hidden|collapse/.test(style.visibility) && (boxed || contents);
+        if (challengeElement(element)) { if (shown) challenge = true; return; }
+        if (sensitiveField(element)) {
+          if (shown) { if (cardField(element)) card = true; else password = true; }
+          return;
+        }
+        const aria = ariaRole(element);
+        if (shown && (tag === "dialog" || aria === "dialog" || aria === "alertdialog" || element.getAttribute("aria-modal") === "true")) dialogs.push(element);
+        if (tag === "br") { if (heading) buffer += " "; else flush(); return; }
+        const block = style.display !== "" && !/^(inline|contents|ruby)/.test(style.display);
+        const isHeading = /^h[1-6]$/.test(tag) || aria === "heading";
+        if ((block || isHeading) && !heading) flush();
+        if (isHeading && !heading) bufferHeading = true;
+        const role = shown ? classify(element, style, parentCursor, inControl) : undefined;
+        let listed = false;
+        if (role) {
+          const label = labelOf(element, role);
+          if (label || role === "textbox" || role === "combobox" || role === "select") {
+            listed = true;
+            let id = current.ids.get(element);
+            if (!id) { id = `c${++current.next}`; current.ids.set(element, id); }
+            const control: ControlV2 = { id, role, label, disabled: false };
+            let formDisabled: boolean;
+            try { formDisabled = element.matches(":disabled"); }
+            catch { formDisabled = (element as HTMLButtonElement).disabled === true; }
+            control.disabled = formDisabled || element.closest('[aria-disabled="true"]') !== null;
+            let extra: unknown = null;
+            const input = element as HTMLInputElement;
+            if (tag === "input" && (input.type === "checkbox" || input.type === "radio")) control.checked = input.checked;
+            else if (role === "option" && element.hasAttribute("aria-selected")) control.checked = element.getAttribute("aria-selected") === "true";
+            else if (element.hasAttribute("aria-checked")) control.checked = element.getAttribute("aria-checked") === "true";
+            if (element.hasAttribute("aria-expanded")) control.expanded = element.getAttribute("aria-expanded") === "true";
+            else if (tag === "summary") control.expanded = element.parentElement?.hasAttribute("open") === true;
+            if (role === "textbox" || role === "combobox") {
+              const inner = textInput(element) ? element : element.querySelector("input,textarea");
+              control.filled = inner && fieldTags.has(inner.localName)
+                ? (inner as HTMLInputElement).value !== ""
+                : (element.textContent ?? "").trim() !== "";
+            }
+            const anchor = role === "link" && (tag === "a" || tag === "area") ? element as HTMLAnchorElement : undefined;
+            if (anchor) {
+              const url = webURL(anchor);
+              if (opensNewContext(anchor)) control.new_tab = true;
+              if (url && ((anchor.getAttribute("type") ?? "").toLowerCase().includes("pdf") || /(?:\.pdf|\/pdf)$/i.test(url.pathname) || /\bpdf\b/i.test(label))) control.pdf = true;
+              if (url) control.href = cut(`${url.hostname.toLowerCase()}${url.pathname}`, 300);
+              extra = anchor.href;
+            }
+            if (tag === "select") {
+              const select = element as HTMLSelectElement;
+              control.options = Array.from(select.options).slice(0, 20).map(option => clean(option.label || option.text || "", 80));
+              extra = select.selectedIndex;
+            }
+            found.push({ element, control, extra });
+          }
+        }
+        // Never read the content of a field or an editable region: it is a value.
+        if (fieldTags.has(tag) || tag === "svg" || (role && editable(element))) {
+          if (block && !heading) flush();
+          return;
+        }
+        const nowControl = inControl || listed;
+        for (const child of composedChildren(element)) {
+          if (child.nodeType === 3) {
+            if (shown && (!nowControl || heading || isHeading) && buffer.length < 4000) buffer += child.textContent ?? "";
+          } else if (child.nodeType === 1) walk(child as Element, nowControl, heading || isHeading, style.cursor);
+        }
+        if ((block || isHeading) && !heading) flush();
+      };
+      if (document.documentElement) walk(document.documentElement, false, false, "");
+      flush();
+      let dialogGate: AgentPageGate | undefined;
+      for (const dialog of dialogs) {
+        if (banner(dialog)) continue;
+        dialogGate = gateReason(`${dialog.getAttribute("aria-label") ?? ""} ${dialog.textContent ?? ""}`);
+        if (dialogGate) break;
+      }
+      const gate: AgentPageGate | undefined = password ? "credentials_required" : card ? "payment_required"
+        : challenge ? "challenge_required" : dialogGate;
+      const page: AgentPageLocation = {
+        host: ascii(where.hostname.toLowerCase(), 253),
+        path: cut(where.pathname, 300),
+        title: clean(document.title ?? "", 300),
+        content_type: ascii(document.contentType ?? "", 100),
+      };
+      const kept = found.slice(0, 120);
+      const controls = kept.map(entry => entry.control);
+      const text = lines.slice(0, 120);
+      // Budget: whole options from the end of the longest lists, then whole
+      // controls from the end, then whole text lines from the end.
+      const encoder = new TextEncoder();
+      const size = (value: unknown) => encoder.encode(JSON.stringify(value)).length;
+      let total = size({ page, text, controls });
+      while (total > maxBytes) {
+        let longest = -1;
+        let length = 0;
+        controls.forEach((control, position) => {
+          const count = control.options?.length ?? 0;
+          if (count > 0 && count >= length) { longest = position; length = count; }
+        });
+        if (longest < 0) break;
+        const options = controls[longest]!.options!;
+        const removed = options.pop()!;
+        total -= size(removed) + (options.length > 0 ? 1 : 0);
+      }
+      while (total > maxBytes && controls.length) {
+        const removed = controls.pop()!;
+        total -= size(removed) + (controls.length > 0 ? 1 : 0);
+      }
+      while (total > maxBytes && text.length) {
+        const removed = text.pop()!;
+        total -= size(removed) + (text.length > 0 ? 1 : 0);
+      }
+      const targets = new Map<string, Element>();
+      const extras: unknown[] = [];
+      for (const entry of kept.slice(0, controls.length)) {
+        targets.set(entry.control.id, entry.element);
+        extras.push(entry.extra);
+      }
+      const source = JSON.stringify([current.document, where.href, document.baseURI, gate ?? "", password, page, text, controls, extras]);
+      return {
+        page, text, controls, hasPassword: password, source, targets,
+        all: new Map(found.map(entry => [entry.element, entry.control])),
+        ...(gate ? { gate } : {}),
+      };
+    };
+    const resolve = (id: unknown, revision: unknown) => {
+      if (typeof id !== "string" || !idShape.test(id) || typeof revision !== "string" || !revisionShape.test(revision)) return "invalid" as const;
+      const observed = current.observed;
+      if (!observed || observed.revision !== revision) return undefined;
+      const fresh = snapshot(observed.maxBytes);
+      if (fresh.source !== observed.source) return undefined;
+      const element = fresh.targets.get(id);
+      const control = fresh.controls.find(entry => entry.id === id);
+      if (!element || !control || !element.isConnected) return undefined;
+      return { fresh, element, control };
+    };
+    const event = (type: string, init: Record<string, unknown>, kind: "Event" | "MouseEvent" | "PointerEvent" | "KeyboardEvent" | "InputEvent") => {
+      const Constructor = (typeof view[kind] === "function" ? view[kind] : kind === "PointerEvent" ? view.MouseEvent : view.Event) as typeof Event;
+      return new Constructor(type, { bubbles: true, cancelable: true, composed: true, ...init } as EventInit);
+    };
+    const focus = (element: Element) => {
+      const method = proto(element, "focus")?.value;
+      if (typeof method === "function") (method as (this: Element, options?: FocusOptions) => void).call(element, { preventScroll: true });
+    };
+
+    switch (req.op) {
+      case "observe": {
+        const maxBytes = req.maxBytes === undefined ? 200000 : req.maxBytes;
+        if (typeof maxBytes !== "number" || !Number.isSafeInteger(maxBytes) || maxBytes <= 0) return invalid;
+        const snap = snapshot(maxBytes);
+        return (async (): Promise<AgentPageResult> => {
+          const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(snap.source));
+          const revision = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, "0")).join("");
+          current.observed = { revision, source: snap.source, maxBytes, targets: snap.targets };
+          return {
+            ok: true, page: snap.page, text: snap.text, controls: snap.controls, revision,
+            ...(snap.gate ? { gate: snap.gate } : {}), has_password: snap.hasPassword,
+          };
+        })().catch(failure);
+      }
+      case "click": {
+        const hit = resolve(req.id, req.revision);
+        if (hit === "invalid") return invalid;
+        if (!hit) return stale;
+        if (hit.fresh.gate) return { ok: false, reason: "gate" };
+        if (hit.control.disabled) return { ok: false, reason: "disabled" };
+        const { element } = hit;
+        // A popup from an untrusted click is blocked: the worker opens it.
+        const anchor = anchorOf(element);
+        if (anchor && opensNewContext(anchor) && webURL(anchor)) return { ok: true, effect: "new_tab", url: anchor.href };
+        if (typeof element.scrollIntoView === "function") element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        const rect = element.getBoundingClientRect();
+        const x = rect.left + rect.width / 2;
+        const y = rect.top + rect.height / 2;
+        let top = typeof document.elementFromPoint === "function" ? document.elementFromPoint(x, y) : null;
+        for (let depth = 0; top && depth < 32; depth++) {
+          const root = shadowOf(top);
+          const inner = root && typeof root.elementFromPoint === "function" ? root.elementFromPoint(x, y) : null;
+          if (!inner || inner === top) break;
+          top = inner;
+        }
+        if (top && top !== element && !composedContains(element, top) && !composedContains(top, element)) {
+          let label: Element | null = null;
+          for (let node: Element | null = top; node && !label; node = composedParent(node)) if (node.localName === "label") label = node;
+          const labelled = label !== null && ((label as HTMLLabelElement).control === element ||
+            Array.from((element as HTMLInputElement).labels ?? []).includes(label as HTMLLabelElement));
+          if (!labelled) {
+            let by = "";
+            for (let node: Element | null = top; node && !by; node = composedParent(node)) {
+              const control = hit.fresh.all.get(node);
+              if (control) by = `${control.role} "${control.label}"`;
+            }
+            if (!by) {
+              let branch = top;
+              for (let parent = composedParent(branch); parent && !composedContains(parent, element); parent = composedParent(branch)) branch = parent;
+              const role = ariaRole(branch);
+              const name = clean(branch.getAttribute("aria-label") ?? "", 60);
+              const inside = Array.from(hit.fresh.all).filter(([node]) => composedContains(branch, node)).slice(0, 3)
+                .map(([, control]) => `${control.role} "${control.label}"`);
+              by = [branch.localName, role ? `role=${role}` : "", name ? `"${name}"` : "", inside.length ? `with ${inside.join(", ")}` : ""]
+                .filter(Boolean).join(" ");
+            }
+            return { ok: false, reason: "covered", by: cut(by, 200) };
+          }
+        }
+        const pointer = { clientX: x, clientY: y, button: 0, pointerId: 1, pointerType: "mouse", isPrimary: true };
+        element.dispatchEvent(event("pointerdown", { ...pointer, buttons: 1 }, "PointerEvent"));
+        element.dispatchEvent(event("mousedown", { clientX: x, clientY: y, button: 0, buttons: 1 }, "MouseEvent"));
+        focus(element);
+        element.dispatchEvent(event("pointerup", { ...pointer, buttons: 0 }, "PointerEvent"));
+        element.dispatchEvent(event("mouseup", { clientX: x, clientY: y, button: 0, buttons: 0 }, "MouseEvent"));
+        const click = proto(element, "click")?.value;
+        if (typeof click === "function") (click as (this: Element) => void).call(element);
+        else element.dispatchEvent(event("click", { clientX: x, clientY: y, button: 0, detail: 1 }, "MouseEvent"));
+        return { ok: true, effect: "clicked" };
+      }
+      case "type": {
+        if (typeof req.text !== "string" || (req.submit !== undefined && typeof req.submit !== "boolean")) return invalid;
+        if (typeof req.id === "string" && idShape.test(req.id)) {
+          // The password refusal comes first: no revision makes it typeable.
+          const observed = current.observed?.targets.get(req.id);
+          if (observed && (sensitiveField(observed) || Array.from(observed.querySelectorAll("input,textarea")).some(sensitiveField))) return { ok: false, reason: "password" };
+        }
+        const hit = resolve(req.id, req.revision);
+        if (hit === "invalid") return invalid;
+        if (!hit) return stale;
+        if (hit.control.disabled) return { ok: false, reason: "disabled" };
+        const { element } = hit;
+        const field = textInput(element) || editable(element) ? element
+          : hit.control.role === "textbox" || hit.control.role === "combobox"
+            ? Array.from(element.querySelectorAll("input,textarea,[contenteditable]")).find(node => textInput(node) || (!fieldTags.has(node.localName) && editable(node)))
+            : undefined;
+        if (!field) return { ok: false, reason: "not_text" };
+        if ((field as HTMLInputElement).readOnly === true) return { ok: false, reason: "disabled" };
+        const setter = fieldTags.has(field.localName) ? proto(field, "value")?.set : undefined;
+        const write = (value: string) => { if (setter) setter.call(field, value); else field.textContent = value; };
+        focus(field);
+        write("");
+        field.dispatchEvent(event("input", { inputType: "deleteContentBackward", cancelable: false }, "InputEvent"));
+        let value = "";
+        for (const character of Array.from(req.text)) {
+          const code = character.codePointAt(0) ?? 0;
+          field.dispatchEvent(event("keydown", { key: character }, "KeyboardEvent"));
+          field.dispatchEvent(event("keypress", { key: character, charCode: code }, "KeyboardEvent"));
+          value += character;
+          write(value);
+          field.dispatchEvent(event("input", { data: character, inputType: "insertText", cancelable: false }, "InputEvent"));
+          field.dispatchEvent(event("keyup", { key: character }, "KeyboardEvent"));
+        }
+        field.dispatchEvent(event("change", { cancelable: false }, "Event"));
+        if (req.submit === true) {
+          const enter = { key: "Enter", code: "Enter", keyCode: 13, which: 13 };
+          const down = field.dispatchEvent(event("keydown", enter, "KeyboardEvent"));
+          const press = field.dispatchEvent(event("keypress", { ...enter, charCode: 13 }, "KeyboardEvent"));
+          field.dispatchEvent(event("keyup", enter, "KeyboardEvent"));
+          const form = (field as HTMLInputElement).form;
+          if (down && press && form && typeof form.requestSubmit === "function") form.requestSubmit();
+        }
+        return { ok: true };
+      }
+      case "select": {
+        if (!index(req.option)) return invalid;
+        const hit = resolve(req.id, req.revision);
+        if (hit === "invalid") return invalid;
+        if (!hit) return stale;
+        if (hit.control.disabled) return { ok: false, reason: "disabled" };
+        if (hit.element.localName !== "select") return { ok: false, reason: "not_select" };
+        const select = hit.element as HTMLSelectElement;
+        const option = select.options[req.option];
+        if (req.option >= (hit.control.options?.length ?? 0) || !option) return { ok: false, reason: "option_range" };
+        if (option.disabled) return { ok: false, reason: "disabled" };
+        focus(select);
+        const setter = proto(select, "selectedIndex")?.set;
+        if (setter) setter.call(select, req.option); else select.selectedIndex = req.option;
+        select.dispatchEvent(event("input", { cancelable: false }, "Event"));
+        select.dispatchEvent(event("change", { cancelable: false }, "Event"));
+        return { ok: true, chosen: clean(option.label || option.text || "", 80) };
+      }
+      case "scroll": {
+        if (req.direction !== "down" && req.direction !== "up") return invalid;
+        const sign = req.direction === "down" ? 1 : -1;
+        const before = view.scrollY;
+        view.scrollBy(0, sign * (view.innerHeight || 600));
+        if (view.scrollY === before) {
+          // The document did not move: scroll the largest scrollable region.
+          let best: Element | undefined;
+          let area = 0;
+          for (const element of Array.from(document.querySelectorAll("*"))) {
+            if (element.scrollHeight <= element.clientHeight + 1 || element.clientHeight <= 0) continue;
+            if (!/auto|scroll/.test(view.getComputedStyle(element).overflowY)) continue;
+            const size = element.clientHeight * element.clientWidth;
+            if (size > area) { area = size; best = element; }
+          }
+          if (best && typeof best.scrollBy === "function") best.scrollBy(0, sign * best.clientHeight);
+        }
+        return { ok: true };
+      }
+      case "link": {
+        const hit = resolve(req.id, req.revision);
+        if (hit === "invalid") return invalid;
+        if (!hit) return stale;
+        if (hit.control.disabled) return { ok: false, reason: "disabled" };
+        const anchor = anchorOf(hit.element);
+        if (!anchor || !webURL(anchor)) return { ok: false, reason: "not_link" };
+        return { ok: true, url: anchor.href, new_tab: opensNewContext(anchor) };
+      }
+      case "pdf_begin": {
+        let url = where.href;
+        if (req.id !== undefined || req.revision !== undefined) {
+          const hit = resolve(req.id, req.revision);
+          if (hit === "invalid") return invalid;
+          if (!hit) return stale;
+          const anchor = anchorOf(hit.element);
+          if (!anchor || !webURL(anchor)) return { ok: false, reason: "not_link" };
+          url = anchor.href;
+        }
+        delete current.pdf;
+        const limit = 100 * MiB;
+        type Fetched = { kind: "error" } | { kind: "too_large" } |
+          { kind: "response"; status: number; ok: boolean; contentType: string; body: Uint8Array; pdf: boolean };
+        const once = async (cache: RequestCache): Promise<Fetched> => {
+          let response: Response;
+          try { response = await fetch(url, { credentials: "include", cache }); }
+          catch { return { kind: "error" }; }
+          try {
+            const contentType = ascii(response.headers.get("content-type") ?? "", 100);
+            const declared = Number(response.headers.get("content-length") ?? "");
+            if (Number.isFinite(declared) && declared > limit) {
+              await response.body?.cancel().catch(() => undefined);
+              return { kind: "too_large" };
+            }
+            const parts: Uint8Array[] = [];
+            let total = 0;
+            const reader = response.body?.getReader();
+            if (reader) for (;;) {
+              const next = await reader.read();
+              if (next.done) break;
+              total += next.value.byteLength;
+              if (total > limit) {
+                await reader.cancel().catch(() => undefined);
+                return { kind: "too_large" };
+              }
+              parts.push(next.value);
+            }
+            const body = new Uint8Array(total);
+            let offset = 0;
+            for (const part of parts) { body.set(part, offset); offset += part.byteLength; }
+            const pdf = body.length >= 5 && body[0] === 0x25 && body[1] === 0x50 && body[2] === 0x44 && body[3] === 0x46 && body[4] === 0x2d;
+            return { kind: "response", status: response.status, ok: response.ok, contentType, body, pdf };
+          } catch { return { kind: "error" }; }
+        };
+        return (async (): Promise<AgentPageResult> => {
+          const first = await once("force-cache");
+          if (first.kind === "too_large") return { ok: false, reason: "too_large" };
+          let result: Fetched = first;
+          if (first.kind === "error" || !first.ok || !first.pdf) {
+            const second = await once("default");
+            if (second.kind === "too_large") return { ok: false, reason: "too_large" };
+            if (second.kind === "response" && (second.pdf || !(first.kind === "response" && first.pdf))) result = second;
+          }
+          if (result.kind !== "response") return { ok: false, reason: "fetch_failed" };
+          const chunks: Uint8Array[] = [];
+          if (result.pdf) {
+            for (let offset = 0; offset < result.body.length; offset += MiB) chunks.push(result.body.subarray(offset, offset + MiB));
+            current.pdf = chunks;
+          }
+          return { ok: true, is_pdf: result.pdf, status: result.status, content_type: result.contentType, bytes: result.body.length, chunks: chunks.length };
+        })().catch(failure);
+      }
+      case "pdf_chunk": {
+        if (!index(req.index)) return invalid;
+        if (!current.pdf) return { ok: false, reason: "no_pdf" };
+        const chunk = current.pdf[req.index];
+        if (!chunk) return invalid;
+        let binary = "";
+        for (let offset = 0; offset < chunk.length; offset += 0x8000) binary += String.fromCharCode(...chunk.subarray(offset, offset + 0x8000));
+        return { ok: true, base64: btoa(binary) };
+      }
+      case "pdf_end":
+        delete current.pdf;
+        return { ok: true };
+      default:
+        return invalid;
+    }
+  } catch (error) {
+    return failure(error);
+  }
+}
