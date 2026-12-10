@@ -2005,3 +2005,29 @@ for (const knownAdapter of [false, true]) {
     expect(h.frames.filter(f => f.type === "provider_drive_epoch_start_request")).toHaveLength(1);
   });
 }
+
+test("a start answered 'effect lane is occupied' frees the drive slot, settles nothing, and retries the same tuple on the next pass", async () => {
+  const h = await harness();
+  const fire = async (ms: number) => {
+    await until(() => h.timers.some(timer => timer.ms === ms));
+    const index = h.timers.findIndex(timer => timer.ms === ms);
+    h.advance(ms);
+    h.timers.splice(index, 1)[0]!.fn();
+    await flush();
+  };
+  const drives = Reflect.get(h.bridge, "handoffDrives") as Map<string, unknown>;
+  await h.classify();
+  const frame = await h.request("provider_drive_epoch_start_request");
+  await h.reply(frame, "provider_drive_epoch_start_result", { ...epoch, outcome: "stale", detail: "effect lane is occupied" });
+  await until(() => !drives.has(jobID));
+  const job = h.backend.store.activeJobs.find(entry => entry.job_id === jobID) as ActiveJob & { agent_fallback_attempt?: string };
+  expect(job.agent_fallback_attempt).toBeUndefined();
+  expect(h.frames.filter(f => f.type === "provider_drive_epoch_result_request" || f.type === "provider_outcome")).toEqual([]);
+
+  const before = h.frames.length;
+  await fire(5_000);
+  await until(() => drives.has(jobID));
+  await fire(2_500);
+  const again = await h.request("provider_drive_epoch_start_request", before);
+  expect(again.payload).toMatchObject(epoch);
+});

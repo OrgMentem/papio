@@ -31994,3 +31994,53 @@ test("lane: the page a child tab settles on after sign-in reports under the pare
   expect(landed).toHaveLength(1);
   expect(landed[0]!.payload["binding_id"]).toBe(ids.bindingID);
 });
+
+// A daemon restart re-offers every queued job. An offer built while another
+// paper's attempt held its permit carried no drive tuple; the repeat does.
+const REOFFER_TUPLE = { drive_attempt_id: "attempt-reoffer", drive_ordinal: 0, drive_strategy: "generic", drive_revision: "rev-1" };
+
+test("a queued job from an offer without a drive tuple adopts the tuple of a repeated job_offer", async () => {
+  const h = makeHarness({ ...emptyStore(), authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 } });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+  // The first paper holds the drive slot, so the second queues.
+  await h.port.inbound(jobOffer("job_reoffer_holder", "https://resolver.example.edu/openurl?id=holder"));
+  const offer = (tuple: boolean) => {
+    const message = jobOffer("job_reoffer_queued", "https://resolver.example.edu/openurl?id=queued") as { msg_id: string; payload: Record<string, unknown> };
+    message.msg_id = `offer_${crypto.randomUUID().replace(/-/g, "")}`;
+    if (tuple) Object.assign(message.payload, REOFFER_TUPLE);
+    return message;
+  };
+  await h.port.inbound(offer(false));
+  expect(findByJob(h.backend.store, "job_reoffer_queued")?.tab_id).toBe(-1);
+  expect(findByJob(h.backend.store, "job_reoffer_queued")?.generic_drive_epoch).toBeUndefined();
+
+  await h.port.inbound(offer(true));
+  expect(findByJob(h.backend.store, "job_reoffer_queued")?.generic_drive_epoch).toMatchObject({
+    drive_attempt_id: "attempt-reoffer", ordinal: 0, strategy: "generic", revision: "rev-1",
+  });
+});
+
+test("a job from a candidate offer without a drive tuple adopts the tuple of a repeated candidate offer", async () => {
+  const ids = { jobID: "job_reoffer_candidate", candidateID: "cand_reoffer_candidate", claimID: "claim_reoffer_candidate", bindingID: "bind_reoffer_candidate" };
+  const h = makeHarness(undefined, { windows: true, idle: true });
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: CLAIM_SURFACE_FEATURES, resolver_origins: [EVIDENCED_ORIGIN], browser_holder_generation: 1 }));
+  // Held for the operator: the job waits with no tab.
+  await h.idle!.set("idle");
+  const offer = (tuple: boolean) => {
+    const message = claimSurfaceOffer(ids, [PROVIDER_HOST]) as { payload: Record<string, unknown> };
+    for (const field of Object.keys(REOFFER_TUPLE)) delete message.payload[field];
+    if (tuple) Object.assign(message.payload, REOFFER_TUPLE);
+    return message;
+  };
+  await h.port.inbound(offer(false));
+  await settle();
+  expect(findByJob(h.backend.store, ids.jobID)?.generic_drive_epoch).toBeUndefined();
+  await h.port.inbound(offer(true));
+  await settle();
+  expect(findByJob(h.backend.store, ids.jobID)?.generic_drive_epoch).toMatchObject({
+    drive_attempt_id: "attempt-reoffer", ordinal: 0, strategy: "generic", revision: "rev-1",
+  });
+});

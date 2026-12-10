@@ -236,3 +236,59 @@ test("lane: closing the child tab while it shows the sign-in page ends the wait 
   // a claim-bound surface reports owner_closed instead (background tests).
   expect(h.of("provider_outcome").filter(frame => frame.job_id === jobID)).toHaveLength(0);
 });
+
+// --- an occupied effect lane is a wait, not a failure ---------------------
+
+/** The daemon's answer while another paper's permit holds the one effect lane. */
+async function laneOccupied(h: Harness, after = 0): Promise<void> {
+  const frame = await h.request("provider_drive_epoch_start_request", after);
+  await h.reply(frame, "provider_drive_epoch_start_result", { ...epoch, outcome: "stale", detail: "effect lane is occupied" });
+}
+const LANE_RETRY_MS = 5_000;
+const latch = (h: Harness) => (h.job() as { agent_fallback_attempt?: string } | undefined)?.agent_fallback_attempt;
+
+test("lane: a start answered 'effect lane is occupied' frees the drive slot, settles nothing, and starts the same tuple on the next pass", async () => {
+  const h = await harness();
+  await h.classify();
+  await laneOccupied(h);
+  await until(() => !h.drives().has(jobID));
+  expect(latch(h)).toBeUndefined();
+  expect(h.of("agent_gate_v2")).toHaveLength(0);
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(0);
+  expect(h.of("provider_outcome")).toHaveLength(0);
+  expect(h.job()).toMatchObject({ status: "accepted", tab_id: tabID });
+
+  // The next pass takes the drive slot again and asks for the same tuple.
+  const before = h.frames.length;
+  await h.fire(LANE_RETRY_MS);
+  await until(() => h.drives().has(jobID));
+  await h.fire(2_500);
+  const again = await h.request("provider_drive_epoch_start_request", before);
+  expect(again.payload).toMatchObject(epoch);
+  await h.reply(again, "provider_drive_epoch_start_result", { ...epoch, outcome: "started" });
+  const first = await h.decision(1);
+  expect(observationOf(first).page.host).toBe(host);
+});
+
+test("lane: a lane that never frees ends the attempt as failed once the attempt deadline passes", async () => {
+  const h = await harness();
+  await h.classify();
+  await laneOccupied(h);
+  await until(() => !h.drives().has(jobID));
+  h.advance(10 * 60_000);
+  const before = h.frames.length;
+  await h.fire(LANE_RETRY_MS);
+  await h.fire(2_500);
+  await laneOccupied(h, before);
+  await until(() => h.of("provider_outcome").length === 1);
+  expect(h.of("provider_outcome")[0]!.payload["outcome"]).toBe("ui_changed");
+});
+
+test("lane: a start answered stale for a superseded tuple keeps today's handling", async () => {
+  const h = await harness();
+  await h.classify();
+  const frame = await h.request("provider_drive_epoch_start_request");
+  await h.reply(frame, "provider_drive_epoch_start_result", { ...epoch, outcome: "stale", detail: "drive epoch is stale" });
+  await until(() => h.of("provider_outcome").length === 1);
+  expect(h.timers.some(timer => timer.ms === LANE_RETRY_MS)).toBe(false);
+});

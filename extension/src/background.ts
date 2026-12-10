@@ -263,6 +263,14 @@ export const MIN_DAEMON_VERSION = "0.18.0";
 
 const AUTH_EVIDENCE_TTL_MS = 30 * 60_000;
 const QUEUED_HANDOFF_RELEASE_MS = 45_000;
+/** The daemon answers a drive-epoch start `stale` with this detail while
+ * another permit holds the one effect lane or has not settled it. The
+ * attempt waits for the lane; it has not failed. */
+const EFFECT_LANE_OCCUPIED = "effect lane is occupied";
+/** A tuple whose start met an occupied lane is asked again after this. */
+const AGENT_LANE_RETRY_MS = 5_000;
+/** How long one tuple may keep waiting for the lane: the attempt deadline. */
+const AGENT_LANE_WAIT_MS = 10 * 60_000;
 /** At most one papio-created handoff tab may drive an effect at once during
  * stabilization. Descriptor/offer counts remain independent of this cap. */
 const HANDOFF_DRIVE_LIMIT = 1;
@@ -1651,6 +1659,9 @@ interface AgentJobState {
   agent_fallback_detail?: string;
   /** Wait for a page-triggered download across a worker restart, never click. */
   agent_fallback_pending_until?: number;
+  /** The tuple whose start met an occupied effect lane, and until when it
+   * may keep waiting for the lane (AGENT_LANE_WAIT_MS from the first). */
+  agent_lane_wait?: { key: string; until: number };
 }
 
 /** A started generic epoch's terminal result that has not been sent yet. */
@@ -21243,6 +21254,8 @@ export class Bridge {
     let effectToken: string | undefined;
     let leaseOwner: string | undefined;
     let started = false;
+    // The daemon's lane is busy with another permit: wait, do not settle.
+    let laneWait = false;
     let exitDetail = "Article agent fallback stopped because its page or authority became stale.";
     // A handed-over generic result keeps its evidence in the one detail the
     // daemon receives for this tuple and in the provider outcome.
@@ -21529,7 +21542,11 @@ export class Bridge {
         start.payload?.["ordinal"] === epoch.ordinal && start.payload?.["strategy"] === "generic" &&
         start.payload?.["revision"] === epoch.revision;
       if (!authorized()) return;
-      if (!started) { if (start.kind !== "response") exitDetail = unavailableDetail; return; }
+      if (!started) {
+        if (start.kind !== "response") exitDetail = unavailableDetail;
+        else laneWait = this.mayWaitForEffectLane(jobID, key, start.payload);
+        return;
+      }
       if (!(await awaitPageReady())) return;
       let identityReobserved = false;
       let refusalRechecked = false;
@@ -21796,7 +21813,7 @@ export class Bridge {
       // Exact browser IDs are the only success signal. Never mark a job ready,
       // infer completion from a click, or settle a still-pending download.
       try {
-        if (!downloaded()) {
+        if (!downloaded() && !laneWait) {
           if (track !== undefined && this.downloads.get(jobID) === track) this.downloads.delete(jobID);
           if (started) await this.sendGenericEpochResult(jobID, epoch, "unknown", reportDetail());
           else if (held !== undefined) await this.sendGenericEpochResult(jobID, epoch, held.outcome, reportDetail());
@@ -21818,7 +21835,8 @@ export class Bridge {
         }
       }
       const current = sameEpoch();
-      if (!downloaded() && current !== undefined && this.handoffDrives.get(jobID) === drive &&
+      if (laneWait) await this.waitForEffectLane(jobID, key, drive);
+      else if (!downloaded() && current !== undefined && this.handoffDrives.get(jobID) === drive &&
         (current.status === "accepted" || current.status === "awaiting_download" || current.status === "auth_pending")) {
         if (providerRefused && entryURL !== undefined) await this.reportProviderBlock(current, new URL(entryURL).hostname, entryURL);
         else await this.emitGenericUnknown(jobID, reportDetail(), epoch);
@@ -21851,6 +21869,8 @@ export class Bridge {
     // Another path took the job's download while this attempt waited for
     // the effect slot; that path owns the job.
     let yielded = false;
+    // The daemon's lane is busy with another permit: wait, do not settle.
+    let laneWait = false;
     let track = undefined as DownloadTrack | undefined;
     let bound = { tabID: job.tab_id, url: undefined as URL | undefined };
     let stop = undefined as AgentV2Stop | undefined;
@@ -22393,6 +22413,9 @@ export class Bridge {
       if (!authorized()) return;
       if (!started) {
         if (start.kind !== "response") stopAt("backend_unavailable");
+        // An occupied lane settles nothing: no gate, no epoch result and no
+        // provider outcome; the same tuple is asked again on a later pass.
+        else if (this.mayWaitForEffectLane(jobID, key, start.payload)) yielded = laneWait = true;
         return;
       }
       if (!(await awaitPageReady())) return;
@@ -22563,6 +22586,59 @@ export class Bridge {
       // stays.
       if (followed === false && this.handoffDrives.get(jobID) === drive)
         await this.within(this.parkHandoffForManual(jobID), AGENT_V2_CALL_MS, undefined);
+      if (laneWait) await this.waitForEffectLane(jobID, key, drive);
+    }
+  }
+
+  /** Whether this tuple's start answer means "wait for the effect lane": the
+   * daemon answered `stale` because another permit holds the one lane or has
+   * not settled it, and this tuple has not yet waited AGENT_LANE_WAIT_MS for
+   * it. Any other `stale` (a superseded tuple), or a lane that never frees,
+   * keeps the failed-attempt handling. */
+  private mayWaitForEffectLane(jobID: string, key: string, payload: Record<string, unknown> | undefined): boolean {
+    if (payload?.["outcome"] !== "stale" || payload["detail"] !== EFFECT_LANE_OCCUPIED) return false;
+    const wait = (findByJob(this.store, jobID) as (ActiveJob & AgentJobState) | undefined)?.agent_lane_wait;
+    return wait === undefined || wait.key !== key || this.deps.now() < wait.until;
+  }
+
+  /** The agent attempt for tuple `key` met an occupied effect lane. As a
+   * generic candidate does (retainGenericCandidate), it keeps its tuple and
+   * gives the lane back: the attempt latch is cleared, the drive slot goes
+   * to the next queued paper, and after AGENT_LANE_RETRY_MS the job queues
+   * for a drive again, which classifies its page and asks for the same
+   * tuple. The provider drain lease and the effect slot were released by the
+   * attempt itself. */
+  private async waitForEffectLane(jobID: string, key: string, drive: unknown): Promise<void> {
+    const job = findByJob(this.store, jobID) as (ActiveJob & AgentJobState) | undefined;
+    if (job?.generic_drive_epoch === undefined || this.genericEpochKey(jobID, job.generic_drive_epoch) !== key) return;
+    const until = job.agent_lane_wait?.key === key ? job.agent_lane_wait.until : this.deps.now() + AGENT_LANE_WAIT_MS;
+    await this.update((s) => ({
+      ...s,
+      activeJobs: s.activeJobs.map((current) => {
+        if (current.job_id !== jobID) return current;
+        const next: ActiveJob & AgentJobState = { ...current, agent_lane_wait: { key, until } };
+        if (next.agent_fallback_attempt === key) delete next.agent_fallback_attempt;
+        return next;
+      }),
+    }));
+    if (this.handoffDrives.get(jobID) === drive) this.releaseHandoffDrive(jobID);
+    this.deps.setTimeout(() => {
+      void this.retryAfterEffectLane(jobID, key);
+    }, AGENT_LANE_RETRY_MS);
+    await this.drainHandoffDriveQueue();
+  }
+
+  private async retryAfterEffectLane(jobID: string, key: string): Promise<void> {
+    try {
+      await this.ready;
+      const job = findByJob(this.store, jobID);
+      if (job === undefined || job.tab_id < 0 || job.generic_drive_epoch === undefined ||
+        this.genericEpochKey(jobID, job.generic_drive_epoch) !== key ||
+        (job.status !== "accepted" && job.status !== "awaiting_download")) return;
+      this.enqueueHandoffDrive({ jobID, purpose: "handoff", focusExisting: false });
+      await this.drainHandoffDriveQueue();
+    } catch (error) {
+      console.error("papio: effect-lane retry failed", error);
     }
   }
 
