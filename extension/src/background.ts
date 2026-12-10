@@ -442,6 +442,11 @@ const KEEPALIVE_ALARM_DEDUPE_MS = KEEPALIVE_ALARM_MINUTES * 60_000 - 5_000;
  * Well inside the daemon's action expiry (1800 s by default), so a person who
  * takes long on one page keeps the institution's entry. */
 const SIGN_IN_WALL_RENEWAL_MS = 5 * 60_000;
+/** A waiting tab that commits a page which is not a sign-in page and then
+ * commits nothing more for this long has settled there, even before its load
+ * completes (a slow refusal page). Shorter than any wait a person notices,
+ * longer than the hops of a redirect relay. */
+const SIGN_IN_SETTLE_MS = 3_000;
 /** Bound a foreground runtime request without retaining it past the worker's
  * lifetime. Native frames themselves are bounded by the protocol parser. */
 const TRIAGE_REQUEST_TIMEOUT_MS = 15_000;
@@ -1629,8 +1634,12 @@ interface DownloadTrack {
    * The hook re-arms the track. */
   agentV2?: (event: AgentV2DownloadEvent) => void;
   /** v2: the document a dispatched action came from. Chrome may omit a
-   * download's tabId, so its referrer and start time bind it here. */
-  agentSource?: { url: string; tabID: number; dispatchedAt: number };
+   * download's tabId, so its referrer and start time bind it here. The
+   * referrer must be the document address, or its bare origin only when no
+   * tab outside the job showed that origin at dispatch (`originOnly`).
+   * `navigation` is the address an `open`/`goto` loaded, which a direct
+   * attachment reports as its download URL. */
+  agentSource?: { url: string; tabID: number; dispatchedAt: number; originOnly: boolean; navigation?: string };
   /** v2 save_pdf: while set, only the save's own download (bound by its
    * exact URL and returned id) joins the job; nothing inferred does. */
   agentSave?: { url: string; id?: number };
@@ -3174,6 +3183,11 @@ export class Bridge {
   private offscreenTail: Promise<void> = Promise.resolve();
   /** A saved PDF's download id -> the release of its offscreen blob. */
   private readonly agentPDFSaves = new Map<number, () => Promise<void>>();
+  /** save_pdf downloads whose `downloads.download` has not returned yet, and
+   * the terminal events Chrome sent for ids nobody knew yet (with whether the
+   * receipt path already owned the id then). */
+  private agentSavesStarting = 0;
+  private readonly agentSaveEarlyTerminals = new Map<number, { state: "complete" | "interrupted"; owned: boolean }>();
   private readonly agentNavigations = new Map<string, AgentNavigation>();
   /** Fresh on every worker life. Persisted numeric download IDs never regain
    * authority through the surface lifecycle's heuristic browser continuity. */
@@ -3216,6 +3230,11 @@ export class Bridge {
   private readonly wallRenewalOrdinals = new Map<string, number>();
   /** When a job without a sign-in record last renewed its wall report. */
   private readonly wallRenewedAt = new Map<string, number>();
+  /** The lease deadline the daemon set at a job's last applied report, for a
+   * job without a sign-in record (the record keeps it otherwise). */
+  private readonly wallLeases = new Map<string, { until: number; seenAt: number }>();
+  /** The pending settle check of a waiting tab's last commit (onSignInCommit). */
+  private readonly signInSettles = new Map<number, object>();
   /** Sign-in re-issues deferred because signed adapter control withheld their
    * job; onControlChanged replays them (the fence is re-checked then). */
   private readonly signInReissuesHeldForControl = new Map<
@@ -5236,9 +5255,12 @@ export class Bridge {
     await this.yieldDriveForSignIn(jobID);
   }
 
-  /** Whether the page in `tabID` shows a visible credential field, read by the
-   * article agent's page function. Unreadable reads as no. */
-  private async pageShowsCredentialField(tabID: number): Promise<boolean> {
+  /** Whether the page in `tabID` asks for credentials, read by the article
+   * agent's page function: a visible password field; on a login-like path, a
+   * username or email field in a sign-in form (a username-first sign-in);
+   * anywhere, a page whose only form is such a field and a submit. Search,
+   * newsletter and alert forms do not count. Unreadable reads as no. */
+  private async pageShowsCredentialField(tabID: number, loginPath: boolean): Promise<boolean> {
     try {
       const results = await this.within(this.deps.scripting.executeScript({
         target: { tabId: tabID },
@@ -5246,7 +5268,8 @@ export class Bridge {
         args: [{ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES }],
       }), AGENT_V2_CALL_MS, []);
       const page = results[0]?.result as AgentPageResult | undefined;
-      return page?.ok === true && "has_password" in page && page.has_password;
+      return page?.ok === true && "has_password" in page &&
+        (page.has_password || page.username_only_form || (loginPath && page.has_username));
     } catch {
       return false;
     }
@@ -9515,6 +9538,13 @@ export class Bridge {
     );
   }
 
+  /** The tab whose ledger binding carries `jobID`'s claim reports: its own
+   * surface, or the parent a child landing replaced (`claim_tab_id`). */
+  private claimSurfaceTab(jobID: string, tabID: number): number {
+    const job = findByJob(this.store, jobID);
+    return job !== undefined && job.tab_id === tabID && job.claim_tab_id !== undefined ? job.claim_tab_id : tabID;
+  }
+
   /** Whether `eventKind` was already latched for `jobID`'s CURRENT gate
    * occurrence. Shares observationSuppressionKey with emitClaimObservation
    * so the login_started gate below can never disagree with the latch it
@@ -9524,7 +9554,7 @@ export class Bridge {
     tabID: number,
     eventKind: ClaimObservationPayload["event_kind"],
   ): boolean {
-    const bindingID = this.surfaces.tabLedgerCache?.[String(tabID)]?.binding_id;
+    const bindingID = this.surfaces.tabLedgerCache?.[String(this.claimSurfaceTab(jobID, tabID))]?.binding_id;
     if (bindingID === undefined) return false;
     const key = this.observationSuppressionKey(jobID, bindingID, eventKind);
     return key !== undefined && this.claimObservationLatch.has(key);
@@ -9547,12 +9577,15 @@ export class Bridge {
   }
 
   /** Spec section 7, item 4: while a job still shows a real sign-in page, its
-   * binding renews the wall report every SIGN_IN_WALL_RENEWAL_MS, from the
-   * keep-alive alarm so that a worker restart does not stop it. Each report
-   * carries the binding that holds the entry, the current occurrence and a
-   * higher ordinal, and extends the entry and the claim by one action expiry.
-   * A page that left sign-in, or a tab that is gone, renews nothing: the claim
-   * then lapses at its own deadline. */
+   * binding renews the wall report, from the keep-alive alarm so that a worker
+   * restart does not stop it. Each report carries the binding that holds the
+   * entry, the claim's current occurrence (as the daemon last acknowledged
+   * it, persisted) and the next ordinal for it, and extends the entry and the
+   * claim by one action expiry. A report is due a third of the way to the
+   * lease deadline the daemon last acknowledged, and never later than
+   * SIGN_IN_WALL_RENEWAL_MS after the last one. A page that left sign-in, or
+   * a tab that is gone, renews nothing: the claim then lapses at its own
+   * deadline. */
   private async renewSignInWalls(): Promise<void> {
     const generation = this.lastKnownBrowserHolderGeneration;
     if (generation === undefined) return;
@@ -9560,16 +9593,21 @@ export class Bridge {
     const ledger = await this.surfaces.snapshotTabLedger();
     for (const job of [...this.store.activeJobs]) {
       if (job.status !== "auth_pending" || job.tab_id < 0) continue;
-      const surface = ledger[String(job.tab_id)];
+      const surface = ledger[String(job.claim_tab_id ?? job.tab_id)];
       const grant = this.claimGrants.get(job.job_id);
-      const claim = grant !== undefined
-        ? { authentication_claim_id: grant.authenticationClaimID, gate_occurrence_id: grant.gateOccurrenceID }
-        : surface?.claim;
-      if (surface?.binding_id === undefined || claim === undefined) continue;
       const record = records[job.job_id];
+      const claimID = grant?.authenticationClaimID ?? surface?.claim?.authentication_claim_id;
+      const occurrence = grant?.gateOccurrenceID ?? record?.renewal_occurrence ?? surface?.claim?.gate_occurrence_id;
+      if (surface?.binding_id === undefined || claimID === undefined || occurrence === undefined) continue;
       const now = this.deps.now();
       const since = record?.renewed_at ?? this.wallRenewedAt.get(job.job_id) ?? job.auth_started_ms;
-      if (since !== undefined && now - since < SIGN_IN_WALL_RENEWAL_MS) continue;
+      const lease = record?.lease_until !== undefined && record.lease_seen_at !== undefined
+        ? { until: record.lease_until, seenAt: record.lease_seen_at } : this.wallLeases.get(job.job_id);
+      const due = Math.min(
+        (since ?? now) + SIGN_IN_WALL_RENEWAL_MS,
+        lease !== undefined && lease.until > lease.seenAt ? lease.seenAt + (lease.until - lease.seenAt) / 3 : Number.POSITIVE_INFINITY,
+      );
+      if (since !== undefined && now < due) continue;
       const pageTab = this.signInPageTabs.get(job.job_id) ?? job.tab_id;
       let url: string | undefined;
       try {
@@ -9577,11 +9615,10 @@ export class Bridge {
       } catch {
         continue;
       }
-      if (url === undefined || !(isAuthenticationURL(url) || (isSignInPathURL(url) && (await this.pageShowsCredentialField(pageTab)))))
+      if (url === undefined || !(isAuthenticationURL(url) || (!isNonLandingURL(url) && (await this.pageShowsCredentialField(pageTab, isSignInPathURL(url))))))
         continue;
       // The wait may have ended while the page was read.
       if (findByJob(this.store, job.job_id)?.status !== "auth_pending") continue;
-      const occurrence = claim.gate_occurrence_id;
       let ordinal = Math.max(grant?.nextOrdinal ?? 0, this.wallRenewalOrdinals.get(occurrence) ?? 0);
       for (const entry of this.claimObservationOutboxEntries.values())
         if (entry.gate_occurrence_id === occurrence && entry.event_ordinal >= ordinal) ordinal = entry.event_ordinal + 1;
@@ -9591,7 +9628,7 @@ export class Bridge {
       const entry: ClaimObservationOutboxEntry = {
         observation_id: this.deps.randomUUID(),
         job_id: job.job_id,
-        authentication_claim_id: claim.authentication_claim_id,
+        authentication_claim_id: claimID,
         binding_id: surface.binding_id,
         browser_holder_generation: generation,
         gate_occurrence_id: occurrence,
@@ -9620,6 +9657,9 @@ export class Bridge {
     latch = false,
   ): Promise<void> {
     if (!this.claimGrants.has(jobID)) return;
+    // A job that now drives a child landing still reports under the binding
+    // of the surface that holds its claim.
+    tabID = this.claimSurfaceTab(jobID, tabID);
     if (latch) {
       const bindingID = this.surfaces.tabLedgerCache?.[String(tabID)]?.binding_id;
       if (bindingID === undefined) return;
@@ -9746,6 +9786,20 @@ export class Bridge {
           if (grant.authenticationClaimID === entry.authentication_claim_id)
             grant.gateOccurrenceID = occurrence;
         }
+      }
+      // What a renewal after a worker restart must report under: the claim's
+      // current occurrence with its next ordinal, and the lease deadline the
+      // daemon just set. Kept in the sign-in record, which outlives the
+      // worker; the grant above does not.
+      if (ack.outcome === "applied" || ack.outcome === "duplicate") {
+        const occurrence = typeof ack.gate_occurrence_id === "string" ? ack.gate_occurrence_id : entry.gate_occurrence_id;
+        const nextOrdinal = Math.max(this.wallRenewalOrdinals.get(occurrence) ?? 0,
+          occurrence === entry.gate_occurrence_id ? entry.event_ordinal + 1 : 0);
+        this.wallRenewalOrdinals.set(occurrence, nextOrdinal);
+        const leaseUntil = typeof ack.lease_until === "string" ? Date.parse(ack.lease_until) : Number.NaN;
+        const lease = Number.isFinite(leaseUntil) ? { until: leaseUntil, seenAt: this.deps.now() } : undefined;
+        if (lease !== undefined) this.wallLeases.set(jobID, lease);
+        this.signInEvent(this.signIn.noteClaimAck(jobID, occurrence, nextOrdinal, lease));
       }
       if (ack.outcome === "error") continue;
       if (ack.outcome === "rejected") {
@@ -14600,6 +14654,7 @@ export class Bridge {
     this.signInPageTabs.delete(jobID);
     this.signInReturnLandings.delete(jobID);
     this.wallRenewedAt.delete(jobID);
+    this.wallLeases.delete(jobID);
     this.handoffOutcomeSent.delete(`${jobID}:stale_sso`);
     this.handoffOutcomeSent.delete(`${jobID}:auth_error`);
     this.handoffOutcomeSent.delete(`${jobID}:ui_changed`);
@@ -18590,6 +18645,12 @@ export class Bridge {
     await this.ready;
     const job = findByTab(this.store, tabID);
     if (!job) {
+      // A child tab that shows a job's sign-in page settles like the job's
+      // own tab: a loaded page with no credential field ends the wait there.
+      if (change.status === "complete" && this.jobWaitingInPageTab(tabID) !== undefined) {
+        await this.settleSignInPage(tabID);
+        return;
+      }
       if (tab.openerTabId !== undefined && this.store.activeJobs.some(owner => owner.tab_id === tab.openerTabId && this.agentLoops.has(owner.job_id))) return;
       if (change.status === "complete") {
         const origin = this.institutionalLandingOrigin(change.url ?? tab.url);
@@ -18710,11 +18771,13 @@ export class Bridge {
       );
     }
     // A page whose path only spells a login word (`/login`, `/auth/...`) on a
-    // host that is no identity provider is a sign-in only when it shows a
-    // credential field. Otherwise it is a provider page, such as a refusal or
-    // an organisation chooser, and classification (the article agent) reads it.
+    // host that is no identity provider is a sign-in only when it asks for
+    // credentials; so is any page a waiting job lands on. Otherwise it is a
+    // provider page, such as a refusal or an organisation chooser, and
+    // classification (the article agent) reads it.
     const credentialSignIn =
-      change.status === "complete" && isSignInPathURL(url) && (await this.pageShowsCredentialField(tabID));
+      change.status === "complete" && !isNonLandingURL(url) && (isSignInPathURL(url) || job.status === "auth_pending") &&
+      (await this.pageShowsCredentialField(tabID, isSignInPathURL(url)));
     const successfulLanding =
       change.status === "complete" && !isNonLandingURL(url) && !credentialSignIn;
     // Navigation-error precedence (dev/adr/0028-surface-lifecycle-ownership.md
@@ -18853,8 +18916,10 @@ export class Bridge {
       // still the resolver's provider result. Give it the same bounded
       // no-adapter evidence window instead of leaving a permanent spinner.
       if (successfulLanding) {
-        // A return the commit already ended has nothing left to finalize off
-        // the provider: the landing is classified like any other.
+        // A waiting tab that settled here (loaded, no credential field) is
+        // back from sign-in, whatever this page turns out to be; a return the
+        // settle already ended has nothing left to finalize off the provider.
+        if (findByJob(this.store, job.job_id)?.status === "auth_pending") await this.endSignInWait(job.job_id, tabID);
         this.signInReturnLandings.delete(job.job_id);
         await this.maybeClassify(job.job_id, host);
         return;
@@ -18906,8 +18971,15 @@ export class Bridge {
     // owns the return (classify is idempotent and bails on
     // download_initiated), or a redrive was blocked and its retry is already
     // scheduled.
+    // A URL change that has not loaded yet settles on the commit rule: a
+    // soft-navigation landing may never send a load event.
+    if (job.status === "auth_pending" && !successfulLanding && change.url !== undefined) await this.onSignInCommit(tabID, url);
     if (
-      (job.status === "auth_pending" || this.signInReturnLandings.get(job.job_id) === tabID) &&
+      // A waiting tab finishes its return only on a settled page: a relay
+      // hop or a credential form keeps the wait. An adapter that just read
+      // this page and found no sign-in on it is that evidence too.
+      ((job.status === "auth_pending" && (successfulLanding || currentFederatedClassification)) ||
+        this.signInReturnLandings.get(job.job_id) === tabID) &&
       (await this.finalizeAuthReturn(
         job.job_id,
         tabID,
@@ -18991,19 +19063,47 @@ export class Bridge {
     }, CLASSIFY_RETRY_MS);
   }
 
-  /** A top-frame commit in `tabID`. A tab that waits at sign-in stands on a
-   * sign-in page (only such a page starts the wait), so the first commit to a
-   * page that is not an identity-provider page ends the local wait at once,
-   * whatever that page turns out to be (an article or a refusal): return
-   * timing is not proof of access, which classification decides afterwards.
-   * A second identity-provider hop keeps the wait. The status is durable, so
-   * this holds after a worker restart too. */
+  /** A top-frame commit in `tabID`. A waiting tab ends its sign-in wait only
+   * once it has SETTLED on a page that is not a sign-in page: the load
+   * completes (onTabUpdated), or no further top-frame commit follows for
+   * SIGN_IN_SETTLE_MS, and the page shows no credential field. A redirect
+   * relay therefore never sends `auth_returned` while the person still signs
+   * in, a second identity-provider hop or a credential form keeps the wait,
+   * and a refusal page still ends it as soon as it loads. */
   private async onSignInCommit(tabID: number, url: string | undefined): Promise<void> {
-    if (url === undefined || isNonLandingURL(url)) return;
+    if (url === undefined) return;
     await this.ready;
     const job = findByTab(this.store, tabID) ?? this.jobWaitingInPageTab(tabID);
     if (job === undefined || job.status !== "auth_pending") return;
-    await this.endSignInWait(job.job_id, tabID);
+    // Each commit replaces the pending check: an identity-provider hop drops
+    // it, any other page starts a fresh one.
+    const marker = {};
+    this.signInSettles.set(tabID, marker);
+    if (isNonLandingURL(url)) return;
+    this.deps.setTimeout(() => {
+      const settling = this.settleSignInPage(tabID, marker);
+      this.signInEvent(settling);
+      return settling;
+    }, SIGN_IN_SETTLE_MS);
+  }
+
+  /** The waiting page in `tabID` has settled (its load completed, or no
+   * commit followed within SIGN_IN_SETTLE_MS for `marker`). End the wait
+   * unless the page is a sign-in page, then replay the landing so the page
+   * the person came back to is classified there. */
+  private async settleSignInPage(tabID: number, marker?: object): Promise<void> {
+    if (marker !== undefined && this.signInSettles.get(tabID) !== marker) return;
+    this.signInSettles.delete(tabID);
+    await this.ready;
+    const job = findByTab(this.store, tabID) ?? this.jobWaitingInPageTab(tabID);
+    if (job === undefined || job.status !== "auth_pending") return;
+    const tab = await this.within(this.deps.tabs.get(tabID), AGENT_V2_CALL_MS, undefined);
+    if (tab?.url === undefined || isNonLandingURL(tab.url)) return;
+    if (await this.pageShowsCredentialField(tabID, isSignInPathURL(tab.url))) return;
+    if (!(await this.endSignInWait(job.job_id, tabID))) return;
+    // Replay the landing so it is classified here: a page that has not
+    // loaded is replayed as the URL change it is.
+    await this.onTabUpdated(tabID, tab.status === "complete" ? { status: "complete" } : { url: tab.url }, tab);
   }
 
   /** The job whose sign-in page stands in `tabID` when that is not the job's
@@ -19014,15 +19114,40 @@ export class Bridge {
     return undefined;
   }
 
-  /** End the local sign-in wait of a job whose page in `tabID` left the
-   * identity provider: the job leaves `auth_pending`, `auth_returned` carries
-   * the elapsed time, the drive slot comes back (or queues), and the sign-in
-   * record and its renewal stop. False when this is not that wait any more. */
+  /** The person closed the child tab that showed `job`'s sign-in page. The
+   * wait ends and the claim is released as for any closed sign-in tab:
+   * `owner_closed` under the binding of the job's own surface (or nothing
+   * for a legacy surface, ADR-0028 section 6), the `closed` marker holds the
+   * next offer back until the person opens it by name, and the browser
+   * forgets the paper. */
+  private async abandonChildSignIn(job: ActiveJob): Promise<void> {
+    const jobID = job.job_id;
+    this.signInPageTabs.delete(jobID);
+    const ledger = await this.surfaces.snapshotTabLedger();
+    const surface = ledger[String(job.claim_tab_id ?? job.tab_id)];
+    const grant = this.claimGrants.get(jobID);
+    if (surface?.binding_id !== undefined && grant !== undefined)
+      await this.enqueueClaimObservation(jobID, surface.binding_id, "owner_closed");
+    else if (surface?.binding_id !== undefined && surface.claim !== undefined)
+      await this.enqueueRestartRecoveredObservation({ job_id: jobID, ...surface.claim, binding_id: surface.binding_id }, "owner_closed");
+    await this.signIn.tabRemoved(job.tab_id, false);
+    await this.removeJobWithOffer(jobID);
+  }
+
+  /** End the local sign-in wait of a job whose page in `tabID` settled off
+   * the identity provider: the job leaves `auth_pending`, `auth_returned`
+   * carries the elapsed time, the drive slot comes back (or queues), and the
+   * sign-in record and its renewal stop. A wait that ends in a child tab makes
+   * the child the job's landing, where classification and the article agent
+   * continue; the parent keeps the claim binding (`claim_tab_id`). False when
+   * this is not that wait any more. */
   private async endSignInWait(jobID: string, tabID: number): Promise<boolean> {
     const job = findByJob(this.store, jobID);
     if (!job || job.status !== "auth_pending") return false;
-    if (job.tab_id !== tabID && this.signInPageTabs.get(jobID) !== tabID) return false;
+    const childLanding = job.tab_id !== tabID;
+    if (childLanding && this.signInPageTabs.get(jobID) !== tabID) return false;
     this.classifyRetries.delete(jobID);
+    this.signInSettles.delete(tabID);
     const started = job.auth_started_ms ?? this.deps.now();
     const elapsed = Math.max(0, this.deps.now() - started);
     this.deliverySessionEvidence.set(jobID, "fresh_auth");
@@ -19032,6 +19157,7 @@ export class Bridge {
         patchJob(s, jobID, {
           status: "awaiting_download",
           parked_with_tab: false,
+          ...(childLanding ? { tab_id: tabID, claim_tab_id: job.claim_tab_id ?? job.tab_id } : {}),
         }),
       );
     } catch (error) {
@@ -19042,7 +19168,7 @@ export class Bridge {
     // A close during persistence wins over the stale provider landing.
     if (!this.authReturnsInFlight.delete(tabID)) return false;
     this.send("auth_returned", { elapsed_ms: elapsed }, jobID);
-    this.signInReturnLandings.set(jobID, job.tab_id);
+    this.signInReturnLandings.set(jobID, tabID);
     this.signInPageTabs.delete(jobID);
     // A sign-in that outlived the drive timeout comes back to a paper whose
     // drive was released and parked. The returned surface is papio's to drive
@@ -21693,6 +21819,11 @@ export class Bridge {
     let operatorNavigated = false;
     let backRequested = false;
     let openedChild = undefined as number | undefined;
+    // A tab is the attempt's child only when an agent action that can open
+    // one (click, open) is pending, the tab did not exist before that action,
+    // and it appears inside the action's window. A tab the person opened from
+    // the same page, earlier or with no action pending, is theirs.
+    let adoptWindow = undefined as { until: number; known: ReadonlySet<number> } | undefined;
     let pageTimedOut = false;
     // One line per step, oldest dropped first. An action's outcome shows only
     // at the next observation, so its key, the revision it acted on and the
@@ -21755,10 +21886,16 @@ export class Bridge {
       tabID: bound.tabID,
       committed: (details) => {
         const qualifiers = details.transitionQualifiers ?? [];
-        if (AGENT_V2_OPERATOR_TRANSITIONS[details.transitionType ?? ""] === true || qualifiers.includes("from_address_bar") ||
-          (qualifiers.includes("forward_back") && !backRequested)) operatorNavigated = true;
+        // A history traversal keeps the entry's original transition type
+        // (a Back to a typed address reads "typed"), so the agent's own Back
+        // is told apart by the request, not by that type.
+        if (qualifiers.includes("forward_back") ? !backRequested
+          : AGENT_V2_OPERATOR_TRANSITIONS[details.transitionType ?? ""] === true || qualifiers.includes("from_address_bar"))
+          operatorNavigated = true;
       },
-      opened: (tabID) => { openedChild ??= tabID; },
+      opened: (tabID) => {
+        if (adoptWindow !== undefined && this.deps.now() <= adoptWindow.until && !adoptWindow.known.has(tabID)) openedChild ??= tabID;
+      },
     };
     // The same readiness wait as v1: the loaded document, then the settle
     // interval after its load event. A page that never finishes is observed
@@ -21904,15 +22041,37 @@ export class Bridge {
       await setPendingUntil(undefined);
       return receipt() || authorized();
     };
+    // The tabs open now, for the child rule and the origin-only referrer
+    // rule. Undefined where the browser cannot list them; both rules then
+    // take the strict reading.
+    const openTabs = (): Promise<TabInfo[] | undefined> => this.deps.tabs.query === undefined ? Promise.resolve(undefined)
+      : this.within(this.deps.tabs.query({}), AGENT_V2_CALL_MS, undefined);
+    const openActionWindow = (tabs: TabInfo[] | undefined): void => {
+      adoptWindow = tabs === undefined ? undefined
+        : { until: this.deps.now() + AGENT_V2_NAVIGATION_MS, known: new Set(tabs.flatMap(tab => tab.id === undefined ? [] : [tab.id])) };
+    };
+    // A bare-origin referrer names the action only while no tab outside the
+    // job shows that origin: otherwise a download the person starts there
+    // would read the same.
+    const originExclusive = (tabs: TabInfo[] | undefined): boolean => {
+      const origin = bound.url?.origin;
+      return tabs !== undefined && origin !== undefined && !tabs.some(tab => {
+        if (tab.id === bound.tabID || tab.id === job.tab_id || tab.url === undefined) return false;
+        try { return new URL(tab.url).origin === origin; } catch { return false; }
+      });
+    };
     // Wait until the tab leaves the bound document; boundDocument then waits
     // for the redirect chain to settle and binds where it ends.
     const awaitDeparture = async (): Promise<boolean> => {
       const from = bound.url?.href;
       const until = Math.min(deadline, this.deps.now() + AGENT_V2_NAVIGATION_MS);
       for (;;) {
+        // A navigation that became a download commits no page.
+        if (receipt()) return true;
         if (!authorized()) return false;
         if (operatorNavigated) return stopAt("authority_lost");
         const tab = await liveTab();
+        if (receipt()) return true;
         if (tab === undefined || tab.status === "loading" || tab.url !== from || openedChild !== undefined) return authorized();
         if (this.deps.now() >= until) return authorized();
         await wait(1000);
@@ -21937,6 +22096,13 @@ export class Bridge {
         record(`${step} -> not supported by this browser`);
         return true;
       }
+      // A direct attachment starts a download and commits no page: its
+      // receipt is armed for this navigation's address.
+      if (!(await armDownload())) return false;
+      const tabsNow = await openTabs();
+      openActionWindow(tabsNow);
+      track!.agentSource = { url: bound.url!.href, tabID: bound.tabID, dispatchedAt: this.deps.now(),
+        originOnly: originExclusive(tabsNow), navigation: target.href };
       pending = { key: step, revision, tabID: bound.tabID, href: bound.url?.href };
       if (!(await this.within(this.deps.tabs.update(bound.tabID, { url: address }).then(() => true), AGENT_V2_CALL_MS, false))) {
         pending = undefined;
@@ -21993,11 +22159,17 @@ export class Bridge {
       }
       if (action.control === undefined && !(await sameRevision(revision))) return pageTimedOut ? stopAt("page_binding_failed") : authorized();
       if (!(await armDownload())) return false;
-      const place = await boundDocument();
-      if (place !== "same") return place === "moved";
-      const begin = await page(action.control === undefined ? { op: "pdf_begin" } : { op: "pdf_begin", id: action.control, revision },
-        AGENT_V2_PDF_READ_MS);
+      // From before the first read of the PDF to the save's end, the job
+      // takes no download by inference: one the person starts meanwhile, in
+      // this tab or another, stays theirs.
+      track!.agentSave = { url: "" };
+      let reading = false;
       try {
+        const place = await boundDocument();
+        if (place !== "same") return place === "moved";
+        reading = true;
+        const begin = await page(action.control === undefined ? { op: "pdf_begin" } : { op: "pdf_begin", id: action.control, revision },
+          AGENT_V2_PDF_READ_MS);
         if (pageTimedOut) return stopAt("page_binding_failed");
         if (!authorized()) return false;
         if (begin?.ok !== true || !("is_pdf" in begin)) {
@@ -22013,7 +22185,7 @@ export class Bridge {
         const saved = await this.startAgentPDFDownload(jobID, track!, begin, async (index) => {
           const chunk = await page({ op: "pdf_chunk", index }, AGENT_V2_PDF_READ_MS);
           return chunk?.ok === true && "base64" in chunk ? chunk.base64 : undefined;
-        }, deadline);
+        }, deadline, () => authorized());
         if (typeof saved === "string") {
           pending = undefined;
           record(`save_pdf -> ${saved}`);
@@ -22021,7 +22193,8 @@ export class Bridge {
         if (pageTimedOut) return stopAt("page_binding_failed");
         return receipt() || authorized();
       } finally {
-        await page({ op: "pdf_end" });
+        if (reading) await page({ op: "pdf_end" });
+        if (track?.agentSave !== undefined && track.agentSave.id === undefined) delete track.agentSave;
       }
     };
     // One action on the bound document. False stops the attempt; `stop` says
@@ -22043,8 +22216,11 @@ export class Bridge {
             const place = await boundDocument();
             if (place !== "same") return place === "moved";
             // Chrome may omit a download's tabId: the source document and the
-            // dispatch time bind the download this action starts.
-            track!.agentSource = { url: bound.url!.href, tabID: bound.tabID, dispatchedAt: this.deps.now() };
+            // dispatch time bind the download this action starts. A click may
+            // also open the attempt's child tab.
+            const tabsNow = await openTabs();
+            if (action.kind === "click") openActionWindow(tabsNow);
+            track!.agentSource = { url: bound.url!.href, tabID: bound.tabID, dispatchedAt: this.deps.now(), originOnly: originExclusive(tabsNow) };
           }
           const result = await page(request);
           if (receipt()) {
@@ -22187,6 +22363,8 @@ export class Bridge {
           continue;
         }
         if ((await boundDocument()) === false) return;
+        // The action's window for a child tab ends at the next observation.
+        adoptWindow = undefined;
         const observed = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
         if (receipt()) continue;
         if (pageTimedOut) {
@@ -22386,6 +22564,7 @@ export class Bridge {
     pdf: { bytes: number; chunks: number },
     readChunk: (index: number) => Promise<string | undefined>,
     until: number,
+    stillOwned: () => boolean,
   ): Promise<number | string> {
     const offscreen = this.deps.offscreen, send = this.deps.runtimeSendMessage;
     if (offscreen === undefined || send === undefined) return "not supported by this browser";
@@ -22399,9 +22578,6 @@ export class Bridge {
       return "another PDF is still saving";
     }
     const save = this.deps.randomUUID();
-    // From here until the save ends, the job takes no download by inference:
-    // a page download at the same moment stays the user's.
-    track.agentSave = { url: "" };
     let revoke = false;
     let released = false;
     const ask = async (message: OffscreenSaveMessage): Promise<OffscreenSaveReply | undefined> =>
@@ -22427,6 +22603,9 @@ export class Bridge {
     if ((await ask({ channel: OFFSCREEN_SAVE_CHANNEL, op: "begin", save, bytes: pdf.bytes, chunks: pdf.chunks }))?.ok !== true)
       return failed("the PDF could not be saved");
     for (let index = 0; index < pdf.chunks; index++) {
+      // A cancel or a lost effect slot during the transfer ends the save
+      // before another byte moves.
+      if (!stillOwned()) return failed("the attempt lost its authority");
       const base64 = await readChunk(index);
       if (base64 === undefined || (await ask({ channel: OFFSCREEN_SAVE_CHANNEL, op: "chunk", save, index, base64 }))?.ok !== true)
         return failed("the PDF could not be read");
@@ -22434,21 +22613,41 @@ export class Bridge {
     revoke = true;
     const made = await ask({ channel: OFFSCREEN_SAVE_CHANNEL, op: "url", save });
     if (made?.ok !== true || typeof made.url !== "string" || !made.url.startsWith("blob:")) return failed("the PDF could not be saved");
+    // The last check before the download exists: the job, its epoch and the
+    // effect slot are still this attempt's.
+    if (!stillOwned()) return failed("the attempt lost its authority");
     // Only the save's own download joins the job while it starts.
     track.agentSave = { url: made.url };
     this.pendingDownloadURLs.set(made.url, jobID);
     let id: number | undefined;
+    this.agentSavesStarting++;
     try {
       id = await this.within(this.deps.downloads.download({
         url: made.url, filename: jobDownloadFilename(jobID), conflictAction: "uniquify", saveAs: false,
       }), AGENT_V2_CALL_MS, undefined);
     } finally {
       this.pendingDownloadURLs.delete(made.url);
+      this.agentSavesStarting--;
     }
     if (id === undefined) return failed("the PDF could not be saved");
+    // Chrome can finish or interrupt the download before download() returns:
+    // that event found no save to release and, interrupted, already handed
+    // the receipt back. Settle it now instead of re-adding a dead receipt.
+    const early = this.agentSaveEarlyTerminals.get(id);
+    this.agentSaveEarlyTerminals.delete(id);
+    if (early?.state === "interrupted") {
+      await release();
+      return early.owned ? id : failed("the download was interrupted");
+    }
     track.agentSave = { url: made.url, id };
     track.ids.add(id);
     if (track.ids.size !== 1) track.ambiguous = true;
+    if (early !== undefined) {
+      await release();
+      // Complete before the job knew its id: run the completion now.
+      if (!early.owned) await this.onDownloadChanged({ id, state: { current: "complete" } });
+      return id;
+    }
     this.agentPDFSaves.set(id, release);
     const savedID = id;
     this.deps.setTimeout(() => {
@@ -23778,6 +23977,11 @@ export class Bridge {
       if (pending.tabID === tabID) pending.stop();
     }
     await this.ready;
+    // The person closed the child tab that showed a job's sign-in page: the
+    // sign-in is abandoned exactly as if the job's own sign-in tab closed.
+    const childSignIn = this.jobWaitingInPageTab(tabID);
+    if (childSignIn !== undefined && childSignIn.tab_id !== tabID && childSignIn.status === "auth_pending")
+      await this.abandonChildSignIn(childSignIn);
     this.destroyDeliveryChoiceForTab(tabID);
     this.pageNavSeq.delete(tabID);
     this.navigationErrors.delete(tabID);
@@ -24082,17 +24286,21 @@ export class Bridge {
       const [jobID, track] = agents[0]!;
       return this.agentNavigationAuthority(jobID, track) ? findByJob(this.store, jobID) : undefined;
     }
-    // A running v2 loop binds the download its action started by the source
-    // document's address and the dispatch time; Chrome may omit tabId. A
-    // referrer never carries the fragment, and a cross-origin file request
-    // carries only the origin under the default referrer policy.
+    // A running v2 loop binds the download its action started, inside the
+    // action's window, by one of: the source document's address as referrer
+    // (never with its fragment); the bare origin as referrer, which a
+    // cross-origin file request sends under the default policy, only while no
+    // tab outside the job showed that origin at dispatch; or, for `open` and
+    // `goto`, the very address the navigation loaded. Chrome may omit tabId.
     const sourced = [...this.downloads.entries()].filter(([, track]) => {
       const source = track.agentSource;
-      if (source === undefined || track.agentV2 === undefined || item.byExtensionId || item.referrer === undefined) return false;
+      if (source === undefined || track.agentV2 === undefined || item.byExtensionId) return false;
       const sourcePage = new URL(source.url);
       sourcePage.hash = "";
       const started = Date.parse(item.startTime ?? "");
-      return (item.referrer === sourcePage.href || item.referrer === `${sourcePage.origin}/`) && Number.isSafeInteger(started) &&
+      const named = item.referrer === sourcePage.href || (source.originOnly && item.referrer === `${sourcePage.origin}/`) ||
+        (source.navigation !== undefined && (item.url === source.navigation || item.finalUrl === source.navigation));
+      return named && Number.isSafeInteger(started) &&
         started >= source.dispatchedAt && started <= this.deps.now() && started <= source.dispatchedAt + AGENT_V2_DOWNLOAD_GRACE_MS &&
         (item.tabId === undefined || item.tabId === source.tabID);
     });
@@ -24601,6 +24809,9 @@ export class Bridge {
       if (release !== undefined) {
         this.agentPDFSaves.delete(delta.id);
         await release();
+      } else if (this.agentSavesStarting > 0) {
+        // A save whose download() has not returned yet settles this itself.
+        this.agentSaveEarlyTerminals.set(delta.id, { state: delta.state.current, owned: this.trackedJobFor(delta.id) !== undefined });
       }
     }
     for (const [jobID, track] of this.downloads) {

@@ -309,6 +309,11 @@ export interface ActiveJob {
    * transition in the tab-update handler) — never left stale, or the job
    * would be skipped by every future restore forever. */
   parked_with_tab?: boolean;
+  /** The job's surface that holds its institution claim binding, when the
+   * job now drives a different tab: a sign-in that ended in a child tab the
+   * article agent opened makes that child the landing, and claim reports keep
+   * using this surface's binding. */
+  claim_tab_id?: number;
   /** Legacy: set when this handoff's classify verdict was "login" and a
    * sibling tab already owned that institution's federated-login sign-in
    * (the pre-Slice-3 `federatedLoginOwners` mechanism, retired). No longer
@@ -1411,6 +1416,8 @@ function migratedJob(value: ActiveJob): ActiveJob {
   }
   if (isFiniteNumber(value.challenge_blocked_at))
     migrated.challenge_blocked_at = value.challenge_blocked_at;
+  if (typeof value.claim_tab_id === "number" && Number.isInteger(value.claim_tab_id) && value.claim_tab_id >= 0)
+    migrated.claim_tab_id = value.claim_tab_id;
   if (typeof value.handoffAckPending === "boolean")
     migrated.handoffAckPending = value.handoffAckPending;
   const droppedWaitAuthority =

@@ -114,6 +114,11 @@ export interface SignInSurfaceRecord {
    * forgets the grant that counted them. */
   renewal_occurrence?: string;
   renewal_next_ordinal?: number;
+  /** The lease deadline the daemon set at its last applied report, and when
+   * that acknowledgement arrived: the next renewal is due a third of the way
+   * there. */
+  lease_until?: number;
+  lease_seen_at?: number;
 }
 
 /** Durable home of the records: chrome.storage.session in production. */
@@ -164,7 +169,9 @@ export function parseSignInSurfaces(
       (r["page_tab_id"] !== undefined && (typeof r["page_tab_id"] !== "number" || !Number.isInteger(r["page_tab_id"]) || r["page_tab_id"] < 0)) ||
       (r["renewed_at"] !== undefined && !finiteNumber(r["renewed_at"])) ||
       (r["renewal_occurrence"] !== undefined && typeof r["renewal_occurrence"] !== "string") ||
-      (r["renewal_next_ordinal"] !== undefined && (typeof r["renewal_next_ordinal"] !== "number" || !Number.isInteger(r["renewal_next_ordinal"]) || r["renewal_next_ordinal"] < 0))
+      (r["renewal_next_ordinal"] !== undefined && (typeof r["renewal_next_ordinal"] !== "number" || !Number.isInteger(r["renewal_next_ordinal"]) || r["renewal_next_ordinal"] < 0)) ||
+      (r["lease_until"] !== undefined && !finiteNumber(r["lease_until"])) ||
+      (r["lease_seen_at"] !== undefined && !finiteNumber(r["lease_seen_at"]))
     )
       continue;
     out[key] = value as SignInSurfaceRecord;
@@ -678,6 +685,24 @@ export class SignInLifecycle {
       record.renewed_at = at;
       record.renewal_occurrence = occurrence;
       record.renewal_next_ordinal = nextOrdinal;
+    });
+  }
+
+  /** The daemon applied a report for this surface: the claim's current
+   * occurrence and the next ordinal for it, and the lease deadline it set
+   * (when it named one). */
+  async noteClaimAck(jobID: string, occurrence: string, nextOrdinal: number, lease?: { until: number; seenAt: number }): Promise<void> {
+    await this.serialize((records) => {
+      const record = records[jobID];
+      if (record === undefined || record.tab_id < 0) return;
+      if (record.renewal_occurrence !== occurrence || (record.renewal_next_ordinal ?? 0) < nextOrdinal) {
+        record.renewal_occurrence = occurrence;
+        record.renewal_next_ordinal = nextOrdinal;
+      }
+      if (lease !== undefined) {
+        record.lease_until = lease.until;
+        record.lease_seen_at = lease.seenAt;
+      }
     });
   }
 

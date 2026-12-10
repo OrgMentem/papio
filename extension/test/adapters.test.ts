@@ -2644,6 +2644,12 @@ test("auth return classifies the provider landing even without a complete event"
 
   const provURL = `https://${PROVIDER}/pqdweb?doc=1`;
   await h.tabs.userNavigate(tabID, provURL);
+  // No load event follows: the landing settles once no further commit
+  // arrives within the settle bound.
+  const settle = h.timers.find((timer) => timer.ms === 3_000);
+  expect(settle).toBeDefined();
+  h.clock.now += 3_000;
+  await settle!.fn();
 
   expect(h.frames().some((f) => f.type === "auth_returned")).toBe(true);
   expect(h.scripting.plannedTabs).toContain(tabID);
@@ -2888,6 +2894,7 @@ test("startup reconciliation parks a past-auth job whose tab vanished", async ()
   await h.tabs.userNavigate(tabID, idp);
   const prov = `https://${PROVIDER}/doc?x=1`;
   await h.tabs.userNavigate(tabID, prov);
+  await h.tabs.completeNavigation(tabID, prov);
   expect(h.backend.store.activeJobs.find((j) => j.job_id === "job_recon_0002")?.status).toBe("awaiting_download");
 
   await h.tabs.userClose(tabID);
@@ -2969,6 +2976,7 @@ test("a completed download clears the auth-failure budget", async () => {
   await h.tabs.userNavigate(tabID, idp);
   const prov = `https://${PROVIDER}/doc?x=1`;
   await h.tabs.userNavigate(tabID, prov);
+  await h.tabs.completeNavigation(tabID, prov);
   expect(h.downloads.started.length).toBe(1);
   await h.downloads.onChanged.emit({ id: 701, state: { current: "complete" } });
 
@@ -3408,6 +3416,7 @@ test("federated login return re-drives the openurl once, warm, to reach the arti
   expect(h.backend.store.activeJobs[0]?.status).toBe("auth_pending");
   const prov = `https://${PROVIDER}/pqdweb?doc=1`;
   await h.tabs.userNavigate(tabID, prov);
+  await h.tabs.completeNavigation(tabID, prov);
   // On the auth return, papio re-drives the original openurl exactly once.
   const openurlDrives = h.tabs.navigations.filter((navigation) => navigation.url === OPENURL);
   expect(openurlDrives.length).toBe(1);

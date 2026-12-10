@@ -1,8 +1,9 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
 // The extension lane (dev/plans/agent-actions-v2/spec.md, section 7): the
-// sign-in wait starts only on a real sign-in page and ends at the first commit
-// off it, the pages people got stuck on go to the v2 loop, and a dead end
-// frees the drive slot for the next paper in the same pass.
+// sign-in wait starts only on a real sign-in page and ends once the tab has
+// settled on a page that is not one, the pages people got stuck on go to the
+// v2 loop, and a dead end frees the drive slot for the next paper in the same
+// pass.
 import { afterEach, expect, test } from "bun:test";
 import { findByJob } from "../src/state";
 import type { BrowserMessage } from "../src/protocol";
@@ -34,26 +35,80 @@ async function commit(h: Harness, url: string, qualifiers: string[] = ["server_r
   await flush();
 }
 const entitled = (h: Harness) => h.of("claim_observation").filter(frame => frame.payload["event_kind"] === "entitled_landing");
+/** The settle bound after a commit (SIGN_IN_SETTLE_MS). */
+const SETTLE_MS = 3_000;
+/** Records every settle check the worker runs, so a test can await one that
+ * ends with nothing to show (no frame, no state change). */
+function settleChecks(h: Harness): Promise<void>[] {
+  const runs: Promise<void>[] = [];
+  const settle = Reflect.get(h.bridge, "settleSignInPage") as (tab: number, marker?: object) => Promise<void>;
+  Reflect.set(h.bridge, "settleSignInPage", (tab: number, marker?: object) => {
+    const run = settle.call(h.bridge, tab, marker);
+    runs.push(run);
+    return run;
+  });
+  return runs;
+}
 
-for (const [label, target] of [["an article page", article], ["a refusal page whose path spells login", refusal], ["a second identity-provider hop", "https://login.openathens.net/auth/example.edu/ABC123"]] as const)
-  test(`lane: a commit from the identity provider to ${label} ${label.startsWith("a second") ? "keeps" : "ends"} the sign-in wait before any load event`, async () => {
+test("lane: a commit off the identity provider ends the sign-in wait only once the page settles, before any load event", async () => {
+  const h = await harness();
+  await atSignIn(h);
+  await commit(h, article);
+  // A commit alone may be a relay hop: the wait holds.
+  expect(h.job()?.status).toBe("auth_pending");
+  expect(h.of("auth_returned")).toHaveLength(0);
+  // Nothing else committed within the bound, and the page asks for nothing.
+  await h.fire(SETTLE_MS);
+  await until(() => h.job()?.status === "awaiting_download");
+  expect(h.of("auth_returned")).toHaveLength(1);
+  expect(h.drives().has(jobID)).toBe(true);
+});
+
+test("lane: a redirect relay between two identity-provider pages keeps the sign-in wait", async () => {
+  // The identity provider's page here shows no credential field (a SAML
+  // auto-post), so only the relay rule keeps the wait.
+  const h = await harness({ sites: { [idp]: "<title>Continue</title><main><form action=\"/sso\"><button>Continue</button></form></main>" } });
+  const settles = settleChecks(h);
+  await atSignIn(h);
+  await commit(h, "https://relay.example.org/sso/continue?token=RELAY", ["client_redirect"]);
+  await commit(h, "https://login.openathens.net/auth/example.edu/ABC123", ["client_redirect"]);
+  await h.fire(SETTLE_MS);
+  expect(settles).toHaveLength(1);
+  await Promise.all(settles);
+  expect(h.job()?.status).toBe("auth_pending");
+  expect(h.of("auth_returned")).toHaveLength(0);
+  expect(h.drives().has(jobID)).toBe(false);
+});
+
+test("lane: a publisher credential form after the identity provider keeps the sign-in wait", async () => {
+  const form = "https://other-publisher.example/session/continue";
+  const h = await harness({ sites: { [form]: passwordHTML } });
+  const settles = settleChecks(h);
+  await atSignIn(h);
+  await h.arrive(tabID, form);
+  await h.fire(SETTLE_MS);
+  expect(settles).toHaveLength(1);
+  await Promise.all(settles);
+  expect(h.job()?.status).toBe("auth_pending");
+  expect(h.of("auth_returned")).toHaveLength(0);
+});
+
+for (const [label, target] of [["a refusal page whose path spells login", refusal], ["a second identity-provider hop", "https://login.openathens.net/auth/example.edu/ABC123"]] as const)
+  test(`lane: the identity provider returning to ${label} ${label.startsWith("a second") ? "keeps" : "ends"} the sign-in wait as soon as it loads`, async () => {
     const h = await harness({ sites: { [refusal]: refusalHTML } });
     await atSignIn(h);
-    await commit(h, target);
+    await h.arrive(tabID, target);
     if (label.startsWith("a second")) {
+      await flush();
       expect(h.job()?.status).toBe("auth_pending");
       expect(h.of("auth_returned")).toHaveLength(0);
       expect(h.drives().has(jobID)).toBe(false);
       return;
     }
-    await until(() => h.job()?.status === "awaiting_download");
-    expect(h.of("auth_returned")).toHaveLength(1);
-    // The drive slot came back at the commit.
-    expect(h.drives().has(jobID)).toBe(true);
-    if (target !== refusal) return;
-    // The refusal loads: the article agent reads it, nothing re-enters the
-    // wait, and nothing reports the paper entitled.
-    await h.arrive(tabID, refusal);
+    // No timer ran: the load completed with no credential field.
+    await until(() => h.of("auth_returned").length === 1);
+    // The article agent reads the refusal, nothing re-enters the wait, and
+    // nothing reports the paper entitled.
     await h.started();
     const first = await h.decision(1);
     expect(observationOf(first).page.host).toBe("other-publisher.example");
@@ -61,6 +116,14 @@ for (const [label, target] of [["an article page", article], ["a refusal page wh
     expect(entitled(h)).toHaveLength(0);
     expect(h.backend.store.authEvidenceByOrigin ?? {}).toEqual({});
   });
+
+test("lane: a username-first sign-in page on a login-like path is a sign-in wait", async () => {
+  const page = `https://${host}/auth/login`;
+  const h = await harness({ sites: { [page]: "<title>Sign in</title><main><form action=\"/auth/next\"><label>Account <input autocomplete=\"username\" name=\"acct\"></label><button>Next</button></form></main>" } });
+  await h.arrive(tabID, page);
+  await until(() => h.job()?.status === "auth_pending");
+  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+});
 
 test("lane: a publisher page whose path spells login but shows no credential field goes to the article agent, not to a wait", async () => {
   const h = await harness({ sites: { [chooser]: chooserHTML } });
@@ -79,8 +142,9 @@ test("lane: a publisher page whose path spells login and shows a password field 
   expect(h.of("auth_pending")).toHaveLength(1);
   expect(h.drives().has(jobID)).toBe(false);
   expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
-  // Leaving it ends the wait like leaving an identity provider.
-  await commit(h, article);
+  // Leaving it for a page that settles ends the wait like leaving an
+  // identity provider.
+  await h.arrive(tabID, article);
   await until(() => h.job()?.status === "awaiting_download");
 });
 
@@ -124,7 +188,7 @@ for (const ending of ["tab closed", "cancelled", "blocked no_access", "budget ex
 
 // --- sign-in in a child tab --------------------------------------------------
 
-test("lane: a sign-in page in a child tab the agent opened is waited on in that tab, and leaving it ends the wait", async () => {
+test("lane: a sign-in page in a child tab the agent opened is waited on there, and the page the child settles on becomes the job's landing", async () => {
   const viewer = "https://viewer.example/session/login";
   const h = await harness({
     html: `<title>Example article</title><main><a href="${viewer}" target="_blank">Viewer</a></main>`,
@@ -143,8 +207,32 @@ test("lane: a sign-in page in a child tab the agent opened is waited on in that 
   expect(h.job()?.tab_id).toBe(tabID);
   expect(surfaced).toEqual([child]);
   expect(h.drives().has(jobID)).toBe(false);
-  await h.webNavigation.onCommitted.emit({ tabId: child, frameId: 0, url: "https://viewer.example/doc/1", transitionType: "form_submit", transitionQualifiers: [] });
+  // The person signs in; the child settles on the article (load complete, no
+  // credential field). The child is now the job's landing; the parent keeps
+  // the claim binding.
+  await h.arrive(child, "https://viewer.example/doc/1");
   await until(() => h.of("auth_returned").length === 1);
-  expect(h.job()?.status).toBe("awaiting_download");
-  await until(() => h.drives().has(jobID));
+  // Classification ran on the child: with this attempt's epoch spent and no
+  // adapter for the host, the job reports the child's page as unsupported.
+  await until(() => h.of("provider_outcome").length === 1);
+  expect(h.of("provider_outcome")[0]!.payload).toMatchObject({ outcome: "ui_changed", host: "viewer.example" });
+});
+
+test("lane: closing the child tab while it shows the sign-in page ends the wait and forgets the paper", async () => {
+  const viewer = "https://viewer.example/session/login";
+  const h = await harness({
+    html: `<title>Example article</title><main><a href="${viewer}" target="_blank">Viewer</a></main>`,
+    sites: { [viewer]: passwordHTML },
+  });
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "open", control: controlID(first, "Viewer") });
+  await h.settle();
+  const child = h.tabs.list().find(tab => tab.url === viewer)!.id!;
+  await until(() => h.job()?.status === "auth_pending");
+  await h.tabs.remove(child);
+  await until(() => h.job() === undefined);
+  expect(h.of("auth_returned")).toHaveLength(0);
+  // A sign-in the person closed is not a cancellation (ADR-0028 section 6);
+  // a claim-bound surface reports owner_closed instead (background tests).
+  expect(h.of("provider_outcome").filter(frame => frame.job_id === jobID)).toHaveLength(0);
 });

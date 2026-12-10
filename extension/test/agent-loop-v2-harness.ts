@@ -73,6 +73,9 @@ export interface HarnessOptions {
   autoNavigate?: boolean;
   /** Where history back lands; undefined means the tab has no earlier page. */
   backTo?: string;
+  /** The transition type Chrome keeps on that history entry (a typed address
+   * stays "typed" when traversed back to). */
+  backTransition?: string;
   /** No chrome.offscreen (an old Chrome). */
   noOffscreen?: boolean;
   /** The page's fetch for pdf_begin. */
@@ -171,7 +174,7 @@ export async function harness(options: HarnessOptions = {}) {
       if (injection.func.name === "agentV2HistoryBack") {
         if (options.backTo === undefined) return [{ result: false }];
         const back = options.backTo;
-        queueMicrotask(() => void arrive(tab, back, { transitionType: "link", transitionQualifiers: ["forward_back"] }));
+        queueMicrotask(() => void arrive(tab, back, { transitionType: options.backTransition ?? "link", transitionQualifiers: ["forward_back"] }));
         return [{ result: true }];
       }
       if (injection.func === agentDOM) { v1Calls++; return [{ result: await agentDOM(injection.args![0] as never) }]; }
