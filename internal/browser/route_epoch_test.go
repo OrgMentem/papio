@@ -3,6 +3,9 @@ package browser
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"strings"
 	"testing"
 
 	"papio/internal/app"
@@ -156,47 +159,186 @@ func TestEveryDelegatedHandoffOfferGrantsAGenericPermitWithoutACandidate(t *test
 	}
 }
 
+func witnessRoute(t *testing.T, jobs *job.Store, id string) string {
+	t.Helper()
+	var route string
+	err := jobs.S.DB().QueryRow(`SELECT route FROM route_memory_witnesses WHERE job_id=?`, id).Scan(&route)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	return route
+}
+
+func eventCount(t *testing.T, jobs *job.Store, id, kind string) int {
+	t.Helper()
+	var n int
+	if err := jobs.S.DB().QueryRow(`SELECT COUNT(*) FROM events WHERE job_id=? AND kind=?`, id, kind).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// parkRouteMemoryJob parks a job on its first route exactly as route
+// selection does, with its route-memory witness.
+func parkRouteMemoryJob(t *testing.T, jobs *job.Store, reqID, doi string, libraryFirst bool) string {
+	t.Helper()
+	ctx := context.Background()
+	id := parkInstitutional(t, jobs, reqID, work.Work{DOI: doi, Title: "A Route Memory Paper"}, "")
+	prefix, _, _ := strings.Cut(doi, "/")
+	key, ok := job.NewRouteMemoryKey("", prefix)
+	if !ok {
+		t.Fatalf("no route memory key for %s", doi)
+	}
+	detail := job.PublisherFirstHandoffDetail
+	if libraryFirst {
+		detail = app.InstitutionalOpenURLHandoffDetail
+		if recorded, err := jobs.RecordLibraryFirstOffer(ctx, id, "psychiatryonline", key); err != nil || !recorded {
+			t.Fatalf("library-first recorded=%v err=%v", recorded, err)
+		}
+	} else if recorded, err := jobs.RecordPublisherFirstOffer(ctx, id, "psychiatryonline", key); err != nil || !recorded {
+		t.Fatalf("publisher-first recorded=%v err=%v", recorded, err)
+	}
+	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, detail, job.Access(true, "paywall")); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 // Spec section 8.1: a publisher refusal on a publisher-first attempt gives
-// exactly one library attempt. A second refusal reported for the job does
-// not start another one.
-func TestPublisherNoEntitlementGivesExactlyOneLibraryAttempt(t *testing.T) {
+// exactly one library attempt. Two page callbacks can classify one refusal
+// page, and provider_outcome names no attempt: the repeat, whether it rides
+// in the same batch or the next, must leave the library attempt and its
+// route-memory witness in place. Once the browser has begun the library
+// attempt (it acknowledged the library offer), a refusal is the library's.
+func TestRepeatedPublisherRefusalLeavesTheLibraryAttempt(t *testing.T) {
+	ctx := context.Background()
+	refusal := map[string]any{"outcome": "no_entitlement", "adapter_id": "psychiatryonline", "adapter_version": "0.1.1"}
+	for _, sameBatch := range []bool{true, false} {
+		t.Run(map[bool]string{true: "same batch", false: "next batch"}[sameBatch], func(t *testing.T) {
+			b, jobs, _, _ := newBridge(t)
+			id := parkRouteMemoryJob(t, jobs, "publisher-refusal-repeat", "10.1176/appi.ajp.2026.1", false)
+			runSync(t, b, routeEpochHello(t))
+			_, publisherStart := offeredGenericEpoch(t, b, jobs, id)
+			first, second := inFrame(t, protocol.MsgProviderOutcome, id, refusal), inFrame(t, protocol.MsgProviderOutcome, id, refusal)
+			if sameBatch {
+				runSync(t, b, first, second)
+			} else {
+				runSync(t, b, first)
+				runSync(t, b, second)
+			}
+			if next := openHandoffAction(t, jobs, id); next.Detail != app.InstitutionalOpenURLHandoffDetail {
+				t.Fatalf("open action = %+v, want the library route", next)
+			}
+			if row, err := jobs.Get(ctx, id); err != nil || row.State != job.StateAwaitingHuman {
+				t.Fatalf("job=%+v err=%v, want awaiting_human", row, err)
+			}
+			if n := retryReasons(t, jobs, id, job.PublisherFirstFallbackReason); n != 1 {
+				t.Fatalf("publisher-first fallbacks = %d, want 1", n)
+			}
+			if attempt, err := jobs.MaterializationAttemptRevision(ctx, id); err != nil || attempt != 2 {
+				t.Fatalf("attempt=%d err=%v", attempt, err)
+			}
+			if got := witnessRoute(t, jobs, id); got != "library_after_publisher_refusal" {
+				t.Fatalf("witness route = %q, want the library witness", got)
+			}
+			if n := eventCount(t, jobs, id, "browser.route_outcome_superseded"); n != 1 {
+				t.Fatalf("superseded outcomes recorded = %d, want 1", n)
+			}
+			if n := eventCount(t, jobs, id, "browser.no_entitlement_requeue"); n != 0 {
+				t.Fatalf("library route marked spent %d times before it ran", n)
+			}
+			_, libraryStart := offeredGenericEpoch(t, b, jobs, id)
+			if libraryStart.DriveAttemptID == publisherStart.DriveAttemptID {
+				t.Fatal("the library attempt reused the publisher's drive epoch")
+			}
+			// The publisher tuple was offered but never started; the fallback
+			// superseded it, so it can never act.
+			if got := startOutcome(t, b, id, publisherStart); got != "stale" {
+				t.Fatalf("superseded publisher tuple start = %q, want stale", got)
+			}
+
+			runSync(t, b, inFrame(t, protocol.MsgJobAccept, id, map[string]any{}))
+			runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "no_entitlement"}))
+			if row, err := jobs.Get(ctx, id); err != nil || row.State != job.StateResolving {
+				t.Fatalf("job after the library refusal = %+v err=%v, want rediscovery", row, err)
+			}
+			if got := witnessRoute(t, jobs, id); got != "" {
+				t.Fatalf("witness after the library refusal = %q, want none", got)
+			}
+			if attempt, err := jobs.MaterializationAttemptRevision(ctx, id); err != nil || attempt != 2 {
+				t.Fatalf("attempt after the library refusal = %d err=%v, want no new attempt", attempt, err)
+			}
+		})
+	}
+}
+
+// The same fence in the reverse order: a library-first job's repeated
+// library refusal leaves its one publisher fallback in place.
+func TestRepeatedLibraryRefusalLeavesThePublisherFallback(t *testing.T) {
 	ctx := context.Background()
 	b, jobs, _, _ := newBridge(t)
-	id, _ := parkPublisherFirst(t, jobs, "publisher-refusal-once")
+	id := parkRouteMemoryJob(t, jobs, "library-refusal-repeat", "10.1176/appi.ajp.2026.2", true)
 	runSync(t, b, routeEpochHello(t))
-	_, publisherStart := offeredGenericEpoch(t, b, jobs, id)
-	refusal := protocol.ProviderOutcomePayload{Outcome: "no_entitlement", AdapterID: "psychiatryonline", AdapterVersion: "0.1.1"}
-	if err := b.outcome(ctx, id, "publisher-refusal-1", &refusal); err != nil {
+	library, err := b.openHandoffForJob(ctx, id)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if next := openHandoffAction(t, jobs, id); next.Detail != app.InstitutionalOpenURLHandoffDetail {
-		t.Fatalf("after the refusal the open action = %+v, want the library route", next)
+	refusal := map[string]any{"outcome": "no_entitlement"}
+	runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, refusal), inFrame(t, protocol.MsgProviderOutcome, id, refusal))
+	next := openHandoffAction(t, jobs, id)
+	if next.Detail != job.PublisherFirstHandoffDetail {
+		t.Fatalf("open action = %+v, want the publisher fallback", next)
 	}
-	if attempt, err := jobs.MaterializationAttemptRevision(ctx, id); err != nil || attempt != 2 {
-		t.Fatalf("attempt=%d err=%v", attempt, err)
+	// A fresh action: offer pacing measures it from the fallback, not from
+	// the library handoff's creation.
+	if next.ID == library.ID {
+		t.Fatalf("publisher fallback reused the library action %d", library.ID)
 	}
-	_, libraryStart := offeredGenericEpoch(t, b, jobs, id)
-	if libraryStart.DriveAttemptID == publisherStart.DriveAttemptID {
-		t.Fatal("the library attempt reused the publisher's drive epoch")
+	if n := retryReasons(t, jobs, id, job.LibraryFirstFallbackReason); n != 1 {
+		t.Fatalf("library-first fallbacks = %d, want 1", n)
 	}
-	// The publisher tuple was offered but never started; the fallback
-	// superseded it, so it can never act.
-	if got := startOutcome(t, b, id, publisherStart); got != "stale" {
-		t.Fatalf("superseded publisher tuple start = %q, want stale", got)
+	if got := witnessRoute(t, jobs, id); got != "publisher_first" {
+		t.Fatalf("witness route = %q, want the publisher witness", got)
 	}
+	if n := eventCount(t, jobs, id, "browser.route_outcome_superseded"); n != 1 {
+		t.Fatalf("superseded outcomes recorded = %d, want 1", n)
+	}
+}
 
-	duplicate := refusal
-	if err := b.outcome(ctx, id, "publisher-refusal-2", &duplicate); err != nil {
-		t.Fatal(err)
-	}
-	if n := retryReasons(t, jobs, id, job.PublisherFirstFallbackReason); n != 1 {
-		t.Fatalf("publisher-first fallbacks = %d, want 1", n)
-	}
-	if attempt, err := jobs.MaterializationAttemptRevision(ctx, id); err != nil || attempt != 2 {
-		t.Fatalf("attempt after the second refusal = %d err=%v, want no new attempt", attempt, err)
-	}
-	if actions, err := jobs.ListOpenHumanActionsForJobs(ctx, []string{id}); err != nil || len(actions) != 0 {
-		t.Fatalf("open actions after the second refusal = %+v err=%v, want none", actions, err)
+// Spec section 8.2: a library-first job whose library route lands on the
+// wrong work, or whose drive ends with a terminal ui_changed, still has its
+// publisher route: it takes the same one fallback. A security check and a
+// PDF viewer keep their existing handling.
+func TestLibraryFirstWrongWorkTakesThePublisherFallback(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name         string
+		outcome      protocol.ProviderOutcomePayload
+		wantFallback bool
+	}{
+		{"wrong work", protocol.ProviderOutcomePayload{Outcome: "wrong_work"}, true},
+		{"terminal ui_changed", protocol.ProviderOutcomePayload{Outcome: "ui_changed", Detail: "Article agent fallback stopped [identity_missing]"}, true},
+		{"security check", protocol.ProviderOutcomePayload{Outcome: "ui_changed", Detail: "security check on the provider page"}, false},
+		{"PDF viewer", protocol.ProviderOutcomePayload{Outcome: "native_viewer_download_required"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, jobs, _, _ := newBridge(t)
+			id := parkRouteMemoryJob(t, jobs, "library-first-wrong-work", "10.1176/appi.ajp.2026.3", true)
+			runSync(t, b, routeEpochHello(t))
+			payload := tc.outcome
+			if err := b.outcome(ctx, id, "library-"+tc.name, &payload); err != nil {
+				t.Fatal(err)
+			}
+			fallbacks := retryReasons(t, jobs, id, job.LibraryFirstFallbackReason)
+			actions, err := jobs.ListOpenHumanActionsForJobs(ctx, []string{id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			publisherOpen := len(actions) == 1 && actions[0].Detail == job.PublisherFirstHandoffDetail
+			if tc.wantFallback != (fallbacks == 1 && publisherOpen) {
+				t.Fatalf("fallbacks=%d actions=%+v, want fallback=%v", fallbacks, actions, tc.wantFallback)
+			}
+		})
 	}
 }
 
@@ -271,5 +413,45 @@ func TestLibraryFirstRefusalHandsTheJobToThePublisherOnce(t *testing.T) {
 	}
 	if exhausted, err := b.institutionalRouteRequeued(ctx, id); err != nil || !exhausted {
 		t.Fatalf("institutional route proven empty=%v err=%v", exhausted, err)
+	}
+}
+
+// Spec section 8.1: the library attempt after a publisher refusal goes
+// through the institution's resolver. A publisher adapter's refusal is the
+// kind of provider evidence that otherwise makes the scheduler try a
+// publisher direct GET before the resolver; for this attempt it must not.
+func TestLibraryFallbackIsNeverAPublisherDirectGet(t *testing.T) {
+	ctx := context.Background()
+	b, jobs, _, _ := newBridge(t)
+	wiley := protocol.ProviderOutcomePayload{Outcome: "no_entitlement", AdapterID: "wiley", AdapterVersion: "1.0.0"}
+
+	// Control: the same evidence on an ordinary library job names the
+	// publisher's direct route.
+	ordinary := parkInstitutional(t, jobs, "direct-get-ordinary", work.Work{DOI: "10.1002/example.71", Title: "A Wiley Paper"}, "")
+	if err := jobs.RecordEvent(ctx, ordinary, "browser.provider_outcome", map[string]any{"outcome": "no_entitlement", "adapter_id": "wiley"}); err != nil {
+		t.Fatal(err)
+	}
+	row, err := jobs.Get(ctx, ordinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if candidates, err := b.directRouteCandidates(ctx, *row); err != nil || len(candidates) == 0 {
+		t.Fatalf("control direct routes = %+v err=%v, want the publisher family", candidates, err)
+	}
+
+	id := parkRouteMemoryJob(t, jobs, "direct-get-fallback", "10.1002/example.72", false)
+	runSync(t, b, routeEpochHello(t))
+	if err := b.outcome(ctx, id, "wiley-refusal", &wiley); err != nil {
+		t.Fatal(err)
+	}
+	if next := openHandoffAction(t, jobs, id); next.Detail != app.InstitutionalOpenURLHandoffDetail {
+		t.Fatalf("open action = %+v, want the library route", next)
+	}
+	row, err = jobs.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if candidates, err := b.directRouteCandidates(ctx, *row); err != nil || len(candidates) != 0 {
+		t.Fatalf("library fallback direct routes = %+v err=%v, want none", candidates, err)
 	}
 }
