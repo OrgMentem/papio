@@ -505,3 +505,66 @@ What it says about the routes:
   win where it names one.
 - The agent did not get into ProQuest: its institution sign-in returned to its
   own chooser twice. EBSCO was not tried.
+
+## Spike: the same agent through the extension, no debugger, 2026-12-10
+
+Question: can a general model get the six works the comparison arm retained,
+driving the user's own Chrome through extension APIs only? No `chrome.debugger`,
+no CDP: the model reads a text outline of the DOM and sends synthetic clicks
+and typing from an isolated-world content script.
+
+Pass rule, set before the run: four of six with nobody present, and the other
+two with one human click each.
+
+Result: six of six retained, each a valid PDF with the requested title on its
+first pages. No challenge needed a click. Four came on the first pass with
+nobody present; two needed one addition to the vehicle and came on a second
+pass.
+
+| publisher page | pass | actions | what it took |
+|---|---|---|---|
+| Cambridge | 1 | 4 | click "Save PDF", download the link its menu shows |
+| JAMA | 1 | 5 | click "Download PDF"; a 403 check page cleared by itself in 25 s; download |
+| Taylor & Francis | 1 | 6 | 403 check page cleared by itself; click "View PDF" (new tab); download |
+| SAGE | 1 | 6 | 403 check page cleared by itself; link covered by a cookie overlay, so navigate to its address; download |
+| Ovid | 2 | 6 | click "Download PDF"; the PDF shows in the tab; read it from inside the page |
+| ScienceDirect | 2 | 6 | click "View PDF" (new tab); read it from inside the page |
+
+How it was run. The spike worker was imported into the development build of
+the extension, so it had exactly *papio*'s permissions. Commands reached it
+over a second native-messaging host. One driver agent per work, all six at
+once, each in its own background tab in a tab group; each took about a minute.
+The screen was locked for the first part of the run. The spike code is in
+`dev/scratch/ext-agent-spike/` (not tracked) and is removed from the extension.
+
+What the vehicle could and could not do:
+
+- **Synthetic clicks and typing were accepted on every page tried.** That
+  includes ScienceDirect's organisation chooser on the first pass: typing the
+  institution name filtered the list, and clicking the entry started the
+  sign-in.
+- **`chrome.downloads.download(url)` is not enough.** For Ovid and ScienceDirect
+  it saved an HTML page although the same address showed as a PDF in the tab.
+  The download is a fresh request without the page as referrer. A `fetch` of
+  the tab's own address from a content script in the PDF tab returned the PDF
+  on both. From the article page, the same `fetch` of the PDF link worked on
+  Ovid and returned HTML on ScienceDirect, so the PDF tab is the place to read
+  from.
+- **A link that opens a new window** cannot be clicked from a content script
+  (the popup is blocked). Opening its address in a new owned tab worked.
+- **An overlay the outline does not list** blocked one click. Navigating to
+  the link's address worked. The outline should list what covers a control.
+- **Check pages cleared without a click in background tabs** on four publishers
+  (the three above and a Wiley page used to check the vehicle first). Earlier
+  the same day two of these sites showed a checkbox challenge in *papio*'s own
+  tabs. One run does not say why.
+- **The sign-in stays with a person.** ScienceDirect's first pass forced a
+  fresh institution sign-in: account choice, password, second factor. It
+  returned this time, a few minutes after it started. The second pass needed
+  none.
+
+Limits of the evidence: one run, six works, one institution, one evening; the
+second pass reused the session the first pass left; the driver was a
+general-purpose model with free-form tool use, not the one-choice decision
+backend. *papio*'s own jobs for these works were not touched and stayed
+`awaiting_human`.
