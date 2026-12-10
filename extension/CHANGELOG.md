@@ -229,10 +229,12 @@ for the full pre-split extension history.
   recovers.** Some identity providers show that page after a completed
   sign-in when their own session cookie is old, and every later sign-in then
   failed the same way until you cleared that site's cookies by hand. When
-  *papio* meets that page in its own sign-in tab, it now removes the cookies of
-  that one identity-provider site, then opens the sign-in route again once.
-  This signs you out of that site only; other sites and the rest of the
-  institution's domain keep their cookies. It needs the new `cookies`
+  *papio* meets that page in its own sign-in tab, it now removes that one
+  identity-provider site's session cookies, then opens the sign-in route
+  again once. Only a page that says "stale request" does this; another error
+  page keeps every cookie. Saved (persistent) cookies, other sites and the
+  rest of the institution's domain keep their cookies, and a sign-in you
+  start meanwhile stops the removal. It needs the new `cookies`
   permission and access to that site (for example the **All sites** option);
   without that access *papio* opens the route again as before.
 - **Browser navigation failures survive worker restarts and storage

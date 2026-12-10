@@ -1240,6 +1240,9 @@ export interface CookieLike {
   secure: boolean;
   storeId?: string | undefined;
   partitionKey?: CookiePartitionKeyLike | undefined;
+  /** Chrome and Firefox report both; a cookie without them is kept. */
+  hostOnly?: boolean | undefined;
+  session?: boolean | undefined;
 }
 export interface CookiePartitionKeyLike {
   topLevelSite?: string | undefined;
@@ -1491,11 +1494,15 @@ export interface BridgeDeps {
   permissions: {
     contains(perm: { origins: string[] }): Promise<boolean>;
   };
-  /** chrome.cookies seam, used only by the dead identity-provider page rule:
-   * before its one re-issue it removes the cookies of exactly that page's
-   * host (reissueDeadSignInPage). Absent: the re-issue runs without it. */
+  /** chrome.cookies seam, used only by the stale identity-provider page rule:
+   * before its one re-drive or re-issue it removes that page's host's session
+   * cookies (clearStaleIdentityProviderCookies). `get` answers the cookie
+   * that `remove` would take for the same details. Absent: the navigation
+   * runs without it. */
   cookies?: {
     getAll(details: { domain: string; storeId?: string }): Promise<CookieLike[]>;
+    get(details: CookieRemoval): Promise<CookieLike | null>;
+    /** Answers null when nothing was removed. */
     remove(details: CookieRemoval): Promise<unknown>;
     /** Chrome: the store a tab uses (incognito has its own). Firefox names
      * it on the tab (`cookieStoreId`). */
@@ -5442,10 +5449,10 @@ export class Bridge {
    * auth-failure detector named it). Re-issue the route once per wait, in
    * the same tab: a fresh link from the daemon, as the stale-on-return
    * re-issue gets, else the offer's own route. Immediately before that one
-   * re-issue, remove the cookies of exactly the dead page's host: an
-   * identity provider whose own session cookie is old answers every later
-   * sign-in with the same stale page until they go
-   * (clearDeadIdentityProviderCookies). A second dead page keeps the tab and
+   * re-issue of a confirmed stale-request page, remove that host's session
+   * cookies: an identity provider whose own session cookie is old answers
+   * every later sign-in with the same stale page until it goes
+   * (clearStaleIdentityProviderCookies). A second dead page keeps the tab and
    * the wait. Returns whether a re-issue was started. */
   private async reissueDeadSignInPage(job: ActiveJob, tabID: number, url: string, recognized: boolean): Promise<boolean> {
     const state = job as ActiveJob & SignInRouteState;
@@ -5481,7 +5488,9 @@ export class Bridge {
       if (job?.status !== "auth_pending" || job.tab_id !== tabID) return;
       const tab = await this.deps.tabs.get(tabID);
       if (tab.url !== deadURL) return;
-      await this.clearDeadIdentityProviderCookies(jobID, tab, tabID, deadURL);
+      // Only a confirmed stale request loses cookies; a generic dead or
+      // error page keeps every one.
+      await this.clearStaleIdentityProviderCookies(jobID, tabID, deadURL);
       await this.deps.tabs.update(tabID, { url: route });
     } catch {
       // The tab or the daemon went away; the tab and the wait stay.
@@ -5491,25 +5500,49 @@ export class Bridge {
     }
   }
 
-  /** Remove the cookies of exactly the dead identity-provider page's host,
-   * in the tab's own cookie store: host-only cookies of that host and domain
-   * cookies whose domain is that host. A parent domain's cookies and other
-   * subdomains' stay. Called before the dead-page re-issue and before the
-   * stale-request re-drive; at most once per sign-in occurrence across both
-   * (`signin_cookies_cleared`, cleared when the sign-in settles off the
-   * identity provider). Skipped for a host that is a provider, adapter or
-   * library host (an acquisition landing is never signed out), and without
-   * host permission for it (the cookies API needs it). Never throws: a
-   * failed removal leaves the navigation to run as before. Logs the count
-   * only, never a cookie name or value. */
-  private async clearDeadIdentityProviderCookies(jobID: string, tab: TabInfo, tabID: number, deadURL: string): Promise<void> {
+  /** Remove the identity provider's session cookies of exactly the stale
+   * page's host, in the tab's own cookie store, immediately before the one
+   * route re-issue or the stale-request re-drive (ADR-0028, amendment
+   * 2026-12-11). Each condition is checked here:
+   * - a confirmed stale request: the tab, read now, still shows `deadURL`, an
+   *   identity-provider page that the auth-failure detector names
+   *   `stale_sso` and whose title says "stale request". A generic
+   *   identity-provider error or dead page keeps every cookie;
+   * - a cookie whose domain is exactly that host (host-only, or a domain
+   *   cookie of that host) and that the browser marks `session`. Persistent
+   *   cookies, a parent domain's and other subdomains' cookies, and a cookie
+   *   whose session or host-only flag is missing or contradicts its domain
+   *   stay;
+   * - the cookie the browser would take: chrome.cookies.remove picks by
+   *   address and name, not by domain, so immediately before each removal
+   *   cookies.get with the same details must answer a cookie with the listed
+   *   one's name, domain, host-only flag, path, session flag, store and
+   *   partition. Any other answer leaves the cookie;
+   * - the tab still shows that stale page, read again before each removal: a
+   *   sign-in the person starts meanwhile keeps the rest.
+   * Only removals the browser answers with a cookie count. At most once per
+   * sign-in occurrence across both paths (`signin_cookies_cleared`, cleared
+   * when the sign-in settles off the identity provider); skipped for a
+   * provider, adapter or library host and without host permission for that
+   * host. Never throws; logs the count only, never a cookie name or value. */
+  private async clearStaleIdentityProviderCookies(jobID: string, tabID: number, deadURL: string): Promise<void> {
     const cookies = this.deps.cookies;
     if (cookies === undefined) return;
     try {
+      const staleTab = async (): Promise<TabInfo | undefined> => {
+        const tab = await this.within(this.deps.tabs.get(tabID), AGENT_V2_CALL_MS, undefined);
+        return tab !== undefined && tab.url === deadURL && isAuthenticationURL(deadURL) &&
+          detectAuthFailure(deadURL, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? "") ? tab : undefined;
+      };
+      const tab = await staleTab();
+      if (tab === undefined) {
+        console.info("papio: identity-provider cookies kept: the page is not a confirmed stale request", jobID);
+        return;
+      }
       const url = new URL(deadURL);
       const host = url.hostname.toLowerCase();
       const job = findByJob(this.store, jobID) as (ActiveJob & SignInRouteState) | undefined;
-      if (job === undefined || job.signin_cookies_cleared === true) return;
+      if (job === undefined || job.tab_id !== tabID || job.signin_cookies_cleared === true) return;
       const libraryHosts = [...(this.store.resolverOrigins ?? []), ...(job.institution_origin === undefined ? [] : [job.institution_origin])]
         .flatMap((origin) => {
           try {
@@ -5520,11 +5553,11 @@ export class Bridge {
         });
       if (hostMatches(host, job.provider_hosts) || libraryHosts.includes(host) ||
         this.deps.adapterSpecs.some((spec) => adapterSupportsHost(host, spec))) {
-        console.info("papio: dead sign-in page cookies kept: the host is an acquisition landing", jobID);
+        console.info("papio: stale sign-in page cookies kept: the host is an acquisition landing", jobID);
         return;
       }
       if (!(await this.deps.permissions.contains({ origins: [`${url.protocol}//${host}/*`] }).catch(() => false))) {
-        console.info("papio: dead sign-in page cookies kept: no host permission", jobID);
+        console.info("papio: stale sign-in page cookies kept: no host permission", jobID);
         return;
       }
       let storeId = tab.cookieStoreId;
@@ -5537,24 +5570,34 @@ export class Bridge {
       const found = await cookies.getAll({ domain: host, ...(storeId === undefined ? {} : { storeId }) });
       let removed = 0;
       for (const cookie of found) {
-        const domain = cookie.domain.replace(/^\./, "").toLowerCase();
-        if (domain !== host) continue;
+        const domain = cookie.domain.toLowerCase();
+        if (cookie.session !== true || typeof cookie.hostOnly !== "boolean" || domain.replace(/^\./, "") !== host ||
+          cookie.hostOnly === domain.startsWith(".")) continue;
+        const cookieStore = cookie.storeId ?? storeId;
+        const details: CookieRemoval = {
+          url: `${cookie.secure ? "https" : "http"}://${host}${cookie.path}`,
+          name: cookie.name,
+          ...(cookieStore === undefined ? {} : { storeId: cookieStore }),
+          ...(cookie.partitionKey === undefined ? {} : { partitionKey: cookie.partitionKey }),
+        };
         try {
-          const cookieStore = cookie.storeId ?? storeId;
-          await cookies.remove({
-            url: `${cookie.secure ? "https" : "http"}://${domain}${cookie.path}`,
-            name: cookie.name,
-            ...(cookieStore === undefined ? {} : { storeId: cookieStore }),
-            ...(cookie.partitionKey === undefined ? {} : { partitionKey: cookie.partitionKey }),
-          });
-          removed += 1;
+          const selected = await cookies.get(details);
+          if (selected === null || selected === undefined || selected.name !== cookie.name || selected.domain !== cookie.domain ||
+            selected.hostOnly !== cookie.hostOnly || selected.path !== cookie.path || selected.session !== true ||
+            (selected.storeId ?? storeId) !== cookieStore ||
+            (selected.partitionKey?.topLevelSite ?? null) !== (cookie.partitionKey?.topLevelSite ?? null) ||
+            (selected.partitionKey?.hasCrossSiteAncestor ?? null) !== (cookie.partitionKey?.hasCrossSiteAncestor ?? null)) continue;
+          // A sign-in started meanwhile keeps the rest.
+          if ((await staleTab()) === undefined) break;
+          const result = await cookies.remove(details);
+          if (result !== null && result !== undefined) removed += 1;
         } catch {
           // One cookie that will not go does not stop the others.
         }
       }
-      console.info(`papio: removed ${removed} identity-provider cookie(s) before reopening a dead sign-in page's route`, jobID);
+      console.info(`papio: removed ${removed} identity-provider session cookie(s) before reopening a stale sign-in page's route`, jobID);
     } catch {
-      console.info("papio: dead sign-in page cookie removal failed; reopening its route without it", jobID);
+      console.info("papio: stale sign-in page cookie removal failed; reopening its route without it", jobID);
     }
   }
 
@@ -19924,13 +19967,12 @@ export class Bridge {
       }
       await this.chargeAuthAttempt(job.job_id, job.tab_id);
       // The re-drive is committed: before it, remove the stale identity
-      // provider host's cookies, or the fresh exchange meets the same stale
-      // page. Shares the dead-page re-issue's once-per-occurrence bound.
+      // provider host's session cookies, or the fresh exchange meets the same
+      // stale page. The removal confirms the stale page itself and shares the
+      // dead-page re-issue's once-per-occurrence bound.
       try {
         const tab = await this.deps.tabs.get(job.tab_id);
-        if (typeof tab.url === "string" && isAuthenticationURL(tab.url) &&
-          detectAuthFailure(tab.url, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? ""))
-          await this.clearDeadIdentityProviderCookies(job.job_id, tab, job.tab_id, tab.url);
+        if (typeof tab.url === "string") await this.clearStaleIdentityProviderCookies(job.job_id, job.tab_id, tab.url);
       } catch {
         // The tab is gone; the re-drive below decides what that means.
       }
@@ -27633,6 +27675,7 @@ function realDeps(): BridgeDeps {
     ...(chrome.cookies === undefined ? {} : {
       cookies: {
         getAll: (details) => chrome.cookies.getAll(details),
+        get: (details) => chrome.cookies.get(details),
         remove: (details) => chrome.cookies.remove(details),
         getAllCookieStores: () => chrome.cookies.getAllCookieStores(),
       },

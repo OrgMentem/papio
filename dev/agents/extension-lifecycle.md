@@ -84,24 +84,36 @@ Read this reference before work in this area. Paths in code spans and commands a
   The in-memory maps (`signInPageTabs`, `wallRenewedAt`, `wallLeases`) are
   caches of that record. Rules for which pages count as sign-in are in
   [Browser sessions](browser-sessions.md).
-- **A dead identity-provider page gets one re-issue, and its host's cookies go
-  first.** A waiting tab that made progress and settles on an identity-provider
-  page with nothing to do (`reissueDeadSignInPage`: a stale-request or error
-  page) is re-issued once per sign-in occurrence; the durable
-  `signin_dead_reissued` marker is the once-only latch. While the worker still
-  holds the offer URL, a stale-request page is re-driven through it instead
-  (`redriveStaleHandoff`). Immediately before either navigation,
-  `clearDeadIdentityProviderCookies` removes the cookies of exactly the dead
-  page's host in the tab's cookie store (Chrome: the store from
-  `cookies.getAllCookieStores` that lists the tab; Firefox: `tab.cookieStoreId`),
-  at most once per sign-in occurrence across both paths (the durable
-  `signin_cookies_cleared` marker, cleared with the other sign-in route fields
-  when the tab settles off the identity provider). It never touches a parent
-  domain, another subdomain, or a provider, adapter or library host, skips
-  removal without host permission for that host, and a failed removal never
-  blocks the navigation. It logs the count only. Without it an identity
-  provider with an old session cookie answers every re-issue with the same
-  stale page (ADR-0028, amendment 2026-12-11).
+- **A dead identity-provider page gets one re-issue; a stale-request page
+  loses its host's session cookies first.** A waiting tab that made progress
+  and settles on an identity-provider page with nothing to do
+  (`reissueDeadSignInPage`: a stale-request or error page) is re-issued once
+  per sign-in occurrence; the durable `signin_dead_reissued` marker is the
+  once-only latch. While the worker still holds the offer URL, a
+  stale-request page is re-driven through it instead (`redriveStaleHandoff`).
+  Immediately before either navigation, `clearStaleIdentityProviderCookies`
+  removes cookies only when every condition holds: the tab, read then, still
+  shows a confirmed stale request (an identity-provider page that
+  `detectAuthFailure` names `stale_sso`, with "stale request" in its title;
+  a generic error or dead page keeps every cookie); the cookie's domain is
+  exactly that host and the browser marks it `session` (persistent cookies,
+  a parent domain's and other subdomains' cookies, and a cookie with a
+  missing or contradictory flag stay); `cookies.get` with the removal's own
+  details, immediately before, answers that same cookie (name, domain,
+  host-only flag, path, session flag, store and partition), because
+  `cookies.remove` selects by address and name; and the tab still shows the
+  stale page just before the removal, so a sign-in the person starts
+  meanwhile keeps the rest. It works in the tab's cookie store (Chrome: the
+  store from `cookies.getAllCookieStores` that lists the tab; Firefox:
+  `tab.cookieStoreId`), at most once per sign-in occurrence across both
+  paths (the durable `signin_cookies_cleared` marker, cleared with the other
+  sign-in route fields when the tab settles off the identity provider). It
+  never touches a provider, adapter or library host, skips removal without
+  host permission for that host, counts only removals the browser answers
+  with a cookie, and a failed removal never blocks the navigation. It logs
+  the count only. Without it an identity provider with an old session
+  cookie answers every re-issue with the same stale page (ADR-0028,
+  amendment 2026-12-11).
 
 ## Current reload procedure
 
