@@ -177,6 +177,7 @@ func (t *TypeSafe) Decide(ctx context.Context, o ObservationV2) (DecisionV2, err
 	if err := ctx.Err(); err != nil {
 		return DecisionV2{}, err
 	}
+	o = BoundObservation(o)
 	keys := typeSafeChoices(NewPrompt(o))
 	criteria := make(map[string]string, len(keys))
 	for _, key := range keys {

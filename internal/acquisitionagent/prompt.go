@@ -56,6 +56,79 @@ type Prompt struct {
 	GotoURL bool
 }
 
+// MaxObservationBytes bounds the JSON encoding of the observation every
+// backend sends. A valid ObservationV2 encodes to more than 1 MiB at its
+// limits, while TypeSafe accepts at most 64,000 tokens in one request; at a
+// pessimistic two bytes for each token, 64 KiB of observation leaves room for
+// 255 choice criteria and the instructions. Real pages fit without trimming.
+const MaxObservationBytes = 64 << 10
+
+// BoundObservation returns o when its JSON encoding fits MaxObservationBytes,
+// otherwise a trimmed copy that fits. Trimming is deterministic and keeps the
+// observation valid: whole options from the end of each select (from the
+// last control backward; every select keeps one), then controls from the end
+// that are not PDF links, then text lines from the end, then PDF links from
+// the end. The work, page, history and text sources are never trimmed and
+// fit alone. Build the prompt from the returned observation, so the offered
+// actions match the controls actually sent; a decision valid for it is valid
+// for o. The caller's slices are never modified.
+func BoundObservation(o ObservationV2) ObservationV2 {
+	return boundObservation(o, MaxObservationBytes)
+}
+
+func boundObservation(o ObservationV2, budget int) ObservationV2 {
+	size := encodedSize(o)
+	if size <= budget {
+		return o
+	}
+	// Each removal subtracts the element's exact encoded size and its
+	// separating comma, which exists while more than one element remains.
+	removed := func(element any, remaining int) int {
+		n := encodedSize(element)
+		if remaining > 1 {
+			n++
+		}
+		return n
+	}
+	controls := slices.Clone(o.Controls)
+	for i := len(controls) - 1; i >= 0 && size > budget; i-- {
+		options := controls[i].Options
+		for len(options) > 1 && size > budget {
+			size -= removed(options[len(options)-1], len(options))
+			options = options[:len(options)-1]
+		}
+		controls[i].Options = options
+	}
+	isPDFLink := func(c ControlV2) bool { return c.Role == "link" && c.PDF != nil && *c.PDF }
+	for _, keepPDF := range []bool{true, false} {
+		for i := len(controls) - 1; i >= 0 && size > budget; i-- {
+			if keepPDF && isPDFLink(controls[i]) {
+				continue
+			}
+			size -= removed(controls[i], len(controls))
+			controls = slices.Delete(controls, i, i+1)
+		}
+		if keepPDF {
+			text := o.Text
+			for len(text) > 0 && size > budget {
+				size -= removed(text[len(text)-1], len(text))
+				text = text[:len(text)-1]
+			}
+			o.Text = text
+		}
+	}
+	o.Controls = controls
+	return o
+}
+
+func encodedSize(v any) int {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return len(raw)
+}
+
 // NewPrompt offers, for a valid observation, exactly the actions that
 // ValidateDecisionV2 accepts for it: a control action names an enabled
 // control whose role fits the kind, and a type names an offered text source.

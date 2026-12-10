@@ -280,3 +280,72 @@ func TestAgentConfigSetRejectsInvalidSettingsBeforeAnyPrompt(t *testing.T) {
 		})
 	}
 }
+
+// `config credentials status` reports the legacy TypeSafe variable as the
+// profile's backend sees it: openai and command never read it.
+func TestCredentialStatusEnvironmentOverrideFollowsTheBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		agent *config.Agent
+		want  string
+	}{
+		{"typesafe", &config.Agent{Backend: "typesafe"}, "enabled"},
+		{"no section", nil, "enabled"},
+		{"openai", &config.Agent{Backend: "openai", Model: "m", BaseURL: "https://llm.example/v1"}, "ignored"},
+		{"command", &config.Agent{Backend: "command", Command: []string{"/usr/local/bin/agent"}}, "ignored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCredentialCLIFixture(t)
+			cfg := f.config()
+			cfg.Agent = tc.agent
+			f.write(cfg)
+			f.env["PAPIO_TYPESAFE_API_KEY"] = "legacy-private"
+			if err := f.run([]string{"status", "agent.typesafe"}, ""); err != nil {
+				t.Fatal(err)
+			}
+			var envelope struct {
+				Credentials []credentialStatusRow `json:"credentials"`
+			}
+			if err := json.Unmarshal(f.out.Bytes(), &envelope); err != nil || len(envelope.Credentials) != 1 || envelope.Credentials[0].EnvironmentOverride != tc.want {
+				t.Fatalf("status %s: %v", f.out.String(), err)
+			}
+			f.assertNoSecret(nil, "legacy-private")
+		})
+	}
+}
+
+// Every path that enables agent decisions states what leaves the machine and
+// what never does, before it reads a key.
+func TestAgentDisclosureNamesWhatIsSentAndWhatIsNot(t *testing.T) {
+	for name, run := range map[string]func(*credentialCLIFixture) error{
+		"agent set typesafe": func(f *credentialCLIFixture) error {
+			return f.runAgent([]string{"set", "--key-stdin"}, "private-key\n")
+		},
+		"agent set openai": func(f *credentialCLIFixture) error {
+			return f.runAgent([]string{"set", "--backend", "openai", "--model", "m", "--base-url", "https://llm.example/v1", "--key-stdin"}, "private-key\n")
+		},
+		"agent set command": func(f *credentialCLIFixture) error {
+			return f.runAgent([]string{"set", "--backend", "command", "--command", "/usr/local/bin/agent"}, "")
+		},
+		"credentials set": func(f *credentialCLIFixture) error {
+			return f.run([]string{"set", "agent.typesafe", "--key-stdin"}, "private-key\n")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCredentialCLIFixture(t)
+			if err := run(f); err != nil {
+				t.Fatal(err)
+			}
+			text := f.diagnostic.String()
+			for _, phrase := range []string{"DOI and title", "host, path and title", "120 lines of visible page text", "control labels with link host and path", "action history",
+				"Query strings, fragments, cookies, typed values, password and card fields, and PDF bytes are never sent"} {
+				if !strings.Contains(text, phrase) {
+					t.Fatalf("disclosure lacks %q: %s", phrase, text)
+				}
+			}
+			if strings.Contains(text, "bounded titles") {
+				t.Fatal("old disclosure printed")
+			}
+		})
+	}
+}

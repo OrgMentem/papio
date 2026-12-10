@@ -42,12 +42,17 @@ func legacyAgentCredentialStatus(ctx context.Context, cfg config.Config, deps cr
 	// Only this consumer is requested: avoid reading unrelated vault entries.
 	selected := config.Config{Path: cfg.Path, DataDir: cfg.DataDir, Agent: cfg.Agent}
 	runtime := runtimecredential.Resolve(ctx, selected, deps.store, deps.legacyStore.Load, deps.lookupEnv)
+	backend := ""
+	if cfg.Agent != nil {
+		backend = cfg.Agent.Backend
+	}
+	override := agentOverride(deps, backend, false)
 	for _, status := range runtime.Statuses() {
 		if status.Target == "agent.typesafe" {
-			return credentialStatusRow{Target: status.Target, Reference: status.Reference, Source: status.Source, State: status.State, EnvironmentOverride: agentEnvironmentStatus(deps, false)}
+			return credentialStatusRow{Target: status.Target, Reference: status.Reference, Source: status.Source, State: status.State, EnvironmentOverride: override}
 		}
 	}
-	return credentialStatusRow{Target: "agent.typesafe", Source: "none", State: "not_configured", EnvironmentOverride: agentEnvironmentStatus(deps, false)}
+	return credentialStatusRow{Target: "agent.typesafe", Source: "none", State: "not_configured", EnvironmentOverride: override}
 }
 
 type credentialMigrationResult struct {

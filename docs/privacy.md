@@ -1,6 +1,6 @@
 # Privacy policy
 
-_Last updated: 2026-09-20_
+_Last updated: 2026-12-10_
 
 *papio* runs on your computer. It has no hosted service, user account, telemetry, or
 analytics. This policy covers the *papio* application (daemon and CLI) and the
@@ -21,7 +21,8 @@ PMID, arXiv ID, or title. Some services also receive your configured email addre
 or API credentials. The table below lists every destination and the data it receives.
 
 If you configure the optional agent acquisition backend, the daemon also sends
-a limited article observation to TypeSafe as described below.
+an observation of the publisher page to that backend (TypeSafe, an
+OpenAI-compatible endpoint, or a local command), as described below.
 
 ## Requests to third-party services
 
@@ -31,7 +32,7 @@ column lists anything else sent.
 
 | Service | Data sent besides the lookup | Used for | Default |
 | --- | --- | --- | --- |
-| `api.typesafe.ai` | your TypeSafe key; article DOI, bounded article title, sanitized visible control labels/roles/disabled states, opaque IDs and observation revision | Optional agent acquisition decisions | Off — requires explicit `papio config agent set` enrollment or `PAPIO_TYPESAFE_API_KEY` in the daemon environment |
+| The configured agent backend: `api.typesafe.ai`, the `[agent] base_url` endpoint, or the local `[agent] command` | your key for that backend (none for a command); for each decision, the work's DOI and title, the page's host, path and title, up to 120 lines of visible page text, control labels and states with link host and path, and the attempt's action history. Never query strings, fragments, cookies, typed values, password or card fields, or PDF bytes | Optional agent acquisition decisions | Off — requires explicit `papio config agent set` enrollment or `PAPIO_TYPESAFE_API_KEY` in the daemon environment |
 | `api.unpaywall.org` | your `email` (required by their terms) | Resolving a DOI | **On** |
 | `api.crossref.org` | your `email`, if set | Adding metadata to a title-only request; checking a DOI's registered version relations when other candidates are exhausted | **On** |
 | `api.labs.crossref.org` | your `email`, if configured | Daily retraction checks for papers *papio* acquired (and your wider library when `retraction.scope = "library"`) | **On** |
@@ -165,20 +166,30 @@ only to you and are never transmitted anywhere.
 
 ## Agent acquisition
 
-Saving a key with `papio config agent set`, or supplying
-`PAPIO_TYPESAFE_API_KEY` to the daemon, enables cloud decisions for
-eligible delegated acquisitions. The extension sends the local daemon a matching
-article DOI, a title of at most 400 characters, and at most 80 visible article
-controls with labels of at most 240 characters. TypeSafe receives that projection
-and your TypeSafe credential. The projection excludes page URLs, document bodies,
-form values, browser credentials, account areas and unrelated tabs. URL-like and
-credential-like strings in labels are redacted. Labels are page-derived text;
-this minimization is not a guarantee that all possible personal text is detected.
+Choosing an agent backend with `papio config agent set`, or supplying
+`PAPIO_TYPESAFE_API_KEY` to the daemon, enables model decisions for eligible
+delegated acquisitions. For each decision, the daemon sends the configured
+backend (TypeSafe, the OpenAI-compatible endpoint at `base_url`, or the local
+`command` on its standard input) one observation of the page. It contains:
+
+- the work's DOI and title;
+- the page's host, path and title, its content type and HTTP status;
+- up to 120 lines of visible page text, each at most 240 characters;
+- up to 120 controls: their labels, roles and states, the option labels of a
+  list, and a link's host and path;
+- up to 12 history lines that describe the attempt's earlier actions.
+
+The observation never contains query strings, URL fragments, cookies or
+browser storage, the values typed into fields, password or card fields, content
+inside a challenge frame, or PDF bytes. A key-bearing backend also receives your
+key for it; the `command` backend receives no key and no `PAPIO_` environment
+variable. Page text and labels are page-derived; *papio* does not detect every
+possible personal text in them.
 
 Saved integration credentials use macOS Keychain, Windows Credential Manager
 or Linux Secret Service. Config stores typed references; it does not receive
 resolved secrets. References survive config moves but do not sync secrets to
-another machine. Each profile explicitly chooses its records, and TypeSafe
+another machine. Each profile explicitly chooses its records, and agent
 setup enrolls only that profile. Webhook records include the complete endpoint
 URL because its path or query can contain a token.
 
@@ -200,17 +211,17 @@ claim the provider has authenticated them. Browser passwords, cookies and SSO
 remain browser-owned; Zotero credentials remain zotio-owned.
 
 The daemon retains request/permit IDs, observation revisions, outcomes and usage
-counts locally. It does not retain the model projection or raw response in those
+counts locally. It does not retain the observation or raw response in those
 receipts. Existing diagnostic captures remain separate and local. No repair trace
-or analytics is sent to OrgMentem. The decision interface also accepts local
-backends without cloud credentials; a local model runtime is not yet bundled.
+or analytics is sent to OrgMentem. The `command` backend runs a program you
+choose on this computer and needs no cloud credential.
 
 For Firefox agent downloads, the extension sends the local daemon the exact
 browser download path, size, start time and download ID. The path stays local
 and is not retained in the job's event receipts or sent to the model. The daemon
 copies only a new file from its configured download directory and keeps the
 browser's original file. A restart before publication can leave an incomplete
-attempt; Papio does not repeat the click to recover it.
+attempt; *papio* does not repeat the click to recover it.
 
 ## Permissions
 
