@@ -228,6 +228,7 @@ import {
 } from "./control";
 import type { TabChangeInfo, TabGroupInfo, TabInfo, WindowInfo } from "./browser-types";
 import { MATERIALIZE_PAGE_PATH, POPUP_PAGE_PATH } from "./page-paths";
+import { AGENT_PDF_MAX_BYTES, OFFSCREEN_SAVE_CHANNEL, type OffscreenSaveMessage, type OffscreenSaveReply } from "./offscreen-save";
 import {
   isTabAbsenceRejection,
   PRIVATE_SURFACE_PURPOSE,
@@ -1225,6 +1226,8 @@ export interface BridgeDeps {
       url: string;
       active: boolean;
       windowId?: number;
+      /** A tab the agent opens for a link that names a new browsing context. */
+      openerTabId?: number;
     }): Promise<TabInfo>;
     remove(tabID: number): Promise<void>;
     get(tabID: number): Promise<TabInfo>;
@@ -1317,6 +1320,12 @@ export interface BridgeDeps {
   objectURLs?: { create(blob: Blob): string; revoke(url: string): void };
   /** Extension-page broadcast channel (runtime.onMessage), distinct from tabs.sendMessage content-script delivery. */
   runtimeSendMessage?(message: object): Promise<unknown>;
+  /** chrome.offscreen (Chrome only): the agent's save_pdf turns PDF bytes into
+   * a blob URL there, because a service worker cannot. Absent elsewhere. */
+  offscreen?: {
+    createDocument(parameters: { url: string; reasons: string[]; justification: string }): Promise<void>;
+    closeDocument(): Promise<void>;
+  };
   /** chrome.windows seam. When present (and the user setting allows), broker
    * tabs use one dedicated minimized "work window" instead of the user's tab
    * strip, except an adapter whose SPA needs a visible window. A tab otherwise
@@ -1614,6 +1623,12 @@ interface DownloadTrack {
    * loop writes a history line and asks again instead of ending the attempt.
    * The hook re-arms the track. */
   agentV2?: (event: AgentV2DownloadEvent) => void;
+  /** v2: the document a dispatched action came from. Chrome may omit a
+   * download's tabId, so its referrer and start time bind it here. */
+  agentSource?: { url: string; tabID: number; dispatchedAt: number };
+  /** v2 save_pdf: while set, only the save's own download (bound by its
+   * exact URL and returned id) joins the job; nothing inferred does. */
+  agentSave?: { url: string; id?: number };
 }
 /** Local loop bookkeeping on the existing persisted job, never authority. */
 interface AgentJobState {
@@ -1715,8 +1730,50 @@ function agentV2Refusal(result: AgentPageResult | undefined): string {
     case "not_select": return "not a list";
     case "option_range": return "no such option";
     case "not_link": return "not a link";
+    case "too_large": return "the file is too large";
+    case "fetch_failed": return "the PDF could not be fetched";
     default: return "the action failed";
   }
+}
+
+/** Every awaited browser call inside the v2 loop has this bound, so a page
+ * that never answers cannot hold the drive slot. */
+const AGENT_V2_CALL_MS = 20_000;
+/** A navigation the agent caused, its redirect chain included, settles
+ * within this. */
+const AGENT_V2_NAVIGATION_MS = 45_000;
+/** v1's grace for a click that names a download to produce its receipt. */
+const AGENT_V2_DOWNLOAD_GRACE_MS = 45_000;
+/** Reading a large PDF in the page, or one of its chunks. */
+const AGENT_V2_PDF_READ_MS = 120_000;
+/** A follow-up after a stop (outcome, park, sign-in wait) gets this long. */
+const AGENT_V2_FOLLOW_UP_MS = 60_000;
+/** Longest a saved PDF's blob lives when its download never ends. */
+const AGENT_PDF_SAVE_HOLD_MS = 10 * 60_000;
+/** Committed navigations only the person in the tab makes. */
+const AGENT_V2_OPERATOR_TRANSITIONS: Record<string, true> = {
+  typed: true, auto_bookmark: true, generated: true, keyword: true, keyword_generated: true, start_page: true,
+};
+/** Derived beside the declared popup; see rule://extension-page-path-derived. */
+const OFFSCREEN_PAGE_PATH = POPUP_PAGE_PATH.replace(/[^/]*$/, "offscreen.html");
+/** A running v2 loop's watch on its bound tab. */
+interface AgentV2Watch {
+  tabID: number;
+  committed(details: { transitionType?: string; transitionQualifiers?: string[] }): void;
+  opened(tabID: number): void;
+}
+/** History back in the bound tab; false when it has no earlier page.
+ * Self-contained for chrome.scripting.executeScript. */
+function agentV2HistoryBack(): boolean {
+  if (history.length <= 1) return false;
+  history.back();
+  return true;
+}
+/** Text bound for the daemon keeps an address's host and path only. agentPage
+ * already strips scheme URLs and `?key=value`; this also drops the query or
+ * fragment of a bare `host/path?token`. */
+function agentV2Scrub(text: string): string {
+  return text.replace(/(\S*[/.]\S*?)[?#]\S*/g, "$1");
 }
 
 /** Fixed local gate names only; never include page data in a skip diagnostic. */
@@ -3106,6 +3163,12 @@ export class Bridge {
   private keepaliveAlarmHandledAt = 0;
   private readonly downloads = new Map<string, DownloadTrack>();
   private readonly agentLoops = new Map<string, object>();
+  /** Running v2 loops' watches on their bound tabs, by loop token. */
+  private readonly agentV2Watches = new Map<object, AgentV2Watch>();
+  /** One offscreen document at a time: PDF saves wait in this chain. */
+  private offscreenTail: Promise<void> = Promise.resolve();
+  /** A saved PDF's download id -> the release of its offscreen blob. */
+  private readonly agentPDFSaves = new Map<number, () => Promise<void>>();
   private readonly agentNavigations = new Map<string, AgentNavigation>();
   /** Fresh on every worker life. Persisted numeric download IDs never regain
    * authority through the surface lifecycle's heuristic browser continuity. */
@@ -6974,6 +7037,9 @@ export class Bridge {
     await this.restoreProviderDrainLeaseTimers();
     await this.reconcileDirectDownloads();
     await this.reconcileGenericDownloads();
+    // A worker that died during a PDF save left no tracked save behind; its
+    // offscreen document and blob go with it.
+    if (this.deps.offscreen !== undefined) await this.within(this.deps.offscreen.closeDocument(), AGENT_V2_CALL_MS, undefined);
     // Reconcile persisted papio groups, ledger identity, and any close
     // tombstone before any new fold can race the startup repair and
     // multiply groups in the same browser window (surfaceReady barrier).
@@ -7545,6 +7611,7 @@ export class Bridge {
       });
       n.onCommitted?.addListener((d) => {
         if (d.frameId !== 0) return;
+        for (const watch of this.agentV2Watches.values()) if (watch.tabID === d.tabId) watch.committed(d);
         for (const pending of this.agentNavigations.values()) {
           if (pending.tabID !== d.tabId) continue;
           pending.departed = true;
@@ -13561,6 +13628,9 @@ export class Bridge {
     if (this.listenersBound) return;
     this.listenersBound = true;
     this.deps.tabs.onUpdated.addListener((tabID, change, tab) => {
+      // A tab the bound tab of a running v2 loop opened joins that attempt.
+      if (tab.openerTabId !== undefined)
+        for (const watch of this.agentV2Watches.values()) if (watch.tabID === tab.openerTabId && watch.tabID !== tabID) watch.opened(tabID);
       this.viewerRules.noteViewerRuleChild(tabID, tab.openerTabId);
       this.surfaces.touchTab(tabID);
       if (change.url !== undefined)
@@ -19832,10 +19902,16 @@ export class Bridge {
         // A dead worker cannot recover its DOM observations. Existing exact-ID
         // downloads reconcile normally; otherwise leave this attempt human.
         if (!this.downloads.has(jobID)) {
+          const lost = job.generic_drive_epoch;
+          const detail = (job as ActiveJob & AgentJobState).agent_fallback_detail ??
+            "Article agent fallback stopped after a worker restart; operator action is required.";
           if (this.agentActionsV2Negotiated() && !this.handoffOutcomeSent.has(`${jobID}:ui_changed`))
-            this.sendAgentGateV2(jobID, job.generic_drive_epoch, "authority_lost");
-          void this.emitGenericUnknown(jobID,
-            (job as ActiveJob & AgentJobState).agent_fallback_detail ?? "Article agent fallback stopped after a worker restart; operator action is required.", job.generic_drive_epoch);
+            this.sendAgentGateV2(jobID, lost, "authority_lost");
+          // Settle the exact epoch the lost attempt held before reporting the
+          // provider outcome, so its permit cannot block new work.
+          void (job.generic_terminal === true ? Promise.resolve(undefined) : this.sendGenericEpochResult(jobID, lost, "unknown", detail))
+            .then(() => this.emitGenericUnknown(jobID, detail, lost))
+            .catch(() => console.error("papio: lost agent attempt could not be settled"));
         }
         return undefined;
       }
@@ -21408,15 +21484,13 @@ export class Bridge {
    * an action. No page-identity gate runs here: the job's DOI and title
    * travel as data, and the daemon validates the downloaded file.
    *
-   * This wave binds ONE document, the entry tab's origin and path. The next
-   * wave plugs in at two places and leaves the rest of the loop as it is:
-   * - `boundDocument`: successor documents and the job's one child tab;
-   * - `dispatch`: the `open`/`goto`/`back`/`save_pdf` case, and the `new_tab`
-   *   result of a click.
-   * Every stop sends `agent_gate_v2` before the epoch result. */
+   * One attempt spans documents (spec 1.5). Exactly one document is bound at
+   * a time: the job's tab or the one child tab it opened, at the address
+   * where a navigation settled. A navigation by the person in the tab ends
+   * the attempt. Every awaited browser call is bounded, and every stop sends
+   * `agent_gate_v2` before the epoch result. */
   private async runAgentLoopV2(job: ActiveJob, epoch: ProviderDriveEpoch, key: string, token: object, held?: GenericHeldResult): Promise<void> {
     const jobID = job.job_id;
-    const tabID = job.tab_id;
     const drive = this.handoffDrives.get(jobID);
     const generation = this.portGeneration;
     const holderGeneration = this.lastKnownBrowserHolderGeneration;
@@ -21427,14 +21501,22 @@ export class Bridge {
     let effectToken: string | undefined;
     let leaseOwner: string | undefined;
     let started = false;
+    // Another path took the job's download while this attempt waited for
+    // the effect slot; that path owns the job.
+    let yielded = false;
     let track = undefined as DownloadTrack | undefined;
-    let entry = undefined as URL | undefined;
+    let bound = { tabID: job.tab_id, url: undefined as URL | undefined };
     let stop = undefined as AgentV2Stop | undefined;
     let downloadEvent = undefined as AgentV2DownloadEvent | undefined;
+    let operatorNavigated = false;
+    let backRequested = false;
+    let openedChild = undefined as number | undefined;
+    let pageTimedOut = false;
     // One line per step, oldest dropped first. An action's outcome shows only
-    // in the next observation, so its key waits in `pending` until then.
+    // at the next observation, so its key, the revision it acted on and the
+    // document it left wait in `pending` until then.
     const history: string[] = [];
-    let pending = undefined as { key: string; revision: string } | undefined;
+    let pending = undefined as { key: string; revision: string; tabID: number; href: string | undefined } | undefined;
     const record = (line: string): void => {
       history.push(agentV2Text(line, AGENT_V2_LIMITS.historyLineChars));
       if (history.length > AGENT_V2_LIMITS.historyLines) history.shift();
@@ -21445,7 +21527,7 @@ export class Bridge {
     };
     const sameEpoch = (): ActiveJob | undefined => {
       const current = findByJob(this.store, jobID);
-      return this.portGeneration === generation && current?.tab_id === tabID && current.generic_drive_epoch !== undefined &&
+      return this.portGeneration === generation && current?.tab_id === job.tab_id && current.generic_drive_epoch !== undefined &&
         this.genericEpochKey(jobID, current.generic_drive_epoch) === key ? current : undefined;
     };
     const downloaded = () => (track?.ids.size ?? 0) > 0;
@@ -21470,24 +21552,43 @@ export class Bridge {
       this.deps.setTimeout(resolve, ms);
       return promise;
     };
-    const page = async (request: AgentPageRequest): Promise<AgentPageResult | undefined> =>
-      (await this.deps.scripting.executeScript({ target: { tabId: tabID }, func: agentPage, args: [request] })
-        .catch(() => []))[0]?.result as AgentPageResult | undefined;
-    const setPendingUntil = (until: number | undefined): Promise<void> => this.update(store => authorized(true)
+    const persist = (change: (store: StoreShape) => StoreShape): Promise<void> =>
+      this.within(this.update(change), AGENT_V2_CALL_MS, undefined);
+    // A page call that outlives its bound may still act later, so the
+    // attempt stops rather than act again on that document.
+    const inject = <T>(func: (...args: never[]) => T, args: unknown[], ms = AGENT_V2_CALL_MS): Promise<T | undefined> =>
+      this.within(this.deps.scripting.executeScript({ target: { tabId: bound.tabID }, func, args }), ms, [], () => { pageTimedOut = true; })
+        .then(results => results[0]?.result as T | undefined);
+    const page = (request: AgentPageRequest, ms = AGENT_V2_CALL_MS): Promise<AgentPageResult | undefined> =>
+      inject(agentPage, [request], ms) as Promise<AgentPageResult | undefined>;
+    const liveTab = (): Promise<TabInfo | undefined> => this.within(this.deps.tabs.get(bound.tabID), AGENT_V2_CALL_MS, undefined);
+    const permitted = (url: URL): Promise<boolean> => this.within(
+      this.deps.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] }), AGENT_V2_CALL_MS, false);
+    const setPendingUntil = (until: number | undefined): Promise<void> => persist(store => authorized(true)
       ? { ...store, activeJobs: store.activeJobs.map(current => current.job_id === jobID
         ? { ...current, agent_fallback_pending_until: until } as ActiveJob : current) }
       : store);
+    const downloadNamed = (control: { label: string; pdf?: boolean }) => control.pdf === true || /\b(?:pdf|download)\b/i.test(control.label);
+    const watch: AgentV2Watch = {
+      tabID: bound.tabID,
+      committed: (details) => {
+        const qualifiers = details.transitionQualifiers ?? [];
+        if (AGENT_V2_OPERATOR_TRANSITIONS[details.transitionType ?? ""] === true || qualifiers.includes("from_address_bar") ||
+          (qualifiers.includes("forward_back") && !backRequested)) operatorNavigated = true;
+      },
+      opened: (tabID) => { openedChild ??= tabID; },
+    };
     // The same readiness wait as v1: the loaded document, then the settle
     // interval after its load event. A page that never finishes is observed
     // as it is.
-    const awaitPageReady = async (): Promise<boolean> => {
-      const giveUp = this.deps.now() + AGENT_PAGE_READY_TIMEOUT_MS;
+    const awaitPageReady = async (giveUpMs = AGENT_PAGE_READY_TIMEOUT_MS): Promise<boolean> => {
+      const giveUp = this.deps.now() + giveUpMs;
       for (;;) {
         if (!authorized()) return false;
-        const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
+        const tab = await liveTab();
         const readiness = tab === undefined || tab.status === "loading" ? undefined
-          : (await this.deps.scripting.executeScript({ target: { tabId: tabID }, func: agentPageReadiness })
-            .catch(() => []))[0]?.result as AgentPageReadiness | undefined;
+          : (await this.within(this.deps.scripting.executeScript({ target: { tabId: bound.tabID }, func: agentPageReadiness }),
+            AGENT_V2_CALL_MS, []))[0]?.result as AgentPageReadiness | undefined;
         if (!authorized()) return false;
         if (readiness?.readyState === "complete") {
           const remaining = DEFAULT_RELOAD_SETTLE_MS - (readiness.loadedAgoMs ?? 0);
@@ -21499,29 +21600,53 @@ export class Bridge {
         await wait(DEFAULT_RELOAD_SETTLE_MS);
       }
     };
-    // The single-document binding of this wave: the job's tab stays on the
-    // entry document's origin and path, on a site papio may read. The next
-    // wave binds successor documents and the job's child tab here.
-    const boundDocument = async (): Promise<boolean> => {
+    // The bound document (spec 1.5). A tab the bound tab opened becomes the
+    // bound tab; a navigation binds where its redirect chain settled, on any
+    // http(s) origin papio may read. "moved" means the bound document changed
+    // since the last check, so a decision about the old one is not applied.
+    const boundDocument = async (): Promise<"same" | "moved" | false> => {
+      let moved = false;
+      if (openedChild !== undefined) {
+        const child = openedChild;
+        openedChild = undefined;
+        if (child !== bound.tabID) {
+          pending ??= { key: "page", revision: "", tabID: bound.tabID, href: bound.url?.href };
+          bound = { tabID: child, url: undefined };
+          watch.tabID = child;
+          moved = true;
+        }
+      }
       for (let settled = false; ; settled = true) {
         if (!authorized()) return false;
-        const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
+        if (operatorNavigated) return stopAt("authority_lost");
+        const tab = await liveTab();
         if (!authorized()) return false;
+        if (operatorNavigated) return stopAt("authority_lost");
         if (tab?.url === undefined) return stopAt("page_binding_failed");
         if (tab.status === "loading" && !settled) {
-          if (!(await awaitPageReady())) return false;
+          if (!(await awaitPageReady(AGENT_V2_NAVIGATION_MS))) return false;
           continue;
         }
         if (isNonLandingURL(tab.url)) return stopAt("credentials_required", "sign_in");
         let url: URL;
         try { url = new URL(tab.url); } catch { return stopAt("page_binding_failed"); }
-        if (tab.status === "loading" || url.protocol !== "https:" || url.username || url.password) return stopAt("page_binding_failed");
-        entry ??= url;
-        if (url.origin !== entry.origin || url.pathname !== entry.pathname) return stopAt("page_binding_failed");
-        const permitted = await this.deps.permissions.contains({ origins: [`https://${url.hostname}/*`] }).catch(() => false);
+        if (tab.status === "loading") return stopAt("navigation_failed");
+        if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return stopAt("page_binding_failed");
+        const allowed = await permitted(url);
         if (!authorized()) return false;
-        return permitted === true || stopAt("permission_missing");
+        // No further step is possible on a page papio cannot read.
+        if (!allowed) return stopAt("permission_missing");
+        if (bound.url !== undefined && bound.url.href !== url.href) moved = true;
+        bound.url = url;
+        return moved ? "moved" : "same";
       }
+    };
+    // Every decision is applied to the live document it was made for: the
+    // page function checks the revision of a control action itself, and this
+    // checks it for the rest.
+    const sameRevision = async (revision: string): Promise<boolean> => {
+      const live = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
+      return live?.ok === true && "revision" in live && live.revision === revision;
     };
     // Arm the producer the v1 click path uses before any action that can
     // start a download. Its hook keeps a body that is not a PDF in this
@@ -21529,20 +21654,21 @@ export class Bridge {
     const armDownload = async (): Promise<boolean> => {
       if (track !== undefined) return true;
       if (this.downloads.has(jobID) || sameEpoch()?.download_initiated === true) return false;
-      const browserDownloads = await this.findJobDownloads(jobID);
-      if (!authorized() || browserDownloads.some(item => item.state === "in_progress")) return false;
+      const browserDownloads = await this.within(this.findJobDownloads(jobID), AGENT_V2_CALL_MS, undefined);
+      if (!authorized() || browserDownloads === undefined || browserDownloads.some(item => item.state === "in_progress")) return false;
       const armed: DownloadTrack = { ids: new Set(), ambiguous: false, directOffer: false,
         generic: { candidates: [], index: 0, epoch } };
       // The loop removes this hook as it ends, so a late event takes the
       // ordinary receipt path.
       armed.agentV2 = (event) => {
         armed.ids.clear();
+        delete armed.agentSave;
         this.downloads.set(jobID, armed);
         downloadEvent = event;
       };
       track = armed;
       this.downloads.set(jobID, armed);
-      await this.update(store => authorized() ? patchJob(store, jobID, { download_initiated: true }) : store);
+      await persist(store => authorized() ? patchJob(store, jobID, { download_initiated: true }) : store);
       return authorized();
     };
     // A receipt owns the download. A PDF completes through the ordinary
@@ -21560,7 +21686,7 @@ export class Bridge {
       downloadEvent = undefined;
       record(event.kind === "interrupted" ? "download -> interrupted" : `download -> not a PDF (${event.type})`);
       // The discarded file's id must not reconcile after a worker restart.
-      await this.update(store => {
+      await persist(store => {
         const current = authorized() ? findByJob(store, jobID) : undefined;
         if (current?.generic_drive_epoch === undefined) return store;
         const { in_flight_download_id: _discarded, ...withoutDownload } = current.generic_drive_epoch;
@@ -21568,16 +21694,159 @@ export class Bridge {
       });
       return authorized();
     };
+    // v1's bounded wait after a click that names a download: providers often
+    // disable the control before Chrome announces the file, so the loop asks
+    // again (and maybe clicks again) only after a receipt, a navigation, a
+    // new download control (a menu opened), a gate, or the grace's end.
+    const awaitDownloadGrace = async (before: AgentObservationV2): Promise<boolean> => {
+      const until = Math.min(deadline, this.deps.now() + AGENT_V2_DOWNLOAD_GRACE_MS);
+      const seen = new Set(before.controls.map(control => `${control.role}\u0000${control.label}`));
+      await setPendingUntil(until);
+      for (;;) {
+        if (receipt()) return true;
+        if (!authorized()) return false;
+        const tab = await liveTab();
+        if (tab === undefined || tab.status === "loading" || tab.url !== bound.url?.href || openedChild !== undefined) break;
+        const live = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
+        if (receipt()) return true;
+        if (pageTimedOut) return stopAt("page_binding_failed");
+        if (live?.ok === true && "revision" in live && (live.gate !== undefined || live.controls.some(control => !control.disabled &&
+          downloadNamed(control) && !seen.has(`${control.role}\u0000${agentV2Scrub(control.label)}`)))) break;
+        if (this.deps.now() >= until) {
+          if (pending !== undefined) record(`${pending.key} -> no download started`);
+          pending = undefined;
+          break;
+        }
+        await wait(1000);
+      }
+      await setPendingUntil(undefined);
+      return receipt() || authorized();
+    };
+    // Wait until the tab leaves the bound document; boundDocument then waits
+    // for the redirect chain to settle and binds where it ends.
+    const awaitDeparture = async (): Promise<boolean> => {
+      const from = bound.url?.href;
+      const until = Math.min(deadline, this.deps.now() + AGENT_V2_NAVIGATION_MS);
+      for (;;) {
+        if (!authorized()) return false;
+        if (operatorNavigated) return stopAt("authority_lost");
+        const tab = await liveTab();
+        if (tab === undefined || tab.status === "loading" || tab.url !== from || openedChild !== undefined) return authorized();
+        if (this.deps.now() >= until) return authorized();
+        await wait(1000);
+      }
+    };
+    // `open` and `goto`: load the address in the bound tab, on a host papio
+    // may read. The address never goes to the daemon or into history.
+    const navigateTo = async (address: string, step: string, revision: string): Promise<boolean> => {
+      let target: URL | undefined;
+      try { target = new URL(address); } catch { target = undefined; }
+      if (target === undefined || (target.protocol !== "https:" && target.protocol !== "http:")) {
+        record(`${step} -> not a web address`);
+        return true;
+      }
+      const allowed = await permitted(target);
+      if (!authorized()) return false;
+      if (!allowed) {
+        record(`${step} -> no access to ${target.hostname}`);
+        return true;
+      }
+      if (this.deps.tabs.update === undefined) {
+        record(`${step} -> not supported by this browser`);
+        return true;
+      }
+      pending = { key: step, revision, tabID: bound.tabID, href: bound.url?.href };
+      if (!(await this.within(this.deps.tabs.update(bound.tabID, { url: address }).then(() => true), AGENT_V2_CALL_MS, false))) {
+        pending = undefined;
+        record(`${step} -> the page did not load`);
+        return authorized();
+      }
+      return awaitDeparture();
+    };
+    // A link that names a new browsing context opens in a tab the worker
+    // creates: inactive, beside and grouped with the bound tab, opened by
+    // it. It becomes the bound tab; the old one stays the job's surface.
+    const openChild = async (address: string, step: string, revision: string): Promise<boolean> => {
+      let target: URL | undefined;
+      try { target = new URL(address); } catch { target = undefined; }
+      if (target === undefined || (target.protocol !== "https:" && target.protocol !== "http:")) {
+        record(`${step} -> not a web address`);
+        return true;
+      }
+      const allowed = await permitted(target);
+      if (!authorized()) return false;
+      if (!allowed) {
+        record(`${step} -> no access to ${target.hostname}`);
+        return true;
+      }
+      const opener = await liveTab();
+      if (!authorized()) return false;
+      const child = await this.within(this.deps.tabs.create({ url: address, active: false, openerTabId: bound.tabID,
+        ...(opener?.windowId === undefined ? {} : { windowId: opener.windowId }) }), AGENT_V2_CALL_MS, undefined);
+      if (child?.id === undefined) {
+        record(`${step} -> the new tab did not open`);
+        return authorized();
+      }
+      if (this.deps.tabs.group !== undefined && opener?.groupId !== undefined && opener.groupId >= 0)
+        await this.within(this.deps.tabs.group({ tabIds: [child.id], groupId: opener.groupId }), AGENT_V2_CALL_MS, undefined);
+      await this.within(this.surfaces.recordProviderChild(child.id, jobID), AGENT_V2_CALL_MS, undefined);
+      pending = { key: step, revision, tabID: bound.tabID, href: bound.url?.href };
+      bound = { tabID: child.id, url: undefined };
+      watch.tabID = child.id;
+      if (openedChild === child.id) openedChild = undefined;
+      return authorized();
+    };
     // A typed value never enters history, only the source it came from. The
     // daemon resolves the source; the worker knows the job's DOI and title,
     // so any other value is the institution name.
     const textSource = (text: string): string =>
       text.toLowerCase() === doi ? "doi" : text !== "" && text === job.expected?.title ? "title" : "institution";
+    // save_pdf (spec 5): the page reads the PDF with its own credentials;
+    // the worker starts the one download of those bytes and owns it by the
+    // returned id. The page drops its copy afterwards in every case.
+    const savePDF = async (action: AgentActionV2, revision: string): Promise<boolean> => {
+      if (this.deps.offscreen === undefined || this.deps.runtimeSendMessage === undefined) {
+        record("save_pdf -> not supported by this browser");
+        return true;
+      }
+      if (action.control === undefined && !(await sameRevision(revision))) return pageTimedOut ? stopAt("page_binding_failed") : authorized();
+      if (!(await armDownload())) return false;
+      const place = await boundDocument();
+      if (place !== "same") return place === "moved";
+      const begin = await page(action.control === undefined ? { op: "pdf_begin" } : { op: "pdf_begin", id: action.control, revision },
+        AGENT_V2_PDF_READ_MS);
+      try {
+        if (pageTimedOut) return stopAt("page_binding_failed");
+        if (!authorized()) return false;
+        if (begin?.ok !== true || !("is_pdf" in begin)) {
+          record(`save_pdf -> ${agentV2Refusal(begin)}`);
+          return true;
+        }
+        if (!begin.is_pdf) {
+          const type = begin.content_type.split(";", 1)[0]!.trim().toLowerCase();
+          record(`save_pdf -> not a PDF (${/^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(type) ? type : "unknown type"}, ${begin.status})`);
+          return true;
+        }
+        pending = { key: "save_pdf", revision, tabID: bound.tabID, href: bound.url?.href };
+        const saved = await this.startAgentPDFDownload(jobID, track!, begin, async (index) => {
+          const chunk = await page({ op: "pdf_chunk", index }, AGENT_V2_PDF_READ_MS);
+          return chunk?.ok === true && "base64" in chunk ? chunk.base64 : undefined;
+        }, deadline);
+        if (typeof saved === "string") {
+          pending = undefined;
+          record(`save_pdf -> ${saved}`);
+        }
+        if (pageTimedOut) return stopAt("page_binding_failed");
+        return receipt() || authorized();
+      } finally {
+        await page({ op: "pdf_end" });
+      }
+    };
     // One action on the bound document. False stops the attempt; `stop` says
-    // why. The next wave replaces the `open`/`goto`/`back`/`save_pdf` case and
-    // the `new_tab` branch with successor documents and child tabs.
-    const dispatch = async (action: AgentActionV2, revision: string): Promise<boolean> => {
+    // why.
+    const dispatch = async (action: AgentActionV2, observation: AgentObservationV2): Promise<boolean> => {
       const id = action.control ?? "";
+      const revision = observation.revision;
       switch (action.kind) {
         case "click":
         case "type":
@@ -21587,64 +21856,103 @@ export class Bridge {
             : { op: "type", id, revision, text: action.text ?? "", ...(action.submit === true ? { submit: true } : {}) };
           const step = action.kind === "click" ? `click ${id}` : action.kind === "select" ? `select ${id} ${action.option}`
             : `type ${id} ${textSource(action.text ?? "")}${action.submit === true ? " submit" : ""}`;
-          if (!(action.kind === "type" && action.submit !== true) && (!(await armDownload()) || !(await boundDocument()))) return false;
+          if (!(action.kind === "type" && action.submit !== true)) {
+            if (!(await armDownload())) return false;
+            const place = await boundDocument();
+            if (place !== "same") return place === "moved";
+            // Chrome may omit a download's tabId: the source document and the
+            // dispatch time bind the download this action starts.
+            track!.agentSource = { url: bound.url!.href, tabID: bound.tabID, dispatchedAt: this.deps.now() };
+          }
           const result = await page(request);
           if (receipt()) {
-            pending = { key: step, revision };
+            pending = { key: step, revision, tabID: bound.tabID, href: bound.url?.href };
             return true;
           }
+          if (pageTimedOut) return stopAt("page_binding_failed");
           if (!authorized()) return false;
-          if (result?.ok !== true) record(`${step} -> ${agentV2Refusal(result)}`);
-          else if ("effect" in result && result.effect === "new_tab") record(`${step} -> opens a new tab, not followed on this page`);
-          else {
-            pending = { key: step, revision };
-            await wait(1000);
+          if (result?.ok !== true) {
+            record(`${step} -> ${agentV2Refusal(result)}`);
+            return true;
           }
-          return true;
+          if ("effect" in result && result.effect === "new_tab") return openChild(result.url, step, revision);
+          pending = { key: step, revision, tabID: bound.tabID, href: bound.url?.href };
+          await wait(1000);
+          const control = observation.controls.find(entry => entry.id === id);
+          return action.kind === "click" && control !== undefined && downloadNamed(control)
+            ? awaitDownloadGrace(observation) : receipt() || authorized();
         }
         case "scroll": {
+          if (!(await sameRevision(revision))) return pageTimedOut ? stopAt("page_binding_failed") : authorized();
           const step = `scroll ${action.direction}`;
           const result = await page({ op: "scroll", direction: action.direction ?? "down" });
+          if (pageTimedOut) return stopAt("page_binding_failed");
           if (result?.ok !== true) record(`${step} -> ${agentV2Refusal(result)}`);
           else {
-            pending = { key: step, revision };
+            pending = { key: step, revision, tabID: bound.tabID, href: bound.url?.href };
             await wait(1000);
           }
-          return true;
+          return receipt() || authorized();
         }
         case "wait":
-          pending = { key: "wait", revision };
+          pending = { key: "wait", revision, tabID: bound.tabID, href: bound.url?.href };
           await wait(1000);
-          return true;
+          return receipt() || authorized();
         case "done": {
           // The model believes a download started: stop asking and wait for
           // it as after a click, with the v1 grace and its restart-safe
           // producer. A body that is not a PDF reopens the decisions.
-          pending = { key: "done", revision };
+          pending = { key: "done", revision, tabID: bound.tabID, href: bound.url?.href };
           if (!(await armDownload())) return false;
-          const until = Math.min(deadline, this.deps.now() + 45_000);
+          const until = Math.min(deadline, this.deps.now() + AGENT_V2_DOWNLOAD_GRACE_MS);
           await setPendingUntil(until);
           while (!receipt() && authorized() && this.deps.now() < until) await wait(1000);
           if (receipt()) return true;
           return authorized() && stopAt("download_timeout");
         }
-        case "open":
+        case "open": {
+          // The link's full address stays in the worker.
+          const step = `open ${id}`;
+          const link = await page({ op: "link", id, revision });
+          if (pageTimedOut) return stopAt("page_binding_failed");
+          if (!authorized()) return false;
+          if (link?.ok !== true || !("new_tab" in link)) {
+            record(`${step} -> ${agentV2Refusal(link)}`);
+            return true;
+          }
+          return link.new_tab ? openChild(link.url, step, revision) : navigateTo(link.url, step, revision);
+        }
         case "goto":
-        case "back":
+          if (!(await sameRevision(revision))) return pageTimedOut ? stopAt("page_binding_failed") : authorized();
+          return navigateTo(action.url ?? "", "goto", revision);
+        case "back": {
+          if (!(await sameRevision(revision))) return pageTimedOut ? stopAt("page_binding_failed") : authorized();
+          backRequested = true;
+          const went = await inject(agentV2HistoryBack, []);
+          if (pageTimedOut) return stopAt("page_binding_failed");
+          if (!authorized()) return false;
+          if (went !== true) {
+            backRequested = false;
+            record("back -> no earlier page");
+            return true;
+          }
+          pending = { key: "back", revision, tabID: bound.tabID, href: bound.url?.href };
+          return awaitDeparture();
+        }
         case "save_pdf":
-          record(`${action.kind} -> not available on this page`);
-          return true;
+          return savePDF(action, revision);
         case "blocked":
           return stopAt("authority_lost");
       }
     };
     try {
+      this.agentV2Watches.set(token, watch);
       // The persisted latch holds only the daemon tuple. A restarted worker
-      // never resumes it: maybeClassify reports the lost attempt instead.
-      await this.update(store => ({ ...store, activeJobs: store.activeJobs.map(current =>
+      // never resumes it: maybeClassify settles and reports the lost attempt.
+      await persist(store => ({ ...store, activeJobs: store.activeJobs.map(current =>
         current.job_id === jobID && authorized()
           ? { ...current, agent_fallback_attempt: key } as ActiveJob : current) }));
-      if (!(await boundDocument())) return;
+      if ((await boundDocument()) === false) return;
       // The effect slot and this provider's drain lease are shared. A busy
       // sibling makes this attempt wait within its own deadline, never stale;
       // the slot is never held while the lease is busy.
@@ -21653,7 +21961,8 @@ export class Bridge {
         if (effectToken !== undefined) {
           const leaseJob = this.providerDrainLeaseJobs.get(providerKey);
           if (leaseJob === undefined || leaseJob === jobID)
-            leaseOwner = this.providerDrainLeaseOwners.get(providerKey) ?? await this.claimProviderDrainLease(job);
+            leaseOwner = this.providerDrainLeaseOwners.get(providerKey) ??
+              await this.within(this.claimProviderDrainLease(job), AGENT_V2_CALL_MS, undefined);
           if (leaseOwner !== undefined) break;
           this.releaseEffectGovernor(jobID, effectToken);
           effectToken = undefined;
@@ -21663,11 +21972,17 @@ export class Bridge {
         if (!authorized()) return;
       }
       if (!authorized()) return;
-      await this.update(store => authorized() ? { ...store, providerDrainLeases: {
+      await persist(store => authorized() ? { ...store, providerDrainLeases: {
         ...store.providerDrainLeases, [providerKey]: { ...store.providerDrainLeases![providerKey]!, expiresAt: deadline },
       } } : store);
       if (!authorized()) return;
       this.scheduleProviderDrainLeaseExpiry(providerKey, deadline);
+      // An adapter effect can start the job's download while this attempt
+      // waits for the slot. That download owns the job; no epoch starts.
+      if (sameEpoch()?.download_initiated === true || this.downloads.has(jobID)) {
+        yielded = true;
+        return;
+      }
       // Spec 1.4: start, or replay the start of, the generic epoch and hold
       // its permit before the first decision.
       const start = await this.requestCorrelated("provider_drive_epoch_start_request", {
@@ -21689,34 +22004,42 @@ export class Bridge {
           if (!(await awaitDownload())) return;
           continue;
         }
-        if (!(await boundDocument())) return;
+        if ((await boundDocument()) === false) return;
         const observed = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
         if (receipt()) continue;
+        if (pageTimedOut) {
+          stopAt("page_binding_failed");
+          return;
+        }
         if (!authorized()) return;
         if (observed?.ok !== true || !("revision" in observed)) {
           stopAt("page_binding_failed");
           return;
         }
         if (pending !== undefined) {
-          record(`${pending.key} -> ${observed.revision === pending.revision ? "nothing changed" : "page changed"}`);
+          const where = bound.url === undefined ? "" : `${bound.url.hostname}${bound.url.pathname}`;
+          record(`${pending.key} -> ${bound.tabID !== pending.tabID ? `opened a new tab to ${where}`
+            : bound.url?.href !== pending.href ? `navigated to ${where}`
+            : observed.revision === pending.revision ? "nothing changed" : "page changed"}`);
           pending = undefined;
         }
+        backRequested = false;
         if (observed.gate !== undefined) {
           stopAt(observed.gate, AGENT_V2_PAGE_GATE_FOLLOW_UP[observed.gate]);
           return;
         }
         const observation: AgentObservationV2 = {
           revision: observed.revision, doi, title,
-          page: { ...observed.page, http_status: 0 },
-          text: observed.text,
+          page: { ...observed.page, title: agentV2Scrub(observed.page.title), http_status: 0 },
+          text: observed.text.map(agentV2Scrub),
           // The wire's role rules: a select carries at least one option and
           // no other role carries any. A select whose options were all
           // trimmed offers nothing to choose and is left out.
           controls: observed.controls.flatMap((control): AgentControlV2[] => {
-            if (control.role === "select") return (control.options?.length ?? 0) > 0 ? [control] : [];
-            if (control.options === undefined) return [control];
-            const { options: _options, ...rest } = control;
-            return [rest];
+            const { options, ...rest } = control;
+            const label = agentV2Scrub(rest.label);
+            if (control.role !== "select") return [{ ...rest, label }];
+            return (options?.length ?? 0) > 0 ? [{ ...rest, label, options: options!.map(agentV2Scrub) }] : [];
           }),
           history: [...history],
           text_sources: [...AGENT_TEXT_SOURCES],
@@ -21744,35 +22067,66 @@ export class Bridge {
         // A decision about another observation is never dispatched.
         if (decision["observation_revision"] !== observation.revision) continue;
         const action = decision["action"] as AgentActionV2;
+        // Nor one about a document that is no longer the bound one.
+        const place = await boundDocument();
+        if (place === false) return;
+        if (place === "moved") continue;
         if (action.kind === "blocked") {
+          if (!(await sameRevision(observation.revision))) {
+            if (pageTimedOut) {
+              stopAt("page_binding_failed");
+              return;
+            }
+            continue;
+          }
           const blocker = action.blocker ?? "other";
           stopAt("model_blocked", AGENT_V2_BLOCKER_FOLLOW_UP[blocker], { blocker, request_id: String(decision["request_id"]) });
           return;
         }
-        // Authority, the bound document and the live element are rechecked
-        // before dispatch; the page function refuses a stale revision.
-        if (!(await boundDocument()) || !(await dispatch(action, observation.revision))) return;
+        if (!(await dispatch(action, observation))) return;
       }
     } finally {
-      if (track !== undefined) delete track.agentV2;
+      this.agentV2Watches.delete(token);
+      if (track !== undefined) {
+        delete track.agentV2;
+        delete track.agentSource;
+      }
+      // An exact, single receipt owns the job from here. Two matching
+      // receipts are retired and the epoch settled without choosing a file.
+      const owned = downloaded() && track?.ambiguous !== true;
       const ending: AgentV2Stop = stop ?? { gate: this.deps.now() >= deadline ? "budget_exhausted" : "authority_lost", next: "failed" };
       const reason = ending.blocked === undefined ? AGENT_V2_GATE_DETAIL[ending.gate]
         : `${AGENT_V2_GATE_DETAIL.model_blocked} (${ending.blocked.blocker}).`;
       const detail = `${held === undefined ? "" : `${held.detail}; `}Article agent stopped [${ending.gate}]: ${reason}`;
       const keepTab = ending.next === "sign_in" || ending.next === "challenge" || ending.next === "park";
-      // An exact receipt is the only success signal and owns the job from
-      // here: nothing below runs for it.
+      const settle = !owned && !yielded;
+      const eligible = (current: ActiveJob | undefined): current is ActiveJob => current !== undefined &&
+        this.handoffDrives.get(jobID) === drive &&
+        (current.status === "accepted" || current.status === "awaiting_download" || current.status === "auth_pending");
+      let followed: boolean | undefined;
+      const follow = async (current: ActiveJob): Promise<void> => {
+        followed = await this.within(this.followAgentStopV2(current, ending.next, detail, epoch, bound).then(() => true),
+          AGENT_V2_FOLLOW_UP_MS, false);
+      };
+      const releaseLanes = async (): Promise<void> => {
+        const owner = leaseOwner, slot = effectToken;
+        leaseOwner = undefined;
+        effectToken = undefined;
+        try {
+          if (owner !== undefined) await this.within(this.releaseProviderDrainLease(providerKey, owner), AGENT_V2_CALL_MS, undefined);
+        } finally {
+          if (slot !== undefined) this.releaseEffectGovernor(jobID, slot);
+        }
+      };
       try {
-        if (!downloaded()) {
+        if (settle) {
           if (track !== undefined && this.downloads.get(jobID) === track) this.downloads.delete(jobID);
           this.sendAgentGateV2(jobID, epoch, ending.gate, ending.blocked);
-          // A kept tab settles `cancelled`: the daemon owes no provider
-          // outcome for it and offers the next tuple, so the agent can drive
-          // again once the user clears the gate.
-          if (started) await this.sendGenericEpochResult(jobID, epoch, keepTab ? "cancelled" : "unknown", detail);
-          else if (held !== undefined) await this.sendGenericEpochResult(jobID, epoch, held.outcome, detail);
+          // The attempt's end is on the job before any await on the daemon:
+          // the successor offer that a settled epoch earns must not find this
+          // attempt's human wait unrecorded.
           if (sameEpoch() !== undefined) {
-            await this.update(store => sameEpoch() === undefined ? store : ({ ...store,
+            await persist(store => sameEpoch() === undefined ? store : ({ ...store,
               activeJobs: store.activeJobs.map(current => {
                 if (current.job_id !== jobID) return current;
                 const next: ActiveJob & AgentJobState & GenericJobState = { ...current, agent_fallback_detail: detail,
@@ -21787,35 +22141,158 @@ export class Bridge {
               }),
             }));
           }
+          if (keepTab) {
+            const current = sameEpoch();
+            await releaseLanes();
+            if (eligible(current)) await follow(current);
+          }
+          // A kept tab settles `cancelled`: the daemon owes no provider
+          // outcome for it and offers the next tuple, so the agent can drive
+          // again once the user clears the gate. Every result goes before the
+          // provider outcome.
+          if (started) await this.sendGenericEpochResult(jobID, epoch, keepTab ? "cancelled" : "unknown", detail);
+          else if (held !== undefined) await this.sendGenericEpochResult(jobID, epoch, held.outcome, detail);
         }
       } finally {
-        try {
-          if (leaseOwner !== undefined) await this.releaseProviderDrainLease(providerKey, leaseOwner);
-        } finally {
-          if (effectToken !== undefined) this.releaseEffectGovernor(jobID, effectToken);
-        }
+        await releaseLanes();
       }
-      const current = sameEpoch();
-      if (!downloaded() && current !== undefined && this.handoffDrives.get(jobID) === drive &&
-        (current.status === "accepted" || current.status === "awaiting_download" || current.status === "auth_pending"))
-        await this.followAgentStopV2(current, ending.next, detail, epoch, entry);
+      if (settle && !keepTab) {
+        const current = sameEpoch();
+        if (eligible(current)) await follow(current);
+      }
+      // A follow-up that did not finish still frees the drive slot; the tab
+      // stays.
+      if (followed === false && this.handoffDrives.get(jobID) === drive)
+        await this.within(this.parkHandoffForManual(jobID), AGENT_V2_CALL_MS, undefined);
     }
   }
 
-  /** What a v2 attempt does after its gate notice and its epoch result. */
-  private async followAgentStopV2(job: ActiveJob, next: AgentV2FollowUp, detail: string, epoch: ProviderDriveEpoch, entry: URL | undefined): Promise<void> {
+  /** `work`, or `late` once `ms` pass (or when `work` rejects). `onLate` runs
+   * only when time wins. */
+  private within<T>(work: Promise<T>, ms: number, late: T, onLate?: () => void): Promise<T> {
+    const { promise, resolve } = Promise.withResolvers<T>();
+    let settled = false;
+    this.deps.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      onLate?.();
+      resolve(late);
+    }, ms);
+    work.then(value => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    }, () => {
+      if (settled) return;
+      settled = true;
+      resolve(late);
+    });
+    return promise;
+  }
+
+  /** save_pdf's one download (spec 5). The offscreen document turns the bytes
+   * the page read into a blob URL, because a service worker cannot; the
+   * worker downloads that URL into the job's folder and tracks the returned
+   * id as the job's generic download. The signed address never reaches
+   * chrome.downloads. One document exists at a time, so saves are
+   * serialised; the document is closed and the blob revoked when the
+   * download ends, and at once on any failure. Returns the download id, or
+   * the history line's reason. */
+  private async startAgentPDFDownload(
+    jobID: string,
+    track: DownloadTrack,
+    pdf: { bytes: number; chunks: number },
+    readChunk: (index: number) => Promise<string | undefined>,
+    until: number,
+  ): Promise<number | string> {
+    const offscreen = this.deps.offscreen, send = this.deps.runtimeSendMessage;
+    if (offscreen === undefined || send === undefined) return "not supported by this browser";
+    if (pdf.bytes > AGENT_PDF_MAX_BYTES) return "the file is too large";
+    const previous = this.offscreenTail;
+    const { promise: freed, resolve: free } = Promise.withResolvers<void>();
+    this.offscreenTail = previous.then(() => freed);
+    if (!(await this.within(previous.then(() => true), Math.max(0, until - this.deps.now()), false))) {
+      // Hand the turn on as soon as the earlier save ends.
+      void previous.then(free);
+      return "another PDF is still saving";
+    }
+    const save = this.deps.randomUUID();
+    // From here until the save ends, the job takes no download by inference:
+    // a page download at the same moment stays the user's.
+    track.agentSave = { url: "" };
+    let revoke = false;
+    let released = false;
+    const ask = async (message: OffscreenSaveMessage): Promise<OffscreenSaveReply | undefined> =>
+      await this.within(send(message), AGENT_V2_CALL_MS, undefined) as OffscreenSaveReply | undefined;
+    const release = async (): Promise<void> => {
+      if (released) return;
+      released = true;
+      if (revoke) await ask({ channel: OFFSCREEN_SAVE_CHANNEL, op: "revoke", save });
+      await this.within(offscreen.closeDocument(), AGENT_V2_CALL_MS, undefined);
+      free();
+    };
+    const failed = async (reason: string): Promise<string> => {
+      delete track.agentSave;
+      await release();
+      return reason;
+    };
+    const created = await this.within(offscreen.createDocument({
+      url: OFFSCREEN_PAGE_PATH,
+      reasons: ["BLOBS"],
+      justification: "Save a PDF that the page fetched as the paper's download.",
+    }).then(() => true), AGENT_V2_CALL_MS, false);
+    if (!created) return failed("the PDF could not be saved");
+    if ((await ask({ channel: OFFSCREEN_SAVE_CHANNEL, op: "begin", save, bytes: pdf.bytes, chunks: pdf.chunks }))?.ok !== true)
+      return failed("the PDF could not be saved");
+    for (let index = 0; index < pdf.chunks; index++) {
+      const base64 = await readChunk(index);
+      if (base64 === undefined || (await ask({ channel: OFFSCREEN_SAVE_CHANNEL, op: "chunk", save, index, base64 }))?.ok !== true)
+        return failed("the PDF could not be read");
+    }
+    revoke = true;
+    const made = await ask({ channel: OFFSCREEN_SAVE_CHANNEL, op: "url", save });
+    if (made?.ok !== true || typeof made.url !== "string" || !made.url.startsWith("blob:")) return failed("the PDF could not be saved");
+    // Only the save's own download joins the job while it starts.
+    track.agentSave = { url: made.url };
+    this.pendingDownloadURLs.set(made.url, jobID);
+    let id: number | undefined;
+    try {
+      id = await this.within(this.deps.downloads.download({
+        url: made.url, filename: jobDownloadFilename(jobID), conflictAction: "uniquify", saveAs: false,
+      }), AGENT_V2_CALL_MS, undefined);
+    } finally {
+      this.pendingDownloadURLs.delete(made.url);
+    }
+    if (id === undefined) return failed("the PDF could not be saved");
+    track.agentSave = { url: made.url, id };
+    track.ids.add(id);
+    if (track.ids.size !== 1) track.ambiguous = true;
+    this.agentPDFSaves.set(id, release);
+    const savedID = id;
+    this.deps.setTimeout(() => {
+      if (this.agentPDFSaves.get(savedID) !== release) return;
+      this.agentPDFSaves.delete(savedID);
+      void release();
+    }, AGENT_PDF_SAVE_HOLD_MS);
+    return id;
+  }
+
+  /** What a v2 attempt does after its gate notice: the follow-ups that keep
+   * the tab run before the epoch result, the others after it. */
+  private async followAgentStopV2(job: ActiveJob, next: AgentV2FollowUp, detail: string, epoch: ProviderDriveEpoch,
+    bound: { tabID: number; url: URL | undefined }): Promise<void> {
     const jobID = job.job_id;
     switch (next) {
       case "failed":
         await this.emitGenericUnknown(jobID, detail, epoch);
         return;
       case "no_entitlement": {
-        // Once per job, through the authorized provider-outcome path. The
-        // correlation answers one decision request once, so a result the
-        // daemon delivers twice cannot reach here twice.
-        const outcomeKey = `${jobID}:no_entitlement`;
+        // Once per drive epoch, through the authorized provider-outcome path:
+        // the library attempt after a publisher refusal has the same job id
+        // and reports its own refusal.
+        const outcomeKey = `${jobID}:no_entitlement:${this.genericEpochKey(jobID, epoch)}`;
         if (this.handoffOutcomeSent.has(outcomeKey)) return;
-        const host = await this.reportableHost(job.tab_id);
+        const host = await this.reportableHost(bound.tabID);
         if (!this.send("provider_outcome", { outcome: "no_entitlement", detail, ...(host === undefined ? {} : { host }) }, jobID)) return;
         this.handoffOutcomeSent.add(outcomeKey);
         await this.settleHandoffAfterOutcome(jobID, "no_entitlement");
@@ -21829,14 +22306,14 @@ export class Bridge {
           await this.update(s => patchJob(s, jobID, { status: "auth_pending", auth_started_ms: this.deps.now() }));
           this.send("auth_pending", {}, jobID);
           await this.noteAuthAttempt(jobID, job.tab_id);
-          await this.surfaceWorkTab(job.tab_id);
+          await this.surfaceWorkTab(bound.tabID);
         }
         await this.yieldDriveForSignIn(jobID);
         return;
       case "challenge":
         // The confirmed-challenge path. The page function saw the challenge
         // itself, so no second reading waits for it.
-        if (entry !== undefined) await this.blockChallenge(job, entry.hostname, "cloudflare", entry.href);
+        if (bound.url !== undefined) await this.blockChallenge(job, bound.url.hostname, "cloudflare", bound.url.href);
         // A host the job names nowhere carries no provider cooldown; the tab
         // still stays and the drive slot is still released.
         if (findByJob(this.store, jobID)?.challenge_blocked !== true) await this.parkHandoffForManual(jobID);
@@ -23407,7 +23884,14 @@ export class Bridge {
     return matches.length === 1 ? matches[0] : null;
   }
 
+  /** Inferred job for a download no exact binding claims. While a v2 save is
+   * in flight its job takes only its own download. */
   private correlate(item: DownloadItemLike): ActiveJob | undefined {
+    const job = this.correlateInferred(item);
+    return job !== undefined && this.downloads.get(job.job_id)?.agentSave !== undefined ? undefined : job;
+  }
+
+  private correlateInferred(item: DownloadItemLike): ActiveJob | undefined {
     // Firefox cannot relocate native/manual downloads into papio/<job>. Only
     // exact IDs/URLs registered by downloads.download are safe there; those
     // bypass this broad tab/host correlation path.
@@ -23423,6 +23907,21 @@ export class Bridge {
       const [jobID, track] = agents[0]!;
       return this.agentNavigationAuthority(jobID, track) ? findByJob(this.store, jobID) : undefined;
     }
+    // A running v2 loop binds the download its action started by the source
+    // document's address and the dispatch time; Chrome may omit tabId. A
+    // referrer never carries the fragment, and a cross-origin file request
+    // carries only the origin under the default referrer policy.
+    const sourced = [...this.downloads.entries()].filter(([, track]) => {
+      const source = track.agentSource;
+      if (source === undefined || track.agentV2 === undefined || item.byExtensionId || item.referrer === undefined) return false;
+      const sourcePage = new URL(source.url);
+      sourcePage.hash = "";
+      const started = Date.parse(item.startTime ?? "");
+      return (item.referrer === sourcePage.href || item.referrer === `${sourcePage.origin}/`) && Number.isSafeInteger(started) &&
+        started >= source.dispatchedAt && started <= this.deps.now() && started <= source.dispatchedAt + AGENT_V2_DOWNLOAD_GRACE_MS &&
+        (item.tabId === undefined || item.tabId === source.tabID);
+    });
+    if (sourced.length > 0) return sourced.length === 1 ? findByJob(this.store, sourced[0]![0]) : undefined;
     const byDOI = this.manualDownloadJobForDOI(item);
     if (byDOI === null) return undefined;
     if (byDOI !== undefined) return byDOI;
@@ -23921,6 +24420,14 @@ export class Bridge {
 
   private async onDownloadChanged(delta: DownloadDeltaLike): Promise<void> {
     await this.ready;
+    // A saved PDF's blob and offscreen document live until its download ends.
+    if (delta.state?.current === "complete" || delta.state?.current === "interrupted") {
+      const release = this.agentPDFSaves.get(delta.id);
+      if (release !== undefined) {
+        this.agentPDFSaves.delete(delta.id);
+        await release();
+      }
+    }
     for (const [jobID, track] of this.downloads) {
       if (track.native !== undefined && track.ids.has(delta.id)) {
         await this.onNativeDownloadChanged(jobID, track, delta);
@@ -24200,6 +24707,22 @@ export class Bridge {
       // download or park a replacement drive for the same job.
       if (this.downloads.get(owner.job_id) !== track) return;
       await this.discardDownload(owner.job_id, delta.id);
+      const current = findByJob(this.store, owner.job_id);
+      const driving =
+        downloadDrive !== undefined &&
+        this.handoffDrives.get(owner.job_id) === downloadDrive &&
+        current?.tab_id === owner.tab_id &&
+        !this.downloads.has(owner.job_id);
+      if (driving) {
+        this.classifyRetries.delete(owner.job_id);
+        // With agent actions v2 the agent takes this page (spec 1.4). The
+        // daemon hears of the HTML only when it does not, so the route does
+        // not move on while the agent drives the page.
+        if (this.agentActionsV2Negotiated()) {
+          await this.update((s) => patchJob(s, owner.job_id, { download_initiated: false }));
+          if (this.startAgentAfterRoute(owner.job_id)) return;
+        }
+      }
       this.send(
         "error",
         {
@@ -24209,19 +24732,7 @@ export class Bridge {
         },
         owner.job_id,
       );
-      const current = findByJob(this.store, owner.job_id);
-      if (
-        downloadDrive !== undefined &&
-        this.handoffDrives.get(owner.job_id) === downloadDrive &&
-        current?.tab_id === owner.tab_id &&
-        !this.downloads.has(owner.job_id)
-      ) {
-        this.classifyRetries.delete(owner.job_id);
-        // With agent actions v2 the agent takes this page (spec 1.4).
-        if (this.agentActionsV2Negotiated()) {
-          await this.update((s) => patchJob(s, owner.job_id, { download_initiated: false }));
-          if (this.startAgentAfterRoute(owner.job_id)) return;
-        }
+      if (driving) {
         await this.update((s) => patchJob(s, owner.job_id, {
           status: "queued",
           engagement_required: true,
@@ -25704,6 +26215,17 @@ function realDeps(): BridgeDeps {
       setTimeout(fn, ms);
     },
     runtimeSendMessage: (message) => chrome.runtime.sendMessage(message),
+    // Chrome 109+; Firefox has no chrome.offscreen, and agent actions v2
+    // stays off there.
+    ...(typeof chrome.offscreen === "undefined"
+      ? {}
+      : {
+          offscreen: {
+            createDocument: (parameters: { url: string; reasons: string[]; justification: string }) =>
+              chrome.offscreen.createDocument(parameters as chrome.offscreen.CreateParameters),
+            closeDocument: () => chrome.offscreen.closeDocument(),
+          },
+        }),
     ...((
       chrome.runtime as typeof chrome.runtime & {
         getBrowserInfo?: () => Promise<{ name?: string; version?: string }>;

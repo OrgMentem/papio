@@ -11,6 +11,13 @@ Read this reference before work in this area. Paths in code spans and commands a
   steering is unavailable. Diagnostic page captures do not use the downloads API:
   the extension sends the sanitized HTML over native messaging and the daemon stores it
   under its data directory on both Chrome and Firefox.
+- **Chrome-only permissions:** `declarativeNetRequestWithHostAccess` (signed-viewer
+  download rules) and `offscreen` (the agent's `save_pdf`: an offscreen document with no
+  visible surface turns a PDF the page fetched into a blob URL for the job's download,
+  because an MV3 service worker has no `URL.createObjectURL` and a `data:` URL above
+  2 MiB fails). `build.ts` drops both from `firefox/manifest.json`, builds
+  `dist/offscreen.{html,js}` for Chrome only, and agent actions v2 is not advertised
+  on Firefox.
 - Firefox treats MV3 `host_permissions` as **runtime opt-in** — the options page must let
   the user grant them (Chrome grants at install). Same gecko id (`papio@orgmentem.com`) as
   the Web Store build, so the native host `allowed_extensions` matches.
