@@ -3,6 +3,7 @@
 package pdf
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -82,14 +83,61 @@ func TestFrontMatterDOIsOmitsBothHalvesOfAWrappedDOI(t *testing.T) {
 	}
 }
 
+func TestFrontMatterDOIsAtByteLimit(t *testing.T) {
+	const (
+		requested = "10.3389/fpsyg.2025.1668633"
+		fragment  = "10.3389/fpsyg.2"
+		foreign   = "10.1000/other.1"
+		short     = "10.1000/abc1"
+		long      = "10.1000/abc12"
+	)
+	atLimit := func(head, tail string) string {
+		return head + strings.Repeat(" ", identityFrontMatterBytes-len(head)-len(tail)) + tail
+	}
+	for _, tc := range []struct {
+		name    string
+		text    string
+		bound   string
+		want    []string
+		verdict string
+	}{
+		{"complete copy before cut", atLimit("DOI: "+requested+"\n", "doi: "+fragment) + requested[len(fragment):], requested, []string{requested}, VetoCompatible},
+		{"foreign DOI before cut", atLimit("DOI: "+foreign+"\n", "doi: "+fragment) + requested[len(fragment):], requested, []string{foreign}, VetoForeign},
+		{"short document ends with DOI", "DOI: " + short, short, []string{short}, VetoCompatible},
+		{"newline before cut", atLimit("Title\n", "DOI: "+short+"\n") + "Abstract", short, []string{short}, VetoCompatible},
+		{"first page ends at limit", atLimit("Title\n", "DOI: "+short) + "\fSecond page", short, []string{short}, VetoCompatible},
+		{"both overlapping DOIs complete", "DOI: " + short + "\nDOI: " + long + "\n", long, []string{short, long}, VetoAmbiguous},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FrontMatterDOIs(tc.text); !slices.Equal(got, tc.want) {
+				t.Fatalf("FrontMatterDOIs = %v, want %v", got, tc.want)
+			}
+			if got := CheckConclusiveIdentity(tc.text, []string{tc.bound}); got.Verdict != tc.verdict {
+				t.Fatalf("verdict = %+v, want %s", got, tc.verdict)
+			}
+		})
+	}
+}
+
+func TestMatchIdentityDoesNotMatchDOICutAtByteLimit(t *testing.T) {
+	const printed = "DOI: 10.1000/foreign\n"
+	for _, suffix := range []string{"DOI: 10.1000/abc.1", "DOI: 10.1000/abc.\n1"} {
+		text := printed + strings.Repeat(" ", identityFrontMatterBytes-len(printed)-len(suffix)) + suffix + "2\n"
+		got := MatchIdentity(text, work.Work{DOI: "10.1000/abc.1"})
+		if got.Result != IdentityReject || !got.ForeignDOI {
+			t.Fatalf("window ends with %q: result = %+v, want reject on the complete foreign DOI", suffix, got)
+		}
+	}
+}
+
 func TestDocumentDOIsKeepsSICIPunctuation(t *testing.T) {
 	const sici = "10.1002/(SICI)1097-4636(199706)35:4<525::AID-JBM14>3.0.CO;2-E"
-	matchable, conclusive := documentDOIs("DOI: " + sici + "\nAbstract text")
+	matchable, conclusive := documentDOIs("DOI: "+sici+"\nAbstract text", false)
 	want := strings.ToLower(sici)
 	if len(matchable) != 1 || matchable[0] != want || len(conclusive) != 1 || conclusive[0] != want {
 		t.Fatalf("matchable=%v conclusive=%v, want only %q", matchable, conclusive, want)
 	}
-	m, _ := documentDOIs("<a>10.1000/abc.def</a> x")
+	m, _ := documentDOIs("<a>10.1000/abc.def</a> x", false)
 	if len(m) != 1 || m[0] != "10.1000/abc.def" {
 		t.Fatalf("closing markup captured: %v", m)
 	}
@@ -97,7 +145,7 @@ func TestDocumentDOIsKeepsSICIPunctuation(t *testing.T) {
 
 func TestDocumentDOIsStopsBeforeReferenceMarkersAndMarkup(t *testing.T) {
 	for _, text := range []string{"DOI: 10.1000/example[1] cited", "10.1000/example<sup>1</sup> cited", "10.1000/example</b>"} {
-		m, _ := documentDOIs(text)
+		m, _ := documentDOIs(text, false)
 		if len(m) != 1 || m[0] != "10.1000/example" {
 			t.Fatalf("%q -> %v, want 10.1000/example", text, m)
 		}

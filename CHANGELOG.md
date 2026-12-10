@@ -283,6 +283,7 @@ execution records kept during the initial build.
   task in the inbox no longer shows a `Diagnosis` line.
 
 ### Fixed
+- **A DOI cut by the page-one reading window no longer sends a correct PDF to review.** *papio* reads the first 1,024 bytes of page one for the document's DOI. When that limit fell inside a second printing of the same DOI, the cut-off fragment counted as a competing DOI and the job stopped for identity review. A DOI that runs to the cut is now ignored; a complete second DOI still stops the job.
 - **`papio search save`, `search acquire` and the campaign commands print prose unless you pass `--json`.** The prose keeps the selection, ownership and cost details. `papio status --json --follow` is documented as NDJSON: one snapshot per line and no final aggregate. A missing query, an invalid watch id and incompatible `acquire` flags exit `2` with `invalid_argument`. `papio config init --json` reports `replaced` as a boolean. `campaign run` prints the receipt first, then reports a manifest write failure with the in-flight state and the reconcile step. Search snapshots no longer replace an existing snapshot and leave no partial file after a crash.
 - **A Windows notification toast no longer breaks on curly quotes.** The toast script now doubles U+2018 to U+201B as well as the ASCII apostrophe.
 - **The `work-request` and bundle validators now match the published schemas.** Length limits count characters, not bytes, and the collection, source-name, evidence, notes, candidate, adapter and artifact bounds are now enforced.

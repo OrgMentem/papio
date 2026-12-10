@@ -102,7 +102,7 @@ func MatchIdentityWithThreshold(text string, target work.Work, titleThreshold fl
 	if titleThreshold <= 0 || titleThreshold > 1 {
 		titleThreshold = 0.6
 	}
-	frontMatter := identityFrontMatter(text)
+	frontMatter, truncated := identityFrontMatter(text)
 	frontMatterLines := strings.Split(frontMatter, "\n")
 	for _, line := range frontMatterLines {
 		line = strings.ToLower(strings.TrimSpace(line))
@@ -162,7 +162,7 @@ func MatchIdentityWithThreshold(text string, target work.Work, titleThreshold fl
 	// erratum, and discarding a candidate cannot be undone the way parking
 	// it for a human can.
 	wantDOI := normalizeDOI(target.DOI)
-	matchableDOIs, conclusiveDOIs := documentDOIs(frontMatter)
+	matchableDOIs, conclusiveDOIs := documentDOIs(frontMatter, truncated)
 	if wantDOI != "" && len(matchableDOIs) != 0 {
 		// documentDOIs reports the suffix VERBATIM, so the registrant slash-run
 		// leniency is applied here, at the comparison, and only here. This is
@@ -742,7 +742,7 @@ func collapseRegistrantSlashRun(doi string) string {
 // wants the legacy-APA leniency asks for it by name through
 // collapseRegistrantSlashRun at its own comparison, where the safety argument
 // for it can be stated. See that function for why this side cannot decide.
-func documentDOIs(text string) (matchable, conclusive []string) {
+func documentDOIs(text string, truncated bool) (matchable, conclusive []string) {
 	seenMatchable, seenConclusive := make(map[string]bool), make(map[string]bool)
 	add := func(raw string, complete bool) {
 		doi := normalizeDOI(raw)
@@ -759,6 +759,10 @@ func documentDOIs(text string) (matchable, conclusive []string) {
 		}
 	}
 	for _, span := range doiPattern.FindAllStringIndex(text, -1) {
+		// A token touching the byte limit has no observed end.
+		if truncated && span[1] == len(text) {
+			continue
+		}
 		raw := text[span[0]:span[1]]
 		rest := text[span[1]:]
 		if !strings.HasPrefix(rest, "\n") && !strings.HasPrefix(rest, "\r\n") {
@@ -777,13 +781,11 @@ func documentDOIs(text string) (matchable, conclusive []string) {
 		// Exactly one break is crossed: a blank line starts a new block, and
 		// fusing across it would splice two unrelated identifiers.
 		next := strings.TrimPrefix(strings.TrimPrefix(rest, "\r"), "\n")
-		suffix := doiContinuationPattern.FindString(next)
-		if suffix == "" {
-			add(raw, false)
-			continue
-		}
 		add(raw, false)
-		add(raw+suffix, false)
+		suffix := doiContinuationPattern.FindString(next)
+		if suffix != "" && (!truncated || len(suffix) < len(next)) {
+			add(raw+suffix, false)
+		}
 	}
 	return matchable, conclusive
 }
@@ -849,19 +851,27 @@ func FrontMatterDOIs(text string) []string {
 // which strings.TrimSpace does not remove, since some extractors emit one
 // ahead of the leaf itself.
 func identityWindow(text string, limit int) string {
+	window, _ := boundedIdentityWindow(text, limit)
+	return window
+}
+
+// boundedIdentityWindow reports whether the byte limit cut the first page.
+func boundedIdentityWindow(text string, limit int) (string, bool) {
 	text = strings.TrimLeft(text, " \t\r\n\f\ufeff")
 	if firstPage, _, ok := strings.Cut(text, "\f"); ok {
 		text = firstPage
 	}
 	if len(text) > limit {
-		return text[:limit]
+		return text[:limit], true
 	}
-	return text
+	return text, false
 }
 
 const identityFrontMatterBytes = 1 << 10
 
-func identityFrontMatter(text string) string { return identityWindow(text, identityFrontMatterBytes) }
+func identityFrontMatter(text string) (string, bool) {
+	return boundedIdentityWindow(text, identityFrontMatterBytes)
+}
 
 // identityBylineBytes is wider than the DOI window above because the two
 // answer different questions. A document's own DOI must sit at the very top or
@@ -902,7 +912,8 @@ func identityPageOne(text string) string { return identityWindow(text, identityP
 // derived from a divergent copy would be measuring the wrong thing at exactly
 // the moment someone is retuning a bound.
 func IdentityWindows(text string) (frontMatter, byline, pageOne string) {
-	return identityFrontMatter(text), identityByline(text), identityPageOne(text)
+	frontMatter, _ = identityFrontMatter(text)
+	return frontMatter, identityByline(text), identityPageOne(text)
 }
 
 // IdentifierPrinted reports whether text prints an identifier the rules would

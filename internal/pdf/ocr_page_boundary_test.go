@@ -84,7 +84,7 @@ func TestOCRPageBoundaryBoundsPageOneWindows(t *testing.T) {
 	if got := identityByline(text); strings.Contains(got, "second page body") {
 		t.Fatalf("byline window ran past the page break: %q", got)
 	}
-	if got := identityFrontMatter(text); strings.Contains(got, "second page body") {
+	if got, _ := identityFrontMatter(text); strings.Contains(got, "second page body") {
 		t.Fatalf("front-matter window ran past the page break: %q", got)
 	}
 }
