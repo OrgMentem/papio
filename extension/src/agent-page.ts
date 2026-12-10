@@ -214,18 +214,16 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       return (tag === "iframe" || tag === "frame") &&
         /captcha|turnstile|challenge/i.test(["src", "title", "id", "class", "name"].map(key => element.getAttribute(key) ?? "").join(" "));
     };
-    // v1 dialog gate words, without sign-in words alone: an organisation
-    // chooser ("Sign in via your institution") has no credential field and is
-    // the institution route itself. A credential field is the credentials gate.
-    const gateWords = /\b(password|passcode|credentials?|verification|captcha|challenge|accept|agree|consent|acknowledge|purchase|buy|pay|checkout|subscribe|document delivery|interlibrary|request (?:a |the )?(?:copy|document)|permissions?|authorize|allow access)\b/i;
-    const gateReason = (text: string): AgentPageGate | undefined => {
-      if (!gateWords.test(text)) return undefined;
-      if (/\b(password|passcode|credentials?)\b/i.test(text)) return "credentials_required";
-      if (/\b(verification|captcha|challenge)\b/i.test(text)) return "challenge_required";
-      if (/\b(purchase|buy|pay|checkout|subscribe)\b/i.test(text)) return "payment_required";
-      if (/\b(accept|agree|consent|acknowledge|permissions?|authorize|allow access)\b/i.test(text)) return "consent_required";
-      return "human_action_required";
-    };
+    // Dialog gates, read from the rendered text of a dialog that is in the
+    // way. Only a credential or card field is a credentials or payment gate:
+    // an access dialog that offers purchase, sign-in and institutional access
+    // side by side is the route itself, not a gate. A document-delivery
+    // notice is a gate only when the dialog offers no such route.
+    const challengeWords = /\b(captcha|verification|verify (?:that )?you are (?:a )?human|are you a robot|not a robot|security check|challenge)\b/i;
+    const consentWords = /\b(accept|agree|consent|acknowledge|permissions?|authorize|allow access|terms)\b/i;
+    const acceptLabel = /^(?:i |yes,? i )?(?:accept|agree|consent|acknowledge)\b|\b(?:i agree|i accept)\b/i;
+    const deliveryWords = /\b(document delivery|interlibrary|request (?:a |the )?(?:copy|document))\b/i;
+    const routeLabel = /\b(institution\w*|sign[ -]?in|log[ -]?in|access|e?pdf|download|full[ -]?text|purchase|buy)\b/i;
     // A cookie or privacy banner is not a gate; its buttons are controls.
     const banner = (dialog: Element) => {
       const text = `${dialog.getAttribute("aria-label") ?? ""} ${dialog.textContent ?? ""}`;
@@ -379,48 +377,165 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       /** Every listed control found, before the limits, in document order. */
       all: Map<Element, ControlV2>;
     }
+    // Selection: controls and text lines compete for the caps by usefulness
+    // for getting the article PDF. Lower tier first, then document order;
+    // what is kept is returned in document order.
+    const refAttr = /(?:^|[\s_-])(?:refs?|references?|reference-list|bibliograph(?:y|ies)|biblio|citations?|cited-?by|citedby|related|recommend(?:ed|ations?)?|similar|more-like-this|metrics|altmetrics?|share|sharing|social)(?:$|[\s_-])/i;
+    const refHeading = /^(?:\d+\.?\s*)?(?:references?(?: and notes)?|bibliography|works cited|literature cited|cited (?:by|literature)|citing articles|citations?|notes|endnotes|footnotes|related (?:articles?|content|research|papers?|books?|chapters?)|recommended(?: articles?| content| reading)?|similar (?:articles?|content)|more (?:like this|from this journal|articles)|you may also like|people also (?:read|viewed)|readers also|further reading|metrics|share(?: this)?(?: article)?|trending|most (?:read|cited|viewed))\b/i;
+    const citationService = /^(?:google scholar|crossref|cross ref|pub ?med(?: central)?|pmc|europe ?pmc|web of science|scopus|medline|semantic scholar|isi|cas|worldcat|chemport)$/i;
+    const useful = /\b(e?pdf|download|full[ -]?text|fulltext|access|institution(?:al)?|sign[ -]?in|log[ -]?in|login|signin|sso|shibboleth|openathens|view|read|continue|accept|agree|next|openurl|sfx|resolver|linkresolver|available|get it|find it|go to|doi\.org)\b/i;
+    const notice = /\b(access|subscri\w*|purchase|buy|institution\w*|sign[ -]?in|log[ -]?in|not (?:available|found|authori[sz]ed|entitled|subscribed)|unavailable|denied|error|expired|no longer|full[ -]?text|pdf|download|rights|permissions?)\b/i;
+    type Box = { left: number; top: number; right: number; bottom: number };
+    interface Context {
+      inControl: boolean;
+      heading: boolean;
+      cursor: string;
+      /** What can be seen of the page here, in viewport coordinates. */
+      clip: Box;
+      ref: boolean;
+      chrome: boolean;
+      main: boolean;
+      overlay: boolean;
+      alert: boolean;
+      /** Inside `aria-hidden="true"`: still seen, so listed, but never a gate. */
+      muted: boolean;
+      /** The innermost shown dialog that is in the way: its rendered text. */
+      way: { text: string[]; accept: boolean; route: boolean } | undefined;
+    }
     const snapshot = (maxBytes: number): Snapshot => {
-      const lines: string[] = [];
+      const rawLines: { text: string; tier: number; index: number }[] = [];
       let buffer = "";
       let bufferHeading = false;
+      let bufferContext: Context | undefined;
+      let contentLines = 0;
+      const hasMain = document.querySelector('main,article,[role="main"],[role="article"]') !== null;
+      const content = (context: Context) => !context.chrome && (!hasMain || context.main);
       const flush = () => {
         const text = clean(buffer, 240);
         const line = text ? cut(bufferHeading ? `# ${text}` : text, 240) : "";
+        const context = bufferContext;
+        const heading = bufferHeading;
         buffer = "";
         bufferHeading = false;
-        if (line && lines.length < 120 && lines[lines.length - 1] !== line) lines.push(line);
+        bufferContext = undefined;
+        if (!line || !context || rawLines.length >= 4000 || rawLines[rawLines.length - 1]?.text === line) return;
+        const tier = context.ref ? 5 : heading ? (context.chrome ? 2 : 0)
+          : context.overlay || context.alert || (!context.chrome && notice.test(line)) ? 0
+          : content(context) ? (contentLines++ < 30 ? 1 : 3) : 4;
+        rawLines.push({ text: line, tier, index: rawLines.length });
       };
-      const found: { element: Element; control: ControlV2; extra: unknown }[] = [];
-      const dialogs: Element[] = [];
+      // A reference entry carries links to citation services; a list with
+      // three or more such entries is a reference list, entries without
+      // those links included.
+      const refMarked = new Set<Element>();
+      const entries = new Map<Element, number>();
+      for (const link of Array.from(document.querySelectorAll("a[href],button"))) {
+        const name = (link.getAttribute("aria-label") || link.textContent || "").replace(/\s+/g, " ").trim();
+        if (!citationService.test(name)) continue;
+        let entry: Element | null = null;
+        for (let node = link.parentElement; node && node.localName !== "body"; node = node.parentElement) {
+          const length = (node.textContent ?? "").trim().length;
+          if (length > 3000) break;
+          if (length >= name.length + 30) { entry = node; break; }
+        }
+        if (!entry) continue;
+        refMarked.add(entry);
+        if (entry.parentElement) entries.set(entry.parentElement, (entries.get(entry.parentElement) ?? 0) + 1);
+      }
+      for (const [list, count] of entries) if (count >= 3) refMarked.add(list);
+      const found: { element: Element; control: ControlV2; extra: unknown; tier: number; index: number }[] = [];
+      const ways: { text: string[]; accept: boolean; route: boolean }[] = [];
       let password = false;
       let card = false;
       let challenge = false;
       const usernames: Element[] = [];
-      const walk = (element: Element, inControl: boolean, heading: boolean, parentCursor: string) => {
+      const viewport: Box = { left: 0, top: 0, right: view.innerWidth || Infinity, bottom: view.innerHeight || Infinity };
+      const scroller = document.scrollingElement ?? document.documentElement;
+      const intersects = (a: Box, b: Box) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+      const walk = (element: Element, parent: Context) => {
         const tag = element.localName;
         if (skipTags.has(tag) && !challengeElement(element)) return;
-        if (element.hasAttribute("hidden") || element.getAttribute("aria-hidden") === "true" ||
-          (tag === "dialog" && !element.hasAttribute("open")) || (tag === "input" && (element as HTMLInputElement).type === "hidden")) return;
+        if (element.hasAttribute("hidden") || (tag === "dialog" && !element.hasAttribute("open")) ||
+          (tag === "input" && (element as HTMLInputElement).type === "hidden")) return;
         const style = view.getComputedStyle(element);
         if (style.display === "none" || emptyClip(style)) return;
-        const boxed = Array.from(element.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
+        let boxed = false;
+        let box: Box | undefined;
+        let measured = true;
+        for (const rect of Array.from(element.getClientRects())) {
+          if (!(rect.width > 0 && rect.height > 0)) continue;
+          boxed = true;
+          if (![rect.left, rect.top, rect.right, rect.bottom].every(Number.isFinite)) { measured = false; continue; }
+          box = box ? { left: Math.min(box.left, rect.left), top: Math.min(box.top, rect.top), right: Math.max(box.right, rect.right), bottom: Math.max(box.bottom, rect.bottom) }
+            : { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        }
+        if (!measured) box = undefined;
         const contents = style.display === "contents";
-        if (!boxed && !contents && /hidden|clip|auto|scroll/.test(`${style.overflow} ${style.overflowX} ${style.overflowY}`)) return;
+        const overflow = `${style.overflow} ${style.overflowX} ${style.overflowY}`;
+        if (!boxed && !contents && /hidden|clip|auto|scroll/.test(overflow)) return;
+        // Outside everything that can be seen: off-screen, or clipped away by
+        // an ancestor that hides overflow. A fixed element sees the viewport.
+        const fixed = style.position === "fixed";
+        const seen = fixed ? viewport : parent.clip;
+        if (box && !intersects(box, seen)) return;
         const shown = !/hidden|collapse/.test(style.visibility) && (boxed || contents);
-        if (challengeElement(element)) { if (shown) challenge = true; return; }
-        if (sensitiveField(element)) {
-          if (shown) { if (cardField(element)) card = true; else password = true; }
+        const muted = parent.muted || element.getAttribute("aria-hidden") === "true";
+        const aria = ariaRole(element);
+        const main = parent.main || tag === "main" || tag === "article" || aria === "main" || aria === "article";
+        const chrome = parent.chrome || tag === "nav" || tag === "aside" ||
+          aria === "banner" || aria === "navigation" || aria === "contentinfo" || aria === "complementary" ||
+          ((tag === "header" || tag === "footer") && element.parentElement?.closest('article,aside,main,nav,section,[role="main"],[role="article"]') == null);
+        const wrapper = tag === "html" || tag === "body" || tag === "main" || tag === "article" || aria === "main";
+        const ref = parent.ref || refMarked.has(element) || /^doc-(?:bibliography|endnotes|biblioentry|biblioref|footnotes?)$/.test(aria) ||
+          (!wrapper && (refAttr.test(`${element.getAttribute("id") ?? ""} ${element.getAttribute("class") ?? ""} ${element.getAttribute("aria-label") ?? ""}`) ||
+            Array.from(element.children).slice(0, 3).some(child => (/^h[1-6]$/.test(child.localName) || ariaRole(child) === "heading") &&
+              refHeading.test((child.textContent ?? "").replace(/\s+/g, " ").trim()))));
+        const dialog = tag === "dialog" || aria === "dialog" || aria === "alertdialog" || element.getAttribute("aria-modal") === "true";
+        let way = parent.way;
+        let overlay = parent.overlay;
+        if (shown && dialog && !muted) {
+          overlay = true;
+          let modal = false;
+          try { modal = element.matches(":modal"); } catch { /* no :modal support */ }
+          // In the way: a modal dialog, or one that covers the viewport
+          // centre. Without coordinates (no layout) a shown dialog counts.
+          const centreX = viewport.right / 2;
+          const centreY = viewport.bottom / 2;
+          if (!banner(element) && (modal || !measured || (box !== undefined && box.left <= centreX && box.right >= centreX && box.top <= centreY && box.bottom >= centreY))) {
+            way = { text: [element.getAttribute("aria-label") ?? ""], accept: false, route: false };
+            ways.push(way);
+          }
+        } else if (shown && (fixed || style.position === "sticky") && banner(element)) overlay = true;
+        const context: Context = {
+          inControl: parent.inControl, heading: parent.heading, cursor: parent.cursor, clip: parent.clip,
+          ref, chrome, main, overlay, way, muted,
+          alert: parent.alert || aria === "alert" || aria === "status" || /^(?:assertive|polite)$/.test(element.getAttribute("aria-live") ?? ""),
+        };
+        if (challengeElement(element)) {
+          // A challenge stops the reader when it is in the way, or when it is
+          // the page's own content rather than a widget guarding a form the
+          // reader may fill in (contact, comment, newsletter).
+          const form = element.closest("form");
+          const guardsForm = form !== null && Array.from(form.querySelectorAll("input,textarea")).some(field =>
+            textInput(field) && Array.from(field.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
+          const invisible = element.closest(".grecaptcha-badge") !== null ||
+            /size=invisible/i.test(element.getAttribute("src") ?? "") || /^invisible$/i.test(element.getAttribute("data-size") ?? "");
+          if (shown && !muted && !invisible && (way || (!chrome && !guardsForm))) challenge = true;
           return;
         }
-        if (shown && usernameField(element)) usernames.push(element);
-        const aria = ariaRole(element);
-        if (shown && (tag === "dialog" || aria === "dialog" || aria === "alertdialog" || element.getAttribute("aria-modal") === "true")) dialogs.push(element);
-        if (tag === "br") { if (heading) buffer += " "; else flush(); return; }
+        if (sensitiveField(element)) {
+          // A sign-in box in the page's header, navigation, sidebar or footer
+          // does not ask for credentials; one in the content or a dialog does.
+          if (shown && !muted && (way || !chrome)) { if (cardField(element)) card = true; else password = true; }
+          return;
+        }
+        if (shown && !muted && usernameField(element)) usernames.push(element);
+        if (tag === "br") { if (parent.heading) buffer += " "; else flush(); return; }
         const block = style.display !== "" && !/^(inline|contents|ruby)/.test(style.display);
         const isHeading = /^h[1-6]$/.test(tag) || aria === "heading";
-        if ((block || isHeading) && !heading) flush();
-        if (isHeading && !heading) bufferHeading = true;
-        const role = shown ? classify(element, style, parentCursor, inControl) : undefined;
+        if ((block || isHeading) && !parent.heading) flush();
+        if (isHeading && !parent.heading) bufferHeading = true;
+        const role = shown ? classify(element, style, parent.cursor, parent.inControl) : undefined;
         let listed = false;
         if (role) {
           const label = labelOf(element, role);
@@ -446,12 +561,16 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
                 ? (inner as HTMLInputElement).value !== ""
                 : (element.textContent ?? "").trim() !== "";
             }
+            let address = "";
             const anchor = role === "link" && (tag === "a" || tag === "area") ? element as HTMLAnchorElement : undefined;
             if (anchor) {
               const url = webURL(anchor);
               if (opensNewContext(anchor)) control.new_tab = true;
               if (url && ((anchor.getAttribute("type") ?? "").toLowerCase().includes("pdf") || /(?:\.pdf|\/pdf)$/i.test(url.pathname) || /\bpdf\b/i.test(label))) control.pdf = true;
-              if (url) control.href = cut(`${url.hostname.toLowerCase()}${url.pathname}`, 300);
+              if (url) {
+                control.href = cut(`${url.hostname.toLowerCase()}${url.pathname}`, 300);
+                address = `${url.hostname} ${url.pathname.replace(/[/._-]+/g, " ")}`;
+              }
               extra = anchor.href;
             }
             if (tag === "select") {
@@ -459,29 +578,52 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
               control.options = Array.from(select.options).slice(0, 20).map(option => clean(option.label || option.text || "", 80));
               extra = select.selectedIndex;
             }
-            found.push({ element, control, extra });
+            if (way) {
+              way.text.push(label);
+              if (acceptLabel.test(label)) way.accept = true;
+              if (routeLabel.test(label)) way.route = true;
+            }
+            const field = role === "textbox" || role === "combobox" || role === "select" || role === "checkbox" || role === "radio";
+            // Other works' links in reference and related lists go first,
+            // even when they say PDF: they are not this article.
+            const tier = ref && !overlay ? 5 : overlay || field || control.pdf || useful.test(`${label} ${address}`) ? 0
+              : content(context) ? 1 : 2;
+            found.push({ element, control, extra, tier, index: found.length });
           }
         }
         // Never read the content of a field or an editable region: it is a value.
         if (fieldTags.has(tag) || tag === "svg" || (role && editable(element))) {
-          if (block && !heading) flush();
+          if (block && !parent.heading) flush();
           return;
         }
-        const nowControl = inControl || listed;
-        for (const child of composedChildren(element)) {
-          if (child.nodeType === 3) {
-            if (shown && (!nowControl || heading || isHeading) && buffer.length < 4000) buffer += child.textContent ?? "";
-          } else if (child.nodeType === 1) walk(child as Element, nowControl, heading || isHeading, style.cursor);
+        let clip = seen;
+        if (box && /hidden|clip/.test(style.overflowX)) clip = { ...clip, left: Math.max(clip.left, box.left), right: Math.min(clip.right, box.right) };
+        if (box && /hidden|clip/.test(style.overflowY)) clip = { ...clip, top: Math.max(clip.top, box.top), bottom: Math.min(clip.bottom, box.bottom) };
+        const child: Context = { ...context, inControl: parent.inControl || listed, heading: parent.heading || isHeading, cursor: style.cursor, clip };
+        for (const node of composedChildren(element)) {
+          if (node.nodeType === 3) {
+            if (!shown) continue;
+            const value = node.textContent ?? "";
+            if (way && value.trim()) way.text.push(value);
+            if ((!child.inControl || child.heading) && buffer.length < 4000) {
+              if (!bufferContext && value.trim()) bufferContext = context;
+              buffer += value;
+            }
+          } else if (node.nodeType === 1) walk(node as Element, child);
         }
-        if ((block || isHeading) && !heading) flush();
+        if ((block || isHeading) && !parent.heading) flush();
       };
-      if (document.documentElement) walk(document.documentElement, false, false, "");
+      if (document.documentElement) walk(document.documentElement, {
+        inControl: false, heading: false, cursor: "", ref: false, chrome: false, main: false, overlay: false, alert: false, muted: false, way: undefined,
+        clip: { left: -view.scrollX, top: -view.scrollY, right: Math.max(scroller?.scrollWidth ?? 0, view.innerWidth) - view.scrollX || Infinity, bottom: Infinity },
+      });
       flush();
       let dialogGate: AgentPageGate | undefined;
-      for (const dialog of dialogs) {
-        if (banner(dialog)) continue;
-        dialogGate = gateReason(`${dialog.getAttribute("aria-label") ?? ""} ${dialog.textContent ?? ""}`);
-        if (dialogGate) break;
+      for (const way of ways) {
+        const text = way.text.join(" ");
+        if (challengeWords.test(text)) { dialogGate = "challenge_required"; break; }
+        if (way.accept && consentWords.test(text)) { dialogGate = "consent_required"; break; }
+        if (!way.route && deliveryWords.test(text)) { dialogGate = "human_action_required"; break; }
       }
       const gate: AgentPageGate | undefined = password ? "credentials_required" : card ? "payment_required"
         : challenge ? "challenge_required" : dialogGate;
@@ -491,14 +633,15 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         title: clean(document.title ?? "", 300),
         content_type: ascii(document.contentType ?? "", 100),
       };
-      const kept = found.slice(0, 120);
-      const controls = kept.map(entry => entry.control);
-      const text = lines.slice(0, 120);
-      // Budget: whole options from the end of the longest lists, then whole
-      // controls from the end, then whole text lines from the end.
+      const rank = (a: { tier: number; index: number }, b: { tier: number; index: number }) => a.tier - b.tier || a.index - b.index;
+      const keptControls = found.slice().sort(rank).slice(0, 120).sort((a, b) => a.index - b.index);
+      const keptLines = rawLines.slice().sort(rank).slice(0, 120).sort((a, b) => a.index - b.index);
+      const controls = keptControls.map(entry => entry.control);
       const encoder = new TextEncoder();
       const size = (value: unknown) => encoder.encode(JSON.stringify(value)).length;
-      let total = size({ page, text, controls });
+      let total = size({ page, text: keptLines.map(line => line.text), controls });
+      // Budget: whole options from the end of the longest lists, then whole
+      // controls, then whole text lines, the least useful first.
       while (total > maxBytes) {
         let longest = -1;
         let length = 0;
@@ -511,17 +654,22 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         const removed = options.pop()!;
         total -= size(removed) + (options.length > 0 ? 1 : 0);
       }
-      while (total > maxBytes && controls.length) {
-        const removed = controls.pop()!;
-        total -= size(removed) + (controls.length > 0 ? 1 : 0);
+      for (const entry of keptControls.slice().sort((a, b) => rank(b, a))) {
+        if (total <= maxBytes) break;
+        keptControls.splice(keptControls.indexOf(entry), 1);
+        total -= size(entry.control) + (keptControls.length > 0 ? 1 : 0);
       }
-      while (total > maxBytes && text.length) {
-        const removed = text.pop()!;
-        total -= size(removed) + (text.length > 0 ? 1 : 0);
+      for (const entry of keptLines.slice().sort((a, b) => rank(b, a))) {
+        if (total <= maxBytes) break;
+        keptLines.splice(keptLines.indexOf(entry), 1);
+        total -= size(entry.text) + (keptLines.length > 0 ? 1 : 0);
       }
+      const text = keptLines.map(line => line.text);
+      controls.length = 0;
       const targets = new Map<string, Element>();
       const extras: unknown[] = [];
-      for (const entry of kept.slice(0, controls.length)) {
+      for (const entry of keptControls) {
+        controls.push(entry.control);
         targets.set(entry.control.id, entry.element);
         extras.push(entry.extra);
       }
