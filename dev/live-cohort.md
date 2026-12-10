@@ -352,3 +352,48 @@ for the institution; a run after one completed sign-in is the fairer baseline
 for the paywalled works. And 13 works already had a parked job, so `-force`
 minted a second job for each; cleanup cancelled all 28 jobs that produced no
 artifact.
+
+## Spike runs on the failed-works cohort, 2026-12-10
+
+Three more runs of `dev/scratch/failed-v1.json` the same day. The institution
+session was signed out for all of them, so none measures a paywalled paper.
+
+| run | change | ready, nobody present |
+|---|---|---|
+| `20261210T033851Z` | baseline | 2 of 30 |
+| `20261210T052524Z` | each parked job opened once through `papio actions open`, serially (a scratch driver standing in for an automatic opener) | 3 of 30 |
+| `20261210T064023Z` | daemon `7bfad564`: publisher-first for every DOI, window-cut DOI fix; no opens | 5 of 30 |
+
+All five retained PDFs carry the requested title on their first pages. The
+three gains have three different causes, and only one is a code change:
+
+- One PDF was already fetched and held for identity review. The 1 KiB
+  front-matter window ended inside a second printing of the requested DOI, and
+  the fragment counted as a competing DOI. `419157ec` drops a DOI that runs to
+  the window cut. `make identity-corpus` before and after is identical over
+  883 documents.
+- One `manual_download` park reached `ready` 19 seconds after it was opened:
+  the open sent the job back to resolving and the daemon fetched it. Six other
+  manual-download parks went back to resolving and parked again.
+- One open-access browser handoff completed in the third run and not in the
+  first two. No change explains it; read it as run-to-run variation.
+
+What the opened routes showed, with the session signed out:
+
+- A library discovery route answered `no_entitlement` from the packaged
+  adapter 28 seconds after the open, and the job ended `unavailable`. That
+  adapter is assisted by design: it reports no entitlement or stops for a
+  person, and never downloads. Nine of the fifteen sign-in routes in the
+  baseline went there.
+- A publisher-first route reached the identity provider's sign-in page
+  (`browser.auth_pending`). Nobody answered it for 37 minutes.
+- While that sign-in page was open, two handoffs that need no sign-in got no
+  answer from the browser in six minutes each. One unanswered sign-in holds
+  the whole browser lane.
+
+After `7bfad564`, all fifteen sign-in routes are offered at the publisher
+through the OpenAthens redirector: six with a packaged adapter, nine with
+adapter id `generic`. None was driven, because each offer still waits for
+sign-in evidence. The run's jobs were kept (`-keep`) and one was opened so the
+sign-in page is up; what those fifteen do after one sign-in is the next
+measurement, and the first that can say whether the agent needs more reach.
