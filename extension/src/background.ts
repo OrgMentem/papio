@@ -39,6 +39,16 @@ import {
   BROWSER_PROTOCOL_VERSION,
   EFFECT_PERMIT_FEATURE,
   AGENT_NAVIGATION_FEATURE,
+  AGENT_ACTIONS_V2_FEATURE,
+  AGENT_TEXT_SOURCES,
+  AGENT_V2_LIMITS,
+  type AgentActionV2,
+  type AgentBlocker,
+  type AgentControlV2,
+  type AgentDecideRequestV2Payload,
+  type AgentGateName,
+  type AgentGateV2Payload,
+  type AgentObservationV2,
   durablePdfGrabState,
   MAX_BROWSER_MESSAGE_BYTES,
   MsgPageCapture,
@@ -176,6 +186,7 @@ import {
   type PlanResult,
 } from "./plan";
 import { agentDOM, agentPageReadiness, type AgentDOMRequest, type AgentDOMResult, type AgentDOMRefusalReason, type AgentPageReadiness } from "./agent-dom";
+import { agentPage, type AgentPageGate, type AgentPageObservation, type AgentPageRequest, type AgentPageResult } from "./agent-page";
 import {
   NATIVE_CLICK_ADOPTION_FEATURE, nativeDownloadReceipt, sameNativeReceipt,
   nativeCompletedFile, nativeDownloadDocumentCurrent,
@@ -1598,6 +1609,11 @@ interface DownloadTrack {
    * and never leaves the worker. A failure spends the attempt and falls back
    * to the viewer Download notice for `tabID`. */
   viewerRefetch?: { url: string; tabID: number; ruled?: boolean; captured?: boolean; settled?: boolean };
+  /** Set while an agent actions v2 loop owns this track. The receipt path
+   * hands it a body that is not a PDF, or an interrupted transfer, so the
+   * loop writes a history line and asks again instead of ending the attempt.
+   * The hook re-arms the track. */
+  agentV2?: (event: AgentV2DownloadEvent) => void;
 }
 /** Local loop bookkeeping on the existing persisted job, never authority. */
 interface AgentJobState {
@@ -1612,6 +1628,95 @@ interface AgentJobState {
 interface GenericHeldResult {
   outcome: string;
   detail: string;
+}
+
+/** What the receipt path hands back to a running v2 loop. */
+type AgentV2DownloadEvent = { kind: "not_pdf"; type: string } | { kind: "interrupted" };
+/** How a v2 attempt ends after its gate notice and its epoch result:
+ * `failed` is today's failed-attempt path (`ui_changed`); `sign_in`,
+ * `challenge` and `park` keep the tab for the user; `no_entitlement` reports
+ * the provider outcome once. */
+type AgentV2FollowUp = "failed" | "no_entitlement" | "sign_in" | "challenge" | "park";
+interface AgentV2Stop {
+  gate: AgentGateName;
+  next: AgentV2FollowUp;
+  /** Present exactly for `model_blocked`. */
+  blocked?: { blocker: AgentBlocker; request_id: string };
+}
+/** The page projection's share of one agent_decide_request_v2 frame. The
+ * rest of the 256 KiB cap holds the envelope, the tuple, the work's DOI
+ * (512 bytes) and title (400 code points), the text sources and a full
+ * history (12 lines of 200 code points); 24 KiB covers them with escapes. */
+const AGENT_V2_OBSERVE_MAX_BYTES = MAX_BROWSER_MESSAGE_BYTES - 24 * 1024;
+/** Spec section 6: a human gate keeps the tab for the user. */
+const AGENT_V2_PAGE_GATE_FOLLOW_UP: Record<AgentPageGate, AgentV2FollowUp> = {
+  credentials_required: "sign_in",
+  challenge_required: "challenge",
+  consent_required: "park",
+  payment_required: "park",
+  human_action_required: "park",
+};
+/** Spec 3.3 and the brief's item 7: what each model blocker does next. */
+const AGENT_V2_BLOCKER_FOLLOW_UP: Record<AgentBlocker, AgentV2FollowUp> = {
+  no_access: "no_entitlement",
+  sign_in: "sign_in",
+  challenge: "challenge",
+  payment: "failed",
+  terms: "failed",
+  not_found: "failed",
+  other: "failed",
+};
+/** Fixed operator details; never page data. */
+const AGENT_V2_GATE_DETAIL: Record<AgentGateName, string> = {
+  credentials_required: "a sign-in or credential field needs you.",
+  challenge_required: "a verification or CAPTCHA challenge needs you.",
+  consent_required: "a consent or permission dialog needs you.",
+  payment_required: "a payment or subscription gate needs you.",
+  human_action_required: "a dialog needs a human action.",
+  permission_missing: "papio has no access to this site.",
+  budget_exhausted: "the decision or time budget is spent.",
+  backend_unavailable: "the decision backend did not return a usable response.",
+  model_blocked: "the decision model reported the page blocked",
+  navigation_failed: "the page did not load.",
+  download_timeout: "the browser started no download.",
+  save_failed: "the PDF could not be saved.",
+  authority_lost: "its page or authority became stale.",
+  page_binding_failed: "the tab left the page the agent was bound to.",
+};
+/** The job's DOI as the v2 observation carries it, or undefined when it is
+ * not a normalized DOI (the same rule as protocol.ts validateAgentWork). */
+function agentDecisionDOI(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const doi = raw.trim().replace(/^(?:doi:\s*|https?:\/\/(?:dx\.)?doi\.org\/)/i, "").toLowerCase();
+  return /^10\.[0-9]{4,9}\/[^\t\n\f\r ]{1,200}$/u.test(doi) && new TextEncoder().encode(doi).byteLength <= 512 &&
+    !/%2f/i.test(doi) && !/[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000.,;:)\]}"'>]$/u.test(doi)
+    ? doi : undefined;
+}
+/** At most `limit` code points, with no control character. */
+function agentV2Text(value: string, limit: number): string {
+  return Array.from(value.replace(/[\u0000-\u001f\u007f]/g, " ")).slice(0, limit).join("");
+}
+/** What a refused or failed page action becomes in a history line. Only a
+ * covering control's own label crosses; a covering region keeps its name
+ * and drops the controls listed inside it. */
+function agentV2Refusal(result: AgentPageResult | undefined): string {
+  if (result === undefined || result.ok) return "the page did not answer";
+  switch (result.reason) {
+    case "covered": {
+      const by = /^(?:button|link|menuitem|tab|textbox|combobox|select|checkbox|radio|option) "/.test(result.by)
+        ? result.by : result.by.split(" with ")[0]!;
+      return `covered by ${by}`;
+    }
+    case "stale": return "the page changed before the action";
+    case "disabled": return "the control is disabled";
+    case "gate": return "a dialog blocks the page";
+    case "password": return "refused: a password field";
+    case "not_text": return "not a text field";
+    case "not_select": return "not a list";
+    case "option_range": return "no such option";
+    case "not_link": return "not a link";
+    default: return "the action failed";
+  }
 }
 
 /** Fixed local gate names only; never include page data in a skip diagnostic. */
@@ -13970,6 +14075,9 @@ export class Bridge {
             "agent_fallback_v1",
             NATIVE_CLICK_ADOPTION_FEATURE,
             AGENT_NAVIGATION_FEATURE,
+            // Agent actions v2 crosses documents and saves PDFs itself, so it
+            // needs filename steering (spec section 1). Firefox keeps v1.
+            ...(this.isFirefox() ? [] : [AGENT_ACTIONS_V2_FEATURE]),
           ],
         },
         undefined,
@@ -19723,8 +19831,12 @@ export class Bridge {
         latch === this.genericEpochKey(jobID, job.generic_drive_epoch)) {
         // A dead worker cannot recover its DOM observations. Existing exact-ID
         // downloads reconcile normally; otherwise leave this attempt human.
-        if (!this.downloads.has(jobID)) void this.emitGenericUnknown(jobID,
-          (job as ActiveJob & AgentJobState).agent_fallback_detail ?? "Article agent fallback stopped after a worker restart; operator action is required.", job.generic_drive_epoch);
+        if (!this.downloads.has(jobID)) {
+          if (this.agentActionsV2Negotiated() && !this.handoffOutcomeSent.has(`${jobID}:ui_changed`))
+            this.sendAgentGateV2(jobID, job.generic_drive_epoch, "authority_lost");
+          void this.emitGenericUnknown(jobID,
+            (job as ActiveJob & AgentJobState).agent_fallback_detail ?? "Article agent fallback stopped after a worker restart; operator action is required.", job.generic_drive_epoch);
+        }
         return undefined;
       }
     }
@@ -19962,13 +20074,28 @@ export class Bridge {
       if (disposition === "evidence_only") return refused.verdict;
       // A classified article is not an executable plan. Keep the planner's
       // refusal visible and give transient DOM duplication the same bounded
-      // render window as an unknown page, without attempting another route.
+      // render window as an unknown page. With agent actions v2 a refusal
+      // that outlasts the window hands the drive to the agent (spec 1.4).
       const live = findByJob(this.store, jobID);
       if (live?.tab_id !== currentJob.tab_id ||
         (live.status !== "accepted" && live.status !== "awaiting_download") ||
         live.download_initiated === true || this.downloads.has(jobID)) return;
-      await this.recordUnknown(live, host, spec, false,
-        `Adapter plan refused: ${refused.assisted}`);
+      const refusal = `Adapter plan refused: ${refused.assisted}`;
+      const toAgent = this.agentActionsV2Negotiated() &&
+        (refused.verdict.kind === "article" || refused.verdict.kind === "unknown") &&
+        (live.unknown_count ?? 0) >= 1 && this.deps.now() - (live.last_unknown_ms ?? 0) >= unknownGraceMs(spec);
+      let captureDiagnostic: ObservationCaptureDiagnostic | undefined;
+      await this.recordUnknown(live, host, spec, toAgent, refusal,
+        (diagnostic) => { captureDiagnostic = diagnostic; });
+      if (toAgent) {
+        const reportAgentSkip = async (reason: true | AgentFallbackSkipReason): Promise<void> => {
+          if (reason !== true) await this.reportAdapterDrift(jobID, live.tab_id, spec, host, refusal, reason, captureDiagnostic);
+        };
+        const agentStart = this.startAgentFallback(findByJob(this.store, jobID) ?? live);
+        if (agentStart === "hello_pending") this.deferAgentFallbackUntilHello(jobID, reportAgentSkip);
+        else await reportAgentSkip(agentStart);
+        return refused.verdict;
+      }
       this.scheduleClassifyRetry(jobID);
       return refused.verdict;
     }
@@ -20586,11 +20713,16 @@ export class Bridge {
    *
    * `held` is a generic candidate's unsent terminal result: its epoch is
    * still started, so the agent replays that exact start, and the loop's exit
-   * owes the daemon this one result even if the agent never starts. */
+   * owes the daemon this one result even if the agent never starts.
+   *
+   * The connection decides the loop once, at its start: agent actions v2 when
+   * the daemon returned `agent_actions_v2`, otherwise the v1 control picker.
+   * One attempt never mixes the two. */
   private startAgentFallback(job: ActiveJob, held?: GenericHeldResult): true | AgentFallbackSkipReason {
     if (this.agentLoops.has(job.job_id)) return true;
     const availability = this.agentFallbackAvailability();
     if (availability !== true) return availability;
+    const v2 = this.agentActionsV2Negotiated();
     const epoch = job.generic_drive_epoch;
     if (!this.hasDelegatedAuthority(job)) return "access_mode_not_delegated";
     if (!this.handoffDrives.has(job.job_id)) return "drive_unavailable";
@@ -20598,20 +20730,46 @@ export class Bridge {
     if (job.status !== "accepted" && job.status !== "awaiting_download" && job.status !== "auth_pending") return "job_state_ineligible";
     if (job.generic_terminal === true) return "attempt_terminal";
     if (job.download_initiated === true || this.downloads.has(job.job_id)) return "download_pending";
-    if (!job.expected?.doi) return "expected_doi_missing";
+    if (!job.expected?.doi || (v2 && agentDecisionDOI(job.expected.doi) === undefined)) return "expected_doi_missing";
     if (epoch?.strategy !== "generic" || !epoch.revision) return "generic_epoch_missing";
-    if (this.isFirefox() && !(this.store.daemonFeatures ?? []).includes(NATIVE_CLICK_ADOPTION_FEATURE)) return "native_adoption_unavailable";
+    if (!v2 && this.isFirefox() && !(this.store.daemonFeatures ?? []).includes(NATIVE_CLICK_ADOPTION_FEATURE)) return "native_adoption_unavailable";
     const key = this.genericEpochKey(job.job_id, epoch);
     if ((job as ActiveJob & AgentJobState).agent_fallback_attempt === key) return "attempt_consumed";
     const token = {};
     this.agentLoops.set(job.job_id, token);
-    void this.runAgentFallback(job, epoch, key, token, held).catch(() => {
+    void (v2 ? this.runAgentLoopV2(job, epoch, key, token, held) : this.runAgentFallback(job, epoch, key, token, held)).catch(() => {
       // No page error text is safe diagnostic material for the daemon.
       console.error("papio: agent fallback stopped; operator action retained");
     }).finally(() => {
       if (this.agentLoops.get(job.job_id) === token) this.agentLoops.delete(job.job_id);
     });
     return true;
+  }
+
+  /** Agent actions v2 runs only where this worker advertised it (filename
+   * steering exists) and the current daemon returned it. */
+  private agentActionsV2Negotiated(): boolean {
+    return !this.isFirefox() && (this.store.daemonFeatures ?? []).includes(AGENT_ACTIONS_V2_FEATURE);
+  }
+
+  /** Spec 1.4: with v2, a deterministic effect that refused or failed, or a
+   * download that returned HTML, hands the drive to the agent. True when the
+   * agent took it; otherwise the caller keeps today's behaviour. */
+  private startAgentAfterRoute(jobID: string, held?: GenericHeldResult): boolean {
+    if (!this.agentActionsV2Negotiated()) return false;
+    const job = findByJob(this.store, jobID);
+    return job !== undefined && this.startAgentFallback(job, held) === true;
+  }
+
+  /** Spec 3.3: a diagnostic notice with no reply, sent only to a daemon that
+   * speaks it. It needs no permit, so a lost authority is still counted. */
+  private sendAgentGateV2(jobID: string, epoch: ProviderDriveEpoch, gate: AgentGateName, blocked?: AgentV2Stop["blocked"]): void {
+    if (!this.hasCurrentHello() || !(this.store.daemonFeatures ?? []).includes(AGENT_ACTIONS_V2_FEATURE)) return;
+    const payload: AgentGateV2Payload = {
+      drive_attempt_id: epoch.drive_attempt_id, ordinal: epoch.ordinal, strategy: "generic",
+      revision: epoch.revision ?? "", gate, ...blocked,
+    };
+    this.send("agent_gate_v2", payload, jobID);
   }
 
   private deferAgentFallbackUntilHello(
@@ -20646,7 +20804,7 @@ export class Bridge {
         ? "hello_pending" : "authority_unavailable";
     }
     if (!this.holderRole()) return "authority_unavailable";
-    if (!features.includes("agent_fallback_v1")) return "backend_feature_missing";
+    if (!this.agentActionsV2Negotiated() && !features.includes("agent_fallback_v1")) return "backend_feature_missing";
     if (!features.includes(PROVIDER_DRIVE_EPOCH_FEATURE) || !features.includes(EFFECT_PERMIT_FEATURE)) return "drive_features_missing";
     return true;
   }
@@ -21245,6 +21403,453 @@ export class Bridge {
     }
   }
 
+  /** Agent actions v2 (dev/plans/agent-actions-v2/spec.md, sections 1, 3, 5
+   * and 6): `agentPage` shows the model the page, and the model answers with
+   * an action. No page-identity gate runs here: the job's DOI and title
+   * travel as data, and the daemon validates the downloaded file.
+   *
+   * This wave binds ONE document, the entry tab's origin and path. The next
+   * wave plugs in at two places and leaves the rest of the loop as it is:
+   * - `boundDocument`: successor documents and the job's one child tab;
+   * - `dispatch`: the `open`/`goto`/`back`/`save_pdf` case, and the `new_tab`
+   *   result of a click.
+   * Every stop sends `agent_gate_v2` before the epoch result. */
+  private async runAgentLoopV2(job: ActiveJob, epoch: ProviderDriveEpoch, key: string, token: object, held?: GenericHeldResult): Promise<void> {
+    const jobID = job.job_id;
+    const tabID = job.tab_id;
+    const drive = this.handoffDrives.get(jobID);
+    const generation = this.portGeneration;
+    const holderGeneration = this.lastKnownBrowserHolderGeneration;
+    const deadline = this.deps.now() + 10 * 60_000;
+    const providerKey = this.providerKeyForJob(job);
+    const doi = agentDecisionDOI(job.expected?.doi) ?? "";
+    const title = agentV2Text(job.expected?.title ?? "", AGENT_V2_LIMITS.titleChars);
+    let effectToken: string | undefined;
+    let leaseOwner: string | undefined;
+    let started = false;
+    let track = undefined as DownloadTrack | undefined;
+    let entry = undefined as URL | undefined;
+    let stop = undefined as AgentV2Stop | undefined;
+    let downloadEvent = undefined as AgentV2DownloadEvent | undefined;
+    // One line per step, oldest dropped first. An action's outcome shows only
+    // in the next observation, so its key waits in `pending` until then.
+    const history: string[] = [];
+    let pending = undefined as { key: string; revision: string } | undefined;
+    const record = (line: string): void => {
+      history.push(agentV2Text(line, AGENT_V2_LIMITS.historyLineChars));
+      if (history.length > AGENT_V2_LIMITS.historyLines) history.shift();
+    };
+    const stopAt = (gate: AgentGateName, next: AgentV2FollowUp = "failed", blocked?: AgentV2Stop["blocked"]): false => {
+      stop = { gate, next, ...(blocked === undefined ? {} : { blocked }) };
+      return false;
+    };
+    const sameEpoch = (): ActiveJob | undefined => {
+      const current = findByJob(this.store, jobID);
+      return this.portGeneration === generation && current?.tab_id === tabID && current.generic_drive_epoch !== undefined &&
+        this.genericEpochKey(jobID, current.generic_drive_epoch) === key ? current : undefined;
+    };
+    const downloaded = () => (track?.ids.size ?? 0) > 0;
+    // A receipt, or a download the receipt path already handed back.
+    const receipt = () => downloaded() || downloadEvent !== undefined;
+    const authorized = (allowReceipt = false): boolean => {
+      const current = sameEpoch();
+      return current !== undefined && this.agentLoops.get(jobID) === token &&
+        this.handoffDrives.get(jobID) === drive && drive !== undefined &&
+        this.agentFallbackAvailable() && this.agentActionsV2Negotiated() && holderGeneration === this.lastKnownBrowserHolderGeneration &&
+        this.hasDelegatedAuthority(current) && current.expected?.doi === job.expected?.doi && current.generic_terminal !== true &&
+        (current.status === "accepted" || current.status === "awaiting_download" || current.status === "auth_pending") &&
+        current.expires_at > this.deps.now() && this.deps.now() < deadline &&
+        !current.challenge_blocked && !current.needs_terms_consent &&
+        (allowReceipt || !downloaded()) && !track?.ambiguous &&
+        (effectToken === undefined || this.effectGovernorOwner?.token === effectToken) &&
+        (leaseOwner === undefined || (this.providerDrainLeaseOwners.get(providerKey) === leaseOwner &&
+          this.providerDrainLeaseJobs.get(providerKey) === jobID && this.currentProviderDrainLease(providerKey) !== undefined));
+    };
+    const wait = (ms: number): Promise<void> => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.deps.setTimeout(resolve, ms);
+      return promise;
+    };
+    const page = async (request: AgentPageRequest): Promise<AgentPageResult | undefined> =>
+      (await this.deps.scripting.executeScript({ target: { tabId: tabID }, func: agentPage, args: [request] })
+        .catch(() => []))[0]?.result as AgentPageResult | undefined;
+    const setPendingUntil = (until: number | undefined): Promise<void> => this.update(store => authorized(true)
+      ? { ...store, activeJobs: store.activeJobs.map(current => current.job_id === jobID
+        ? { ...current, agent_fallback_pending_until: until } as ActiveJob : current) }
+      : store);
+    // The same readiness wait as v1: the loaded document, then the settle
+    // interval after its load event. A page that never finishes is observed
+    // as it is.
+    const awaitPageReady = async (): Promise<boolean> => {
+      const giveUp = this.deps.now() + AGENT_PAGE_READY_TIMEOUT_MS;
+      for (;;) {
+        if (!authorized()) return false;
+        const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
+        const readiness = tab === undefined || tab.status === "loading" ? undefined
+          : (await this.deps.scripting.executeScript({ target: { tabId: tabID }, func: agentPageReadiness })
+            .catch(() => []))[0]?.result as AgentPageReadiness | undefined;
+        if (!authorized()) return false;
+        if (readiness?.readyState === "complete") {
+          const remaining = DEFAULT_RELOAD_SETTLE_MS - (readiness.loadedAgoMs ?? 0);
+          if (remaining > 0) await wait(remaining);
+          return authorized();
+        }
+        if (tab !== undefined && tab.status !== "loading" && readiness === undefined) return true;
+        if (this.deps.now() >= giveUp) return true;
+        await wait(DEFAULT_RELOAD_SETTLE_MS);
+      }
+    };
+    // The single-document binding of this wave: the job's tab stays on the
+    // entry document's origin and path, on a site papio may read. The next
+    // wave binds successor documents and the job's child tab here.
+    const boundDocument = async (): Promise<boolean> => {
+      for (let settled = false; ; settled = true) {
+        if (!authorized()) return false;
+        const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
+        if (!authorized()) return false;
+        if (tab?.url === undefined) return stopAt("page_binding_failed");
+        if (tab.status === "loading" && !settled) {
+          if (!(await awaitPageReady())) return false;
+          continue;
+        }
+        if (isNonLandingURL(tab.url)) return stopAt("credentials_required", "sign_in");
+        let url: URL;
+        try { url = new URL(tab.url); } catch { return stopAt("page_binding_failed"); }
+        if (tab.status === "loading" || url.protocol !== "https:" || url.username || url.password) return stopAt("page_binding_failed");
+        entry ??= url;
+        if (url.origin !== entry.origin || url.pathname !== entry.pathname) return stopAt("page_binding_failed");
+        const permitted = await this.deps.permissions.contains({ origins: [`https://${url.hostname}/*`] }).catch(() => false);
+        if (!authorized()) return false;
+        return permitted === true || stopAt("permission_missing");
+      }
+    };
+    // Arm the producer the v1 click path uses before any action that can
+    // start a download. Its hook keeps a body that is not a PDF in this
+    // attempt: the loop records it and asks again.
+    const armDownload = async (): Promise<boolean> => {
+      if (track !== undefined) return true;
+      if (this.downloads.has(jobID) || sameEpoch()?.download_initiated === true) return false;
+      const browserDownloads = await this.findJobDownloads(jobID);
+      if (!authorized() || browserDownloads.some(item => item.state === "in_progress")) return false;
+      const armed: DownloadTrack = { ids: new Set(), ambiguous: false, directOffer: false,
+        generic: { candidates: [], index: 0, epoch } };
+      // The loop removes this hook as it ends, so a late event takes the
+      // ordinary receipt path.
+      armed.agentV2 = (event) => {
+        armed.ids.clear();
+        this.downloads.set(jobID, armed);
+        downloadEvent = event;
+      };
+      track = armed;
+      this.downloads.set(jobID, armed);
+      await this.update(store => authorized() ? patchJob(store, jobID, { download_initiated: true }) : store);
+      return authorized();
+    };
+    // A receipt owns the download. A PDF completes through the ordinary
+    // receipt path, which settles the epoch, and this loop only ends. A body
+    // that is not a PDF, or an interrupted transfer, becomes a history line.
+    const awaitDownload = async (): Promise<boolean> => {
+      record(`${pending?.key ?? "page"} -> download started`);
+      pending = undefined;
+      await setPendingUntil(undefined);
+      while (downloadEvent === undefined) {
+        if (!authorized(true) || this.downloads.get(jobID) !== track) return false;
+        await wait(1000);
+      }
+      const event = downloadEvent;
+      downloadEvent = undefined;
+      record(event.kind === "interrupted" ? "download -> interrupted" : `download -> not a PDF (${event.type})`);
+      // The discarded file's id must not reconcile after a worker restart.
+      await this.update(store => {
+        const current = authorized() ? findByJob(store, jobID) : undefined;
+        if (current?.generic_drive_epoch === undefined) return store;
+        const { in_flight_download_id: _discarded, ...withoutDownload } = current.generic_drive_epoch;
+        return patchJob(store, jobID, { generic_drive_epoch: withoutDownload });
+      });
+      return authorized();
+    };
+    // A typed value never enters history, only the source it came from. The
+    // daemon resolves the source; the worker knows the job's DOI and title,
+    // so any other value is the institution name.
+    const textSource = (text: string): string =>
+      text.toLowerCase() === doi ? "doi" : text !== "" && text === job.expected?.title ? "title" : "institution";
+    // One action on the bound document. False stops the attempt; `stop` says
+    // why. The next wave replaces the `open`/`goto`/`back`/`save_pdf` case and
+    // the `new_tab` branch with successor documents and child tabs.
+    const dispatch = async (action: AgentActionV2, revision: string): Promise<boolean> => {
+      const id = action.control ?? "";
+      switch (action.kind) {
+        case "click":
+        case "type":
+        case "select": {
+          const request: AgentPageRequest = action.kind === "click" ? { op: "click", id, revision }
+            : action.kind === "select" ? { op: "select", id, revision, option: action.option ?? -1 }
+            : { op: "type", id, revision, text: action.text ?? "", ...(action.submit === true ? { submit: true } : {}) };
+          const step = action.kind === "click" ? `click ${id}` : action.kind === "select" ? `select ${id} ${action.option}`
+            : `type ${id} ${textSource(action.text ?? "")}${action.submit === true ? " submit" : ""}`;
+          if (!(action.kind === "type" && action.submit !== true) && (!(await armDownload()) || !(await boundDocument()))) return false;
+          const result = await page(request);
+          if (receipt()) {
+            pending = { key: step, revision };
+            return true;
+          }
+          if (!authorized()) return false;
+          if (result?.ok !== true) record(`${step} -> ${agentV2Refusal(result)}`);
+          else if ("effect" in result && result.effect === "new_tab") record(`${step} -> opens a new tab, not followed on this page`);
+          else {
+            pending = { key: step, revision };
+            await wait(1000);
+          }
+          return true;
+        }
+        case "scroll": {
+          const step = `scroll ${action.direction}`;
+          const result = await page({ op: "scroll", direction: action.direction ?? "down" });
+          if (result?.ok !== true) record(`${step} -> ${agentV2Refusal(result)}`);
+          else {
+            pending = { key: step, revision };
+            await wait(1000);
+          }
+          return true;
+        }
+        case "wait":
+          pending = { key: "wait", revision };
+          await wait(1000);
+          return true;
+        case "done": {
+          // The model believes a download started: stop asking and wait for
+          // it as after a click, with the v1 grace and its restart-safe
+          // producer. A body that is not a PDF reopens the decisions.
+          pending = { key: "done", revision };
+          if (!(await armDownload())) return false;
+          const until = Math.min(deadline, this.deps.now() + 45_000);
+          await setPendingUntil(until);
+          while (!receipt() && authorized() && this.deps.now() < until) await wait(1000);
+          if (receipt()) return true;
+          return authorized() && stopAt("download_timeout");
+        }
+        case "open":
+        case "goto":
+        case "back":
+        case "save_pdf":
+          record(`${action.kind} -> not available on this page`);
+          return true;
+        case "blocked":
+          return stopAt("authority_lost");
+      }
+    };
+    try {
+      // The persisted latch holds only the daemon tuple. A restarted worker
+      // never resumes it: maybeClassify reports the lost attempt instead.
+      await this.update(store => ({ ...store, activeJobs: store.activeJobs.map(current =>
+        current.job_id === jobID && authorized()
+          ? { ...current, agent_fallback_attempt: key } as ActiveJob : current) }));
+      if (!(await boundDocument())) return;
+      // The effect slot and this provider's drain lease are shared. A busy
+      // sibling makes this attempt wait within its own deadline, never stale;
+      // the slot is never held while the lease is busy.
+      for (;;) {
+        effectToken = this.claimEffectGovernor(jobID);
+        if (effectToken !== undefined) {
+          const leaseJob = this.providerDrainLeaseJobs.get(providerKey);
+          if (leaseJob === undefined || leaseJob === jobID)
+            leaseOwner = this.providerDrainLeaseOwners.get(providerKey) ?? await this.claimProviderDrainLease(job);
+          if (leaseOwner !== undefined) break;
+          this.releaseEffectGovernor(jobID, effectToken);
+          effectToken = undefined;
+        }
+        if (!authorized()) return;
+        await wait(1000);
+        if (!authorized()) return;
+      }
+      if (!authorized()) return;
+      await this.update(store => authorized() ? { ...store, providerDrainLeases: {
+        ...store.providerDrainLeases, [providerKey]: { ...store.providerDrainLeases![providerKey]!, expiresAt: deadline },
+      } } : store);
+      if (!authorized()) return;
+      this.scheduleProviderDrainLeaseExpiry(providerKey, deadline);
+      // Spec 1.4: start, or replay the start of, the generic epoch and hold
+      // its permit before the first decision.
+      const start = await this.requestCorrelated("provider_drive_epoch_start_request", {
+        drive_attempt_id: epoch.drive_attempt_id, ordinal: epoch.ordinal,
+        strategy: "generic", revision: epoch.revision,
+      }, { jobID });
+      started = start.kind === "response" && start.payload?.["outcome"] === "started" &&
+        start.payload?.["drive_attempt_id"] === epoch.drive_attempt_id &&
+        start.payload?.["ordinal"] === epoch.ordinal && start.payload?.["strategy"] === "generic" &&
+        start.payload?.["revision"] === epoch.revision;
+      if (!authorized()) return;
+      if (!started) {
+        if (start.kind !== "response") stopAt("backend_unavailable");
+        return;
+      }
+      if (!(await awaitPageReady())) return;
+      for (;;) {
+        if (receipt()) {
+          if (!(await awaitDownload())) return;
+          continue;
+        }
+        if (!(await boundDocument())) return;
+        const observed = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
+        if (receipt()) continue;
+        if (!authorized()) return;
+        if (observed?.ok !== true || !("revision" in observed)) {
+          stopAt("page_binding_failed");
+          return;
+        }
+        if (pending !== undefined) {
+          record(`${pending.key} -> ${observed.revision === pending.revision ? "nothing changed" : "page changed"}`);
+          pending = undefined;
+        }
+        if (observed.gate !== undefined) {
+          stopAt(observed.gate, AGENT_V2_PAGE_GATE_FOLLOW_UP[observed.gate]);
+          return;
+        }
+        const observation: AgentObservationV2 = {
+          revision: observed.revision, doi, title,
+          page: { ...observed.page, http_status: 0 },
+          text: observed.text,
+          // The wire's role rules: a select carries at least one option and
+          // no other role carries any. A select whose options were all
+          // trimmed offers nothing to choose and is left out.
+          controls: observed.controls.flatMap((control): AgentControlV2[] => {
+            if (control.role === "select") return (control.options?.length ?? 0) > 0 ? [control] : [];
+            if (control.options === undefined) return [control];
+            const { options: _options, ...rest } = control;
+            return [rest];
+          }),
+          history: [...history],
+          text_sources: [...AGENT_TEXT_SOURCES],
+        };
+        const request: Omit<AgentDecideRequestV2Payload, "request_id"> = {
+          drive_attempt_id: epoch.drive_attempt_id, ordinal: epoch.ordinal,
+          strategy: "generic", revision: epoch.revision!, observation,
+        };
+        const result = await this.requestCorrelated("agent_decide_request_v2", { ...request }, { jobID });
+        if (receipt()) continue;
+        if (!authorized()) return;
+        const decision = result.kind === "response" ? result.payload : undefined;
+        if (decision === undefined || decision["outcome"] === "unavailable") {
+          stopAt("backend_unavailable");
+          return;
+        }
+        if (decision["outcome"] === "exhausted") {
+          stopAt("budget_exhausted");
+          return;
+        }
+        if (decision["outcome"] !== "decision") {
+          stopAt("authority_lost");
+          return;
+        }
+        // A decision about another observation is never dispatched.
+        if (decision["observation_revision"] !== observation.revision) continue;
+        const action = decision["action"] as AgentActionV2;
+        if (action.kind === "blocked") {
+          const blocker = action.blocker ?? "other";
+          stopAt("model_blocked", AGENT_V2_BLOCKER_FOLLOW_UP[blocker], { blocker, request_id: String(decision["request_id"]) });
+          return;
+        }
+        // Authority, the bound document and the live element are rechecked
+        // before dispatch; the page function refuses a stale revision.
+        if (!(await boundDocument()) || !(await dispatch(action, observation.revision))) return;
+      }
+    } finally {
+      if (track !== undefined) delete track.agentV2;
+      const ending: AgentV2Stop = stop ?? { gate: this.deps.now() >= deadline ? "budget_exhausted" : "authority_lost", next: "failed" };
+      const reason = ending.blocked === undefined ? AGENT_V2_GATE_DETAIL[ending.gate]
+        : `${AGENT_V2_GATE_DETAIL.model_blocked} (${ending.blocked.blocker}).`;
+      const detail = `${held === undefined ? "" : `${held.detail}; `}Article agent stopped [${ending.gate}]: ${reason}`;
+      const keepTab = ending.next === "sign_in" || ending.next === "challenge" || ending.next === "park";
+      // An exact receipt is the only success signal and owns the job from
+      // here: nothing below runs for it.
+      try {
+        if (!downloaded()) {
+          if (track !== undefined && this.downloads.get(jobID) === track) this.downloads.delete(jobID);
+          this.sendAgentGateV2(jobID, epoch, ending.gate, ending.blocked);
+          // A kept tab settles `cancelled`: the daemon owes no provider
+          // outcome for it and offers the next tuple, so the agent can drive
+          // again once the user clears the gate.
+          if (started) await this.sendGenericEpochResult(jobID, epoch, keepTab ? "cancelled" : "unknown", detail);
+          else if (held !== undefined) await this.sendGenericEpochResult(jobID, epoch, held.outcome, detail);
+          if (sameEpoch() !== undefined) {
+            await this.update(store => sameEpoch() === undefined ? store : ({ ...store,
+              activeJobs: store.activeJobs.map(current => {
+                if (current.job_id !== jobID) return current;
+                const next: ActiveJob & AgentJobState & GenericJobState = { ...current, agent_fallback_detail: detail,
+                  ...(track === undefined ? {} : { download_initiated: false }),
+                  ...(started || held !== undefined ? { generic_terminal: true } : {}),
+                };
+                delete next.agent_fallback_pending_until;
+                // The tab is the user's now; a later classification must not
+                // report this attempt as lost.
+                if (keepTab) delete next.agent_fallback_attempt;
+                return next;
+              }),
+            }));
+          }
+        }
+      } finally {
+        try {
+          if (leaseOwner !== undefined) await this.releaseProviderDrainLease(providerKey, leaseOwner);
+        } finally {
+          if (effectToken !== undefined) this.releaseEffectGovernor(jobID, effectToken);
+        }
+      }
+      const current = sameEpoch();
+      if (!downloaded() && current !== undefined && this.handoffDrives.get(jobID) === drive &&
+        (current.status === "accepted" || current.status === "awaiting_download" || current.status === "auth_pending"))
+        await this.followAgentStopV2(current, ending.next, detail, epoch, entry);
+    }
+  }
+
+  /** What a v2 attempt does after its gate notice and its epoch result. */
+  private async followAgentStopV2(job: ActiveJob, next: AgentV2FollowUp, detail: string, epoch: ProviderDriveEpoch, entry: URL | undefined): Promise<void> {
+    const jobID = job.job_id;
+    switch (next) {
+      case "failed":
+        await this.emitGenericUnknown(jobID, detail, epoch);
+        return;
+      case "no_entitlement": {
+        // Once per job, through the authorized provider-outcome path. The
+        // correlation answers one decision request once, so a result the
+        // daemon delivers twice cannot reach here twice.
+        const outcomeKey = `${jobID}:no_entitlement`;
+        if (this.handoffOutcomeSent.has(outcomeKey)) return;
+        const host = await this.reportableHost(job.tab_id);
+        if (!this.send("provider_outcome", { outcome: "no_entitlement", detail, ...(host === undefined ? {} : { host }) }, jobID)) return;
+        this.handoffOutcomeSent.add(outcomeKey);
+        await this.settleHandoffAfterOutcome(jobID, "no_entitlement");
+        return;
+      }
+      case "sign_in":
+        // The steps a tracked authentication page takes (onTabUpdated): the
+        // wait is the user's, so the tab stays and the drive slot goes to
+        // other work.
+        if (job.status !== "auth_pending") {
+          await this.update(s => patchJob(s, jobID, { status: "auth_pending", auth_started_ms: this.deps.now() }));
+          this.send("auth_pending", {}, jobID);
+          await this.noteAuthAttempt(jobID, job.tab_id);
+          await this.surfaceWorkTab(job.tab_id);
+        }
+        await this.yieldDriveForSignIn(jobID);
+        return;
+      case "challenge":
+        // The confirmed-challenge path. The page function saw the challenge
+        // itself, so no second reading waits for it.
+        if (entry !== undefined) await this.blockChallenge(job, entry.hostname, "cloudflare", entry.href);
+        // A host the job names nowhere carries no provider cooldown; the tab
+        // still stays and the drive slot is still released.
+        if (findByJob(this.store, jobID)?.challenge_blocked !== true) await this.parkHandoffForManual(jobID);
+        return;
+      case "park":
+        // Spec section 6: the page needs the user. The tab stays and the
+        // drive slot goes to other work, as for a spent drive.
+        await this.update(s => patchJob(s, jobID, { status: "queued", engagement_required: true }));
+        await this.parkHandoffForManual(jobID);
+        return;
+    }
+  }
+
   private async runGenericOnSettledUnknown(job: ActiveJob): Promise<boolean> {
     // Auth return advances a live handoff to awaiting_download. That is still
     // a provider landing: requiring accepted here (and at the two execution
@@ -21382,7 +21987,10 @@ export class Bridge {
           entry.strategy_version === candidate!.strategy_version &&
           entry.url === candidate!.url,
       );
+      // With agent actions v2 a candidate that no longer revalidates hands
+      // the still unstarted epoch to the agent (spec 1.4).
       if (freshCandidate === undefined) {
+        if (this.startAgentAfterRoute(jobID)) return;
         await this.emitGenericWrongWork(jobID, candidate.strategy_id);
         return;
       }
@@ -21391,6 +21999,7 @@ export class Bridge {
         "papio: generic execution revalidation failed; staying assisted",
         error,
       );
+      if (this.startAgentAfterRoute(jobID)) return;
       await this.emitGenericWrongWork(jobID, candidate.strategy_id);
       return;
     }
@@ -21554,6 +22163,12 @@ export class Bridge {
           "papio: generic download initiation failed; retaining candidate",
           error,
         );
+        // With agent actions v2 the started epoch goes to the agent, which
+        // replays its start and owes the daemon this one result.
+        if (this.agentActionsV2Negotiated()) {
+          await this.update((s) => patchJob(s, jobID, { download_initiated: false }));
+          if (this.startAgentAfterRoute(jobID, { outcome: "unknown", detail: "browser download initiation failed" })) return;
+        }
         await this.sendGenericEpochResult(
           jobID,
           claimedEpoch,
@@ -21958,6 +22573,13 @@ export class Bridge {
             `papio: adapter download declined for ${jobID} on ${host}: ${reason}`,
           );
         };
+        // With agent actions v2 an adapter effect that refused or failed
+        // hands the drive to the agent (spec 1.4). Its loop waits for this
+        // effect's slot and lease before it observes the page.
+        const effectFailed = (reason: string): void => {
+          declineDownload(reason);
+          this.startAgentAfterRoute(jobID);
+        };
         if (!this.hasDelegatedAuthority(job) && dl !== undefined) {
           declineDownload(
             `job is not delegated (access_mode=${String(job.access_mode)})`,
@@ -21972,13 +22594,13 @@ export class Bridge {
         }
         if (dl === undefined) return;
         if (plan.method !== dl.method) {
-          declineDownload(
+          effectFailed(
             `plan method ${String(plan.method)} does not match the adapter's ${dl.method}`,
           );
           return;
         }
         if (plan.target_ref === null) {
-          declineDownload("plan resolved no download target");
+          effectFailed("plan resolved no download target");
           return;
         }
         if (job.download_initiated === true) {
@@ -22058,10 +22680,11 @@ export class Bridge {
               "papio: execution plan revalidation failed; staying assisted",
               e,
             );
+            this.startAgentAfterRoute(jobID);
             return;
           }
           if (freshPlan === undefined) {
-            declineDownload("the page no longer plans");
+            effectFailed("the page no longer plans");
             return;
           }
           const revalidated = freshPlan;
@@ -22095,14 +22718,14 @@ export class Bridge {
             // The re-plan runs one injection round trip after the first, so a
             // page still settling can move a positional fingerprint under it.
             // Losing authority is correct; losing it silently is not.
-            declineDownload(`plan revalidation drifted: ${drift}`);
+            effectFailed(`plan revalidation drifted: ${drift}`);
             return;
           }
           if (
             (dl.method === "click" || dl.method === "api") &&
             freshPlan.target_ref === null
           ) {
-            declineDownload("revalidated plan lost its target");
+            effectFailed("revalidated plan lost its target");
             return;
           }
           const currentAuthority = findByJob(this.store, jobID);
@@ -22112,7 +22735,7 @@ export class Bridge {
           }
           const freshTarget = freshPlan.target_ref;
           if (freshTarget === null) {
-            declineDownload("revalidated plan has no target");
+            effectFailed("revalidated plan has no target");
             return;
           }
           const effectToken = this.claimEffectGovernor(jobID);
@@ -22169,6 +22792,7 @@ export class Bridge {
                   patchJob(s, jobID, { download_initiated: false }),
                 );
               }
+              this.startAgentAfterRoute(jobID);
               return;
             }
             const effect = result[0]?.result as
@@ -22179,7 +22803,7 @@ export class Bridge {
                   patchJob(s, jobID, { download_initiated: false }),
                 );
               }
-              declineDownload(
+              effectFailed(
                 `the page-side effect refused: ${effect?.why ?? "no reason reported"}`,
               );
               return;
@@ -22200,7 +22824,7 @@ export class Bridge {
             }
             const url = effect.url;
             if (typeof url !== "string" || !url.startsWith("https://")) {
-              declineDownload(
+              effectFailed(
                 `the effect returned no https url (${typeof url})`,
               );
               return;
@@ -22241,6 +22865,7 @@ export class Bridge {
               "papio: adapter download initiation failed; staying assisted",
               e,
             );
+            this.startAgentAfterRoute(jobID);
           } finally {
             if (governorHeld) this.releaseEffectGovernor(jobID, effectToken);
           }
@@ -22387,36 +23012,7 @@ export class Bridge {
         if (!settled) return;
         const current = findByJob(this.store, jobID);
         const reportAgentSkip = async (reason: true | AgentFallbackSkipReason | undefined): Promise<void> => {
-          if (reason === true) return;
-          const evidence = this.genericEvidence.get(jobID) ?? [];
-          const detail = captureOutcomeDetail(
-            [reason === undefined ? "" : AGENT_FALLBACK_SKIP_DETAIL[reason],
-              ...(evidence.length === 0 ? [] : [`Generic evidence: ${evidence.join(", ")}.`])]
-              .filter(Boolean).join(" "), captureDiagnostic);
-          const outcomeKey = `${jobID}:ui_changed`;
-          if (this.handoffOutcomeSent.has(outcomeKey)) return;
-          this.handoffOutcomeSent.add(outcomeKey);
-          // A real drift the daemon latches, so it needs attribution as much
-          // as the deferred branch — but only if the tab is still on the page
-          // that was classified.
-          const reported = await this.reportableHost(job.tab_id, host);
-          if (
-            !this.send(
-              "provider_outcome",
-              {
-                outcome: "ui_changed",
-                adapter_id: spec.id,
-                adapter_version: av,
-                ...(reported === undefined ? {} : { host: reported }),
-                ...(detail === undefined ? {} : { detail }),
-              },
-              jobID,
-            )
-          ) {
-            this.handoffOutcomeSent.delete(outcomeKey);
-          } else {
-            await this.settleHandoffAfterOutcome(jobID, "ui_changed");
-          }
+          if (reason !== true) await this.reportAdapterDrift(jobID, job.tab_id, spec, host, undefined, reason, captureDiagnostic);
         };
         if (current !== undefined) {
           if (await this.runGenericOnSettledUnknown(current)) return;
@@ -22432,6 +23028,50 @@ export class Bridge {
         }
         return;
       }
+    }
+  }
+
+  /** Report a packaged adapter's settled drift once per drive, with the reason
+   * the article agent did not take the drive. `prefix` names what the adapter
+   * refused; only constant application text and the generic evidence ids
+   * cross. */
+  private async reportAdapterDrift(
+    jobID: string,
+    tabID: number,
+    spec: AdapterSpec,
+    host: string,
+    prefix: string | undefined,
+    reason: AgentFallbackSkipReason | undefined,
+    captureDiagnostic: ObservationCaptureDiagnostic | undefined,
+  ): Promise<void> {
+    const evidence = this.genericEvidence.get(jobID) ?? [];
+    const detail = captureOutcomeDetail(
+      [prefix ?? "", reason === undefined ? "" : AGENT_FALLBACK_SKIP_DETAIL[reason],
+        ...(evidence.length === 0 ? [] : [`Generic evidence: ${evidence.join(", ")}.`])]
+        .filter(Boolean).join(" "), captureDiagnostic);
+    const outcomeKey = `${jobID}:ui_changed`;
+    if (this.handoffOutcomeSent.has(outcomeKey)) return;
+    this.handoffOutcomeSent.add(outcomeKey);
+    // A real drift the daemon latches, so it needs attribution as much
+    // as the deferred branch — but only if the tab is still on the page
+    // that was classified.
+    const reported = await this.reportableHost(tabID, host);
+    if (
+      !this.send(
+        "provider_outcome",
+        {
+          outcome: "ui_changed",
+          adapter_id: spec.id,
+          adapter_version: spec.version,
+          ...(reported === undefined ? {} : { host: reported }),
+          ...(detail === undefined ? {} : { detail }),
+        },
+        jobID,
+      )
+    ) {
+      this.handoffOutcomeSent.delete(outcomeKey);
+    } else {
+      await this.settleHandoffAfterOutcome(jobID, "ui_changed");
     }
   }
 
@@ -23324,6 +23964,12 @@ export class Bridge {
           }
           if (track?.generic !== undefined && track.ids.has(delta.id)) {
             await this.discardDownload(job.job_id, delta.id);
+            // A running v2 loop keeps its attempt: it records the interrupted
+            // transfer and asks again.
+            if (track.agentV2 !== undefined) {
+              track.agentV2({ kind: "interrupted" });
+              return;
+            }
             await this.sendGenericEpochResult(
               job.job_id,
               track.generic.epoch,
@@ -23391,6 +24037,13 @@ export class Bridge {
     const mime = item?.mime?.split(";", 1)[0]?.trim().toLowerCase();
     if (track.generic !== undefined && mime !== "application/pdf") {
       await this.discardDownload(owner.job_id, delta.id);
+      // A running v2 loop keeps its attempt: the body becomes a history line
+      // and the model decides again on the same page (spec 1.4).
+      if (track.agentV2 !== undefined) {
+        track.agentV2({ kind: "not_pdf",
+          type: mime !== undefined && /^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(mime) ? mime : "unknown type" });
+        return;
+      }
       const clean = isCleanNonBrowserMime(mime);
       let outcome = clean ? "not_pdf" : "unknown";
       let detail = clean
@@ -23564,6 +24217,11 @@ export class Bridge {
         !this.downloads.has(owner.job_id)
       ) {
         this.classifyRetries.delete(owner.job_id);
+        // With agent actions v2 the agent takes this page (spec 1.4).
+        if (this.agentActionsV2Negotiated()) {
+          await this.update((s) => patchJob(s, owner.job_id, { download_initiated: false }));
+          if (this.startAgentAfterRoute(owner.job_id)) return;
+        }
         await this.update((s) => patchJob(s, owner.job_id, {
           status: "queued",
           engagement_required: true,
