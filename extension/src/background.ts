@@ -1612,8 +1612,8 @@ interface DownloadTrack {
   /** Set while an agent actions v2 loop owns this track. The receipt path
    * hands it a body that is not a PDF, or an interrupted transfer, so the
    * loop writes a history line and asks again instead of ending the attempt.
-   * True means the loop took the event and re-armed the track. */
-  agentV2?: (event: AgentV2DownloadEvent) => boolean;
+   * The hook re-arms the track. */
+  agentV2?: (event: AgentV2DownloadEvent) => void;
 }
 /** Local loop bookkeeping on the existing persisted job, never authority. */
 interface AgentJobState {
@@ -21455,7 +21455,7 @@ export class Bridge {
       const current = sameEpoch();
       return current !== undefined && this.agentLoops.get(jobID) === token &&
         this.handoffDrives.get(jobID) === drive && drive !== undefined &&
-        this.agentFallbackAvailable() && holderGeneration === this.lastKnownBrowserHolderGeneration &&
+        this.agentFallbackAvailable() && this.agentActionsV2Negotiated() && holderGeneration === this.lastKnownBrowserHolderGeneration &&
         this.hasDelegatedAuthority(current) && current.expected?.doi === job.expected?.doi && current.generic_terminal !== true &&
         (current.status === "accepted" || current.status === "awaiting_download" || current.status === "auth_pending") &&
         current.expires_at > this.deps.now() && this.deps.now() < deadline &&
@@ -21533,13 +21533,12 @@ export class Bridge {
       if (!authorized() || browserDownloads.some(item => item.state === "in_progress")) return false;
       const armed: DownloadTrack = { ids: new Set(), ambiguous: false, directOffer: false,
         generic: { candidates: [], index: 0, epoch } };
+      // The loop removes this hook as it ends, so a late event takes the
+      // ordinary receipt path.
       armed.agentV2 = (event) => {
-        if (this.agentLoops.get(jobID) !== token || track !== armed) return false;
         armed.ids.clear();
-        armed.ambiguous = false;
         this.downloads.set(jobID, armed);
         downloadEvent = event;
-        return true;
       };
       track = armed;
       this.downloads.set(jobID, armed);
@@ -23967,7 +23966,10 @@ export class Bridge {
             await this.discardDownload(job.job_id, delta.id);
             // A running v2 loop keeps its attempt: it records the interrupted
             // transfer and asks again.
-            if (track.agentV2?.({ kind: "interrupted" }) === true) return;
+            if (track.agentV2 !== undefined) {
+              track.agentV2({ kind: "interrupted" });
+              return;
+            }
             await this.sendGenericEpochResult(
               job.job_id,
               track.generic.epoch,
@@ -24037,8 +24039,11 @@ export class Bridge {
       await this.discardDownload(owner.job_id, delta.id);
       // A running v2 loop keeps its attempt: the body becomes a history line
       // and the model decides again on the same page (spec 1.4).
-      if (track.agentV2?.({ kind: "not_pdf",
-        type: mime !== undefined && /^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(mime) ? mime : "unknown type" }) === true) return;
+      if (track.agentV2 !== undefined) {
+        track.agentV2({ kind: "not_pdf",
+          type: mime !== undefined && /^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(mime) ? mime : "unknown type" });
+        return;
+      }
       const clean = isCleanNonBrowserMime(mime);
       let outcome = clean ? "not_pdf" : "unknown";
       let detail = clean
