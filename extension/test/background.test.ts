@@ -19972,7 +19972,7 @@ test("an evidenced institutional candidate offer that arrives while the browser 
   expect(claim.payload["candidate_id"]).toBe(ids.candidateID);
 });
 
-test("a drive on live evidence that meets a sign-in page anyway waits in one tab, drops the evidence, and the queue goes on with work that needs no sign-in", async () => {
+test("a drive on live evidence that meets a sign-in page anyway waits in one tab, records the wall, and the queue goes on with work that needs no sign-in", async () => {
   const [first, sibling, open] = ["job_live_lapsed_a", "job_live_lapsed_b", "job_live_lapsed_oa"] as [string, string, string];
   const h = await evidencedInstitutionHarness(
     EVIDENCED_ORIGIN,
@@ -19992,7 +19992,8 @@ test("a drive on live evidence that meets a sign-in page anyway waits in one tab
   await settle();
   expect(findByJob(h.backend.store, first)?.status).toBe("auth_pending");
   expect(h.frames().filter((frame) => frame.type === "auth_pending")).toHaveLength(1);
-  expect(h.backend.store.authEvidenceByOrigin?.[EVIDENCED_ORIGIN]).toBeUndefined();
+  // The wall withholds the presence waiver until a tracked landing.
+  expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(h.clock.now);
 
   // A second paper for that institution opens no second sign-in tab.
   await offerRequiringAuth(h, sibling, OPEN_AUTH_OFFER_HOSTS, OPENURL);
@@ -20098,8 +20099,10 @@ test("an evidenced sign-in waiting in the drive queue is opened by a freed slot 
   await offerRequiringAuth(h, first, OPEN_AUTH_OFFER_HOSTS, OPENURL);
   await offerRequiringAuth(h, second, OPEN_AUTH_OFFER_HOSTS, OPENURL);
   expect(h.tabs.created).toHaveLength(1);
+  // The first route has not settled yet, so the second waits behind it (one
+  // unresolved sign-in per institution).
   expect(findByJob(h.backend.store, second)).toMatchObject({
-    status: "accepted",
+    status: "queued",
     tab_id: -1,
   });
 
@@ -20180,7 +20183,8 @@ test("restore recovers an auth-required handoff whose OpenURL base looks like a 
   expect(first.downloads.started).toHaveLength(0);
   const parked = first.backend.store.activeJobs.filter((job) => job.tab_id < 0);
   expect(parked.length).toBeGreaterThan(0);
-  expect(parked.every((job) => job.status === "accepted")).toBe(true);
+  // Held behind the first route's unresolved sign-in, not opened.
+  expect(parked.every((job) => job.status === "queued")).toBe(true);
 
   // A restarted worker has no negotiated features until its own hello_ack
   // lands, and reconciliation runs first — so the Slice 0 containment gate
@@ -22284,8 +22288,14 @@ test("a tracked institutional landing rechecks, releases, and reloads only its o
   expect(probedForeground).toEqual([]);
 
   // But papio itself drove this tab past authentication onto a page resolving
-  // to a configured origin — first-hand evidence for THAT origin, so its own
-  // queued sibling opens immediately, the same as any other release.
+  // to a configured origin — first-hand evidence for THAT origin. Its own
+  // queued sibling opens through the one drive slot once the landing paper
+  // gives it up, the same as any other release.
+  expect(
+    h.backend.store.activeJobs.find((job) => job.job_id === peerJobID),
+  ).toMatchObject({ status: "queued" });
+  expect(h.backend.store.authEvidenceByOrigin).toHaveProperty(["https://resolver.example.edu"]);
+  await h.bridge.requestCancel(landingJobID);
   expect(
     h.backend.store.activeJobs.find((job) => job.job_id === peerJobID),
   ).toMatchObject({
@@ -32044,3 +32054,213 @@ test("a job from a candidate offer without a drive tuple adopts the tuple of a r
     drive_attempt_id: "attempt-reoffer", ordinal: 0, strategy: "generic", revision: "rev-1",
   });
 });
+
+// --- one unresolved sign-in per institution (live run 2, 2026-12-11) --------
+// Four sign-in tabs opened for one institution: each keep-alive probe of the
+// library site re-armed the presence waiver, and nothing stopped a second
+// requires-auth open while the first waited at the identity provider.
+
+const ONE_SIGNIN_IDP = "https://idp.example.edu/idp/profile/SAML2/Redirect/SSO?execution=e1s1";
+const ONE_SIGNIN_LANDING = `https://${PROVIDER_HOST}/stable/landed`;
+
+/** The first paper's route opens with nobody present and ends on the
+ * identity provider: its wait starts. Returns its tab. */
+async function firstWaitsAtSignIn(h: Harness, jobID: string): Promise<number> {
+  await offerRequiringAuth(h, jobID, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  const tabID = findByJob(h.backend.store, jobID)!.tab_id;
+  expect(tabID).toBeGreaterThanOrEqual(0);
+  await h.tabs.userNavigate(tabID, ONE_SIGNIN_IDP);
+  await h.tabs.completeNavigation(tabID, ONE_SIGNIN_IDP);
+  await settle();
+  expect(findByJob(h.backend.store, jobID)?.status).toBe("auth_pending");
+  return tabID;
+}
+
+function noSignInOffer(jobID: string): unknown {
+  const offer = jobOfferForHosts(jobID, ["open.example.org"], `https://open.example.org/${jobID}`) as { payload: Record<string, unknown> };
+  offer.payload["requires_auth"] = false;
+  return offer;
+}
+
+test("one sign-in per institution: a second requires-auth paper gets no tab at its offer, at new evidence, at presence, at the forced release or after a restart; a paper that needs no sign-in opens", async () => {
+  const [first, second] = ["job_one_signin_a", "job_one_signin_b"] as [string, string];
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, first, { windows: true, idle: true });
+  await h.idle!.set("idle");
+  await firstWaitsAtSignIn(h, first);
+  expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(h.clock.now);
+
+  await offerRequiringAuth(h, second, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+  expect(findByJob(h.backend.store, second)).toMatchObject({ status: "queued", tab_id: -1 });
+
+  // A keep-alive probe of the library site says the session is live.
+  await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+
+  // The operator comes back, and leaves again.
+  await h.idle!.set("active");
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+  await h.idle!.set("idle");
+
+  // The 45 s forced release.
+  const fallback = h.timers.find((timer) => timer.ms === 45_000);
+  expect(fallback).toBeDefined();
+  h.clock.now += 46_000;
+  await fallback!.fn();
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+
+  // A worker restart: the daemon re-offers the queued paper, and evidence
+  // arrives again.
+  const next = restartWorker(h);
+  await next.bridge.start();
+  await next.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN, "https://other.example.edu"] }));
+  await offerRequiringAuth(next, second, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  await next.bridge.recordFreshSessionEvidence(freshEvidence(next, EVIDENCED_ORIGIN));
+  await settle();
+  expect(next.tabs.created).toHaveLength(1);
+
+  // Work that needs no sign-in goes on.
+  await next.port.inbound(noSignInOffer("job_one_signin_open"));
+  await settle();
+  expect(next.tabs.created).toHaveLength(2);
+  expect(next.tabs.created[1]?.url).toBe("https://open.example.org/job_one_signin_open");
+});
+
+test("one sign-in per institution: when the first sign-in settles on a provider page, the next paper of that institution opens with nobody present", async () => {
+  const [first, second] = ["job_one_signin_ok_a", "job_one_signin_ok_b"] as [string, string];
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, first, { windows: true, idle: true });
+  await h.idle!.set("idle");
+  const tabID = await firstWaitsAtSignIn(h, first);
+  await offerRequiringAuth(h, second, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+
+  // The person signs in; the tab settles on the provider.
+  await h.tabs.userNavigate(tabID, ONE_SIGNIN_LANDING);
+  await h.tabs.completeNavigation(tabID, ONE_SIGNIN_LANDING);
+  await settle();
+  expect(findByJob(h.backend.store, first)?.status).toBe("awaiting_download");
+  // A tracked entitled landing proves the route: the wall is gone.
+  expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBeUndefined();
+
+  // The first paper holds the one drive slot; when it is done, the next
+  // opens through that slot, with the operator still away.
+  await h.bridge.requestCancel(first);
+  await settle();
+  expect(h.tabs.created).toHaveLength(2);
+  expect(findByJob(h.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+});
+
+for (const ending of ["closed", "cancelled"] as const)
+  test(`one sign-in per institution: a first sign-in ${ending} before it resolves frees the next paper only under the presence and evidence rules`, async () => {
+    const [first, second] = [`job_one_signin_${ending}_a`, `job_one_signin_${ending}_b`] as [string, string];
+    const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, first, { windows: true, idle: true });
+    await h.idle!.set("idle");
+    const tabID = await firstWaitsAtSignIn(h, first);
+    await offerRequiringAuth(h, second, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    await settle();
+
+    if (ending === "closed") await h.tabs.userClose(tabID);
+    else await h.bridge.requestCancel(first);
+    await settle();
+    // The latch is gone, but the wall stands: a keep-alive probe of the
+    // library site does not waive presence for this institution.
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await settle();
+    // Paper tabs only: closing a sign-in the person used raises a toast.
+    const paperTabs = () => h.tabs.created.filter((tab) => !tab.url?.startsWith("chrome-extension://"));
+    expect(paperTabs()).toHaveLength(1);
+    expect(findByJob(h.backend.store, second)).toMatchObject({ status: "queued", tab_id: -1 });
+
+    // The operator is back: evidence and presence release it, as usual.
+    await h.idle!.set("active");
+    await settle();
+    expect(paperTabs()).toHaveLength(2);
+    expect(findByJob(h.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+  });
+
+test("one sign-in per institution: the operator's explicit open of the waiting paper still adds its tab", async () => {
+  const [first, second] = ["job_one_signin_explicit_a", "job_one_signin_explicit_b"] as [string, string];
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, first, { windows: true, idle: true });
+  await h.idle!.set("idle");
+  await firstWaitsAtSignIn(h, first);
+  await offerRequiringAuth(h, second, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+
+  const reply = await h.bridge.openHandoff(second);
+  expect(reply).toMatchObject({ ok: true, opened: true });
+  expect(h.tabs.created).toHaveLength(2);
+});
+
+test("a sign-in that ends on the identity provider's stale-request page after progress is re-issued once in the same tab; a second stale page keeps the tab", async () => {
+  const jobID = "job_one_signin_stale";
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, jobID, { windows: true, idle: true });
+  await h.idle!.set("idle");
+  const tabID = await firstWaitsAtSignIn(h, jobID);
+  // Minutes pass: the worker sleeps and loses the offer's URL.
+  h.clock.now += 5 * 60_000;
+  const next = restartWorker(h);
+  await next.bridge.start();
+  await next.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN, "https://other.example.edu"] }));
+  const linkRequests = () => next.frames().filter((frame) => frame.type === "handoff_link_request");
+
+  // The person signs in; the identity provider answers with its stale page.
+  const stale = async () => {
+    await next.tabs.userNavigate(tabID, STALE_IDP_URL);
+    await next.tabs.completeNavigation(tabID, STALE_IDP_URL);
+    await next.tabs.update(tabID, { title: STALE_IDP_TITLE });
+    await settle();
+  };
+  await stale();
+  const request = await next.port.waitForFrame("handoff_link_request");
+  expect(request.payload["job_id"]).toBe(jobID);
+  const fresh = "https://resolver.example.edu/openurl?fresh=1";
+  await next.port.inbound(nativeResult("handoff_link_result", { request_id: request.payload["request_id"], outcome: "opened", url: fresh }));
+  await settle();
+  expect(next.tabs.navigations.filter((navigation) => navigation.tabID === tabID && navigation.url === fresh)).toHaveLength(1);
+  expect(next.tabs.created).toHaveLength(1);
+
+  // The fresh route ends on a stale page again: the tab and the wait stay.
+  next.clock.now += 60_000;
+  await stale();
+  expect(linkRequests()).toHaveLength(1);
+  expect(findByJob(next.backend.store, jobID)).toMatchObject({ status: "auth_pending", tab_id: tabID });
+  expect(next.tabs.removed).toEqual([]);
+});
+
+for (const presence of ["idle", "active"] as const)
+  test(`a cancelled job's tab that is active in a focused window ${presence === "idle" ? "closes when the browser is idle" : "stays while the operator is at the browser"}`, async () => {
+    const jobID = `job_cancel_focused_${presence}`;
+    const h = makeHarness(undefined, { windows: true, idle: true, handoffSurface: "work-window" });
+    await h.bridge.start();
+    const { tabID, bindingID } = await seedOwnedScaffold(h, { active: true, windowId: 1 });
+    h.windows!.live.set(1, { id: 1, state: "normal", focused: true });
+    const internals = h.bridge as unknown as {
+      tabLedgerCache: Record<string, SurfaceBirthRecord>;
+      update: (fn: (s: StoreShape) => StoreShape) => Promise<void>;
+    };
+    internals.tabLedgerCache[String(tabID)] = { ...internals.tabLedgerCache[String(tabID)]!, binding_id: bindingID, job_id: jobID };
+    await internals.update((store) => ({ ...store, activeJobs: [{ ...materializationActiveJob(jobID), tab_id: tabID }] }));
+    await h.idle!.set(presence);
+
+    await h.bridge.requestCancel(jobID);
+    const request = await h.port.waitForFrame("surface_close_request");
+    await h.port.inbound(nativeResult("surface_close_response", {
+      request_id: request.payload["request_id"], outcome: "authorized",
+      close_authorization_id: `auth-${presence}`, nonce: `nonce-${presence}`, browser_holder_generation: 1,
+    }));
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    await settle();
+    if (presence === "idle") {
+      expect(h.tabs.removed).toContain(tabID);
+      return;
+    }
+    expect(h.tabs.removed).toEqual([]);
+    expect(internals.tabLedgerCache[String(tabID)]?.pending_close).toBeUndefined();
+    expect(internals.tabLedgerCache[String(tabID)]?.ceded).toBeUndefined();
+  });
