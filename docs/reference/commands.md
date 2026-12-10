@@ -620,9 +620,9 @@ papio config agent remove
 
 #### `papio config agent set`
 
-Enable TypeSafe/Jev with a key saved in the OS credential store
+Choose the article-agent backend; a key is saved in the OS credential store
 
-Enable cloud article decisions for this configuration profile. This sends article DOIs, bounded titles and sanitized control descriptions to TypeSafe. The key is stored as a shared-service typed credential with an explicit reference. Input is hidden; use --key-stdin for a secret-manager pipe. The running daemon keeps the old setting until it is stopped: run 'papio daemon stop' after changing it, and the next papio command starts the daemon with it.
+Enable article decisions for this configuration profile. --backend typesafe (the default for a profile without one) sends the observation (article DOI, title, visible page text and control descriptions) to TypeSafe; openai sends it to the OpenAI-compatible endpoint at --base-url with --model; command runs the absolute program named by --command (repeat it for each argument) once for each decision, with no key. A key is stored as a shared-service typed credential with an explicit reference. Input is hidden; use --key-stdin for a secret-manager pipe. An openai endpoint on a loopback host may take an empty key. Without --backend the profile's current backend is kept, with its settings unless a flag replaces them. The running daemon keeps the old setting until it is stopped: run 'papio daemon stop' after changing it, and the next papio command starts the daemon with it.
 
 ```
 papio config agent set [flags]
@@ -630,7 +630,11 @@ papio config agent set [flags]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--backend` | `string` |  | decision backend: typesafe, openai or command |
+| `--base-url` | `string` |  | OpenAI-compatible API root, such as https://api.example.org/v1 (openai only) |
+| `--command` | `stringArray` | `[]` | program and arguments of the command backend, one per flag; the first is an absolute path |
 | `--key-stdin` | `bool` | `false` | read the API key from standard input instead of a hidden terminal prompt |
+| `--model` | `string` |  | model name (required for openai; overrides jev-latest for typesafe) |
 
 #### `papio config agent status`
 
