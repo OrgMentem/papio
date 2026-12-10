@@ -122,10 +122,13 @@ func TestPublisherFirstFailureFallsBackToInstitutionalRoute(t *testing.T) {
 			}
 
 			// The resolver is the last candidate: its failure is an ordinary
-			// manual download, never a return to the DOI.
+			// manual download, never a return to the DOI. The browser began
+			// the resolver attempt (it acknowledged the new offer), so this
+			// outcome is the resolver's own.
 			if outcome.Outcome == "no_entitlement" {
 				return
 			}
+			runSync(t, b, inFrame(t, protocol.MsgJobAccept, id, map[string]any{}))
 			if err := b.outcome(ctx, id, "resolver-"+outcome.Outcome, &payload); err != nil {
 				t.Fatal(err)
 			}

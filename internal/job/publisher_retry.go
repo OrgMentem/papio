@@ -36,12 +36,13 @@ const PublisherFirstHandoffDetail = PublisherHandoffDetail + "\npackaged publish
 // drive epoch instead of inheriting the finished DOI attempt's.
 const PublisherFirstFallbackReason = "publisher_first_fallback"
 
-// FallBackFromPublisherFirstHandoff replaces an open publisher-first handoff
-// with the institutional handoff detail and starts the next materialization
-// attempt in the same transaction. It reports false, changing nothing, when
-// the job's open handoff is not the publisher-first route, or when the job
-// was library-first: its library route already had its turn, so the
-// publisher route was the fallback and no third attempt follows. A
+// FallBackFromPublisherFirstHandoff resolves an open publisher-first handoff
+// and opens a fresh institutional handoff (its own creation time, so offer
+// pacing does not age it by the publisher attempt) and starts the next
+// materialization attempt, in one transaction. It reports false, changing
+// nothing, when the job's open handoff is not the publisher-first route, or
+// when the job was library-first: its library route already had its turn,
+// so the publisher route was the fallback and no third attempt follows. A
 // publisher refusal turns the job's route-memory witness into a library
 // witness; any other failure drops it.
 func (js *Store) FallBackFromPublisherFirstHandoff(ctx context.Context, jobID, institutionalDetail, failure string) (bool, error) {
@@ -61,6 +62,10 @@ func (js *Store) FallBackFromPublisherFirstHandoff(ctx context.Context, jobID, i
 		return false, nil
 	}
 	now := store.Now()
+	if _, err := tx.ExecContext(ctx, `UPDATE human_actions SET status='resolved', resolved_at=?
+		WHERE job_id=? AND kind='openurl_handoff' AND status='open'`, now, jobID); err != nil {
+		return false, err
+	}
 	if _, err := js.OpenHumanActionTx(ctx, tx, jobID, "openurl_handoff", institutionalDetail, now, Access(true, "paywall")); err != nil {
 		return false, err
 	}
