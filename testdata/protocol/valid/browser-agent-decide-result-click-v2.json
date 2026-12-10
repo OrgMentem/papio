@@ -1,0 +1,16 @@
+{
+  "protocol": "papio-browser/1",
+  "type": "agent_decide_result_v2",
+  "msg_id": "message-agent-v2-002",
+  "job_id": "job-agent-001",
+  "seq": 1,
+  "payload": {
+    "request_id": "request-agent-v2-001",
+    "observation_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "outcome": "decision",
+    "action": {
+      "kind": "click",
+      "control": "control-1"
+    }
+  }
+}

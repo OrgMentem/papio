@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"papio/internal/bibparse"
 	"papio/internal/credential"
@@ -373,6 +375,11 @@ type Browser struct {
 	// signs in to the publisher with the institution's identity provider; empty
 	// disables it. A bare lowercase DNS name, never a URL.
 	OpenAthensDomain string `toml:"openathens_domain,omitempty"`
+	// InstitutionName is the default institution's name as a publisher's
+	// organisation search matches it. The acquisition agent may type it into
+	// such a search; empty falls back to OpenAthensDomain. At most 200 code
+	// points, no control characters.
+	InstitutionName string `toml:"institution_name,omitempty"`
 	// LibKeyMode selects the default institution's LibKey routing: "" or
 	// "off" disables it; "link" routes DOI/PMID handoffs through the
 	// documented keyless LibKey.io institution link ahead of the bare
@@ -444,6 +451,9 @@ type Institution struct {
 	// OpenAthensDomain is this profile's OpenAthens organisation domain; empty
 	// disables the OpenAthens redirector route for this profile.
 	OpenAthensDomain string `toml:"openathens_domain,omitempty"`
+	// InstitutionName is this profile's name as a publisher's organisation
+	// search matches it; empty falls back to OpenAthensDomain.
+	InstitutionName string `toml:"institution_name,omitempty"`
 	// LibKeyMode selects this profile's LibKey routing: "" or "off"
 	// disables it; "link" routes DOI/PMID handoffs through the keyless
 	// LibKey.io institution link ahead of the bare OpenURL resolver
@@ -1368,6 +1378,9 @@ func (c *Config) validate() error {
 			return fmt.Errorf("browser.openathens_domain %w", err)
 		}
 	}
+	if err := validateInstitutionName(c.Browser.InstitutionName); err != nil {
+		return fmt.Errorf("browser.institution_name %w", err)
+	}
 	if err := validateLibKey(c.Browser.LibKeyMode, c.Browser.LibKeyLibraryID); err != nil {
 		return fmt.Errorf("browser.%w", err)
 	}
@@ -1412,6 +1425,9 @@ func (c *Config) validate() error {
 			if err := ValidateOpenAthensDomain(inst.OpenAthensDomain); err != nil {
 				return fmt.Errorf("browser.resolvers.%s.openathens_domain %w", name, err)
 			}
+		}
+		if err := validateInstitutionName(inst.InstitutionName); err != nil {
+			return fmt.Errorf("browser.resolvers.%s.institution_name %w", name, err)
 		}
 		if err := validateLibKey(inst.LibKeyMode, inst.LibKeyLibraryID); err != nil {
 			return fmt.Errorf("browser.resolvers.%s.%w", name, err)
@@ -1716,6 +1732,17 @@ var firefoxExtensionIDRE = regexp.MustCompile(`^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+
 
 var resolverNameRE = regexp.MustCompile(`^[a-z0-9]+$`)
 var proquestAccountIDRE = regexp.MustCompile(`^[0-9]+$`)
+
+// validateInstitutionName bounds the name the acquisition agent may type into
+// a publisher's organisation search: at most 200 code points and no control
+// characters. The error reads as the tail of a "browser.institution_name "
+// message.
+func validateInstitutionName(name string) error {
+	if !utf8.ValidString(name) || utf8.RuneCountInString(name) > 200 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return fmt.Errorf("must be at most 200 characters with no control characters")
+	}
+	return nil
+}
 
 // openAthensDomainRE matches a bare lowercase DNS name of at least two labels:
 // letters, digits and hyphens, no label starting or ending with a hyphen.
@@ -2181,6 +2208,7 @@ func (c *Config) InstitutionFor(name string) (Institution, bool) {
 			ShibbolethEntityID: c.Browser.ShibbolethEntityID,
 			ProquestAccountID:  c.Browser.ProquestAccountID,
 			OpenAthensDomain:   c.Browser.OpenAthensDomain,
+			InstitutionName:    c.Browser.InstitutionName,
 			LibKeyMode:         c.Browser.LibKeyMode,
 			LibKeyLibraryID:    c.Browser.LibKeyLibraryID,
 			DocumentDelivery:   c.Browser.DocumentDelivery,

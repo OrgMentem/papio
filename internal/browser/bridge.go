@@ -371,10 +371,15 @@ type Bridge struct {
 	Version  string
 	Features []string
 
-	mu                   sync.Mutex
-	agentBackend         acquisitionagent.Backend
-	agentDecisions       map[string]*pendingAgentDecision
-	agentClosed          bool
+	mu             sync.Mutex
+	agentBackend   acquisitionagent.Backend
+	agentDecisions map[string]*pendingAgentDecision
+	agentClosed    bool
+	// The agent's per-attempt decision count and wall time, and the deadline
+	// of one backend request; SetAgentLimits changes them.
+	agentMaxDecisions    int
+	agentAttemptLimit    time.Duration
+	agentRequestLimit    time.Duration
 	nativeDownloads      map[string]*nativeDownloadReservation
 	nativeIOGate         chan struct{}
 	providerDriveEpochMu sync.Mutex
@@ -758,6 +763,9 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		unavailableLog:         map[string]unavailableLogState{},
 		materializationTracked: map[string]bool{},
 		now:                    time.Now,
+		agentMaxDecisions:      agentDecisionLimit,
+		agentAttemptLimit:      agentAttemptDuration,
+		agentRequestLimit:      agentRequestDuration,
 		readDir:                os.ReadDir,
 	}
 }
@@ -1577,6 +1585,11 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string) (json
 	// ignores the names of features it does not implement anyway.
 	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) < 0 && len(features) > protocol.LegacyHelloAckFeatures {
 		features = features[:protocol.LegacyHelloAckFeatures]
+	}
+	// agent_actions_v2 sits after the legacy prefix, so only a wide-ack peer
+	// can receive it, and only one that advertised it while a backend is live.
+	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && b.agentBackend != nil && !b.agentClosed && slices.Contains(peerFeatures, protocol.AgentActionsV2Feature) {
+		features = append(features, protocol.AgentActionsV2Feature)
 	}
 	payload := protocol.HelloAckPayload{
 		DaemonVersion:   b.Version,
@@ -3474,6 +3487,10 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		return b.importNativeDownload(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.NativeDownloadImportRequestV1Payload))
 	case protocol.MsgAgentDecideRequestV1:
 		return b.agentDecide(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.AgentDecideRequestV1Payload))
+	case protocol.MsgAgentDecideRequestV2:
+		return b.agentDecideV2(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.AgentDecideRequestV2Payload))
+	case protocol.MsgAgentGateV2:
+		return b.agentGate(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.AgentGateV2Payload))
 	case protocol.MsgAdapterControlRequest:
 		return b.adapterControlRequest(sessionID, msg.Payload.(*protocol.AdapterControlRequestPayload))
 	case protocol.MsgAdapterControlApplyResult:

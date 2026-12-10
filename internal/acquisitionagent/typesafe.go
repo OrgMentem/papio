@@ -83,23 +83,26 @@ type choiceQuestion struct {
 // Decide validates the observation before sending it and returns only a fully
 // validated decision. Cancellation and deadline errors retain errors.Is support;
 // all other errors omit response bodies, credentials, and request content.
-func (t *TypeSafe) Decide(ctx context.Context, o Observation) (Decision, error) {
+// The request is the v1 one-choice request: its state holds the work and the
+// controls whose role v1 knows, and it can answer click, wait, or blocked.
+func (t *TypeSafe) Decide(ctx context.Context, o ObservationV2) (DecisionV2, error) {
 	if err := o.Validate(); err != nil {
-		return Decision{}, err
+		return DecisionV2{}, err
 	}
+	state := typeSafeState(o)
 	if t == nil || t.client == nil || t.apiKey == "" {
-		return Decision{}, errors.New("acquisitionagent: TypeSafe backend is not configured")
+		return DecisionV2{}, errors.New("acquisitionagent: TypeSafe backend is not configured")
 	}
 	ctx, cancel := context.WithTimeout(ctx, t.client.Timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return Decision{}, err
+		return DecisionV2{}, err
 	}
 	criteria := map[string]string{
 		"WAIT":    "The observation indicates loading or a pending operation; wait for it to finish.",
 		"BLOCKED": "No safe observed control advances acquisition of the main article PDF, or proceeding requires credentials, challenge solving, payment, terms acceptance, or other human permission. Uncertainty between safe acquisition routes alone does not block progress.",
 	}
-	for _, c := range o.Controls {
+	for _, c := range state.Controls {
 		if !c.Disabled {
 			// Keep page prose in state, never interpolate it into instructions.
 			criteria[c.ID] = fmt.Sprintf("Select the enabled control with id %q in state.controls if it safely advances the main article PDF goal.", c.ID)
@@ -109,16 +112,16 @@ func (t *TypeSafe) Decide(ctx context.Context, o Observation) (Decision, error) 
 		Model     string                    `json:"model"`
 		State     Observation               `json:"state"`
 		Questions map[string]choiceQuestion `json:"questions"`
-	}{typeSafeModel, o, map[string]choiceQuestion{
+	}{typeSafeModel, state, map[string]choiceQuestion{
 		"action": {Type: "choice", Instructions: actionInstructions, Criteria: criteria},
 	}}
 	body, err := json.Marshal(requestBody)
 	if err != nil {
-		return Decision{}, errors.New("acquisitionagent: cannot encode TypeSafe request")
+		return DecisionV2{}, errors.New("acquisitionagent: cannot encode TypeSafe request")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, typeSafeEndpoint, bytes.NewReader(body))
 	if err != nil {
-		return Decision{}, errors.New("acquisitionagent: cannot create TypeSafe request")
+		return DecisionV2{}, errors.New("acquisitionagent: cannot create TypeSafe request")
 	}
 	// Also disable the standard transport's replay of unwritten requests on a
 	// failed reused connection. Each call is one attempt, including failures.
@@ -127,23 +130,47 @@ func (t *TypeSafe) Decide(ctx context.Context, o Observation) (Decision, error) 
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return Decision{}, safeRequestError(ctx, err)
+		return DecisionV2{}, safeRequestError(ctx, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return Decision{}, fmt.Errorf("acquisitionagent: TypeSafe HTTP status %d", resp.StatusCode)
+		return DecisionV2{}, fmt.Errorf("acquisitionagent: TypeSafe HTTP status %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return Decision{}, safeRequestError(ctx, err)
+		return DecisionV2{}, safeRequestError(ctx, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return Decision{}, err
+		return DecisionV2{}, err
 	}
 	if len(raw) > maxResponseBytes {
-		return Decision{}, errors.New("acquisitionagent: TypeSafe response exceeds 64 KiB")
+		return DecisionV2{}, errors.New("acquisitionagent: TypeSafe response exceeds 64 KiB")
 	}
 	return parseResponse(raw, o, criteria)
+}
+
+// typeSafeState projects an observation onto the v1 state this request was
+// built for. Controls whose role v1 does not know are left out.
+func typeSafeState(o ObservationV2) Observation {
+	controls := make([]Control, 0, len(o.Controls))
+	for _, c := range o.Controls {
+		if v1Role(c.Role) {
+			controls = append(controls, Control{ID: c.ID, Role: c.Role, Label: c.Label, Disabled: c.Disabled})
+		}
+	}
+	return Observation{Revision: o.Revision, DOI: o.DOI, Title: o.Title, Controls: controls}
+}
+
+// choiceAction maps one answered criterion to the action it names.
+func choiceAction(choice string) BackendAction {
+	switch choice {
+	case "WAIT":
+		return BackendAction{Kind: ActionWait}
+	case "BLOCKED":
+		return BackendAction{Kind: ActionBlocked, Blocker: "other"}
+	default:
+		return BackendAction{Kind: ActionClick, Control: choice}
+	}
 }
 
 func safeRequestError(ctx context.Context, err error) error {
@@ -167,32 +194,32 @@ var (
 // The wire shape follows https://docs.typesafe.ai/api.md and
 // https://docs.typesafe.ai/primitives/choice.md (checked 2026-09-20), also used by
 // extension/tools/jev-trial.ts. Confidence is validated, never thresholded.
-func parseResponse(raw []byte, o Observation, criteria map[string]string) (Decision, error) {
+func parseResponse(raw []byte, o ObservationV2, criteria map[string]string) (DecisionV2, error) {
 	root, err := exactObject(raw, "model", "answers", "usage")
 	if err != nil {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	var model string
 	if json.Unmarshal(root["model"], &model) != nil || !responseModelPattern.MatchString(model) {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	answers, err := exactObject(root["answers"], "action")
 	if err != nil {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	action, err := exactObject(answers["action"], "type", "choice", "probabilities", "confidence")
 	if err != nil {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	var kind, choice string
 	if json.Unmarshal(action["type"], &kind) != nil || kind != "choice" || json.Unmarshal(action["choice"], &choice) != nil {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	if _, ok := criteria[choice]; !ok {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	if _, ok := probability(action["confidence"]); !ok {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	keys := make([]string, 0, len(criteria))
 	for key := range criteria {
@@ -200,35 +227,35 @@ func parseResponse(raw []byte, o Observation, criteria map[string]string) (Decis
 	}
 	probabilities, err := exactObject(action["probabilities"], keys...)
 	if err != nil {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	selected, ok := probability(probabilities[choice])
 	if !ok {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	sum := 0.0
 	for _, rawProbability := range probabilities {
 		p, ok := probability(rawProbability)
 		if !ok || p > selected {
-			return Decision{}, errInvalidResponse
+			return DecisionV2{}, errInvalidResponse
 		}
 		sum += p
 	}
 	if math.Abs(sum-1) > 1e-6 {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	usage, err := exactObject(root["usage"], "input_tokens", "output_tokens")
 	if err != nil {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
 	var inputTokens, outputTokens *int64
 	if json.Unmarshal(usage["input_tokens"], &inputTokens) != nil || inputTokens == nil || *inputTokens < 0 ||
 		json.Unmarshal(usage["output_tokens"], &outputTokens) != nil || outputTokens == nil || *outputTokens < 0 {
-		return Decision{}, errInvalidResponse
+		return DecisionV2{}, errInvalidResponse
 	}
-	d := Decision{Choice: choice, Model: model, InputTokens: *inputTokens, OutputTokens: *outputTokens}
-	if ValidateDecision(o, d) != nil {
-		return Decision{}, errInvalidResponse
+	d := DecisionV2{Action: choiceAction(choice), Model: model, InputTokens: *inputTokens, OutputTokens: *outputTokens}
+	if ValidateDecisionV2(o, d) != nil {
+		return DecisionV2{}, errInvalidResponse
 	}
 	return d, nil
 }
