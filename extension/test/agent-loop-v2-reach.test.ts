@@ -1,0 +1,474 @@
+// Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+// Agent actions v2 loop reach (dev/plans/agent-actions-v2/spec.md, sections
+// 1.5 and 5): one attempt across documents and child tabs, open/goto/back,
+// save_pdf through the offscreen document, a PDF tab, and the loop review's
+// findings (bounded page calls, receipts, revisions, ownership).
+import { afterEach, expect, test } from "bun:test";
+import { AGENT_PDF_MAX_BYTES } from "../src/offscreen-save";
+import { jobDownloadFilename, type ActiveJob, type StoreShape } from "../src/state";
+import type { BrowserMessage } from "../src/protocol";
+import {
+  cleanup, controlID, doi, epoch, firstDecision, flush, gates, harness, host, jobID, observationOf, tabID, until, url, type Harness,
+} from "./agent-loop-v2-harness";
+
+afterEach(cleanup);
+
+const other = "publisher.example";
+const pdfBody = (size: number): Uint8Array<ArrayBuffer> => {
+  const body = new Uint8Array(size);
+  body.set([0x25, 0x50, 0x44, 0x46, 0x2d]);
+  return body;
+};
+const pdfResponse = (body: Uint8Array<ArrayBuffer>, type = "application/pdf", status = 200) =>
+  new Response(body, { status, headers: { "content-type": type, "content-length": String(body.length) } });
+const pageState = () => (globalThis as { papioAgentPage?: { pdf?: unknown } }).papioAgentPage;
+const track = (h: Harness) => Reflect.get(h.bridge, "downloads").get(jobID) as { ids: Set<number>; ambiguous: boolean; agentSave?: unknown } | undefined;
+const history = (frame: BrowserMessage) => observationOf(frame).history;
+/** A Chrome PDF viewer tab: no controls, the document is the PDF. */
+const pdfTab = (h: Harness) => {
+  h.win.document.body.innerHTML = '<embed type="application/pdf" src="about:blank">';
+  Object.defineProperty(h.win.document, "contentType", { value: "application/pdf", configurable: true });
+};
+async function end(h: Harness, frame: BrowserMessage) {
+  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  return h.settle();
+}
+const released = (h: Harness) => {
+  expect(h.drives().has(jobID)).toBe(false);
+  expect(Reflect.get(h.bridge, "effectGovernorOwner")).toBeUndefined();
+  expect(Object.keys(h.backend.store.providerDrainLeases ?? {})).toHaveLength(0);
+};
+
+// --- one attempt across documents --------------------------------------------
+
+test("open on a link to another origin binds the new document; a handle from the old one is refused and history continues", async () => {
+  const target = `https://${other}/article/full?token=SIGNED`;
+  const h = await harness({
+    html: `<title>Example article</title><main><h1>Example article</h1><a href="${target}">Full text</a></main>`,
+    sites: { [target]: `<title>Full text</title><main><h1>Full text</h1><p>Body.</p><button type="button">Accept</button></main>` },
+  });
+  const first = await firstDecision(h);
+  const link = controlID(first, "Full text");
+  await h.answer(first, { kind: "open", control: link });
+  const second = await h.decision(2);
+  expect(h.tabs.navigations).toEqual([{ tabID, url: target }]);
+  expect(observationOf(second).page).toMatchObject({ host: other, path: "/article/full" });
+  const opened = `open ${link} -> navigated to ${other}/article/full`;
+  expect(history(second)).toEqual([opened]);
+  // Control ids restart in each document: the old handle, sent with the old
+  // document's revision, is not applied to the new one.
+  await h.answer(second, { kind: "click", control: link }, observationOf(first).revision);
+  const third = await h.decision(3);
+  expect(history(third)).toEqual([opened]);
+  expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
+  const accept = controlID(third, "Accept");
+  await h.answer(third, { kind: "click", control: accept });
+  await h.tick();
+  const fourth = await h.decision(4);
+  expect(history(fourth)).toEqual([opened, `click ${accept} -> nothing changed`]);
+  expect(h.pageCalls.filter(call => call.op === "click").map(call => call.id)).toEqual([accept]);
+  await end(h, fourth);
+  expect(gates(h)).toHaveLength(1);
+  expect(JSON.stringify(h.frames)).not.toContain("SIGNED");
+});
+
+test("a navigation through a redirect chain over three hosts binds where it settles", async () => {
+  const final = "https://c.example/final?sig=SIGNED";
+  const h = await harness({ autoNavigate: false, sites: { [final]: "<title>Final</title><main><p>Final page</p></main>" } });
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "goto", url: "https://a.example/go?next=1" });
+  await until(() => h.tabs.navigations.length === 1);
+  await h.tick();
+  h.tabs.patch(tabID, { url: "https://b.example/hop" });
+  await h.tick();
+  await h.arrive(tabID, final, { transitionQualifiers: ["server_redirect"] });
+  await h.tick();
+  const second = await h.decision(2);
+  expect(observationOf(second).page).toMatchObject({ host: "c.example", path: "/final" });
+  expect(history(second)).toEqual(["goto -> navigated to c.example/final"]);
+  expect(gates(h)).toHaveLength(0);
+  await end(h, second);
+  const wire = JSON.stringify(h.frames);
+  expect(wire).not.toContain("SIGNED");
+  expect(wire).not.toContain("a.example");
+});
+
+for (const commit of [{ transitionType: "typed" }, { transitionType: "link", transitionQualifiers: ["from_address_bar"] }])
+  test(`an operator navigation (${commit.transitionQualifiers?.[0] ?? commit.transitionType}) ends the attempt without dispatching`, async () => {
+    const h = await harness();
+    const first = await firstDecision(h);
+    await h.arrive(tabID, `https://${host}/elsewhere`, commit);
+    await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") });
+    const result = await h.settle();
+    expect(result.payload["outcome"]).toBe("unknown");
+    expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
+    expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["authority_lost"]);
+    expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+  });
+
+// --- child tabs --------------------------------------------------------------
+
+test("open on a link that names a new tab: the worker opens it inactive beside its opener and the attempt follows it", async () => {
+  const viewer = `https://viewer.example/doc?key=SIGNED`;
+  const h = await harness({
+    html: `<title>Example article</title><main><a href="${viewer}" target="_blank">Viewer</a></main>`,
+    sites: { [viewer]: "<title>Viewer</title><main><p>Viewer page</p></main>" },
+  });
+  const first = await firstDecision(h);
+  const link = controlID(first, "Viewer");
+  await h.answer(first, { kind: "open", control: link });
+  const second = await h.decision(2);
+  expect(h.tabs.created).toEqual([expect.objectContaining({ url: viewer, active: false, openerTabId: tabID })]);
+  expect(h.tabs.navigations).toHaveLength(0);
+  expect(history(second)).toEqual([`open ${link} -> opened a new tab to viewer.example/doc`]);
+  expect(observationOf(second).page).toMatchObject({ host: "viewer.example", path: "/doc" });
+  const child = h.tabs.list().find(tab => tab.url === viewer)!.id!;
+  expect(h.pageCalls.at(-1)?.tab).toBe(child);
+  // The job keeps its own tab; the child is the attempt's.
+  expect(h.job()?.tab_id).toBe(tabID);
+  await end(h, second);
+});
+
+for (const opener of ["the bound tab", "another tab"] as const)
+  test(`a tab the page opens is ${opener === "the bound tab" ? "adopted" : "not adopted when its opener is another tab"}`, async () => {
+    const viewer = "https://viewer.example/doc";
+    const h = await harness({
+      html: `<title>Example article</title><main><h1>Example article</h1><button type="button">Open viewer</button></main>`,
+      sites: { [viewer]: "<title>Viewer</title><main><p>Viewer page</p></main>" },
+    });
+    const first = await firstDecision(h);
+    const button = controlID(first, "Open viewer");
+    h.setBeforePage(async request => {
+      if (request.op === "click") await h.pageOpens(90, viewer, opener === "the bound tab" ? tabID : 55);
+    });
+    await h.answer(first, { kind: "click", control: button });
+    await h.tick();
+    const second = await h.decision(2);
+    if (opener === "the bound tab") {
+      expect(history(second)).toEqual([`click ${button} -> opened a new tab to viewer.example/doc`]);
+      expect(observationOf(second).page.host).toBe("viewer.example");
+      expect(h.pageCalls.at(-1)?.tab).toBe(90);
+    } else {
+      expect(history(second)).toEqual([`click ${button} -> nothing changed`]);
+      expect(observationOf(second).page.host).toBe(host);
+      expect(h.pageCalls.every(call => call.tab === tabID)).toBe(true);
+    }
+    await end(h, second);
+  });
+
+// --- goto and back -------------------------------------------------------------
+
+test("goto a host papio has no access to is a history line and no navigation", async () => {
+  const h = await harness({ denied: ["closed.example"] });
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "goto", url: "https://closed.example/paper?sid=SIGNED" });
+  const second = await h.decision(2);
+  expect(history(second)).toEqual(["goto -> no access to closed.example"]);
+  expect(h.tabs.navigations).toHaveLength(0);
+  expect(gates(h)).toHaveLength(0);
+  await end(h, second);
+  expect(JSON.stringify(h.frames)).not.toContain("SIGNED");
+});
+
+test("back with no earlier page is a history line; back with one binds the earlier document without ending the attempt", async () => {
+  const none = await harness();
+  const first = await firstDecision(none);
+  await none.answer(first, { kind: "back" });
+  expect(history(await none.decision(2))).toEqual(["back -> no earlier page"]);
+  expect(gates(none)).toHaveLength(0);
+
+  cleanup();
+  const previous = `https://${host}/article/previous`;
+  const h = await harness({ backTo: previous, sites: { [previous]: "<title>Previous</title><main><p>Earlier page</p></main>" } });
+  const start = await firstDecision(h);
+  await h.answer(start, { kind: "back" });
+  const second = await h.decisionAfterWaits(2);
+  expect(history(second)).toEqual([`back -> navigated to ${host}/article/previous`]);
+  expect(gates(h)).toHaveLength(0);
+  await end(h, second);
+});
+
+// --- save_pdf ------------------------------------------------------------------
+
+test("a PDF tab is observed, and save_pdf makes its 2.5 MiB PDF the job's one tracked download, dropping every copy of the bytes", async () => {
+  const size = 2.5 * 1024 * 1024;
+  const fetched: string[] = [];
+  const h = await harness({ fetch: async address => { fetched.push(address); return pdfResponse(pdfBody(size)); } });
+  pdfTab(h);
+  const first = await firstDecision(h);
+  expect(observationOf(first).page).toMatchObject({ host, path: "/article/one", content_type: "application/pdf" });
+  expect(observationOf(first).controls).toEqual([]);
+  await h.answer(first, { kind: "save_pdf" });
+  await until(() => h.downloads.started.length === 1);
+  const started = h.downloads.started[0]!;
+  expect(started).toMatchObject({ filename: jobDownloadFilename(jobID), conflictAction: "uniquify", saveAs: false });
+  expect(started.url.startsWith("blob:chrome-extension://")).toBe(true);
+  // The page read its own address with its own credentials, once.
+  expect(fetched).toHaveLength(1);
+  expect(fetched[0]!.startsWith(`https://${host}/article/one?session=QSECRET`)).toBe(true);
+  await until(() => h.pageCalls.some(call => call.op === "pdf_end"));
+  expect(h.pageCalls.filter(call => call.op === "pdf_chunk")).toHaveLength(3);
+  expect(pageState()?.pdf).toBeUndefined();
+  expect(track(h)?.ids).toEqual(new Set([901]));
+  // The blob lives until its download ends.
+  expect(h.offscreen).toMatchObject({ open: true, created: 1 });
+  expect(h.offscreen.blobs.has(started.url)).toBe(true);
+  await h.downloads.onCreated.emit({ id: 901, url: started.url, state: "in_progress", byExtensionId: "papio-extension-id" });
+  h.downloads.items.set(901, { id: 901, url: started.url, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: size, mime: "application/pdf", state: "complete" });
+  const completing = h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+  const result = await h.settle();
+  await completing;
+  expect(result.payload["outcome"]).toBe("success");
+  expect(h.of("download_complete")[0]?.payload["producer"]).toEqual({ effect_kind: "generic_drive", ...epoch });
+  expect(h.offscreen).toMatchObject({ open: false, created: 1, closed: 1 });
+  expect(h.offscreen.blobs.size).toBe(0);
+  expect(gates(h)).toHaveLength(0);
+  expect(JSON.stringify(h.frames)).not.toContain("QSECRET");
+});
+
+test("save_pdf at the page's 100 MiB cap is saved; one byte more is a history line", async () => {
+  const h = await harness({ fetch: async () => pdfResponse(pdfBody(AGENT_PDF_MAX_BYTES)) });
+  pdfTab(h);
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "save_pdf" });
+  await until(() => h.downloads.started.length === 1);
+  expect(h.pageCalls.filter(call => call.op === "pdf_chunk")).toHaveLength(100);
+  expect(track(h)?.ids).toEqual(new Set([901]));
+
+  cleanup();
+  const over = await harness({ fetch: async () => pdfResponse(pdfBody(AGENT_PDF_MAX_BYTES + 1)) });
+  pdfTab(over);
+  const start = await firstDecision(over);
+  await over.answer(start, { kind: "save_pdf" });
+  expect(history(await over.decision(2))).toEqual(["save_pdf -> the file is too large"]);
+  expect(over.downloads.started).toHaveLength(0);
+  expect(over.offscreen.created).toBe(0);
+}, 120_000);
+
+test("a page download at the moment of a save stays the user's", async () => {
+  const h = await harness({ fetch: async () => pdfResponse(pdfBody(4096)) });
+  pdfTab(h);
+  const first = await firstDecision(h);
+  h.setBeforePage(async request => {
+    if (request.op === "pdf_chunk") await h.downloads.onCreated.emit({ id: 950, tabId: tabID, url: `https://${host}/supplement.pdf`,
+      referrer: `https://${host}/article/one?session=QSECRET`, startTime: new Date(h.now()).toISOString(), state: "in_progress" });
+  });
+  await h.answer(first, { kind: "save_pdf" });
+  await until(() => h.downloads.started.length === 1);
+  await until(() => h.pageCalls.some(call => call.op === "pdf_end"));
+  expect(track(h)?.ids).toEqual(new Set([901]));
+  expect(track(h)?.ambiguous).toBe(false);
+  expect(h.job()?.generic_drive_epoch?.in_flight_download_id).not.toBe(950);
+});
+
+for (const failure of ["html", "fetch", "download"] as const)
+  test(`save_pdf ${failure === "html" ? "of a body that is not a PDF" : failure === "fetch" ? "whose fetch fails" : "whose download is refused"} is a history line and leaves no bytes`, async () => {
+    const h = await harness({ fetch: async () => {
+      if (failure === "fetch") throw new TypeError("Failed to fetch");
+      return failure === "html" ? pdfResponse(new TextEncoder().encode("<html>sign in</html>"), "text/html; charset=utf-8") : pdfResponse(pdfBody(4096));
+    } });
+    if (failure === "download") h.downloads.failDownload = true;
+    pdfTab(h);
+    const first = await firstDecision(h);
+    await h.answer(first, { kind: "save_pdf" });
+    const second = await h.decision(2);
+    expect(history(second)).toEqual([failure === "html" ? "save_pdf -> not a PDF (text/html, 200)"
+      : failure === "fetch" ? "save_pdf -> the PDF could not be fetched" : "save_pdf -> the PDF could not be saved"]);
+    expect(h.pageCalls.some(call => call.op === "pdf_end")).toBe(true);
+    expect(pageState()?.pdf).toBeUndefined();
+    expect(h.offscreen.open).toBe(false);
+    expect(h.offscreen.blobs.size).toBe(0);
+    expect(h.offscreen.created).toBe(failure === "download" ? 1 : 0);
+    expect(track(h)?.ids.size ?? 0).toBe(0);
+    expect(track(h)?.agentSave).toBeUndefined();
+    expect(gates(h)).toHaveLength(0);
+    await end(h, second);
+  });
+
+test("save_pdf where Chrome has no offscreen documents is a history line", async () => {
+  const h = await harness({ noOffscreen: true, fetch: async () => pdfResponse(pdfBody(4096)) });
+  pdfTab(h);
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "save_pdf" });
+  expect(history(await h.decision(2))).toEqual(["save_pdf -> not supported by this browser"]);
+  expect(h.pageCalls.some(call => call.op === "pdf_begin")).toBe(false);
+  expect(h.downloads.started).toHaveLength(0);
+});
+
+test("a worker restart between handing over the bytes and starting the download leaves no document, blob or half-tracked download", async () => {
+  const first = await harness({ fetch: async () => pdfResponse(pdfBody(4096)) });
+  pdfTab(first);
+  const decision = await firstDecision(first);
+  let seed: StoreShape | undefined;
+  first.setHangPage(request => {
+    if (request.op !== "pdf_chunk") return false;
+    seed = JSON.parse(JSON.stringify(first.backend.store)) as StoreShape;
+    return true;
+  });
+  await first.answer(decision, { kind: "save_pdf" });
+  await until(() => seed !== undefined);
+  expect(first.offscreen.open).toBe(true);
+  const second = await harness({ seed: seed!, offscreenLeftOpen: true });
+  expect(second.offscreen).toMatchObject({ open: false, closed: 1 });
+  await Reflect.get(second.bridge, "reconcileGenericDownloads").call(second.bridge);
+  await second.classify();
+  const result = await second.settle();
+  await until(() => second.of("provider_outcome").length === 1);
+  expect(result.payload["outcome"]).toBe("unknown");
+  expect(second.downloads.started).toHaveLength(0);
+  expect(Reflect.get(second.bridge, "downloads").has(jobID)).toBe(false);
+  expect(second.pageCalls).toHaveLength(0);
+});
+
+// --- loop review findings -------------------------------------------------------
+
+for (const op of ["observe", "click"] as const)
+  test(`a page that never answers ${op} ends the attempt at the call's bound and frees every lane`, async () => {
+    const h = await harness();
+    h.setHangPage(request => request.op === op);
+    if (op === "observe") {
+      await h.classify();
+      await h.started();
+    } else {
+      const first = await firstDecision(h);
+      await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") });
+    }
+    await until(() => h.pageCalls.some(call => call.op === op));
+    await h.expire(20_000);
+    const result = await h.settle();
+    expect(result.payload["outcome"]).toBe("unknown");
+    expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["page_binding_failed"]);
+    await until(() => h.of("provider_outcome").length === 1);
+    released(h);
+    expect(Reflect.get(h.bridge, "agentLoops").has(jobID)).toBe(false);
+  });
+
+test("a click download Chrome reports without a tab is bound to the source document by referrer and time", async () => {
+  const h = await harness();
+  const first = await firstDecision(h);
+  h.setBeforePage(async request => {
+    if (request.op === "click") await h.downloads.onCreated.emit({ id: 950, url: "https://cdn.files.example/x.pdf",
+      referrer: `https://${host}/`, startTime: new Date(h.now()).toISOString(), state: "in_progress" });
+  });
+  await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") });
+  await until(() => track(h)?.ids.has(950) === true);
+  h.downloads.items.set(950, { id: 950, url: "https://cdn.files.example/x.pdf", filename: `/tmp/papio/${jobID}/x.pdf`, fileSize: 99, mime: "application/pdf", state: "complete" });
+  const completing = h.downloads.onChanged.emit({ id: 950, state: { current: "complete" } });
+  const result = await h.settle();
+  await completing;
+  expect(result.payload["outcome"]).toBe("success");
+});
+
+test("two receipts for one click are retired and the epoch settles without choosing a file", async () => {
+  const h = await harness();
+  const first = await firstDecision(h);
+  h.setBeforePage(async request => {
+    if (request.op !== "click") return;
+    for (const id of [950, 951]) await h.downloads.onCreated.emit({ id, url: `https://cdn.files.example/${id}.pdf`,
+      referrer: `https://${host}/`, startTime: new Date(h.now()).toISOString(), state: "in_progress" });
+  });
+  await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") });
+  const result = await h.settle();
+  expect(result.payload["outcome"]).toBe("unknown");
+  expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["authority_lost"]);
+  await until(() => h.of("provider_outcome").length === 1);
+  expect(Reflect.get(h.bridge, "downloads").has(jobID)).toBe(false);
+  released(h);
+});
+
+test("no_access reports once per drive epoch: the library attempt after a publisher refusal reports its own", async () => {
+  const h = await harness({ providerHosts: [host] });
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "blocked", blocker: "no_access" });
+  await h.settle();
+  await until(() => h.of("provider_outcome").length === 1);
+  // The daemon offers the job again for its library route: same job id, the
+  // next drive epoch.
+  const library = { drive_attempt_id: "agent-attempt-2", ordinal: 1, strategy: "generic" as const, revision: "1" };
+  const offered: ActiveJob = { job_id: jobID, tab_id: tabID, offered_at: h.now(), expires_at: h.now() + 3600_000,
+    status: "accepted", provider_hosts: [host], access_mode: "delegated", expected: { doi, title: "Example article" },
+    generic_drive_epoch: { ...library, attempt_count: 0 }, unknown_count: 1, last_unknown_ms: h.now() - 10_000 };
+  await h.update(store => ({ ...store, activeJobs: [...store.activeJobs.filter(job => job.job_id !== jobID), offered] }));
+  Reflect.get(h.bridge, "handoffDrives").set(jobID, { tabID, token: {} });
+  const after = h.frames.length;
+  await h.classify();
+  const start = await h.request("provider_drive_epoch_start_request", after);
+  await h.reply(start, "provider_drive_epoch_start_result", { ...library, outcome: "started" });
+  await until(() => h.of("agent_decide_request_v2").length === 2);
+  const second = h.of("agent_decide_request_v2")[1]!;
+  await h.answer(second, { kind: "blocked", blocker: "no_access" });
+  const result = await h.request("provider_drive_epoch_result_request", after);
+  await h.reply(result, "provider_drive_epoch_result", { ...library, outcome: "applied" });
+  await until(() => h.of("provider_outcome").length === 2);
+  expect(h.of("provider_outcome").map(frame => frame.payload["outcome"])).toEqual(["no_entitlement", "no_entitlement"]);
+});
+
+for (const kind of ["blocked", "scroll"] as const)
+  test(`a ${kind} decision about a document replaced at the same address is not applied`, async () => {
+    const h = await harness({ providerHosts: [host], sites: { [url]: "<title>Example article</title><main><h1>Replaced</h1><p>Other text.</p></main>" } });
+    const first = await firstDecision(h);
+    await h.arrive(tabID, url, { transitionQualifiers: ["client_redirect"] });
+    await h.answer(first, kind === "blocked" ? { kind, blocker: "no_access" } : { kind, direction: "down" });
+    const second = await h.decision(2);
+    expect(gates(h)).toHaveLength(0);
+    expect(h.of("provider_outcome")).toHaveLength(0);
+    expect(h.pageCalls.some(call => call.op === "scroll")).toBe(false);
+    expect(observationOf(second).text.join(" ")).toContain("Replaced");
+    await end(h, second);
+  });
+
+test("an address written in page text reaches no frame with its query", async () => {
+  const h = await harness({ html: `<title>Example article</title><main><h1>Example article</h1>
+<p>Mirror at files.example/paper.pdf?TEXTSECRET today</p><button type="button">files.example/get#LABELSECRET</button></main>` });
+  const first = await firstDecision(h);
+  expect(observationOf(first).text.join(" ")).toContain("files.example/paper.pdf");
+  expect(observationOf(first).controls.map(control => control.label)).toContain("files.example/get");
+  await end(h, first);
+  const wire = JSON.stringify(h.frames);
+  expect(wire).not.toContain("TEXTSECRET");
+  expect(wire).not.toContain("LABELSECRET");
+});
+
+test("a sign-in stop records the human wait and frees the drive before it settles the epoch", async () => {
+  const h = await harness({ providerHosts: [host] });
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "blocked", blocker: "sign_in" });
+  const result = await h.request("provider_drive_epoch_result_request");
+  expect(h.job()).toMatchObject({ status: "auth_pending" });
+  expect(h.job()?.generic_terminal).toBe(true);
+  expect(Reflect.get(h.bridge, "effectGovernorOwner")).toBeUndefined();
+  expect(h.drives().has(jobID)).toBe(false);
+  await h.reply(result, "provider_drive_epoch_result", { ...epoch, outcome: "applied" });
+});
+
+test("an adapter download that starts while the agent waits for the slot keeps the job, and no epoch starts", async () => {
+  const h = await harness();
+  const holder = Reflect.get(h.bridge, "claimEffectGovernor").call(h.bridge, "job_other") as string;
+  await h.classify();
+  await until(() => h.timers.some(timer => timer.ms === 1000));
+  Reflect.get(h.bridge, "downloads").set(jobID, { ids: new Set([960]), ambiguous: false, directOffer: false });
+  await h.update(store => ({ ...store, activeJobs: store.activeJobs.map(job => job.job_id === jobID ? { ...job, download_initiated: true } : job) }));
+  Reflect.get(h.bridge, "releaseEffectGovernor").call(h.bridge, "job_other", holder);
+  await h.tick();
+  await flush();
+  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(0);
+  expect(gates(h)).toHaveLength(0);
+  expect(h.of("provider_outcome")).toHaveLength(0);
+  expect(Reflect.get(h.bridge, "effectGovernorOwner")).toBeUndefined();
+  expect(track(h)?.ids).toEqual(new Set([960]));
+});
+
+test("a download click waits for its receipt before the model is asked again, and says so when none comes", async () => {
+  const h = await harness();
+  const first = await firstDecision(h);
+  const button = controlID(first, "Download PDF");
+  await h.answer(first, { kind: "click", control: button });
+  for (let i = 0; i < 3; i++) await h.tick();
+  expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+  expect(h.pageCalls.filter(call => call.op === "click")).toHaveLength(1);
+  h.advance(45_000);
+  const second = await h.decisionAfterWaits(2);
+  expect(history(second)).toEqual([`click ${button} -> no download started`]);
+  await end(h, second);
+});

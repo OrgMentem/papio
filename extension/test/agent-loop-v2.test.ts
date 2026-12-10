@@ -1,187 +1,20 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
 // Agent actions v2 loop core (dev/plans/agent-actions-v2/spec.md, sections 1,
-// 3, 5 and 6): admission, the decision round trip, single-document actions,
-// history lines, gate notices and their follow-ups. Every outbound frame goes
-// through the real protocol validator, and every observation comes from the
-// real agentPage running on a happy-dom document.
+// 3, 5 and 6): admission, the decision round trip, actions on the bound
+// document, history lines, gate notices and their follow-ups.
 import { afterEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
-import { Bridge, MIN_DAEMON_VERSION, executePlannedPageEffect, type BridgeDeps } from "../src/background";
-import { agentDOM, agentPageReadiness } from "../src/agent-dom";
-import { agentPage, type AgentPageRequest } from "../src/agent-page";
+import { MIN_DAEMON_VERSION } from "../src/background";
 import { NATIVE_CLICK_ADOPTION_FEATURE } from "../src/native-download";
-import { MAX_BROWSER_MESSAGE_BYTES, parseBrowserMessage, type AgentActionV2, type AgentObservationV2, type BrowserMessage } from "../src/protocol";
-import { planExecution, planGeneric, type GenericCandidate } from "../src/plan";
+import { MAX_BROWSER_MESSAGE_BYTES, type AgentActionV2 } from "../src/protocol";
+import type { GenericCandidate } from "../src/plan";
 import type { AdapterSpec } from "../src/adapters/types";
-import { emptyStore, type ActiveJob, type StoreShape } from "../src/state";
-import { FakeDownloads } from "./fake-downloads";
-import { ChromeTabsFake, FakeEmitter, FakeWebNavigation } from "./fake-tabs";
+import type { StoreShape } from "../src/state";
+import {
+  adapter, articleHTML, cleanup, controlID, doi, epoch, firstDecision, flush, gates, harness, host, jobID, localEpoch,
+  observationOf, tabID, typed, until, url, v1Features, v2Features, type Harness,
+} from "./agent-loop-v2-harness";
 
-const jobID = "job_agent_v2";
-const tabID = 77;
-const host = "unregistered.example";
-const url = `https://${host}/article/one?session=QSECRET#frag`;
-const doi = "10.1234/article";
-const epoch = { drive_attempt_id: "agent-attempt-1", ordinal: 0, strategy: "generic" as const, revision: "1" };
-const localEpoch = { ...epoch, attempt_count: 0 };
-const v1Features = ["agent_fallback_v1", "provider_drive_epoch_v1", "effect_permit_v1"];
-const v2Features = [...v1Features, "agent_actions_v2"];
-const typed = "PRIVATE-INSTITUTION-VALUE";
-// No DOI anywhere on the page: no meta tag, no DOI text, no DOI in the URL.
-// The two selects break the wire's role rules as agentPage reports them: the
-// worker leaves out a select with no option and drops options elsewhere.
-const articleHTML = `<title>Example article</title><main><h1>Example article</h1><p>Abstract text.</p>
-<button type="button">Download PDF</button><a href="/article/one/pdf">PDF</a>
-<select aria-label="Empty"></select><select role="combobox" aria-label="Sort"><option>Newest</option></select></main>`;
-const adapter: AdapterSpec = { id: "test-adapter", version: "1", hosts: [host], classify: [] };
-
-const saved = new Map<string, PropertyDescriptor | undefined>();
-const restores: (() => void)[] = [];
-afterEach(() => {
-  for (const [key, descriptor] of saved) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
-  }
-  saved.clear();
-  for (const restore of restores.splice(0)) restore();
-});
-function setGlobal(key: string, value: unknown) {
-  if (!saved.has(key)) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-  Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
-}
-async function flush() { for (let i = 0; i < 100; i++) await Promise.resolve(); }
-async function until(predicate: () => boolean) {
-  for (let i = 0; i < 200; i++) {
-    if (predicate()) return;
-    await new Promise(resolve => setTimeout(resolve, 1));
-  }
-  expect(predicate()).toBe(true);
-}
-const observationOf = (frame: BrowserMessage) => frame.payload["observation"] as AgentObservationV2;
-const controlID = (frame: BrowserMessage, label: string) => observationOf(frame).controls.find(control => control.label === label)!.id;
-
-async function harness(options: {
-  features?: string[]; firefox?: boolean; html?: string; adapters?: AdapterSpec[]; title?: string; providerHosts?: string[];
-  plan?: () => unknown; effect?: unknown; genericCandidates?: GenericCandidate[]; seed?: StoreShape;
-} = {}) {
-  const win = new Window({ url, settings: { enableJavaScriptEvaluation: false, disableCSSFileLoading: true, disableJavaScriptFileLoading: true, disableIframePageLoading: true } });
-  win.document.write(options.html ?? articleHTML);
-  setGlobal("document", win.document);
-  setGlobal("papioAgentPage", undefined);
-  // The v1 page function reads these globals.
-  setGlobal("location", win.location);
-  setGlobal("getComputedStyle", win.getComputedStyle.bind(win));
-  setGlobal("HTMLElement", win.HTMLElement);
-  setGlobal("papioArticleAgent", undefined);
-  // happy-dom has no layout: every element gets a box. The prototype is
-  // shared by every happy-dom window in this process, so restore it.
-  const proto = win.Element.prototype as unknown as Record<string, unknown>;
-  const rects = Object.getOwnPropertyDescriptor(proto, "getClientRects");
-  proto["getClientRects"] = () => [{ width: 10, height: 10 }];
-  restores.push(() => { if (rects) Object.defineProperty(proto, "getClientRects", rects); else delete proto["getClientRects"]; });
-  const timers: { fn: () => void; ms: number }[] = [];
-  let now = 1_700_000_000_000, seq = 1;
-  const frames: BrowserMessage[] = [];
-  const port = {
-    onMessage: new FakeEmitter<[unknown]>(), onDisconnect: new FakeEmitter<[]>(),
-    disconnect() {}, postMessage(message: unknown) { frames.push(parseBrowserMessage(message)); },
-  };
-  const tabs = new ChromeTabsFake();
-  tabs.seed({ id: tabID, url, status: "complete" });
-  const downloads = new FakeDownloads();
-  if (options.firefox) Reflect.deleteProperty(downloads, "onDeterminingFilename");
-  const backend = { store: emptyStore(), load: async () => backend.store, save: async (store: StoreShape) => { backend.store = store; } };
-  const pageCalls: AgentPageRequest[] = [];
-  let v1Calls = 0, effects = 0;
-  let beforePage: ((request: AgentPageRequest) => Promise<void> | void) | undefined;
-  const deps: BridgeDeps = {
-    webNavigation: new FakeWebNavigation(),
-    firefox: options.firefox ?? false,
-    connectNative: () => port, manifestVersion: "0.1.0", randomUUID: () => crypto.randomUUID(), now: () => now,
-    setTimeout: (fn, ms) => timers.push({ fn, ms }), backend, tabs, downloads,
-    adapterSpecs: options.adapters ?? [],
-    scripting: { executeScript: async injection => {
-      if (injection.func === agentPage) {
-        const request = injection.args![0] as AgentPageRequest;
-        pageCalls.push(structuredClone(request));
-        await beforePage?.(request);
-        return [{ result: await agentPage(request) }];
-      }
-      if (injection.func === agentDOM) { v1Calls++; return [{ result: await agentDOM(injection.args![0] as never) }]; }
-      if (injection.func === planGeneric) return [{ result: { evidence: [], candidates: options.genericCandidates ?? [] } }];
-      if (injection.func === planExecution) {
-        if (options.plan) return [{ result: options.plan() }];
-        const [, spec, expected, policy] = injection.args as Parameters<typeof planExecution>;
-        return [{ result: planExecution(win.document as unknown as Document, spec, expected, policy) }];
-      }
-      if (injection.func === executePlannedPageEffect) { effects++; return [{ result: options.effect }]; }
-      if (injection.func === agentPageReadiness) return [];
-      return [];
-    } },
-    permissions: { contains: async () => true },
-    settings: { getTermsConsent: async () => undefined, setTermsConsent: async () => {}, getHandoffSurface: async () => "in-window", getInPageToast: async () => false },
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
-    alarms: { create: () => {}, onAlarm: new FakeEmitter<[{ name: string }]>() },
-  };
-  const bridge = new Bridge(deps);
-  const inbound = async (type: BrowserMessage["type"], payload: Record<string, unknown>, scoped = true) => port.onMessage.emit({
-    protocol: "papio-browser/1", type, msg_id: `agent-v2-test-${seq}`, seq: seq++, ...(scoped ? { job_id: jobID } : {}), payload,
-  });
-  backend.store = options.seed ?? emptyStore();
-  await bridge.start();
-  await inbound("hello_ack", { daemon_version: MIN_DAEMON_VERSION, role: "holder", browser_holder_generation: 1, features: options.features ?? v2Features }, false);
-  const update = (reducer: (store: StoreShape) => StoreShape): Promise<void> => Reflect.get(bridge, "update").call(bridge, reducer);
-  const job: ActiveJob = { job_id: jobID, tab_id: tabID, offered_at: now - 20_000, expires_at: now + 3600_000,
-    status: "accepted", provider_hosts: options.providerHosts ?? [], access_mode: "delegated",
-    expected: { doi, title: options.title ?? "Example article" }, generic_drive_epoch: localEpoch,
-    unknown_count: 1, last_unknown_ms: now - 10_000 };
-  await update(store => ({ ...store, ...(options.seed ?? {}), activeJobs: options.seed?.activeJobs ?? [job] }));
-  Reflect.get(bridge, "handoffDrives").set(jobID, { tabID, token: {} });
-  const of = (type: BrowserMessage["type"]) => frames.filter(frame => frame.type === type);
-  const reply = (request: BrowserMessage, type: BrowserMessage["type"], payload: Record<string, unknown>) =>
-    inbound(type, { request_id: request.payload["request_id"], ...payload });
-  const request = async (type: BrowserMessage["type"], after = 0) => {
-    await until(() => frames.slice(after).some(frame => frame.type === type));
-    return frames.slice(after).find(frame => frame.type === type)!;
-  };
-  const decision = async (n: number) => {
-    await until(() => of("agent_decide_request_v2").length >= n);
-    return of("agent_decide_request_v2")[n - 1]!;
-  };
-  const answer = (frame: BrowserMessage, action: AgentActionV2, revision = observationOf(frame).revision) =>
-    reply(frame, "agent_decide_result_v2", { observation_revision: revision, outcome: "decision", action });
-  return {
-    bridge, backend, frames, win, tabs, downloads, timers, pageCalls, update, inbound, reply, request, decision, answer, of,
-    classify: () => Reflect.get(bridge, "maybeClassify").call(bridge, jobID, host) as Promise<void>,
-    started: async (after = 0) => {
-      const frame = await request("provider_drive_epoch_start_request", after);
-      await reply(frame, "provider_drive_epoch_start_result", { ...epoch, outcome: "started" });
-    },
-    settle: async () => {
-      const frame = await request("provider_drive_epoch_result_request");
-      await reply(frame, "provider_drive_epoch_result", { ...epoch, outcome: "applied" });
-      await flush();
-      return frame;
-    },
-    tick: async () => {
-      await until(() => timers.some(timer => timer.ms === 1000));
-      const index = timers.findIndex(timer => timer.ms === 1000);
-      now += 1000; timers.splice(index, 1)[0]!.fn(); await flush();
-    },
-    job: () => backend.store.activeJobs.find(entry => entry.job_id === jobID),
-    drives: () => Reflect.get(bridge, "handoffDrives") as Map<string, unknown>,
-    counts: () => ({ v1Calls, effects }),
-    setBeforePage: (fn: (request: AgentPageRequest) => Promise<void> | void) => { beforePage = fn; },
-  };
-}
-type Harness = Awaited<ReturnType<typeof harness>>;
-
-/** Start a no-adapter attempt and return its first decision request. */
-async function firstDecision(h: Harness) {
-  await h.classify();
-  await h.started();
-  return h.decision(1);
-}
-const gates = (h: Harness) => h.of("agent_gate_v2");
+afterEach(cleanup);
 
 test("hello advertises agent_actions_v2 only where filename steering exists", async () => {
   const chrome = await harness();
@@ -283,25 +116,6 @@ for (const ending of ["html", "interrupted"] as const)
     expect(h.of("provider_outcome").map(frame => frame.payload["outcome"])).toEqual(["ui_changed"]);
   });
 
-for (const kind of ["open", "goto", "back", "save_pdf"] as const)
-  test(`${kind} ends its step with a history line, asks again and leaves the job driveable`, async () => {
-    const h = await harness();
-    const first = await firstDecision(h);
-    const action: AgentActionV2 = kind === "open" ? { kind, control: controlID(first, "PDF") }
-      : kind === "goto" ? { kind, url: `https://${host}/article/one/pdf` } : { kind };
-    await h.answer(first, action);
-    const second = await h.decision(2);
-    expect(observationOf(second).history).toEqual([`${kind} -> not available on this page`]);
-    expect(gates(h)).toHaveLength(0);
-    expect(h.of("provider_drive_epoch_result_request")).toHaveLength(0);
-    expect(h.drives().has(jobID)).toBe(true);
-    expect(h.job()).toMatchObject({ status: "accepted" });
-    expect(h.job()?.generic_terminal).toBeUndefined();
-    expect(h.tabs.navigations).toHaveLength(0);
-    expect(h.tabs.created).toHaveLength(0);
-    expect(h.downloads.started).toHaveLength(0);
-  });
-
 test("a decision about an older observation revision is not dispatched", async () => {
   const h = await harness();
   const first = await firstDecision(h);
@@ -325,18 +139,28 @@ test("a result for another request id is not dispatched", async () => {
   expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
 });
 
-for (const change of ["holder", "navigation"] as const)
-  test(`a decision that arrives after the ${change === "holder" ? "holder changed" : "tab navigated by itself"} is not dispatched`, async () => {
-    const h = await harness();
-    const first = await firstDecision(h);
-    if (change === "holder") Reflect.set(h.bridge, "lastKnownBrowserHolderGeneration", 2);
-    else h.tabs.patch(tabID, { url: `https://${host}/somewhere/else` });
-    await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") });
-    const result = await h.settle();
-    expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
-    expect(result.payload["outcome"]).toBe("unknown");
-    expect(gates(h).map(frame => frame.payload)).toEqual([{ ...epoch, gate: change === "holder" ? "authority_lost" : "page_binding_failed" }]);
-  });
+test("a decision that arrives after the holder changed is not dispatched", async () => {
+  const h = await harness();
+  const first = await firstDecision(h);
+  Reflect.set(h.bridge, "lastKnownBrowserHolderGeneration", 2);
+  await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") });
+  const result = await h.settle();
+  expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
+  expect(result.payload["outcome"]).toBe("unknown");
+  expect(gates(h).map(frame => frame.payload)).toEqual([{ ...epoch, gate: "authority_lost" }]);
+});
+
+test("a decision about a document the tab left by itself is not applied, and the new document is observed", async () => {
+  const h = await harness();
+  const first = await firstDecision(h);
+  h.tabs.patch(tabID, { url: `https://${host}/somewhere/else` });
+  await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") });
+  const second = await h.decision(2);
+  expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
+  expect(gates(h)).toHaveLength(0);
+  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
 
 const keptTab = (h: Harness) => {
   expect(h.tabs.removed).toHaveLength(0);
@@ -428,16 +252,19 @@ test("the encoded request stays under the frame cap for a maximum-size page and 
   expect(gates(h)).toHaveLength(0);
 }, 60_000);
 
-test("a worker restart in the middle of an attempt neither repeats an action nor keeps the drive slot", async () => {
+test("a worker restart in the middle of an attempt settles its exact epoch, repeats no action and frees the drive slot", async () => {
   const first = await harness();
   const decision = await firstDecision(first);
-  await first.answer(decision, { kind: "click", control: controlID(decision, "Download PDF") });
-  await until(() => first.pageCalls.some(call => call.op === "click"));
+  await first.answer(decision, { kind: "scroll", direction: "down" });
+  await until(() => first.pageCalls.some(call => call.op === "scroll"));
   const seed = JSON.parse(JSON.stringify(first.backend.store)) as StoreShape;
   const second = await harness({ seed });
   await Reflect.get(second.bridge, "reconcileGenericDownloads").call(second.bridge);
   await second.classify();
-  await flush();
+  const result = await second.settle();
+  await until(() => second.of("provider_outcome").length === 1);
+  expect(result.payload).toMatchObject({ ...epoch, outcome: "unknown" });
+  expect(second.frames.indexOf(result)).toBeLessThan(second.frames.indexOf(second.of("provider_outcome")[0]!));
   expect(second.pageCalls).toHaveLength(0);
   expect(second.of("provider_drive_epoch_start_request")).toHaveLength(0);
   expect(second.of("agent_decide_request_v2")).toHaveLength(0);
@@ -535,6 +362,8 @@ test("admission: an adapter download that returned HTML hands the page to the v2
   await h.decision(1);
   expect(h.job()).toMatchObject({ status: "accepted", download_initiated: false });
   expect(h.job()?.parked_with_tab).toBeUndefined();
+  // The daemon hears of the HTML only when the agent does not take the page.
+  expect(h.of("error")).toHaveLength(0);
 });
 
 test("admission: a login verdict is handled as today and the agent does not start", async () => {
