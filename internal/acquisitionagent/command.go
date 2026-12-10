@@ -80,6 +80,7 @@ func (c *Command) Decide(ctx context.Context, o ObservationV2) (DecisionV2, erro
 	if err := ctx.Err(); err != nil {
 		return DecisionV2{}, err
 	}
+	o = BoundObservation(o)
 	p := NewPrompt(o)
 	input, err := json.Marshal(commandRequest{Instructions: p.InstructionsWithAnswer(), Observation: o, Actions: p.Actions})
 	if err != nil {

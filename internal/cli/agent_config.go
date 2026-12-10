@@ -47,6 +47,23 @@ type agentConfigResult struct {
 	RestartRequired     *bool  `json:"restart_required,omitempty"`
 }
 
+// agentDisclosure states what one decision sends to recipient and what never
+// leaves the machine. It is printed before any agent key is read.
+func agentDisclosure(recipient string) string {
+	return "Each decision sends the work's DOI and title, the page's host, path and title, up to 120 lines of visible page text, " +
+		"control labels with link host and path, and the attempt's action history to " + recipient + ". " +
+		"Query strings, fragments, cookies, typed values, password and card fields, and PDF bytes are never sent."
+}
+
+// agentKeyRecipient names who receives observations once the agent key is
+// bound: binding keeps an openai backend and otherwise selects TypeSafe.
+func agentKeyRecipient(cfg config.Config) string {
+	if cfg.Agent != nil && cfg.Agent.Backend == config.AgentBackendOpenAI {
+		return "the endpoint at " + agentSummary(cfg.Agent).EndpointHost
+	}
+	return "TypeSafe"
+}
+
 // agentSetFlags are the non-secret settings of `config agent set`.
 type agentSetFlags struct {
 	backend, model, baseURL string
@@ -64,7 +81,7 @@ func newAgentConfigCommand(opt *options) *cobra.Command {
 func newAgentConfigCommandWithDependencies(opt *options, deps agentConfigDependencies) *cobra.Command {
 	command := &cobra.Command{Use: "agent", Short: "Configure optional article-agent decisions", Annotations: map[string]string{"mcp:hidden": "true"}}
 	var flags agentSetFlags
-	set := &cobra.Command{Use: "set", Short: "Choose the article-agent backend; a key is saved in the OS credential store", Args: credentialArgs(0, 0), Long: "Enable article decisions for this configuration profile. --backend typesafe (the default for a profile without one) sends the observation (article DOI, title, visible page text and control descriptions) to TypeSafe; openai sends it to the OpenAI-compatible endpoint at --base-url with --model; command runs the absolute program named by --command (repeat it for each argument) once for each decision, with no key. A key is stored as a shared-service typed credential with an explicit reference. Input is hidden; use --key-stdin for a secret-manager pipe. An openai endpoint on a loopback host may take an empty key. Without --backend the profile's current backend is kept, with its settings unless a flag replaces them. The running daemon keeps the old setting until it is stopped: run 'papio daemon stop' after changing it, and the next papio command starts the daemon with it.", RunE: func(cmd *cobra.Command, _ []string) error {
+	set := &cobra.Command{Use: "set", Short: "Choose the article-agent backend; a key is saved in the OS credential store", Args: credentialArgs(0, 0), Long: "Enable article decisions for this configuration profile. --backend typesafe (the default for a profile without one) sends each decision's observation (the work's DOI and title, the page's host, path and title, up to 120 lines of visible page text, control labels with link host and path, and the action history; never query strings, fragments, cookies, typed values, password or card fields, or PDF bytes) to TypeSafe; openai sends it to the OpenAI-compatible endpoint at --base-url with --model; command runs the absolute program named by --command (repeat it for each argument) once for each decision, with no key. A key is stored as a shared-service typed credential with an explicit reference. Input is hidden; use --key-stdin for a secret-manager pipe. An openai endpoint on a loopback host may take an empty key. Without --backend the profile's current backend is kept, with its settings unless a flag replaces them. The running daemon keeps the old setting until it is stopped: run 'papio daemon stop' after changing it, and the next papio command starts the daemon with it.", RunE: func(cmd *cobra.Command, _ []string) error {
 		result, prose, err := setAgent(cmd, opt, deps, flags)
 		if err != nil {
 			return err
@@ -180,13 +197,9 @@ func setAgent(cmd *cobra.Command, opt *options, deps credentialConfigDependencie
 	keyed := false
 	switch agent.Backend {
 	case config.AgentBackendCommand:
-		_, _ = fmt.Fprintln(opt.errOut, "The command backend runs its program once for each decision and writes the article DOI, title, visible page text and control descriptions to its standard input.")
+		_, _ = fmt.Fprintln(opt.errOut, agentDisclosure("the command's standard input"))
 	default:
-		recipient := "TypeSafe"
-		if agent.Backend == config.AgentBackendOpenAI {
-			recipient = "the endpoint at " + result.EndpointHost
-		}
-		_, _ = fmt.Fprintf(opt.errOut, "Enabling this backend sends the article DOI, title, visible page text and control descriptions to %s.\n", recipient)
+		_, _ = fmt.Fprintln(opt.errOut, agentDisclosure(agentKeyRecipient(config.Config{Agent: &agent})))
 		value, err := readAgentKey(cmd, opt, deps, flags.stdin)
 		if err != nil {
 			return agentConfigResult{}, "", err

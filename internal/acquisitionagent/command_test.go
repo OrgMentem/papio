@@ -200,8 +200,8 @@ func TestCommandAnswersWithoutReadingLargeRequest(t *testing.T) {
 	for i := range MaxControlsV2 {
 		o.Controls = append(o.Controls, ControlV2{ID: "b" + strconv.Itoa(i), Role: "button", Label: strings.Repeat("界", 240)})
 	}
-	backend := shellCommand(t, 10*time.Second, `exec 0<&-; echo '{"action":"click:b119"}'`)
-	if d, err := backend.Decide(context.Background(), o); err != nil || d.Action.Control != "b119" {
+	backend := shellCommand(t, 10*time.Second, `exec 0<&-; echo '{"action":"click:b0"}'`)
+	if d, err := backend.Decide(context.Background(), o); err != nil || d.Action.Control != "b0" {
 		t.Fatalf("decision=%+v err=%v", d, err)
 	}
 }
@@ -224,5 +224,28 @@ func TestCommandConstructor(t *testing.T) {
 	var zero Command
 	if _, err := zero.Decide(context.Background(), observationV2()); err == nil {
 		t.Fatal("unconfigured command accepted")
+	}
+}
+
+// The command receives the bounded observation and only the actions of the
+// controls it receives.
+func TestCommandReceivesABoundedObservation(t *testing.T) {
+	stdin := filepath.Join(t.TempDir(), "stdin.json")
+	o := maxObservation()
+	backend := shellCommand(t, 10*time.Second, `cat > "$1"; echo '{"action":"wait"}'`, stdin)
+	if _, err := backend.Decide(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(stdin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request commandRequest
+	if err := json.Unmarshal(raw, &request); err != nil {
+		t.Fatal(err)
+	}
+	bounded := BoundObservation(o)
+	if !reflect.DeepEqual(request.Observation, bounded) || !reflect.DeepEqual(request.Actions, NewPrompt(bounded).Actions) || encodedSize(request.Observation) > MaxObservationBytes {
+		t.Fatalf("command received %d bytes of observation", encodedSize(request.Observation))
 	}
 }

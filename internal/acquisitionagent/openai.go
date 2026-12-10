@@ -124,6 +124,7 @@ func (b *OpenAI) Decide(ctx context.Context, o ObservationV2) (DecisionV2, error
 	if err := ctx.Err(); err != nil {
 		return DecisionV2{}, err
 	}
+	o = BoundObservation(o)
 	p := NewPrompt(o)
 	user, err := json.Marshal(openAIRequest{Observation: o, Actions: p.Actions})
 	if err != nil {
