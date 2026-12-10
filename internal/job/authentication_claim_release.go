@@ -59,7 +59,26 @@ const (
 	// keepBinding leaves the binding and tab hint as they are. The reservation
 	// deadline uses it: a lapsed reservation's surface may still be live.
 	keepBinding
+	// awaitSurfaceReconcile keeps the binding and gives the expired row a
+	// deadline, FencedSurfaceReconcileBound from now. The holder fence uses it:
+	// a holder session that was fenced or lost reported nothing, so its
+	// sign-in tab may still be open, and replacing the entry at once can put a
+	// second sign-in tab on the institution. Until the current holder
+	// reconciles its surfaces (SettleFencedEntrySurfaces), the tab's own
+	// owner_closed arrives, or the deadline passes, Reserve refuses every
+	// replacement.
+	awaitSurfaceReconcile
 )
+
+// FencedSurfaceReconcileBound bounds how long a holder-fenced entry waits for
+// the current holder to reconcile its surfaces before it is free anyway, so a
+// browser that never reconnects cannot hold the institution. The extension
+// runs exactly one reconcile pass per handshake, right after hello_ack, so a
+// browser that is connected answers within one poll; the bound is the same
+// window AuthenticationEntryBindDeadline gives a grant -> open -> bind round
+// trip, which a reconnect handshake fits with two orders of magnitude to
+// spare.
+const FencedSurfaceReconcileBound = AuthenticationEntryBindDeadline
 
 // releaseEntryLeasesTx ends every live (reserved or human) entry occupancy the
 // predicate selects, and writes one AuthenticationClaimReleasedEvent naming
@@ -102,12 +121,19 @@ func releaseEntryLeasesTx(ctx context.Context, q dbtx, predicate string, args []
 			   SET state='expired', lease_until=NULL, entitled_at=NULL,
 			       owner_binding_id=NULL, owner_tab_hint=NULL, updated_at=?
 			 WHERE authentication_claim_id=? AND lease_id=? AND state=?`
-		if retention == keepBinding || inFlight {
+		updateArgs := []any{nowText, l.AuthenticationClaimID, l.LeaseID, string(l.State)}
+		switch {
+		case retention == awaitSurfaceReconcile && l.OwnerBindingID != "":
+			update = `UPDATE authentication_entry_leases
+			   SET state='expired', lease_until=?, entitled_at=NULL, updated_at=?
+			 WHERE authentication_claim_id=? AND lease_id=? AND state=?`
+			updateArgs = append([]any{store.FormatTime(time.Now().UTC().Add(FencedSurfaceReconcileBound))}, updateArgs...)
+		case retention == keepBinding || inFlight:
 			update = `UPDATE authentication_entry_leases
 			   SET state='expired', lease_until=NULL, entitled_at=NULL, updated_at=?
 			 WHERE authentication_claim_id=? AND lease_id=? AND state=?`
 		}
-		res, err := q.ExecContext(ctx, update, nowText, l.AuthenticationClaimID, l.LeaseID, string(l.State))
+		res, err := q.ExecContext(ctx, update, updateArgs...)
 		if err != nil {
 			return released, err
 		}
@@ -183,16 +209,92 @@ func insertClaimEventTx(ctx context.Context, q dbtx, jobID, kind string, detail 
 // A binding that still holds an unresolved institutional effect keeps the
 // entry occupied until the effect settles (clearBindingUnlessEffect).
 func releaseEntryLeasesForBindingsTx(ctx context.Context, q dbtx, bindings []string, reason, nowText string) error {
+	return releaseEntryLeasesForBindingsWithTx(ctx, q, bindings, clearBindingUnlessEffect, reason, nowText)
+}
+
+// releaseEntryLeasesForFencedBindingsTx is the holder fence's release: the
+// fenced session reported nothing about its surfaces, so each entry waits for
+// the current holder's reconcile (awaitSurfaceReconcile).
+func releaseEntryLeasesForFencedBindingsTx(ctx context.Context, q dbtx, bindings []string, nowText string) error {
+	return releaseEntryLeasesForBindingsWithTx(ctx, q, bindings, awaitSurfaceReconcile, ClaimReleaseHolderFenced, nowText)
+}
+
+func releaseEntryLeasesForBindingsWithTx(ctx context.Context, q dbtx, bindings []string, retention entryBindingRetention, reason, nowText string) error {
 	for _, binding := range bindings {
 		if strings.TrimSpace(binding) == "" {
 			continue
 		}
 		if _, err := releaseEntryLeasesTx(ctx, q, `owner_binding_id=?`, []any{binding},
-			clearBindingUnlessEffect, reason, nowText); err != nil {
+			retention, reason, nowText); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// fencedSurfacePendingPredicate selects an expired entry still waiting for its
+// holder-fenced surface to be reconciled (awaitSurfaceReconcile).
+const fencedSurfacePendingPredicate = `state='expired' AND lease_until IS NOT NULL
+	AND owner_binding_id IS NOT NULL AND owner_binding_id<>''`
+
+// SettleFencedEntrySurfaces applies the current holder's reconcile to entries
+// a holder fence left waiting on their surface. reported is every binding the
+// request listed. A listed binding is a tab that is still open: its entry
+// stays held, for at most StrandedBoundEntryGrace, until its owner_closed
+// arrives. An unlisted binding is a surface the browser no longer has, so its
+// entry is freed at once - but only when omittedAreGone, that is when the
+// request is the browser's complete list, because the extension pages a long
+// list and a binding missing from one page may be on the next. It returns how
+// many entries it freed.
+func (js *Store) SettleFencedEntrySurfaces(ctx context.Context, reported []string, omittedAreGone bool, now time.Time) (int, error) {
+	tx, err := js.S.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	nowText := store.FormatTime(now)
+	held := store.FormatTime(now.Add(StrandedBoundEntryGrace))
+	for _, binding := range reported {
+		if strings.TrimSpace(binding) == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE authentication_entry_leases
+			   SET lease_until=?, updated_at=?
+			 WHERE `+fencedSurfacePendingPredicate+` AND owner_binding_id=? AND lease_until < ?`,
+			held, nowText, binding, held); err != nil {
+			return 0, err
+		}
+	}
+	freed := 0
+	if omittedAreGone {
+		query := `UPDATE authentication_entry_leases
+			   SET lease_until=NULL, owner_binding_id=NULL, owner_tab_hint=NULL, updated_at=?
+			 WHERE ` + fencedSurfacePendingPredicate
+		args := []any{nowText}
+		for _, binding := range reported {
+			query += ` AND owner_binding_id<>?`
+			args = append(args, binding)
+		}
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		freed = int(n)
+	}
+	return freed, tx.Commit()
+}
+
+// clearFencedEntrySurfaceTx frees an entry a holder fence left waiting on the
+// surface an owner_closed observation now reports gone.
+func clearFencedEntrySurfaceTx(ctx context.Context, q dbtx, bindingID, nowText string) error {
+	_, err := q.ExecContext(ctx, `UPDATE authentication_entry_leases
+		   SET lease_until=NULL, owner_binding_id=NULL, owner_tab_hint=NULL, updated_at=?
+		 WHERE `+fencedSurfacePendingPredicate+` AND owner_binding_id=?`, nowText, bindingID)
+	return err
 }
 
 // releaseAuthenticationEntryLeasesForBindingsTx is releaseEntryLeasesForBindingsTx
@@ -225,8 +327,8 @@ func (js *Store) ReleaseAuthenticationClaimsHeldByJob(ctx context.Context, jobID
 }
 
 // RetireDepartedAuthenticationEntryLeases releases every sign-in whose owner
-// job has left awaiting_human without reaching a terminal state (a requeue, a
-// retry, a review) and without an entitled landing. It returns how many it
+// job has left its handoff through an exit (requeued for rediscovery or
+// parked to retry later) without an entitled landing. It returns how many it
 // released.
 //
 // A browser sign-in serves a paper waiting on a human handoff. Once the paper
@@ -235,12 +337,19 @@ func (js *Store) ReleaseAuthenticationClaimsHeldByJob(ctx context.Context, jobID
 // RetireTerminalAuthenticationEntryLeases covers terminal owners; this covers
 // the rest. An entitled sign-in stays shared, and an unresolved institutional
 // effect keeps its entry until it settles.
+//
+// Only resolving and retry_wait are exits. Every other state a paper reaches
+// from awaiting_human can return to it with its sign-in tab still open:
+// validating (a supplied or adopted PDF that fails validation re-parks),
+// fetching, and needs_review (a rejected review re-parks). Those keep the
+// entry until validated success (terminal), an explicit handoff exit, or a
+// confirmed surface loss.
 func (js *Store) RetireDepartedAuthenticationEntryLeases(ctx context.Context, now time.Time) (int, error) {
 	return js.releaseEntryLeases(ctx, `COALESCE(entitled_at,'')=''
 		AND EXISTS (
 		  SELECT 1 FROM jobs j
 		   WHERE j.id = COALESCE(NULLIF(authentication_entry_leases.human_owner_id,''), authentication_entry_leases.owner_id)
-		     AND j.state NOT IN ('awaiting_human','cancelled','failed','imported','ready','unavailable')
+		     AND j.state IN ('resolving','retry_wait')
 		)
 		AND NOT EXISTS (
 		  SELECT 1 FROM effect_permits p
