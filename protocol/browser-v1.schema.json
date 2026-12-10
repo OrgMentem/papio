@@ -40,6 +40,9 @@
         "provider_drive_epoch_result",
         "agent_decide_request_v1",
         "agent_decide_result_v1",
+        "agent_decide_request_v2",
+        "agent_decide_result_v2",
+        "agent_gate_v2",
         "native_download_rebind_request_v1",
         "native_download_rebind_result_v1",
         "native_download_arm_request_v1",
@@ -123,6 +126,198 @@
     "payload": { "type": "object" }
   },
   "$defs": {
+    "agentDecideControlV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role", "label", "disabled"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "not": { "enum": ["WAIT", "BLOCKED", "__proto__", "constructor", "prototype"] }
+        },
+        "role": {
+          "enum": ["button", "link", "menuitem", "tab", "textbox", "combobox", "select", "checkbox", "radio", "option"]
+        },
+        "label": { "type": "string", "maxLength": 240 },
+        "disabled": { "type": "boolean" },
+        "checked": { "type": "boolean" },
+        "expanded": { "type": "boolean" },
+        "filled": { "type": "boolean", "description": "A text field holds a value; the value is never sent." },
+        "new_tab": { "type": "boolean" },
+        "pdf": { "type": "boolean" },
+        "href": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "pattern": "^[^\u0000-\u001f\u007f?#]*$",
+          "description": "Links only: host and path, no query, no fragment."
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": { "type": "string", "maxLength": 80 },
+          "description": "Required on a select control and forbidden on every other role."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "role": { "const": "select" } } },
+          "then": { "required": ["options"] },
+          "else": { "not": { "required": ["options"] } }
+        },
+        {
+          "if": { "required": ["href"] },
+          "then": { "properties": { "role": { "const": "link" } } }
+        }
+      ]
+    },
+    "agentDecideObservationV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revision", "doi", "title", "page", "text", "controls", "history", "text_sources"],
+      "properties": {
+        "revision": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "doi": { "$ref": "#/$defs/agentDecideObservation/properties/doi" },
+        "title": { "type": "string", "maxLength": 400 },
+        "page": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["host", "path", "title", "content_type", "http_status"],
+          "properties": {
+            "host": { "type": "string", "maxLength": 253, "pattern": "^[a-z0-9._:\\[\\]-]*$" },
+            "path": { "type": "string", "maxLength": 300, "pattern": "^[^\u0000-\u001f\u007f?#]*$" },
+            "title": { "type": "string", "maxLength": 300 },
+            "content_type": { "type": "string", "maxLength": 100, "pattern": "^[ -~]*$" },
+            "http_status": { "type": "integer", "minimum": 0, "maximum": 599 }
+          }
+        },
+        "text": {
+          "type": "array",
+          "maxItems": 120,
+          "items": { "type": "string", "maxLength": 240, "pattern": "^[^\u0000\n\r]*$" },
+          "description": "Visible text in document order; a heading starts with \"# \"."
+        },
+        "controls": {
+          "type": "array",
+          "maxItems": 120,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/agentDecideControlV2" },
+          "description": "Control IDs must be unique; executable Go and TypeScript validators enforce this cross-item constraint."
+        },
+        "history": {
+          "type": "array",
+          "maxItems": 12,
+          "items": { "type": "string", "maxLength": 200, "pattern": "^[^\u0000\n\r]*$" }
+        },
+        "text_sources": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "enum": ["institution", "doi", "title"] }
+        }
+      }
+    },
+    "agentDecideRequestV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request_id", "drive_attempt_id", "ordinal", "strategy", "revision", "observation"],
+      "properties": {
+        "request_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "drive_attempt_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "ordinal": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "strategy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\u0000\r\n]+$" },
+        "revision": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\u0000\r\n]+$" },
+        "observation": { "$ref": "#/$defs/agentDecideObservationV2" }
+      }
+    },
+    "agentActionV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["click", "type", "select", "open", "goto", "save_pdf", "scroll", "wait", "back", "done", "blocked"] },
+        "control": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "not": { "enum": ["WAIT", "BLOCKED", "__proto__", "constructor", "prototype"] }
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Resolved by the daemon from the job and its institution profile; never truncated."
+        },
+        "submit": { "type": "boolean" },
+        "option": { "type": "integer", "minimum": 0, "maximum": 19 },
+        "url": {
+          "type": "string",
+          "maxLength": 2000,
+          "pattern": "^https://((?:[A-Za-z0-9._~!$&'()*+,;=%-]+|\\[[0-9A-Fa-f:.]+\\]))(?::[0-9]{0,5})?(?:[/?#][!-~]*)?$",
+          "description": "https, no userinfo, printable ASCII, at most 2000 bytes."
+        },
+        "direction": { "enum": ["down", "up"] },
+        "blocker": { "enum": ["no_access", "sign_in", "challenge", "payment", "terms", "not_found", "other"] }
+      },
+      "allOf": [
+        { "if": { "properties": { "kind": { "const": "click" } } }, "then": { "required": ["control"], "propertyNames": { "enum": ["kind", "control"] } } },
+        { "if": { "properties": { "kind": { "const": "type" } } }, "then": { "required": ["control", "text"], "propertyNames": { "enum": ["kind", "control", "text", "submit"] } } },
+        { "if": { "properties": { "kind": { "const": "select" } } }, "then": { "required": ["control", "option"], "propertyNames": { "enum": ["kind", "control", "option"] } } },
+        { "if": { "properties": { "kind": { "const": "open" } } }, "then": { "required": ["control"], "propertyNames": { "enum": ["kind", "control"] } } },
+        { "if": { "properties": { "kind": { "const": "goto" } } }, "then": { "required": ["url"], "propertyNames": { "enum": ["kind", "url"] } } },
+        { "if": { "properties": { "kind": { "const": "save_pdf" } } }, "then": { "propertyNames": { "enum": ["kind", "control"] } } },
+        { "if": { "properties": { "kind": { "const": "scroll" } } }, "then": { "required": ["direction"], "propertyNames": { "enum": ["kind", "direction"] } } },
+        { "if": { "properties": { "kind": { "enum": ["wait", "back", "done"] } } }, "then": { "propertyNames": { "enum": ["kind"] } } },
+        { "if": { "properties": { "kind": { "const": "blocked" } } }, "then": { "required": ["blocker"], "propertyNames": { "enum": ["kind", "blocker"] } } }
+      ]
+    },
+    "agentDecideResultV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request_id", "observation_revision", "outcome"],
+      "properties": {
+        "request_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "observation_revision": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "outcome": { "enum": ["decision", "unavailable", "stale", "exhausted"] },
+        "detail": { "$ref": "#/$defs/agentDecideResultV1/properties/detail" },
+        "action": { "$ref": "#/$defs/agentActionV2" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "outcome": { "const": "decision" } } },
+          "then": { "required": ["action"] },
+          "else": { "not": { "required": ["action"] } }
+        }
+      ]
+    },
+    "agentGateV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["drive_attempt_id", "ordinal", "strategy", "revision", "gate"],
+      "properties": {
+        "drive_attempt_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "ordinal": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "strategy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\u0000\r\n]+$" },
+        "revision": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\u0000\r\n]+$" },
+        "gate": {
+          "enum": [
+            "credentials_required", "challenge_required", "consent_required", "payment_required",
+            "human_action_required", "permission_missing", "budget_exhausted", "backend_unavailable",
+            "model_blocked", "navigation_failed", "download_timeout", "save_failed", "authority_lost",
+            "page_binding_failed"
+          ]
+        },
+        "blocker": { "enum": ["no_access", "sign_in", "challenge", "payment", "terms", "not_found", "other"] },
+        "request_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "gate": { "const": "model_blocked" } } },
+          "then": { "required": ["blocker", "request_id"] },
+          "else": { "not": { "anyOf": [{ "required": ["blocker"] }, { "required": ["request_id"] }] } }
+        }
+      ]
+    },
     "agentDecideControl": {
       "type": "object",
       "additionalProperties": false,
@@ -2169,6 +2364,9 @@
               "provider_drive_epoch_result",
               "agent_decide_request_v1",
               "agent_decide_result_v1",
+              "agent_decide_request_v2",
+              "agent_decide_result_v2",
+              "agent_gate_v2",
               "terms_effect_start_request",
               "terms_effect_start_result",
               "terms_effect_result_request",
@@ -3255,6 +3453,18 @@
           }
         }
       }
+    },
+    {
+      "if": { "properties": { "type": { "const": "agent_decide_request_v2" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/agentDecideRequestV2" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "agent_decide_result_v2" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/agentDecideResultV2" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "agent_gate_v2" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/agentGateV2" } } }
     },
     {
       "if": {

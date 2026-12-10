@@ -937,12 +937,17 @@ const (
 	MsgProviderDriveEpochResult        = "provider_drive_epoch_result"
 	MsgAgentDecideRequestV1            = "agent_decide_request_v1"
 	MsgAgentDecideResultV1             = "agent_decide_result_v1"
-	MsgNativeDownloadRebindRequestV1   = "native_download_rebind_request_v1"
-	MsgNativeDownloadRebindResultV1    = "native_download_rebind_result_v1"
-	MsgNativeDownloadArmRequestV1      = "native_download_arm_request_v1"
-	MsgNativeDownloadArmResultV1       = "native_download_arm_result_v1"
-	MsgNativeDownloadImportRequestV1   = "native_download_import_request_v1"
-	MsgNativeDownloadImportResultV1    = "native_download_import_result_v1"
+	// agent_actions_v2 (spec agent-actions-v2 section 3): the observation
+	// carries page text and form fields, and the answer is an action.
+	MsgAgentDecideRequestV2          = "agent_decide_request_v2"
+	MsgAgentDecideResultV2           = "agent_decide_result_v2"
+	MsgAgentGateV2                   = "agent_gate_v2"
+	MsgNativeDownloadRebindRequestV1 = "native_download_rebind_request_v1"
+	MsgNativeDownloadRebindResultV1  = "native_download_rebind_result_v1"
+	MsgNativeDownloadArmRequestV1    = "native_download_arm_request_v1"
+	MsgNativeDownloadArmResultV1     = "native_download_arm_result_v1"
+	MsgNativeDownloadImportRequestV1 = "native_download_import_request_v1"
+	MsgNativeDownloadImportResultV1  = "native_download_import_result_v1"
 	// institutional_materialization_v1 is the dark, strict Phase 1
 	// materialization protocol. Its handlers are feature-disabled until a
 	// later phase enables durable claims and browser effects.
@@ -1260,6 +1265,26 @@ type SurfaceCloseResponsePayload struct {
 // any daemon advertised it; this is the first daemon that does.
 const InstitutionalAuthenticationClaimFeature = "institutional_authentication_claim_v1"
 
+// AgentActionsV2Feature negotiates agent_decide_request_v2,
+// agent_decide_result_v2 and agent_gate_v2. The extension advertises it in
+// hello; the daemon returns it in hello_ack only to a peer that advertised it,
+// takes the wide ack, and has a live decision backend.
+const AgentActionsV2Feature = "agent_actions_v2"
+
+// AgentGateModelBlocked is the one gate that carries a blocker and the
+// request that returned it.
+const AgentGateModelBlocked = "model_blocked"
+
+var agentGates = []string{
+	"credentials_required", "challenge_required", "consent_required", "payment_required",
+	"human_action_required", "permission_missing", "budget_exhausted", "backend_unavailable",
+	AgentGateModelBlocked, "navigation_failed", "download_timeout", "save_failed", "authority_lost",
+	"page_binding_failed",
+}
+
+// IsAgentGate reports whether gate is a name an agent_gate_v2 may carry.
+func IsAgentGate(gate string) bool { return slices.Contains(agentGates, gate) }
+
 // AuthenticationClaimRequestPayload precedes any requires_auth tab. The
 // daemon resolves institution_profile_id/revision -> authentication_claim_id
 // from candidate_id itself (Decision 2: never accepted from the wire).
@@ -1334,6 +1359,7 @@ var jobScoped = map[string]bool{
 	MsgProviderDriveEpochStartRequest: true, MsgProviderDriveEpochStartResult: true,
 	MsgProviderDriveEpochResultRequest: true, MsgProviderDriveEpochResult: true,
 	MsgAgentDecideRequestV1: true, MsgAgentDecideResultV1: true,
+	MsgAgentDecideRequestV2: true, MsgAgentDecideResultV2: true, MsgAgentGateV2: true,
 	MsgNativeDownloadRebindRequestV1: true, MsgNativeDownloadRebindResultV1: true,
 	MsgNativeDownloadArmRequestV1: true, MsgNativeDownloadArmResultV1: true,
 	MsgNativeDownloadImportRequestV1: true, MsgNativeDownloadImportResultV1: true,
@@ -1864,6 +1890,56 @@ type AgentDecideResultV1Payload struct {
 	Detail              string `json:"detail,omitempty"`
 }
 
+// AgentDecideRequestV2Payload asks the daemon to choose the next action from a
+// v2 observation within an existing drive epoch. Sent only when both peers
+// hold agent_actions_v2.
+type AgentDecideRequestV2Payload struct {
+	RequestID      string                         `json:"request_id"`
+	DriveAttemptID string                         `json:"drive_attempt_id"`
+	Ordinal        int64                          `json:"ordinal"`
+	Strategy       string                         `json:"strategy"`
+	Revision       string                         `json:"revision"`
+	Observation    acquisitionagent.ObservationV2 `json:"observation"`
+}
+
+// AgentActionV2 is the action on the wire. Text and URL are values the
+// daemon resolved from the backend's sources (or, for goto, the model's own
+// https address); a source name never reaches the browser.
+type AgentActionV2 struct {
+	Kind      string `json:"kind"`
+	Control   string `json:"control,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Submit    bool   `json:"submit,omitempty"`
+	Option    *int   `json:"option,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Direction string `json:"direction,omitempty"`
+	Blocker   string `json:"blocker,omitempty"`
+}
+
+// AgentDecideResultV2Payload correlates a v2 decision with the observation it
+// describes. Action is present exactly when Outcome is "decision"; the
+// extension still rechecks the live element before dispatch. Detail is
+// constant application text, never model/provider output or a URL.
+type AgentDecideResultV2Payload struct {
+	RequestID           string         `json:"request_id"`
+	ObservationRevision string         `json:"observation_revision"`
+	Outcome             string         `json:"outcome"`
+	Detail              string         `json:"detail,omitempty"`
+	Action              *AgentActionV2 `json:"action,omitempty"`
+}
+
+// AgentGateV2Payload is a job-scoped diagnostic notice, never answered: an
+// agent gate refused the attempt it names. Blocker and RequestID are present
+// exactly when Gate is model_blocked.
+type AgentGateV2Payload struct {
+	DriveAttemptID string `json:"drive_attempt_id"`
+	Ordinal        int64  `json:"ordinal"`
+	Strategy       string `json:"strategy"`
+	Revision       string `json:"revision"`
+	Gate           string `json:"gate"`
+	Blocker        string `json:"blocker,omitempty"`
+	RequestID      string `json:"request_id,omitempty"`
+}
 type ProviderDriveEpochStartRequestPayload struct {
 	RequestID      string `json:"request_id,omitempty"`
 	DriveAttemptID string `json:"drive_attempt_id"`
@@ -2702,7 +2778,8 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 	if err != nil {
 		return nil, err
 	}
-	if env.Type == MsgAgentDecideRequestV1 || env.Type == MsgAgentDecideResultV1 {
+	switch env.Type {
+	case MsgAgentDecideRequestV1, MsgAgentDecideResultV1, MsgAgentDecideRequestV2, MsgAgentDecideResultV2, MsgAgentGateV2:
 		if _, err := agentDecideObjectFields(data, "browser message",
 			[]string{"protocol", "type", "msg_id", "job_id", "seq", "payload"}); err != nil {
 			return nil, err
@@ -3172,6 +3249,27 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 				err = fmt.Errorf("agent_decide_result_v1.choice is forbidden unless outcome is decision")
 			}
 		}
+		if err == nil {
+			err = p.Validate()
+		}
+		msg.Payload = p
+	case MsgAgentDecideRequestV2:
+		p := &AgentDecideRequestV2Payload{}
+		err = decodeAgentDecideRequestV2(env.Payload, p)
+		if err == nil {
+			err = p.Validate()
+		}
+		msg.Payload = p
+	case MsgAgentDecideResultV2:
+		p := &AgentDecideResultV2Payload{}
+		err = decodeAgentDecideResultV2(env.Payload, p)
+		if err == nil {
+			err = p.Validate()
+		}
+		msg.Payload = p
+	case MsgAgentGateV2:
+		p := &AgentGateV2Payload{}
+		err = decodeAgentGateV2(env.Payload, p)
 		if err == nil {
 			err = p.Validate()
 		}
@@ -5224,6 +5322,252 @@ func (p *AgentDecideResultV1Payload) Validate() error {
 		return fmt.Errorf("agent_decide_result_v1.detail must be application text of at most 500 characters without URLs")
 	}
 	return nil
+}
+
+// agentStrings checks that raw is an array whose every item is a JSON string.
+// A struct decoder would turn a null item into "".
+func agentStrings(raw json.RawMessage, what string) error {
+	var items []json.RawMessage
+	if err := strictDecode(raw, &items); err != nil {
+		return fmt.Errorf("%s must be an array of strings", what)
+	}
+	for _, item := range items {
+		if len(item) == 0 || item[0] != '"' {
+			return fmt.Errorf("%s must be an array of strings", what)
+		}
+	}
+	return nil
+}
+
+// decodeAgentDecideRequestV2 enforces wire shape only: exact keys at every
+// level and no nulls. Observation semantics live in
+// acquisitionagent.ObservationV2.Validate, shared with daemon callers.
+func decodeAgentDecideRequestV2(data []byte, p *AgentDecideRequestV2Payload) error {
+	const what = MsgAgentDecideRequestV2
+	fields, err := agentDecideObjectFields(data, what,
+		[]string{"request_id", "drive_attempt_id", "ordinal", "strategy", "revision", "observation"})
+	if err != nil {
+		return err
+	}
+	observation, err := agentDecideObjectFields(fields["observation"], what+".observation",
+		[]string{"revision", "doi", "title", "page", "text", "controls", "history", "text_sources"})
+	if err != nil {
+		return err
+	}
+	if _, err := agentDecideObjectFields(observation["page"], what+".observation.page",
+		[]string{"host", "path", "title", "content_type", "http_status"}); err != nil {
+		return err
+	}
+	for _, key := range []string{"text", "history", "text_sources"} {
+		if err := agentStrings(observation[key], what+".observation."+key); err != nil {
+			return err
+		}
+	}
+	var controls []json.RawMessage
+	if err := strictDecode(observation["controls"], &controls); err != nil {
+		return fmt.Errorf("%s.observation.controls must be an array", what)
+	}
+	for _, control := range controls {
+		fields, err := agentDecideObjectFields(control, what+".observation.controls",
+			[]string{"id", "role", "label", "disabled"}, "checked", "expanded", "filled", "new_tab", "pdf", "href", "options")
+		if err != nil {
+			return err
+		}
+		if raw, ok := fields["options"]; ok {
+			if err := agentStrings(raw, what+".observation.controls.options"); err != nil {
+				return err
+			}
+		}
+		// Href is a plain string, so a present empty href would vanish in
+		// decoding; the extension and the schema reject it.
+		if raw, ok := fields["href"]; ok && string(raw) == `""` {
+			return fmt.Errorf("%s.observation.controls.href must not be empty", what)
+		}
+	}
+	return strictDecode(data, p)
+}
+
+// Validate checks the request correlation, drive tuple, and shared observation.
+func (p *AgentDecideRequestV2Payload) Validate() error {
+	if err := validateCorrelationID(MsgAgentDecideRequestV2+".request_id", p.RequestID); err != nil {
+		return err
+	}
+	if err := validateDriveEpochTuple(p.DriveAttemptID, p.Ordinal, p.Strategy, p.Revision, MsgAgentDecideRequestV2); err != nil {
+		return err
+	}
+	o := p.Observation
+	if o.Text == nil || o.Controls == nil || o.History == nil || o.TextSources == nil {
+		return fmt.Errorf("%s.observation text, controls, history and text_sources must be arrays", MsgAgentDecideRequestV2)
+	}
+	return o.Validate()
+}
+
+// agentActionWireFields lists, for each action kind, its required and
+// optional wire fields besides kind. The decoder checks the raw keys and
+// Validate checks the typed struct against the same table.
+var agentActionWireFields = map[string]struct{ required, optional []string }{
+	acquisitionagent.ActionClick:   {[]string{"control"}, nil},
+	acquisitionagent.ActionType:    {[]string{"control", "text"}, []string{"submit"}},
+	acquisitionagent.ActionSelect:  {[]string{"control", "option"}, nil},
+	acquisitionagent.ActionOpen:    {[]string{"control"}, nil},
+	acquisitionagent.ActionGoto:    {[]string{"url"}, nil},
+	acquisitionagent.ActionSavePDF: {nil, []string{"control"}},
+	acquisitionagent.ActionScroll:  {[]string{"direction"}, nil},
+	acquisitionagent.ActionWait:    {nil, nil},
+	acquisitionagent.ActionBack:    {nil, nil},
+	acquisitionagent.ActionDone:    {nil, nil},
+	acquisitionagent.ActionBlocked: {[]string{"blocker"}, nil},
+}
+
+func decodeAgentDecideResultV2(data []byte, p *AgentDecideResultV2Payload) error {
+	const what = MsgAgentDecideResultV2
+	fields, err := agentDecideObjectFields(data, what,
+		[]string{"request_id", "observation_revision", "outcome"}, "detail", "action")
+	if err != nil {
+		return err
+	}
+	var outcome string
+	if err := json.Unmarshal(fields["outcome"], &outcome); err != nil {
+		return fmt.Errorf("%s.outcome must be a string", what)
+	}
+	raw, present := fields["action"]
+	if present != (outcome == "decision") {
+		return fmt.Errorf("%s.action is required when outcome is decision and forbidden otherwise", what)
+	}
+	if present {
+		action, err := agentDecideObjectFields(raw, what+".action", []string{"kind"},
+			"control", "text", "submit", "option", "url", "direction", "blocker")
+		if err != nil {
+			return err
+		}
+		var kind string
+		if err := json.Unmarshal(action["kind"], &kind); err != nil {
+			return fmt.Errorf("%s.action.kind must be a string", what)
+		}
+		spec, ok := agentActionWireFields[kind]
+		if !ok {
+			return fmt.Errorf("%s.action.kind is unknown", what)
+		}
+		if _, err := agentDecideObjectFields(raw, what+".action."+kind,
+			append([]string{"kind"}, spec.required...), spec.optional...); err != nil {
+			return err
+		}
+	}
+	return strictDecode(data, p)
+}
+
+// Validate checks the action's shape for its kind. References (the control,
+// the option index) bind to the request's observation, which the daemon
+// checked before building the frame and the extension rechecks live.
+func (a *AgentActionV2) Validate() error {
+	const what = MsgAgentDecideResultV2 + ".action"
+	spec, ok := agentActionWireFields[a.Kind]
+	if !ok {
+		return fmt.Errorf("%s.kind is unknown", what)
+	}
+	for _, field := range [...]struct {
+		name string
+		set  bool
+	}{
+		{"control", a.Control != ""}, {"text", a.Text != ""}, {"submit", a.Submit}, {"option", a.Option != nil},
+		{"url", a.URL != ""}, {"direction", a.Direction != ""}, {"blocker", a.Blocker != ""},
+	} {
+		name, set := field.name, field.set
+		required, optional := slices.Contains(spec.required, name), slices.Contains(spec.optional, name)
+		if set && !required && !optional {
+			return fmt.Errorf("%s.%s is forbidden for kind %s", what, name, a.Kind)
+		}
+		if !set && required {
+			return fmt.Errorf("%s.%s is required for kind %s", what, name, a.Kind)
+		}
+	}
+	if a.Control != "" && !acquisitionagent.IsControlID(a.Control) {
+		return fmt.Errorf("%s.control must be an opaque control ID", what)
+	}
+	if a.Text != "" && (!utf8.ValidString(a.Text) || browserTextLen(a.Text) > acquisitionagent.MaxTypedTextRunes) {
+		return fmt.Errorf("%s.text exceeds %d characters", what, acquisitionagent.MaxTypedTextRunes)
+	}
+	if a.Option != nil && (*a.Option < 0 || *a.Option >= acquisitionagent.MaxOptions) {
+		return fmt.Errorf("%s.option out of range", what)
+	}
+	if a.URL != "" {
+		if _, ok := acquisitionagent.GotoURLHost(a.URL); !ok {
+			return fmt.Errorf("%s.url must be https without userinfo, at most %d bytes", what, acquisitionagent.MaxGotoURLBytes)
+		}
+	}
+	if a.Direction != "" && !acquisitionagent.IsDirection(a.Direction) {
+		return fmt.Errorf("%s.direction must be down or up", what)
+	}
+	if a.Blocker != "" && !acquisitionagent.IsBlocker(a.Blocker) {
+		return fmt.Errorf("%s.blocker is unknown", what)
+	}
+	return nil
+}
+
+// Validate checks result syntax; the action's references were bound to the
+// request's observation by the daemon before the frame was built.
+func (p *AgentDecideResultV2Payload) Validate() error {
+	const what = MsgAgentDecideResultV2
+	if err := validateCorrelationID(what+".request_id", p.RequestID); err != nil {
+		return err
+	}
+	if !sha256RE.MatchString(p.ObservationRevision) {
+		return fmt.Errorf("%s.observation_revision must be 64 lowercase hex characters", what)
+	}
+	if err := enumRequired(what+".outcome", p.Outcome, "decision", "unavailable", "stale", "exhausted"); err != nil {
+		return err
+	}
+	if (p.Action != nil) != (p.Outcome == "decision") {
+		return fmt.Errorf("%s.action is required when outcome is decision and forbidden otherwise", what)
+	}
+	if p.Action != nil {
+		if err := p.Action.Validate(); err != nil {
+			return err
+		}
+	}
+	if browserTextLen(p.Detail) > 500 || agentDecideDetailURLRE.MatchString(p.Detail) {
+		return fmt.Errorf("%s.detail must be application text of at most 500 characters without URLs", what)
+	}
+	return nil
+}
+
+func decodeAgentGateV2(data []byte, p *AgentGateV2Payload) error {
+	fields, err := agentDecideObjectFields(data, MsgAgentGateV2,
+		[]string{"drive_attempt_id", "ordinal", "strategy", "revision", "gate"}, "blocker", "request_id")
+	if err != nil {
+		return err
+	}
+	var gate string
+	if err := json.Unmarshal(fields["gate"], &gate); err != nil {
+		return fmt.Errorf("%s.gate must be a string", MsgAgentGateV2)
+	}
+	_, blocker := fields["blocker"]
+	_, request := fields["request_id"]
+	if model := gate == AgentGateModelBlocked; blocker != model || request != model {
+		return fmt.Errorf("%s.blocker and request_id are required exactly when gate is model_blocked", MsgAgentGateV2)
+	}
+	return strictDecode(data, p)
+}
+
+// Validate checks the attempt tuple, the gate name, and that blocker and
+// request_id are present exactly for model_blocked.
+func (p *AgentGateV2Payload) Validate() error {
+	if err := validateDriveEpochTuple(p.DriveAttemptID, p.Ordinal, p.Strategy, p.Revision, MsgAgentGateV2); err != nil {
+		return err
+	}
+	if !IsAgentGate(p.Gate) {
+		return fmt.Errorf("%s.gate is unknown", MsgAgentGateV2)
+	}
+	if p.Gate != AgentGateModelBlocked {
+		if p.Blocker != "" || p.RequestID != "" {
+			return fmt.Errorf("%s.blocker and request_id are required exactly when gate is model_blocked", MsgAgentGateV2)
+		}
+		return nil
+	}
+	if !acquisitionagent.IsBlocker(p.Blocker) {
+		return fmt.Errorf("%s.blocker is unknown", MsgAgentGateV2)
+	}
+	return validateCorrelationID(MsgAgentGateV2+".request_id", p.RequestID)
 }
 
 func validateDriveEpochTuple(attempt string, ordinal int64, strategy, revision, what string) error {

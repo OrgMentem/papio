@@ -16,9 +16,31 @@ import (
 	"papio/internal/protocol"
 )
 
+// agentBackendFunc is a v1-shaped test backend: it sees the observation
+// projected back to v1, and its choice becomes click, wait, or blocked.
 type agentBackendFunc func(context.Context, acquisitionagent.Observation) (acquisitionagent.Decision, error)
 
-func (f agentBackendFunc) Decide(ctx context.Context, o acquisitionagent.Observation) (acquisitionagent.Decision, error) {
+func (f agentBackendFunc) Decide(ctx context.Context, o acquisitionagent.ObservationV2) (acquisitionagent.DecisionV2, error) {
+	v1 := acquisitionagent.Observation{Revision: o.Revision, DOI: o.DOI, Title: o.Title}
+	for _, c := range o.Controls {
+		v1.Controls = append(v1.Controls, acquisitionagent.Control{ID: c.ID, Role: c.Role, Label: c.Label, Disabled: c.Disabled})
+	}
+	d, err := f(ctx, v1)
+	action := acquisitionagent.BackendAction{Kind: acquisitionagent.ActionClick, Control: d.Choice}
+	switch d.Choice {
+	case "":
+		action = acquisitionagent.BackendAction{}
+	case "WAIT":
+		action = acquisitionagent.BackendAction{Kind: acquisitionagent.ActionWait}
+	case "BLOCKED":
+		action = acquisitionagent.BackendAction{Kind: acquisitionagent.ActionBlocked, Blocker: "other"}
+	}
+	return acquisitionagent.DecisionV2{Action: action, Model: d.Model, InputTokens: d.InputTokens, OutputTokens: d.OutputTokens}, err
+}
+
+type agentBackendV2Func func(context.Context, acquisitionagent.ObservationV2) (acquisitionagent.DecisionV2, error)
+
+func (f agentBackendV2Func) Decide(ctx context.Context, o acquisitionagent.ObservationV2) (acquisitionagent.DecisionV2, error) {
 	return f(ctx, o)
 }
 

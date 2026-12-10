@@ -1,6 +1,7 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
 
 import {
+  AGENT_ACTIONS_V2_FEATURE,
   EFFECT_PERMIT_FEATURE,
   AGENT_NAVIGATION_FEATURE,
   NATIVE_CLICK_ADOPTION_FEATURE,
@@ -19,13 +20,13 @@ const REQUEST_TIMEOUT_MS = 15_000;
  * wide: `responseType: "hello_ack"` would compile, and `handleInbound` would
  * then consume the handshake frame before `background.ts` could run its own
  * hello branch, leaving features and hello waiters permanently unset. Reply
- * frames carry a `_response`, `_result`, `_result_v1`, or `_ack` suffix.
+ * frames carry a `_response`, `_result`, `_result_v1`, `_result_v2`, or `_ack` suffix.
  * `hello_ack` is the one such frame that is never a correlated reply.
  */
 type CorrelatedReplyType = Exclude<
   Extract<
     BrowserMessageType,
-    `${string}_response` | `${string}_result` | `${string}_result_v1` | `${string}_ack`
+    `${string}_response` | `${string}_result` | `${string}_result_v1` | `${string}_result_v2` | `${string}_ack`
   >,
   "hello_ack"
 >;
@@ -79,6 +80,13 @@ const REQUEST_POLICIES = {
   agent_decide_request_v1: {
     responseType: "agent_decide_result_v1",
     feature: "agent_fallback_v1",
+    operation: "mutation",
+    transport: "single_attempt",
+    timeoutMs: 45_000,
+  },
+  agent_decide_request_v2: {
+    responseType: "agent_decide_result_v2",
+    feature: AGENT_ACTIONS_V2_FEATURE,
     operation: "mutation",
     transport: "single_attempt",
     timeoutMs: 45_000,
