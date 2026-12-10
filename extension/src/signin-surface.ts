@@ -104,6 +104,16 @@ export interface SignInSurfaceRecord {
   /** The daemon refused a park because a sign-in is in progress here, so the
    * tab is held whatever page it stands on (see reenter). */
   daemon_held?: true;
+  /** The sign-in page stands in this tab, not the surface's own (a child tab
+   * the article agent opened). The wait, its renewal and its end read it. */
+  page_tab_id?: number;
+  /** The last periodic renewal of the wall report (see noteWallRenewal). */
+  renewed_at?: number;
+  /** The gate occurrence the next renewal reports under, and the ordinal it
+   * takes: the daemon refuses an ordinal it has seen, and a worker restart
+   * forgets the grant that counted them. */
+  renewal_occurrence?: string;
+  renewal_next_ordinal?: number;
 }
 
 /** Durable home of the records: chrome.storage.session in production. */
@@ -150,7 +160,11 @@ export function parseSignInSurfaces(
       (r["explicit_open"] !== undefined && r["explicit_open"] !== true) ||
       (r["activity_at"] !== undefined && !finiteNumber(r["activity_at"])) ||
       (r["yielded"] !== undefined && r["yielded"] !== true) ||
-      (r["daemon_held"] !== undefined && r["daemon_held"] !== true)
+      (r["daemon_held"] !== undefined && r["daemon_held"] !== true) ||
+      (r["page_tab_id"] !== undefined && (typeof r["page_tab_id"] !== "number" || !Number.isInteger(r["page_tab_id"]) || r["page_tab_id"] < 0)) ||
+      (r["renewed_at"] !== undefined && !finiteNumber(r["renewed_at"])) ||
+      (r["renewal_occurrence"] !== undefined && typeof r["renewal_occurrence"] !== "string") ||
+      (r["renewal_next_ordinal"] !== undefined && (typeof r["renewal_next_ordinal"] !== "number" || !Number.isInteger(r["renewal_next_ordinal"]) || r["renewal_next_ordinal"] < 0))
     )
       continue;
     out[key] = value as SignInSurfaceRecord;
@@ -642,6 +656,28 @@ export class SignInLifecycle {
     await this.serialize((records) => {
       const record = records[jobID];
       if (record !== undefined && record.tab_id >= 0) record.yielded = true;
+    });
+  }
+
+  /** The sign-in page for this surface stands in `tabID`, a tab other than
+   * the surface's own. */
+  async notePageTab(jobID: string, tabID: number): Promise<void> {
+    await this.serialize((records) => {
+      const record = records[jobID];
+      if (record !== undefined && record.tab_id >= 0) record.page_tab_id = tabID;
+    });
+  }
+
+  /** The wall report was renewed at `at`; the next renewal for `occurrence`
+   * takes `nextOrdinal`. Durable, so the renewal cadence and its ordinals
+   * survive a worker restart. */
+  async noteWallRenewal(jobID: string, at: number, occurrence: string, nextOrdinal: number): Promise<void> {
+    await this.serialize((records) => {
+      const record = records[jobID];
+      if (record === undefined || record.tab_id < 0) return;
+      record.renewed_at = at;
+      record.renewal_occurrence = occurrence;
+      record.renewal_next_ordinal = nextOrdinal;
     });
   }
 
