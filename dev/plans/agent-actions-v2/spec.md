@@ -1,7 +1,9 @@
 # Agent actions v2: the model drives the page
 
-Status: in build, 2026-12-10. This is the implementation spec for ADR-0029's
-"Agent reach amendment (2026-11-05, decided, not yet implemented)". Evidence for
+Status: built, 2026-12-10. The implementation record is in ADR-0029
+(`dev/adr/0029-agent-acquisition-decisions.md`, "Agent reach implementation
+record"); section 11 below lists where the build differs from this text. This
+is the implementation spec for ADR-0029's "Agent reach amendment". Evidence for
 it is in `dev/live-cohort.md` ("Signed-in pass", "Comparison arm", "Spike: the
 same agent through the extension, no debugger"). `INTENT.md` governs: section 3
 is the complete list of limits, section 5 forbids new gates without a named harm.
@@ -323,3 +325,53 @@ platform that only the library resolver names.
 | 3 | claim release | `internal/job/` claim operations and their call sites in `internal/browser/bridge.go` (section 7, items 3 and 4) |
 | 4 | lane | `extension/src/background.ts` and `extension/src/signin-surface.ts` (section 7, items 1, 2 and 4) |
 | 4 | records | ADR-0029 implementation record, `dev/agents/`, changelogs |
+
+## 11. As built
+
+Each place where the build differs from the text above:
+
+- **Feature placement (3).** `agent_actions_v2` is not in the daemon's fixed
+  feature list. `helloAck` appends it after that list only for a wide-ack peer
+  that advertised it while a backend is live. The legacy 32-entry prefix is
+  unchanged.
+- **URL sources (3.2, 4).** The daemon offers `url_source` `doi` and `route`
+  only when it can resolve them (`ObservationV2.URLSources`, not on the wire).
+  A model-supplied `goto` URL on a private or loopback host is refused
+  (`private_address`).
+- **Text sources (3.1).** The extension always sends all three sources; the
+  daemon offers the backend only the ones it can resolve. A title longer than
+  512 code points is left out.
+- **Request size (4).** Every backend trims the observation to 64 KiB of JSON
+  before it sends it, so TypeSafe's 64,000-token limit holds. Order: options,
+  disabled controls, text past 40 lines, enabled controls that are not PDF
+  links, remaining text, PDF links.
+- **Ceilings (4).** `max_decisions` 1 to 500, `attempt_seconds` 30 to 600,
+  `request_seconds` 5 to 40: the extension waits at most 45 seconds for a reply
+  and ten minutes for an attempt, so longer values are refused at load.
+- **`page.http_status` (3.1)** is always 0: the worker does not know the
+  status of a document it observes.
+- **Human gates (6).** A gate that keeps the tab settles the drive epoch as
+  `cancelled`. The model's `payment`, `terms`, `not_found` and `other` settle
+  `unknown` and send `ui_changed`; `no_access` sends one `no_entitlement` per
+  drive epoch.
+- **Dialog gate.** Sign-in words alone in a dialog no longer set
+  `credentials_required`; a visible credential field or the words password,
+  passcode or credentials do. An organisation chooser is therefore a page the
+  agent drives.
+- **Addresses in text.** Visible text and labels lose the query and fragment of
+  any address and e-mail addresses (`[email]`). A typed value the page shows
+  back is sent as page text; redacting it was ruled out.
+- **Download click grace.** When no download arrives within the grace after a
+  click, the loop writes a history line and asks again.
+- **Route memory (8.2).** The route choice writes a witness row at once; it
+  counts only when the browser delivered a validated PDF in that attempt. Only
+  `no_entitlement` teaches memory. A library-first job's `wrong_work` or
+  terminal `ui_changed` also takes its one publisher fallback. A route-ending
+  outcome that arrives before the browser began the fallback attempt is
+  recorded as `browser.route_outcome_superseded` and changes nothing.
+- **Claim release (7.3).** An outcome release is fenced on the owner job, not
+  the attempt, because a provider outcome carries no binding; the route fence
+  supersedes a repeated refusal before the release runs. After a daemon restart
+  fences the holder, release waits for the browser's surface reconcile, at most
+  two minutes, because the old sign-in tab may still be open.
+- **Deferred: screenshots and click-at-point**, as section 1 states.

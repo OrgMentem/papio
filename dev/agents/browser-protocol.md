@@ -117,7 +117,12 @@ Read this reference before work in this area. Paths in code spans and commands a
 - **Adding a daemon feature flag breaks one hardcoded assertion** in
   `internal/browser/bridge_test.go`: the exact advertised list in the hello-ack test
   (`slices.Equal(payload.Features, …)`). Add the new feature to the `required` literal in
-  `NewBridge` and to that assertion, in the same order. Same class of trap as the migration
+  `NewBridge` and to that assertion, in the same order. That applies to a feature
+  every wide peer gets. A feature granted on a condition (the peer advertised it, a
+  backend is live) stays out of `required`: `helloAck` appends it after the fixed
+  list when the condition holds, as it does `agent_actions_v2`
+  (`internal/browser/agent_decision_test.go:TestAgentHelloActionsV2Negotiation`
+  pins it), so the hard-coded assertion does not change. Same class of trap as the migration
   `user_version` bumps in [Config and daemon](config-and-daemon.md), but now only one site — the second assertion
   (`TestHelloAckFeatureCapReservesMandatoryFeatures`, whose slice bound was arithmetic on the
   mandatory-feature count) is gone along with the dead caller-supplied `features` seam it
@@ -133,6 +138,24 @@ Read this reference before work in this area. Paths in code spans and commands a
   feature; reserve version-gated `hello_ack` fields (like `adapter_control`) for
   negotiation that carries a payload. Do not reintroduce a second copy of either bound
   in the bridge.
+- **Agent actions v2 is three new message types, not new fields on the v1 agent
+  messages.** `agent_decide_request_v2` (extension to daemon, observation with page
+  text, controls, history and offered text sources), `agent_decide_result_v2`
+  (one action, present exactly when the outcome is `decision`) and `agent_gate_v2`
+  (a notice with no reply; `blocker` and `request_id` exactly when the gate is
+  `model_blocked`), all job-scoped, sent only when both peers hold
+  `agent_actions_v2`. The extension advertises it on Chrome only. Shapes are
+  checked by both parsers and the schema; references (control id, option index,
+  role for the action, offered source) are checked by the daemon against the
+  correlated observation (`internal/acquisitionagent/acquisitionagent.go:ValidateDecisionV2`),
+  and the worker rechecks the live revision before dispatch. The model names a
+  `text_source` or `url_source`; the daemon replaces it with the value before it
+  builds the frame (`internal/browser/agent_decision.go:agentAnswer`), so
+  the wire `text` and `url` are daemon values, never model text, except a
+  model-supplied `goto` URL, which is refused on a private host. A gate notice
+  appends `browser.agent_gate_refused`; it needs no permit, never moves a job and
+  releases no claim. The shared corpus is
+  `testdata/protocol/agent-decide-v2-cases.json`.
 - **Never `await` a correlated request from inside an inbound-frame handler.**
   `background.ts` serializes inbound native frames through one chain
   (`enqueueInbound`/`onInbound`); a correlated reply can only arrive *through that same

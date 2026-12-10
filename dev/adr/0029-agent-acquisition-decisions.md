@@ -166,7 +166,8 @@ page script fetches (`xmlhttprequest`) is outside the capture by design: a
 blocking listener on every script request would wake the event page for each
 one, in every tab.
 
-Agent reach amendment (2026-11-05, decided, not yet implemented): the operator's
+Agent reach amendment (2026-11-05; implemented 2026-12-10, see the implementation
+record below): the operator's
 intent, recorded in the repository's root `INTENT.md`, replaces the limits above
 that kept the agent a last-resort, single-origin control picker. The live store
 on 2026-10-29 measured their cost: 202 of 607 browser-reached jobs (33%) got a
@@ -210,3 +211,228 @@ the debugging banner, and a provider's flag would land on the user's own profile
 home IP and institutional licence. The gain it offered, trusted clicks, answers
 no measured failure: the recorded failures are decisions and reach, not input.
 Add trusted input only when a measured failure class needs it.
+
+Agent reach implementation record (2026-12-10): the amendment above is built as
+"agent actions v2". The spec is `dev/plans/agent-actions-v2/spec.md`; its "As
+built" section lists each place the build differs from its text. Live result:
+see `dev/live-cohort.md`, section 'Agent actions v2: first live run'.
+
+What was built:
+
+- **Wire v2 and its capability.** Three new job-scoped messages,
+  `agent_decide_request_v2`, `agent_decide_result_v2` and `agent_gate_v2`
+  (`internal/protocol/protocol.go`, `extension/src/protocol.ts`,
+  `protocol/browser-v1.schema.json`), behind the feature `agent_actions_v2`
+  (`internal/protocol/protocol.go:AgentActionsV2Feature`). The v1 messages and
+  the 32-entry legacy `hello_ack` prefix are unchanged; an extension without the
+  capability keeps the v1 loop. The Chrome extension advertises the feature in
+  `hello`. The daemon appends it to `hello_ack` after the fixed list, and only
+  when the peer is a wide-ack peer, advertised it, and a backend is live
+  (`internal/browser/bridge.go:helloAck`).
+- **The observation.** The page functions in `extension/src/agent-page.ts`
+  produce the page's host, path (no query, no fragment), title and content
+  type; up to 120 lines of visible text, each at most 240 code points, a
+  heading marked `# `; up to 120 controls with role, label, disabled and
+  optional state (`checked`, `expanded`, `filled`, `new_tab`, `pdf`), a link's
+  host and path, and up to 20 option labels for a list; and up to 12 history
+  lines that the worker writes for the attempt's earlier steps. Cookie and
+  consent dialog buttons are controls, so the model can dismiss an overlay. A
+  password field and a card field are never listed; an address in page text
+  or a label is cut to host and path. The worker adds the work's DOI and
+  title. Limits are constants in `internal/acquisitionagent/acquisitionagent.go`
+  (`MaxControlsV2`, `MaxTextLines` and the others), checked by both parsers.
+- **The action set.** `click`, `type`, `select`, `open`, `goto`, `save_pdf`,
+  `scroll`, `wait`, `back`, `done` and `blocked` with a named blocker
+  (`no_access`, `sign_in`, `challenge`, `payment`, `terms`, `not_found`,
+  `other`). The daemon validates each answer against the observation the
+  backend saw (`internal/acquisitionagent/acquisitionagent.go:ValidateDecisionV2`)
+  and the worker rechecks the live document's revision before dispatch.
+- **Daemon-resolved sources.** For `type` the model names a text source:
+  `institution`, `doi` or `title`. The daemon puts the value in the frame
+  (`internal/browser/agent_decision.go:agentTexts`): the profile's new
+  `institution_name`, else its OpenAthens domain; the work's normalized DOI;
+  the job's title. A value longer than 512 code points is left out, never
+  truncated. For `goto` the model names `url_source` `doi`
+  (`https://doi.org/<doi>`) or `route` (the job's current handoff address), or
+  supplies an `https` URL with no userinfo. A source is offered only when the
+  daemon can resolve it (`ObservationV2.URLSources`, never on the wire). A
+  supplied URL on a private or loopback host is refused as `private_address`
+  (`internal/acquisitionagent/goto_host.go:PrivateGotoHost`).
+- **Three backends behind one interface.** `internal/acquisitionagent/acquisitionagent.go:Backend`
+  takes an `ObservationV2` and returns a `DecisionV2`; a v1 request is
+  converted and accepts only `click`, `wait` and `blocked`. `[agent] backend`
+  selects `typesafe` (one choice over the offered actions, at most 255), `openai`
+  (any OpenAI-compatible chat-completions endpoint at `base_url`) or `command`
+  (a local program that reads the request on stdin, with no shell). All three
+  build one prompt (`internal/acquisitionagent/prompt.go`) and first trim the
+  observation to 64 KiB of JSON
+  (`internal/acquisitionagent/prompt.go:BoundObservation`), so a request at
+  the wire limits (about 1.4 MB of observation) fits TypeSafe's 64,000-token
+  limit. Trimming is deterministic and from the end: options, disabled controls,
+  text past the first 40 lines, enabled controls that are not PDF links, the
+  rest of the text, PDF links. The actions offered are built from what is sent.
+- **The page-identity gate is removed for v2.** A page needs no DOI claim
+  before the agent acts, on any origin the extension has host access to; the
+  job must have a valid DOI. The PDF identity check after the download is the
+  gate for a wrong paper.
+- **One attempt spans documents.** The worker binds one document at a time: the
+  same tab after `open`, `goto`, `back` or a navigating click, or one child tab
+  that the bound tab opens, which joins the job. Control handles are retired with
+  their document. A navigation the operator makes (typed address, bookmark,
+  unrequested back or forward) ends the attempt with `authority_lost`. `goto`
+  and `open` check host access first.
+- **`save_pdf` through an offscreen document.** The page function fetches the
+  PDF with the page's credentials, checks `%PDF-`, and returns the bytes in
+  chunks of at most 1 MiB of base64 (`AGENT_PDF_MAX_BYTES` caps a file at
+  100 MiB). The worker passes them to an offscreen document
+  (`extension/src/offscreen-save.ts:offscreenSaveHandler`), which makes a blob
+  URL; the worker starts one download of it and owns that download by its
+  returned id, not by timing, referrer or content. The signed address never
+  reaches `chrome.downloads`. One save runs at a time; while it runs the job
+  takes no download by inference, so a page download at the same moment stays
+  the user's. Reason: a `data:` URL above 2 MiB fails, and an MV3 service worker
+  has no `URL.createObjectURL`. The Chrome manifest gains `offscreen`.
+- **Human gates keep the tab.** `credentials_required`, `challenge_required`,
+  `consent_required`, `payment_required` and `human_action_required` (from the
+  page), and the model's `sign_in` and `challenge` blockers, stop the attempt,
+  keep the tab for the user and settle the drive epoch as `cancelled`, so the
+  daemon offers a fresh one. v1 sent `ui_changed`, which closed the tab.
+- **Every agent gate is named.** Each stop sends `agent_gate_v2` with one of
+  fourteen gate names; the daemon appends `browser.agent_gate_refused` to the
+  job. The notice needs no held permit, never moves a job and releases no
+  claim.
+- **Configured ceilings.** `[agent] max_decisions` (1 to 500),
+  `attempt_seconds` (30 to 600) and `request_seconds` (5 to 40), defaults 60,
+  600 and 30 (`internal/config/config.go:Agent`), applied through
+  `internal/browser/agent_decision.go:SetAgentLimits`.
+- **Route order and route memory.** In delegated mode with an OpenAthens
+  domain, a publisher refusal (`no_entitlement`, which the model's
+  `blocked: no_access` sends once per drive epoch) gives the job one library
+  attempt, with no publisher direct GET. After a validated PDF that the library
+  attempt delivered, *papio* remembers the institution profile and DOI
+  registrant prefix (migration `0064_route_memory.sql`,
+  `internal/job/route_memory.go:LibraryFirst`): later jobs with that key
+  get the library route first and the publisher route once as its fallback. A
+  validated publisher acquisition for the key clears the memory. A refusal that
+  arrives after a fallback but before the browser began the new attempt is
+  recorded as `browser.route_outcome_superseded` and changes nothing.
+- **Claim release.** Every release of an institution's sign-in entry goes
+  through one function and records `browser.authentication_claim_released`
+  with its reason; `browser.authentication_claim_reserved` marks the start
+  (`internal/job/authentication_claim_release.go`). An owner's unsuccessful
+  exit (a refusal, `ui_changed`, `cancelled`, `rate_limited`, a closed tab)
+  releases the entry at once; the two-minute cold-slot wait is gone. An entry
+  whose surface still holds an institutional effect stays held until the effect
+  settles, and an entry whose holder a restart fenced waits for the browser's
+  surface reconcile, at most two minutes. Offers always carry `requires_auth`
+  (true for document-delivery retrievals), and a bind that needs no sign-in
+  skips arbitration.
+
+Decided differently from the amendment's text, and why:
+
+- **Screenshots and click-at-point are deferred**, not forbidden. The spike
+  (`dev/live-cohort.md`, "Spike: the same agent through the extension, no
+  debugger") acquired six of six works from text alone, and a point without a
+  revision-bound image names no target. A `blocked: other` on a page with few
+  controls is the record of where an image would have helped.
+- **Firefox stays on v1.** Its download adoption depends on an exact-referrer
+  reservation that cross-origin steps break. The extension advertises
+  `agent_actions_v2` only where `downloads.onDeterminingFilename` exists.
+- **Typed text is resolved by the daemon** from named sources. The model never
+  supplies a typed value. Harm prevented: a page that tells the model to type the
+  user's data into a form. Cost in papers: none measured; the spike typed only
+  the institution name.
+- **Ceiling ranges.** `request_seconds` stops at 40 and `attempt_seconds` at 600
+  because the extension waits 45 seconds for a reply and ten minutes for an
+  attempt; a longer configured value would end in the browser first.
+
+What page data leaves the machine, and to whom. This record is the decision
+for page text going to the model backend. For each decision the daemon sends
+the configured backend (TypeSafe, the `openai` endpoint at `base_url`, or the
+local `command`) the observation described above. Harm considered: a page
+carries personal or account data (a name in a header, an institution's name
+echoed in search results, a signed or personal address) to a third party, or
+page text steers the model. Protections:
+
+- the observation is bounded (120 text lines, 120 controls, 64 KiB per request);
+- addresses carry host and path only: no query strings or fragments, in the
+  page location, link targets and page text;
+- password and card fields are never listed, and no field value is sent
+  (`filled` says only that a field holds one); nothing inside a challenge frame
+  is read; PDF bytes never leave the browser;
+- page text is data in the prompt and never instruction text; the model
+  chooses only among offered actions;
+- the backend is the user's configured choice: an explicit `papio config agent
+  set` (which prints what each decision sends) or the legacy environment key.
+  A local `command` backend keeps the observation on the machine.
+
+A value *papio* typed can come back as page text (an institution's name in its
+search results); that text is sent. This is stated in `docs/privacy.md`.
+
+What the one review round changed (each slice was reviewed once, before merge):
+
+- **Daemon decisions.** Accepted and fixed: a model-supplied `goto` to a private
+  or loopback host is refused (`private_address`); `goto` sources are offered
+  only when they resolve; the 64 KiB bound keeps enabled controls before it
+  trims text past 40 lines; the `openai` request sends no `temperature`;
+  `request_seconds` is limited to 5 to 40 and `attempt_seconds` to 30 to 600,
+  inside the extension's waits. Decided, not changed:
+  - The `command` backend keeps the user's other environment variables. The
+    command is the user's own program and may need its own variables, such as
+    a model CLI's key; only *papio*'s credential variables (`PAPIO_*`) are
+    removed (`internal/acquisitionagent/command.go:childEnvironment`). This is
+    disclosed in `docs/privacy.md`.
+  - Detached descendants of the command are not contained, for the same
+    reason (it is the user's program), and because no harm was named that is
+    worth the mechanism. The command's own process group is still ended at the
+    deadline.
+  - `title` stays a typed-text source. It names the work the person asked for,
+    and a wrong file that a search for it finds is stopped by the PDF identity
+    check.
+- **Extension loop.** Every page call has a deadline; a worker restart settles
+  its exact drive epoch; a click download without a tab is bound to its source
+  document by referrer and time; two receipts for one click settle the epoch
+  without choosing a file; `no_access` reports once per drive epoch; a decision
+  about a document that changed is not applied; an address in page text loses
+  its query; a sign-in stop records the human wait before it settles the epoch;
+  ownership is rechecked after the drive slot is taken; a download click waits
+  for its receipt. The operator ruled out redacting a typed value that the page
+  shows back.
+- **Route.** The superseded-outcome fence above; the library attempt gets no
+  publisher direct GET; route memory counts a PDF only when the browser
+  delivered it in the witness's attempt; a fallback opens a fresh action; a
+  library-first job's `wrong_work` or terminal `ui_changed` also takes its one
+  publisher fallback.
+- **Claim release.** All six findings are resolved:
+  - A holder-fenced entry (a daemon restart retired the holder's binding while
+    the tab may still be open) keeps the tab's binding and waits for the
+    browser's surface reconcile, bounded at two minutes
+    (`internal/job/authentication_claim_release.go:FencedSurfaceReconcileBound`).
+    A complete reconcile that omits the binding, or the tab's `owner_closed`,
+    frees it sooner; a reconcile that lists it extends the hold to the
+    stranded-entry grace (30 minutes).
+  - `validating`, `fetching` and `needs_review` are not exits: each can return
+    to `awaiting_human` with the sign-in tab open. Only `resolving` and
+    `retry_wait` count as leaving, besides terminal states.
+  - Document-delivery retrievals need the sign-in: they open the institution's
+    request portal, so offers carry `requires_auth: true` and their binds
+    arbitrate (`internal/browser/bridge.go:handoffNeedsSignIn`).
+  - An explicit open's priority over a freed entry is bounded at two minutes;
+    after that an automatic waiter gets it.
+  - Outcome releases are covered by the route fence: a repeated refusal that
+    arrives before the fallback attempt began is superseded before the release
+    runs. After the fallback claims its candidate, a refusal is that attempt's
+    own answer; the wire carries no attempt identity to tell the two apart.
+  - Renewal on one unchanged sign-in page is confirmed: a repeated
+    `wall_observed` with a higher `event_ordinal` extends both the entry and the
+    claim. The extension sends it; the sign-in lane is required to send it
+    every five minutes from the keep-alive alarm, below the 1800-second action
+    expiry.
+
+The extension sign-in lane (spec section 7, items 1, 2 and 4) is required by
+this record: an explicit `requires_auth: false` offer is driven on the next
+pass whenever a drive slot is free; the sign-in wait ends at the first
+top-frame commit from an identity-provider page back to a provider page; every
+dead-end exit releases the drive slot and sends the daemon one claim-releasing
+message; a real sign-in page keeps its tab with no second sign-in tab for the
+same institution.

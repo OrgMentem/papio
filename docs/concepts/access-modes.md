@@ -65,9 +65,9 @@ journal issue; only OA and API sources process batches, and each batch is capped
   restartable, disposable extension.
 - **Uncertainty stops automation.** Unknown provider, page, or protocol states
   fail closed to `action_required` or `needs_review`. The only exception is the
-  opt-in article agent: in `delegated` mode, with a TypeSafe key saved, it may pick
-  a control on an unknown page. Without that key, *papio* has no generic "click the
-  likely download button" fallback.
+  opt-in acquisition agent: in `delegated` mode, with an agent backend configured
+  (`papio config agent set`), it may act on a page no adapter recognizes. Without
+  a backend, *papio* has no generic "click the likely download button" fallback.
 - **The link to the browser carries neither files nor secrets.** The browser downloads
   into the folder *papio* set aside for that job, and the connector reports only a short
   description and a path. *papio* rejects paths outside that folder. Persisted URLs

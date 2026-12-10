@@ -317,6 +317,11 @@ Selecting delegated mode does not grant a browser permission.
 
 The link to the browser carries metadata for ordinary download and handoff frames,
 plus bounded, sanitized HTML page-capture frames for diagnostics, within *papio*'s fixed message-size limit.
+When the acquisition agent runs, it also carries each page observation: visible
+text, control labels and states, link hosts and paths, and the page's host, path
+and title, with no query strings, fragments or field values. The daemon sends
+that observation to the agent backend you configured; see
+[Privacy](../privacy.md#agent-acquisition).
 Raw PDF bytes, cookies, credentials, screenshots, and secret- or
 signed-URL values never cross that link. For a selected download, the extension reports metadata such as
 the download item and final filename; the file itself lands under
@@ -336,7 +341,11 @@ stopping at a “Where are you from?” chooser. A ProQuest account ID causes *p
 the resolver link, which can unlock the institution's ProQuest route.
 
 With an `openathens_domain`, *papio* tries the publisher first for every
-valid DOI in delegated mode, even without a packaged adapter. In assisted
+valid DOI in delegated mode, even without a packaged adapter. The exception is
+a DOI prefix where, for the same institution profile, the publisher said there
+was no access and the library route then produced a verified PDF: *papio*
+remembers that and sends later papers with that prefix to the library first,
+with the publisher as their one fallback. In assisted
 mode, the domain adds only the prefixes with measured redirector support:
 Elsevier `10.1016`, T&F `10.1080`, SAGE `10.1177`, APA PsycNet `10.1037`,
 Wiley `10.1002`/`10.1111`, OUP `10.1093`, Cambridge `10.1017`, and Nature

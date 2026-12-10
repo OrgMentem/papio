@@ -50,4 +50,39 @@ Read this reference before work in this area. Paths in code spans and commands a
   intended to kill runaway jobs would have killed a job that succeeded on pass 1,376.
   When the healthy and pathological distributions overlap by a decimal order of
   magnitude, the count is the wrong instrument, not the wrong number.
+- **Route order with an OpenAthens domain is chosen per institution profile and DOI
+  registrant prefix, and the choice is remembered in the store.** In delegated mode
+  with a valid `openathens_domain`, `internal/app/app.go:SelectInstitutionalHandoffDetail`
+  offers the publisher first for every DOI, unless route memory for the key
+  (`internal/job/route_memory.go:RouteMemoryKey`: profile, `"default"` for the default
+  institution, and `internal/routes/routes.go:DOIRegistrantPrefix`) says the library
+  goes first. The publisher-first order exists because the redirector signs in where
+  the discovery page renders nothing; memory exists because some prefixes are held on
+  a platform only the library resolver names (three of seventeen failed works in
+  `dev/live-cohort.md`, "Comparison arm: an agent in a second browser").
+  - **One fallback each way, never a loop.** A publisher refusal (`no_entitlement`,
+    also `document_delivery_available`) gives one library attempt, with no publisher
+    direct GET. On a library-first job, a refusal, `wrong_work` or terminal
+    `ui_changed` gives one publisher attempt
+    (`internal/job/route_memory.go:FallBackToPublisherAfterLibraryFirst`); after that
+    the library is not offered again. When both refuse, the ordinary requeue and
+    exhaustion end the job `unavailable`/`no_entitlement` or move it to an open-access
+    route. Each fallback opens a fresh action, so the age-based offer rules see a new
+    one.
+  - **Memory is a witness row, not a counter** (migration `0064_route_memory.sql`,
+    table `route_memory_witnesses`). The route choice writes the row in the same
+    transaction; `LibraryFirst` reads the newest row for the key whose job has a
+    validated main artifact that the browser delivered in that attempt with no
+    rediscovery or direct GET between. Only a `no_entitlement` refusal turns a
+    publisher row into a library row. A validated publisher acquisition, including the
+    publisher fallback of a library-first job, clears the preference. Rows cascade
+    with their job, so purging the teaching job loses its memory.
+  - **The fallback fence.** A provider outcome names no attempt, and two page callbacks
+    can classify one refusal page. A route-ending outcome
+    (`internal/browser/bridge.go:routeEndingOutcome`) that arrives after a fallback but
+    before the browser began the new attempt (job accept, its drive epoch started, or a
+    claim on one of its candidates) is recorded as `browser.route_outcome_superseded`
+    and changes nothing (`internal/job/route_memory.go:RouteFallbackAwaitingBrowser`).
+    Do not remove it to "simplify" the outcome handler: without it the second report
+    closes the library attempt before it runs.
 

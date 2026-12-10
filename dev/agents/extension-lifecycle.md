@@ -43,6 +43,36 @@ Read this reference before work in this area. Paths in code spans and commands a
   `papio jobs show <id>` timestamps the daemon's side of the same story.
 - **Verify an extension reload actually happened — `papio browser sessions` must show a NEW session id.** A reload tears down the native port, so the daemon logs `browser session <id> disconnected` and the next id differs. This is not pedantry: an accessibility `press()` on chrome://extensions' own **Reload** button reports success and silently does nothing (same synthesized-activation limit as the popup button above), so a whole smoke run can be spent measuring a stale build while believing the fix is loaded — including "adoption survived a reload" conclusions drawn from a reload that never occurred. A page whose URL lacks the `dist/` prefix is the other tell that the running bundle predates the page-path fix. `papio browser reload` is the way to reload: it relays one `dev_reload` frame over the connection the browser already holds; the native host delivers it inside its 2-second poll (`internal/nativehost/host.go:46`); the extension calls `chrome.runtime.reload()`; and the command then WAITS and reports the new holder session id, so the verification is no longer a ritual a human can forget. A real pointer **click** at the Reload icon's screenshot coordinates (`window.click(x, y)`) remains the fallback when no daemon or no connected extension is available. By design the extension declines `dev_reload` unless `chrome.management.getSelf()` reports `installType === "development"` — `chrome.runtime.reload()` on a store-installed copy re-reads nothing and only restarts the worker.
 
+- **The agent has two loops, chosen once per attempt.** `startAgentFallback` runs
+  `runAgentLoopV2` when the daemon returned `agent_actions_v2` and the browser is not
+  Firefox (`agentActionsV2Negotiated`), else the unchanged v1 `runAgentFallback`. The v2
+  page functions live in `extension/src/agent-page.ts` (`agentPage`, one request type
+  per op: `observe`, `click`, `type`, `select`, `scroll`, `link`, `pdf_begin`,
+  `pdf_chunk`, `pdf_end`); v1 keeps `extension/src/agent-dom.ts`. Both are injected with
+  `chrome.scripting.executeScript`, so each function must stay self-contained:
+  `extension/test/agent-page.test.ts` rebuilds `agentPage` from its source text with
+  `new Function`, and an import or a module-scope reference fails there. Page state
+  lives on one isolated-world global, `globalThis.papioAgentPage`. Every page call
+  has a deadline (`AGENT_V2_CALL_MS`); a page that never answers ends the attempt
+  and frees the drive slot instead of holding it. The worker keeps no v2 loop state
+  across a restart beyond the existing `agent_fallback_attempt` latch: a restarted
+  worker settles the exact drive epoch, sends `authority_lost`, and repeats no
+  action. Navigation watches (`agentV2Watches`) come from `bindWebNavigation` and
+  `tabs.onUpdated`; an operator commit (typed address, bookmark, unrequested
+  back/forward) ends the attempt.
+- **`save_pdf` uses an offscreen document, and it must be closed.** An MV3 worker
+  has no `URL.createObjectURL` and a `data:` URL above 2 MiB fails, so the worker
+  sends the page's PDF bytes in 1 MiB base64 chunks to `dist/offscreen.html`
+  (`extension/src/offscreen.ts`, handler in
+  `extension/src/offscreen-save.ts:offscreenSaveHandler`, which accepts only this
+  extension's own sender, in order, up to `AGENT_PDF_MAX_BYTES`, starting `%PDF-`).
+  It returns a blob URL; the worker downloads it and owns the download by its id.
+  Saves are serialised (`offscreenTail`), one document at a time. The worker revokes
+  the blob and closes the document when the download ends, on any failure, or after
+  `AGENT_PDF_SAVE_HOLD_MS`, and `start()` closes a document a dead worker left. The
+  path is derived from the popup path (`OFFSCREEN_PAGE_PATH`), per the `dist/` rule
+  above. The viewer download rule stays off for agent jobs (`ctx.agentLoops`), so
+  `save_pdf` is the one mechanism for an agent job's PDF tab.
 
 ## Current reload procedure
 

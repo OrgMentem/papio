@@ -3,6 +3,20 @@
 Read this reference before work in this area. Paths in code spans and commands are repository-root-relative unless stated otherwise.
 
 ### Adapters & fixtures
+- **Adapters are a fast path, not the coverage plan.** A packaged adapter that
+  classifies the page and starts a download still runs first, and adapters still
+  classify sign-in, terms and challenge pages. But on Chrome with agent actions v2 the
+  agent takes every page where the adapter has no immediate answer: no adapter, an
+  `unknown` verdict, a refused or failed effect, or a download that returned HTML
+  (ADR-0029, "Agent reach implementation record"). The measurement behind this: on
+  2026-12-10 a general model driving the extension with text and synthetic clicks
+  only, with no adapter, retained six of six works that a second browser had shown
+  reachable (Cambridge, JAMA, Taylor & Francis, SAGE, Ovid, ScienceDirect;
+  `dev/live-cohort.md`, "Spike: the same agent through the extension, no debugger"),
+  while *papio*'s own pass that day retained none of those 17 works
+  ("Comparison arm: an agent in a second browser"). So add or repair an adapter where
+  it makes a frequent route faster or where `browser.agent_gate_refused` events show
+  pages the agent cannot pass, not to extend coverage publisher by publisher.
 - **Reconnecting a newer adapter can retry existing jobs in the destination
   daemon.** `internal/app/handoff_repair.go:RepairAdapterUpgrade` repairs eligible
   provider parks when the live browser advertises a newer adapter revision. This

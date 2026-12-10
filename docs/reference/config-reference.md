@@ -96,7 +96,7 @@ credential's state. Unrelated acquisition remains available.
 ## Agent acquisition
 
 Run `papio config agent set` to enable decisions for delegated browser
-acquisition when packaged and generic routes fail. `--backend` chooses who
+acquisition on pages the packaged routes cannot finish. `--backend` chooses who
 decides: `typesafe` (TypeSafe/Jev, the default for a profile without a
 backend), `openai` (any OpenAI-compatible chat-completions endpoint, with
 `--base-url` and `--model`), or `command` (a local program, with `--command`
@@ -120,7 +120,9 @@ the daemon.
 
 Choosing a backend opts into sending each observation to it: the article DOI and
 title, the tab's host and path, the page's visible text and its control
-descriptions; see [Privacy](../privacy.md#agent-acquisition). The `command`
+descriptions, at most 64 KiB (see the trimming rule below the `[agent]` table);
+the v1 agent sends only the DOI, the title and its control list. See
+[Privacy](../privacy.md#agent-acquisition). The `command`
 backend receives the same observation on its standard input. The credential
 never enters TOML, the extension or job history. Setup stores the settings and a
 non-secret `credential_ref` in the `[agent]` section below. Empty or absent
@@ -149,27 +151,49 @@ after restart. To disable Jev completely, remove both enrollment and any launch
 environment override. Changing your shell's environment does not change an
 already running daemon.
 
-Both daemon and extension must support `agent_fallback_v1`. Effective site access
-is still required, including for publishers without an adapter. The initial
-implementation handles controls on a DOI-identified article in a managed tab.
-Chrome uses its filename-steering download API. Firefox requires both peers to
-support `native_click_adoption_v1`. It uses a fresh download with an exact article
-referrer, then asks the daemon to copy and validate that file. The file must be
-directly in the parent of the configured adoption root, normally Downloads.
-Custom browser download directories must match that configuration. Missing
-referrers, ambiguous downloads, UNC paths and save dialogs remain assisted.
-With `agent_navigation_v1`, both browsers can follow a selected same-origin link
-in the same tab, verify the destination DOI and continue under the original
-attempt. Firefox transfers its unused reservation without resetting its expiry
-or download-directory baseline. Unexpected redirects, new tabs and native PDF
-viewer saving still require assistance.
-An HTML PDF wrapper can be followed when it exposes one matching file. This is
-distinct from saving a document already loaded in the native PDF viewer; signed
-viewer URLs are not replayed to simulate that capability.
+Which agent runs depends on the browser. On Chrome, when the extension and the
+daemon both support `agent_actions_v2` (the daemon offers it only while a
+backend is live), the agent starts as soon as the packaged routes have no
+immediate answer: no adapter for the page, a page the adapter does not
+recognize, a refused or failed download, or a download that returned a web
+page. It reads the page's visible text and controls and chooses one action:
+click, type, choose a list option, open a link, go to an address, save a PDF,
+scroll, wait, go back, done, or blocked with a named reason. It does not need
+the page to name the DOI; the PDF identity check after the download decides.
+It follows redirects and links to other sites, and the one tab a page opens
+joins the job. A PDF shown in a tab is read from inside that page and saved as
+the job's one download, which the extension owns by its download id. A
+navigation you make in the tab ends the attempt. The agent never supplies typed
+text: it names a source and the daemon fills in `institution_name` (else
+`openathens_domain`), the work's DOI or its title.
+
+Some pages still need a person: credentials and second factors, challenges,
+payment, and terms you have not set to accept automatically. At those pages
+the agent stops and keeps the tab for you. It never types into a password field
+and never clicks inside a challenge frame. Effective site access is required for
+every site it visits, including publishers without an adapter.
+
+Firefox, and an extension or daemon without `agent_actions_v2`, keep the v1
+agent, which both peers negotiate as `agent_fallback_v1`. It runs after the
+packaged and generic routes fail and picks one control on a DOI-identified
+article in a managed tab. Chrome uses its filename-steering download API.
+Firefox requires both peers to support `native_click_adoption_v1`. It uses a
+fresh download with an exact article referrer, then asks the daemon to copy and
+validate that file. The file must be directly in the parent of the configured
+adoption root, normally Downloads. Custom browser download directories must
+match that configuration. Missing referrers, ambiguous downloads, UNC paths and
+save dialogs remain assisted. With `agent_navigation_v1`, the v1 agent can
+follow a selected same-origin link in the same tab, verify the destination DOI
+and continue under the original attempt. Firefox transfers its unused
+reservation without resetting its expiry or download-directory baseline. On
+this path, unexpected redirects, new tabs and native PDF viewer saving still
+require assistance. An HTML PDF wrapper can be followed when it exposes one
+matching file; signed viewer URLs are not replayed.
+
 The daemon and decision contract are shared across operating systems.
-By default it allows up to 60 decisions in ten minutes per drive permit and 30
-seconds per backend call; `[agent]` sets these ceilings. Failures consume their
-call reservation; retries do not reset the budget.
+By default the daemon allows up to 60 decisions in ten minutes per drive permit
+and 30 seconds per backend call; `[agent]` sets these ceilings. Failures consume
+their call reservation; retries do not reset the budget.
 
 The daemon removes the key from its process environment after reading it, before
 starting PDF workers, hooks or other integrations. A `command` backend inherits

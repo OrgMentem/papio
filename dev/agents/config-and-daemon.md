@@ -191,4 +191,25 @@ Read this reference before work in this area. Paths in code spans and commands a
   in [Browser protocol](browser-protocol.md)). With two papio binaries installed this is the default failure, not
   an edge case: `papio doctor`'s `native host (version)` check now fails on host/daemon
   skew, and `papio native-host install` repoints the symlink at the binary you ran it from.
+- **`[agent]` and `institution_name` are strict-mode keys too, and the agent ceilings
+  have ranges tied to the extension.** `internal/config/config.go:Agent` holds
+  `backend` (`typesafe`, `openai`, `command`, or empty), `model`, `base_url` (https, or
+  http for a loopback host), `command` (argv, no shell), `credential_ref`, and the
+  ceilings `max_decisions` (1 to 500), `attempt_seconds` (30 to 600) and
+  `request_seconds` (5 to 40); zero means the default (60, 600, 30), so a section an
+  older *papio* wrote loads unchanged. The upper bounds are not taste: the extension
+  waits 45 s for a decision reply and ten minutes for an attempt, so a larger value
+  would end in the browser first. Bootstrap passes `Agent.Limits()` to
+  `internal/browser/agent_decision.go:SetAgentLimits`. `institution_name`
+  (`[browser]` and `[browser.resolvers.<name>]`) is the text the agent may type into a
+  publisher's organisation search; `InstitutionFor` carries it. Deploy the binary
+  before adding any of these keys.
+- **The latest migration is `0064_route_memory.sql`** (table
+  `route_memory_witnesses`, see [Providers](providers.md)); the next is 0065, and it
+  owes the four `user_version` bumps above. The claim-release work added no
+  migration, but two job event kinds that operations can count:
+  `browser.authentication_claim_reserved` and `browser.authentication_claim_released`
+  (`internal/job/authentication_claim_release.go`; reasons and fencing in
+  [Browser sessions](browser-sessions.md)). A release and its event commit in one
+  transaction, so a count of releases is exact.
 
