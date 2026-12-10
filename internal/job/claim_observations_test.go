@@ -212,7 +212,7 @@ func TestRetireMaterializationBindingAfterOutcomeReleasesInstitution(t *testing.
 		t.Fatal(err)
 	}
 
-	if err := js.RetireMaterializationBindingAfterOutcome(ctx, claim.BindingID); err != nil {
+	if err := js.RetireMaterializationBindingAfterOutcome(ctx, jobID, claim.BindingID, "no_entitlement"); err != nil {
 		t.Fatal(err)
 	}
 	retired, err := js.GetMaterializationClaim(ctx, claim.ID)

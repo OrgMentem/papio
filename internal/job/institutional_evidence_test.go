@@ -205,7 +205,7 @@ func TestAuthenticationEntryLeaseReserveExpiryConversionAndRestart(t *testing.T)
 	if err != nil || !ok || current.State != AuthenticationEntryLeaseHuman || current.HumanOwnerID != "job-a" {
 		t.Fatalf("human lease = %+v ok=%v err=%v", current, ok, err)
 	}
-	if err := js.ExpireAuthenticationEntryLease(ctx, "claim-shared", 11, "lease-1"); !errors.Is(err, ErrAuthenticationEntryLeaseStale) {
+	if err := js.ExpireAuthenticationEntryLease(ctx, "claim-shared", 11, "lease-1", ClaimReleaseReservationDeadline); !errors.Is(err, ErrAuthenticationEntryLeaseStale) {
 		t.Fatalf("stale expiry err=%v", err)
 	}
 	dataDir := filepath.Dir(js.S.Path())
@@ -1518,7 +1518,7 @@ func TestAuthReturnedLateReturnAppliesAfterLeaseSettles(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := js.ExpireAuthenticationEntryLease(ctx, claimID, 7, "lease-late-expired"); err != nil {
+		if err := js.ExpireAuthenticationEntryLease(ctx, claimID, 7, "lease-late-expired", ClaimReleaseReservationDeadline); err != nil {
 			t.Fatal(err)
 		}
 		applied := apply(t, js, jobID, claimID, claim.BindingID, "late-expired")

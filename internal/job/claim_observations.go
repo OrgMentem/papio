@@ -251,21 +251,37 @@ func (js *Store) AbandonMaterializationClaimByBinding(ctx context.Context, bindi
 // close authorization and leaves the institution's one sign-in slot occupied
 // by a job already parked in document delivery.
 //
+// The job's own unshared sign-in ends with its drive even when no live claim
+// names it (bindingID empty): a reservation taken before any bind, or one on
+// a surface the outcome did not come from, held every sibling until its
+// deadline (spec agent-actions-v2 §7 item 3). reason, normally the outcome,
+// is recorded on the job for each occupancy this ends. A binding that still
+// holds an unresolved institutional effect keeps the entry until it settles.
+//
 // A close authorization is deliberately not consumed here. The surface still
 // exists and must request its own one-use authorization after this transaction.
 // The later owner_closed observation is idempotent against the abandoned claim
 // and already-expired lease.
-func (js *Store) RetireMaterializationBindingAfterOutcome(ctx context.Context, bindingID string) error {
+func (js *Store) RetireMaterializationBindingAfterOutcome(ctx context.Context, jobID, bindingID, reason string) error {
+	if strings.TrimSpace(jobID) == "" {
+		return errors.New("job is required")
+	}
 	tx, err := js.S.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := store.Now()
-	if _, err := abandonMaterializationClaimByBindingTx(ctx, tx, bindingID, now); err != nil {
-		return err
+	if strings.TrimSpace(bindingID) != "" {
+		if _, err := abandonMaterializationClaimByBindingTx(ctx, tx, bindingID, now); err != nil {
+			return err
+		}
+		if err := releaseEntryLeasesForBindingsTx(ctx, tx, []string{bindingID}, reason, now); err != nil {
+			return err
+		}
 	}
-	if err := releaseAuthenticationEntryLeasesForBindingsTx(ctx, tx, []string{bindingID}, now); err != nil {
+	if _, err := releaseEntryLeasesTx(ctx, tx, heldByJobPredicate, []any{jobID, jobID},
+		clearBindingUnlessEffect, reason, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -330,7 +346,7 @@ func (js *Store) ParkMaterializationBindingForHuman(ctx context.Context, binding
 	if affected == 0 {
 		return false, nil
 	}
-	if err := releaseAuthenticationEntryLeasesForBindingsTx(ctx, tx, []string{bindingID}, now); err != nil {
+	if err := releaseEntryLeasesForBindingsTx(ctx, tx, []string{bindingID}, ClaimReleaseParkedForHuman, now); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()

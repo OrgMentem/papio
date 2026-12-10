@@ -926,6 +926,50 @@ func TestJobOfferOptionalFieldValidation(t *testing.T) {
 	}
 }
 
+// Both offer shapes carry requires_auth even when it is false. An omitted
+// field reads as "unknown" to the extension, which held a handoff that needs
+// no sign-in behind another paper's sign-in page (spec agent-actions-v2 §7
+// item 1); only an explicit false lets it through.
+func TestOfferPayloadsEncodeExplicitRequiresAuthFalse(t *testing.T) {
+	for _, tc := range []struct {
+		typ     string
+		payload any
+	}{
+		{MsgJobOffer, JobOfferPayload{
+			OpenURL: "https://doi.org/10.1234/example", ProviderHosts: []string{"doi.org"},
+			ExpiresAt: "2026-12-10T12:00:00Z",
+		}},
+		{MsgInstitutionalCandidateOffer, InstitutionalCandidateOfferPayload{
+			CandidateID: "candidate-001", MaterializationKind: "browser_tab",
+			ExpiresAt: "2026-12-10T12:00:00Z", ProviderHosts: []string{"doi.org"},
+		}},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			encoded, err := json.Marshal(tc.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(encoded, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := fields["requires_auth"]; !ok || string(got) != "false" {
+				t.Fatalf("%s requires_auth = %q (present=%v), want an explicit false: %s", tc.typ, got, ok, encoded)
+			}
+			frame, err := json.Marshal(map[string]any{
+				"protocol": BrowserProtocolVersion, "type": tc.typ, "msg_id": "offer-explicit-false",
+				"seq": 1, "job_id": "job-explicit-false", "payload": json.RawMessage(encoded),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := DecodeBrowserMessage(frame); err != nil {
+				t.Fatalf("%s with explicit requires_auth false rejected: %v", tc.typ, err)
+			}
+		})
+	}
+}
+
 func TestBrowserMessageSizeCap(t *testing.T) {
 	big := append([]byte(`{"protocol":"papio-browser/1","type":"ack","msg_id":"m_ack_00001","seq":0,"payload":{}} `), make([]byte, MaxBrowserMessageBytes)...)
 	if _, err := DecodeBrowserMessage(big); err == nil || !strings.Contains(err.Error(), "exceeds cap") {
