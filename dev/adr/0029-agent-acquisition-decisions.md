@@ -425,14 +425,42 @@ What the one review round changed (each slice was reviewed once, before merge):
     own answer; the wire carries no attempt identity to tell the two apart.
   - Renewal on one unchanged sign-in page is confirmed: a repeated
     `wall_observed` with a higher `event_ordinal` extends both the entry and the
-    claim. The extension sends it; the sign-in lane is required to send it
-    every five minutes from the keep-alive alarm, below the 1800-second action
-    expiry.
+    claim. The extension sends it from the keep-alive alarm
+    (`extension/src/background.ts:renewSignInWalls`), at most every five
+    minutes (`SIGN_IN_WALL_RENEWAL_MS`), below the 1800-second action expiry.
 
-The extension sign-in lane (spec section 7, items 1, 2 and 4) is required by
-this record: an explicit `requires_auth: false` offer is driven on the next
-pass whenever a drive slot is free; the sign-in wait ends at the first
-top-frame commit from an identity-provider page back to a provider page; every
-dead-end exit releases the drive slot and sends the daemon one claim-releasing
-message; a real sign-in page keeps its tab with no second sign-in tab for the
-same institution.
+The extension sign-in lane (spec section 7, items 1, 2 and 4), as built in
+`extension/src/background.ts` and `extension/src/keepalive.ts`:
+
+- An explicit `requires_auth: false` offer passes the release-evidence check
+  (`extension/src/background.ts:hasHandoffReleaseEvidence`), so it is driven
+  when a drive slot is free; the slot, effect, cooldown and lease checks stay.
+  An absent field keeps the older admission.
+- A sign-in page is recognised by an identity-provider host or endpoint
+  (`extension/src/keepalive.ts:isAuthenticationURL`: a Duo tenant, a host label
+  such as `idp`, `sso` or `login`, a hosted single-sign-on domain, or an SAML,
+  CAS, ADFS, PingFederate, OAuth or OpenID Connect endpoint path), or by a
+  visible password field on a login-like path on another host
+  (`extension/src/keepalive.ts:isSignInPathURL` plus the page's
+  `has_password`). A login-like path with no credential field is a provider page
+  (a refusal, an organisation chooser), and the v2 loop reads it.
+- Every sign-in wait starts through one sequence
+  (`extension/src/background.ts:enterSignInWait`). The first top-frame commit
+  to a page that is neither a sign-in page nor the redirector ends the wait
+  (`onSignInCommit`, `endSignInWait`) before the page is classified, whether it
+  grants access or refuses; a second identity-provider hop keeps it. The wait
+  status is durable, so this also holds after a worker restart. A refusal after
+  the wait records no entitled landing.
+- A dead end releases the drive slot in the same pass and sends the daemon one
+  claim-releasing message: a closed tab sends `cancelled`, `blocked: no_access`
+  sends `no_entitlement`, an exhausted budget sends `ui_changed`; a daemon
+  cancel needs none. A removed job also frees an effect slot it still held.
+- Pages kept for a person (a challenge, and consent, payment or human-action
+  gates) send no release, because every releasing message would retire that
+  page, and no renewal; their claim lapses at its own deadline.
+- A real sign-in page keeps its tab and is renewed as above; the daemon's
+  arbitration keeps a second sign-in tab for the same institution from opening.
+- A sign-in in a child tab the loop opened keeps the job's binding on the job's
+  own tab; the wait, the renewal and the end of the wait read the child. Known
+  limit: after that sign-in ends, the v2 loop does not resume in the child; the
+  next drive starts from the daemon's successor offer on the job's own tab.

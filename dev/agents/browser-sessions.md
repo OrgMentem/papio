@@ -72,10 +72,10 @@ Read this reference before work in this area. Paths in code spans and commands a
   `internal/browser/bridge.go:handoffNeedsSignIn`: the handoff's own `RequiresAuth`,
   or true for a document-delivery retrieval, whose stored flag is false although it
   opens the institution's request portal. An absent field means an older daemon, so the value is unknown
-  and the extension keeps its old admission. The extension is required to drive an
-  explicit-`false` offer on the next pass whenever a drive slot is free, without
-  resolver evidence, a prior landing or a presence change; slot and effect checks
-  stay. On the daemon side, `institutionalBind` skips sign-in arbitration for any
+  and the extension keeps its old admission. An explicit `false` passes
+  `extension/src/background.ts:hasHandoffReleaseEvidence` with no resolver evidence,
+  prior landing or presence change, so the offer is driven when a drive slot is free;
+  slot, effect, cooldown and lease checks stay. On the daemon side, `institutionalBind` skips sign-in arbitration for any
   handoff with `!RequiresAuth`, not only open-access ones. Measured cost of the old
   rule (`dev/live-cohort.md`, "Signed-in pass over the kept run"): a no-sign-in
   handoff waited six minutes until a person signed in to the library discovery site.
@@ -115,9 +115,23 @@ Read this reference before work in this area. Paths in code spans and commands a
     binding is `rejected`. A repeated `wall_observed` for the same occurrence with a
     higher `event_ordinal` renews again, but only while the claim has not lapsed, so a
     tab that stays on a real sign-in page must keep reporting inside the action expiry
-    (default 1800 s); the extension sign-in lane is required to send a binding-fenced
-    `wall_observed` every five minutes from the keep-alive alarm, and to stop when the
-    page is no longer a sign-in page.
+    (default 1800 s). The extension does: `renewSignInWalls` runs from the one-minute
+    keep-alive alarm and sends a binding-fenced `wall_observed` at most every five
+    minutes (`SIGN_IN_WALL_RENEWAL_MS`) while the job is `auth_pending` and its page
+    tab still shows a sign-in page; it stops when either ends.
+- **The extension's sign-in wait, as built.** A page is a sign-in page by its URL
+  (`extension/src/keepalive.ts:isAuthenticationURL`: identity-provider host labels and
+  hosted domains, or identity-provider endpoint paths), or by a visible password field
+  on a login-like path of another host (`isSignInPathURL` plus `has_password` from the
+  `agentPage` observe call; an unreadable page counts as no field). All waits enter
+  through `enterSignInWait`; the first top-frame commit to a page that is neither a
+  sign-in page nor the redirector ends it (`onSignInCommit` → `endSignInWait`) before
+  classification, so a refusal page goes to the v2 loop, not to a wait. A second
+  identity-provider hop keeps the wait; `auth_pending` is durable, so a restarted worker
+  keeps it without opening a second tab. A sign-in in a child tab keeps the job's
+  binding on its own tab; the wait reads the child (`page_tab_id` in the sign-in
+  record). Pages kept for a person other than sign-in (challenge, consent, payment)
+  send no release and no renewal, and their claim lapses at its deadline.
 - **Arbitration state is `b.mu`-guarded except what adoption must read.** Adoption
   ingestion (`ingestAdoptedFile` and everything under it) runs without `b.mu` by design,
   because it does file I/O and `b.mu` must never be held across that (TCC). Yet
