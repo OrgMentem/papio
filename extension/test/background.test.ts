@@ -3,7 +3,7 @@
 // a fake native port. No real chrome, and no wall-clock timers: every fake
 // emitter awaits the handler promises it triggers, so the flow is deterministic.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { Window } from "happy-dom";
 
@@ -79,6 +79,8 @@ import {
   executePlannedPageEffect,
   registrableProviderHost,
   type BridgeDeps,
+  type CookieLike,
+  type CookieRemoval,
   type ClaimObservationOutboxEntry,
   type DownloadDeltaLike,
   type DownloadItemLike,
@@ -32231,6 +32233,137 @@ test("a sign-in that ends on the identity provider's stale-request page after pr
   expect(linkRequests()).toHaveLength(1);
   expect(findByJob(next.backend.store, jobID)).toMatchObject({ status: "auth_pending", tab_id: tabID });
   expect(next.tabs.removed).toEqual([]);
+});
+
+/** chrome.cookies over one jar. `getAll({domain})` returns the host's
+ * cookies and its subdomains', as Chrome does; `remove` drops the cookie
+ * whose bare domain is the url's host and whose name matches. */
+class FakeCookies {
+  jar: CookieLike[] = [];
+  readonly removed: CookieRemoval[] = [];
+  getAllCalls = 0;
+  failRemove = false;
+  constructor(private readonly storeTabs: () => number[]) {}
+  async getAll({ domain, storeId }: { domain: string; storeId?: string }): Promise<CookieLike[]> {
+    this.getAllCalls += 1;
+    return this.jar
+      .filter((cookie) => {
+        const bare = cookie.domain.replace(/^\./, "");
+        return (storeId === undefined || cookie.storeId === storeId) && (bare === domain || bare.endsWith(`.${domain}`));
+      })
+      .map((cookie) => ({ ...cookie }));
+  }
+  async remove(details: CookieRemoval): Promise<unknown> {
+    if (this.failRemove) throw new Error("No host permissions for cookies at url");
+    this.removed.push(details);
+    const host = new URL(details.url).hostname;
+    this.jar = this.jar.filter((cookie) =>
+      !(cookie.name === details.name && cookie.domain.replace(/^\./, "") === host && cookie.storeId === details.storeId));
+    return details;
+  }
+  async getAllCookieStores(): Promise<{ id: string; tabIds: number[] }[]> {
+    return [{ id: "0", tabIds: this.storeTabs() }];
+  }
+}
+
+const IDP_HOST = new URL(STALE_IDP_URL).hostname;
+
+/** A sign-in that waits at the identity provider, a worker restart (the
+ * offer's URL is gone, so the dead-page re-issue is the path that runs), and
+ * a jar holding the identity provider's cookies beside a parent domain's and
+ * other subdomains'. */
+async function staleCookieSignIn(jobID: string, opts: { hostPermission: boolean }) {
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, jobID, { windows: true, idle: true });
+  await h.idle!.set("idle");
+  const tabID = await firstWaitsAtSignIn(h, jobID);
+  const cookies = new FakeCookies(() => h.tabs.list().flatMap((tab) => (tab.id === undefined ? [] : [tab.id])));
+  const cookie = (name: string, domain: string): CookieLike => ({ name, domain, path: "/", secure: true, storeId: "0" });
+  cookies.jar = [
+    cookie("idp_session", IDP_HOST),
+    cookie("idp_persistent", `.${IDP_HOST}`),
+    cookie("campus_sso", ".example.edu"),
+    cookie("sibling_session", "login.example.edu"),
+    cookie("child_session", `mfa.${IDP_HOST}`),
+  ];
+  h.deps.cookies = cookies;
+  const resolverOnly = h.deps.permissions.contains;
+  h.deps.permissions = {
+    contains: async (perm) =>
+      (opts.hostPermission && perm.origins.length === 1 && perm.origins[0] === `https://${IDP_HOST}/*`) || resolverOnly(perm),
+  };
+  h.clock.now += 5 * 60_000;
+  const next = restartWorker(h);
+  await next.bridge.start();
+  await next.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN, "https://other.example.edu"] }));
+  const fresh = "https://resolver.example.edu/openurl?fresh=1";
+  const stale = async () => {
+    await next.tabs.userNavigate(tabID, STALE_IDP_URL);
+    await next.tabs.completeNavigation(tabID, STALE_IDP_URL);
+    await next.tabs.update(tabID, { title: STALE_IDP_TITLE });
+    await settle();
+  };
+  const answerLink = async () => {
+    const request = await next.port.waitForFrame("handoff_link_request");
+    await next.port.inbound(nativeResult("handoff_link_result", { request_id: request.payload["request_id"], outcome: "opened", url: fresh }));
+    await settle();
+  };
+  const reissues = () => next.tabs.navigations.filter((navigation) => navigation.tabID === tabID && navigation.url === fresh);
+  const linkRequests = () => next.frames().filter((frame) => frame.type === "handoff_link_request");
+  return { next, tabID, cookies, stale, answerLink, reissues, linkRequests };
+}
+
+test("a dead identity-provider page removes only that host's cookies, then re-issues the route once; a parent domain's and other subdomains' cookies stay", async () => {
+  const info = spyOn(console, "info");
+  try {
+    const { cookies, stale, answerLink, reissues } = await staleCookieSignIn("job_stale_cookie_clear", { hostPermission: true });
+    await stale();
+    await answerLink();
+    expect(cookies.removed.map((removal) => removal.name).sort()).toEqual(["idp_persistent", "idp_session"]);
+    expect(cookies.removed.every((removal) => removal.url === `https://${IDP_HOST}/` && removal.storeId === "0")).toBe(true);
+    expect(cookies.jar.map((cookie) => cookie.name).sort()).toEqual(["campus_sso", "child_session", "sibling_session"]);
+    expect(reissues()).toHaveLength(1);
+    // The diagnostic names the count, never a cookie.
+    const logged = info.mock.calls.map((call) => call.map(String).join(" "));
+    expect(logged.some((line) => line.includes("removed 2 identity-provider cookie(s)"))).toBe(true);
+    expect(logged.some((line) => /idp_session|idp_persistent/.test(line))).toBe(false);
+  } finally {
+    info.mockRestore();
+  }
+});
+
+test("a dead identity-provider page without host permission for that host keeps every cookie and still re-issues the route", async () => {
+  const { cookies, stale, answerLink, reissues } = await staleCookieSignIn("job_stale_cookie_no_permission", { hostPermission: false });
+  await stale();
+  await answerLink();
+  expect(cookies.getAllCalls).toBe(0);
+  expect(cookies.removed).toEqual([]);
+  expect(cookies.jar).toHaveLength(5);
+  expect(reissues()).toHaveLength(1);
+});
+
+test("a second dead identity-provider page in the same sign-in removes no more cookies and re-issues nothing", async () => {
+  const { next, tabID, cookies, stale, answerLink, reissues, linkRequests } = await staleCookieSignIn("job_stale_cookie_once", { hostPermission: true });
+  await stale();
+  await answerLink();
+  expect(cookies.removed).toHaveLength(2);
+  // The identity provider sets its cookies again and answers stale again.
+  cookies.jar.push({ name: "idp_session", domain: IDP_HOST, path: "/", secure: true, storeId: "0" });
+  next.clock.now += 60_000;
+  await stale();
+  expect(cookies.getAllCalls).toBe(1);
+  expect(cookies.removed).toHaveLength(2);
+  expect(linkRequests()).toHaveLength(1);
+  expect(reissues()).toHaveLength(1);
+  expect(findByJob(next.backend.store, "job_stale_cookie_once")).toMatchObject({ status: "auth_pending", tab_id: tabID });
+});
+
+test("a cookie removal that throws does not stop the dead identity-provider page re-issue", async () => {
+  const { cookies, stale, answerLink, reissues } = await staleCookieSignIn("job_stale_cookie_remove_throws", { hostPermission: true });
+  cookies.failRemove = true;
+  await stale();
+  await answerLink();
+  expect(cookies.jar).toHaveLength(5);
+  expect(reissues()).toHaveLength(1);
 });
 
 for (const presence of ["idle", "active"] as const)

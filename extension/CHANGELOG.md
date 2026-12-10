@@ -214,6 +214,16 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **A sign-in that ends on the identity provider's "stale request" page now
+  recovers.** Some identity providers show that page after a completed
+  sign-in when their own session cookie is old, and every later sign-in then
+  failed the same way until you cleared that site's cookies by hand. When
+  *papio* meets that page in its own sign-in tab, it now removes the cookies of
+  that one identity-provider site, then opens the sign-in route again once.
+  This signs you out of that site only; other sites and the rest of the
+  institution's domain keep their cookies. It needs the new `cookies`
+  permission and access to that site (for example the **All sites** option);
+  without that access *papio* opens the route again as before.
 - **Browser navigation failures survive worker restarts and storage
   errors.** New errors no longer overwrite stored failures before the
   extension reads them. The extension keeps each failure until it has safely
