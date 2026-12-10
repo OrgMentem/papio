@@ -1713,6 +1713,10 @@ interface SignInRouteState {
   /** This wait already re-issued its route once from a dead
    * identity-provider page. */
   signin_dead_reissued?: true | undefined;
+  /** This sign-in occurrence already removed its dead identity-provider
+   * host's cookies, by the dead-page re-issue or the stale-request re-drive:
+   * at most one removal per occurrence across both. */
+  signin_cookies_cleared?: true | undefined;
 }
 
 /** A started generic epoch's terminal result that has not been sent yet. */
@@ -5438,10 +5442,13 @@ export class Bridge {
   /** Remove the cookies of exactly the dead identity-provider page's host,
    * in the tab's own cookie store: host-only cookies of that host and domain
    * cookies whose domain is that host. A parent domain's cookies and other
-   * subdomains' stay. Skipped for a host that is a provider, adapter or
+   * subdomains' stay. Called before the dead-page re-issue and before the
+   * stale-request re-drive; at most once per sign-in occurrence across both
+   * (`signin_cookies_cleared`, cleared when the sign-in settles off the
+   * identity provider). Skipped for a host that is a provider, adapter or
    * library host (an acquisition landing is never signed out), and without
    * host permission for it (the cookies API needs it). Never throws: a
-   * failed removal leaves the re-issue to run as before. Logs the count
+   * failed removal leaves the navigation to run as before. Logs the count
    * only, never a cookie name or value. */
   private async clearDeadIdentityProviderCookies(jobID: string, tab: TabInfo, tabID: number, deadURL: string): Promise<void> {
     const cookies = this.deps.cookies;
@@ -5449,8 +5456,8 @@ export class Bridge {
     try {
       const url = new URL(deadURL);
       const host = url.hostname.toLowerCase();
-      const job = findByJob(this.store, jobID);
-      if (job === undefined) return;
+      const job = findByJob(this.store, jobID) as (ActiveJob & SignInRouteState) | undefined;
+      if (job === undefined || job.signin_cookies_cleared === true) return;
       const libraryHosts = [...(this.store.resolverOrigins ?? []), ...(job.institution_origin === undefined ? [] : [job.institution_origin])]
         .flatMap((origin) => {
           try {
@@ -5473,6 +5480,8 @@ export class Bridge {
         storeId = (await cookies.getAllCookieStores()).find((store) => store.tabIds.includes(tabID))?.id;
       // Never fall back to the default store for a private tab.
       if (storeId === undefined && tab.incognito === true) return;
+      const marked: SignInRouteState = { signin_cookies_cleared: true };
+      await this.update((s) => patchJob(s, jobID, marked as Partial<ActiveJob>));
       const found = await cookies.getAll({ domain: host, ...(storeId === undefined ? {} : { storeId }) });
       let removed = 0;
       for (const cookie of found) {
@@ -5491,9 +5500,9 @@ export class Bridge {
           // One cookie that will not go does not stop the others.
         }
       }
-      console.info(`papio: removed ${removed} identity-provider cookie(s) before re-issuing a dead sign-in page`, jobID);
+      console.info(`papio: removed ${removed} identity-provider cookie(s) before reopening a dead sign-in page's route`, jobID);
     } catch {
-      console.info("papio: dead sign-in page cookie removal failed; re-issuing without it", jobID);
+      console.info("papio: dead sign-in page cookie removal failed; reopening its route without it", jobID);
     }
   }
 
@@ -19584,7 +19593,7 @@ export class Bridge {
           ...(childLanding ? { tab_id: tabID, claim_tab_id: job.claim_tab_id ?? job.tab_id } : {}),
           // The tab settled on a page that is not a sign-in page: this job no
           // longer holds its institution's latch.
-          ...({ signin_route_at: undefined, signin_progress_at: undefined, signin_dead_reissued: undefined } satisfies SignInRouteState),
+          ...({ signin_route_at: undefined, signin_progress_at: undefined, signin_dead_reissued: undefined, signin_cookies_cleared: undefined } satisfies SignInRouteState),
         }),
       );
     } catch (error) {
@@ -19834,6 +19843,17 @@ export class Bridge {
         return false;
       }
       await this.chargeAuthAttempt(job.job_id, job.tab_id);
+      // The re-drive is committed: before it, remove the stale identity
+      // provider host's cookies, or the fresh exchange meets the same stale
+      // page. Shares the dead-page re-issue's once-per-occurrence bound.
+      try {
+        const tab = await this.deps.tabs.get(job.tab_id);
+        if (typeof tab.url === "string" && isAuthenticationURL(tab.url) &&
+          detectAuthFailure(tab.url, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? ""))
+          await this.clearDeadIdentityProviderCookies(job.job_id, tab, job.tab_id, tab.url);
+      } catch {
+        // The tab is gone; the re-drive below decides what that means.
+      }
       if (
         !this.handoffDrives.has(job.job_id) &&
         this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT

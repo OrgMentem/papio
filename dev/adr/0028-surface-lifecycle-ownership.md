@@ -330,15 +330,19 @@ Consequences, by owner:
    *Amended 2026-12-11, second note:* that one re-issue failed again, because
    an identity provider whose own session cookie is old answers every later
    sign-in with the same stale page until that host's cookies go. Immediately
-   before the one re-issue, the extension removes the cookies of exactly the
-   dead page's host in the tab's own cookie store (host-only cookies, and
+   before the one re-issue, and before the stale-request re-drive through the
+   retained offer URL (`redriveStaleHandoff`, which runs instead while the
+   worker still holds that URL), the extension removes the cookies of exactly
+   the dead page's host in the tab's own cookie store (host-only cookies, and
    domain cookies whose domain is that host), with the `cookies` permission
    and only where it holds host permission for that host
    (`extension/src/background.ts:clearDeadIdentityProviderCookies`). The harm
    is bounded: it signs the person out of that one identity-provider host
-   only, once per sign-in occurrence (the `signin_dead_reissued` marker); a
-   parent domain, other subdomains, and provider, adapter and library hosts
-   keep their cookies, and a failed removal does not stop the re-issue.
+   only, once per sign-in occurrence across both paths (the
+   `signin_cookies_cleared` marker, cleared when the sign-in settles off the
+   identity provider); a parent domain, other subdomains, and provider,
+   adapter and library hosts keep their cookies, and a failed removal does
+   not stop the navigation.
 3. **Staleness is handled on return, in place.** If the operator returns after
    a long absence (default 15 minutes, a documented constant) and the tab is
    still on an authentication host with no navigation since the absence began,

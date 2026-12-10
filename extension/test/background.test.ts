@@ -32268,11 +32268,16 @@ class FakeCookies {
 
 const IDP_HOST = new URL(STALE_IDP_URL).hostname;
 
-/** A sign-in that waits at the identity provider, a worker restart (the
- * offer's URL is gone, so the dead-page re-issue is the path that runs), and
- * a jar holding the identity provider's cookies beside a parent domain's and
- * other subdomains'. */
-async function staleCookieSignIn(jobID: string, opts: { hostPermission: boolean }) {
+/** A sign-in that waits at the identity provider and a jar holding the
+ * identity provider's cookies beside a parent domain's and other
+ * subdomains'. By default the worker restarts first (the offer's URL is
+ * gone, so the dead-page re-issue is the path that runs); `restart: false`
+ * keeps the URL, so the stale-request re-drive runs. `landing` makes the
+ * identity provider's host a provider, adapter or library host. */
+async function staleCookieSignIn(
+  jobID: string,
+  opts: { hostPermission: boolean; restart?: boolean; landing?: "provider" | "adapter" | "library" },
+) {
   const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, jobID, { windows: true, idle: true });
   await h.idle!.set("idle");
   const tabID = await firstWaitsAtSignIn(h, jobID);
@@ -32291,10 +32296,20 @@ async function staleCookieSignIn(jobID: string, opts: { hostPermission: boolean 
     contains: async (perm) =>
       (opts.hostPermission && perm.origins.length === 1 && perm.origins[0] === `https://${IDP_HOST}/*`) || resolverOnly(perm),
   };
-  h.clock.now += 5 * 60_000;
-  const next = restartWorker(h);
-  await next.bridge.start();
-  await next.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN, "https://other.example.edu"] }));
+  if (opts.landing === "adapter") h.deps.adapterSpecs.push({ ...PROVIDER_ADAPTER, hosts: [IDP_HOST] });
+  if (opts.landing === "provider")
+    h.backend.store = patchJob(h.backend.store, jobID, { provider_hosts: [...OPEN_AUTH_OFFER_HOSTS, IDP_HOST] });
+  const resolverOrigins = [EVIDENCED_ORIGIN, "https://other.example.edu", ...(opts.landing === "library" ? [`https://${IDP_HOST}`] : [])];
+  let next = h;
+  // Minutes pass: the worker sleeps and loses the offer's URL, so the
+  // stale-request re-drive cannot run and the dead-page re-issue does.
+  const restart = async () => {
+    next.clock.now += 5 * 60_000;
+    next = restartWorker(next);
+    await next.bridge.start();
+    await next.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: resolverOrigins }));
+  };
+  if (opts.restart !== false) await restart();
   const fresh = "https://resolver.example.edu/openurl?fresh=1";
   const stale = async () => {
     await next.tabs.userNavigate(tabID, STALE_IDP_URL);
@@ -32309,7 +32324,7 @@ async function staleCookieSignIn(jobID: string, opts: { hostPermission: boolean 
   };
   const reissues = () => next.tabs.navigations.filter((navigation) => navigation.tabID === tabID && navigation.url === fresh);
   const linkRequests = () => next.frames().filter((frame) => frame.type === "handoff_link_request");
-  return { next, tabID, cookies, stale, answerLink, reissues, linkRequests };
+  return { get next() { return next; }, tabID, cookies, restart, stale, answerLink, reissues, linkRequests };
 }
 
 test("a dead identity-provider page removes only that host's cookies, then re-issues the route once; a parent domain's and other subdomains' cookies stay", async () => {
@@ -32365,6 +32380,44 @@ test("a cookie removal that throws does not stop the dead identity-provider page
   expect(cookies.jar).toHaveLength(5);
   expect(reissues()).toHaveLength(1);
 });
+
+test("a stale-request page re-driven through the retained offer URL removes only that host's cookies once, then re-drives", async () => {
+  const { next, tabID, cookies, stale } = await staleCookieSignIn("job_stale_cookie_redrive", { hostPermission: true, restart: false });
+  const before = next.tabs.navigations.length;
+  await stale();
+  expect(cookies.removed.map((removal) => removal.name).sort()).toEqual(["idp_persistent", "idp_session"]);
+  expect(cookies.jar.map((cookie) => cookie.name).sort()).toEqual(["campus_sso", "child_session", "sibling_session"]);
+  expect(next.tabs.navigations.slice(before).filter((navigation) => navigation.tabID === tabID && navigation.url === OPENURL)).toHaveLength(1);
+  expect(next.frames().filter((frame) => frame.type === "handoff_link_request")).toHaveLength(0);
+});
+
+test("a stale-request re-drive and then a dead-page re-issue in the same sign-in remove the identity provider's cookies once", async () => {
+  const ctx = await staleCookieSignIn("job_stale_cookie_redrive_then_reissue", { hostPermission: true, restart: false });
+  await ctx.stale();
+  expect(ctx.cookies.removed).toHaveLength(2);
+  // The identity provider sets its cookies again; the worker sleeps and
+  // loses the offer's URL; the route ends on the stale page again.
+  ctx.cookies.jar.push({ name: "idp_session", domain: IDP_HOST, path: "/", secure: true, storeId: "0" });
+  await ctx.restart();
+  await ctx.stale();
+  await ctx.answerLink();
+  expect(ctx.reissues()).toHaveLength(1);
+  expect(ctx.cookies.getAllCalls).toBe(1);
+  expect(ctx.cookies.removed).toHaveLength(2);
+  expect(ctx.cookies.jar.map((cookie) => cookie.name)).toContain("idp_session");
+});
+
+for (const landing of ["provider", "adapter", "library"] as const)
+  test(`a dead sign-in page on a ${landing} host keeps every cookie and is still re-issued`, async () => {
+    const ctx = await staleCookieSignIn(`job_stale_cookie_landing_${landing}`, { hostPermission: true, landing });
+    await ctx.stale();
+    await ctx.answerLink();
+    // The rule ran: the route is re-issued, without the removal.
+    expect(ctx.reissues()).toHaveLength(1);
+    expect(ctx.cookies.getAllCalls).toBe(0);
+    expect(ctx.cookies.removed).toEqual([]);
+    expect(ctx.cookies.jar).toHaveLength(5);
+  });
 
 for (const presence of ["idle", "active"] as const)
   test(`a cancelled job's tab that is active in a focused window ${presence === "idle" ? "closes when the browser is idle" : "stays while the operator is at the browser"}`, async () => {
