@@ -1141,3 +1141,69 @@ func TestAgentGateV2ThroughSync(t *testing.T) {
 		t.Fatalf("rejected notice was recorded: %v", gates)
 	}
 }
+
+// A model-supplied goto that names a host inside the user's network is an
+// unusable answer; the daemon-resolved url sources are not model-supplied.
+func TestAgentDecisionV2RefusesPrivateGotoTargets(t *testing.T) {
+	for raw, private := range map[string]bool{
+		"https://publisher.example/article":   false,
+		"https://localhost:8443/admin":        true,
+		"https://router.home.arpa/":           true,
+		"https://192.168.1.1/setup":           true,
+		"https://169.254.169.254/latest/meta": true,
+		"https://[fd00::1]/":                  true,
+		"https://2130706433/":                 true,
+		"https://printer.local/":              true,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			b, jobs, id, request := newAgentAttemptV2(t, decideAction(acquisitionagent.BackendAction{Kind: acquisitionagent.ActionGoto, URL: raw}, nil), handoffWork())
+			submitAgentV2(t, b, id, request)
+			result := decodeAgentV2(t, awaitAgentFrames(t, b))
+			receipts := agentEvents(t, jobs, id, "browser.agent_decision_completed")
+			if len(receipts) != 1 {
+				t.Fatalf("receipts=%v", receipts)
+			}
+			if !private {
+				if result.Outcome != "decision" || result.Action == nil || result.Action.URL != raw || receipts[0]["refusal"] != nil {
+					t.Fatalf("public goto refused: %+v %v", result, receipts[0])
+				}
+				return
+			}
+			if result.Outcome != "unavailable" || result.Action != nil || receipts[0]["refusal"] != "private_address" || receipts[0]["outcome"] != "unavailable" {
+				t.Fatalf("private goto: result=%+v receipt=%v", result, receipts[0])
+			}
+		})
+	}
+}
+
+// The backend is offered a url source only when it resolves to a valid goto
+// address for this job, and a decision naming another is refused.
+func TestAgentDecisionV2OffersOnlyResolvableURLSources(t *testing.T) {
+	longTitle := strings.Repeat("題", 400) // its OpenURL route is past the 2000-byte goto limit
+	for _, tt := range []struct {
+		name string
+		work work.Work
+		want []string
+	}{
+		{"both", handoffWork(), []string{acquisitionagent.URLSourceDOI, acquisitionagent.URLSourceRoute}},
+		{"route too long", work.Work{DOI: "10.1002/example.42", Title: longTitle, Authors: []string{"Lovelace, Ada"}, Year: 2024}, []string{acquisitionagent.URLSourceDOI}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var seen atomic.Pointer[acquisitionagent.ObservationV2]
+			b, jobs, id, request := newAgentAttemptV2(t, decideAction(acquisitionagent.BackendAction{Kind: acquisitionagent.ActionGoto, URLSource: acquisitionagent.URLSourceRoute}, &seen), tt.work)
+			submitAgentV2(t, b, id, request)
+			result := decodeAgentV2(t, awaitAgentFrames(t, b))
+			if got := seen.Load(); got == nil || !slices.Equal(got.URLSources, tt.want) {
+				t.Fatalf("backend saw url sources %v, want %v", got, tt.want)
+			}
+			offered := slices.Contains(tt.want, acquisitionagent.URLSourceRoute)
+			if (result.Outcome == "decision") != offered {
+				t.Fatalf("result=%+v with route offered=%v", result, offered)
+			}
+			receipts := agentEvents(t, jobs, id, "browser.agent_decision_completed")
+			if !offered && (len(receipts) != 1 || receipts[0]["refusal"] != "invalid_decision") {
+				t.Fatalf("receipt=%v", receipts)
+			}
+		})
+	}
+}

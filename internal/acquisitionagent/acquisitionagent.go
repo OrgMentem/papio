@@ -74,6 +74,8 @@ type ControlV2 struct {
 // its controls, the executor's history lines for this attempt, and the text
 // sources a `type` action may name. It never carries query strings,
 // fragments, form values, cookies, storage, or challenge-frame content.
+// URLSources is set by the daemon, never by a wire peer: the goto url
+// sources it resolved to a valid address for this job.
 type ObservationV2 struct {
 	Revision    string      `json:"revision"`
 	DOI         string      `json:"doi"`
@@ -83,6 +85,7 @@ type ObservationV2 struct {
 	Controls    []ControlV2 `json:"controls"`
 	History     []string    `json:"history"`
 	TextSources []string    `json:"text_sources"`
+	URLSources  []string    `json:"-"`
 }
 
 // BackendAction is a backend's chosen action. A `type` names a TextSource and
@@ -300,6 +303,11 @@ func (o ObservationV2) Validate() error {
 			return errors.New("acquisitionagent: invalid or duplicate text source")
 		}
 	}
+	for i, source := range o.URLSources {
+		if !IsURLSource(source) || slices.Contains(o.URLSources[:i], source) {
+			return errors.New("acquisitionagent: invalid or duplicate url source")
+		}
+	}
 	if len(o.Controls) > MaxControlsV2 {
 		return errors.New("acquisitionagent: too many observation controls")
 	}
@@ -408,8 +416,8 @@ func (a BackendAction) fields() int {
 // ValidateDecisionV2 checks the observation, then the decision's references
 // against it (spec 3.2): the kind and every enum are known; fields that do not
 // belong to the kind are empty; a named control exists and is enabled; its
-// role fits the action; an option is in range; a text source was offered;
-// goto has exactly one of url_source and url; url is https without userinfo
+// role fits the action; an option is in range; a text or url source was
+// offered; goto has exactly one of url_source and url; url is https without userinfo
 // and at most 2000 bytes. It cannot establish that the browser still has this
 // observation's revision. Errors never quote decision or observation content.
 func ValidateDecisionV2(o ObservationV2, d DecisionV2) error {
@@ -452,8 +460,8 @@ func ValidateDecisionV2(o ObservationV2, d DecisionV2) error {
 	if a.TextSource != "" && (!IsTextSource(a.TextSource) || !slices.Contains(o.TextSources, a.TextSource)) {
 		return errors.New("acquisitionagent: text source was not offered")
 	}
-	if a.URLSource != "" && !IsURLSource(a.URLSource) {
-		return errors.New("acquisitionagent: unknown url source")
+	if a.URLSource != "" && (!IsURLSource(a.URLSource) || !slices.Contains(o.URLSources, a.URLSource)) {
+		return errors.New("acquisitionagent: url source was not offered")
 	}
 	if a.URL != "" {
 		if _, ok := GotoURLHost(a.URL); !ok {

@@ -86,7 +86,7 @@ func TestAgentValidCombinations(t *testing.T) {
 		"command":            "backend='command'\ncommand=['/usr/local/bin/agent','--fast']\n",
 		"command home":       "backend='command'\ncommand=['~/bin/agent']\n",
 		"limit lower bounds": "backend='typesafe'\nmax_decisions=1\nattempt_seconds=30\nrequest_seconds=5\n",
-		"limit upper bounds": "backend='typesafe'\nmax_decisions=500\nattempt_seconds=3600\nrequest_seconds=120\n",
+		"limit upper bounds": "backend='typesafe'\nmax_decisions=500\nattempt_seconds=600\nrequest_seconds=40\n",
 		"limits without one": "max_decisions=10\n",
 	} {
 		if _, err := loadAgentTOML(t, section); err != nil {
@@ -134,9 +134,9 @@ func TestAgentInvalidCombinationsNameTheKey(t *testing.T) {
 		"max_decisions low":         {"max_decisions=-1\n", "agent.max_decisions"},
 		"max_decisions high":        {"max_decisions=501\n", "agent.max_decisions"},
 		"attempt_seconds low":       {"attempt_seconds=29\n", "agent.attempt_seconds"},
-		"attempt_seconds high":      {"attempt_seconds=3601\n", "agent.attempt_seconds"},
+		"attempt_seconds high":      {"attempt_seconds=601\n", "agent.attempt_seconds"},
 		"request_seconds low":       {"request_seconds=4\n", "agent.request_seconds"},
-		"request_seconds high":      {"request_seconds=121\n", "agent.request_seconds"},
+		"request_seconds high":      {"request_seconds=41\n", "agent.request_seconds"},
 		"secret key":                {"backend='openai'\nmodel='m'\nbase_url='https://api.example.org/v1'\napi_key='not-a-real-key'\n", "api_key"},
 	} {
 		_, err := loadAgentTOML(t, tc.section)
@@ -164,7 +164,7 @@ func TestAgentCredentialReferenceKeepsOpenAISettings(t *testing.T) {
 	if want := (Agent{Backend: "openai", Model: "m", BaseURL: "https://api.example.org/v1", MaxDecisions: 9, CredentialRef: agentTestRef}); !reflect.DeepEqual(*bound.Agent, want) {
 		t.Fatalf("agent = %+v", *bound.Agent)
 	}
-	command, err := cfg.WithAgent(&Agent{Backend: "command", Command: []string{"/bin/agent"}, RequestSeconds: 60})
+	command, err := cfg.WithAgent(&Agent{Backend: "command", Command: []string{"/bin/agent"}, RequestSeconds: 35})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestAgentCredentialReferenceKeepsOpenAISettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Agent{Backend: "typesafe", RequestSeconds: 60, CredentialRef: agentTestRef}); !reflect.DeepEqual(*bound.Agent, want) {
+	if want := (Agent{Backend: "typesafe", RequestSeconds: 35, CredentialRef: agentTestRef}); !reflect.DeepEqual(*bound.Agent, want) {
 		t.Fatalf("binding a key to a command profile: %+v", *bound.Agent)
 	}
 	if command.Agent.Backend != "command" || command.Agent.Command[0] != "/bin/agent" {

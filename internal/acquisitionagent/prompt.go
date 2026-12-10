@@ -63,15 +63,21 @@ type Prompt struct {
 // 255 choice criteria and the instructions. Real pages fit without trimming.
 const MaxObservationBytes = 64 << 10
 
+// keptTextLines is how many leading text lines survive trimming until every
+// enabled control that is not a PDF link is gone: the heading and the
+// access message come first on a page, its download button may come last.
+const keptTextLines = 40
+
 // BoundObservation returns o when its JSON encoding fits MaxObservationBytes,
-// otherwise a trimmed copy that fits. Trimming is deterministic and keeps the
-// observation valid: whole options from the end of each select (from the
-// last control backward; every select keeps one), then controls from the end
-// that are not PDF links, then text lines from the end, then PDF links from
-// the end. The work, page, history and text sources are never trimmed and
-// fit alone. Build the prompt from the returned observation, so the offered
-// actions match the controls actually sent; a decision valid for it is valid
-// for o. The caller's slices are never modified.
+// otherwise a trimmed copy that fits. Trimming is deterministic, always from
+// the end, and stops as soon as the observation fits: whole options (every
+// select keeps one); disabled controls that are not PDF links; text lines
+// down to the first 40; enabled controls that are not PDF links; the
+// remaining text lines; PDF links. The work, page, history and sources are
+// never trimmed and fit alone. Build the prompt from the returned
+// observation, so the offered actions match the controls actually sent; a
+// decision valid for it is valid for o. The caller's slices are never
+// modified.
 func BoundObservation(o ObservationV2) ObservationV2 {
 	return boundObservation(o, MaxObservationBytes)
 }
@@ -99,25 +105,28 @@ func boundObservation(o ObservationV2, budget int) ObservationV2 {
 		}
 		controls[i].Options = options
 	}
-	isPDFLink := func(c ControlV2) bool { return c.Role == "link" && c.PDF != nil && *c.PDF }
-	for _, keepPDF := range []bool{true, false} {
+	dropControls := func(drop func(ControlV2) bool) {
 		for i := len(controls) - 1; i >= 0 && size > budget; i-- {
-			if keepPDF && isPDFLink(controls[i]) {
-				continue
+			if drop(controls[i]) {
+				size -= removed(controls[i], len(controls))
+				controls = slices.Delete(controls, i, i+1)
 			}
-			size -= removed(controls[i], len(controls))
-			controls = slices.Delete(controls, i, i+1)
-		}
-		if keepPDF {
-			text := o.Text
-			for len(text) > 0 && size > budget {
-				size -= removed(text[len(text)-1], len(text))
-				text = text[:len(text)-1]
-			}
-			o.Text = text
 		}
 	}
-	o.Controls = controls
+	text := o.Text
+	dropText := func(keep int) {
+		for len(text) > keep && size > budget {
+			size -= removed(text[len(text)-1], len(text))
+			text = text[:len(text)-1]
+		}
+	}
+	isPDFLink := func(c ControlV2) bool { return c.Role == "link" && c.PDF != nil && *c.PDF }
+	dropControls(func(c ControlV2) bool { return c.Disabled && !isPDFLink(c) })
+	dropText(keptTextLines)
+	dropControls(func(c ControlV2) bool { return !isPDFLink(c) })
+	dropText(0)
+	dropControls(func(ControlV2) bool { return true })
+	o.Text, o.Controls = text, controls
 	return o
 }
 
@@ -131,7 +140,8 @@ func encodedSize(v any) int {
 
 // NewPrompt offers, for a valid observation, exactly the actions that
 // ValidateDecisionV2 accepts for it: a control action names an enabled
-// control whose role fits the kind, and a type names an offered text source.
+// control whose role fits the kind, a type names an offered text source, and
+// a goto names a url source the daemon resolved (URLSources).
 // An observation shaped like a v1 conversion (no page, text, history, text
 // sources, or v2-only control fields) is offered only click, wait and blocked,
 // the kinds a v1 request can carry.
@@ -141,8 +151,13 @@ func NewPrompt(o ObservationV2) Prompt {
 	if v1 {
 		p.Actions = append(p.Actions, ActionWait)
 	} else {
-		p.Actions = append(p.Actions, ActionWait, ActionBack, ActionDone, "scroll:down", "scroll:up",
-			"goto:"+URLSourceDOI, "goto:"+URLSourceRoute, ActionSavePDF)
+		p.Actions = append(p.Actions, ActionWait, ActionBack, ActionDone, "scroll:down", "scroll:up")
+		for _, source := range urlSources {
+			if slices.Contains(o.URLSources, source) {
+				p.Actions = append(p.Actions, "goto:"+source)
+			}
+		}
+		p.Actions = append(p.Actions, ActionSavePDF)
 	}
 	for _, blocker := range blockers {
 		p.Actions = append(p.Actions, "blocked:"+blocker)

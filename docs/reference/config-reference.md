@@ -172,8 +172,11 @@ seconds per backend call; `[agent]` sets these ceilings. Failures consume their
 call reservation; retries do not reset the budget.
 
 The daemon removes the key from its process environment after reading it, before
-starting PDF workers, hooks or other integrations. A `command` backend never
-receives a `PAPIO_` variable or a key. Credential setup is a CLI command.
+starting PDF workers, hooks or other integrations. A `command` backend inherits
+the daemon's other environment variables, so your program can read its own, such
+as its model service's key; only *papio*'s credential variables (`PAPIO_`
+variables and any variable a credential reference names) are removed.
+Credential setup is a CLI command.
 
 ### `[agent]`
 
@@ -185,14 +188,23 @@ receives a `PAPIO_` variable or a key. Credential setup is a CLI command.
 | `command` | list of strings | empty | Required for `command`, and only for it: the program and its arguments, run once for each decision with no shell. The first element is an absolute path; a leading `~/` is allowed. The program reads `{"instructions", "observation", "actions"}` as JSON on standard input and writes one answer object on standard output, at most 64 KiB, within `request_seconds`. A non-zero exit or any other output is an unusable answer. |
 | `credential_ref` | string | empty | The key's reference, written by `papio config agent set`; allowed with `typesafe` and `openai` only. |
 | `max_decisions` | integer | `60` | Decisions per drive permit, 1 to 500. `0` or absent uses the default. |
-| `attempt_seconds` | integer seconds | `600` | Wall time of one drive attempt from its first decision, 30 to 3600. `0` or absent uses the default. |
-| `request_seconds` | integer seconds | `30` | Deadline of one backend call, 5 to 120. `0` or absent uses the default. |
+| `attempt_seconds` | integer seconds | `600` | Wall time of one drive attempt from its first decision, 30 to 600; the extension ends an attempt after 600 seconds. `0` or absent uses the default. |
+| `request_seconds` | integer seconds | `30` | Deadline of one backend call, 5 to 40; the extension discards a decision request after 45 seconds. `0` or absent uses the default. |
+
+Each observation is trimmed to at most 64 KiB of JSON before it is sent, always
+from the end and only as far as needed: options (each list keeps one), disabled
+controls, text lines down to the first 40, enabled controls, the remaining text
+lines, and last the links marked as PDF; the offered actions always match the
+controls sent. `goto:doi` and `goto:route` are offered only when the daemon can
+resolve them to a valid address for the job.
 
 An answer from `openai` or `command` is one JSON object: `{"action": "KEY"}`,
 where `KEY` is one of the offered action keys, or `{"action": "goto", "url":
 "https://…"}`. Extra fields, a key that was not offered, or a `goto` address
 that is not `https`, has userinfo or is longer than 2,000 bytes make the answer
-unusable.
+unusable. A `goto` address whose host is inside your own network (`localhost`,
+a `.local`, `.localhost`, `.internal` or `.home.arpa` name, or a loopback,
+private, link-local or unspecified IP address) is also unusable.
 
 ## Top-level keys
 
