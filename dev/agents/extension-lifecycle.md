@@ -73,6 +73,15 @@ Read this reference before work in this area. Paths in code spans and commands a
   path is derived from the popup path (`OFFSCREEN_PAGE_PATH`), per the `dist/` rule
   above. The viewer download rule stays off for agent jobs (`ctx.agentLoops`), so
   `save_pdf` is the one mechanism for an agent job's PDF tab.
+- **The sign-in wait lives in durable state, not in worker memory.** A wait starts
+  only through `enterSignInWait` and is the job's `auth_pending` status plus its
+  sign-in record (`extension/src/signin-surface.ts`: `page_tab_id`, `renewed_at`,
+  the renewal occurrence and next ordinal). So a restarted worker still ends the
+  wait at the first commit off the identity provider (`onSignInCommit`), and
+  `renewSignInWalls` resumes renewals from the keep-alive alarm with ordinals above
+  any already sent. The in-memory maps (`signInPageTabs`, `wallRenewedAt`) are
+  caches of that record. Rules for which pages count as sign-in are in
+  [Browser sessions](browser-sessions.md).
 
 ## Current reload procedure
 

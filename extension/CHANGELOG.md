@@ -45,6 +45,31 @@ for the full pre-split extension history.
   which has no visible surface, to make a local download address for the
   paper's one download into its folder. The document exists only while that
   save runs. It adds no install warning, and Firefox does not request it.
+- **A paper that needs no sign-in starts at once.** When the daemon says a
+  handoff needs no sign-in, the extension drives it as soon as a drive slot is
+  free. It no longer waits for evidence of a library session, a page seen
+  earlier, or your return to the browser; another paper waiting at a sign-in
+  page does not hold it back. Measured 2026-12-10: such a paper waited six
+  minutes until someone signed in to the library's discovery site. An older
+  daemon that does not say keeps the earlier behaviour.
+- **A refusal page is no longer treated as a sign-in wait.** A page counts as
+  a sign-in only on an identity provider's host or sign-in address, or when it
+  shows a password field. A publisher page whose address merely contains a
+  word like "login", such as one saying your organisation is not recognised,
+  now goes to the agent instead of waiting. A sign-in wait ends at the first
+  page after the identity provider, whether that page grants access or refuses
+  it; a second identity-provider step keeps the wait.
+- **A dead page no longer holds the papers behind it.** When the paper that
+  holds a drive slot or your institution's sign-in ends without a PDF (refused,
+  blocked, cancelled, its tab closed, or out of agent budget), the slot is
+  freed and the next queued paper starts in the same pass, and the daemon is
+  told so it can release the sign-in. Measured 2026-12-10: behind one such
+  page, a paper opened four minutes later was first driven 26 minutes later.
+- **A sign-in page someone is still using keeps its place.** While the tab
+  still shows the sign-in page, the extension tells the daemon every five
+  minutes, so a long sign-in does not lose the institution's turn to another
+  paper; once the tab leaves the sign-in page, it stops. A worker restart keeps
+  the wait and opens no second tab.
 - **A sign-in tab is no longer closed on a clock.** The three-minute drive
   timeout used to start when the tab opened, park the paper, detach the job and
   ask to close the tab; the five-minute reconcile pass then removed it as soon
