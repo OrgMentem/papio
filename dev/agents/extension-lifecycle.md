@@ -84,6 +84,24 @@ Read this reference before work in this area. Paths in code spans and commands a
   The in-memory maps (`signInPageTabs`, `wallRenewedAt`, `wallLeases`) are
   caches of that record. Rules for which pages count as sign-in are in
   [Browser sessions](browser-sessions.md).
+- **A dead identity-provider page gets one re-issue, and its host's cookies go
+  first.** A waiting tab that made progress and settles on an identity-provider
+  page with nothing to do (`reissueDeadSignInPage`: a stale-request or error
+  page) is re-issued once per sign-in occurrence; the durable
+  `signin_dead_reissued` marker is the once-only latch. While the worker still
+  holds the offer URL, a stale-request page is re-driven through it instead
+  (`redriveStaleHandoff`). Immediately before either navigation,
+  `clearDeadIdentityProviderCookies` removes the cookies of exactly the dead
+  page's host in the tab's cookie store (Chrome: the store from
+  `cookies.getAllCookieStores` that lists the tab; Firefox: `tab.cookieStoreId`),
+  at most once per sign-in occurrence across both paths (the durable
+  `signin_cookies_cleared` marker, cleared with the other sign-in route fields
+  when the tab settles off the identity provider). It never touches a parent
+  domain, another subdomain, or a provider, adapter or library host, skips
+  removal without host permission for that host, and a failed removal never
+  blocks the navigation. It logs the count only. Without it an identity
+  provider with an old session cookie answers every re-issue with the same
+  stale page (ADR-0028, amendment 2026-12-11).
 
 ## Current reload procedure
 

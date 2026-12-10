@@ -1231,6 +1231,27 @@ type ClaimConsultResult =
   | { kind: "park"; dependentCount: number }
   | { kind: "refuse" };
 
+/** The chrome.cookies fields the dead identity-provider page rule reads. It
+ * never reads or logs a value or a name beyond the remove call. */
+export interface CookieLike {
+  name: string;
+  domain: string;
+  path: string;
+  secure: boolean;
+  storeId?: string | undefined;
+  partitionKey?: CookiePartitionKeyLike | undefined;
+}
+export interface CookiePartitionKeyLike {
+  topLevelSite?: string | undefined;
+  hasCrossSiteAncestor?: boolean | undefined;
+}
+export interface CookieRemoval {
+  url: string;
+  name: string;
+  storeId?: string;
+  partitionKey?: CookiePartitionKeyLike;
+}
+
 export interface BridgeDeps {
   /** Firefox can expose an ignored filename event. Its runtime API identifies
    * the browser independently of that compatibility stub. */
@@ -1470,6 +1491,16 @@ export interface BridgeDeps {
   permissions: {
     contains(perm: { origins: string[] }): Promise<boolean>;
   };
+  /** chrome.cookies seam, used only by the dead identity-provider page rule:
+   * before its one re-issue it removes the cookies of exactly that page's
+   * host (reissueDeadSignInPage). Absent: the re-issue runs without it. */
+  cookies?: {
+    getAll(details: { domain: string; storeId?: string }): Promise<CookieLike[]>;
+    remove(details: CookieRemoval): Promise<unknown>;
+    /** Chrome: the store a tab uses (incognito has its own). Firefox names
+     * it on the tab (`cookieStoreId`). */
+    getAllCookieStores?(): Promise<{ id: string; tabIds: number[] }[]>;
+  };
   /** Durable user settings (chrome.storage.local): informed consent for
    * auto-accepting publisher terms, and the background work-window toggle. */
   settings: {
@@ -1682,6 +1713,10 @@ interface SignInRouteState {
   /** This wait already re-issued its route once from a dead
    * identity-provider page. */
   signin_dead_reissued?: true | undefined;
+  /** This sign-in occurrence already removed its dead identity-provider
+   * host's cookies, by the dead-page re-issue or the stale-request re-drive:
+   * at most one removal per occurrence across both. */
+  signin_cookies_cleared?: true | undefined;
 }
 
 /** A started generic epoch's terminal result that has not been sent yet. */
@@ -5354,8 +5389,12 @@ export class Bridge {
    * after the person signed in, or another error page (`recognized`: the
    * auth-failure detector named it). Re-issue the route once per wait, in
    * the same tab: a fresh link from the daemon, as the stale-on-return
-   * re-issue gets, else the offer's own route. A second dead page keeps the
-   * tab and the wait. Returns whether a re-issue was started. */
+   * re-issue gets, else the offer's own route. Immediately before that one
+   * re-issue, remove the cookies of exactly the dead page's host: an
+   * identity provider whose own session cookie is old answers every later
+   * sign-in with the same stale page until they go
+   * (clearDeadIdentityProviderCookies). A second dead page keeps the tab and
+   * the wait. Returns whether a re-issue was started. */
   private async reissueDeadSignInPage(job: ActiveJob, tabID: number, url: string, recognized: boolean): Promise<boolean> {
     const state = job as ActiveJob & SignInRouteState;
     if (job.tab_id !== tabID || state.signin_progress_at === undefined || state.signin_dead_reissued === true) return false;
@@ -5390,12 +5429,80 @@ export class Bridge {
       if (job?.status !== "auth_pending" || job.tab_id !== tabID) return;
       const tab = await this.deps.tabs.get(tabID);
       if (tab.url !== deadURL) return;
+      await this.clearDeadIdentityProviderCookies(jobID, tab, tabID, deadURL);
       await this.deps.tabs.update(tabID, { url: route });
     } catch {
       // The tab or the daemon went away; the tab and the wait stay.
     } finally {
       this.releaseEffectGovernor(owner, effectToken, false);
       this.wakeEffectGovernor();
+    }
+  }
+
+  /** Remove the cookies of exactly the dead identity-provider page's host,
+   * in the tab's own cookie store: host-only cookies of that host and domain
+   * cookies whose domain is that host. A parent domain's cookies and other
+   * subdomains' stay. Called before the dead-page re-issue and before the
+   * stale-request re-drive; at most once per sign-in occurrence across both
+   * (`signin_cookies_cleared`, cleared when the sign-in settles off the
+   * identity provider). Skipped for a host that is a provider, adapter or
+   * library host (an acquisition landing is never signed out), and without
+   * host permission for it (the cookies API needs it). Never throws: a
+   * failed removal leaves the navigation to run as before. Logs the count
+   * only, never a cookie name or value. */
+  private async clearDeadIdentityProviderCookies(jobID: string, tab: TabInfo, tabID: number, deadURL: string): Promise<void> {
+    const cookies = this.deps.cookies;
+    if (cookies === undefined) return;
+    try {
+      const url = new URL(deadURL);
+      const host = url.hostname.toLowerCase();
+      const job = findByJob(this.store, jobID) as (ActiveJob & SignInRouteState) | undefined;
+      if (job === undefined || job.signin_cookies_cleared === true) return;
+      const libraryHosts = [...(this.store.resolverOrigins ?? []), ...(job.institution_origin === undefined ? [] : [job.institution_origin])]
+        .flatMap((origin) => {
+          try {
+            return [new URL(origin).hostname.toLowerCase()];
+          } catch {
+            return [];
+          }
+        });
+      if (hostMatches(host, job.provider_hosts) || libraryHosts.includes(host) ||
+        this.deps.adapterSpecs.some((spec) => adapterSupportsHost(host, spec))) {
+        console.info("papio: dead sign-in page cookies kept: the host is an acquisition landing", jobID);
+        return;
+      }
+      if (!(await this.deps.permissions.contains({ origins: [`${url.protocol}//${host}/*`] }).catch(() => false))) {
+        console.info("papio: dead sign-in page cookies kept: no host permission", jobID);
+        return;
+      }
+      let storeId = tab.cookieStoreId;
+      if (storeId === undefined && cookies.getAllCookieStores !== undefined)
+        storeId = (await cookies.getAllCookieStores()).find((store) => store.tabIds.includes(tabID))?.id;
+      // Never fall back to the default store for a private tab.
+      if (storeId === undefined && tab.incognito === true) return;
+      const marked: SignInRouteState = { signin_cookies_cleared: true };
+      await this.update((s) => patchJob(s, jobID, marked as Partial<ActiveJob>));
+      const found = await cookies.getAll({ domain: host, ...(storeId === undefined ? {} : { storeId }) });
+      let removed = 0;
+      for (const cookie of found) {
+        const domain = cookie.domain.replace(/^\./, "").toLowerCase();
+        if (domain !== host) continue;
+        try {
+          const cookieStore = cookie.storeId ?? storeId;
+          await cookies.remove({
+            url: `${cookie.secure ? "https" : "http"}://${domain}${cookie.path}`,
+            name: cookie.name,
+            ...(cookieStore === undefined ? {} : { storeId: cookieStore }),
+            ...(cookie.partitionKey === undefined ? {} : { partitionKey: cookie.partitionKey }),
+          });
+          removed += 1;
+        } catch {
+          // One cookie that will not go does not stop the others.
+        }
+      }
+      console.info(`papio: removed ${removed} identity-provider cookie(s) before reopening a dead sign-in page's route`, jobID);
+    } catch {
+      console.info("papio: dead sign-in page cookie removal failed; reopening its route without it", jobID);
     }
   }
 
@@ -19486,7 +19593,7 @@ export class Bridge {
           ...(childLanding ? { tab_id: tabID, claim_tab_id: job.claim_tab_id ?? job.tab_id } : {}),
           // The tab settled on a page that is not a sign-in page: this job no
           // longer holds its institution's latch.
-          ...({ signin_route_at: undefined, signin_progress_at: undefined, signin_dead_reissued: undefined } satisfies SignInRouteState),
+          ...({ signin_route_at: undefined, signin_progress_at: undefined, signin_dead_reissued: undefined, signin_cookies_cleared: undefined } satisfies SignInRouteState),
         }),
       );
     } catch (error) {
@@ -19736,6 +19843,17 @@ export class Bridge {
         return false;
       }
       await this.chargeAuthAttempt(job.job_id, job.tab_id);
+      // The re-drive is committed: before it, remove the stale identity
+      // provider host's cookies, or the fresh exchange meets the same stale
+      // page. Shares the dead-page re-issue's once-per-occurrence bound.
+      try {
+        const tab = await this.deps.tabs.get(job.tab_id);
+        if (typeof tab.url === "string" && isAuthenticationURL(tab.url) &&
+          detectAuthFailure(tab.url, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? ""))
+          await this.clearDeadIdentityProviderCookies(job.job_id, tab, job.tab_id, tab.url);
+      } catch {
+        // The tab is gone; the re-drive below decides what that means.
+      }
       if (
         !this.handoffDrives.has(job.job_id) &&
         this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT
@@ -27281,6 +27399,15 @@ function realDeps(): BridgeDeps {
     permissions: {
       contains: (perm) => chrome.permissions.contains(perm),
     },
+    // Both browsers: Firefox's cookies API takes the same calls and names a
+    // tab's store on the tab (`cookieStoreId`).
+    ...(chrome.cookies === undefined ? {} : {
+      cookies: {
+        getAll: (details) => chrome.cookies.getAll(details),
+        remove: (details) => chrome.cookies.remove(details),
+        getAllCookieStores: () => chrome.cookies.getAllCookieStores(),
+      },
+    }),
     settings: {
       async getTermsConsent() {
         try {

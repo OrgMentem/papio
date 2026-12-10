@@ -18,6 +18,13 @@ Read this reference before work in this area. Paths in code spans and commands a
   2 MiB fails). `build.ts` drops both from `firefox/manifest.json`, builds
   `dist/offscreen.{html,js}` for Chrome only, and agent actions v2 is not advertised
   on Firefox.
+- **`cookies` is requested on both browsers.** The dead identity-provider page
+  rule (`extension/src/background.ts:clearDeadIdentityProviderCookies`) makes the
+  same `getAll`/`remove` calls on each; only the tab's store differs (Chrome:
+  `cookies.getAllCookieStores`, Firefox: `tab.cookieStoreId`). Both need host
+  permission for the cookie's host, which Firefox grants at runtime only.
+  Firefox with first-party isolation refuses the call without
+  `firstPartyDomain`; the rule then re-issues without removal, as before.
 - Firefox treats MV3 `host_permissions` as **runtime opt-in** — the options page must let
   the user grant them (Chrome grants at install). Same gecko id (`papio@orgmentem.com`) as
   the Web Store build, so the native host `allowed_extensions` matches.

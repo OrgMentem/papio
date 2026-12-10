@@ -298,6 +298,12 @@ job's folder with the `downloads` permission. The listener returns at once for
 every other response. It does not change, block, or redirect a request, and
 Firefox reports responses to it only on hosts *papio* already has access to.
 The PDF bytes go only to your download folder.
+`cookies` lets *papio* recover a sign-in that ends on an identity provider's
+"stale request" or error page after progress: before it opens the sign-in
+route again in that tab, once per sign-in, it removes the cookies of exactly
+that page's host in the tab's own cookie store. Cookies of the parent domain
+and of other subdomains stay, a provider or library host is never cleared, and
+without host access to that site nothing is removed. It reads no cookie value.
 
 Host access splits into two tiers. Three host permissions are required and
 granted at install on Chrome: `https://*.alma.exlibrisgroup.com/*` and
@@ -310,9 +316,10 @@ extension UI on a user gesture, revocable at any time. That optional tier also
 includes one broad entry, `https://*/*`, offered in the options page as a single
 **All sites** toggle for people who would rather not approve each provider
 individually; like every optional grant it is never requested at install and can
-be revoked at any time. *papio* does not request `<all_urls>`, `cookies`, or
-`debugger`, and it requests no host permission for Example University's or any
-other institution's own login domain.
+be revoked at any time. *papio* does not request `<all_urls>` or `debugger`,
+and it requests no host permission for Example University's or any other
+institution's own login domain; the `cookies` removal above therefore runs
+only where you granted access to that domain, for example with **All sites**.
 Selecting delegated mode does not grant a browser permission.
 
 The link to the browser carries metadata for ordinary download and handoff frames,

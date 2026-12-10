@@ -26,7 +26,8 @@
     "webNavigation",
     "idle",
     "declarativeNetRequestWithHostAccess",
-    "offscreen"
+    "offscreen",
+    "cookies"
   ],
   "host_permissions": [
     "https://*.alma.exlibrisgroup.com/*",
