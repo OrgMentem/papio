@@ -4,8 +4,11 @@ package browser
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"papio/internal/acquisitionagent"
 	"papio/internal/job"
@@ -15,10 +18,49 @@ import (
 
 const (
 	agentFallbackFeature = "agent_fallback_v1"
+	// Defaults for SetAgentLimits.
 	agentDecisionLimit   = 60
 	agentAttemptDuration = 10 * time.Minute
 	agentRequestDuration = 30 * time.Second
 )
+
+// agentRequest is one decision request of either wire, normalized so the
+// mailbox, budget, and authority code serve both. observation is what the
+// backend sees: a v1 observation converted to v2, or a v2 observation whose
+// text_sources were intersected with what the daemon can resolve. wireDigest
+// is the exact wire payload, for retransmission matching.
+type agentRequest struct {
+	wire           int
+	requestID      string
+	driveAttemptID string
+	ordinal        int64
+	strategy       string
+	revision       string
+	observation    acquisitionagent.ObservationV2
+	wireDigest     string
+}
+
+func agentRequestV1(p *protocol.AgentDecideRequestV1Payload) agentRequest {
+	raw, _ := json.Marshal(p)
+	return agentRequest{wire: 1, requestID: p.RequestID, driveAttemptID: p.DriveAttemptID, ordinal: p.Ordinal,
+		strategy: p.Strategy, revision: p.Revision, observation: p.Observation.V2(), wireDigest: string(raw)}
+}
+
+func agentRequestV2(p *protocol.AgentDecideRequestV2Payload) agentRequest {
+	raw, _ := json.Marshal(p)
+	observation := p.Observation
+	observation.Controls = slices.Clone(p.Observation.Controls)
+	return agentRequest{wire: 2, requestID: p.RequestID, driveAttemptID: p.DriveAttemptID, ordinal: p.Ordinal,
+		strategy: p.Strategy, revision: p.Revision, observation: observation, wireDigest: string(raw)}
+}
+
+// agentOutcome is a result before it is framed for its wire.
+type agentOutcome struct {
+	outcome string
+	detail  string
+	choice  string                  // wire 1
+	action  *protocol.AgentActionV2 // wire 2
+}
 
 // An in-memory reply mailbox, not acquisition authority. The existing durable
 // effect permit authorizes the attempt; job events reserve its inference budget.
@@ -30,9 +72,12 @@ type pendingAgentDecision struct {
 	generation int64
 	permitID   string
 	deadline   time.Time
-	request    protocol.AgentDecideRequestV1Payload
-	cancel     context.CancelFunc
-	result     *protocol.AgentDecideResultV1Payload
+	request    agentRequest
+	// texts holds the resolved value of each text source offered to the
+	// backend. It lives only in this mailbox and never in a receipt.
+	texts  map[string]string
+	cancel context.CancelFunc
+	result *agentOutcome
 }
 
 // SetAcquisitionBackend is called during bootstrap, before serving browser IPC.
@@ -45,6 +90,24 @@ func (b *Bridge) SetAcquisitionBackend(backend acquisitionagent.Backend) {
 	}
 	b.agentDecisions = make(map[string]*pendingAgentDecision)
 	b.agentBackend = backend
+}
+
+// SetAgentLimits sets the decision count and attempt wall time of one drive
+// attempt, and the deadline of one backend request. A non-positive argument
+// keeps that limit's default (60 decisions, 10 minutes, 30 seconds).
+func (b *Bridge) SetAgentLimits(maxDecisions int, attempt, request time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.agentMaxDecisions, b.agentAttemptLimit, b.agentRequestLimit = agentDecisionLimit, agentAttemptDuration, agentRequestDuration
+	if maxDecisions > 0 {
+		b.agentMaxDecisions = maxDecisions
+	}
+	if attempt > 0 {
+		b.agentAttemptLimit = attempt
+	}
+	if request > 0 {
+		b.agentRequestLimit = request
+	}
 }
 
 // CloseAcquisitionBackend fences completions before the owning System closes
@@ -60,12 +123,20 @@ func (b *Bridge) CloseAcquisitionBackend() {
 	b.agentDecisions = nil
 }
 
-func agentResult(p *protocol.AgentDecideRequestV1Payload, outcome, detail string) protocol.AgentDecideResultV1Payload {
-	return protocol.AgentDecideResultV1Payload{RequestID: p.RequestID, ObservationRevision: p.Observation.Revision, Outcome: outcome, Detail: detail}
+func agentResult(outcome, detail string) agentOutcome {
+	return agentOutcome{outcome: outcome, detail: detail}
 }
 
-func (b *Bridge) agentReply(jobID string, p protocol.AgentDecideResultV1Payload) ([]json.RawMessage, error) {
-	frame, err := b.frame(protocol.MsgAgentDecideResultV1, jobID, p)
+func (b *Bridge) agentReply(jobID string, req *agentRequest, o agentOutcome) ([]json.RawMessage, error) {
+	var frame json.RawMessage
+	var err error
+	if req.wire == 2 {
+		frame, err = b.frame(protocol.MsgAgentDecideResultV2, jobID, protocol.AgentDecideResultV2Payload{
+			RequestID: req.requestID, ObservationRevision: req.observation.Revision, Outcome: o.outcome, Detail: o.detail, Action: o.action})
+	} else {
+		frame, err = b.frame(protocol.MsgAgentDecideResultV1, jobID, protocol.AgentDecideResultV1Payload{
+			RequestID: req.requestID, ObservationRevision: req.observation.Revision, Outcome: o.outcome, Detail: o.detail, Choice: o.choice})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -73,26 +144,31 @@ func (b *Bridge) agentReply(jobID string, p protocol.AgentDecideResultV1Payload)
 }
 
 // agentAuthority is always called under b.mu. It checks the existing permit,
-// holder, current epoch, delegated handoff, safety domain, and work identity.
-// Possession of a request ID or of a model answer grants none of these.
-func (b *Bridge) agentAuthority(ctx context.Context, sessionID, jobID string, p *protocol.AgentDecideRequestV1Payload) (*job.EffectPermit, bool) {
-	if b.agentClosed || b.agentBackend == nil || p == nil || p.Validate() != nil || p.Strategy != "generic" {
-		return nil, false
+// holder, the wire's negotiated feature, current epoch, delegated handoff,
+// safety domain, and work identity. Possession of a request ID or of a model
+// answer grants none of these.
+func (b *Bridge) agentAuthority(ctx context.Context, sessionID, jobID string, req *agentRequest) (*job.EffectPermit, *job.Row, bool) {
+	if b.agentClosed || b.agentBackend == nil || req == nil || req.strategy != "generic" {
+		return nil, nil, false
+	}
+	feature := agentFallbackFeature
+	if req.wire == 2 {
+		feature = protocol.AgentActionsV2Feature
 	}
 	holder := b.arbitration.holderSession()
-	if holder == nil || !slices.Contains(holder.Features, agentFallbackFeature) {
-		return nil, false
+	if holder == nil || !slices.Contains(holder.Features, feature) {
+		return nil, nil, false
 	}
-	permit, ok := b.currentGenericDriveAuthority(ctx, sessionID, jobID, p.DriveAttemptID, p.Ordinal, p.Strategy, p.Revision)
+	permit, ok := b.currentGenericDriveAuthority(ctx, sessionID, jobID, req.driveAttemptID, req.ordinal, req.strategy, req.revision)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	row, err := b.jobs.Get(ctx, jobID)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	doi, err := work.NormalizeDOI(row.Work.DOI)
-	return permit, err == nil && doi == p.Observation.DOI
+	return permit, row, err == nil && doi == req.observation.DOI
 }
 
 // Session lifecycle calls this under b.mu, including for already completed
@@ -107,15 +183,51 @@ func (b *Bridge) retireAgentDecisions(sessionID string) {
 	}
 }
 
-// Called by Sync under b.mu. It reserves paid work durably then returns at once;
-// the ordinary native-host poll carries the eventual correlated response.
+// Called by Sync under b.mu for agent_decide_request_v1.
 func (b *Bridge) agentDecide(ctx context.Context, sessionID, jobID string, p *protocol.AgentDecideRequestV1Payload) ([]json.RawMessage, error) {
-	if b.agentBackend == nil || b.agentClosed {
-		return b.agentReply(jobID, agentResult(p, "unavailable", "No acquisition decision backend is configured."))
+	req := agentRequestV1(p)
+	return b.agentDecideRequest(ctx, sessionID, jobID, &req)
+}
+
+// Called by Sync under b.mu for agent_decide_request_v2.
+func (b *Bridge) agentDecideV2(ctx context.Context, sessionID, jobID string, p *protocol.AgentDecideRequestV2Payload) ([]json.RawMessage, error) {
+	req := agentRequestV2(p)
+	return b.agentDecideRequest(ctx, sessionID, jobID, &req)
+}
+
+// agentTexts resolves every text source this job can supply: the work's DOI
+// and title, and the institution profile's institution_name, else its
+// OpenAthens domain. A value longer than the wire's typed-text limit is left
+// out, never truncated.
+func (b *Bridge) agentTexts(row *job.Row) map[string]string {
+	texts := make(map[string]string, 3)
+	add := func(source, value string) {
+		if strings.TrimSpace(value) != "" && utf8.ValidString(value) && utf8.RuneCountInString(value) <= acquisitionagent.MaxTypedTextRunes {
+			texts[source] = value
+		}
 	}
-	permit, authorized := b.agentAuthority(ctx, sessionID, jobID, p)
+	if doi, err := work.NormalizeDOI(row.Work.DOI); err == nil {
+		add(acquisitionagent.TextSourceDOI, doi)
+	}
+	add(acquisitionagent.TextSourceTitle, row.Work.Title)
+	inst, _ := b.cfg.InstitutionFor(row.Policy.Resolver)
+	name := inst.InstitutionName
+	if name == "" {
+		name = inst.OpenAthensDomain
+	}
+	add(acquisitionagent.TextSourceInstitution, name)
+	return texts
+}
+
+// It reserves paid work durably then returns at once; the ordinary
+// native-host poll carries the eventual correlated response.
+func (b *Bridge) agentDecideRequest(ctx context.Context, sessionID, jobID string, req *agentRequest) ([]json.RawMessage, error) {
+	if b.agentBackend == nil || b.agentClosed {
+		return b.agentReply(jobID, req, agentResult("unavailable", "No acquisition decision backend is configured."))
+	}
+	permit, row, authorized := b.agentAuthority(ctx, sessionID, jobID, req)
 	if !authorized {
-		return b.agentReply(jobID, agentResult(p, "stale", "The acquisition attempt is no longer current."))
+		return b.agentReply(jobID, req, agentResult("stale", "The acquisition attempt is no longer current."))
 	}
 	// A departed holder cannot consume a mailbox forever. Its durable call
 	// reservation remains, but its response has no authority in this session.
@@ -128,19 +240,17 @@ func (b *Bridge) agentDecide(ctx context.Context, sessionID, jobID string, p *pr
 	if pending := b.agentDecisions[jobID]; pending != nil {
 		// An exact retransmission waits for the original response. Any other
 		// concurrent observation must wait; it never starts a second call.
-		a, _ := json.Marshal(pending.request)
-		z, _ := json.Marshal(p)
-		if pending.sessionID == sessionID && string(a) == string(z) {
+		if pending.sessionID == sessionID && pending.request.wire == req.wire && pending.request.wireDigest == req.wireDigest {
 			return nil, nil
 		}
-		return b.agentReply(jobID, agentResult(p, "stale", "Another decision is pending for this attempt."))
+		return b.agentReply(jobID, req, agentResult("stale", "Another decision is pending for this attempt."))
 	}
 	events, err := b.jobs.Events(ctx, jobID)
 	if err != nil {
-		return b.agentReply(jobID, agentResult(p, "unavailable", "The decision budget is unavailable."))
+		return b.agentReply(jobID, req, agentResult("unavailable", "The decision budget is unavailable."))
 	}
 	count := 0
-	deadline := b.now().Add(agentAttemptDuration)
+	deadline := b.now().Add(b.agentAttemptLimit)
 	for _, event := range events {
 		if event["kind"] != "browser.agent_decision_requested" {
 			continue
@@ -150,33 +260,46 @@ func (b *Bridge) agentDecide(ctx context.Context, sessionID, jobID string, p *pr
 			continue
 		}
 		count++
-		if stringDetail(d, "request_id") == p.RequestID {
-			return b.agentReply(jobID, agentResult(p, "stale", "This decision request was already consumed."))
+		if stringDetail(d, "request_id") == req.requestID {
+			return b.agentReply(jobID, req, agentResult("stale", "This decision request was already consumed."))
 		}
 		firstDeadline, parseErr := time.Parse(time.RFC3339Nano, stringDetail(d, "deadline"))
 		if parseErr != nil {
-			return b.agentReply(jobID, agentResult(p, "exhausted", "The saved decision budget cannot be resumed."))
+			return b.agentReply(jobID, req, agentResult("exhausted", "The saved decision budget cannot be resumed."))
 		}
 		if firstDeadline.Before(deadline) {
 			deadline = firstDeadline
 		}
 	}
-	if count >= agentDecisionLimit || !b.now().Before(deadline) {
-		return b.agentReply(jobID, agentResult(p, "exhausted", "The acquisition attempt reached its decision or time budget."))
+	if count >= b.agentMaxDecisions || !b.now().Before(deadline) {
+		return b.agentReply(jobID, req, agentResult("exhausted", "The acquisition attempt reached its decision or time budget."))
 	}
 	if len(b.agentDecisions) >= maxOutstandingOffers {
-		return b.agentReply(jobID, agentResult(p, "unavailable", "The decision backend is busy."))
+		return b.agentReply(jobID, req, agentResult("unavailable", "The decision backend is busy."))
+	}
+	var texts map[string]string
+	if req.wire == 2 {
+		// The backend is offered only the sources this job can resolve, so a
+		// model never names one that cannot be typed.
+		texts = b.agentTexts(row)
+		offered := make([]string, 0, len(req.observation.TextSources))
+		for _, source := range req.observation.TextSources {
+			if _, ok := texts[source]; ok {
+				offered = append(offered, source)
+			}
+		}
+		req.observation.TextSources = offered
 	}
 	err = b.jobs.S.AppendEvent(ctx, jobID, "browser.agent_decision_requested", map[string]any{
-		"permit_id": permit.ID, "request_id": p.RequestID, "observation_revision": p.Observation.Revision,
-		"decision_number": count + 1, "deadline": deadline.UTC().Format(time.RFC3339Nano),
+		"permit_id": permit.ID, "request_id": req.requestID, "observation_revision": req.observation.Revision,
+		"decision_number": count + 1, "deadline": deadline.UTC().Format(time.RFC3339Nano), "wire": req.wire,
 	})
 	if err != nil {
-		return b.agentReply(jobID, agentResult(p, "unavailable", "The decision budget could not be reserved."))
+		return b.agentReply(jobID, req, agentResult("unavailable", "The decision budget could not be reserved."))
 	}
-	requestContext, cancel := context.WithTimeout(context.Background(), min(agentRequestDuration, deadline.Sub(b.now())))
-	pending := &pendingAgentDecision{sessionID: sessionID, jobID: jobID, generation: b.arbitration.generation(), permitID: permit.ID, deadline: deadline, request: *p, cancel: cancel}
-	pending.request.Observation.Controls = slices.Clone(p.Observation.Controls)
+	requestContext, cancel := context.WithTimeout(context.Background(), min(b.agentRequestLimit, deadline.Sub(b.now())))
+	pending := &pendingAgentDecision{sessionID: sessionID, jobID: jobID, generation: b.arbitration.generation(), permitID: permit.ID,
+		deadline: deadline, request: *req, texts: texts, cancel: cancel}
 	if b.agentDecisions == nil {
 		b.agentDecisions = make(map[string]*pendingAgentDecision)
 	}
@@ -205,7 +328,7 @@ func (b *Bridge) runAgentDecision(ctx context.Context, pending *pendingAgentDeci
 				return
 			case <-ticker.C:
 				b.mu.Lock()
-				_, current := b.agentAuthority(ctx, pending.sessionID, pending.jobID, &pending.request)
+				_, _, current := b.agentAuthority(ctx, pending.sessionID, pending.jobID, &pending.request)
 				current = current && b.agentDecisions[pending.jobID] == pending && pending.generation == b.arbitration.generation()
 				b.mu.Unlock()
 				if !current {
@@ -215,41 +338,135 @@ func (b *Bridge) runAgentDecision(ctx context.Context, pending *pendingAgentDeci
 			}
 		}
 	}()
-	decision, err := backend.Decide(ctx, pending.request.Observation)
+	decision, err := backend.Decide(ctx, pending.request.observation)
 	close(finished)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.agentClosed || b.agentDecisions[pending.jobID] != pending {
 		return
 	}
-	result := agentResult(&pending.request, "unavailable", "The decision backend did not return a usable answer.")
+	result := agentResult("unavailable", "The decision backend did not return a usable answer.")
+	// Keep receipts useful for local repair and cost measurement without storing
+	// the projection, typed text, raw model text, credentials, or a full URL.
+	detail := map[string]any{"permit_id": pending.permitID, "request_id": pending.request.requestID,
+		"observation_revision": pending.request.observation.Revision, "wire": pending.request.wire}
 	checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, current := b.agentAuthority(checkCtx, pending.sessionID, pending.jobID, &pending.request)
+	_, _, current := b.agentAuthority(checkCtx, pending.sessionID, pending.jobID, &pending.request)
 	if !current || pending.generation != b.arbitration.generation() {
-		result = agentResult(&pending.request, "stale", "The acquisition attempt changed while the decision was pending.")
+		result = agentResult("stale", "The acquisition attempt changed while the decision was pending.")
 	} else if !b.now().Before(pending.deadline) {
-		result = agentResult(&pending.request, "exhausted", "The acquisition attempt reached its time budget.")
-	} else if err == nil && ctx.Err() == nil && acquisitionagent.ValidateDecision(pending.request.Observation, decision) == nil {
-		result = agentResult(&pending.request, "decision", "")
-		result.Choice = decision.Choice
+		result = agentResult("exhausted", "The acquisition attempt reached its time budget.")
+	} else if err == nil && ctx.Err() == nil {
+		if answer, ok := b.agentAnswer(checkCtx, pending, decision, detail); ok {
+			result = answer
+		}
 	}
-	// Keep receipts useful for local repair and cost measurement without storing
-	// the projection, raw model text, credentials, or a provider URL.
-	detail := map[string]any{"permit_id": pending.permitID, "request_id": pending.request.RequestID, "observation_revision": pending.request.Observation.Revision, "outcome": result.Outcome}
+	detail["outcome"] = result.outcome
 	if err == nil {
 		detail["input_tokens"], detail["output_tokens"] = decision.InputTokens, decision.OutputTokens
 	}
-	if result.Choice != "" {
-		detail["choice"] = result.Choice
+	if result.choice != "" {
+		detail["choice"] = result.choice
 	}
 	if b.jobs.S.AppendEvent(checkCtx, pending.jobID, "browser.agent_decision_completed", detail) != nil {
-		result = agentResult(&pending.request, "unavailable", "The decision receipt could not be recorded.")
+		result = agentResult("unavailable", "The decision receipt could not be recorded.")
 	}
 	pending.result = &result
 	if b.sessionByID(pending.sessionID) == nil {
 		delete(b.agentDecisions, pending.jobID)
 	}
+}
+
+// agentAnswer validates a backend decision against the observation the
+// backend saw and resolves its sources. It writes the action's kind and
+// references to receipt, plus a refusal code when the answer is unusable:
+// invalid_decision, not_v1_action (a v1 request answered with an action v1
+// cannot carry), or source_unavailable. A model-supplied URL is recorded by
+// host only; typed text is never recorded.
+func (b *Bridge) agentAnswer(ctx context.Context, pending *pendingAgentDecision, decision acquisitionagent.DecisionV2, receipt map[string]any) (agentOutcome, bool) {
+	a := decision.Action
+	if !acquisitionagent.IsActionKind(a.Kind) {
+		receipt["refusal"] = "invalid_decision"
+		return agentOutcome{}, false
+	}
+	receipt["kind"] = a.Kind
+	if pending.request.wire == 1 {
+		if _, err := decision.V1(); err != nil {
+			receipt["refusal"] = "not_v1_action"
+			return agentOutcome{}, false
+		}
+	}
+	if acquisitionagent.ValidateDecisionV2(pending.request.observation, decision) != nil {
+		receipt["refusal"] = "invalid_decision"
+		return agentOutcome{}, false
+	}
+	for _, field := range [...]struct{ key, value string }{{"control", a.Control}, {"blocker", a.Blocker}, {"text_source", a.TextSource}, {"url_source", a.URLSource}} {
+		if field.value != "" {
+			receipt[field.key] = field.value
+		}
+	}
+	if a.URL != "" {
+		receipt["url_host"], _ = acquisitionagent.GotoURLHost(a.URL)
+	}
+	if pending.request.wire == 1 {
+		v1, _ := decision.V1()
+		return agentOutcome{outcome: "decision", choice: v1.Choice}, true
+	}
+	action := &protocol.AgentActionV2{Kind: a.Kind, Control: a.Control, Submit: a.Submit, Option: a.Option, URL: a.URL, Direction: a.Direction, Blocker: a.Blocker}
+	switch {
+	case a.TextSource != "":
+		text, ok := pending.texts[a.TextSource]
+		if !ok {
+			receipt["refusal"] = "source_unavailable"
+			return agentOutcome{}, false
+		}
+		action.Text = text
+	case a.URLSource != "":
+		target, ok := b.agentSourceURL(ctx, pending, a.URLSource)
+		if !ok {
+			receipt["refusal"] = "source_unavailable"
+			return agentOutcome{}, false
+		}
+		action.URL = target
+	}
+	if action.Validate() != nil {
+		receipt["refusal"] = "invalid_decision"
+		return agentOutcome{}, false
+	}
+	return agentOutcome{outcome: "decision", action: action}, true
+}
+
+// agentSourceURL resolves a goto url_source. doi is https://doi.org/<doi> for
+// the job's work. route is the address the bridge offers for the job's open
+// handoff, built by the same handoffURL every job_offer uses.
+func (b *Bridge) agentSourceURL(ctx context.Context, pending *pendingAgentDecision, source string) (string, bool) {
+	row, err := b.jobs.Get(ctx, pending.jobID)
+	if err != nil {
+		return "", false
+	}
+	target := ""
+	switch source {
+	case acquisitionagent.URLSourceDOI:
+		doi, err := work.NormalizeDOI(row.Work.DOI)
+		if err != nil || work.HasDotSegment(doi) {
+			return "", false
+		}
+		target = (&url.URL{Scheme: "https", Host: "doi.org", Path: "/" + doi}).String()
+	case acquisitionagent.URLSourceRoute:
+		actions, err := b.jobs.ListOpenHumanActionsForJobs(ctx, []string{pending.jobID})
+		if err != nil {
+			return "", false
+		}
+		for _, action := range actions {
+			if action.JobID == pending.jobID && action.Kind == handoffActionKind && action.Status == "open" {
+				target = b.handoffURL(*row, action)
+				break
+			}
+		}
+	}
+	_, ok := acquisitionagent.GotoURLHost(target)
+	return target, ok
 }
 
 func (b *Bridge) drainAgentDecisions(ctx context.Context, sessionID string) ([]json.RawMessage, error) {
@@ -259,15 +476,15 @@ func (b *Bridge) drainAgentDecisions(ctx context.Context, sessionID string) ([]j
 			continue
 		}
 		result := *pending.result
-		if result.Outcome == "decision" {
-			_, current := b.agentAuthority(ctx, sessionID, jobID, &pending.request)
+		if result.outcome == "decision" {
+			_, _, current := b.agentAuthority(ctx, sessionID, jobID, &pending.request)
 			if !current || pending.generation != b.arbitration.generation() {
-				result = agentResult(&pending.request, "stale", "The acquisition attempt is no longer current.")
+				result = agentResult("stale", "The acquisition attempt is no longer current.")
 			} else if !b.now().Before(pending.deadline) {
-				result = agentResult(&pending.request, "exhausted", "The acquisition attempt reached its time budget.")
+				result = agentResult("exhausted", "The acquisition attempt reached its time budget.")
 			}
 		}
-		frames, err := b.agentReply(jobID, result)
+		frames, err := b.agentReply(jobID, &pending.request, result)
 		if err != nil {
 			return nil, err
 		}
@@ -275,4 +492,23 @@ func (b *Bridge) drainAgentDecisions(ctx context.Context, sessionID string) ([]j
 		delete(b.agentDecisions, jobID)
 	}
 	return out, nil
+}
+
+// agentGate records an agent_gate_v2 notice. It needs the current holder,
+// which negotiated agent_actions_v2, and an existing job; it needs no held
+// permit, so authority_lost stays countable. It never changes job state,
+// never releases a claim, and sends no reply. Called by Sync under b.mu.
+func (b *Bridge) agentGate(ctx context.Context, sessionID, jobID string, p *protocol.AgentGateV2Payload) ([]json.RawMessage, error) {
+	holder := b.arbitration.holderSession()
+	if holder == nil || holder.ID != sessionID || !slices.Contains(holder.Features, protocol.AgentActionsV2Feature) {
+		return nil, nil
+	}
+	if _, err := b.jobs.Get(ctx, jobID); err != nil {
+		return nil, nil
+	}
+	detail := map[string]any{"gate": p.Gate, "drive_attempt_id": p.DriveAttemptID, "ordinal": p.Ordinal}
+	if p.Gate == protocol.AgentGateModelBlocked {
+		detail["blocker"], detail["request_id"] = p.Blocker, p.RequestID
+	}
+	return nil, b.jobs.S.AppendEvent(ctx, jobID, "browser.agent_gate_refused", detail)
 }

@@ -1,0 +1,15 @@
+{
+  "protocol": "papio-browser/1",
+  "type": "agent_gate_v2",
+  "msg_id": "message-agent-v2-003",
+  "job_id": "job-agent-001",
+  "seq": 2,
+  "payload": {
+    "drive_attempt_id": "attempt-agent-001",
+    "ordinal": 0,
+    "strategy": "generic",
+    "revision": "1",
+    "gate": "model_blocked",
+    "request_id": "request-agent-v2-001"
+  }
+}

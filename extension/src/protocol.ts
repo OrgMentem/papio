@@ -46,6 +46,9 @@ export type BrowserMessageType =
   | "provider_drive_epoch_result"
   | "agent_decide_request_v1"
   | "agent_decide_result_v1"
+  | "agent_decide_request_v2"
+  | "agent_decide_result_v2"
+  | "agent_gate_v2"
   | "native_download_rebind_request_v1"
   | "native_download_rebind_result_v1"
   | "native_download_arm_request_v1"
@@ -434,6 +437,115 @@ export interface AgentDecideResultV1Payload {
   choice?: string;
   /** Constant application text, never model/provider output or a URL. */
   detail?: string;
+}
+
+/** agent_actions_v2: the observation carries page text and form fields, and
+ * the daemon answers with an action. Both peers must hold the capability. */
+export const AGENT_ACTIONS_V2_FEATURE = "agent_actions_v2" as const;
+export const AGENT_CONTROL_ROLES_V2 = [
+  "button", "link", "menuitem", "tab", "textbox", "combobox", "select", "checkbox", "radio", "option",
+] as const;
+export type AgentControlRoleV2 = (typeof AGENT_CONTROL_ROLES_V2)[number];
+export const AGENT_TEXT_SOURCES = ["institution", "doi", "title"] as const;
+export type AgentTextSource = (typeof AGENT_TEXT_SOURCES)[number];
+export const AGENT_ACTION_KINDS = [
+  "click", "type", "select", "open", "goto", "save_pdf", "scroll", "wait", "back", "done", "blocked",
+] as const;
+export type AgentActionKind = (typeof AGENT_ACTION_KINDS)[number];
+export const AGENT_BLOCKERS = [
+  "no_access", "sign_in", "challenge", "payment", "terms", "not_found", "other",
+] as const;
+export type AgentBlocker = (typeof AGENT_BLOCKERS)[number];
+export const AGENT_SCROLL_DIRECTIONS = ["down", "up"] as const;
+export type AgentScrollDirection = (typeof AGENT_SCROLL_DIRECTIONS)[number];
+export const AGENT_GATES = [
+  "credentials_required", "challenge_required", "consent_required", "payment_required",
+  "human_action_required", "permission_missing", "budget_exhausted", "backend_unavailable",
+  "model_blocked", "navigation_failed", "download_timeout", "save_failed", "authority_lost",
+  "page_binding_failed",
+] as const;
+export type AgentGateName = (typeof AGENT_GATES)[number];
+/** Spec 3.1 and 3.2 limits. "Chars" are code points; "bytes" are UTF-8. The
+ * sender trims options, then controls, then text lines to fit the frame. */
+export const AGENT_V2_LIMITS = {
+  titleChars: 400, doiBytes: 512, hostBytes: 253, pathChars: 300, pageTitleChars: 300,
+  contentTypeBytes: 100, textLines: 120, textLineChars: 240, controls: 120, labelChars: 240,
+  hrefChars: 300, options: 20, optionChars: 80, historyLines: 12, historyLineChars: 200,
+  typedTextChars: 512, gotoURLBytes: 2000,
+} as const;
+export interface AgentPageV2 {
+  /** Lowercase host of the tab's address. */
+  host: string;
+  /** Path only: no query, no fragment. */
+  path: string;
+  title: string;
+  /** Empty when unknown. */
+  content_type: string;
+  /** 0 when unknown. */
+  http_status: number;
+}
+export interface AgentControlV2 {
+  id: string;
+  role: AgentControlRoleV2;
+  label: string;
+  disabled: boolean;
+  checked?: boolean;
+  expanded?: boolean;
+  /** A text field holds a value; the value is never sent. */
+  filled?: boolean;
+  new_tab?: boolean;
+  pdf?: boolean;
+  /** Links only, non-empty: host and path, no query, no fragment. */
+  href?: string;
+  /** Required on a select control, forbidden on every other role. */
+  options?: string[];
+}
+export interface AgentObservationV2 {
+  revision: string;
+  doi: string;
+  title: string;
+  page: AgentPageV2;
+  text: string[];
+  controls: AgentControlV2[];
+  history: string[];
+  text_sources: AgentTextSource[];
+}
+export interface AgentDecideRequestV2Payload extends ProviderDriveEpochTuple {
+  request_id: string;
+  observation: AgentObservationV2;
+}
+/** The action on the wire. `text` and `url` are values the daemon resolved;
+ * a source name never reaches the extension. */
+export interface AgentActionV2 {
+  kind: AgentActionKind;
+  control?: string;
+  text?: string;
+  submit?: boolean;
+  option?: number;
+  url?: string;
+  direction?: AgentScrollDirection;
+  blocker?: AgentBlocker;
+}
+export interface AgentDecideResultV2Payload {
+  request_id: string;
+  observation_revision: string;
+  outcome: "decision" | "unavailable" | "stale" | "exhausted";
+  /** Constant application text, never model/provider output or a URL. */
+  detail?: string;
+  /** Present exactly when outcome is "decision". */
+  action?: AgentActionV2;
+}
+/** A job-scoped notice with no reply: an agent gate refused the attempt. */
+export interface AgentGateV2Payload {
+  drive_attempt_id: string;
+  ordinal: number;
+  strategy: string;
+  revision: string;
+  gate: AgentGateName;
+  /** Present exactly when gate is "model_blocked". */
+  blocker?: AgentBlocker;
+  /** The decision that returned the blocker; present exactly when gate is "model_blocked". */
+  request_id?: string;
 }
 export interface ProviderDriveEpochStartRequestPayload extends ProviderDriveEpochTuple {}
 export interface ProviderDriveEpochStartResultPayload extends ProviderDriveEpochTuple {
@@ -1613,6 +1725,9 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   provider_drive_epoch_result: true,
   agent_decide_request_v1: true,
   agent_decide_result_v1: true,
+  agent_decide_request_v2: true,
+  agent_decide_result_v2: true,
+  agent_gate_v2: true,
   native_download_rebind_request_v1: true,
   native_download_rebind_result_v1: true,
   native_download_arm_request_v1: true,
@@ -1713,6 +1828,9 @@ const JOB_SCOPED: Record<string, true> = {
   provider_drive_epoch_result: true,
   agent_decide_request_v1: true,
   agent_decide_result_v1: true,
+  agent_decide_request_v2: true,
+  agent_decide_result_v2: true,
+  agent_gate_v2: true,
   native_download_rebind_request_v1: true,
   native_download_rebind_result_v1: true,
   native_download_arm_request_v1: true,
@@ -2007,15 +2125,7 @@ function validateAgentDecideObservation(raw: unknown, what: string): void {
     title: "required",
     controls: "required",
   });
-  if (!AGENT_REVISION_RE.test(str(observation, "revision", what, 64)))
-    fail(`${what}.revision must be 64 lowercase hex characters`);
-  const doi = str(observation, "doi", what, 512);
-  // Match work.NormalizeDOI without silently normalizing evidence on ingress.
-  if (!/^10\.[0-9]{4,9}\/[^\t\n\f\r ]{1,200}$/u.test(doi) ||
-      new TextEncoder().encode(doi).byteLength > 512 || doi !== doi.toLowerCase() ||
-      /%2f/i.test(doi) || /[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000.,;:)\]}"'>]$/u.test(doi))
-    fail(`${what}.doi must be a normalized DOI`);
-  str(observation, "title", what, 400);
+  validateAgentWork(observation, what);
   const controls = observation["controls"];
   if (!Array.isArray(controls) || controls.length > 80)
     fail(`${what}.controls must be an array of at most 80 controls`);
@@ -2038,6 +2148,161 @@ function validateAgentDecideObservation(raw: unknown, what: string): void {
     if (typeof control["disabled"] !== "boolean")
       fail(`${what}.controls.disabled must be a boolean`);
   }
+}
+
+function agentDriveTuple(p: Record<string, unknown>, what: string): void {
+  agentDecideCorrelationID(p, "drive_attempt_id", what);
+  int(p, "ordinal", what, 0);
+  const strategy = str(p, "strategy", what, 128);
+  const revision = str(p, "revision", what, 128);
+  if (!strategy || !revision || /[\u0000\r\n]/u.test(strategy + revision))
+    fail(`${what} tuple text is invalid`);
+}
+
+function validateAgentWork(observation: Record<string, unknown>, what: string): void {
+  if (!AGENT_REVISION_RE.test(str(observation, "revision", what, 64)))
+    fail(`${what}.revision must be 64 lowercase hex characters`);
+  const doi = str(observation, "doi", what, 512);
+  // Match work.NormalizeDOI without silently normalizing evidence on ingress.
+  if (!/^10\.[0-9]{4,9}\/[^\t\n\f\r ]{1,200}$/u.test(doi) ||
+      new TextEncoder().encode(doi).byteLength > 512 || doi !== doi.toLowerCase() ||
+      /%2f/i.test(doi) || /[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000.,;:)\]}"'>]$/u.test(doi))
+    fail(`${what}.doi must be a normalized DOI`);
+  str(observation, "title", what, 400);
+}
+
+// These expressions are the ones internal/acquisitionagent and the schema use.
+const AGENT_PAGE_HOST_RE = /^[a-z0-9._:[\]-]*$/;
+const AGENT_CONTENT_TYPE_RE = /^[ -~]*$/;
+const AGENT_LOCATION_RE = /^[^\u0000-\u001f\u007f?#]*$/;
+const AGENT_LINE_RE = /^[^\u0000\n\r]*$/;
+const AGENT_GOTO_URL_RE =
+  /^https:\/\/((?:[A-Za-z0-9._~!$&'()*+,;=%-]+|\[[0-9A-Fa-f:.]+\]))(?::[0-9]{0,5})?(?:[/?#][!-~]*)?$/;
+
+function agentStringList(obj: Record<string, unknown>, key: string, what: string, maxItems: number, maxChars: number, line: boolean): string[] {
+  const items = obj[key];
+  if (!Array.isArray(items) || items.length > maxItems)
+    fail(`${what}.${key} must be an array of at most ${maxItems} strings`);
+  for (let i = 0; i < items.length; i++) {
+    const item = str(items as unknown as Record<string, unknown>, String(i), `${what}.${key}`, maxChars);
+    if (line && !AGENT_LINE_RE.test(item)) fail(`${what}.${key} lines cannot hold line breaks or NUL`);
+  }
+  return items as string[];
+}
+
+function agentBoolean(obj: Record<string, unknown>, key: string, what: string): void {
+  if (key in obj && typeof obj[key] !== "boolean") fail(`${what}.${key} must be a boolean`);
+}
+
+function validateAgentObservationV2(raw: unknown, what: string): void {
+  const observation = asRecord(raw, what);
+  requireAgentDecideFields<AgentObservationV2>(observation, what, {
+    revision: "required", doi: "required", title: "required", page: "required",
+    text: "required", controls: "required", history: "required", text_sources: "required",
+  });
+  validateAgentWork(observation, what);
+  const pageWhat = `${what}.page`;
+  const page = asRecord(observation["page"], pageWhat);
+  requireAgentDecideFields<AgentPageV2>(page, pageWhat, {
+    host: "required", path: "required", title: "required", content_type: "required", http_status: "required",
+  });
+  if (!AGENT_PAGE_HOST_RE.test(str(page, "host", pageWhat, AGENT_V2_LIMITS.hostBytes)))
+    fail(`${pageWhat}.host must be a lowercase host`);
+  if (!AGENT_LOCATION_RE.test(str(page, "path", pageWhat, AGENT_V2_LIMITS.pathChars)))
+    fail(`${pageWhat}.path must be a path without query or fragment`);
+  str(page, "title", pageWhat, AGENT_V2_LIMITS.pageTitleChars);
+  if (!AGENT_CONTENT_TYPE_RE.test(str(page, "content_type", pageWhat, AGENT_V2_LIMITS.contentTypeBytes)))
+    fail(`${pageWhat}.content_type must be printable ASCII`);
+  if (int(page, "http_status", pageWhat, 0) > 599) fail(`${pageWhat}.http_status must be <= 599`);
+  agentStringList(observation, "text", what, AGENT_V2_LIMITS.textLines, AGENT_V2_LIMITS.textLineChars, true);
+  agentStringList(observation, "history", what, AGENT_V2_LIMITS.historyLines, AGENT_V2_LIMITS.historyLineChars, true);
+  const sources = agentStringList(observation, "text_sources", what, AGENT_TEXT_SOURCES.length, 16, false);
+  if (sources.some((source, i) => !(AGENT_TEXT_SOURCES as readonly string[]).includes(source) || sources.indexOf(source) !== i))
+    fail(`${what}.text_sources must be distinct known sources`);
+  const controls = observation["controls"];
+  if (!Array.isArray(controls) || controls.length > AGENT_V2_LIMITS.controls)
+    fail(`${what}.controls must be an array of at most ${AGENT_V2_LIMITS.controls} controls`);
+  const ids = new Set<string>();
+  const controlWhat = `${what}.controls`;
+  for (const rawControl of controls) {
+    const control = asRecord(rawControl, controlWhat);
+    requireAgentDecideFields<AgentControlV2>(control, controlWhat, {
+      id: "required", role: "required", label: "required", disabled: "required",
+      checked: "optional", expanded: "optional", filled: "optional", new_tab: "optional", pdf: "optional",
+      href: "optional", options: "optional",
+    });
+    const id = str(control, "id", controlWhat, 64);
+    if (!isAgentControlID(id) || AGENT_RESERVED_IDS.has(id) || ids.has(id))
+      fail(`${controlWhat} must have unique, non-reserved opaque IDs`);
+    ids.add(id);
+    const role = str(control, "role", controlWhat, 8);
+    if (!(AGENT_CONTROL_ROLES_V2 as readonly string[]).includes(role)) fail(`${controlWhat}.role is invalid`);
+    str(control, "label", controlWhat, AGENT_V2_LIMITS.labelChars);
+    if (typeof control["disabled"] !== "boolean") fail(`${controlWhat}.disabled must be a boolean`);
+    for (const key of ["checked", "expanded", "filled", "new_tab", "pdf"]) agentBoolean(control, key, controlWhat);
+    if ("href" in control) {
+      const href = str(control, "href", controlWhat, AGENT_V2_LIMITS.hrefChars);
+      if (role !== "link" || href === "" || !AGENT_LOCATION_RE.test(href))
+        fail(`${controlWhat}.href is a link's non-empty host and path only`);
+    }
+    if ((role === "select") !== ("options" in control))
+      fail(`${controlWhat}.options are required on a select control and forbidden elsewhere`);
+    if ("options" in control) {
+      const options = agentStringList(control, "options", controlWhat, AGENT_V2_LIMITS.options, AGENT_V2_LIMITS.optionChars, false);
+      if (options.length === 0) fail(`${controlWhat}.options must not be empty`);
+    }
+  }
+}
+
+const AGENT_ACTION_NO_FIELDS = {
+  kind: "required", control: "forbidden", text: "forbidden", submit: "forbidden",
+  option: "forbidden", url: "forbidden", direction: "forbidden", blocker: "forbidden",
+} as const satisfies FieldSpec<AgentActionV2>;
+/** Every kind's wire fields, mirroring protocol.go's agentActionWireFields. */
+const AGENT_ACTION_FIELDS: Record<AgentActionKind, FieldSpec<AgentActionV2>> = {
+  click: { ...AGENT_ACTION_NO_FIELDS, control: "required" },
+  type: { ...AGENT_ACTION_NO_FIELDS, control: "required", text: "required", submit: "optional" },
+  select: { ...AGENT_ACTION_NO_FIELDS, control: "required", option: "required" },
+  open: { ...AGENT_ACTION_NO_FIELDS, control: "required" },
+  goto: { ...AGENT_ACTION_NO_FIELDS, url: "required" },
+  save_pdf: { ...AGENT_ACTION_NO_FIELDS, control: "optional" },
+  scroll: { ...AGENT_ACTION_NO_FIELDS, direction: "required" },
+  wait: AGENT_ACTION_NO_FIELDS,
+  back: AGENT_ACTION_NO_FIELDS,
+  done: AGENT_ACTION_NO_FIELDS,
+  blocked: { ...AGENT_ACTION_NO_FIELDS, blocker: "required" },
+};
+
+function validateAgentActionV2(raw: unknown, what: string): void {
+  const action = asRecord(raw, what);
+  const kind = str(action, "kind", what, 16);
+  if (!Object.prototype.hasOwnProperty.call(AGENT_ACTION_FIELDS, kind)) fail(`${what}.kind is unknown`);
+  requireAgentDecideFields<AgentActionV2>(action, `${what}.${kind}`, AGENT_ACTION_FIELDS[kind as AgentActionKind]);
+  if ("control" in action) {
+    const control = str(action, "control", what, 64);
+    if (!isAgentControlID(control) || AGENT_RESERVED_IDS.has(control)) fail(`${what}.control must be an opaque control ID`);
+  }
+  if ("text" in action && str(action, "text", what, AGENT_V2_LIMITS.typedTextChars) === "")
+    fail(`${what}.text must not be empty`);
+  agentBoolean(action, "submit", what);
+  if ("option" in action && int(action, "option", what, 0) >= AGENT_V2_LIMITS.options)
+    fail(`${what}.option out of range`);
+  if ("url" in action) {
+    const url = str(action, "url", what, AGENT_V2_LIMITS.gotoURLBytes);
+    if (url.length > AGENT_V2_LIMITS.gotoURLBytes || !AGENT_GOTO_URL_RE.test(url))
+      fail(`${what}.url must be https without userinfo, at most ${AGENT_V2_LIMITS.gotoURLBytes} bytes`);
+  }
+  if ("direction" in action && !(AGENT_SCROLL_DIRECTIONS as readonly string[]).includes(str(action, "direction", what, 8)))
+    fail(`${what}.direction must be down or up`);
+  if ("blocker" in action && !(AGENT_BLOCKERS as readonly string[]).includes(str(action, "blocker", what, 16)))
+    fail(`${what}.blocker is unknown`);
+}
+
+/** Returns the lowercase host of a valid goto address, or null. */
+export function agentGotoURLHost(url: string): string | null {
+  if (url.length > AGENT_V2_LIMITS.gotoURLBytes) return null;
+  const match = AGENT_GOTO_URL_RE.exec(url);
+  return match ? match[1]!.toLowerCase() : null;
 }
 
 function str(
@@ -2934,7 +3199,8 @@ export function parseBrowserMessageWithLegacyInstitutionalNavigation(
     jobID = str(env, "job_id", "message", 128);
     if (!JOB_ID_RE.test(jobID)) fail(`invalid job_id ${JSON.stringify(jobID)}`);
   }
-  if (type === "agent_decide_request_v1" || type === "agent_decide_result_v1") {
+  if (type === "agent_decide_request_v1" || type === "agent_decide_result_v1" ||
+      type === "agent_decide_request_v2" || type === "agent_decide_result_v2" || type === "agent_gate_v2") {
     if (!isAgentControlID(msgID) ||
         (jobID !== undefined && /[^A-Za-z0-9_-]/u.test(jobID)))
       fail(`${type} envelope identifiers must contain only ASCII identifier characters`);
@@ -4359,12 +4625,7 @@ function validatePayload(
         observation: "required",
       });
       agentDecideCorrelationID(p, "request_id", type);
-      agentDecideCorrelationID(p, "drive_attempt_id", type);
-      int(p, "ordinal", type, 0);
-      const strategy = str(p, "strategy", type, 128);
-      const revision = str(p, "revision", type, 128);
-      if (!strategy || !revision || /[\u0000\r\n]/u.test(strategy + revision))
-        fail(`${type} tuple text is invalid`);
+      agentDriveTuple(p, type);
       validateAgentDecideObservation(p["observation"], `${type}.observation`);
       break;
     }
@@ -4392,6 +4653,64 @@ function validatePayload(
       }
       if ("detail" in p && AGENT_DETAIL_URL_RE.test(str(p, "detail", type, 500)))
         fail(`${type}.detail must not contain URLs`);
+      break;
+    }
+    case "agent_decide_request_v2": {
+      requireAgentDecideFields<AgentDecideRequestV2Payload>(p, type, {
+        request_id: "required",
+        drive_attempt_id: "required",
+        ordinal: "required",
+        strategy: "required",
+        revision: "required",
+        observation: "required",
+      });
+      agentDecideCorrelationID(p, "request_id", type);
+      agentDriveTuple(p, type);
+      validateAgentObservationV2(p["observation"], `${type}.observation`);
+      break;
+    }
+    case "agent_decide_result_v2": {
+      requireAgentDecideFields<AgentDecideResultV2Payload>(p, type, {
+        request_id: "required",
+        observation_revision: "required",
+        outcome: "required",
+        detail: "optional",
+        action: "optional",
+      });
+      agentDecideCorrelationID(p, "request_id", type);
+      if (!AGENT_REVISION_RE.test(str(p, "observation_revision", type, 64)))
+        fail(`${type}.observation_revision must be 64 lowercase hex characters`);
+      const outcome = str(p, "outcome", type, 11);
+      if (!["decision", "unavailable", "stale", "exhausted"].includes(outcome))
+        fail(`${type}.outcome is invalid`);
+      if ((outcome === "decision") !== ("action" in p))
+        fail(`${type}.action is required when outcome is decision and forbidden otherwise`);
+      if ("action" in p) validateAgentActionV2(p["action"], `${type}.action`);
+      if ("detail" in p && AGENT_DETAIL_URL_RE.test(str(p, "detail", type, 500)))
+        fail(`${type}.detail must not contain URLs`);
+      break;
+    }
+    case "agent_gate_v2": {
+      requireAgentDecideFields<AgentGateV2Payload>(p, type, {
+        drive_attempt_id: "required",
+        ordinal: "required",
+        strategy: "required",
+        revision: "required",
+        gate: "required",
+        blocker: "optional",
+        request_id: "optional",
+      });
+      agentDriveTuple(p, type);
+      const gate = str(p, "gate", type, 32);
+      if (!(AGENT_GATES as readonly string[]).includes(gate)) fail(`${type}.gate is unknown`);
+      const modelBlocked = gate === "model_blocked";
+      if (("blocker" in p) !== modelBlocked || ("request_id" in p) !== modelBlocked)
+        fail(`${type}.blocker and request_id are required exactly when gate is model_blocked`);
+      if (modelBlocked) {
+        if (!(AGENT_BLOCKERS as readonly string[]).includes(str(p, "blocker", type, 16)))
+          fail(`${type}.blocker is unknown`);
+        agentDecideCorrelationID(p, "request_id", type);
+      }
       break;
     }
     case "provider_drive_epoch_start_request": {

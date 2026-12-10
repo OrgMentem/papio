@@ -115,8 +115,8 @@ func TestTypeSafeRequestShapeAndAuth(t *testing.T) {
 		}
 		return response(200, validResponse), nil
 	})
-	d, err := backend.Decide(context.Background(), o)
-	if err != nil || d != (Decision{Choice: "c_1", Model: "jev-1.13.0", InputTokens: 123, OutputTokens: 27}) {
+	d, err := backend.Decide(context.Background(), o.V2())
+	if err != nil || d != (DecisionV2{Action: BackendAction{Kind: ActionClick, Control: "c_1"}, Model: "jev-1.13.0", InputTokens: 123, OutputTokens: 27}) {
 		t.Fatalf("decision = %+v, error = %v", d, err)
 	}
 	if calls != 1 {
@@ -131,7 +131,7 @@ func TestTypeSafeInvalidObservationMakesNoRequest(t *testing.T) {
 	})
 	o := observation()
 	o.Controls[0].ID = "WAIT"
-	if _, err := backend.Decide(context.Background(), o); err == nil {
+	if _, err := backend.Decide(context.Background(), o.V2()); err == nil {
 		t.Fatal("accepted invalid observation")
 	}
 }
@@ -165,7 +165,7 @@ func TestTypeSafeConstructor(t *testing.T) {
 		}
 	}
 	var zero TypeSafe
-	if _, err := zero.Decide(context.Background(), observation()); err == nil {
+	if _, err := zero.Decide(context.Background(), observation().V2()); err == nil {
 		t.Fatal("unconfigured backend accepted")
 	}
 }
@@ -241,8 +241,8 @@ func TestTypeSafeStrictInvalidResponse(t *testing.T) {
 				calls++
 				return response(200, body), nil
 			})
-			d, err := backend.Decide(context.Background(), observation())
-			if !errors.Is(err, errInvalidResponse) || d != (Decision{}) || calls != 1 {
+			d, err := backend.Decide(context.Background(), observation().V2())
+			if !errors.Is(err, errInvalidResponse) || d != (DecisionV2{}) || calls != 1 {
 				t.Fatalf("decision=%+v error=%v calls=%d", d, err, calls)
 			}
 		})
@@ -253,7 +253,7 @@ func TestTypeSafeLowConfidenceAndTiesAccepted(t *testing.T) {
 	body := strings.Replace(validResponse, `"confidence":0.7`, `"confidence":0`, 1)
 	body = strings.Replace(body, `"c_1":0.8,"WAIT":0.1,"BLOCKED":0.1`, `"c_1":0.4,"WAIT":0.4,"BLOCKED":0.2`, 1)
 	backend := newBackend(t, func(*http.Request) (*http.Response, error) { return response(200, body), nil })
-	if _, err := backend.Decide(context.Background(), observation()); err != nil {
+	if _, err := backend.Decide(context.Background(), observation().V2()); err != nil {
 		t.Fatalf("low confidence must not gate a valid choice: %v", err)
 	}
 }
@@ -266,8 +266,8 @@ func TestTypeSafeEmptyControls(t *testing.T) {
 			body := strings.Replace(validResponse, `"choice":"c_1"`, `"choice":"`+choice+`"`, 1)
 			body = strings.Replace(body, `"c_1":0.8,"WAIT":0.1,"BLOCKED":0.1`, `"WAIT":0.5,"BLOCKED":0.5`, 1)
 			backend := newBackend(t, func(*http.Request) (*http.Response, error) { return response(200, body), nil })
-			d, err := backend.Decide(context.Background(), o)
-			if err != nil || d.Choice != choice {
+			d, err := backend.Decide(context.Background(), o.V2())
+			if err != nil || d.Action != choiceAction(choice) {
 				t.Fatalf("decision=%+v error=%v", d, err)
 			}
 		})
@@ -297,12 +297,12 @@ func TestTypeSafeResponseBound(t *testing.T) {
 				res.Body = body
 				return res, nil
 			})
-			d, err := backend.Decide(context.Background(), observation())
+			d, err := backend.Decide(context.Background(), observation().V2())
 			if size == maxResponseBytes {
-				if err != nil || d.Choice != "c_1" {
+				if err != nil || d.Action.Control != "c_1" {
 					t.Fatalf("boundary response rejected: %v", err)
 				}
-			} else if err == nil || !strings.Contains(err.Error(), "exceeds 64 KiB") || d != (Decision{}) {
+			} else if err == nil || !strings.Contains(err.Error(), "exceeds 64 KiB") || d != (DecisionV2{}) {
 				t.Fatalf("oversize response accepted: decision=%+v error=%v", d, err)
 			}
 			if body.read > maxResponseBytes+1 || !body.closed {
@@ -319,7 +319,7 @@ func TestTypeSafeCancellationBeforeRequest(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := backend.Decide(ctx, observation()); !errors.Is(err, context.Canceled) {
+	if _, err := backend.Decide(ctx, observation().V2()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v", err)
 	}
 }
@@ -335,7 +335,7 @@ func TestTypeSafeCancellationDuringRequest(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		_, err := backend.Decide(ctx, observation())
+		_, err := backend.Decide(ctx, observation().V2())
 		result <- err
 	}()
 	<-started
@@ -362,7 +362,7 @@ func TestTypeSafeTimeoutCeiling(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), callerTimeout)
 				defer cancel()
 				start := time.Now()
-				_, err := backend.Decide(ctx, observation())
+				_, err := backend.Decide(ctx, observation().V2())
 				want := min(callerTimeout, 30*time.Second)
 				if !sameSentinel(err, context.DeadlineExceeded) || time.Since(start) != want {
 					t.Fatalf("elapsed=%s error=%v want=%s", time.Since(start), err, want)
@@ -398,7 +398,7 @@ func TestTypeSafeCancellationWhileReadingBody(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		_, err := backend.Decide(ctx, observation())
+		_, err := backend.Decide(ctx, observation().V2())
 		result <- err
 	}()
 	<-entered
@@ -431,7 +431,7 @@ func TestTypeSafeBodyRespectsShorterClientTimeout(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		_, err = backend.Decide(context.Background(), observation())
+		_, err = backend.Decide(context.Background(), observation().V2())
 		if !sameSentinel(err, context.DeadlineExceeded) || time.Since(start) != 2*time.Second || !body.closed {
 			t.Fatalf("body deadline error=%v elapsed=%s closed=%t", err, time.Since(start), body.closed)
 		}
@@ -456,7 +456,7 @@ func TestTypeSafeErrorRedactionAndNoRetry(t *testing.T) {
 				res.Header.Set("Retry-After", "0")
 				return res, nil
 			})
-			_, err := backend.Decide(context.Background(), observation())
+			_, err := backend.Decide(context.Background(), observation().V2())
 			want := fmt.Sprintf("acquisitionagent: TypeSafe HTTP status %d", status)
 			if err == nil || err.Error() != want || calls != 1 || body.read != 0 || !body.closed {
 				t.Fatalf("error=%v calls=%d read=%d closed=%t", err, calls, body.read, body.closed)
@@ -476,7 +476,7 @@ func TestTypeSafeErrorRedactionAndNoRetry(t *testing.T) {
 				res.Body = body
 				return res, nil
 			})
-			_, err := backend.Decide(context.Background(), observation())
+			_, err := backend.Decide(context.Background(), observation().V2())
 			if err == nil || err.Error() != "acquisitionagent: TypeSafe request failed" || calls != 1 {
 				t.Fatalf("error=%v calls=%d", err, calls)
 			}
@@ -522,7 +522,7 @@ func TestTypeSafeRefusesRedirectAndCallerCookies(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, err = backend.Decide(context.Background(), observation())
+				_, err = backend.Decide(context.Background(), observation().V2())
 				if err == nil || strings.Contains(err.Error(), "private") || calls != 1 || redirects != 0 {
 					t.Fatalf("error=%v calls=%d redirects=%d", err, calls, redirects)
 				}
@@ -546,7 +546,7 @@ func TestTypeSafeConcurrentDecisions(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 12 {
 		wg.Go(func() {
-			if d, err := backend.Decide(context.Background(), observation()); err != nil || d.Choice != "c_1" {
+			if d, err := backend.Decide(context.Background(), observation().V2()); err != nil || d.Action.Control != "c_1" {
 				t.Errorf("decision=%+v error=%v", d, err)
 			}
 		})

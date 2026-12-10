@@ -93,6 +93,12 @@ func assertAgentDecideRoundTrip(t *testing.T, msg *BrowserMessage) {
 		err = p.Validate()
 	case *AgentDecideResultV1Payload:
 		err = p.Validate()
+	case *AgentDecideRequestV2Payload:
+		err = p.Validate()
+	case *AgentDecideResultV2Payload:
+		err = p.Validate()
+	case *AgentGateV2Payload:
+		err = p.Validate()
 	default:
 		t.Fatalf("unexpected payload type %T", msg.Payload)
 	}
@@ -109,8 +115,8 @@ func assertAgentDecideRoundTrip(t *testing.T, msg *BrowserMessage) {
 	}
 }
 
-func TestAgentDecideV1TypedPayloadRoundTrip(t *testing.T) {
-	names, err := filepath.Glob(filepath.Join(corpusDir(t, "valid"), "browser-agent-decide-*.json"))
+func TestAgentDecideTypedPayloadRoundTrip(t *testing.T) {
+	names, err := filepath.Glob(filepath.Join(corpusDir(t, "valid"), "browser-agent-*.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
