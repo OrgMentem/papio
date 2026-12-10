@@ -731,3 +731,25 @@ func TestPublisherFirstTablesNameRealExtensionAdapters(t *testing.T) {
 		}
 	}
 }
+
+// Route memory is keyed by the registrant prefix of the canonical DOI, so a
+// URL spelling or a case difference of one work cannot split it, and an
+// invalid DOI gets no key at all.
+func TestDOIRegistrantPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		doi, want string
+		ok        bool
+	}{
+		{"10.1016/j.jval.2022.04.1227", "10.1016", true},
+		{"https://doi.org/10.1080/0144929X.2019.1578828", "10.1080", true},
+		{"doi:10.123456789/x", "10.123456789", true},
+		{"10.12/too-short-prefix", "", false},
+		{"not a doi", "", false},
+		{"", "", false},
+	} {
+		got, ok := DOIRegistrantPrefix(tc.doi)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("DOIRegistrantPrefix(%q) = %q, %v; want %q, %v", tc.doi, got, ok, tc.want, tc.ok)
+		}
+	}
+}

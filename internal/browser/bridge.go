@@ -8696,9 +8696,15 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 			return err
 		}
 		if !requeued {
-			// The institutional route has not been disproven yet: an OA
-			// browser action still earns its one institutional fallback,
-			// and an institutional action earns one rediscovery pass.
+			// The institutional route has not been disproven yet: a
+			// library-first job's library refusal hands the job to its
+			// publisher route once, an OA browser action still earns its one
+			// institutional fallback, a publisher-first refusal earns the
+			// library route, and an institutional action earns one
+			// rediscovery pass.
+			if fellBack, err := b.fallbackLibraryFirstHandoff(ctx, jobID, p.Outcome); err != nil || fellBack {
+				return err
+			}
 			if fellBack, err := b.fallbackOAHandoff(ctx, jobID, p.Outcome); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
@@ -8707,7 +8713,7 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 			} else if fellBack {
 				return nil
 			}
-			if err := b.jobs.RecordEvent(ctx, jobID, "browser.no_entitlement_requeue", map[string]any{"outcome": p.Outcome}); err != nil {
+			if err := b.jobs.RecordNoEntitlementRequeue(ctx, jobID, p.Outcome); err != nil {
 				return err
 			}
 			if err := b.resolveHandoff(ctx, jobID, "resolved"); err != nil {
@@ -13682,7 +13688,7 @@ func (b *Bridge) providerDriveEpochForOffer(row job.Row, action job.HumanAction,
 		// remains reusable.
 		retryAfterEpoch := false
 		for _, event := range events {
-			if event["kind"] == "browser.publisher_retry_requested" || event["kind"] == app.PublisherFirstEventKind {
+			if event["kind"] == "browser.publisher_retry_requested" || event["kind"] == job.PublisherFirstEventKind {
 				retryAfterEpoch = true
 			}
 			if event["kind"] == "browser.provider_drive_epoch_offered" {
@@ -13943,6 +13949,22 @@ func (b *Bridge) handoffOutcome(ctx context.Context, jobID string, p *protocol.H
 		return err
 	}
 	return nil
+}
+
+// fallbackLibraryFirstHandoff hands a library-first job whose library route
+// refused to its publisher route, once (spec agent-actions-v2 section 8.2).
+// The publisher route is a new attempt: the publisher-first event it records
+// makes providerDriveEpochForOffer supersede the library epoch and offer a
+// fresh generic one.
+func (b *Bridge) fallbackLibraryFirstHandoff(ctx context.Context, jobID, failure string) (bool, error) {
+	fellBack, err := b.jobs.FallBackToPublisherAfterLibraryFirst(ctx, jobID, app.InstitutionalOpenURLHandoffDetail, failure)
+	if err != nil || !fellBack {
+		return false, err
+	}
+	delete(b.offered, jobID)
+	delete(b.queuedOffers, jobID)
+	delete(b.materializationTracked, jobID)
+	return true, nil
 }
 
 // fallbackOAHandoff advances a failed OA browser offer to institutional access

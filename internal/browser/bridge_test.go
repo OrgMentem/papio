@@ -3614,7 +3614,7 @@ func TestOABrowserFailureUsesPublisherFirstOnce(t *testing.T) {
 			ctx := context.Background()
 			id := parkOpenAccessHandoff(t, jobs, "wr_oa_publisher_first", work.Work{DOI: doi}, oaURL)
 			if tc.alreadyHad {
-				if err := jobs.RecordEvent(ctx, id, app.PublisherFirstEventKind, map[string]any{"adapter_id": "generic"}); err != nil {
+				if err := jobs.RecordEvent(ctx, id, job.PublisherFirstEventKind, map[string]any{"adapter_id": "generic"}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -3634,7 +3634,7 @@ func TestOABrowserFailureUsesPublisherFirstOnce(t *testing.T) {
 			}
 			count := 0
 			for _, event := range events {
-				if event["kind"] != app.PublisherFirstEventKind {
+				if event["kind"] != job.PublisherFirstEventKind {
 					continue
 				}
 				count++

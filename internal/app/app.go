@@ -2817,34 +2817,45 @@ func (s *Service) OpenAccessRouteRemains(ctx context.Context, jobID string) (boo
 	return s.Jobs.HasOpenAccessCandidateToTry(ctx, jobID)
 }
 
-// PublisherFirstEventKind records the one publisher-first DOI offer a job
-// receives. Its presence makes the offer one-shot across rediscovery passes
-// and daemon restarts, and it starts a fresh drive epoch for the DOI route.
-const PublisherFirstEventKind = "handoff.publisher_first"
-
 // SelectInstitutionalHandoffDetail chooses the first institutional access
-// route for a job with a resolver. It records a publisher-first offer before
-// the caller opens the action, so a failed open cannot repeat the DOI.
+// route for a job with a resolver. It records the publisher-first or
+// library-first choice before the caller opens the action, so a failed open
+// cannot repeat the DOI.
+//
+// Route memory (spec agent-actions-v2 section 8.2) applies only where the
+// publisher-first offer for every DOI applies: delegated access with a valid
+// OpenAthens domain. There, when the institution profile and the DOI's
+// registrant prefix remember that the publisher refused and the library then
+// produced a validated PDF, the library route goes first and the publisher
+// route stays its fallback (job.FallBackToPublisherAfterLibraryFirst).
 func SelectInstitutionalHandoffDetail(ctx context.Context, cfg *config.Config, jobs *job.Store, row *job.Row, mode string) (string, error) {
 	inst, _ := cfg.InstitutionFor(row.Policy.Resolver)
 	openAthens := inst.OpenAthensDomain != "" && config.ValidateOpenAthensDomain(inst.OpenAthensDomain) == nil
-	adapterID, ok := routes.PublisherFirstAdapter(row.Work.DOI, openAthens, mode == config.ModeDelegated)
+	delegated := mode == config.ModeDelegated
+	adapterID, ok := routes.PublisherFirstAdapter(row.Work.DOI, openAthens, delegated)
 	if !ok {
 		return InstitutionalOpenURLHandoffDetail, nil
 	}
-	events, err := jobs.Events(ctx, row.ID)
-	if err != nil {
-		// Fail toward the ordinary resolver route: an unreadable history
-		// cannot prove the DOI offer has not already been spent.
-		return InstitutionalOpenURLHandoffDetail, nil
-	}
-	for _, event := range events {
-		if kind, _ := event["kind"].(string); kind == PublisherFirstEventKind {
-			return InstitutionalOpenURLHandoffDetail, nil
+	var memory job.RouteMemoryKey
+	if prefix, ok := routes.DOIRegistrantPrefix(row.Work.DOI); ok && openAthens && delegated {
+		if key, ok := job.NewRouteMemoryKey(row.Policy.Resolver, prefix); ok {
+			memory = key
+			// A memory read failure keeps the publisher-first order this
+			// job would have had without memory.
+			if libraryFirst, err := jobs.LibraryFirst(ctx, key); err == nil && libraryFirst {
+				if _, err := jobs.RecordLibraryFirstOffer(ctx, row.ID, adapterID, key); err != nil {
+					return "", err
+				}
+				return InstitutionalOpenURLHandoffDetail, nil
+			}
 		}
 	}
-	if err := jobs.RecordEvent(ctx, row.ID, PublisherFirstEventKind, map[string]any{"adapter_id": adapterID}); err != nil {
+	recorded, err := jobs.RecordPublisherFirstOffer(ctx, row.ID, adapterID, memory)
+	if err != nil {
 		return "", err
+	}
+	if !recorded {
+		return InstitutionalOpenURLHandoffDetail, nil
 	}
 	return job.PublisherFirstHandoffDetail, nil
 }

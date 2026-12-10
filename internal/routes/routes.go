@@ -174,6 +174,19 @@ func PublisherFirstAdapter(doi string, openAthens, delegated bool) (string, bool
 	return "", false
 }
 
+// DOIRegistrantPrefix reports the registrant prefix ("10.1016") of a valid
+// DOI. Route memory is scoped by it: a publisher's access for an institution
+// is a property of the registrant, not of one work. A DOI that does not
+// normalize has no prefix and gets no route memory.
+func DOIRegistrantPrefix(doi string) (string, bool) {
+	canonical, err := work.NormalizeDOI(doi)
+	if err != nil {
+		return "", false
+	}
+	prefix, _, ok := strings.Cut(canonical, "/")
+	return prefix, ok && prefix != ""
+}
+
 // Validate checks every compiled-in route's declared URL envelope. It is
 // intentionally exported so release tests can fail closed when a seed row is
 // edited incorrectly.
