@@ -684,10 +684,27 @@ budget and a 15-minute wait for parked jobs. None reached `ready`:
 
 - On one ProQuest work the agent tried `save_pdf` three times on the same
   control. The repeat limit stopped it. The job asked for a manual download.
-- The other ProQuest job received a PDF. The identity check reported
-  `conclusive_doi_mismatch` and sent it for review instead of accepting it.
+- The other ProQuest job received a PDF. Its printed DOI had an extra slash
+  after the registrant. The identity check requested review; that difference
+  alone does not establish that the PDF was the wrong paper.
 - The EBSCO job stopped at an institutional handoff with no model decision.
 
 The runner cancelled these three jobs after recording their outcomes. This
 run tested the repeat limit live. It did not establish that a platform PDF
 can be acquired on either route or that cookie removal repairs a stale sign-in.
+
+### Explicit PDF link: one ProQuest work, 2026-12-11
+
+The signed-in article and its HTML viewer both offered a PDF download anchor.
+The article also had a separate link to the viewer. Build `9c66a8b4` handles
+an explicit PDF download anchor through the browser's download API rather
+than opening a new tab. Its tests use unrelated example hosts and an opaque
+file URL. The change adds no provider selector.
+
+On a fresh DOI request the operator signed in, and the CLI opened the library
+handoff. Chrome reported a completed download of 265,645 bytes from ProQuest.
+The delivery record says `direct`; it does not prove that the model chose the
+new action. macOS denied the daemon access to the Downloads folder. The job
+recorded `browser.adoption_deferred` and no validation report. We kept
+the job and its download for later adoption. No verified PDF or library
+filing counts for this run.
