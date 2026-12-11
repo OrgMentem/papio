@@ -17,6 +17,11 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Changed
+- **The agent downloads a declared PDF file directly.** When a page marks a
+  link as a PDF download, the agent's click, open or save on it starts one
+  normal browser download of that file. It no longer opens the file in a new
+  tab. Beside such a link, a tab or link that only says "PDF", such as one
+  that opens the site's own viewer, is not shown to the agent as the PDF.
 - **The agent no longer repeats an action that changes nothing.** History
   lines now say "no page change" when a page loads again unchanged. The same
   action on the same control that changes nothing three times ends the

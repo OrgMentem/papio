@@ -22816,6 +22816,50 @@ export class Bridge {
       return JSON.stringify([action.kind, control?.role ?? "", control?.label ?? "", control?.href ?? "", action.option ?? -1,
         action.text === undefined ? "" : textSource(action.text), action.submit === true, action.direction ?? "", action.url ?? ""]);
     };
+    // An explicit PDF download anchor (agentPage's "download" effect, on a
+    // control of the revision the action named): the worker downloads the
+    // anchor's live address with the person's session, as the browser does
+    // for such a link, and owns the download by the id downloads.download
+    // returns. No tab opens and the page is not clicked. While it starts the
+    // job takes no download by inference, and the address stays here.
+    const downloadFile = async (address: string, step: string, revision: string): Promise<boolean> => {
+      let target: URL | undefined;
+      try { target = new URL(address); } catch { target = undefined; }
+      if (target === undefined || target.protocol !== "https:" || target.username !== "" || target.password !== "") {
+        record(`${step} -> not a web address`);
+        return true;
+      }
+      const allowed = await permitted(target);
+      if (!authorized()) return false;
+      if (!allowed) {
+        record(`${step} -> no access to ${target.hostname}`);
+        return true;
+      }
+      if (!(await armDownload())) return false;
+      // The reads above took time: the download starts only from the
+      // revision the action named, whose fingerprint holds the anchor's
+      // address, and only while this attempt still holds the job.
+      const same = await sameRevision(revision);
+      if (pageTimedOut) return stopAt("page_binding_failed");
+      if (!authorized()) return false;
+      if (!same) {
+        record(`${step} -> the page changed before the action`);
+        return true;
+      }
+      target.hash = "";
+      leave(step);
+      try {
+        const started = await this.startAgentDownload(jobID, track!, target.href);
+        if (typeof started === "string") {
+          pending = undefined;
+          record(`${step} -> ${started === "interrupted" ? "the download was interrupted"
+            : started === "claimed" ? "the download was claimed elsewhere" : "the download did not start"}`);
+        }
+        return receipt() || authorized();
+      } finally {
+        if (track?.agentSave !== undefined && track.agentSave.id === undefined) delete track.agentSave;
+      }
+    };
     // save_pdf (spec 5): the page reads the PDF with its own credentials;
     // the worker starts the one download of those bytes and owns it by the
     // returned id. The page drops its copy afterwards in every case.
@@ -22839,6 +22883,7 @@ export class Bridge {
           AGENT_V2_PDF_READ_MS);
         if (pageTimedOut) return stopAt("page_binding_failed");
         if (!authorized()) return false;
+        if (begin?.ok === true && "effect" in begin && begin.effect === "download") return downloadFile(begin.url, "save_pdf", revision);
         if (begin?.ok !== true || !("is_pdf" in begin)) {
           record(`save_pdf -> ${agentV2Refusal(begin)}`);
           return true;
@@ -22900,6 +22945,7 @@ export class Bridge {
             record(`${step} -> ${agentV2Refusal(result)}`);
             return true;
           }
+          if ("effect" in result && result.effect === "download") return downloadFile(result.url, step, revision);
           if ("effect" in result && result.effect === "new_tab") return openChild(result.url, step);
           leave(step);
           await wait(1000);
@@ -22945,6 +22991,7 @@ export class Bridge {
           const link = await page({ op: "link", id, revision });
           if (pageTimedOut) return stopAt("page_binding_failed");
           if (!authorized()) return false;
+          if (link?.ok === true && "effect" in link && link.effect === "download") return downloadFile(link.url, step, revision);
           if (link?.ok !== true || !("new_tab" in link)) {
             record(`${step} -> ${agentV2Refusal(link)}`);
             return true;
@@ -23392,46 +23439,78 @@ export class Bridge {
     // The last check before the download exists: the job, its epoch and the
     // effect slot are still this attempt's.
     if (!stillOwned()) return failed("the attempt lost its authority");
-    // Only the save's own download joins the job while it starts.
-    track.agentSave = { url: made.url };
-    this.pendingDownloadURLs.set(made.url, jobID);
-    let id: number | undefined;
-    this.agentSavesStarting++;
-    try {
-      id = await this.within(this.deps.downloads.download({
-        url: made.url, filename: jobDownloadFilename(jobID), conflictAction: "uniquify", saveAs: false,
-      }), AGENT_V2_CALL_MS, undefined);
-    } finally {
-      this.pendingDownloadURLs.delete(made.url);
-      this.agentSavesStarting--;
-    }
-    if (id === undefined) return failed("the PDF could not be saved");
-    // Chrome can finish or interrupt the download before download() returns:
-    // that event found no save to release and, interrupted, already handed
-    // the receipt back. Settle it now instead of re-adding a dead receipt.
-    const early = this.agentSaveEarlyTerminals.get(id);
-    this.agentSaveEarlyTerminals.delete(id);
-    if (early?.state === "interrupted") {
-      await release();
-      return early.owned ? id : failed("the download was interrupted");
-    }
-    track.agentSave = { url: made.url, id };
-    track.ids.add(id);
-    if (track.ids.size !== 1) track.ambiguous = true;
-    if (early !== undefined) {
-      await release();
-      // Complete before the job knew its id: run the completion now.
-      if (!early.owned) await this.onDownloadChanged({ id, state: { current: "complete" } });
-      return id;
-    }
-    this.agentPDFSaves.set(id, release);
-    const savedID = id;
-    this.deps.setTimeout(() => {
+    const started = await this.startAgentDownload(jobID, track, made.url, release);
+    if (typeof started === "string") return failed(started === "interrupted" ? "the download was interrupted" : "the PDF could not be saved");
+    const savedID = started;
+    if (this.agentPDFSaves.get(savedID) === release) this.deps.setTimeout(() => {
       if (this.agentPDFSaves.get(savedID) !== release) return;
       this.agentPDFSaves.delete(savedID);
       void release();
     }, AGENT_PDF_SAVE_HOLD_MS);
-    return id;
+    return savedID;
+  }
+
+  /** The one download an agent save starts: the offscreen blob of the bytes
+   * save_pdf read (with its `release`), or the live address of an explicit
+   * PDF download anchor. While it starts nothing inferred joins the job. A
+   * blob URL is private to this save, so it names the download before its
+   * id is known. A provider address is not: another download of the same
+   * address or route is never taken for this one, so it binds by the id
+   * downloads.download returns alone. A terminal event Chrome sends before
+   * download() returns is settled here. The URL never leaves the worker. */
+  private async startAgentDownload(jobID: string, track: DownloadTrack, url: string,
+    release?: () => Promise<void>): Promise<number | "not_started" | "interrupted" | "claimed"> {
+    const exactURL = release !== undefined;
+    track.agentSave = { url };
+    if (exactURL) this.pendingDownloadURLs.set(url, jobID);
+    let id: number | undefined;
+    let early: { state: "complete" | "interrupted"; owned: boolean } | undefined;
+    this.agentSavesStarting++;
+    try {
+      id = await this.within(this.deps.downloads.download({
+        url, filename: jobDownloadFilename(jobID), conflictAction: "uniquify", saveAs: false,
+      }), AGENT_V2_CALL_MS, undefined);
+    } finally {
+      if (exactURL) this.pendingDownloadURLs.delete(url);
+      this.agentSavesStarting--;
+      if (id !== undefined) early = this.agentSaveEarlyTerminals.get(id);
+      // Terminal events of other downloads met while saves were starting.
+      if (this.agentSavesStarting === 0) this.agentSaveEarlyTerminals.clear();
+      else if (id !== undefined) this.agentSaveEarlyTerminals.delete(id);
+    }
+    if (id === undefined) return "not_started";
+    const savedID = id;
+    // An exact binding of another job or a Send PDF grab took this id before
+    // it was known (only a provider address can be matched so): never share.
+    if (this.trackedGrabFor(savedID) !== undefined ||
+      [...this.downloads].some(([other, entry]) => other !== jobID && entry.ids.has(savedID))) return "claimed";
+    // Chrome can finish or interrupt the download before download() returns:
+    // that event found no save to release and, interrupted, already handed
+    // the receipt back. Settle it now instead of re-adding a dead receipt.
+    if (early?.state === "interrupted") {
+      await release?.();
+      return early.owned ? savedID : "interrupted";
+    }
+    track.agentSave = { url, id: savedID };
+    track.ids.add(savedID);
+    if (track.ids.size !== 1) track.ambiguous = true;
+    // A download bound by id alone met no onCreated binding: record it on
+    // the epoch as onDownloadCreated does, for a restart's reconciliation.
+    const generic = track.generic?.epoch;
+    if (generic !== undefined) await this.update(store => {
+      const current = findByJob(store, jobID);
+      if (current?.generic_drive_epoch === undefined || current.generic_drive_epoch.in_flight_download_id === savedID ||
+        this.genericEpochKey(jobID, current.generic_drive_epoch) !== this.genericEpochKey(jobID, generic)) return store;
+      return patchJob(store, jobID, { generic_drive_epoch: { ...current.generic_drive_epoch, in_flight_download_id: savedID } });
+    });
+    if (early !== undefined) {
+      await release?.();
+      // Complete before the job knew its id: run the completion now.
+      if (!early.owned) await this.onDownloadChanged({ id: savedID, state: { current: "complete" } });
+      return savedID;
+    }
+    if (release !== undefined) this.agentPDFSaves.set(savedID, release);
+    return savedID;
   }
 
   /** What a v2 attempt does after its gate notice: the follow-ups that keep
@@ -25048,8 +25127,11 @@ export class Bridge {
   }
 
   /** Inferred job for a download no exact binding claims. While a v2 save is
-   * in flight its job takes only its own download. */
+   * in flight its job takes only its own download. While one starts, no job
+   * infers a download an extension started: it may be that save, whose id
+   * is not known yet. */
   private correlate(item: DownloadItemLike): ActiveJob | undefined {
+    if (this.agentSavesStarting > 0 && item.byExtensionId !== undefined) return undefined;
     const job = this.correlateInferred(item);
     return job !== undefined && this.downloads.get(job.job_id)?.agentSave !== undefined ? undefined : job;
   }

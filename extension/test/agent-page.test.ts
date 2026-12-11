@@ -244,26 +244,85 @@ test("a link that opens another browsing context is not clicked; link returns th
   expect(await run({ op: "link", id: find(observation, "Accept all cookies").id, revision: observation.revision })).toEqual({ ok: false, reason: "not_link" });
 });
 
-test("an anchor that claims a button role but points at a file is a link with its address; a fragment-only one stays a button", async () => {
-  // The shape of a library platform's "Download PDF" control (live run
-  // 2026-12-11): a role=button anchor with a download attribute that opens
-  // the file on a media host in a new tab, beside a same-page tab link "PDF".
-  setup(`<!doctype html><html><head><title>Document</title></head><body><main><h1>Document</h1>
-<a id="file" role="button" title="Download PDF" download="Document.pdf" target="_blank" href="https://media.publisher.example/media/doc/abc?sig=QSECRET6"><span class="icon"></span></a>
-<a id="tab" href="/docview/1/fulltextPDF">PDF</a>
+// A document page with an explicit PDF download anchor on another https host
+// (a role=button anchor with a download attribute, target=_blank and an
+// opaque address), beside controls that only say PDF.
+const declared = `<!doctype html><html><head><title>Document</title></head><body><main><h1>Document</h1>
+<a id="file" role="button" title="Download PDF" download="Document.pdf" target="_blank" href="https://cdn.files.example/m/7f3a9c?sig=QSECRET6&exp=9#page=2"><span class="icon"></span></a>
+<a id="viewer" href="/docview/1/fulltextPDF">PDF</a>
+<a id="tab" role="tab" href="/docview/1/fulltextPDF">Full text - PDF</a>
+<a id="labelled" role="button" href="/docview/1/print">Download PDF now</a>
 <a id="menu" role="menuitem" href="/docview/1/pdf">Get the file</a>
 <a id="toggle" role="button" href="#">Download PDF options</a>
 <a id="script" role="button" href="">Download citation</a>
-</main></body></html>`, "https://publisher.example/docview/1");
+</main></body></html>`;
+
+test("an explicit PDF download anchor is the page's one PDF link, a download and no new tab; controls that only say PDF lose the pdf flag or keep their role", async () => {
+  setup(declared, "https://library.example/docview/1");
   const observation = await observe();
   expect(find(observation, "Download PDF")).toEqual({ id: expect.any(String), role: "link", label: "Download PDF", disabled: false,
-    new_tab: true, pdf: true, href: "media.publisher.example/media/doc/abc" });
-  expect(find(observation, "Get the file")).toMatchObject({ role: "link", pdf: true, href: "publisher.example/docview/1/pdf" });
+    pdf: true, href: "cdn.files.example/m/7f3a9c" });
+  // A same-page viewer link named PDF is still offered, without the flag.
+  expect(find(observation, "PDF")).toEqual({ id: expect.any(String), role: "link", label: "PDF", disabled: false,
+    href: "library.example/docview/1/fulltextPDF" });
+  // A label alone does not turn a tab or a button into a file link.
+  expect(find(observation, "Full text - PDF")).toEqual({ id: expect.any(String), role: "tab", label: "Full text - PDF", disabled: false });
+  expect(find(observation, "Download PDF now").role).toBe("button");
+  // A PDF path is file evidence of its own and keeps its flag.
+  expect(find(observation, "Get the file")).toMatchObject({ role: "link", pdf: true, href: "library.example/docview/1/pdf" });
   expect(find(observation, "Download PDF options")).toEqual({ id: expect.any(String), role: "button", label: "Download PDF options", disabled: false });
   expect(find(observation, "Download citation").role).toBe("button");
-  expect(await run({ op: "link", id: find(observation, "Download PDF").id, revision: observation.revision }))
-    .toEqual({ ok: true, url: "https://media.publisher.example/media/doc/abc?sig=QSECRET6", new_tab: true });
+  expect(observation.controls.filter(control => control.pdf).map(control => control.label)).toEqual(["Download PDF", "Get the file"]);
   expect(JSON.stringify(observation)).not.toContain("QSECRET6");
+  expect(JSON.stringify(observation)).not.toContain("exp=");
+});
+
+test("click, open and save_pdf on an explicit PDF download anchor return its live address with its query, and nothing is clicked or fetched", async () => {
+  const win = setup(declared, "https://library.example/docview/1");
+  const file = win.document.getElementById("file")!;
+  const events: string[] = [];
+  for (const type of ["pointerdown", "mousedown", "click"]) file.addEventListener(type, () => events.push(type));
+  const calls = mockFetch([]);
+  let observation = await observe();
+  const id = find(observation, "Download PDF").id;
+  // The page script swaps in a fresh signed address: the action takes the
+  // live one, which a fresh observation binds.
+  file.setAttribute("href", "https://cdn.files.example/m/7f3a9c?sig=QSECRET7");
+  expect(await run({ op: "click", id, revision: observation.revision })).toEqual({ ok: false, reason: "stale" });
+  observation = await observe();
+  const live: AgentPageResult = { ok: true, effect: "download", url: "https://cdn.files.example/m/7f3a9c?sig=QSECRET7" };
+  expect(await run({ op: "click", id, revision: observation.revision })).toEqual(live);
+  expect(await run({ op: "link", id, revision: observation.revision })).toEqual(live);
+  expect(await run({ op: "pdf_begin", id, revision: observation.revision })).toEqual(live);
+  expect(events).toEqual([]);
+  expect(calls).toEqual([]);
+});
+
+test("without a download attribute, or without PDF evidence on the anchor itself, a link stays an ordinary link", async () => {
+  setup(`<!doctype html><html><head><title>Document</title></head><body><main><h1>Document</h1>
+<a id="plain" target="_blank" href="https://cdn.files.example/m/7f3a9c?sig=QSECRET8">Download PDF</a>
+<p>PDF <a id="data" download target="_blank" href="https://cdn.files.example/m/data?sig=QSECRET9">Get data</a></p>
+<a id="viewer" href="/docview/1/fulltextPDF">PDF</a>
+</main></body></html>`, "https://library.example/docview/1");
+  const observation = await observe();
+  // No explicit download on the page: a link named PDF keeps its flag.
+  expect(find(observation, "PDF")).toMatchObject({ role: "link", pdf: true });
+  expect(find(observation, "Download PDF")).toMatchObject({ role: "link", pdf: true, new_tab: true });
+  expect(find(observation, "Get data")).toMatchObject({ role: "link", new_tab: true });
+  expect(find(observation, "Get data").pdf).toBeUndefined();
+  expect(await run({ op: "click", id: find(observation, "Download PDF").id, revision: observation.revision }))
+    .toEqual({ ok: true, effect: "new_tab", url: "https://cdn.files.example/m/7f3a9c?sig=QSECRET8" });
+  expect(await run({ op: "link", id: find(observation, "Get data").id, revision: observation.revision }))
+    .toEqual({ ok: true, url: "https://cdn.files.example/m/data?sig=QSECRET9", new_tab: true });
+});
+
+test("an explicit PDF download anchor in a reference list takes no pdf flag from the article's own links", async () => {
+  setup(`<!doctype html><html><head><title>Document</title></head><body><main><h1>Document</h1>
+<a id="viewer" href="/docview/1/fulltextPDF">PDF</a>
+<section><h2>References</h2><a download="Other.pdf" href="https://cdn.files.example/m/other">Other work</a></section>
+</main></body></html>`, "https://library.example/docview/1");
+  const observation = await observe();
+  expect(find(observation, "PDF")).toMatchObject({ role: "link", pdf: true });
 });
 
 test("a password field sets has_password and the gate, never its value, and is never typed into", async () => {

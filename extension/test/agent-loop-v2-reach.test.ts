@@ -7,6 +7,7 @@ import { afterEach, expect, test } from "bun:test";
 import { AGENT_PDF_MAX_BYTES } from "../src/offscreen-save";
 import { jobDownloadFilename, type ActiveJob, type StoreShape } from "../src/state";
 import type { BrowserMessage } from "../src/protocol";
+import type { DownloadItemLike } from "../src/background";
 import {
   cleanup, controlID, doi, epoch, firstDecision, flush, gates, harness, host, jobID, observationOf, tabID, until, url, usernameFirstHTML,
   type Harness,
@@ -618,11 +619,161 @@ for (const ending of ["complete", "interrupted"] as const)
 // --- live run 2026-12-11: open follows, one child tab, no progress ----------
 
 const media = "https://media.publisher.example/media/doc/abc?sig=SIGNED";
-/** A library platform's document page: its "Download PDF" control is an
- * anchor that claims the button role and opens the file on a media host in
- * a new tab. */
+/** A document page whose "Download PDF" control is an ordinary anchor that
+ * opens the file's address on a media host in a new tab: no download
+ * attribute declares a file. */
 const docview = `<title>Document</title><main><h1>Document</h1>
-<a role="button" title="Download PDF" download="Document.pdf" target="_blank" href="${media}"><span></span></a></main>`;
+<a title="Download PDF" target="_blank" href="${media}"><span></span></a></main>`;
+
+// --- an explicit PDF download anchor -------------------------------------------
+
+const cdn = "https://cdn.files.example/m/7f3a9c?sig=SIGNED&exp=9";
+/** A document page whose file control is an explicit PDF download anchor on
+ * another https host (role=button, target=_blank, an opaque address with a
+ * signed query), beside a viewer link that only says PDF. */
+const declaredPage = `<title>Document</title><main><h1>Document</h1>
+<a role="button" title="Download PDF" download="Document.pdf" target="_blank" href="${cdn}#page=2"><span></span></a>
+<a href="/docview/1/fulltextPDF">PDF</a></main>`;
+const fileDownload = { url: cdn, filename: jobDownloadFilename(jobID), conflictAction: "uniquify" as const, saveAs: false as const };
+
+for (const kind of ["click", "open", "save_pdf"] as const)
+  test(`${kind} on an explicit PDF download anchor is one browser download of its live address, owned by the id Chrome returns`, async () => {
+    const fetched: string[] = [];
+    const h = await harness({ html: declaredPage, fetch: async address => { fetched.push(address); return pdfResponse(pdfBody(4096)); } });
+    const first = await firstDecision(h);
+    const file = observationOf(first).controls.find(control => control.label === "Download PDF")!;
+    expect(file).toEqual({ id: expect.any(String), role: "link", label: "Download PDF", disabled: false, pdf: true, href: "cdn.files.example/m/7f3a9c" });
+    expect(observationOf(first).controls.find(control => control.label === "PDF")?.pdf).toBeUndefined();
+    await h.answer(first, { kind, control: file.id });
+    await until(() => h.downloads.started.length === 1);
+    // The query goes to the browser; the fragment does not.
+    expect(h.downloads.started).toEqual([fileDownload]);
+    expect(track(h)?.ids).toEqual(new Set([901]));
+    expect(track(h)?.agentSave).toEqual({ url: cdn, id: 901 });
+    // No tab, no navigation, no page read of the file, no click.
+    expect(h.tabs.created).toHaveLength(0);
+    expect(h.tabs.navigations).toHaveLength(0);
+    expect(fetched).toEqual([]);
+    expect(h.offscreen.created).toBe(0);
+    await h.downloads.onCreated.emit({ id: 901, url: cdn, state: "in_progress", byExtensionId: "papio-extension-id" });
+    expect(h.job()?.generic_drive_epoch?.in_flight_download_id).toBe(901);
+    h.downloads.items.set(901, { id: 901, url: cdn, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 4096, mime: "application/pdf", state: "complete" });
+    const completing = h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+    const result = await h.settle();
+    await completing;
+    expect(result.payload["outcome"]).toBe("success");
+    expect(h.of("download_complete")[0]?.payload["producer"]).toEqual({ effect_kind: "generic_drive", ...epoch });
+    expect(h.downloads.started).toHaveLength(1);
+    expect(gates(h)).toHaveLength(0);
+    expect(JSON.stringify(h.frames)).not.toContain("SIGNED");
+    expect(JSON.stringify(h.frames)).not.toContain("exp=");
+  });
+
+test("while an explicit PDF download starts, a download of the very same address and query, or of the same route, is never the job's; the job's own completes early and stays the job's", async () => {
+  const h = await harness({ html: declaredPage });
+  const first = await firstDecision(h);
+  const steered = new Map<number, string>();
+  const created = async (item: DownloadItemLike) => {
+    await h.downloads.onCreated.emit(item);
+    await h.downloads.onDeterminingFilename.emit(item, suggestion => steered.set(item.id, suggestion.filename));
+  };
+  h.downloads.afterCreate = async (id) => {
+    const item = h.downloads.items.get(id)!;
+    const startTime = new Date(h.now()).toISOString();
+    // The person downloads the same file from the same page at the same
+    // moment, and another extension the same route with another query.
+    const twin: DownloadItemLike = { id: 950, tabId: tabID, url: cdn, referrer: url, startTime, filename: "Document.pdf", state: "in_progress" };
+    const route: DownloadItemLike = { id: 951, url: "https://cdn.files.example/m/7f3a9c?sig=OTHER", referrer: "https://cdn.files.example/", startTime,
+      filename: "Document.pdf", byExtensionId: "other-extension", state: "in_progress" };
+    await created(twin);
+    await created(route);
+    await created(item);
+    for (const other of [twin, route]) {
+      h.downloads.items.set(other.id, { ...other, filename: "/Users/someone/Downloads/Document.pdf", fileSize: 4096, mime: "application/pdf", state: "complete" });
+      void h.downloads.onChanged.emit({ id: other.id, state: { current: "complete" } });
+    }
+    h.downloads.items.set(id, { ...item, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 4096, mime: "application/pdf", state: "complete" });
+    // Chrome does not wait for the handlers before download() resolves.
+    void h.downloads.onChanged.emit({ id, state: { current: "complete" } });
+    await flush();
+  };
+  await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") });
+  await until(() => h.downloads.started.length === 1);
+  expect(h.downloads.started).toEqual([fileDownload]);
+  expect((await h.settle()).payload["outcome"]).toBe("success");
+  // Nothing was steered: the job's own file keeps the name papio asked for.
+  expect(steered).toEqual(new Map());
+  expect(h.of("download_complete").map(frame => frame.payload["download_id"])).toEqual([901]);
+  expect(h.of("download_started").map(frame => frame.payload["download_id"])).toEqual([901]);
+  expect(JSON.stringify(h.frames)).not.toContain("someone");
+});
+
+test("an explicit PDF download starts only from the revision the action named, while the attempt still holds the job", async () => {
+  const h = await harness({ html: declaredPage });
+  const first = await firstDecision(h);
+  const fresh = "https://cdn.files.example/m/7f3a9c?sig=FRESH";
+  let swapped = false;
+  // The page swaps in a new signed address after the action read the old one.
+  h.setBeforePage(request => {
+    if (request.op === "observe" && h.pageCalls.at(-2)?.op === "link" && !swapped) {
+      swapped = true;
+      h.win.document.querySelector("a[download]")!.setAttribute("href", fresh);
+    }
+  });
+  const old = controlID(first, "Download PDF");
+  await h.answer(first, { kind: "open", control: old });
+  const second = await h.decision(2);
+  expect(history(second)).toEqual([`open ${old} -> the page changed before the action`]);
+  expect(h.downloads.started).toHaveLength(0);
+  // A fresh observation binds the fresh address, which then downloads.
+  await h.answer(second, { kind: "open", control: controlID(second, "Download PDF") });
+  await until(() => h.downloads.started.length === 1);
+  expect(h.downloads.started).toEqual([{ ...fileDownload, url: fresh }]);
+  expect(track(h)?.ids).toEqual(new Set([901]));
+
+  cleanup();
+  const cancelled = await harness({ html: declaredPage });
+  const start = await firstDecision(cancelled);
+  // The job is cancelled while the worker re-reads the page.
+  cancelled.setBeforePage(async request => {
+    if (request.op === "observe" && cancelled.pageCalls.at(-2)?.op === "click") await cancelled.inbound("cancel", {});
+  });
+  await cancelled.answer(start, { kind: "click", control: controlID(start, "Download PDF") });
+  await until(() => cancelled.pageCalls.filter(call => call.op === "observe").length >= 2);
+  await flush();
+  expect(cancelled.downloads.started).toHaveLength(0);
+});
+
+test("an explicit PDF download anchor whose page changed, whose host papio may not read, or whose download Chrome refuses starts nothing and is a history line", async () => {
+  const h = await harness({ html: declaredPage });
+  const first = await firstDecision(h);
+  const file = controlID(first, "Download PDF");
+  h.setBeforePage(request => {
+    if (request.op === "click") h.win.document.querySelector("main")!.insertAdjacentHTML("beforeend", "<button>Changed</button>");
+  });
+  await h.answer(first, { kind: "click", control: file });
+  const second = await h.decision(2);
+  expect(history(second)).toEqual([`click ${file} -> the page changed before the action`]);
+  h.setBeforePage(() => {});
+  h.downloads.failDownload = true;
+  const again = controlID(second, "Download PDF");
+  await h.answer(second, { kind: "open", control: again });
+  const third = await h.decision(3);
+  expect(history(third)).toEqual([`click ${file} -> the page changed before the action`, `open ${again} -> the download did not start`]);
+  expect(h.downloads.started).toEqual([fileDownload]);
+  expect(track(h)?.ids.size ?? 0).toBe(0);
+  expect(track(h)?.agentSave).toBeUndefined();
+  await end(h, third);
+
+  cleanup();
+  const denied = await harness({ html: declaredPage, denied: ["cdn.files.example"] });
+  const start = await firstDecision(denied);
+  const id = controlID(start, "Download PDF");
+  await denied.answer(start, { kind: "save_pdf", control: id });
+  expect(history(await denied.decision(2))).toEqual(["save_pdf -> no access to cdn.files.example"]);
+  expect(denied.downloads.started).toHaveLength(0);
+  expect(denied.tabs.created).toHaveLength(0);
+});
 
 test("open on a new-tab link to a PDF: the next observation is the child's PDF, and save_pdf there makes the job's one download", async () => {
   const fetched: string[] = [];

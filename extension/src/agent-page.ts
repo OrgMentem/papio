@@ -82,6 +82,8 @@ export type AgentPageResult =
   | AgentPageObservation
   | { ok: true; effect: "clicked" }
   | { ok: true; effect: "new_tab"; url: string }
+  /** An explicit PDF download anchor: the worker downloads `url` itself. */
+  | { ok: true; effect: "download"; url: string }
   | { ok: true; chosen: string }
   | { ok: true; url: string; new_tab: boolean }
   | AgentPagePDF
@@ -256,7 +258,23 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       try { const url = new URL(anchor.href); return url.protocol === "https:" || url.protocol === "http:" ? url : undefined; }
       catch { return undefined; }
     };
+    // An explicit PDF download anchor: the page declares the download with
+    // a download attribute on an https address, and the anchor itself says
+    // the file is a PDF (its download name, a PDF type or path, or its own
+    // name). A label, an address or a nearby link alone declares nothing.
+    // Every action on it is one browser download of its live address that
+    // the worker starts: never a click, never a new tab.
+    const explicitDownload = (anchor: Element): boolean => {
+      const raw = (anchor.getAttribute("href") ?? "").trim();
+      if (!anchor.hasAttribute("download") || raw === "" || raw.startsWith("#") || !/^(?:a|area)$/.test(anchor.localName)) return false;
+      const url = webURL(anchor as HTMLAnchorElement);
+      return url !== undefined && url.protocol === "https:" && url.username === "" && url.password === "" &&
+        (/\.pdf$/i.test((anchor.getAttribute("download") ?? "").trim()) || /pdf/i.test(anchor.getAttribute("type") ?? "") ||
+          /(?:\.pdf|\/pdf)$/i.test(url.pathname) ||
+          /\bpdf\b/i.test(`${anchor.getAttribute("aria-label") ?? ""} ${anchor.getAttribute("title") ?? ""} ${(anchor.textContent ?? "").slice(0, 400)}`));
+    };
     const opensNewContext = (anchor: HTMLAnchorElement | HTMLAreaElement) => {
+      if (explicitDownload(anchor)) return false;
       const target = (anchor.getAttribute("target") || document.querySelector("base[target]")?.getAttribute("target") || "_self").trim().toLowerCase();
       if (target === "" || target === "_self" || target === "_top" || target === "_parent") return false;
       const url = webURL(anchor);
@@ -333,18 +351,18 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       if (title) return title;
       return clean(element.getAttribute("alt") ?? "", 240);
     };
-    // An anchor the page marks as a file (a download attribute, a PDF type,
-    // a PDF path or a PDF label) is a link whatever widget role it claims:
-    // its address is what open and save_pdf use, and a "Download PDF" button
-    // built as such an anchor was reported as a plain button with no pdf
-    // flag while a same-page tab named "PDF" carried one. An empty or
+    // An anchor the page marks as a file (a download attribute, a PDF type
+    // or a PDF path) is a link whatever widget role it claims: its address
+    // is what open and save_pdf use, and a "Download PDF" button built as
+    // such an anchor was reported as a plain button with no pdf flag. A PDF
+    // label alone marks no file: a tab or button merely labelled PDF (one
+    // that switches to the site's own viewer) keeps its role. An empty or
     // fragment-only address leaves the claimed role alone.
     const fileLink = (anchor: Element) => {
       const raw = (anchor.getAttribute("href") ?? "").trim();
       const url = raw === "" || raw.startsWith("#") ? undefined : webURL(anchor as HTMLAnchorElement);
       return url !== undefined && (anchor.hasAttribute("download") || /pdf/i.test(anchor.getAttribute("type") ?? "") ||
-        /(?:\.pdf|\/pdf)$/i.test(url.pathname) ||
-        /\bpdf\b/i.test(`${anchor.getAttribute("aria-label") ?? ""} ${anchor.getAttribute("title") ?? ""} ${(anchor.textContent ?? "").slice(0, 400)}`));
+        /(?:\.pdf|\/pdf)$/i.test(url.pathname));
     };
     const classify = (element: Element, style: CSSStyleDeclaration, parentCursor: string, inControl: boolean): ControlV2Role | undefined => {
       const tag = element.localName;
@@ -461,6 +479,13 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       }
       for (const [list, count] of entries) if (count >= 3) refMarked.add(list);
       const found: { element: Element; control: ControlV2; extra: unknown; tier: number; index: number }[] = [];
+      // Links whose only PDF evidence is their label, and whether this
+      // article (not a reference or related list) has an explicit PDF
+      // download anchor. Beside such an anchor a link merely labelled PDF
+      // (a viewer tab, a format switch) loses its pdf flag, so the declared
+      // file is the one PDF link the model is offered first.
+      const labelledPDF: ControlV2[] = [];
+      let declaredPDF = false;
       const ways: { text: string[]; accept: boolean; route: boolean }[] = [];
       let password = false;
       let card = false;
@@ -583,7 +608,11 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
             if (anchor) {
               const url = webURL(anchor);
               if (opensNewContext(anchor)) control.new_tab = true;
-              if (url && ((anchor.getAttribute("type") ?? "").toLowerCase().includes("pdf") || /(?:\.pdf|\/pdf)$/i.test(url.pathname) || /\bpdf\b/i.test(label))) control.pdf = true;
+              if (url && (explicitDownload(anchor) || (anchor.getAttribute("type") ?? "").toLowerCase().includes("pdf") || /(?:\.pdf|\/pdf)$/i.test(url.pathname))) control.pdf = true;
+              else if (url && /\bpdf\b/i.test(label)) {
+                control.pdf = true;
+                labelledPDF.push(control);
+              }
               if (url) {
                 control.href = cut(`${url.hostname.toLowerCase()}${url.pathname}`, 300);
                 address = `${url.hostname} ${url.pathname.replace(/[/._-]+/g, " ")}`;
@@ -605,6 +634,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
             // even when they say PDF: they are not this article.
             const tier = ref && !overlay ? 5 : overlay || field || control.pdf || useful.test(`${label} ${address}`) ? 0
               : content(context) ? 1 : 2;
+            if (tier < 5 && anchor !== undefined && explicitDownload(anchor)) declaredPDF = true;
             found.push({ element, control, extra, tier, index: found.length });
           }
         }
@@ -635,6 +665,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         clip: { left: -view.scrollX, top: -view.scrollY, right: Math.max(scroller?.scrollWidth ?? 0, view.innerWidth) - view.scrollX || Infinity, bottom: Infinity },
       });
       flush();
+      if (declaredPDF) for (const control of labelledPDF) delete control.pdf;
       let dialogGate: AgentPageGate | undefined;
       for (const way of ways) {
         const text = way.text.join(" ");
@@ -748,8 +779,11 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         if (hit.fresh.gate) return { ok: false, reason: "gate" };
         if (hit.control.disabled) return { ok: false, reason: "disabled" };
         const { element } = hit;
-        // A popup from an untrusted click is blocked: the worker opens it.
         const anchor = anchorOf(element);
+        // An explicit PDF download anchor is not clicked: the worker
+        // downloads its live address.
+        if (anchor && explicitDownload(anchor)) return { ok: true, effect: "download", url: anchor.href };
+        // A popup from an untrusted click is blocked: the worker opens it.
         if (anchor && opensNewContext(anchor) && webURL(anchor)) return { ok: true, effect: "new_tab", url: anchor.href };
         if (typeof element.scrollIntoView === "function") element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
         const rect = element.getBoundingClientRect();
@@ -885,6 +919,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         if (hit.control.disabled) return { ok: false, reason: "disabled" };
         const anchor = anchorOf(hit.element);
         if (!anchor || !webURL(anchor)) return { ok: false, reason: "not_link" };
+        if (explicitDownload(anchor)) return { ok: true, effect: "download", url: anchor.href };
         return { ok: true, url: anchor.href, new_tab: opensNewContext(anchor) };
       }
       case "pdf_begin": {
@@ -895,6 +930,9 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           if (!hit) return stale;
           const anchor = anchorOf(hit.element);
           if (!anchor || !webURL(anchor)) return { ok: false, reason: "not_link" };
+          // The browser downloads an explicit PDF download anchor with the
+          // person's own session; the page cannot read a cross-origin file.
+          if (explicitDownload(anchor)) return { ok: true, effect: "download", url: anchor.href };
           url = anchor.href;
         }
         delete current.pdf;
