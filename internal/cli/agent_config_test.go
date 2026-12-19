@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -13,6 +14,10 @@ import (
 	"papio/internal/config"
 	"papio/internal/credential"
 )
+
+// agentTestProgram is an absolute program path on the running platform. A
+// rooted POSIX path has no volume, so Windows treats it as relative.
+var agentTestProgram = map[bool]string{true: `C:\agent\agent.exe`, false: "/usr/local/bin/agent"}[runtime.GOOS == "windows"]
 
 func TestAgentConfigSetAndRemoveUseUnifiedStore(t *testing.T) {
 	for _, stdin := range []bool{true, false} {
@@ -196,21 +201,21 @@ func TestAgentConfigSetCommandUsesNoKey(t *testing.T) {
 	}
 	old := f.reference("agent.typesafe")
 	f.deps.readSecret = func(io.Reader) ([]byte, error) { t.Fatal("command backend prompted for a key"); return nil, nil }
-	if err := f.runAgent([]string{"set", "--backend", "command", "--command", "/usr/local/bin/agent", "--command", "--private-flag"}, ""); err != nil {
+	if err := f.runAgent([]string{"set", "--backend", "command", "--command", agentTestProgram, "--command", "--private-flag"}, ""); err != nil {
 		t.Fatal(err)
 	}
-	want := config.Agent{Backend: "command", Command: []string{"/usr/local/bin/agent", "--private-flag"}}
+	want := config.Agent{Backend: "command", Command: []string{agentTestProgram, "--private-flag"}}
 	if got := f.config().Agent; got == nil || !reflect.DeepEqual(*got, want) || f.store.saved != 1 || f.store.deleted != 0 {
 		t.Fatalf("agent=%+v saved=%d deleted=%d", got, f.store.saved, f.store.deleted)
 	}
 	result := agentResult(t, f)
-	if result.Credential != "not_used" || result.Command != "/usr/local/bin/agent" || result.PreviousReference != old || result.Reference != "" {
+	if result.Credential != "not_used" || result.Command != agentTestProgram || result.PreviousReference != old || result.Reference != "" {
 		t.Fatalf("result %+v", result)
 	}
 	if err := f.runAgent([]string{"status"}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if status := agentResult(t, f); status.Backend != "command" || status.Command != "/usr/local/bin/agent" || status.Credential != "not_used" {
+	if status := agentResult(t, f); status.Backend != "command" || status.Command != agentTestProgram || status.Credential != "not_used" {
 		t.Fatalf("status %+v", status)
 	}
 	f.assertNoSecret(nil, "typesafe-private", "--private-flag")
@@ -260,11 +265,11 @@ func TestAgentConfigSetRejectsInvalidSettingsBeforeAnyPrompt(t *testing.T) {
 		"openai without model":    {[]string{"--backend", "openai", "--base-url", "https://llm.example/v1"}, "agent.model"},
 		"openai remote http":      {[]string{"--backend", "openai", "--model", "m", "--base-url", "http://llm.example/v1"}, "agent.base_url"},
 		"openai userinfo":         {[]string{"--backend", "openai", "--model", "m", "--base-url", "https://u:private@llm.example/v1"}, "agent.base_url"},
-		"command for typesafe":    {[]string{"--command", "/usr/local/bin/agent"}, "agent.command"},
+		"command for typesafe":    {[]string{"--command", agentTestProgram}, "agent.command"},
 		"base url for typesafe":   {[]string{"--base-url", "https://llm.example/v1"}, "agent.base_url"},
 		"relative command":        {[]string{"--backend", "command", "--command", "agent"}, "agent.command"},
 		"command without argv":    {[]string{"--backend", "command"}, "agent.command"},
-		"model for command":       {[]string{"--backend", "command", "--command", "/bin/agent", "--model", "m"}, "agent.model"},
+		"model for command":       {[]string{"--backend", "command", "--command", agentTestProgram, "--model", "m"}, "agent.model"},
 		"unknown backend":         {[]string{"--backend", "local"}, "agent.backend"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -292,7 +297,7 @@ func TestCredentialStatusEnvironmentOverrideFollowsTheBackend(t *testing.T) {
 		{"typesafe", &config.Agent{Backend: "typesafe"}, "enabled"},
 		{"no section", nil, "enabled"},
 		{"openai", &config.Agent{Backend: "openai", Model: "m", BaseURL: "https://llm.example/v1"}, "ignored"},
-		{"command", &config.Agent{Backend: "command", Command: []string{"/usr/local/bin/agent"}}, "ignored"},
+		{"command", &config.Agent{Backend: "command", Command: []string{agentTestProgram}}, "ignored"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCredentialCLIFixture(t)
@@ -325,7 +330,7 @@ func TestAgentDisclosureNamesWhatIsSentAndWhatIsNot(t *testing.T) {
 			return f.runAgent([]string{"set", "--backend", "openai", "--model", "m", "--base-url", "https://llm.example/v1", "--key-stdin"}, "private-key\n")
 		},
 		"agent set command": func(f *credentialCLIFixture) error {
-			return f.runAgent([]string{"set", "--backend", "command", "--command", "/usr/local/bin/agent"}, "")
+			return f.runAgent([]string{"set", "--backend", "command", "--command", agentTestProgram}, "")
 		},
 		"credentials set": func(f *credentialCLIFixture) error {
 			return f.run([]string{"set", "agent.typesafe", "--key-stdin"}, "private-key\n")
