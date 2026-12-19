@@ -2242,7 +2242,7 @@
         "origin": {
           "type": "string",
           "maxLength": 300,
-          "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.?(?::[0-9]{1,5})?$"
+          "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::[0-9]{1,5})?$"
         },
         "detector": {
           "type": "string",
@@ -2529,7 +2529,7 @@
                   "type": "string",
                   "maxLength": 300,
                   "pattern": "^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\\.?(:[1-9][0-9]{0,4})?$",
-                  "description": "A canonical bare https origin: the WHATWG URL serializer must return it unchanged, because the extension refuses the whole hello_ack otherwise. The host grammar matches session_evidence.origin_hint; the port has no leading zero. The executable parsers also refuse port 443, ports above 65535, and a numeric last label that is not a canonical dotted-decimal IPv4 address."
+                  "description": "A canonical bare https origin: the WHATWG URL serializer must return it unchanged, because the extension refuses the whole hello_ack otherwise. The host grammar matches session_evidence.origin_hint, plus one optional trailing dot for a fully qualified resolver host (page origins the extension sends stay dot-free); the port has no leading zero. The executable parsers also refuse port 443, ports above 65535, and a numeric last label (before any trailing dot) that is not a canonical dotted-decimal IPv4 address."
                 }
               },
               "browser_holder_generation": {
@@ -2990,7 +2990,7 @@
               "origin_hint": {
                 "type": "string",
                 "maxLength": 300,
-                "pattern": "^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\\.?(:[0-9]{1,5})?$",
+                "pattern": "^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?$",
                 "description": "A bare https origin with a lowercase host: charset/case is byte-identical to internal/protocol/protocol.go's originHostRE and extension/src/protocol.ts's ORIGIN_HOST_RE. Case is rejected, not normalized (e.g. https://EXAMPLE.com is invalid). Label count is deliberately unconstrained: internal/config/config.go's validateOpenURLBase accepts any non-empty https host, so a single-label intranet resolver origin (e.g. https://library) is a legitimate deployment and MUST validate here too — do not re-tighten this pattern to require two-or-more labels. This is the published contract: validateResolverOriginHint must never accept a value this pattern rejects. It agrees with the TypeScript parser only over the DNS-shaped subset a genuine producer emits — a purely numeric single-label host (e.g. https://123, reparsed as an IPv4 literal by the WHATWG URL parser) and a zero-padded port (e.g. :08443, normalized by new URL(...)) both match this pattern but fail TypeScript's round-trip check; neither shape is reachable from a genuine producer. See validateResolverOriginHint's doc comment for the full accepted-gap list."
               },
               "at": { "type": "string", "format": "date-time" }

@@ -739,6 +739,14 @@ test("hello_ack accepts optional daemon details and rejects invalid members", ()
   expect(() =>
     parseBrowserMessage(frame({ resolver_origins: [null] })),
   ).toThrow(ProtocolError);
+  // A fully qualified resolver host keeps its trailing dot in hello_ack, but
+  // page origins sent back to the daemon stay dot-free for older daemons.
+  expect(
+    parseBrowserMessage(
+      frame({ resolver_origins: ["https://library.example."] }),
+    ).payload,
+  ).toEqual({ resolver_origins: ["https://library.example."] });
+  expect(isBareLowercaseHTTPSOrigin("https://library.example.")).toBe(false);
   for (const bad of [
     "http://insecure.example.edu",
     "https://example.edu/path",

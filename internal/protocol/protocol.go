@@ -77,7 +77,7 @@ var (
 	// session_evidence.origin_hint's pattern in
 	// protocol/browser-v1.schema.json — see validateResolverOriginHint for
 	// why label count is deliberately unconstrained.
-	originHostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.?$`)
+	originHostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 	// originPortRE is the resolver-origin port grammar used ONLY by
 	// validateResolverOriginHint, mirroring the schema pattern's trailing
 	// `(:[0-9]{1,5})?` group: 1-5 decimal digits, never empty. net/url
@@ -5181,7 +5181,7 @@ func (p *HelloAckPayload) validate() error {
 // Bracketed IPv6 literals are rejected by the shared host grammar, for the
 // reason validateBareLowercaseOrigin records.
 func validResolverOrigin(s string) bool {
-	if browserTextLen(s) > 300 || validateBareLowercaseOrigin("hello_ack.resolver_origins", s) != nil {
+	if browserTextLen(s) > 300 {
 		return false
 	}
 	u, err := url.Parse(s)
@@ -5189,6 +5189,15 @@ func validResolverOrigin(s string) bool {
 		return false
 	}
 	host := u.Hostname()
+	// A fully qualified resolver host keeps its trailing dot (WHATWG preserves
+	// it in the origin). Only hello_ack.resolver_origins accepts it: the
+	// shared page-origin grammar the extension sends back stays dot-free, so
+	// an older daemon never sees a trailing-dot page origin. One dot only, so
+	// the shared grammar still rejects "https://a..".
+	dns := strings.TrimSuffix(host, ".")
+	if validateBareLowercaseOrigin("hello_ack.resolver_origins", strings.Replace(s, host, dns, 1)) != nil {
+		return false
+	}
 	if port := strings.TrimPrefix(u.Host, host); port != "" {
 		// validateBareLowercaseOrigin bounds port to ":" plus 1-5 digits.
 		n, err := strconv.Atoi(port[1:])
@@ -5196,9 +5205,7 @@ func validResolverOrigin(s string) bool {
 			return false
 		}
 	}
-	// A fully qualified host keeps its trailing dot (WHATWG preserves it in
-	// the origin); the number rule applies to the label before it.
-	dns := strings.TrimSuffix(host, ".")
+	// The number rule applies to the label before a trailing dot.
 	last := dns[strings.LastIndexByte(dns, '.')+1:]
 	if strings.Trim(last, "0123456789") == "" || strings.HasPrefix(last, "0x") && strings.Trim(last[2:], "0123456789abcdef") == "" {
 		addr, err := netip.ParseAddr(host)

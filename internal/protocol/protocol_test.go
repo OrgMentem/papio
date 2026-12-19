@@ -1976,7 +1976,7 @@ func TestProviderOutcomeHostSchemaAndValidatorAgree(t *testing.T) {
 // could diverge on. validateResolverOriginHint now validates the port
 // explicitly, so Go must never be laxer than this pattern for any of them.
 func TestOriginHintSchemaAndValidatorAgree(t *testing.T) {
-	schemaPattern := regexp.MustCompile(`^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.?(:[0-9]{1,5})?$`)
+	schemaPattern := regexp.MustCompile(`^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?$`)
 	for _, hint := range []string{
 		"https://resolver.example.edu",
 		"https://resolver.example.edu:8443",
@@ -3707,5 +3707,26 @@ func TestDevReloadWithJobIDRejected(t *testing.T) {
 	}
 	if _, err := DecodeBrowserMessage(data); err == nil {
 		t.Fatal("dev_reload with job_id was accepted")
+	}
+}
+
+// A fully qualified resolver host (trailing dot) is advertised in hello_ack,
+// but page origins the extension sends back keep the dot-free grammar, so an
+// older daemon never meets a trailing-dot origin in a strict decode.
+func TestTrailingDotResolverOriginOnlyInHelloAck(t *testing.T) {
+	origin, err := ResolverOrigin("https://library.example./openurl")
+	if err != nil || origin != "https://library.example." {
+		t.Fatalf("ResolverOrigin = %q, %v; want https://library.example.", origin, err)
+	}
+	if !validResolverOrigin(origin) {
+		t.Fatalf("hello_ack refuses resolver origin %q", origin)
+	}
+	for _, bad := range []string{"https://library.example..", "https://.", "https://1.2.3.4.", "https://library.123."} {
+		if validResolverOrigin(bad) {
+			t.Errorf("hello_ack accepts resolver origin %q", bad)
+		}
+	}
+	if err := validateResolverOriginHint(origin); err == nil {
+		t.Fatalf("origin_hint accepts trailing-dot origin %q", origin)
 	}
 }
