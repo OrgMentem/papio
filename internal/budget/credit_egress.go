@@ -403,6 +403,12 @@ func (m *Manager) allowanceFor(row fuseRow, policy CreditPolicy) (limit int, unm
 	} else {
 		basis = BootstrapCreditCap
 	}
+	// A captured figure is a real allowance, so it floors at 1 as
+	// jobShareLimit does: fraction × a small denominator can round to 0, and
+	// 0 would refuse every request for the source until UTC midnight.
+	if basis < 1 {
+		basis = 1
+	}
 	limit = basis
 	if policy.DailyCreditLimit != 0 && limit > policy.DailyCreditLimit {
 		limit = policy.DailyCreditLimit

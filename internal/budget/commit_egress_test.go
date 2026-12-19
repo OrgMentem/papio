@@ -47,6 +47,25 @@ func TestFirstWriteOverLimitRefused(t *testing.T) {
 	}
 }
 
+// TestTinyCapturedAllowanceStillAdmitsOneCredit pins papio-a00fadb2d0c6b0e5:
+// fraction × a small provider-reported limit can round to 0, and a 0 daily
+// allowance refuses every request for the source until UTC midnight. The
+// captured allowance floors at 1, as the per-job share does.
+func TestTinyCapturedAllowanceStillAdmitsOneCredit(t *testing.T) {
+	m, _ := testCreditManager(t, CreditPolicy{DailyCreditFraction: 0.25, DailyCreditLimit: 1000})
+	if err := m.ObserveLimit(context.Background(), config.SourceOpenAlex, "key-a", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CommitEgress(context.Background(), openalexReq("key-a", 1)); err != nil {
+		t.Fatalf("first request under a tiny captured allowance = %v, want admitted", err)
+	}
+	err := m.CommitEgress(context.Background(), openalexReq("key-a", 1))
+	var exceeded *ErrExceeded
+	if !errors.As(err, &exceeded) || exceeded.Kind != KindCredits || exceeded.Limit != 1 {
+		t.Fatalf("second request = %v, want KindCredits ErrExceeded at limit 1", err)
+	}
+}
+
 func TestFirstWriteOverLimit_guardRequired(t *testing.T) {
 	old := egressTestHooks.enforceDebitLimit
 	egressTestHooks.enforceDebitLimit = false
