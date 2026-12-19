@@ -75,6 +75,10 @@ type Request struct {
 	LastSuccessfulPollAt    string
 	ConsecutivePollFailures int
 	LastPollErrorClass      string
+	// NotFoundPropagationRetries counts the 404 propagation retries inside
+	// ConsecutivePollFailures (0065_delivery_propagation_retries.sql). It
+	// resets wherever that counter resets, so it never exceeds it.
+	NotFoundPropagationRetries int
 }
 
 // Service is internal/delivery's store-backed entry point: request CRUD,
@@ -252,7 +256,8 @@ type scanner interface {
 
 var requestColumns = `id, job_id, institution_profile, provider, request_class, work_identity, idempotency_key,
 	state, provider_reference, gate_profile_digest, submitted_at, last_checked_at, next_check_at, created_at, updated_at,
-	provider_status_raw, provider_display_status, last_poll_at, last_successful_poll_at, consecutive_poll_failures, last_poll_error_class`
+	provider_status_raw, provider_display_status, last_poll_at, last_successful_poll_at, consecutive_poll_failures, last_poll_error_class,
+	not_found_propagation_retries`
 
 var joinedRequestColumns = `delivery_requests.id, delivery_requests.job_id, delivery_requests.institution_profile,
 	delivery_requests.provider, delivery_requests.request_class, delivery_requests.work_identity, delivery_requests.idempotency_key,
@@ -260,7 +265,8 @@ var joinedRequestColumns = `delivery_requests.id, delivery_requests.job_id, deli
 	delivery_requests.submitted_at, delivery_requests.last_checked_at, delivery_requests.next_check_at,
 	delivery_requests.created_at, delivery_requests.updated_at, delivery_requests.provider_status_raw,
 	delivery_requests.provider_display_status, delivery_requests.last_poll_at, delivery_requests.last_successful_poll_at,
-	delivery_requests.consecutive_poll_failures, delivery_requests.last_poll_error_class`
+	delivery_requests.consecutive_poll_failures, delivery_requests.last_poll_error_class,
+	delivery_requests.not_found_propagation_retries`
 
 func scanRequest(row scanner) (*Request, error) {
 	var r Request
@@ -272,6 +278,7 @@ func scanRequest(row scanner) (*Request, error) {
 		&state, &r.ProviderReference, &r.GateProfileDigest,
 		&submittedAt, &lastCheckedAt, &nextCheckAt, &r.CreatedAt, &r.UpdatedAt,
 		&providerStatusRaw, &providerDisplayStatus, &lastPollAt, &lastSuccessfulPollAt, &r.ConsecutivePollFailures, &lastPollErrorClass,
+		&r.NotFoundPropagationRetries,
 	); err != nil {
 		return nil, err
 	}
@@ -528,8 +535,10 @@ func (s *Service) RecordPollTx(ctx context.Context, tx *sql.Tx, id int64, provid
 		UPDATE delivery_requests
 		SET provider_reference = ?, last_checked_at = ?, next_check_at = ?, updated_at = ?,
 		    consecutive_poll_failures = CASE WHEN last_poll_error_class = ? THEN 0 ELSE consecutive_poll_failures END,
+		    not_found_propagation_retries = CASE WHEN last_poll_error_class = ? THEN 0 ELSE not_found_propagation_retries END,
 		    last_poll_error_class = CASE WHEN last_poll_error_class = ? THEN '' ELSE last_poll_error_class END
-		WHERE id = ?`, providerReference, now, next, now, PollErrorClassInvalidReference, PollErrorClassInvalidReference, id)
+		WHERE id = ?`, providerReference, now, next, now,
+		PollErrorClassInvalidReference, PollErrorClassInvalidReference, PollErrorClassInvalidReference, id)
 	return err
 }
 
@@ -754,7 +763,8 @@ func (s *Service) Resume(ctx context.Context, id int64) (*Request, error) {
 		now := store.FormatTime(s.now())
 		res, err := s.store.DB().ExecContext(ctx, `
 			UPDATE delivery_requests
-			SET consecutive_poll_failures = 0, last_poll_error_class = NULL, next_check_at = ?, updated_at = ?
+			SET consecutive_poll_failures = 0, not_found_propagation_retries = 0, last_poll_error_class = NULL,
+			    next_check_at = ?, updated_at = ?
 			WHERE id = ? AND state IN ('submitted','pending')`, now, now, id)
 		if err != nil {
 			return nil, err

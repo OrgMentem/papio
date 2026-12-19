@@ -326,8 +326,8 @@ func (s *Service) handleNotFound(ctx context.Context, req *Request, now time.Tim
 		// below) and the transaction is still absent: settle, but only
 		// through this explicit reconciliation path.
 		return s.persistUnknownOutcome(ctx, req, now)
-	case req.LastSuccessfulPollAt == "" && req.ConsecutivePollFailures < notFoundPropagationMaxRetries:
-		nextCheck := s.backoffWithJitter(now, req.ConsecutivePollFailures, int(notFoundPropagationDelay/time.Minute))
+	case req.LastSuccessfulPollAt == "" && req.NotFoundPropagationRetries < notFoundPropagationMaxRetries:
+		nextCheck := s.backoffWithJitter(now, req.NotFoundPropagationRetries, int(notFoundPropagationDelay/time.Minute))
 		return s.recordPollFailureAt(ctx, req, now, PollErrorClassNotFoundPropagationDelay, nextCheck)
 	default:
 		matched, findErr := s.reconcileViaUserRequests(ctx, deps, req)
@@ -338,14 +338,11 @@ func (s *Service) handleNotFound(ctx context.Context, req *Request, now time.Tim
 			}
 			// The listing call itself failed — ordinary transient
 			// discipline, never escalate on a failed reconciliation attempt.
-			// Before a first success this branch opens only after
-			// notFoundPropagationMaxRetries failures, and those belong to the
+			// The propagation retries in the failure run belong to the
 			// sub-hour propagation series: counted here, they would start the
-			// exponential schedule hours deep on the first blip.
-			attempt := req.ConsecutivePollFailures + 1
-			if req.LastSuccessfulPollAt == "" {
-				attempt -= notFoundPropagationMaxRetries
-			}
+			// exponential schedule hours deep on the first blip. Ordinary
+			// failures in the same run still count.
+			attempt := req.ConsecutivePollFailures - req.NotFoundPropagationRetries + 1
 			nextCheck := s.backoffWithJitter(now, attempt, deps.StatusPollMinutes)
 			return s.recordPollFailureAt(ctx, req, now, PollErrorClassTransient, nextCheck)
 		}
@@ -492,7 +489,7 @@ func (s *Service) persistPollSuccess(ctx context.Context, req *Request, now time
 		UPDATE delivery_requests
 		SET state = ?, provider_status_raw = ?, provider_display_status = ?,
 		    last_poll_at = ?, last_successful_poll_at = ?, consecutive_poll_failures = 0,
-		    last_poll_error_class = NULL, next_check_at = ?, updated_at = ?
+		    not_found_propagation_retries = 0, last_poll_error_class = NULL, next_check_at = ?, updated_at = ?
 		WHERE id = ? AND state = ? AND COALESCE(next_check_at,'') = ? AND provider_reference = ?`,
 		string(state), raw, display, nowStr, nowStr, nextCheckVal, nowStr,
 		req.ID, string(origState), origNextCheckAt, origRef)
@@ -521,6 +518,7 @@ func (s *Service) persistPollSuccess(ctx context.Context, req *Request, now time
 	req.LastPollAt = nowStr
 	req.LastSuccessfulPollAt = nowStr
 	req.ConsecutivePollFailures = 0
+	req.NotFoundPropagationRetries = 0
 	req.LastPollErrorClass = ""
 	if nextCheckVal != nil {
 		req.NextCheckAt = nextCheckVal.(string)
@@ -532,18 +530,24 @@ func (s *Service) persistPollSuccess(ctx context.Context, req *Request, now time
 
 // persistPollFailure is persistPollSuccess's CAS discipline for the
 // failure path: no event is ever appended here (a failed poll never
-// settles anything), so a single guarded UPDATE is enough.
+// settles anything), so a single guarded UPDATE is enough. A 404
+// propagation retry also advances its own count inside the failure run.
 func (s *Service) persistPollFailure(ctx context.Context, req *Request, now time.Time, class string, failures int, nextCheck time.Time) (bool, error) {
 	origState := req.State
 	origNextCheckAt := req.NextCheckAt
 	origRef := req.ProviderReference
 	nowStr := store.FormatTime(now)
 	nextStr := store.FormatTime(nextCheck)
+	propagation := req.NotFoundPropagationRetries
+	if class == PollErrorClassNotFoundPropagationDelay {
+		propagation++
+	}
 	res, err := s.store.DB().ExecContext(ctx, `
 		UPDATE delivery_requests
-		SET last_poll_at = ?, consecutive_poll_failures = ?, last_poll_error_class = ?, next_check_at = ?, updated_at = ?
+		SET last_poll_at = ?, consecutive_poll_failures = ?, not_found_propagation_retries = ?,
+		    last_poll_error_class = ?, next_check_at = ?, updated_at = ?
 		WHERE id = ? AND state = ? AND COALESCE(next_check_at,'') = ? AND provider_reference = ?`,
-		nowStr, failures, class, nextStr, nowStr, req.ID, string(origState), origNextCheckAt, origRef)
+		nowStr, failures, propagation, class, nextStr, nowStr, req.ID, string(origState), origNextCheckAt, origRef)
 	if err != nil {
 		return false, err
 	}
@@ -556,6 +560,7 @@ func (s *Service) persistPollFailure(ctx context.Context, req *Request, now time
 	}
 	req.LastPollAt = nowStr
 	req.ConsecutivePollFailures = failures
+	req.NotFoundPropagationRetries = propagation
 	req.LastPollErrorClass = class
 	req.NextCheckAt = nextStr
 	return true, nil
@@ -580,7 +585,8 @@ func (s *Service) persistUnknownOutcome(ctx context.Context, req *Request, now t
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE delivery_requests
-		SET state = ?, last_poll_at = ?, consecutive_poll_failures = 0, last_poll_error_class = NULL, next_check_at = NULL, updated_at = ?
+		SET state = ?, last_poll_at = ?, consecutive_poll_failures = 0, not_found_propagation_retries = 0,
+		    last_poll_error_class = NULL, next_check_at = NULL, updated_at = ?
 		WHERE id = ? AND state = ? AND COALESCE(next_check_at,'') = ? AND provider_reference = ?`,
 		string(StateUnknownOutcome), nowStr, nowStr, req.ID, string(origState), origNextCheckAt, origRef)
 	if err != nil {
@@ -608,6 +614,7 @@ func (s *Service) persistUnknownOutcome(ctx context.Context, req *Request, now t
 	req.State = StateUnknownOutcome
 	req.LastPollAt = nowStr
 	req.ConsecutivePollFailures = 0
+	req.NotFoundPropagationRetries = 0
 	req.LastPollErrorClass = ""
 	req.NextCheckAt = ""
 	return PollResult{Settled: true, State: StateUnknownOutcome}, nil
