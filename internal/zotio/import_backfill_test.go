@@ -201,12 +201,22 @@ func TestImportBackfillMarksDuplicateForOwnedPapers(t *testing.T) {
 	service, ownedJobID := readyPlanService(t, "", ownedCLI)
 	enableAutoImportPolicy(t, ctx, service.Store, ownedJobID)
 
+	dryRun, err := service.ImportBackfill(ctx, ImportBackfillRequest{Limit: 10}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	result, err := service.ImportBackfill(ctx, ImportBackfillRequest{Apply: true, Limit: 10}, service)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Summary.AlreadyOwned == nil || *result.Summary.AlreadyOwned != 1 || len(result.AlreadyOwned) != 1 || result.AlreadyOwned[0].JobID != ownedJobID {
 		t.Fatalf("already_owned breakdown = %+v", result)
+	}
+	// papio-410d07306f316874: one owned job is one resolution, counted once
+	// by classification and apply alike, so nothing is shared.
+	if dryRun.Summary.SharedResolutionJobs != 0 || result.Summary.SharedResolutionJobs != 0 {
+		t.Fatalf("shared_resolution_jobs dry-run = %d, apply = %d; want 0 for a single owned job",
+			dryRun.Summary.SharedResolutionJobs, result.Summary.SharedResolutionJobs)
 	}
 	if result.Summary.NewlyFiled != 0 || len(result.NewlyFiled) != 0 {
 		t.Fatalf("newly_filed = %+v, want none for owned duplicate", result.NewlyFiled)

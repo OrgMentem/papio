@@ -190,7 +190,10 @@ func (s *Service) ImportBackfill(ctx context.Context, req ImportBackfillRequest,
 		result.Summary.AlreadyOwned = &count
 	}
 
-	parentResolutionCounts := make(map[string]int)
+	// One parent per job: classification records the owned parent, and an
+	// apply outcome that names one replaces it rather than counting the same
+	// job twice, so dry-run and apply count the same cohort alike.
+	resolvedParents := make(map[string]string)
 
 	for _, candidate := range candidates {
 		if ctx.Err() != nil {
@@ -245,7 +248,7 @@ func (s *Service) ImportBackfill(ctx context.Context, req ImportBackfillRequest,
 				*result.Summary.AlreadyOwned++
 			}
 			if item.ParentKey != "" {
-				parentResolutionCounts[item.ParentKey]++
+				resolvedParents[candidate.JobID] = item.ParentKey
 			}
 			result.AlreadyOwned = append(result.AlreadyOwned, item)
 		case importBackfillExpectedFail:
@@ -282,7 +285,7 @@ func (s *Service) ImportBackfill(ctx context.Context, req ImportBackfillRequest,
 			if importBackfillStatusAlreadyInLibrary(status) {
 				outcome.Reason = "already_in_library"
 				if outcome.ParentKey != "" {
-					parentResolutionCounts[outcome.ParentKey]++
+					resolvedParents[candidate.JobID] = outcome.ParentKey
 				}
 				result.Summary.AlreadyInLibrary++
 				result.AlreadyInLibrary = append(result.AlreadyInLibrary, outcome)
@@ -311,7 +314,7 @@ func (s *Service) ImportBackfill(ctx context.Context, req ImportBackfillRequest,
 		if importBackfillStatusAlreadyInLibrary(status) {
 			outcome.Reason = "already_in_library"
 			if outcome.ParentKey != "" {
-				parentResolutionCounts[outcome.ParentKey]++
+				resolvedParents[candidate.JobID] = outcome.ParentKey
 			}
 			result.Summary.AlreadyInLibrary++
 			result.AlreadyInLibrary = append(result.AlreadyInLibrary, outcome)
@@ -321,7 +324,7 @@ func (s *Service) ImportBackfill(ctx context.Context, req ImportBackfillRequest,
 		result.NewlyFiled = append(result.NewlyFiled, outcome)
 	}
 
-	result.Summary.SharedResolutionJobs = countSharedResolutionJobs(parentResolutionCounts)
+	result.Summary.SharedResolutionJobs = countSharedResolutionJobs(resolvedParents)
 	result.Summary.Selected = len(candidates)
 	if len(candidates) > 0 {
 		result.Cursor = candidates[len(candidates)-1].JobID
@@ -596,7 +599,13 @@ func importBackfillItemError(err error) string {
 	return ErrorInfoFrom(err).Hint
 }
 
-func countSharedResolutionJobs(parentCounts map[string]int) int {
+// countSharedResolutionJobs counts the jobs beyond the first that resolved to
+// each parent. resolvedParents maps a job id to its parent key.
+func countSharedResolutionJobs(resolvedParents map[string]string) int {
+	parentCounts := make(map[string]int, len(resolvedParents))
+	for _, parent := range resolvedParents {
+		parentCounts[parent]++
+	}
 	shared := 0
 	for _, count := range parentCounts {
 		if count > 1 {
