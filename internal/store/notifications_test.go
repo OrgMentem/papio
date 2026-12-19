@@ -796,8 +796,8 @@ func TestNotificationLedgerClaimWebhookIsAtMostOnce(t *testing.T) {
 // time and records the first failure once. The retry time gates both
 // DueWebhook and ClaimWebhook, whatever happens to the desktop leg's
 // available_at. Once the window has elapsed since the first failure the row
-// is not deferred again. Only the claim holder's sending row moves: settled
-// rows and unknown IDs stay put.
+// settles instead: undelivered when no attempt was answered. Only the claim
+// holder's sending row moves: settled rows and unknown IDs stay put.
 func TestNotificationLedgerDeferWebhookRequeuesClaim(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -818,8 +818,8 @@ func TestNotificationLedgerDeferWebhookRequeuesClaim(t *testing.T) {
 		t.Fatalf("claim = %v, %v, want true", claimed, err)
 	}
 	retryAt := now.Add(5 * time.Minute)
-	if deferred, err := ledger.DeferWebhook(ctx, row.ID, now, retryAt, window); err != nil || !deferred {
-		t.Fatalf("defer = %v, %v, want true", deferred, err)
+	if state, err := ledger.DeferWebhook(ctx, row.ID, now, retryAt, window, false); err != nil || state != "pending" {
+		t.Fatalf("defer = %q, %v, want pending", state, err)
 	}
 	if got := notificationColumn(t, db, row.ID, "webhook_state"); got != "pending" {
 		t.Fatalf("webhook_state after defer = %q, want pending", got)
@@ -872,8 +872,8 @@ func TestNotificationLedgerDeferWebhookRequeuesClaim(t *testing.T) {
 	if claimed, err := ledger.ClaimWebhook(ctx, row.ID, later); err != nil || !claimed {
 		t.Fatalf("claim after the backoff = %v, %v, want true", claimed, err)
 	}
-	if deferred, err := ledger.DeferWebhook(ctx, row.ID, later, later.Add(5*time.Minute), window); err != nil || !deferred {
-		t.Fatalf("second defer = %v, %v, want true", deferred, err)
+	if state, err := ledger.DeferWebhook(ctx, row.ID, later, later.Add(5*time.Minute), window, false); err != nil || state != "pending" {
+		t.Fatalf("second defer = %q, %v, want pending", state, err)
 	}
 	if got := notificationColumn(t, db, row.ID, "webhook_first_failed_at"); got != formatNotificationTime(now) {
 		t.Fatalf("webhook_first_failed_at after a second defer = %q, want the first failure %q kept", got, formatNotificationTime(now))
@@ -882,25 +882,59 @@ func TestNotificationLedgerDeferWebhookRequeuesClaim(t *testing.T) {
 	if claimed, err := ledger.ClaimWebhook(ctx, row.ID, expired); err != nil || !claimed {
 		t.Fatalf("claim at the window = %v, %v, want true", claimed, err)
 	}
-	if deferred, err := ledger.DeferWebhook(ctx, row.ID, expired, expired.Add(5*time.Minute), window); err != nil || deferred {
-		t.Fatalf("defer past the window = %v, %v, want false", deferred, err)
+	if state, err := ledger.DeferWebhook(ctx, row.ID, expired, expired.Add(5*time.Minute), window, false); err != nil || state != "undelivered" {
+		t.Fatalf("defer past the window = %q, %v, want undelivered", state, err)
 	}
-	if got := notificationColumn(t, db, row.ID, "webhook_state"); got != "sending" {
-		t.Fatalf("webhook_state after an expired defer = %q, want sending for the caller to settle", got)
+	if got := notificationColumn(t, db, row.ID, "webhook_state"); got != "undelivered" {
+		t.Fatalf("webhook_state after an expired defer = %q, want undelivered", got)
 	}
 	// A settled row is not the claim holder's: deferring it moves nothing.
-	if err := ledger.SetWebhookState(ctx, row.ID, "failed", expired); err != nil {
-		t.Fatal(err)
+	if state, err := ledger.DeferWebhook(ctx, row.ID, expired, expired.Add(time.Hour), window, true); err != nil || state != "" {
+		t.Fatalf("defer of a settled row = %q, %v, want nothing", state, err)
 	}
-	if deferred, err := ledger.DeferWebhook(ctx, row.ID, expired, expired.Add(time.Hour), window); err != nil || deferred {
-		t.Fatalf("defer of a settled row = %v, %v, want false", deferred, err)
-	}
-	if got := notificationColumn(t, db, row.ID, "webhook_state"); got != "failed" {
-		t.Fatalf("webhook_state after deferring a settled row = %q, want failed", got)
+	if got := notificationColumn(t, db, row.ID, "webhook_state"); got != "undelivered" {
+		t.Fatalf("webhook_state after deferring a settled row = %q, want undelivered", got)
 	}
 	// An unknown ID moves nothing and reports no error.
-	if deferred, err := ledger.DeferWebhook(ctx, row.ID+999, retryAt, retryAt, window); err != nil || deferred {
-		t.Fatalf("deferring a missing row = %v, %v, want false, nil", deferred, err)
+	if state, err := ledger.DeferWebhook(ctx, row.ID+999, retryAt, retryAt, window, false); err != nil || state != "" {
+		t.Fatalf("deferring a missing row = %q, %v, want nothing", state, err)
+	}
+}
+
+// A retry window that expires after any attempt got an HTTP answer settles
+// failed, not undelivered, even when the last attempt never sent the
+// request: the receiver may have committed the answered one.
+func TestNotificationLedgerDeferWebhookAnsweredAttemptExpiresFailed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := Open(ctx, seededDataDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ledger := db.Notifications()
+	now := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)
+	const window = 24 * time.Hour
+	rec := NotificationRecord{Category: "request_outcome", EventKind: "request.outcome", AggregateKey: "job:answered", Phase: "terminal", WindowStart: now, FirstAt: now, LastAt: now, AvailableAt: now, Count: 1, PayloadJSON: `{"count":1}`}
+	row, err := ledger.UpsertWebhookGeneration(ctx, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := ledger.ClaimWebhook(ctx, row.ID, now); err != nil || !claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	if state, err := ledger.DeferWebhook(ctx, row.ID, now, now.Add(5*time.Minute), window, true); err != nil || state != "pending" {
+		t.Fatalf("defer after a 503 = %q, %v, want pending", state, err)
+	}
+	expired := now.Add(window)
+	if claimed, err := ledger.ClaimWebhook(ctx, row.ID, expired); err != nil || !claimed {
+		t.Fatalf("claim at the window = %v, %v", claimed, err)
+	}
+	if state, err := ledger.DeferWebhook(ctx, row.ID, expired, expired.Add(5*time.Minute), window, false); err != nil || state != "failed" {
+		t.Fatalf("expiry after an answered attempt = %q, %v, want failed", state, err)
+	}
+	if got := notificationColumn(t, db, row.ID, "webhook_state"); got != "failed" {
+		t.Fatalf("webhook_state = %q, want failed", got)
 	}
 }
 

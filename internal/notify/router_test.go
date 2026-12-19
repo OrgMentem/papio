@@ -25,12 +25,13 @@ type routerLedger struct {
 	next                    int64
 	rows                    map[int64]Record
 	firstFailed             map[int64]time.Time
+	answered                map[int64]bool
 	failSetDesktopAvailable error
 	failSetDesktopState     error
 }
 
 func newRouterLedger() *routerLedger {
-	return &routerLedger{rows: map[int64]Record{}, firstFailed: map[int64]time.Time{}}
+	return &routerLedger{rows: map[int64]Record{}, firstFailed: map[int64]time.Time{}, answered: map[int64]bool{}}
 }
 func (l *routerLedger) Upsert(_ context.Context, r Record) (Record, error) {
 	for id, old := range l.rows {
@@ -99,8 +100,10 @@ func (l *routerLedger) UpsertWebhookGeneration(ctx context.Context, r Record) (R
 			// same event returns the stored generation in any
 			// non-pending state but undelivered, while any event with
 			// a later LastAt queues a new generation. The search covers
-			// the identity row and every existing generation window.
-			if isFakePureReplay(old, r) && old.WebhookState != "undelivered" {
+			// the identity row and every existing generation window. A
+			// retry past an undelivered generation is webhook-only.
+			retry := isFakePureReplay(old, r)
+			if retry && old.WebhookState != "undelivered" {
 				return old, nil
 			}
 			for offset := int64(1); ; offset++ {
@@ -110,9 +113,13 @@ func (l *routerLedger) UpsertWebhookGeneration(ctx context.Context, r Record) (R
 				for _, generation := range l.rows {
 					if sameFakeWebhookIdentity(generation, r) && generation.Intent.WindowStart.Equal(candidate) {
 						free = false
-						if isFakePureReplay(generation, r) && generation.WebhookState != "undelivered" {
-							found := generation
-							matched = &found
+						if isFakePureReplay(generation, r) {
+							if generation.WebhookState == "undelivered" {
+								retry = true
+							} else {
+								found := generation
+								matched = &found
+							}
 						}
 						break
 					}
@@ -126,6 +133,9 @@ func (l *routerLedger) UpsertWebhookGeneration(ctx context.Context, r Record) (R
 					r.Intent.WindowStart = candidate
 					if r.Count == 0 {
 						r.Count = 1
+					}
+					if retry {
+						r.DesktopState = "webhook_retry"
 					}
 					if r.DesktopState == "" {
 						r.DesktopState = "pending"
@@ -262,15 +272,22 @@ func (l *routerLedger) SetWebhookState(_ context.Context, id int64, state string
 
 // DeferWebhook mirrors the store rule: only a claimed sending row returns to
 // pending, with the retry time in WebhookAttemptedAt, and only while window
-// has not elapsed since its first failure; settled rows are left alone.
-func (l *routerLedger) DeferWebhook(_ context.Context, id int64, failedAt, retryAt time.Time, window time.Duration) (bool, error) {
+// has not elapsed since its first failure; then it settles undelivered, or
+// failed once any attempt was answered. Settled rows are left alone.
+func (l *routerLedger) DeferWebhook(_ context.Context, id int64, failedAt, retryAt time.Time, window time.Duration, answered bool) (string, error) {
 	r := l.rows[id]
 	if r.WebhookState != "sending" {
-		return false, nil
+		return "", nil
 	}
+	l.answered[id] = l.answered[id] || answered
 	first, seen := l.firstFailed[id]
 	if seen && !first.After(failedAt.Add(-window)) {
-		return false, nil
+		r.WebhookState = "undelivered"
+		if l.answered[id] {
+			r.WebhookState = "failed"
+		}
+		l.rows[id] = r
+		return r.WebhookState, nil
 	}
 	if !seen {
 		l.firstFailed[id] = failedAt
@@ -278,7 +295,7 @@ func (l *routerLedger) DeferWebhook(_ context.Context, id int64, failedAt, retry
 	r.WebhookState = "pending"
 	r.WebhookAttemptedAt = retryAt
 	l.rows[id] = r
-	return true, nil
+	return "pending", nil
 }
 
 func (l *routerLedger) GetByID(_ context.Context, id int64) (Record, error) {
@@ -1581,7 +1598,7 @@ func TestDigestWebhookRetryWindowExpiresToUndelivered(t *testing.T) {
 	defer db.Close()
 	now := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)
 	clock := now
-	webhook := &resultWebhookSender{err: &WebhookStatusError{StatusCode: 503, Status: "503 Service Unavailable"}}
+	webhook := &resultWebhookSender{err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}
 	policy := Policy{DigestEvery: time.Hour, Categories: map[Category]CategoryPolicy{
 		CategoryRequestOutcome: {Desktop: "off", Webhook: "digest", Window: time.Minute},
 	}}
@@ -1629,10 +1646,11 @@ func TestDigestWebhookRetryWindowExpiresToUndelivered(t *testing.T) {
 }
 
 // A producer's identical replay is its retry. After a confirmed non-delivery
-// (the retry window expired after only provable non-deliveries) the replay
-// opens a fresh generation and POSTs it under a new key; after an unknown
-// outcome (an answer the receiver may have acted on) it reports the
-// uncertainty and never POSTs again.
+// (the retry window expired and no attempt ever sent the request) the replay
+// opens a fresh webhook-only generation and POSTs it under a new key; the
+// event's desktop leg stays on the original row. After an unknown outcome —
+// an answer the receiver may have acted on, including a 429 or 503 before
+// the window expired — it reports the uncertainty and never POSTs again.
 func TestReplayRetriesOnlyConfirmedNonDelivery(t *testing.T) {
 	ctx := context.Background()
 	db, err := openTestStore(ctx, t)
@@ -1642,8 +1660,13 @@ func TestReplayRetriesOnlyConfirmedNonDelivery(t *testing.T) {
 	defer db.Close()
 	now := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)
 	clock := now
-	webhook := &resultWebhookSender{err: &WebhookStatusError{StatusCode: 503, Status: "503 Service Unavailable"}}
-	router := NewRouter(RouterOptions{Ledger: NewStoreLedger(db), Webhook: webhook, Policy: immediateTestPolicy(), Now: func() time.Time { return clock }})
+	dialRefused := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	webhook := &resultWebhookSender{err: dialRefused}
+	desktop := &routerSender{}
+	policy := Policy{MaxPerHour: 10, Categories: map[Category]CategoryPolicy{
+		CategoryRequestOutcome: {Desktop: "immediate", Webhook: "immediate"},
+	}}
+	router := NewRouter(RouterOptions{Ledger: NewStoreLedger(db), Desktop: desktop, Webhook: webhook, Policy: policy, Now: func() time.Time { return clock }})
 	intent := immediateTestIntent(now)
 	if err := router.Route(ctx, intent); !DeliveryFailed(err) || DeliveryUncertain(err) {
 		t.Fatalf("Route during the outage = %v, want a confirmed non-delivery", err)
@@ -1651,6 +1674,9 @@ func TestReplayRetriesOnlyConfirmedNonDelivery(t *testing.T) {
 	clock = now.Add(webhookRetryExpiry + time.Hour)
 	if err := router.RunDueAt(ctx, clock); !DeliveryFailed(err) || DeliveryUncertain(err) {
 		t.Fatalf("expiry drain = %v, want a confirmed non-delivery", err)
+	}
+	if len(desktop.messages) != 1 {
+		t.Fatalf("desktop messages = %d, want the event shown once", len(desktop.messages))
 	}
 
 	webhook.err = nil
@@ -1663,17 +1689,42 @@ func TestReplayRetriesOnlyConfirmedNonDelivery(t *testing.T) {
 	if err := router.Route(ctx, intent); err != nil || webhook.calls != 3 {
 		t.Fatalf("replay after delivery = %v with %d POSTs, want no further POST", err, webhook.calls)
 	}
+	clock = clock.Add(time.Hour)
+	if err := router.RunDueAt(ctx, clock); err != nil {
+		t.Fatal(err)
+	}
+	if len(desktop.messages) != 1 {
+		t.Fatalf("desktop messages after the webhook retry = %d, want no second desktop alert", len(desktop.messages))
+	}
+
+	webhook.err = &WebhookStatusError{StatusCode: 503, Status: "503 Service Unavailable"}
+	answered := immediateTestIntent(clock)
+	answered.AggregateKey = "job:2"
+	if err := router.Route(ctx, answered); !DeliveryFailed(err) || DeliveryUncertain(err) {
+		t.Fatalf("Route answered 503 = %v, want a deferred retry under the same key", err)
+	}
+	webhook.err = dialRefused
+	clock = clock.Add(webhookRetryExpiry + time.Hour)
+	if err := router.RunDueAt(ctx, clock); !DeliveryUncertain(err) {
+		t.Fatalf("expiry after a 503 answer = %v, want an uncertain delivery", err)
+	}
+	posts := webhook.calls
+	webhook.err = nil
+	if err := router.Route(ctx, answered); !DeliveryUncertain(err) || webhook.calls != posts {
+		t.Fatalf("replay after an answered expiry = %v with %d POSTs, want the uncertainty and no POST", err, webhook.calls-posts)
+	}
 
 	webhook.err = &WebhookStatusError{StatusCode: 500, Status: "500 Internal Server Error"}
-	uncertain := immediateTestIntent(now.Add(time.Hour))
-	uncertain.AggregateKey = "job:2"
+	uncertain := immediateTestIntent(clock)
+	uncertain.AggregateKey = "job:3"
 	if err := router.Route(ctx, uncertain); !DeliveryUncertain(err) {
 		t.Fatalf("Route answered 500 = %v, want an uncertain delivery", err)
 	}
+	posts = webhook.calls
 	webhook.err = nil
 	clock = clock.Add(webhookRetryExpiry)
-	if err := router.Route(ctx, uncertain); !DeliveryUncertain(err) || webhook.calls != 4 {
-		t.Fatalf("replay after an uncertain delivery = %v with %d POSTs, want the uncertainty again and no POST", err, webhook.calls)
+	if err := router.Route(ctx, uncertain); !DeliveryUncertain(err) || webhook.calls != posts {
+		t.Fatalf("replay after an uncertain delivery = %v with %d POSTs, want the uncertainty again and no POST", err, webhook.calls-posts)
 	}
 }
 
@@ -2371,8 +2422,8 @@ func (l *deferBeforeClaimLedger) ClaimWebhook(ctx context.Context, id int64, now
 		if _, claimed, err := l.StoreLedger.ClaimWebhook(ctx, id, l.now); err != nil || !claimed {
 			return Record{}, false, fmt.Errorf("drain claim = %v: %w", claimed, err)
 		}
-		if deferred, err := l.DeferWebhook(ctx, id, l.now, l.now.Add(webhookRetryBackoff), webhookRetryExpiry); err != nil || !deferred {
-			return Record{}, false, fmt.Errorf("drain defer = %v: %w", deferred, err)
+		if state, err := l.DeferWebhook(ctx, id, l.now, l.now.Add(webhookRetryBackoff), webhookRetryExpiry, true); err != nil || state != "pending" {
+			return Record{}, false, fmt.Errorf("drain defer = %q: %w", state, err)
 		}
 	}
 	return l.StoreLedger.ClaimWebhook(ctx, id, now)
@@ -2462,8 +2513,8 @@ func TestDigestWebhookRetryIgnoresDesktopAvailability(t *testing.T) {
 	if err := router.RunDueAt(ctx, clock); !DeliveryFailed(err) {
 		t.Fatalf("expiry drain = %v, want the recorded delivery failure", err)
 	}
-	if got := webhookStateColumn(t, db, id); got != "undelivered" {
-		t.Fatalf("webhook_state a day after the first failure = %q, want undelivered", got)
+	if got := webhookStateColumn(t, db, id); got != "failed" {
+		t.Fatalf("webhook_state a day after the first failure = %q, want failed after 503 answers", got)
 	}
 	if last := recorder.failures[len(recorder.failures)-1]; !strings.Contains(last.cause, "retry window expired") {
 		t.Fatalf("audit cause = %q, want the expiry named", last.cause)

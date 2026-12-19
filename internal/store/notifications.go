@@ -223,7 +223,7 @@ func (l *NotificationLedger) upsertWebhookGenerationOnce(ctx context.Context, re
 			_ = tx.Rollback()
 			return NotificationRecord{}, false, err
 		}
-		inserted, err := insertGenerationRow(ctx, tx, rec, rec.WindowStart, first, last, available)
+		inserted, err := insertGenerationRow(ctx, tx, rec, rec.WindowStart, first, last, available, "")
 		if err != nil {
 			return rollback(err)
 		}
@@ -269,16 +269,19 @@ func (l *NotificationLedger) upsertWebhookGenerationOnce(ctx context.Context, re
 	// own generation instead of opening another one. Settled states are
 	// included: an identical retry after settle returns the row, while a
 	// later LastAt opens a new generation. An undelivered generation is
-	// the exception: its retry window expired after only provable
-	// non-deliveries, so an identical retry skips it and lands on the next
-	// generation, or opens one, which cannot duplicate.
-	if isPureReplay(current, rec) && current.WebhookState != "undelivered" {
+	// the exception: no attempt on it ever sent the request, so an
+	// identical retry skips it and lands on the next generation, or opens
+	// one, which cannot duplicate. That retry generation carries only the
+	// webhook leg: the desktop leg of the event stays on the original row,
+	// which already showed or settled it.
+	replay := isPureReplay(current, rec)
+	if replay && current.WebhookState != "undelivered" {
 		if err := tx.Rollback(); err != nil {
 			return NotificationRecord{}, false, err
 		}
 		return ok(current)
 	}
-	match, free, err := findGenerationReplayTx(ctx, tx, rec)
+	match, free, skipped, err := findGenerationReplayTx(ctx, tx, rec)
 	if err != nil {
 		_ = tx.Rollback()
 		return NotificationRecord{}, false, err
@@ -289,7 +292,11 @@ func (l *NotificationLedger) upsertWebhookGenerationOnce(ctx context.Context, re
 		}
 		return ok(*match)
 	}
-	inserted, err := insertGenerationRow(ctx, tx, rec, free, last, last, available)
+	desktopState := ""
+	if replay || skipped {
+		desktopState = webhookRetryDesktopState
+	}
+	inserted, err := insertGenerationRow(ctx, tx, rec, free, last, last, available, desktopState)
 	if err != nil {
 		return rollback(err)
 	}
@@ -312,15 +319,21 @@ func isUniqueConflict(err error) bool {
 	return strings.Contains(err.Error(), "UNIQUE constraint failed") || strings.Contains(err.Error(), "constraint failed")
 }
 
+// webhookRetryDesktopState is the desktop state of a generation that only
+// retries an undelivered webhook leg. The event's desktop leg belongs to the
+// generation the retry replaces, so this one is never due on the desktop.
+const webhookRetryDesktopState = "webhook_retry"
+
 // insertGenerationRow writes one pending generation row inside the caller's
-// transaction and returns its identity for the post-commit re-read.
-func insertGenerationRow(ctx context.Context, tx *sql.Tx, rec NotificationRecord, window, first, last, available time.Time) (NotificationRecord, error) {
+// transaction and returns its identity for the post-commit re-read. An
+// empty desktopState queues the desktop leg as pending.
+func insertGenerationRow(ctx context.Context, tx *sql.Tx, rec NotificationRecord, window, first, last, available time.Time, desktopState string) (NotificationRecord, error) {
 	redirect := rec
 	redirect.ID = 0
 	redirect.WindowStart = window
 	redirect.FirstAt, redirect.LastAt, redirect.AvailableAt = first, last, available
 	redirect.Count = maxInt(rec.Count, 1)
-	redirect.DesktopState = ""
+	redirect.DesktopState = desktopState
 	redirect.WebhookState = ""
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO notification_intents
@@ -330,7 +343,7 @@ func insertGenerationRow(ctx context.Context, tx *sql.Tx, rec NotificationRecord
 		redirect.Category, redirect.EventKind, redirect.AggregateKey, redirect.Phase, formatNotificationTime(window),
 		nullIfEmpty(redirect.JobID), nullIfEmpty(redirect.BatchID), nullIfEmpty(redirect.ScanID), redirect.PayloadJSON,
 		formatNotificationTime(redirect.FirstAt), formatNotificationTime(redirect.LastAt), redirect.Count,
-		formatNotificationTime(redirect.AvailableAt), defaultDesktopState(""), defaultWebhookState("")); err != nil {
+		formatNotificationTime(redirect.AvailableAt), defaultDesktopState(desktopState), defaultWebhookState("")); err != nil {
 		return NotificationRecord{}, err
 	}
 	return redirect, nil
@@ -441,8 +454,9 @@ func deepPatchWebhookPayload(dst, src map[string]any) {
 // the scan. A retry of a redirected event matches its own generation
 // instead of opening another one; a later event matches nothing and queues
 // a new generation at the free window. A matching generation that settled
-// undelivered is passed over, so the retry reaches a later generation.
-func findGenerationReplayTx(ctx context.Context, tx *sql.Tx, rec NotificationRecord) (*NotificationRecord, time.Time, error) {
+// undelivered is passed over, so the retry reaches a later generation;
+// skipped reports that one was.
+func findGenerationReplayTx(ctx context.Context, tx *sql.Tx, rec NotificationRecord) (match *NotificationRecord, free time.Time, skipped bool, err error) {
 	for offset := int64(1); ; offset++ {
 		candidate := rec.WindowStart.Add(time.Duration(offset) * time.Nanosecond)
 		row := tx.QueryRowContext(ctx, `SELECT `+notificationColumns+`
@@ -451,13 +465,16 @@ func findGenerationReplayTx(ctx context.Context, tx *sql.Tx, rec NotificationRec
 		existing, err := scanNotificationRow(row)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return nil, candidate, nil
+				return nil, candidate, skipped, nil
 			}
-			return nil, time.Time{}, err
+			return nil, time.Time{}, false, err
 		}
-		if isPureReplay(existing, rec) && existing.WebhookState != "undelivered" {
-			match := existing
-			return &match, time.Time{}, nil
+		if isPureReplay(existing, rec) {
+			if existing.WebhookState == "undelivered" {
+				skipped = true
+				continue
+			}
+			return &existing, time.Time{}, false, nil
 		}
 	}
 }
@@ -722,25 +739,67 @@ func (l *NotificationLedger) SetWebhookState(ctx context.Context, id int64, stat
 // available_at belongs to the desktop leg too, and quiet hours or reminder
 // upserts move it. On a pending row webhook_attempted_at holds the retry
 // time: DueWebhook and ClaimWebhook skip the row until it passes, and the
-// router reads a non-empty stamp on a pending row as "deferred". The retry
-// window is bounded: once window has elapsed since the first failure the row
-// stays in sending and DeferWebhook reports false, so the caller settles it
-// failed. Only the claim holder's sending row moves: settled, skipped, or
-// already-pending rows are left alone.
-func (l *NotificationLedger) DeferWebhook(ctx context.Context, id int64, failedAt, retryAt time.Time, window time.Duration) (bool, error) {
-	result, err := l.s.db.ExecContext(ctx, `UPDATE notification_intents
-		SET webhook_state='pending', webhook_attempted_at=?, webhook_first_failed_at=COALESCE(NULLIF(webhook_first_failed_at, ''), ?)
+// router reads a non-empty stamp on a pending row as "deferred".
+//
+// answered records that this attempt got an HTTP answer (429 or 503): the
+// receiver saw the request and may have committed it, so the row's outcome
+// can no longer be a confirmed non-delivery. The mark is kept across
+// attempts in webhook_answered.
+//
+// The retry window is bounded: once window has elapsed since the first
+// failure DeferWebhook settles the row instead. It settles undelivered when
+// no attempt ever got an answer (every attempt failed before the request was
+// sent), which lets a replay open a fresh generation under a new key, and
+// failed, an unknown outcome, otherwise. It reports the row's resulting
+// webhook state: "pending" when deferred, "undelivered" or "failed" when
+// settled, and "" when the row is not the claim holder's: settled, skipped,
+// already-pending, and missing rows are left alone.
+func (l *NotificationLedger) DeferWebhook(ctx context.Context, id int64, failedAt, retryAt time.Time, window time.Duration, answered bool) (string, error) {
+	tx, err := l.s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	answer := 0
+	if answered {
+		answer = 1
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE notification_intents
+		SET webhook_state='pending', webhook_attempted_at=?, webhook_first_failed_at=COALESCE(NULLIF(webhook_first_failed_at, ''), ?),
+		    webhook_answered=MAX(webhook_answered, ?)
 		WHERE id=? AND webhook_state='sending'
 		  AND (webhook_first_failed_at IS NULL OR webhook_first_failed_at = '' OR webhook_first_failed_at > ?)`,
-		formatNotificationTime(retryAt), formatNotificationTime(failedAt), id, formatNotificationTime(failedAt.Add(-window)))
+		formatNotificationTime(retryAt), formatNotificationTime(failedAt), answer, id, formatNotificationTime(failedAt.Add(-window)))
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	changed, err := result.RowsAffected()
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	return changed == 1, nil
+	if changed == 1 {
+		return "pending", tx.Commit()
+	}
+	result, err = tx.ExecContext(ctx, `UPDATE notification_intents
+		SET webhook_answered=MAX(webhook_answered, ?),
+		    webhook_state=CASE WHEN MAX(webhook_answered, ?) = 1 THEN 'failed' ELSE 'undelivered' END,
+		    webhook_attempted_at=?
+		WHERE id=? AND webhook_state='sending'`,
+		answer, answer, formatNotificationTime(failedAt), id)
+	if err != nil {
+		return "", err
+	}
+	if changed, err = result.RowsAffected(); err != nil {
+		return "", err
+	}
+	if changed == 0 {
+		return "", tx.Commit()
+	}
+	var state string
+	if err := tx.QueryRowContext(ctx, `SELECT webhook_state FROM notification_intents WHERE id=?`, id).Scan(&state); err != nil {
+		return "", err
+	}
+	return state, tx.Commit()
 }
 
 func (l *NotificationLedger) SupersedeCheckpoints(ctx context.Context, aggregateKey string, now time.Time) (int, error) {

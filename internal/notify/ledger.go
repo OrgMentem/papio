@@ -407,13 +407,13 @@ func (l *StoreLedger) SetWebhookState(ctx context.Context, id int64, state strin
 
 // DeferWebhook requeues a claimed webhook leg as pending with a retry time,
 // so a later drain retries the same row under its stable delivery key, while
-// window has not elapsed since the leg first failed. See the store method
-// for the full policy.
-func (l *StoreLedger) DeferWebhook(ctx context.Context, id int64, failedAt, retryAt time.Time, window time.Duration) (bool, error) {
+// window has not elapsed since the leg first failed, and settles it once the
+// window has. See the store method for the full policy.
+func (l *StoreLedger) DeferWebhook(ctx context.Context, id int64, failedAt, retryAt time.Time, window time.Duration, answered bool) (string, error) {
 	if l == nil || l.ledger == nil {
-		return false, fmt.Errorf("notification ledger is unavailable")
+		return "", fmt.Errorf("notification ledger is unavailable")
 	}
-	return l.ledger.DeferWebhook(ctx, id, failedAt, retryAt, window)
+	return l.ledger.DeferWebhook(ctx, id, failedAt, retryAt, window, answered)
 }
 
 func (l *StoreLedger) SupersedeCheckpoints(ctx context.Context, aggregateKey string, now time.Time) (int, error) {

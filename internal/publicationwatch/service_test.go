@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -319,21 +319,18 @@ func TestPublicationNoticeDeliveryRoutesOnceAndSurvivesCrashWindow(t *testing.T)
 	}
 }
 
-// statusWebhook answers every POST with status (0 accepts it) and records
+// resultWebhook answers every POST with err (nil accepts it) and records
 // each delivery key.
-type statusWebhook struct {
-	status int
-	keys   []string
+type resultWebhook struct {
+	err  error
+	keys []string
 }
 
-func (w *statusWebhook) Send(context.Context, string) {}
+func (w *resultWebhook) Send(context.Context, string) {}
 
-func (w *statusWebhook) SendEventResult(_ context.Context, event notify.Event) error {
+func (w *resultWebhook) SendEventResult(_ context.Context, event notify.Event) error {
 	w.keys = append(w.keys, event.DeliveryKey)
-	if w.status != 0 {
-		return &notify.WebhookStatusError{StatusCode: w.status, Status: http.StatusText(w.status)}
-	}
-	return nil
+	return w.err
 }
 
 type webhookNoticeFixture struct {
@@ -381,7 +378,7 @@ func newWebhookNoticeFixture(t *testing.T, webhook notify.Sender) webhookNoticeF
 // twice.
 func TestPublicationNoticeUncertainWebhookIsNotRetried(t *testing.T) {
 	ctx := context.Background()
-	webhook := &statusWebhook{status: http.StatusInternalServerError}
+	webhook := &resultWebhook{err: &notify.WebhookStatusError{StatusCode: 500, Status: "500 Internal Server Error"}}
 	f := newWebhookNoticeFixture(t, webhook)
 
 	if _, err := f.service.Run(ctx, f.watchID); !notify.DeliveryUncertain(err) {
@@ -391,7 +388,7 @@ func TestPublicationNoticeUncertainWebhookIsNotRetried(t *testing.T) {
 		t.Fatal("notice left unstamped after an uncertain delivery; a later run would deliver it twice")
 	}
 
-	webhook.status = 0
+	webhook.err = nil
 	*f.clock = f.clock.Add(24 * time.Hour)
 	if _, err := f.service.Run(ctx, f.watchID); err != nil || len(webhook.keys) != 1 {
 		t.Fatalf("next run = %v with %d POSTs, want a clean run and no second POST", err, len(webhook.keys))
@@ -403,7 +400,7 @@ func TestPublicationNoticeUncertainWebhookIsNotRetried(t *testing.T) {
 // again under a fresh delivery key and stamps it once that POST lands.
 func TestPublicationNoticeRetriesConfirmedUndeliveredWebhook(t *testing.T) {
 	ctx := context.Background()
-	webhook := &statusWebhook{status: http.StatusServiceUnavailable}
+	webhook := &resultWebhook{err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}
 	f := newWebhookNoticeFixture(t, webhook)
 
 	if _, err := f.service.Run(ctx, f.watchID); !notify.DeliveryFailed(err) || notify.DeliveryUncertain(err) {
@@ -417,7 +414,7 @@ func TestPublicationNoticeRetriesConfirmedUndeliveredWebhook(t *testing.T) {
 		t.Fatal("notice stamped notified while its webhook leg was undelivered")
 	}
 
-	webhook.status = 0
+	webhook.err = nil
 	*f.clock = f.clock.Add(time.Hour)
 	if _, err := f.service.Run(ctx, f.watchID); err != nil {
 		t.Fatalf("retry run: %v", err)

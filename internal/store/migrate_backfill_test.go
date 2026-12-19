@@ -480,3 +480,44 @@ func TestSchema65BackfillKeepsLegacyPropagationSchedule(t *testing.T) {
 		{"fresh", "0"}, {"mid-propagation", "2"}, {"after-listing-outage", "3"}, {"after-success", "0"},
 	})
 }
+
+// Schema 66 settles expired webhook legs that earlier routers stored from
+// their audit trail: a leg whose every audited attempt failed before the
+// request was sent, ending in an expiry, is undelivered, so a replay may
+// resend it under a fresh key. A leg with any answered or ambiguous attempt
+// in its history is failed, an unknown outcome, whatever the earlier router
+// stored. Deferred legs carry the same answered mark into their expiry.
+func TestSchema66SettlesLegacyExpiredWebhookLegs(t *testing.T) {
+	t.Parallel()
+	row := func(id int, state, firstFailed string) string {
+		return fmt.Sprintf(`INSERT INTO notification_intents(id, category, event_kind, aggregate_key, phase, window_start, payload_json,
+			first_at, last_at, count, available_at, desktop_state, webhook_state, webhook_first_failed_at)
+			VALUES (%d, 'integrity_notice', 'publication.available', 'publication-notice:%d', 'scan', '2026-08-25T00:00:00.000000000Z', '{}',
+			'2026-08-25T00:00:00.000000000Z', '2026-08-25T00:00:00.000000000Z', 1, '2026-08-25T00:00:00.000000000Z', 'attempted', '%s', %s);`,
+			id, id, state, firstFailed)
+	}
+	audit := func(id int, cause string) string {
+		return fmt.Sprintf(`INSERT INTO events(job_id, at, kind, detail_json) VALUES (NULL, '2026-08-25T00:00:00.000000000Z', 'notify.webhook_failed',
+			'{"category":"integrity_notice","event_kind":"publication.available","aggregate_key":"publication-notice:%d","phase":"scan","reason":"webhook_failed","cause":"%s"}');`,
+			id, cause)
+	}
+	const failed = "'2026-08-25T01:00:00.000000000Z'"
+	db := openFixture(t, 65, strings.Join([]string{
+		row(1, "failed", failed), audit(1, "connection failed"), audit(1, "connection failed; retry window expired"),
+		row(2, "failed", failed), audit(2, "endpoint answered HTTP 503"), audit(2, "DNS lookup failed; retry window expired"),
+		row(3, "undelivered", failed), audit(3, "endpoint answered HTTP 503; retry window expired"),
+		row(4, "pending", failed), audit(4, "DNS lookup failed"),
+		row(5, "pending", failed), audit(5, "endpoint answered HTTP 429"),
+		row(6, "failed", "NULL"), audit(6, "transport error"),
+		row(7, "failed", failed),
+	}, "\n"))
+	assertRows(t, db, `SELECT id, webhook_state, webhook_answered FROM notification_intents ORDER BY id`, [][]string{
+		{"1", "undelivered", "0"},
+		{"2", "failed", "1"},
+		{"3", "failed", "1"},
+		{"4", "pending", "0"},
+		{"5", "pending", "1"},
+		{"6", "failed", "0"},
+		{"7", "failed", "1"},
+	})
+}
