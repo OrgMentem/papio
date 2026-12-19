@@ -513,13 +513,17 @@ func (c *Client) pipeWaitDelay() time.Duration {
 	return runWaitDelay
 }
 
+// withoutEnv drops every entry whose name is name in any letter case. Windows
+// environment names are case-insensitive, so an ambient zotero_group=… still
+// reaches a child that reads ZOTERO_GROUP; on POSIX a differently cased name is
+// another variable the child does not read, so dropping it loses nothing.
 func withoutEnv(environ []string, name string) []string {
-	prefix := name + "="
 	filtered := make([]string, 0, len(environ))
 	for _, entry := range environ {
-		if !strings.HasPrefix(entry, prefix) {
-			filtered = append(filtered, entry)
+		if len(entry) > len(name) && entry[len(name)] == '=' && strings.EqualFold(entry[:len(name)], name) {
+			continue
 		}
+		filtered = append(filtered, entry)
 	}
 	return filtered
 }

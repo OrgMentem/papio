@@ -325,8 +325,8 @@ func TestRunJSONPreservesEnvelopeOnCancelError(t *testing.T) {
 }
 
 func TestWithoutEnvRemovesAmbientGroupScope(t *testing.T) {
-	got := withoutEnv([]string{"PATH=/bin", "ZOTERO_GROUP=123", "OTHER=ok"}, "ZOTERO_GROUP")
-	if strings.Join(got, ",") != "PATH=/bin,OTHER=ok" {
+	got := withoutEnv([]string{"PATH=/bin", "ZOTERO_GROUP=123", "zotero_group=456", "Zotero_Group=789", "ZOTERO_GROUPS=keep", "OTHER=ok"}, "ZOTERO_GROUP")
+	if strings.Join(got, ",") != "PATH=/bin,ZOTERO_GROUPS=keep,OTHER=ok" {
 		t.Fatalf("filtered env = %v", got)
 	}
 }
