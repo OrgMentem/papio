@@ -56,6 +56,10 @@ type Ledger interface {
 	DeferWebhook(ctx context.Context, id int64, failedAt, retryAt time.Time, window time.Duration) (bool, error)
 	SupersedeCheckpoints(context.Context, string, time.Time) (int, error)
 	LatestCheckpoint(context.Context, string) (Record, bool, error)
+	// GetByID re-reads one row. A Route whose webhook claim lost to a
+	// concurrent change reads the row back to learn whether its leg was
+	// delivered; without it the router could not confirm the leg.
+	GetByID(context.Context, int64) (Record, error)
 }
 
 // webhookResultSender is optionally implemented by webhook senders that
@@ -580,22 +584,12 @@ func (r *Router) deliverWebhook(ctx context.Context, event Event) error {
 // the endpoint, so the claim is released rather than settled failed.
 var errWebhookNotDispatched = errors.New("webhook not dispatched")
 
-// webhookRowReader re-reads one ledger row. Production StoreLedger and the
-// test ledgers implement it.
-type webhookRowReader interface {
-	GetByID(context.Context, int64) (Record, error)
-}
-
 // lostClaimOutcome reports a Route whose claim lost to a concurrent change.
 // It returns success only when the row's webhook leg is confirmed delivered;
 // a leg still in flight, deferred, or failed is a delivery failure, so a
 // producer that retries from durable state does not record a receipt.
 func (r *Router) lostClaimOutcome(ctx context.Context, id int64) error {
-	reader, ok := r.ledger.(webhookRowReader)
-	if !ok {
-		return nil
-	}
-	row, err := reader.GetByID(ctx, id)
+	row, err := r.ledger.GetByID(ctx, id)
 	if err != nil {
 		return err
 	}
