@@ -209,10 +209,26 @@ func answeredBy(err error, u *url.URL) error {
 	return err
 }
 
+// errHeaderDeadline is the cause the header timer cancels with. It wraps
+// context.DeadlineExceeded so a slow host classifies as a timeout, not as a
+// caller cancellation. The header phase cannot be a plain WithTimeout: its
+// context carries the response body, which must outlive the header deadline
+// once headers arrive, so the timer is stopped rather than left to expire.
+var errHeaderDeadline = fmt.Errorf("response header deadline: %w", context.DeadlineExceeded)
+
+// headerErr reports why the header context ended: its own deadline, or else
+// the error of the parent it inherited.
+func headerErr(headerCtx context.Context) error {
+	if cause := context.Cause(headerCtx); errors.Is(cause, errHeaderDeadline) {
+		return cause
+	}
+	return headerCtx.Err()
+}
+
 func (d *Downloader) roundTrip(overall context.Context, request *http.Request) (*http.Response, error) {
-	headerCtx, cancelHeader := context.WithCancel(overall)
+	headerCtx, cancelHeader := context.WithCancelCause(overall)
 	headerCtx = context.WithValue(headerCtx, requestSchemeKey{}, strings.ToLower(request.URL.Scheme))
-	timer := time.AfterFunc(d.policy.HeaderTimeout, cancelHeader)
+	timer := time.AfterFunc(d.policy.HeaderTimeout, func() { cancelHeader(errHeaderDeadline) })
 	defer timer.Stop()
 	req := request.Clone(headerCtx)
 	if req.Header.Get("User-Agent") == "" && d.policy.UserAgent != "" {
@@ -232,16 +248,16 @@ func (d *Downloader) roundTrip(overall context.Context, request *http.Request) (
 	case done := <-result:
 		// A transport may complete at the same time as the header deadline.
 		// Prefer the deadline so a late response can never bypass this bound.
-		if err := headerCtx.Err(); err != nil {
+		if headerCtx.Err() != nil {
 			closeBody(done.response)
-			return nil, err
+			return nil, headerErr(headerCtx)
 		}
 		if done.err != nil {
-			cancelHeader()
+			cancelHeader(nil)
 			return nil, done.err
 		}
 		if done.response == nil || done.response.Body == nil {
-			cancelHeader()
+			cancelHeader(nil)
 			return nil, errors.New("transport returned an empty response")
 		}
 		return done.response, nil
@@ -252,7 +268,7 @@ func (d *Downloader) roundTrip(overall context.Context, request *http.Request) (
 			done := <-result
 			closeBody(done.response)
 		}()
-		return nil, headerCtx.Err()
+		return nil, headerErr(headerCtx)
 	}
 }
 
@@ -281,10 +297,10 @@ func (d *Downloader) saveResponse(overall context.Context, resp *http.Response, 
 		}
 	}()
 
-	bodyCtx, cancelBody := context.WithCancel(overall)
+	// The body context ends with saveResponse, so a plain deadline bounds it:
+	// its expiry reads as context.DeadlineExceeded, a timeout.
+	bodyCtx, cancelBody := context.WithTimeout(overall, d.policy.BodyTimeout)
 	defer cancelBody()
-	bodyTimer := time.AfterFunc(d.policy.BodyTimeout, cancelBody)
-	defer bodyTimer.Stop()
 	stopBodyClose := context.AfterFunc(bodyCtx, func() {
 		_ = resp.Body.Close()
 	})

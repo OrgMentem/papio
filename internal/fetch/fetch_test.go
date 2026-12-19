@@ -656,13 +656,36 @@ func TestHeaderBodyAndOverallTimeoutsAreBounded(t *testing.T) {
 			}
 			path := filepath.Join(t.TempDir(), "partial")
 			_, err = d.Download(context.Background(), "https://papers.example/file", path)
-			if got := fetchError(t, err); got.Class != ClassRetryable {
-				t.Fatalf("class = %q", got.Class)
+			// papio-a94ec14bd1254166: every phase deadline is a timeout in
+			// the attempt history, never a cancellation papio did not make.
+			if got := fetchError(t, err); got.Class != ClassRetryable || got.FailureKind() != FetchKindTimeout {
+				t.Fatalf("error = %#v, kind %q; want retryable %q", got, got.FailureKind(), FetchKindTimeout)
 			}
 			if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("timeout partial remains: %v", statErr)
 			}
 		})
+	}
+}
+
+// TestCallerCancelDuringHeadersIsCancelled keeps the other half of the
+// distinction: a caller that stops the pass is recorded as cancelled, not as
+// a slow host.
+func TestCallerCancelDuringHeadersIsCancelled(t *testing.T) {
+	p := DefaultPolicy()
+	p.HeaderTimeout = time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	d, err := New(p, publicResolver(nil), roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		cancel()
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.Download(ctx, "https://papers.example/file", filepath.Join(t.TempDir(), "partial"))
+	if got := fetchError(t, err); got.FailureKind() != FetchKindCancelled {
+		t.Fatalf("error = %#v, kind %q; want %q", got, got.FailureKind(), FetchKindCancelled)
 	}
 }
 
