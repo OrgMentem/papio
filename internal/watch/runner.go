@@ -69,12 +69,12 @@ type HoldingsLookup interface {
 	Lookup(context.Context, []ownership.Query) ownership.Result
 }
 
-// Submitter is the application's normal acquisition submission path. A nil
+// Submitter is the application's acquisition submission path. A nil
 // auto-import override retains the configured Zotio auto-import policy.
 type Submitter interface {
-	SubmitWithAutoImport(context.Context, protocol.WorkRequest, *bool) (string, error)
 	// SubmitOnceWithAutoImport keeps one job per request ID across terminal
-	// states, so a recurring watch never re-acquires a work it already queued.
+	// states, so a recurring watch never re-acquires a work it already
+	// queued, and a retried digest acquisition never acquires a work twice.
 	SubmitOnceWithAutoImport(context.Context, protocol.WorkRequest, *bool) (string, error)
 }
 
@@ -283,10 +283,12 @@ func (r *Runner) submitDigestEntriesLocked(ctx context.Context, watchID int64, e
 		manifest.Works[i].RequestID = requestID
 		manifest.Works[i].Work.RequestID = requestID
 	}
-	// Make the manifest resumable: if a prior attempt left a durable manifest
-	// with JobIDs for the same requestIDs, reuse them so a retry does not
-	// resubmit already-created jobs. This covers the window where a job was
-	// created but its post-submit manifest write failed.
+	// Carry forward JobIDs a prior attempt made durable for this manifest, so
+	// a retry reports them without asking again. The manifest is keyed by the
+	// UTC day and the eligible set, so it is not what prevents a duplicate: a
+	// retry on another day or with other keys finds no manifest, and a failed
+	// post-submit write leaves none with the JobID. The once-only submit below
+	// is the guard, keyed by the stable request ID across terminal states.
 	if existing, loadErr := batch.Load(r.DataDir, manifest.ID); loadErr == nil {
 		existingByRequest := make(map[string]string, len(existing.Works))
 		for _, w := range existing.Works {
@@ -299,6 +301,8 @@ func (r *Runner) submitDigestEntriesLocked(ctx context.Context, watchID int64, e
 				manifest.Works[i].JobID = jobID
 			}
 		}
+	} else if !errors.Is(loadErr, batch.ErrManifestNotFound) {
+		return 0, loadErr
 	}
 	// Persist the manifest before any submission so a later manifest-write
 	// failure does not leave already-created jobs without a durable record.
@@ -317,7 +321,10 @@ func (r *Runner) submitDigestEntriesLocked(ctx context.Context, watchID int64, e
 			succeeded = append(succeeded, eligibleEntries[i])
 			continue
 		}
-		jobID, submitErr := r.Submitter.SubmitWithAutoImport(ctx, manifest.Works[i].Work, &autoImport)
+		// Once-only, as scheduled watches submit: a digest entry left pending
+		// after its job was created must not become a second job once the
+		// first is terminal.
+		jobID, submitErr := r.Submitter.SubmitOnceWithAutoImport(ctx, manifest.Works[i].Work, &autoImport)
 		if submitErr != nil {
 			manifest.Works[i].Status = "submission_failed"
 			manifest.Works[i].Error = storedError(submitErr)

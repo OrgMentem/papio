@@ -477,6 +477,54 @@ func TestAcquireWatchFailsWhenHoldingsReturnsFewerWorksThanRequests(t *testing.T
 	}
 }
 
+// TestAcquireDigestRetryAfterTerminalJobKeepsOneJob pins
+// papio-9e6c8fbc656a8dd1: a digest entry that stayed pending after its job
+// was created (here a failed consume), retried on a later UTC day so no
+// manifest carries the JobID, must not become a second job once the first is
+// terminal.
+func TestAcquireDigestRetryAfterTerminalJobKeepsOneJob(t *testing.T) {
+	ctx := context.Background()
+	watches := testStore(t)
+	created := createWatch(t, watches, CreateInput{
+		Kind: KindDiscovery, Mode: ModeAlert, Query: "digest", Collection: "Reading", CadenceHours: 24, PerRunCap: 1,
+	})
+	now := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
+	const workKey = "10.1000/once-digest"
+	if _, err := watches.RecordDigest(ctx, created.ID, now, []DigestEntry{{
+		WorkKey: workKey, Title: "Once digest", DOI: workKey,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.AccessMode = "conservative"
+	runner := &Runner{
+		Store:     watches,
+		Lookup:    &fakeLookup{result: &zotio.LookupWorksResult{Works: []zotio.WorkOwnership{{Status: zotio.OwnershipNotOwned}}}},
+		Submitter: &app.Service{Config: cfg, Jobs: &job.Store{S: watches.S}},
+		DataDir:   t.TempDir(),
+		Now:       func() time.Time { return now },
+	}
+	if queued, err := runner.AcquireDigest(ctx, created.ID, nil); err != nil || queued != 1 {
+		t.Fatalf("first AcquireDigest() = %d, %v; want 1, nil", queued, err)
+	}
+	// The consume failed after the job was created, the job has since
+	// failed, and the retry happens the next UTC day.
+	if _, err := watches.S.DB().ExecContext(ctx, `UPDATE watch_digest_entries SET consumed = 0 WHERE watch_id = ? AND work_key = ?`, created.ID, workKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := watches.S.DB().ExecContext(ctx, `UPDATE jobs SET state = 'failed'`); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(24 * time.Hour)
+	if queued, err := runner.AcquireDigest(ctx, created.ID, nil); err != nil || queued != 1 {
+		t.Fatalf("retried AcquireDigest() = %d, %v; want 1, nil", queued, err)
+	}
+	var jobs int
+	if err := watches.S.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&jobs); err != nil || jobs != 1 {
+		t.Fatalf("job count = %d, %v; want the one job the first acquisition created", jobs, err)
+	}
+}
+
 func TestAcquireDigestManifestWriteFailureDoesNotLoseAlreadyCreatedJobs(t *testing.T) {
 	ctx := context.Background()
 	watches := testStore(t)
