@@ -342,6 +342,32 @@ func TestQuotaLatchClampsToDeferHorizon(t *testing.T) {
 	}
 }
 
+// A latch clamped against a wall clock that ran ahead must not outlive the
+// horizon once the clock steps back: the read clamps it again and pins that
+// deadline, so the latch lifts when the corrected clock reaches it.
+func TestQuotaLatchReclampsAfterBackwardClockCorrection(t *testing.T) {
+	s, err := store.Open(context.Background(), storetest.DataDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC)
+	m := New(s, WithNow(func() time.Time { return now }), WithCreditPolicy(func(string) CreditPolicy {
+		return CreditPolicy{DailyCreditFraction: 0.5, DailyCreditLimit: 1000}
+	}))
+	m.LatchQuota(config.SourceOpenAlex, "key-a", now.Add(40*time.Hour)) // pinned at ahead+24h
+	now = now.Add(-30 * 24 * time.Hour)                                 // NTP steps the clock back 30 days
+	want := now.Add(MaxDeferHorizon)
+	got, latched := m.QuotaLatchedUntil(config.SourceOpenAlex, "key-a")
+	if !latched || !got.Equal(want) {
+		t.Fatalf("QuotaLatchedUntil after correction = %v, %v; want latched until %v", got, latched, want)
+	}
+	now = want
+	if _, latched := m.QuotaLatchedUntil(config.SourceOpenAlex, "key-a"); latched {
+		t.Fatal("latch still held at the corrected clock's horizon")
+	}
+}
+
 func TestPrepaidDropTriggersDriftClose(t *testing.T) {
 	m, _ := testCreditManager(t, CreditPolicy{DailyCreditFraction: 0.5, DailyCreditLimit: 1000})
 	ctx := context.Background()

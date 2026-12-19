@@ -306,17 +306,27 @@ func (m *Manager) LatchQuota(source, identity string, until time.Time) {
 	m.quotaLatches[latchKey(source, identity)] = quotaLatch{until: until}
 }
 
+// latchedQuotaUntil reports an unexpired latch. A latch written while the wall
+// clock ran ahead lies beyond the corrected clock's horizon, so it is clamped
+// again here, as clampGate does for a stored gate. The clamped deadline
+// replaces the entry, as repairSkewedGates pins a stored one: a clamp that
+// only rode on each read would slide to a fresh now+horizon forever.
 func (m *Manager) latchedQuotaUntil(source, identity string) *time.Time {
+	key := latchKey(source, identity)
 	m.latchMu.Lock()
 	defer m.latchMu.Unlock()
-	entry, ok := m.quotaLatches[latchKey(source, identity)]
+	entry, ok := m.quotaLatches[key]
 	if !ok {
 		return nil
 	}
 	now := m.now().UTC()
 	if !entry.until.After(now) {
-		delete(m.quotaLatches, latchKey(source, identity))
+		delete(m.quotaLatches, key)
 		return nil
+	}
+	if clamped := clampGate(entry.until, now); !clamped.Equal(entry.until) {
+		entry.until = clamped
+		m.quotaLatches[key] = entry
 	}
 	t := entry.until
 	return &t
