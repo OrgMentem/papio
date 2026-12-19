@@ -2483,3 +2483,50 @@ func TestWebhookSendSkippedByCancellationReleasesClaim(t *testing.T) {
 	}
 }
 
+// A webhook leg queued before its category's webhook policy turned off must
+// settle skipped in the drain. Left pending, a backlog of such rows fills the
+// bounded due page forever and starves enabled categories behind it.
+func TestDrainSettlesWebhookLegsForCategoryTurnedOff(t *testing.T) {
+	ctx := context.Background()
+	db, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ledger := NewStoreLedger(db)
+	now := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)
+	clock := now
+	webhook := &recordingEventSender{}
+	digest := CategoryPolicy{Desktop: "off", Webhook: "digest", Window: time.Hour}
+	before := NewRouter(RouterOptions{Ledger: ledger, Webhook: webhook, Now: func() time.Time { return clock }, Policy: Policy{
+		DigestEvery: time.Hour, Categories: map[Category]CategoryPolicy{CategoryDiscoveryNew: digest, CategorySystemDegraded: digest},
+	}})
+	for i := range 100 {
+		key := fmt.Sprintf("watch:%d", i)
+		if err := before.Route(ctx, Intent{EventKind: "watch.alert", Category: CategoryDiscoveryNew, AggregateKey: key, Phase: PhaseDigest,
+			WindowStart: now, HappenedAt: now, Message: "new work", Detail: Event{Kind: "watch.alert", Message: "new work", Count: 1}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock = now.Add(time.Minute)
+	if err := before.Route(ctx, Intent{EventKind: "watch.disabled", Category: CategorySystemDegraded, AggregateKey: "watch:1:failure", Phase: PhaseEpisode,
+		WindowStart: clock, HappenedAt: clock, Message: "watch disabled", Detail: Event{Kind: "watch.disabled", Message: "watch disabled", Count: 1}}); err != nil {
+		t.Fatal(err)
+	}
+
+	clock = now.Add(3 * time.Hour)
+	after := NewRouter(RouterOptions{Ledger: ledger, Webhook: webhook, Now: func() time.Time { return clock }, Policy: Policy{
+		DigestEvery: time.Hour, Categories: map[Category]CategoryPolicy{CategoryDiscoveryNew: {Desktop: "off", Webhook: "off"}, CategorySystemDegraded: digest},
+	}})
+	for range 2 {
+		if err := after.RunDueAt(ctx, clock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(webhook.events) != 1 || webhook.events[0].Kind != "watch.disabled" {
+		t.Fatalf("webhook events = %#v, want only the enabled category's digest", webhook.events)
+	}
+	if due, err := ledger.DueWebhook(ctx, clock, 1000); err != nil || len(due) != 0 {
+		t.Fatalf("due webhook rows = %d, %v; want the turned-off legs settled", len(due), err)
+	}
+}

@@ -344,6 +344,13 @@ func (r *Router) RunDueAt(ctx context.Context, now time.Time) error {
 		}
 		for _, row := range webhooks {
 			if r.policy.For(row.Intent.Category).Webhook == "off" {
+				// The leg was queued before the policy turned off. Settle
+				// it skipped, as Route records a new off leg; a pending row
+				// would stay due forever and fill the bounded page ahead of
+				// enabled categories.
+				if err := r.ledger.SetWebhookState(ctx, row.ID, "skipped", now); err != nil {
+					return err
+				}
 				continue
 			}
 			// A cancelled drain claims nothing: DueWebhook on the store
