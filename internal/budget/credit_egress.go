@@ -290,17 +290,20 @@ func latchKey(source, identity string) string {
 }
 
 // LatchQuota records a provider-reported near-exhaustion for one credential
-// process-locally, immediately, before any durable write is attempted.
+// process-locally, immediately, before any durable write is attempted. It
+// clamps to MaxDeferHorizon as Defer does: the latch stands in for the durable
+// gate and must not outlive it.
 func (m *Manager) LatchQuota(source, identity string, until time.Time) {
 	if source == "" || identity == "" {
 		return
 	}
+	until = clampGate(until.UTC(), m.now())
 	m.latchMu.Lock()
 	defer m.latchMu.Unlock()
 	if m.quotaLatches == nil {
 		m.quotaLatches = make(map[string]quotaLatch)
 	}
-	m.quotaLatches[latchKey(source, identity)] = quotaLatch{until: until.UTC()}
+	m.quotaLatches[latchKey(source, identity)] = quotaLatch{until: until}
 }
 
 func (m *Manager) latchedQuotaUntil(source, identity string) *time.Time {

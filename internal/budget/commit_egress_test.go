@@ -309,6 +309,20 @@ func TestQuotaLatchExpiresAtItsReset(t *testing.T) {
 	}
 }
 
+// TestQuotaLatchClampsToDeferHorizon pins papio-115a360a458dfae9: the
+// observer accepts provider resets up to 48h, but Defer clamps the durable gate
+// to MaxDeferHorizon. The process-local latch stands in for that gate, so it
+// must not outlive it.
+func TestQuotaLatchClampsToDeferHorizon(t *testing.T) {
+	m, _ := testCreditManager(t, CreditPolicy{DailyCreditFraction: 0.5, DailyCreditLimit: 1000})
+	now := m.now().UTC()
+	m.LatchQuota(config.SourceOpenAlex, "key-a", now.Add(40*time.Hour))
+	got, latched := m.QuotaLatchedUntil(config.SourceOpenAlex, "key-a")
+	if want := now.Add(MaxDeferHorizon); !latched || !got.Equal(want) {
+		t.Fatalf("QuotaLatchedUntil = %v, %v; want latched until the horizon %v", got, latched, want)
+	}
+}
+
 func TestPrepaidDropTriggersDriftClose(t *testing.T) {
 	m, _ := testCreditManager(t, CreditPolicy{DailyCreditFraction: 0.5, DailyCreditLimit: 1000})
 	ctx := context.Background()
