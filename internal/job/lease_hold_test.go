@@ -5,6 +5,7 @@ package job
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -123,5 +124,67 @@ func TestReleasingTransitionKeepsANewerClaimantsHold(t *testing.T) {
 	}
 	if other, err := js.ClaimNext(ctx, "worker-c", time.Minute); err != nil || other != nil {
 		t.Fatalf("ClaimNext for worker-c = %#v, %v; want nil (job held by worker-b)", other, err)
+	}
+}
+
+// A due retry_wait job that a worker has just claimed is being dispatched.
+// `jobs retry` must not move it to resolving and clear that live lease:
+// another worker would then claim the unowned resolving row and run the job
+// beside the first. Once the claimant lets go, retry works again.
+func TestRetryRefusesADueRetryWaitJobUnderALiveClaim(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	id, err := js.CreateRequest(ctx, "wr_retry_claimed_01", testWork(), "", "", testPolicy(), nil, PrincipalUnknown)
+	if err != nil {
+		t.Fatalf("CreateRequest: %v", err)
+	}
+	if err := js.Transition(ctx, id, StateQueued, StateResolving, nil); err != nil {
+		t.Fatalf("to resolving: %v", err)
+	}
+	if err := js.Transition(ctx, id, StateResolving, StateRetryWait, nil, WithRetryAt(time.Now().Add(-time.Second))); err != nil {
+		t.Fatalf("to retry_wait: %v", err)
+	}
+	if row, err := js.ClaimNext(ctx, "worker-a", time.Minute); err != nil || row == nil || row.ID != id {
+		t.Fatalf("ClaimNext for worker-a = %#v, %v", row, err)
+	}
+	if err := js.Retry(ctx, id); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Retry under a live claim = %v; want ErrConflict", err)
+	}
+	if other, err := js.ClaimNext(ctx, "worker-b", time.Minute); err != nil || other != nil {
+		t.Fatalf("ClaimNext for worker-b = %#v, %v; want nil (job claimed by worker-a)", other, err)
+	}
+	row, err := js.Get(ctx, id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if row.State != StateRetryWait || row.LeaseOwner != "worker-a" {
+		t.Fatalf("job = state %q lease %q; want retry_wait leased to worker-a", row.State, row.LeaseOwner)
+	}
+	if err := js.Release(ctx, id, "worker-a"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if err := js.Retry(ctx, id); err != nil {
+		t.Fatalf("Retry after release: %v", err)
+	}
+}
+
+// A claim whose readback no longer shows the claimant's lease is no claim: a
+// transition that committed between the lease write and the read cleared it.
+func TestClaimedRowRefusesALeaseThatMovedOn(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	id, err := js.CreateRequest(ctx, "wr_claim_readback_01", testWork(), "", "", testPolicy(), nil, PrincipalUnknown)
+	if err != nil {
+		t.Fatalf("CreateRequest: %v", err)
+	}
+	if n, err := js.leaseRunnable(ctx, id, "worker-a", time.Minute); err != nil || n != 1 {
+		t.Fatalf("leaseRunnable = %d, %v", n, err)
+	}
+	if _, err := js.S.DB().ExecContext(ctx,
+		`UPDATE jobs SET state = 'resolving', lease_owner = NULL, lease_expires_at = NULL WHERE id = ?`, id); err != nil {
+		t.Fatalf("concurrent lease-clearing transition: %v", err)
+	}
+	if row, err := js.claimedRow(ctx, id, "worker-a"); err != nil || row != nil {
+		t.Fatalf("claimedRow = %#v, %v; want no claim", row, err)
 	}
 }

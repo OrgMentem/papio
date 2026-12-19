@@ -1683,7 +1683,7 @@ func retryJob(ctx context.Context, raw json.RawMessage, system *bootstrap.System
 		if err != nil {
 			return jobFailure(err, params.JobID)
 		}
-		if err := job.CheckRetryable(row.State); err != nil {
+		if err := job.CheckRetryable(row); err != nil {
 			return failure(err)
 		}
 		if err := system.Captures.ReleaseJob(ctx, params.JobID); err != nil {

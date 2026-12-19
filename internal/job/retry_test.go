@@ -16,13 +16,13 @@ func TestCheckRetryableNamesTheCommandForARefusedState(t *testing.T) {
 		StateAwaitingHuman: "papio actions open",
 		StateNeedsReview:   "papio actions resolve",
 	} {
-		err := CheckRetryable(state)
+		err := CheckRetryable(&Row{State: state})
 		if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), want) {
 			t.Fatalf("CheckRetryable(%s) = %v; want a conflict naming %q", state, err, want)
 		}
 	}
 	for _, state := range []string{StateRetryWait, StateFailed, StateUnavailable} {
-		if err := CheckRetryable(state); err != nil {
+		if err := CheckRetryable(&Row{State: state}); err != nil {
 			t.Fatalf("CheckRetryable(%s) = %v; want nil", state, err)
 		}
 	}

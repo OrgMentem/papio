@@ -1883,6 +1883,9 @@ func (js *Store) leaseRunnable(ctx context.Context, jobID, owner string, lease t
 // claimedRow reads a job this owner has just leased. A failed read releases
 // the lease again: the caller never learns it holds the job, so nobody would
 // heartbeat or release it, and the job would sit unclaimable until expiry.
+// A read that no longer shows this owner's lease is no claim: a transition
+// committed between the lease write and this read took the job away, and
+// another worker may already hold it.
 func (js *Store) claimedRow(ctx context.Context, jobID, owner string) (*Row, error) {
 	row, err := js.Get(ctx, jobID)
 	if err != nil {
@@ -1890,6 +1893,9 @@ func (js *Store) claimedRow(ctx context.Context, jobID, owner string) (*Row, err
 			`UPDATE jobs SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND lease_owner = ?`,
 			jobID, owner)
 		return nil, err
+	}
+	if row.LeaseOwner != owner {
+		return nil, nil
 	}
 	return row, nil
 }
@@ -1961,17 +1967,23 @@ func (js *Store) Cancel(ctx context.Context, jobID string, reason TerminalReason
 	}
 }
 
-// CheckRetryable reports whether a job in the given state may be retried: the
-// same rule Retry enforces inside its transaction, exposed so callers that
-// act before the retry (such as capture-lease cleanup) can refuse the same
-// states Retry itself would refuse, instead of acting on a wider set.
-func CheckRetryable(state string) error {
-	switch state {
+// CheckRetryable reports whether a job may be retried: the same rule Retry
+// enforces inside its transaction, exposed so callers that act before the
+// retry (such as capture-lease cleanup) can refuse the same jobs Retry itself
+// would refuse, instead of acting on a wider set. A due retry_wait job under a
+// live lease is already being dispatched by the worker that claimed it;
+// retrying it would clear that lease and let a second worker run the job
+// beside the first.
+func CheckRetryable(row *Row) error {
+	switch row.State {
 	case StateRetryWait, StateFailed, StateUnavailable:
-		return nil
 	default:
-		return fmt.Errorf("%w: %s cannot be retried%s", ErrConflict, state, retryRemedy(state))
+		return fmt.Errorf("%w: %s cannot be retried%s", ErrConflict, row.State, retryRemedy(row.State))
 	}
+	if row.LeaseOwner != "" && row.LeaseExpiresAt >= store.Now() {
+		return fmt.Errorf("%w: job %s is already being dispatched; it needs no retry", ErrConflict, row.ID)
+	}
+	return nil
 }
 
 // retryRemedy names the command that does apply to a state retry refuses, so
@@ -1998,19 +2010,22 @@ func (js *Store) Retry(ctx context.Context, jobID string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var from string
-	if err := tx.QueryRowContext(ctx, `SELECT state FROM jobs WHERE id = ?`, jobID).Scan(&from); err != nil {
+	current := Row{ID: jobID}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT state, COALESCE(lease_owner,''), COALESCE(lease_expires_at,'') FROM jobs WHERE id = ?`,
+		jobID).Scan(&current.State, &current.LeaseOwner, &current.LeaseExpiresAt); err != nil {
 		return err
 	}
-	if err := CheckRetryable(from); err != nil {
+	if err := CheckRetryable(&current); err != nil {
 		return err
 	}
+	from := current.State
 	now := store.Now()
 	result, err := tx.ExecContext(ctx,
 		`UPDATE jobs SET state = 'resolving', updated_at = ?, lease_owner = NULL,
 		        lease_expires_at = NULL, retry_at = NULL, terminal_reason = NULL,
 		        selected_candidate_id = NULL, artifact_sha256 = NULL
-		  WHERE id = ? AND state = ?`, now, jobID, from)
+		  WHERE id = ? AND state = ? AND (lease_owner IS NULL OR lease_expires_at < ?)`, now, jobID, from, now)
 	if err != nil {
 		return err
 	}

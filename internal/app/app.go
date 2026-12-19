@@ -482,7 +482,8 @@ func (s *Service) Process(ctx context.Context, row *job.Row) error {
 	if s.RetryDelay <= 0 {
 		s.RetryDelay = 30 * time.Second
 	}
-	if err := s.reconcilePreparedPublicationsForOwner(ctx, row.ID, row.LeaseOwner); err != nil {
+	claimant := row.LeaseOwner
+	if err := s.reconcilePreparedPublicationsForOwner(ctx, row.ID, claimant); err != nil {
 		return err
 	}
 	if prepared, err := s.Jobs.PreparedPublications(ctx, row.ID); err != nil {
@@ -496,6 +497,12 @@ func (s *Service) Process(ctx context.Context, row *job.Row) error {
 	}
 	if row.State == job.StateReady {
 		return s.recoverMissingReadyHook(ctx, row)
+	}
+	// A lease revoked since the claim (a transition cleared it, or another
+	// worker took the job) leaves nothing for this caller to run: whoever now
+	// owns the job runs it, and acting here would run it twice.
+	if row.LeaseOwner != claimant {
+		return nil
 	}
 
 	// Attribute every credit this pass spends to this job. Set once here, at

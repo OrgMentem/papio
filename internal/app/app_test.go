@@ -601,6 +601,47 @@ func (l watchLookupForApp) LookupWorks(context.Context, zotio.LookupWorksRequest
 	return l.result, nil
 }
 
+// A processor whose lease was revoked after its claim (a transition cleared
+// it and another worker claimed the job) must not run the job beside the new
+// holder.
+func TestProcessStandsDownWhenItsLeaseWasRevoked(t *testing.T) {
+	svc, jobs := newTestService(t)
+	ctx := context.Background()
+	adapter := &fakeResolver{name: "fixture"}
+	svc.Resolvers = []ResolverEntry{{Adapter: adapter, Policy: config.Source{Enabled: true}}}
+	fetches := 0
+	svc.Fetch = fakeDownload(&fetches)
+	svc.Validate = passValidation()
+	id, err := svc.Submit(ctx, doiRequest("wr_revoked_lease_0001"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := jobs.ClaimNext(ctx, "worker-a", time.Minute)
+	if err != nil || row == nil || row.ID != id {
+		t.Fatalf("claim = %+v, %v", row, err)
+	}
+	if _, err := jobs.S.DB().ExecContext(ctx,
+		`UPDATE jobs SET state = 'resolving', lease_owner = NULL, lease_expires_at = NULL WHERE id = ?`, id); err != nil {
+		t.Fatalf("revoke lease: %v", err)
+	}
+	if other, err := jobs.ClaimNext(ctx, "worker-b", time.Minute); err != nil || other == nil || other.ID != id {
+		t.Fatalf("claim for worker-b = %+v, %v", other, err)
+	}
+	if err := svc.Process(ctx, row); err != nil {
+		t.Fatalf("process with a revoked lease: %v", err)
+	}
+	if adapter.calls != 0 || fetches != 0 {
+		t.Fatalf("revoked processor ran the job: resolver/fetch calls = %d/%d", adapter.calls, fetches)
+	}
+	got, err := jobs.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != job.StateResolving || got.LeaseOwner != "worker-b" {
+		t.Fatalf("job = state %q lease %q; want resolving held by worker-b", got.State, got.LeaseOwner)
+	}
+}
+
 func TestProcessReadyEnrichesMetadataAndNeverPersistsSecrets(t *testing.T) {
 	svc, jobs := newTestService(t)
 	secret := "SENTINEL_DO_NOT_STORE"
