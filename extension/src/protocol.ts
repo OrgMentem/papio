@@ -5517,7 +5517,9 @@ function validatePayload(
         if (triageText(entry, "kind", "activity_response.entry", 100) === "") {
           fail("activity_response.entry.kind is required");
         }
-        triageText(entry, "text", "activity_response.entry", 160);
+        if (triageText(entry, "text", "activity_response.entry", 160) === "") {
+          fail("activity_response.entry.text is required");
+        }
         if ("title" in entry)
           triageText(entry, "title", "activity_response.entry", 500);
       }
