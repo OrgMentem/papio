@@ -2630,8 +2630,16 @@ func (js *Store) NextPendingCandidate(ctx context.Context, jobID string) (*Candi
 	return &c, nil
 }
 
-// MarkCandidate updates one candidate's status.
+// MarkCandidate updates one candidate's status, one of the Candidate*
+// constants. Selection and reset paths match the column exactly, so an unknown
+// value is refused: stored, it would silently drop the candidate from all of
+// them.
 func (js *Store) MarkCandidate(ctx context.Context, id int64, status string) error {
+	switch status {
+	case CandidatePending, CandidateFetching, CandidateRetryable, CandidateSkipped, CandidateInvalid, CandidateAccepted:
+	default:
+		return fmt.Errorf("unknown candidate status %q", status)
+	}
 	_, err := js.S.DB().ExecContext(ctx, `UPDATE candidates SET status = ? WHERE id = ?`, status, id)
 	return err
 }

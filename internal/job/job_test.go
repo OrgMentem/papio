@@ -321,6 +321,30 @@ func TestCandidatesDedupeAndOrder(t *testing.T) {
 	}
 }
 
+// TestMarkCandidateRefusesUnknownStatus pins papio-2d267a6eef70edbd: the
+// selection and reset paths match candidates.status exactly, so a typo'd
+// status must fail loudly and leave the candidate selectable.
+func TestMarkCandidateRefusesUnknownStatus(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	id, _ := js.CreateRequest(ctx, "wr_mark_unknown", testWork(), "", "", testPolicy(), nil, PrincipalUnknown)
+	if _, err := js.InsertCandidates(ctx, id, []Candidate{
+		{JobID: id, Source: "unpaywall", URLRedacted: "https://x/1", URLKey: "k1", Version: "published", AccessBasis: "open_access", ReuseLicense: "unknown"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := js.NextPendingCandidate(ctx, id)
+	if err != nil || c == nil {
+		t.Fatalf("next = %+v, %v", c, err)
+	}
+	if err := js.MarkCandidate(ctx, c.ID, "retriable"); err == nil {
+		t.Fatal("MarkCandidate with an unknown status: want error, got nil")
+	}
+	if again, err := js.NextPendingCandidate(ctx, id); err != nil || again == nil || again.ID != c.ID {
+		t.Fatalf("after refused mark, next = %+v, %v; want candidate %d still pending", again, err, c.ID)
+	}
+}
+
 func TestInsertCandidatesRejectsInvalidBrowserEnum(t *testing.T) {
 	js := testStore(t)
 	ctx := context.Background()
