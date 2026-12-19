@@ -1,0 +1,7 @@
+{
+  "protocol": "papio-browser/1",
+  "type": "job_accept",
+  "msg_id": "m_accept_nojob",
+  "seq": 4,
+  "payload": {}
+}

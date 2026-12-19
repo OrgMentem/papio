@@ -1,0 +1,9 @@
+{
+  "protocol": "papio-browser/1",
+  "type": "auth_pending",
+  "msg_id": "m_auth_nojob",
+  "seq": 4,
+  "payload": {
+    "elapsed_ms": 12000
+  }
+}

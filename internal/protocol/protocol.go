@@ -1358,8 +1358,12 @@ type ClaimObservationAckPayload struct {
 	LeaseUntil              string `json:"lease_until,omitempty"`
 }
 
-// jobScoped lists the types that must carry a job_id.
+// jobScoped lists the types that must carry a job_id. It must name the same
+// set as JOB_SCOPED in extension/src/protocol.ts and the schema's job_id
+// if/then branch.
 var jobScoped = map[string]bool{
+	MsgJobOffer: true, MsgHandoffOutcome: true, MsgJobAccept: true, MsgJobReject: true,
+	MsgAuthPending: true, MsgAuthReturned: true, MsgChallengeCleared: true,
 	MsgDownloadStarted: true, MsgDownloadComplete: true, MsgDeliveryContext: true,
 	MsgProviderOutcome: true, MsgViewerCapture: true, MsgProviderDirectGetRequest: true, MsgProviderDirectGetResult: true,
 	MsgProviderDriveEpochStartRequest: true, MsgProviderDriveEpochStartResult: true,
