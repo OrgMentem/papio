@@ -2121,7 +2121,10 @@ func (js *Store) RecoverStale(ctx context.Context) ([]string, error) {
 			}
 			continue
 		}
-		if err := js.Transition(ctx, s.id, s.state, StateResolving, map[string]any{"reason": "crash_recovery"}); err != nil && !errors.Is(err, ErrConflict) {
+		if err := js.Transition(ctx, s.id, s.state, StateResolving, map[string]any{"reason": "crash_recovery"}); err != nil {
+			if errors.Is(err, ErrConflict) {
+				continue // moved on concurrently; this pass did not rewind it
+			}
 			return recovered, err
 		}
 		recovered = append(recovered, s.id)
