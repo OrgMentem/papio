@@ -40,8 +40,8 @@ column lists anything else sent.
 | `export.arxiv.org` | — | Resolving an arXiv ID or DOI, and `papio search` when configured | **On** |
 | `doi.org` | your `email`, in the User-Agent | Confirming that a DOI exists before an institutional handoff | **On** |
 | Your institution's configured delivery API (`document_delivery.base_url` — ILLiad in v1) | your `api_key`, `patron_ref`, and the request's bibliographic identifiers | Submitting or polling one of your document-delivery requests | Off — requires configuration |
-| `api.openalex.org` | your `email`, your API key | `papio search` and watches (the default discovery backend) | **On** |
-| `api.openalex.org` | your `email`, your API key | Resolving | **On** (disable with `[sources.openalex] enabled = false`) |
+| `api.openalex.org` | your `email`, your API key, if set | `papio search` and watches (the default discovery backend) | **On** |
+| `api.openalex.org` | your `email`, your API key, if set | Resolving | **On** (disable with `[sources.openalex] enabled = false`) |
 | `api.core.ac.uk` | your API key | Resolving | Off |
 | `api.crossref.org` (TDM) | your subscriber token | Resolving | Off |
 | `api.semanticscholar.org` | your API key, if set | Resolving a DOI, arXiv ID, or PMID, and `papio search` when configured | **On** |
