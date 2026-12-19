@@ -5,6 +5,7 @@ package watch
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -488,5 +489,121 @@ func TestRunnerAlertWebhookOutageDoesNotDisableWatch(t *testing.T) {
 	}
 	if unalerted, err := watches.UnalertedDigestEntries(ctx, watched.ID); err != nil || len(unalerted) != 0 {
 		t.Fatalf("unalerted entries after recovery = %+v, %v; want the receipt recorded", unalerted, err)
+	}
+}
+
+// statusWebhook answers every POST with status (0 accepts it) and records
+// each delivery key.
+type statusWebhook struct {
+	status int
+	keys   []string
+}
+
+func (w *statusWebhook) Send(context.Context, string) {}
+
+func (w *statusWebhook) SendEventResult(_ context.Context, event notify.Event) error {
+	w.keys = append(w.keys, event.DeliveryKey)
+	if w.status != 0 {
+		return &notify.WebhookStatusError{StatusCode: w.status, Status: http.StatusText(w.status)}
+	}
+	return nil
+}
+
+func alertWebhookRunner(t *testing.T, query string, webhook notify.Sender, now func() time.Time) (*Runner, *Store, *notify.Router, int64) {
+	t.Helper()
+	watches := testStore(t)
+	watched := createWatch(t, watches, CreateInput{
+		Kind: KindDiscovery, Mode: ModeAlert, Query: query, Collection: "Reading", CadenceHours: 1, PerRunCap: 2,
+	})
+	router := notify.NewRouter(notify.RouterOptions{
+		Ledger:  notify.NewStoreLedger(watches.S),
+		Webhook: webhook,
+		Policy:  notify.Policy{Categories: map[notify.Category]notify.CategoryPolicy{notify.CategoryDiscoveryNew: {Desktop: "off", Webhook: "immediate"}}},
+		Now:     now,
+	})
+	discoveryFake := &fakeDiscovery{works: []discovery.DiscoveredWork{{
+		Work: work.Work{DOI: "10.1000/" + strings.ReplaceAll(query, " ", "-"), Title: "Alert Work", Authors: []string{"Ada"}, Year: 2026},
+	}}}
+	lookup := &fakeLookup{result: &zotio.LookupWorksResult{Works: []zotio.WorkOwnership{{Status: zotio.OwnershipNotOwned}}}}
+	runner := &Runner{
+		Store: watches, Discovery: discoveryFake, Lookup: lookup, Notifier: router,
+		DataDir: t.TempDir(), Now: now,
+	}
+	return runner, watches, router, watched.ID
+}
+
+// An alert whose webhook outcome is unknown (an answer the receiver may have
+// acted on) is reported once and never replayed: the entries get their
+// receipt, so the next run neither POSTs again nor fails.
+func TestRunnerAlertUncertainWebhookReportedOnceNotReplayed(t *testing.T) {
+	ctx := context.Background()
+	clock := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
+	now := func() time.Time { return clock }
+	webhook := &statusWebhook{status: http.StatusInternalServerError}
+	runner, watches, _, watchID := alertWebhookRunner(t, "uncertain alert", webhook, now)
+
+	_, err := runner.Run(ctx, watchID)
+	var undelivered *AlertUndeliveredError
+	if !errors.As(err, &undelivered) || !undelivered.Uncertain {
+		t.Fatalf("first run error = %v; want an uncertain alert delivery", err)
+	}
+	stored, err := watches.Get(ctx, watchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stored.Enabled || stored.ConsecutiveFailures != 0 || !strings.Contains(stored.LastError, "uncertain") {
+		t.Fatalf("watch health = %+v; want enabled, no failures, the uncertainty named", stored)
+	}
+	if unalerted, err := watches.UnalertedDigestEntries(ctx, watchID); err != nil || len(unalerted) != 0 {
+		t.Fatalf("unalerted entries = %+v, %v; want the receipt recorded", unalerted, err)
+	}
+
+	webhook.status = 0
+	clock = clock.Add(time.Hour)
+	if _, err := runner.Run(ctx, watchID); err != nil {
+		t.Fatalf("next run: %v", err)
+	}
+	if len(webhook.keys) != 1 {
+		t.Fatalf("POSTs = %d; want the one uncertain POST, never replayed", len(webhook.keys))
+	}
+}
+
+// An alert whose retry window expired after only provable non-deliveries is
+// confirmed undelivered: the next run delivers it under a fresh key once the
+// endpoint is back, then records the receipt.
+func TestRunnerAlertConfirmedUndeliveredRetriedUnderFreshKey(t *testing.T) {
+	ctx := context.Background()
+	clock := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
+	now := func() time.Time { return clock }
+	webhook := &statusWebhook{status: http.StatusServiceUnavailable}
+	runner, watches, router, watchID := alertWebhookRunner(t, "expired alert", webhook, now)
+
+	_, err := runner.Run(ctx, watchID)
+	var undelivered *AlertUndeliveredError
+	if !errors.As(err, &undelivered) || undelivered.Uncertain {
+		t.Fatalf("first run error = %v; want a provable non-delivery", err)
+	}
+	clock = clock.Add(25 * time.Hour)
+	if err := router.RunDueAt(ctx, clock); !notify.DeliveryFailed(err) || notify.DeliveryUncertain(err) {
+		t.Fatalf("expiry drain = %v; want a confirmed non-delivery", err)
+	}
+
+	webhook.status = 0
+	clock = clock.Add(time.Hour)
+	if _, err := runner.Run(ctx, watchID); err != nil {
+		t.Fatalf("run after the outage: %v", err)
+	}
+	if len(webhook.keys) != 3 || webhook.keys[2] == webhook.keys[0] {
+		t.Fatalf("delivery keys = %v; want a third POST under a fresh key", webhook.keys)
+	}
+	if unalerted, err := watches.UnalertedDigestEntries(ctx, watchID); err != nil || len(unalerted) != 0 {
+		t.Fatalf("unalerted entries = %+v, %v; want the receipt recorded", unalerted, err)
+	}
+	stored, err := watches.Get(ctx, watchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.LastError != "" {
+		t.Fatalf("last_error = %q; want a clean run", stored.LastError)
 	}
 }

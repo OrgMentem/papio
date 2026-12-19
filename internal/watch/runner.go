@@ -118,14 +118,23 @@ func (e *AllSubmissionsFailedError) Error() string {
 func (e *AllSubmissionsFailedError) Unwrap() error { return e.Cause }
 
 // AlertUndeliveredError is the run error when discovery succeeded but the
-// watch alert was not confirmed delivered: the webhook leg failed or waits
-// for a drain retry. The digest entries keep no alert receipt, so a later run
-// routes them again. It does not count toward the disable threshold.
+// watch alert was not confirmed delivered. It does not count toward the
+// disable threshold. A provable non-delivery (the webhook leg waits for a
+// drain retry, or its retry window expired) leaves the digest entries
+// without an alert receipt, so a later run routes them again; the router
+// opens a fresh delivery once the expired one is confirmed undelivered.
+// Uncertain marks an unknown outcome: the endpoint may have received the
+// alert, so a retry could repeat it. The entries then get their receipt and
+// the run reports the uncertainty once instead of replaying the alert.
 type AlertUndeliveredError struct {
-	Cause error
+	Cause     error
+	Uncertain bool
 }
 
 func (e *AlertUndeliveredError) Error() string {
+	if e.Uncertain {
+		return "watch alert delivery uncertain, not retried: " + storedError(e.Cause)
+	}
 	return "watch alert not delivered: " + storedError(e.Cause)
 }
 
@@ -557,6 +566,10 @@ func (r *Runner) routeChecked(ctx context.Context, intent notify.Intent) error {
 // recorded new entries and a scan that found nothing new: stranded entries
 // from a failed route must be retried even when later scans report no hits
 // or only owned work, which otherwise return early without routing.
+//
+// A route whose outcome is unknown (notify.DeliveryUncertain) also records
+// the receipts and then returns its error: the endpoint may have the alert,
+// and the identical alert would only replay the uncertain row forever.
 func (r *Runner) deliverPendingDigestAlerts(ctx context.Context, watch Watch, runStart time.Time) error {
 	pending, err := r.Store.UnalertedDigestEntries(ctx, watch.ID)
 	if err != nil {
@@ -565,8 +578,12 @@ func (r *Runner) deliverPendingDigestAlerts(ctx context.Context, watch Watch, ru
 	if len(pending) == 0 {
 		return nil
 	}
+	var routeErr error
 	if err := r.routeChecked(ctx, r.alertIntent(watch, pending, runStart)); err != nil {
-		return fmt.Errorf("routing watch alert: %w", err)
+		routeErr = fmt.Errorf("routing watch alert: %w", err)
+		if !notify.DeliveryUncertain(err) {
+			return routeErr
+		}
 	}
 	keys := make([]string, 0, len(pending))
 	for _, entry := range pending {
@@ -575,7 +592,7 @@ func (r *Runner) deliverPendingDigestAlerts(ctx context.Context, watch Watch, ru
 	if err := r.Store.MarkDigestAlerted(ctx, watch.ID, keys, runStart); err != nil {
 		return err
 	}
-	return nil
+	return routeErr
 }
 
 // searchDiscovery runs the configured discovery source, preferring partial
@@ -1096,12 +1113,13 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 		// next run deduplicates them to reported=0 and never routes. Re-read
 		// every pending entry without a durable alert receipt — including ones
 		// stranded by an earlier run — route one alert for them, and record
-		// the receipt only after the route succeeds. A failed route leaves the
-		// entries without a receipt and fails the run, so the stranded entries
-		// are retried without rediscovery on the next cadence. The
-		// same catch-up runs when this scan finds nothing new, so a failed
-		// route is retried even when later scans report no hits or only
-		// owned work.
+		// the receipt only after the route succeeds. A route that provably
+		// did not deliver leaves the entries without a receipt and reports
+		// the run, so the stranded entries are retried without rediscovery
+		// on the next cadence. The same catch-up runs when this scan finds
+		// nothing new, so a failed route is retried even when later scans
+		// report no hits or only owned work. A route with an unknown outcome
+		// records the receipt and is reported once, not retried.
 		if err := r.deliverPendingDigestAlerts(ctx, watch, runStart); err != nil {
 			if !notify.DeliveryFailed(err) {
 				return result, err
@@ -1114,7 +1132,7 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 			if markErr := r.markDiscoveryRun(ctx, watch, runStart, scan.detail(), result); markErr != nil {
 				return result, markErr
 			}
-			undelivered := &AlertUndeliveredError{Cause: err}
+			undelivered := &AlertUndeliveredError{Cause: err, Uncertain: notify.DeliveryUncertain(err)}
 			if recordErr := r.Store.RecordAlertUndelivered(ctx, watch.ID, undelivered); recordErr != nil {
 				return result, recordErr
 			}
