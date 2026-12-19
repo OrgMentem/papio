@@ -345,13 +345,14 @@ and prompts, not reports, and print prose regardless.
   `inbox` return the object directly.
 - **Same shape over MCP** — the `papio://…` resources return the identical envelope, so one
   parser serves both surfaces.
-- **Exit status** — `0` on success; `2` for a usage error (bad flag, argument count, or
-  `--config` path); `3` when no daemon answered; `1` for every other failure. JSON goes to
+- **Exit status** — `0` on success; `2` for a usage error (unknown flag, bad flag value or
+  flag combination, wrong argument count or unreadable argument, missing `--config` file):
+  fix the invocation and retry; `3` when no daemon answered; `1` for every other failure. JSON goes to
   stdout. With `--json` a
   failure prints one line on stderr: `{"error":{"code":...,"message":...}}`, plus `class`,
   `hint`, `http_status` when the daemon supplied them. `code` is the daemon's code
   (`not_found`, `refused`, ...), `daemon_unreachable` when no daemon answered,
-  `invalid_argument` for a bad flag or argument count, else `error`. Commands that print
+  `invalid_argument` for a usage error, else `error`. Commands that print
   their result and then exit `1` (for example `doctor`) keep a plain `papio: <message>`
   line instead; read their stdout. Without `--json` stderr is always the plain line.
 - **Non-interactive** — nothing prompts once you supply the input, but input is

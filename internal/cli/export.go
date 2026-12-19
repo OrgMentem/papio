@@ -70,7 +70,7 @@ func newExportCommand(opt *options) *cobra.Command {
 			return err
 		}
 		if opt.jsonOutput && output == "" {
-			return fmt.Errorf("--json requires -o/--output: stdout carries the operation result, not citation bytes")
+			return usagef("--json requires -o/--output: stdout carries the operation result, not citation bytes")
 		}
 		payload, err := cite.Render(resolved, records)
 		if err != nil {
@@ -190,7 +190,7 @@ func newExportCommand(opt *options) *cobra.Command {
 			case "any":
 				states = []string{""}
 			default:
-				return fmt.Errorf("--state must be \"acquired\", \"ready\" or \"any\", got %q", state)
+				return usagef("--state must be \"acquired\", \"ready\" or \"any\", got %q", state)
 			}
 			var rows []api.JobRow
 			seen := map[string]bool{}
@@ -406,7 +406,7 @@ func ledgerPageMissesCutoff(rows []api.JobRow, cutoff time.Time) bool {
 func parseSinceInstant(since string) (time.Time, error) {
 	at, err := api.ParseSince(since, time.Now())
 	if err != nil {
-		return time.Time{}, fmt.Errorf("--since must be an RFC3339 instant or a non-negative duration such as 24h or 7d, got %q", strings.TrimSpace(since))
+		return time.Time{}, usagef("--since must be an RFC3339 instant or a non-negative duration such as 24h or 7d, got %q", strings.TrimSpace(since))
 	}
 	return at, nil
 }

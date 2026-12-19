@@ -368,7 +368,7 @@ func campaignPreview(ctx context.Context, opt *options, cfg config.Config, manif
 }
 func campaignPath(dataDir, id string) (string, error) {
 	if !campaignIDPattern.MatchString(id) {
-		return "", fmt.Errorf("invalid campaign id %q; ids look like campaign_… (run `papio campaign list` to see them)", id)
+		return "", usagef("invalid campaign id %q; ids look like campaign_… (run `papio campaign list` to see them)", id)
 	}
 	return filepath.Join(dataDir, "campaigns", id+".json"), nil
 }

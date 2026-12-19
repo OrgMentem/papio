@@ -46,7 +46,7 @@ func newSearchCommand(opt *options) *cobra.Command {
 			}
 			var works []discovery.DiscoveredWork
 			if continuation != "" && !newOnly {
-				return fmt.Errorf("--continuation requires --new-only")
+				return usagef("--continuation requires --new-only")
 			}
 			var scan *discovery.UnownedResult
 			var truncated bool

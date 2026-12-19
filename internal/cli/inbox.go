@@ -82,7 +82,7 @@ func newInboxCommand(opt *options) *cobra.Command {
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if op != "acquire" && op != "dismiss" {
-				return fmt.Errorf("--op must be acquire or dismiss, got %q", op)
+				return usagef("--op must be acquire or dismiss, got %q", op)
 			}
 			params := map[string]any{"item_id": args[0], "op": op}
 			// watch_scope is required for a dismiss and meaningless otherwise: the
@@ -163,7 +163,7 @@ func parseWatchScope(value string) (any, error) {
 	for _, field := range strings.Split(trimmed, ",") {
 		id, err := strconv.ParseInt(strings.TrimSpace(field), 10, 64)
 		if err != nil || id <= 0 {
-			return nil, fmt.Errorf("--watch-scope must be all or positive watch IDs, got %q", value)
+			return nil, usagef("--watch-scope must be all or positive watch IDs, got %q", value)
 		}
 		ids = append(ids, id)
 	}

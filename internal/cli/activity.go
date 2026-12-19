@@ -3,7 +3,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -28,7 +27,7 @@ func newActivityCommand(opt *options) *cobra.Command {
 		Args:        cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if beforeSeq < 0 {
-				return errors.New("--before-seq must be non-negative")
+				return usagef("--before-seq must be non-negative")
 			}
 			var page api.ActivityPage
 			if err := opt.call(cmd.Context(), "activity.list", map[string]any{

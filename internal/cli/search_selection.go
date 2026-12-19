@@ -214,12 +214,12 @@ func newSearchAcquireCommand(opt *options) *cobra.Command {
 			return err
 		}
 		if len(keys) == 0 || len(keys) > 50 {
-			return fmt.Errorf("--keys must select 1-50 exact snapshot keys")
+			return usagef("--keys must select 1-50 exact snapshot keys")
 		}
 		selected := map[string]bool{}
 		for _, key := range keys {
 			if key == "" || selected[key] {
-				return fmt.Errorf("selection keys must be nonempty and unique")
+				return usagef("selection keys must be nonempty and unique")
 			}
 			selected[key] = true
 		}

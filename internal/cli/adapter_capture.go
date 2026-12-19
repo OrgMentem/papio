@@ -43,7 +43,7 @@ func newAdapterCaptureCommand(opt *options) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !adapterRepairSegmentRE.MatchString(provider) || len(provider) > 64 {
-				return fmt.Errorf("--provider %q must be an adapter id such as wiley or sage (lowercase, starting with a letter), or `adapter repair` cannot use the capture", provider)
+				return usagef("--provider %q must be an adapter id such as wiley or sage (lowercase, starting with a letter), or `adapter repair` cannot use the capture", provider)
 			}
 			params := adapterCaptureParams{URL: args[0], Provider: provider, Scenario: scenario}
 			if cmd.Flags().Changed("settle-ms") {

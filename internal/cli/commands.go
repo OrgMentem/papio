@@ -182,7 +182,7 @@ func parseJobStateFilter(value string) (string, error) {
 	if state == "" || job.ValidState(state) {
 		return state, nil
 	}
-	return "", fmt.Errorf("unknown job state %q; valid states: %s", value, strings.Join(job.States, ", "))
+	return "", usagef("unknown job state %q; valid states: %s", value, strings.Join(job.States, ", "))
 }
 
 // jobDetailV3 prefers jobs.get_v3, which adds the delivery-request section
@@ -643,7 +643,7 @@ func newJobsCommand(opt *options) *cobra.Command {
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !cmd.Flags().Changed("revision") || redriveRevision < 0 {
-				return errors.New("--revision is required; use the open action revision, or 0 when no action remains open")
+				return usagef("--revision is required; use the open action revision, or 0 when no action remains open")
 			}
 			var result api.RedriveResult
 			if err := opt.call(cmd.Context(), "jobs.redrive",
@@ -924,20 +924,20 @@ func newActionsCommand(opt *options) *cobra.Command {
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if accept == reject {
-				return errors.New("exactly one of --accept or --reject is required")
+				return usagef("exactly one of --accept or --reject is required")
 			}
 			actionID, err := strconv.ParseInt(args[0], 10, 64)
 			if err != nil || actionID <= 0 {
-				return errors.New("action-id must be a positive integer")
+				return usagef("action-id must be a positive integer")
 			}
 			if resolveRevision <= 0 {
-				return errors.New("--revision is required; take it from the revision column of `papio actions list`")
+				return usagef("--revision is required; take it from the revision column of `papio actions list`")
 			}
 			params := map[string]any{"action_id": actionID, "verdict": "reject", "expected_revision": resolveRevision}
 			if accept {
 				digest := strings.ToLower(strings.TrimSpace(resolveSHA256))
 				if !validSHA256(digest) {
-					return errors.New("--accept requires --sha256, the 64-hex quarantine_sha256 of the file you inspected; take it from `papio actions list --json`")
+					return usagef("--accept requires --sha256, the 64-hex quarantine_sha256 of the file you inspected; take it from `papio actions list --json`")
 				}
 				params["verdict"] = "accept"
 				params["expected_sha256"] = digest
@@ -980,10 +980,10 @@ func newActionsCommand(opt *options) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			actionID, err := strconv.ParseInt(args[0], 10, 64)
 			if err != nil || actionID <= 0 {
-				return errors.New("action-id must be a positive integer")
+				return usagef("action-id must be a positive integer")
 			}
 			if revision <= 0 {
-				return errors.New("--revision is required; take it from the revision column of `papio actions list`")
+				return usagef("--revision is required; take it from the revision column of `papio actions list`")
 			}
 			var result map[string]any
 			if err := opt.call(cmd.Context(), "actions.dismiss",
@@ -1034,7 +1034,7 @@ func newActionsCommand(opt *options) *cobra.Command {
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if limit < 0 {
-				return errors.New("--limit must be non-negative")
+				return usagef("--limit must be non-negative")
 			}
 			selector, err := newActionSelector(cmd, strings.TrimSpace(openJobID), openActionID)
 			if err != nil {
@@ -1629,7 +1629,7 @@ func newArtifactsCommand(opt *options) *cobra.Command {
 			}
 			if cmd.Flags().Changed("max-bytes") {
 				if textMaxBytes < 1 || textMaxBytes > pdf.MaxTextBytes {
-					return fmt.Errorf("--max-bytes must be between 1 and %d", pdf.MaxTextBytes)
+					return usagef("--max-bytes must be between 1 and %d", pdf.MaxTextBytes)
 				}
 				params["max_bytes"] = textMaxBytes
 			}
@@ -1674,7 +1674,7 @@ func newArtifactsCommand(opt *options) *cobra.Command {
 
 // parsePageRange reads --pages: "a-b" or a single page "a", both 1-based.
 func parsePageRange(value string) (first, last int, err error) {
-	bad := fmt.Errorf("--pages %q: want a page number or a range like 2-3 (1-based, first <= last)", value)
+	bad := usagef("--pages %q: want a page number or a range like 2-3 (1-based, first <= last)", value)
 	from, to, isRange := strings.Cut(value, "-")
 	first, err = strconv.Atoi(from)
 	if err != nil || first < 1 {
@@ -1718,7 +1718,7 @@ func newBundleCommand(opt *options) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(outputDir) == "" {
-				return errors.New("--output is required")
+				return usagef("--output is required")
 			}
 			// The daemon is a separate process with its own working directory,
 			// so a relative destination must be resolved here, where the

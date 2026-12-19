@@ -2,7 +2,6 @@
 package cli
 
 import (
-	"errors"
 	"strconv"
 
 	"github.com/spf13/cobra"
@@ -26,10 +25,10 @@ func publisherRetryCommand(opt *options) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := strconv.ParseInt(args[0], 10, 64)
 			if err != nil || id <= 0 {
-				return errors.New("action-id must be a positive integer")
+				return usagef("action-id must be a positive integer")
 			}
 			if revision <= 0 {
-				return errors.New("--revision is required; take it from the revision column of 'papio actions list'")
+				return usagef("--revision is required; take it from the revision column of 'papio actions list'")
 			}
 			var result api.SubmitResult
 			if err := opt.call(cmd.Context(), "actions.retry_publisher", map[string]any{"action_id": id, "expected_revision": revision}, &result); err != nil {

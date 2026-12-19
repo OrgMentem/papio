@@ -141,7 +141,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 			}
 			identifiers, err := normalizeIdentifiers(args, doi, pmid, arxivID, isbn, openalex)
 			if err != nil {
-				return err
+				return &usageError{err: err}
 			}
 			if requestID == "" {
 				requestID = job.NewID("request")

@@ -170,3 +170,42 @@ func TestRunLastJSONFlagWins(t *testing.T) {
 		t.Fatalf("error = %v, want invalid_argument", got)
 	}
 }
+
+// TestSemanticValidationIsUsageError pins that a bad flag value, a forbidden
+// flag combination, or an unparseable positional argument rejected before any
+// daemon call exits 2 with code invalid_argument, like a cobra flag error: a
+// script reads 2 as "fix the invocation", not "investigate the daemon".
+func TestSemanticValidationIsUsageError(t *testing.T) {
+	invocations := [][]string{
+		{"watch", "digest", "notanid"},
+		{"actions", "resolve", "12", "--accept", "--reject"},
+		{"inbox", "decide", "x", "--op", "bogus"},
+		{"export", "ledger", "--state", "bogus"},
+		{"bundle", "export", "job123"},
+		{"activity", "--before-seq", "-5"},
+		{"batch", "report", "latest", "--markdown"},
+		{"adapter", "captures", "purge"},
+		{"acquire", "not-an-identifier"},
+		{"jobs", "list", "--state", "bogus"},
+	}
+	for _, args := range invocations {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, _ any, _ any) error {
+				t.Fatalf("invocation reached the daemon (%s) before rejecting its arguments", method)
+				return nil
+			})
+			root.SetArgs(append([]string{"--json"}, args...))
+			err := root.Execute()
+			if err == nil {
+				t.Fatal("invocation succeeded")
+			}
+			if got := exitCode(err); got != exitUsage {
+				t.Fatalf("exit = %d, want %d (err %v)", got, exitUsage, err)
+			}
+			if got := classifyError(err); got.Code != errorCodeInvalidArgument {
+				t.Fatalf("code = %q, want %q (err %v)", got.Code, errorCodeInvalidArgument, err)
+			}
+		})
+	}
+}

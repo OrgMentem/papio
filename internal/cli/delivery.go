@@ -314,7 +314,7 @@ func newDeliveryResumeCommand(opt *options) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			requestID, err := strconv.ParseInt(args[0], 10, 64)
 			if err != nil || requestID <= 0 {
-				return fmt.Errorf("%q is not a delivery request id: delivery resume takes the numeric request id (delivery_requests.id), not a job id; find it on the \"request id\" line of `papio delivery get <job-id>`", args[0])
+				return usagef("%q is not a delivery request id: delivery resume takes the numeric request id (delivery_requests.id), not a job id; find it on the \"request id\" line of `papio delivery get <job-id>`", args[0])
 			}
 			var result api.DeliveryResumeResult
 			if err := opt.call(cmd.Context(), "delivery.resume", map[string]any{"request_id": requestID}, &result); err != nil {

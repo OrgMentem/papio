@@ -4,7 +4,6 @@ package cli
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -140,7 +139,7 @@ func newAdapterCommand(opt *options) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			host = strings.TrimSpace(host)
 			if all == (host != "") {
-				return errors.New("choose exactly one of --host <host> or --all: purge removes pinned incident evidence too, so its scope must be explicit")
+				return usagef("choose exactly one of --host <host> or --all: purge removes pinned incident evidence too, so its scope must be explicit")
 			}
 			if dryRun {
 				rows := make([]captures.Capture, 0)

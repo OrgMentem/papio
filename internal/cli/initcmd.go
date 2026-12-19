@@ -523,10 +523,10 @@ func deliveryBlockerText(b delivery.Blocker) string {
 
 func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exists bool, input *initOptions) error {
 	if input.attachmentSet && input.attachmentMode != "stored" && input.attachmentMode != "linked-file" {
-		return fmt.Errorf("--attachment-mode must be stored or linked-file")
+		return usagef("--attachment-mode must be stored or linked-file")
 	}
 	if input.institutionURLSet && input.openurlBaseSet {
-		return fmt.Errorf("--institution-url and --openurl-base cannot be used together")
+		return usagef("--institution-url and --openurl-base cannot be used together")
 	}
 
 	reader := bufio.NewReader(cmd.InOrStdin())

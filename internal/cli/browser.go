@@ -70,7 +70,7 @@ func newBrowserCommand(opt *options) *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if (len(args) == 1) == latest {
-				return errors.New("pass exactly one of a session id or --latest")
+				return usagef("pass exactly one of a session id or --latest")
 			}
 			target := ""
 			if len(args) == 1 {
@@ -115,7 +115,7 @@ func newBrowserCommand(opt *options) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			reason := strings.TrimSpace(resolveReason)
 			if reason == "" {
-				return errors.New("--reason is required")
+				return usagef("--reason is required")
 			}
 			var result struct {
 				Resolved bool   `json:"resolved"`

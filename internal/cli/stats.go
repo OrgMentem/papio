@@ -77,7 +77,7 @@ func newStatsProducersCommand(opt *options) *cobra.Command {
 			if until != "" {
 				to, err := time.Parse(time.RFC3339, until)
 				if err != nil {
-					return fmt.Errorf("--until must be an RFC3339 instant, got %q", until)
+					return usagef("--until must be an RFC3339 instant, got %q", until)
 				}
 				params["until"] = to.UTC().Format(time.RFC3339Nano)
 			}

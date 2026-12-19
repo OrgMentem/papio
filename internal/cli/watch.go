@@ -57,20 +57,20 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 			switch kind {
 			case watch.KindBackfill:
 				if len(args) != 0 {
-					return fmt.Errorf("backfill watches take no query")
+					return usagef("backfill watches take no query")
 				}
 			case watch.KindDiscovery:
 				if (len(args) == 0 || strings.TrimSpace(args[0]) == "") &&
 					strings.TrimSpace(cites) == "" &&
 					strings.TrimSpace(citedBy) == "" {
-					return fmt.Errorf("query is required unless a citation snowball DOI is supplied")
+					return usagef("query is required unless a citation snowball DOI is supplied")
 				}
 				if len(args) == 1 && strings.TrimSpace(args[0]) != "" &&
 					(strings.TrimSpace(cites) != "" || strings.TrimSpace(citedBy) != "") {
-					return fmt.Errorf("a query cannot be combined with --cites or --cited-by")
+					return usagef("a query cannot be combined with --cites or --cited-by")
 				}
 			default:
-				return fmt.Errorf("unknown watch kind %q", kind)
+				return usagef("unknown watch kind %q", kind)
 			}
 			return nil
 		},
@@ -509,11 +509,11 @@ func parseWatchCadence(value string) (int, error) {
 	}
 	value = strings.TrimSpace(value)
 	if !strings.HasSuffix(strings.ToLower(value), "h") {
-		return 0, fmt.Errorf("invalid cadence %q (use daily, weekly, or Nh)", value)
+		return 0, usagef("invalid cadence %q (use daily, weekly, or Nh)", value)
 	}
 	hours, err := strconv.Atoi(strings.TrimSpace(value[:len(value)-1]))
 	if err != nil || hours <= 0 {
-		return 0, fmt.Errorf("invalid cadence %q (use daily, weekly, or Nh)", value)
+		return 0, usagef("invalid cadence %q (use daily, weekly, or Nh)", value)
 	}
 	return hours, nil
 }
@@ -521,7 +521,7 @@ func parseWatchCadence(value string) (int, error) {
 func parseWatchID(value string) (int64, error) {
 	id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 	if err != nil || id <= 0 {
-		return 0, fmt.Errorf("watch id must be a positive integer")
+		return 0, usagef("watch id must be a positive integer")
 	}
 	return id, nil
 }

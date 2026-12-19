@@ -3,7 +3,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -94,7 +93,7 @@ func grabIdentifierFlags(doi, pmid, arxiv string) (string, string, error) {
 		kind, value = item.kind, item.value
 	}
 	if chosen != 1 {
-		return "", "", errors.New("exactly one of --doi, --pmid, or --arxiv is required")
+		return "", "", usagef("exactly one of --doi, --pmid, or --arxiv is required")
 	}
 	return kind, value, nil
 }

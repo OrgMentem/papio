@@ -24,7 +24,7 @@ func newBatchCommand(opt *options) *cobra.Command {
 		Args:        cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if markdown && opt.jsonOutput {
-				return fmt.Errorf("--markdown cannot be combined with --json")
+				return usagef("--markdown cannot be combined with --json")
 			}
 			var result batch.Report
 			if err := opt.call(cmd.Context(), "acquire.report", api.AcquireReportParams{BatchID: args[0]}, &result); err != nil {

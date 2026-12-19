@@ -3,7 +3,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -32,11 +31,11 @@ func newActionSelector(cmd *cobra.Command, jobID string, actionID int64) (action
 	byAction := cmd.Flags().Changed("action")
 	switch {
 	case byJob && byAction:
-		return actionSelector{}, errors.New("use either --job or --action, not both")
+		return actionSelector{}, usagef("use either --job or --action, not both")
 	case byJob && jobID == "":
-		return actionSelector{}, errors.New("--job requires a job id")
+		return actionSelector{}, usagef("--job requires a job id")
 	case byAction && actionID <= 0:
-		return actionSelector{}, errors.New("--action requires a positive action id")
+		return actionSelector{}, usagef("--action requires a positive action id")
 	}
 	return actionSelector{jobID: jobID, actionID: actionID}, nil
 }
