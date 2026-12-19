@@ -116,3 +116,36 @@ func TestSupersededDetailIsValidJSONForMultibyteTitle(t *testing.T) {
 		t.Fatalf("work = %q, want title: prefix", decoded.Work)
 	}
 }
+
+// TestRecheckReplayReturnsTheReplacementJob pins papio-0906af70595e052d: a
+// replayed re-check of the same unavailable job reuses the replacement the
+// first re-check committed, and returns it as the handle like every other
+// Existing result rather than an empty job id.
+func TestRecheckReplayReturnsTheReplacementJob(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	w := work.Work{DOI: "10.1234/recheck-replay"}
+	oldID, err := js.CreateRequest(ctx, "wr_replay_old", w, "", "", testPolicy(), nil, PrincipalUnknown)
+	if err != nil {
+		t.Fatalf("CreateRequest: %v", err)
+	}
+	if err := js.Transition(ctx, oldID, StateQueued, StateResolving, nil); err != nil {
+		t.Fatalf("to resolving: %v", err)
+	}
+	if err := js.Transition(ctx, oldID, StateResolving, StateUnavailable, nil, WithTerminalReason(TerminalReasonCandidatesExhausted)); err != nil {
+		t.Fatalf("to unavailable: %v", err)
+	}
+	first, err := js.CreateRecheckRequestForWork(ctx, "wr_replay_new", w, "", "", testPolicy(), nil,
+		Attribution{Principal: PrincipalUnknown}, oldID, 30)
+	if err != nil || first.JobID == "" || first.Existing {
+		t.Fatalf("first re-check = %+v, %v; want a new job", first, err)
+	}
+	replay, err := js.CreateRecheckRequestForWork(ctx, "wr_replay_again", w, "", "", testPolicy(), nil,
+		Attribution{Principal: PrincipalUnknown}, oldID, 30)
+	if err != nil {
+		t.Fatalf("replayed re-check: %v", err)
+	}
+	if !replay.Existing || replay.JobID != first.JobID {
+		t.Fatalf("replayed re-check = %+v; want Existing with job %s", replay, first.JobID)
+	}
+}

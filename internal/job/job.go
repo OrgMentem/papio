@@ -588,15 +588,18 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 		if state != StateUnavailable {
 			return CreateResult{}, ErrConflict
 		}
-		var already bool
-		if err := tx.QueryRowContext(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM events WHERE job_id = ? AND kind = 'unavailable.recheck'
-			)`, recheckOf).Scan(&already); err != nil {
-			return CreateResult{}, err
+		// The marker names the replacement job it was committed with, so a
+		// replay returns that job as its handle, like every other reuse.
+		var replacement string
+		err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(json_extract(detail_json, '$.new_job_id'), '') FROM events
+			 WHERE job_id = ? AND kind = 'unavailable.recheck'
+			 ORDER BY seq LIMIT 1`, recheckOf).Scan(&replacement)
+		if err == nil {
+			return CreateResult{JobID: replacement, Existing: true}, nil
 		}
-		if already {
-			return CreateResult{Existing: true}, nil
+		if !errors.Is(err, sql.ErrNoRows) {
+			return CreateResult{}, err
 		}
 	}
 
