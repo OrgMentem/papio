@@ -545,8 +545,9 @@ state. See the [filing guide](../guide/hooks.md).
 
 The notification router has two independent legs: local desktop interruptions
 for a human, and webhook delivery for automation. Desktop delivery is
-best-effort and currently available only through the macOS sender; an
-unsupported platform is reported by `papio doctor` and does not consume the
+best-effort and uses the platform helper: `osascript` on macOS, `notify-send`
+or `gdbus` on Linux, and a PowerShell WinRT toast on Windows. A platform
+without its helper is reported by `papio doctor` and does not consume the
 desktop rate budget. Webhooks are not subject to quiet hours, focused-surface
 suppression, or the desktop rate ceiling.
 
