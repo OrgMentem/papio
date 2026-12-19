@@ -1360,6 +1360,39 @@ func TestDismissHumanActionCancelsNeedsReviewVerifyIdentity(t *testing.T) {
 	}
 }
 
+// TestDismissHumanActionClosesOrphanedAction pins papio-a73b93389cf652f9: an
+// open action whose job row has gone is listed (listHumanActions LEFT JOINs
+// jobs), so dismissing it must close it rather than report it missing.
+func TestDismissHumanActionClosesOrphanedAction(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	id, err := js.CreateRequest(ctx, "wr_dismiss_orphan", testWork(), "", "", testPolicy(), nil, PrincipalUnknown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actionID, err := js.OpenHumanAction(ctx, id, "openurl_handoff", "orphaned handoff", Access(false, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const gone = "job_gone_orphan"
+	if _, err := js.S.DB().ExecContext(ctx, `UPDATE human_actions SET job_id = ? WHERE id = ?`, gone, actionID); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := js.DismissHumanAction(ctx, actionID, 1)
+	if err != nil || jobID != gone {
+		t.Fatalf("DismissHumanAction() = %q, %v; want %q, nil", jobID, err, gone)
+	}
+	actions, err := js.ListHumanActions(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range actions {
+		if action.ID == actionID {
+			t.Fatalf("orphaned action still open after dismiss: %+v", action)
+		}
+	}
+}
+
 func TestDismissHumanActionClosesStaleHandoffWithoutCancellingNeedsReview(t *testing.T) {
 	js := testStore(t)
 	ctx := context.Background()

@@ -3645,11 +3645,13 @@ func (js *Store) DismissHumanAction(ctx context.Context, actionID, expectedRevis
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// LEFT JOIN, as listHumanActions: an action whose job row has gone stays
+	// closable. Its empty state parks no job, so nothing is cancelled.
 	var actionKind, state string
 	if err := tx.QueryRowContext(ctx, `
-		SELECT human_actions.job_id, human_actions.kind, jobs.state
+		SELECT human_actions.job_id, human_actions.kind, COALESCE(jobs.state, '')
 		FROM human_actions
-		JOIN jobs ON jobs.id = human_actions.job_id
+		LEFT JOIN jobs ON jobs.id = human_actions.job_id
 		WHERE human_actions.id = ?`, actionID).Scan(&jobID, &actionKind, &state); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("no review action %d; run `papio actions list`: %w", actionID, ErrHumanActionNotFound)
