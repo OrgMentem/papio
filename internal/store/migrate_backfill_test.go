@@ -455,3 +455,28 @@ func TestSchema56RewritesTimestampsAcrossTableFamilies(t *testing.T) {
 		}
 	}
 }
+
+// 0065 gives each failure run under way the propagation count that keeps the
+// shared counter's schedule. Before a first success that is min(failures, 3):
+// a run that took its three propagation retries and then hit a listing outage
+// (last class transient) resumes reconciliation instead of earning three more
+// propagation retries. A run after a first success never took any.
+func TestSchema65BackfillKeepsLegacyPropagationSchedule(t *testing.T) {
+	t.Parallel()
+	const at = "2026-06-01T00:00:00.000000000Z"
+	seed := strings.NewReplacer("@T", at).Replace(`
+		INSERT INTO work_requests(id, created_at, desired_version) VALUES ('r1','@T','any');
+		INSERT INTO jobs(id, work_request_id, state, policy_json, created_at, updated_at)
+		  VALUES ('j1','r1','retry_wait','{}','@T','@T');
+		INSERT INTO delivery_requests(job_id, institution_profile, provider, request_class, work_identity, idempotency_key, state,
+		  created_at, updated_at, last_successful_poll_at, consecutive_poll_failures, last_poll_error_class) VALUES
+		  ('j1','i','p','c','w','fresh','submitted','@T','@T',NULL,0,NULL),
+		  ('j1','i','p','c','w','mid-propagation','submitted','@T','@T',NULL,2,'not_found_propagation_delay'),
+		  ('j1','i','p','c','w','after-listing-outage','submitted','@T','@T',NULL,4,'transient_transport'),
+		  ('j1','i','p','c','w','after-success','pending','@T','@T','@T',5,'transient_transport');
+	`)
+	db := openFixture(t, 64, seed)
+	assertRows(t, db, `SELECT idempotency_key, not_found_propagation_retries FROM delivery_requests ORDER BY id`, [][]string{
+		{"fresh", "0"}, {"mid-propagation", "2"}, {"after-listing-outage", "3"}, {"after-success", "0"},
+	})
+}
