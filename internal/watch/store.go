@@ -1787,6 +1787,24 @@ func (s *Store) MarkPartialRun(ctx context.Context, id int64, at time.Time, deta
 	return nil
 }
 
+// RecordAlertUndelivered names an undelivered watch alert in last_error after
+// the run's scan was recorded healthy, keeping any partial-scan detail that
+// MarkPartialRun stored. It leaves consecutive_failures and enabled alone: a
+// webhook outage is not a discovery failure.
+func (s *Store) RecordAlertUndelivered(ctx context.Context, id int64, alertErr error) error {
+	if s == nil || s.S == nil {
+		return errors.New("watch store is not configured")
+	}
+	if _, err := s.S.DB().ExecContext(ctx, `
+		UPDATE watches
+		SET last_error = CASE WHEN last_error = '' THEN ? ELSE ? || '; ' || last_error END
+		WHERE id = ?`,
+		storedError(alertErr), storedError(alertErr), id); err != nil {
+		return fmt.Errorf("recording undelivered watch alert: %w", err)
+	}
+	return nil
+}
+
 // RecordFailure records an execution failure as an attempted run. The fifth
 // consecutive failure disables the watch so periodic scheduling cannot loop
 // indefinitely on a broken dependency. Only Resume, after a successful forced

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"papio/internal/discovery"
+	"papio/internal/notify"
 	"papio/internal/work"
 	"papio/internal/zotio"
 )
@@ -401,5 +402,91 @@ func TestRunnerAlertIdentityStableAcrossKeyUpgradeAfterLostReceipt(t *testing.T)
 	}
 	if fresh.Detail.Count != 1 {
 		t.Fatalf("new alert count = %d; want only the distinct work", fresh.Detail.Count)
+	}
+}
+
+// outageWebhook answers 503, a retryable non-delivery the router defers to
+// its drain, until up is set.
+type outageWebhook struct {
+	up    bool
+	posts int
+}
+
+func (w *outageWebhook) Send(context.Context, string) {}
+
+func (w *outageWebhook) SendEventResult(context.Context, notify.Event) error {
+	w.posts++
+	if !w.up {
+		return &notify.WebhookStatusError{StatusCode: 503, Status: "503 Service Unavailable"}
+	}
+	return nil
+}
+
+// A webhook outage is not a discovery failure: an alert the router could
+// not deliver must not count toward the disable threshold, yet each run
+// reports it and the entries keep no receipt until the alert is delivered.
+func TestRunnerAlertWebhookOutageDoesNotDisableWatch(t *testing.T) {
+	ctx := context.Background()
+	watches := testStore(t)
+	watched := createWatch(t, watches, CreateInput{
+		Kind: KindDiscovery, Mode: ModeAlert, Query: "webhook outage", Collection: "Reading", CadenceHours: 1, PerRunCap: 2,
+	})
+	clock := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
+	now := func() time.Time { return clock }
+	webhook := &outageWebhook{}
+	router := notify.NewRouter(notify.RouterOptions{
+		Ledger:  notify.NewStoreLedger(watches.S),
+		Webhook: webhook,
+		Policy:  notify.Policy{Categories: map[notify.Category]notify.CategoryPolicy{notify.CategoryDiscoveryNew: {Desktop: "off", Webhook: "immediate"}}},
+		Now:     now,
+	})
+	discoveryFake := &fakeDiscovery{works: []discovery.DiscoveredWork{{
+		Work: work.Work{DOI: "10.1000/outage", Title: "Outage Work", Authors: []string{"Ada"}, Year: 2026},
+	}}}
+	lookup := &fakeLookup{result: &zotio.LookupWorksResult{Works: []zotio.WorkOwnership{{Status: zotio.OwnershipNotOwned}}}}
+	runner := &Runner{
+		Store: watches, Discovery: discoveryFake, Lookup: lookup, Notifier: router,
+		DataDir: t.TempDir(), Now: now,
+	}
+
+	for run := 0; run < DisableAfterFailures+1; run++ {
+		_, err := runner.Run(ctx, watched.ID)
+		var undelivered *AlertUndeliveredError
+		if !errors.As(err, &undelivered) {
+			t.Fatalf("run %d error = %v; want an undelivered alert", run, err)
+		}
+		stored, err := watches.Get(ctx, watched.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !stored.Enabled || stored.ConsecutiveFailures != 0 || !strings.Contains(stored.LastError, "watch alert not delivered") {
+			t.Fatalf("run %d watch health = %+v; want enabled, no failures, the alert named", run, stored)
+		}
+		if unalerted, err := watches.UnalertedDigestEntries(ctx, watched.ID); err != nil || len(unalerted) != 1 {
+			t.Fatalf("run %d unalerted entries = %+v, %v; want the entry kept without a receipt", run, unalerted, err)
+		}
+		clock = clock.Add(time.Hour)
+		if err := router.RunDueAt(ctx, clock); err == nil {
+			t.Fatalf("run %d drain reported delivery during the outage", run)
+		}
+	}
+
+	webhook.up = true
+	clock = clock.Add(time.Hour)
+	if err := router.RunDueAt(ctx, clock); err != nil {
+		t.Fatalf("drain after recovery: %v", err)
+	}
+	if _, err := runner.Run(ctx, watched.ID); err != nil {
+		t.Fatalf("run after recovery: %v", err)
+	}
+	stored, err := watches.Get(ctx, watched.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.LastError != "" || stored.ConsecutiveFailures != 0 {
+		t.Fatalf("watch health after recovery = %+v; want a clean run", stored)
+	}
+	if unalerted, err := watches.UnalertedDigestEntries(ctx, watched.ID); err != nil || len(unalerted) != 0 {
+		t.Fatalf("unalerted entries after recovery = %+v, %v; want the receipt recorded", unalerted, err)
 	}
 }

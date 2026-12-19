@@ -1535,7 +1535,7 @@ func TestDigestDrainRetriesRequeuedImmediateRow(t *testing.T) {
 	// the deferred row without redelivering and Route skips the immediate
 	// dispatch for the not-due row, reporting the deferral so the caller
 	// retries instead of marking the alert delivered.
-	if err := router.Route(ctx, immediateTestIntent(now)); !deliveryFailed(err) {
+	if err := router.Route(ctx, immediateTestIntent(now)); !DeliveryFailed(err) {
 		t.Fatalf("retry Route inside the backoff = %v, want the deferred delivery failure, not nil", err)
 	}
 	if n := countIntentRows(t, db); n != 1 {
@@ -1585,7 +1585,7 @@ func TestDigestWebhookRetryWindowExpiresToFailed(t *testing.T) {
 	}
 	drain := func() {
 		t.Helper()
-		if err := router.RunDueAt(ctx, clock); !deliveryFailed(err) {
+		if err := router.RunDueAt(ctx, clock); !DeliveryFailed(err) {
 			t.Fatalf("RunDueAt = %v, want the recorded delivery failure", err)
 		}
 	}
@@ -1669,7 +1669,7 @@ func TestDigestWebhookRetryableFailureRetriesUnderSameKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock = now.Add(time.Hour)
-	if err := router.RunDueAt(ctx, clock); !deliveryFailed(err) {
+	if err := router.RunDueAt(ctx, clock); !DeliveryFailed(err) {
 		t.Fatalf("RunDueAt = %v, want the recorded delivery failure", err)
 	}
 	if webhook.calls != 1 {
@@ -2281,7 +2281,7 @@ func TestImmediateWebhookClaimRespectsConcurrentDeferral(t *testing.T) {
 	webhook := &resultWebhookSender{}
 	ledger := &deferBeforeClaimLedger{StoreLedger: NewStoreLedger(db), now: now}
 	router := NewRouter(RouterOptions{Ledger: ledger, Webhook: webhook, Policy: immediateTestPolicy(), Now: func() time.Time { return now }})
-	if err := router.Route(ctx, immediateTestIntent(now)); !deliveryFailed(err) {
+	if err := router.Route(ctx, immediateTestIntent(now)); !DeliveryFailed(err) {
 		t.Fatalf("Route after losing the claim to a deferral = %v, want the delivery failure", err)
 	}
 	if webhook.calls != 0 {
@@ -2330,14 +2330,14 @@ func TestDigestWebhookRetryIgnoresDesktopAvailability(t *testing.T) {
 	}
 	firstFailure := now.Add(time.Hour)
 	clock = firstFailure
-	if err := router.RunDueAt(ctx, clock); !deliveryFailed(err) {
+	if err := router.RunDueAt(ctx, clock); !DeliveryFailed(err) {
 		t.Fatalf("first drain = %v, want the recorded delivery failure", err)
 	}
 	// The desktop leg's availability moves eight hours out; the webhook
 	// retry still comes due after its own backoff.
 	moveAvailability(clock.Add(8 * time.Hour))
 	clock = clock.Add(webhookRetryBackoff + time.Minute)
-	if err := router.RunDueAt(ctx, clock); !deliveryFailed(err) {
+	if err := router.RunDueAt(ctx, clock); !DeliveryFailed(err) {
 		t.Fatalf("retry drain = %v, want the recorded delivery failure", err)
 	}
 	if webhook.calls != 2 {
@@ -2347,7 +2347,7 @@ func TestDigestWebhookRetryIgnoresDesktopAvailability(t *testing.T) {
 	// first drain past a day since the first failure settles the row.
 	clock = firstFailure.Add(webhookRetryExpiry + time.Minute)
 	moveAvailability(clock)
-	if err := router.RunDueAt(ctx, clock); !deliveryFailed(err) {
+	if err := router.RunDueAt(ctx, clock); !DeliveryFailed(err) {
 		t.Fatalf("expiry drain = %v, want the recorded delivery failure", err)
 	}
 	if got := webhookStateColumn(t, db, id); got != "failed" {
@@ -2371,10 +2371,10 @@ func TestImmediateWebhookFailedReplayReportsFailure(t *testing.T) {
 	now := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)
 	webhook := &resultWebhookSender{err: &WebhookStatusError{StatusCode: 400, Status: "400 Bad Request"}}
 	router := NewRouter(RouterOptions{Ledger: NewStoreLedger(db), Webhook: webhook, Policy: immediateTestPolicy(), Now: func() time.Time { return now }})
-	if err := router.Route(ctx, immediateTestIntent(now)); !deliveryFailed(err) {
+	if err := router.Route(ctx, immediateTestIntent(now)); !DeliveryFailed(err) {
 		t.Fatalf("first Route = %v, want the delivery failure", err)
 	}
-	if err := router.Route(ctx, immediateTestIntent(now)); !deliveryFailed(err) {
+	if err := router.Route(ctx, immediateTestIntent(now)); !DeliveryFailed(err) {
 		t.Fatalf("replay Route of a failed row = %v, want the delivery failure, not nil", err)
 	}
 	if webhook.calls != 1 {
@@ -2472,7 +2472,7 @@ func TestWebhookSendSkippedByCancellationReleasesClaim(t *testing.T) {
 		t.Fatalf("claim = %v, %v, want true", ok, err)
 	}
 	ctx := &lateCancelContext{Context: context.Background(), cancelAt: 2}
-	if err := router.sendWebhookLeg(ctx, claimed, now.Add(time.Hour)); !errors.Is(err, context.Canceled) || deliveryFailed(err) {
+	if err := router.sendWebhookLeg(ctx, claimed, now.Add(time.Hour)); !errors.Is(err, context.Canceled) || DeliveryFailed(err) {
 		t.Fatalf("sendWebhookLeg = %v, want the cancellation, not a recorded delivery failure", err)
 	}
 	if n := requests.Load(); n != 0 {
@@ -2482,3 +2482,4 @@ func TestWebhookSendSkippedByCancellationReleasesClaim(t *testing.T) {
 		t.Fatalf("webhook_state after a skipped dispatch = %q, want pending so the drain resends", got)
 	}
 }
+

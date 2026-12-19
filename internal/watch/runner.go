@@ -116,6 +116,20 @@ func (e *AllSubmissionsFailedError) Error() string {
 
 func (e *AllSubmissionsFailedError) Unwrap() error { return e.Cause }
 
+// AlertUndeliveredError is the run error when discovery succeeded but the
+// watch alert was not confirmed delivered: the webhook leg failed or waits
+// for a drain retry. The digest entries keep no alert receipt, so a later run
+// routes them again. It does not count toward the disable threshold.
+type AlertUndeliveredError struct {
+	Cause error
+}
+
+func (e *AlertUndeliveredError) Error() string {
+	return "watch alert not delivered: " + storedError(e.Cause)
+}
+
+func (e *AlertUndeliveredError) Unwrap() error { return e.Cause }
+
 // DigestPartialError is the failure of a digest acquisition that stopped part
 // way. Queued works already exist as jobs and have left the digest, so the
 // message says so: the operator must not read the failure as "nothing happened"
@@ -468,6 +482,11 @@ func (r *Runner) runWatch(ctx context.Context, watch Watch) (*RunResult, error) 
 	result, err := r.executeAt(ctx, watch, runStart)
 	if err == nil {
 		return result, nil
+	}
+	var undelivered *AlertUndeliveredError
+	if errors.As(err, &undelivered) {
+		// The run already recorded its healthy scan and the alert failure.
+		return result, err
 	}
 	recorded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
@@ -1053,14 +1072,29 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 		// next run deduplicates them to reported=0 and never routes. Re-read
 		// every pending entry without a durable alert receipt — including ones
 		// stranded by an earlier run — route one alert for them, and record
-		// the receipt only after the route succeeds. A failed route returns
-		// before MarkRun so the run is recorded as a failure and the stranded
-		// entries are retried without rediscovery on the next cadence. The
+		// the receipt only after the route succeeds. A failed route leaves the
+		// entries without a receipt and fails the run, so the stranded entries
+		// are retried without rediscovery on the next cadence. The
 		// same catch-up runs when this scan finds nothing new, so a failed
 		// route is retried even when later scans report no hits or only
 		// owned work.
 		if err := r.deliverPendingDigestAlerts(ctx, watch, runStart); err != nil {
-			return result, err
+			if !notify.DeliveryFailed(err) {
+				return result, err
+			}
+			// The router holds the alert row and owns its retry or its
+			// failure; only discovery health feeds the disable threshold.
+			// The scan is recorded as a healthy run and the undelivered
+			// alert is named in last_error and returned, so a webhook
+			// outage cannot disable a watch whose discovery works.
+			if markErr := r.markDiscoveryRun(ctx, watch, runStart, scan.detail(), result); markErr != nil {
+				return result, markErr
+			}
+			undelivered := &AlertUndeliveredError{Cause: err}
+			if recordErr := r.Store.RecordAlertUndelivered(ctx, watch.ID, undelivered); recordErr != nil {
+				return result, recordErr
+			}
+			return result, undelivered
 		}
 		return result, r.markDiscoveryRun(ctx, watch, runStart, scan.detail(), result)
 	}

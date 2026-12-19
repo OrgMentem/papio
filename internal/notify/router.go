@@ -373,7 +373,7 @@ func (r *Router) RunDueAt(ctx context.Context, now time.Time) error {
 				continue
 			}
 			if err := r.sendWebhookLeg(ctx, claimedRow, now); err != nil {
-				if !deliveryFailed(err) {
+				if !DeliveryFailed(err) {
 					return err
 				}
 				if deliveryErr == nil {
@@ -705,9 +705,11 @@ var errWebhookRetryDeferred = fmt.Errorf("%w: retry deferred until the backoff p
 // errWebhookDelivery.
 var errWebhookFailedReplay = fmt.Errorf("%w: the webhook leg already failed", errWebhookDelivery)
 
-// deliveryFailed reports whether err is a recorded delivery failure rather
-// than a ledger write failure the scheduler must see.
-func deliveryFailed(err error) bool {
+// DeliveryFailed reports whether err is a recorded webhook delivery failure
+// (a failed, deferred, or replayed-failed leg) rather than a ledger write
+// failure the scheduler must see. The ledger already holds the row, so a
+// producer can tell "not delivered" apart from its own failure.
+func DeliveryFailed(err error) bool {
 	return errors.Is(err, errWebhookDelivery)
 }
 
