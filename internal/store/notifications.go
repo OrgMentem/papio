@@ -268,8 +268,11 @@ func (l *NotificationLedger) upsertWebhookGenerationOnce(ctx context.Context, re
 	// (findGenerationReplayTx): a retry of a redirected event matches its
 	// own generation instead of opening another one. Settled states are
 	// included: an identical retry after settle returns the row, while a
-	// later LastAt opens a new generation.
-	if isPureReplay(current, rec) {
+	// later LastAt opens a new generation. An undelivered generation is
+	// the exception: its retry window expired after only provable
+	// non-deliveries, so an identical retry skips it and lands on the next
+	// generation, or opens one, which cannot duplicate.
+	if isPureReplay(current, rec) && current.WebhookState != "undelivered" {
 		if err := tx.Rollback(); err != nil {
 			return NotificationRecord{}, false, err
 		}
@@ -437,7 +440,8 @@ func deepPatchWebhookPayload(dst, src map[string]any) {
 // identity+1ns while rows are never deleted, so the first free window ends
 // the scan. A retry of a redirected event matches its own generation
 // instead of opening another one; a later event matches nothing and queues
-// a new generation at the free window.
+// a new generation at the free window. A matching generation that settled
+// undelivered is passed over, so the retry reaches a later generation.
 func findGenerationReplayTx(ctx context.Context, tx *sql.Tx, rec NotificationRecord) (*NotificationRecord, time.Time, error) {
 	for offset := int64(1); ; offset++ {
 		candidate := rec.WindowStart.Add(time.Duration(offset) * time.Nanosecond)
@@ -451,7 +455,7 @@ func findGenerationReplayTx(ctx context.Context, tx *sql.Tx, rec NotificationRec
 			}
 			return nil, time.Time{}, err
 		}
-		if isPureReplay(existing, rec) {
+		if isPureReplay(existing, rec) && existing.WebhookState != "undelivered" {
 			match := existing
 			return &match, time.Time{}, nil
 		}
@@ -663,7 +667,8 @@ func (l *NotificationLedger) SetDesktopState(ctx context.Context, id int64, stat
 // (see Upsert), so the second POST never reuses the first key. The caller
 // POSTs only when the claim applies, then settles with SetWebhookState to
 // attempted (endpoint accepted, any 2xx) or failed (an ambiguous or
-// payload-rejecting outcome, or a retry window that expired). A provable
+// payload-rejecting outcome whose delivery is unknown) or undelivered (a
+// retry window that expired after only provable non-deliveries). A provable
 // non-delivery (dial, DNS, or certificate failure, 429/503) is not failed:
 // DeferWebhook requeues the row as pending with a retry time so a later
 // drain retries it under the same delivery key. A deferred row is not
@@ -689,15 +694,21 @@ func (l *NotificationLedger) ClaimWebhook(ctx context.Context, id int64, now tim
 }
 
 // SetWebhookState settles the webhook leg. Terminal attempt states
-// (attempted, delivered, failed) stamp webhook_attempted_at so the failure
-// stays visible next to the success; other transitions leave it untouched.
-// The router uses the "pending" transition only to release a claim it won on
-// a context that died before any POST went out. It runs on a detached
-// context so a daemon shutdown still records it.
+// (attempted, delivered, failed, undelivered) stamp webhook_attempted_at so
+// the failure stays visible next to the success. "skipped" moves only a
+// pending leg: the drain settles a leg whose endpoint or category policy is
+// gone, and must not overwrite a leg a concurrent claim already took. Other
+// transitions leave the stamp untouched. The router uses the "pending"
+// transition only to release a claim it won on a context that died before
+// any POST went out. It runs on a detached context so a daemon shutdown
+// still records it.
 func (l *NotificationLedger) SetWebhookState(ctx context.Context, id int64, state string, now time.Time) error {
 	switch state {
-	case "attempted", "delivered", "failed":
+	case "attempted", "delivered", "failed", "undelivered":
 		_, err := l.s.db.ExecContext(ctx, `UPDATE notification_intents SET webhook_state=?, webhook_attempted_at=? WHERE id=?`, state, formatNotificationTime(now), id)
+		return err
+	case "skipped":
+		_, err := l.s.db.ExecContext(ctx, `UPDATE notification_intents SET webhook_state='skipped' WHERE id=? AND webhook_state='pending'`, id)
 		return err
 	default:
 		_, err := l.s.db.ExecContext(ctx, `UPDATE notification_intents SET webhook_state=? WHERE id=?`, state, id)
@@ -813,8 +824,8 @@ func (l *NotificationLedger) SupersedeAndUpsertCheckpoint(ctx context.Context, a
 // the shared availability window has elapsed, a deferred retry once its
 // webhook-owned retry time has passed, whatever quiet hours or a reminder
 // upsert did to available_at since. Claimed (sending), delivered, failed,
-// and skipped legs are never due again, which is what makes the webhook leg
-// at-most-once per row.
+// undelivered, and skipped legs are never due again, which is what makes the
+// webhook leg at-most-once per row.
 func (l *NotificationLedger) DueWebhook(ctx context.Context, now time.Time, limit int) ([]NotificationRecord, error) {
 	if limit <= 0 {
 		limit = 100

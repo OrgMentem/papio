@@ -50,7 +50,7 @@ type Ledger interface {
 	// later drain retries the same row under its stable delivery key. The
 	// router calls it for provable non-delivery (dial, DNS, or certificate
 	// failures, 429/503) instead of settling failed. It reports false, and
-	// leaves the row for the caller to settle failed, once the window has
+	// leaves the row for the caller to settle undelivered, once the window has
 	// elapsed since the leg first failed. Both times are webhook-owned:
 	// available_at stays the desktop leg's.
 	DeferWebhook(ctx context.Context, id int64, failedAt, retryAt time.Time, window time.Duration) (bool, error)
@@ -251,7 +251,8 @@ func (r *Router) Route(ctx context.Context, intent Intent) error {
 	// 429/503 answer, all provable non-delivery) requeues the row as pending
 	// with a backoff, so the drain retries it under the same key; any other
 	// failure — an EOF or reset after the request went out, any other
-	// endpoint answer — settles the leg as failed instead. A crash between
+	// endpoint answer — settles the leg as failed instead, an outcome the
+	// router cannot know: the receiver may have accepted it. A crash between
 	// claim and settle leaves sending, which never becomes due again: the
 	// delivery may be lost but is never duplicated. The claimed snapshot is
 	// immutable: a concurrent Route that lands after the claim queues its
@@ -259,20 +260,27 @@ func (r *Router) Route(ctx context.Context, intent Intent) error {
 	// second POST never reuses the first key. Local ledger state cannot give
 	// exactly-once across a lost HTTP response, so every POST carries the
 	// stable per-row delivery key for receiver correlation. A row still
-	// undelivered a day after its first failure settles failed, so an outage
-	// that never clears stays visible instead of retrying forever.
+	// undelivered a day after its first failure settles undelivered, so an
+	// outage that never clears stays visible instead of retrying forever.
+	// Every attempt on that row was a provable non-delivery, so the ledger
+	// opens a fresh generation, with its own key, for the next identical
+	// replay of its event: a producer that retries from durable state gets
+	// a new delivery once the outage ends, without any duplicate.
 	//
-	// A failed immediate POST is the caller's error to handle: producers that
-	// retry from durable state (the watch alert path, the action reminder)
-	// treat it as not delivered and route again, so a lost alert never reads
-	// as alerted. A deferred row is the drain's to retry once its backoff
-	// passes: Route does not POST it early, and reports the deferral so the
-	// producer does not mark it delivered either. A replay that finds its
-	// row settled failed reports the failure again for the same reason.
+	// A failed immediate POST is the caller's error to handle. A deferred
+	// row is the drain's to retry once its backoff passes: Route does not
+	// POST it early, and reports the deferral so the producer does not mark
+	// it delivered. A confirmed non-delivery reports the same way, and the
+	// producer's next replay is the retry. An unknown outcome (a failed leg)
+	// reports DeliveryUncertain: a retry could deliver twice, so producers
+	// stop retrying and surface the uncertainty instead. A replay that finds
+	// its row settled failed reports the uncertain outcome again.
 	if webhookState == "pending" && categoryPolicy.Webhook != "digest" && r.webhook != nil {
 		switch {
 		case record.WebhookState == "failed":
 			return errWebhookFailedReplay
+		case record.WebhookState == "undelivered":
+			return errWebhookUndeliveredReplay
 		case record.WebhookState != "pending":
 			// Claimed or delivered by a concurrent Route: nothing to
 			// dispatch from this snapshot.
@@ -341,17 +349,19 @@ func (r *Router) RunDueAt(ctx context.Context, now time.Time) error {
 		return err
 	}
 	var deliveryErr error
-	if dueWebhook, ok := r.ledger.(webhookDueLedger); ok && r.webhook != nil {
+	if dueWebhook, ok := r.ledger.(webhookDueLedger); ok {
 		webhooks, err := dueWebhook.DueWebhook(ctx, now, 100)
 		if err != nil {
 			return err
 		}
 		for _, row := range webhooks {
-			if r.policy.For(row.Intent.Category).Webhook == "off" {
-				// The leg was queued before the policy turned off. Settle
-				// it skipped, as Route records a new off leg; a pending row
-				// would stay due forever and fill the bounded page ahead of
-				// enabled categories.
+			if r.webhook == nil || r.policy.For(row.Intent.Category).Webhook == "off" {
+				// The leg was queued before the endpoint was removed or the
+				// category's policy turned off. Settle it skipped, as Route
+				// records a new leg then; a pending row would stay due
+				// forever and fill the bounded page ahead of enabled
+				// categories. The skip moves only a pending leg, so it never
+				// overwrites a leg a concurrent claim already took.
 				if err := r.ledger.SetWebhookState(ctx, row.ID, "skipped", now); err != nil {
 					return err
 				}
@@ -598,6 +608,8 @@ func (r *Router) lostClaimOutcome(ctx context.Context, id int64) error {
 		return nil
 	case "failed":
 		return errWebhookFailedReplay
+	case "undelivered":
+		return errWebhookUndeliveredReplay
 	default:
 		return fmt.Errorf("%w: the webhook leg is %s, not delivered", errWebhookDelivery, row.WebhookState)
 	}
@@ -609,8 +621,8 @@ func (r *Router) lostClaimOutcome(ctx context.Context, id int64) error {
 const webhookRetryBackoff = 5 * time.Minute
 
 // webhookRetryExpiry caps the retry loop: a row still undelivered a day
-// after its first failure settles failed, so an outage that never clears
-// stays visible instead of retrying forever.
+// after its first failure settles undelivered, so an outage that never
+// clears stays visible instead of retrying forever.
 const webhookRetryExpiry = 24 * time.Hour
 
 // retryableWebhookError reports provable non-delivery: the request never
@@ -619,8 +631,8 @@ const webhookRetryExpiry = 24 * time.Hour
 // sent) and 429/503 answers (explicitly retryable) qualify. Any other
 // failure — an EOF or reset after the request went out, any other endpoint
 // answer — may mean the receiver processed the POST, so the leg settles
-// terminal failed instead. Context errors never qualify: a POST cancelled
-// in flight may have arrived.
+// failed, an unknown outcome, instead. Context errors never qualify: a POST
+// cancelled in flight may have arrived.
 func retryableWebhookError(err error) bool {
 	if err == nil {
 		return false
@@ -700,18 +712,41 @@ var errWebhookDelivery = errors.New("delivering webhook notification")
 // notification as delivered. It wraps errWebhookDelivery.
 var errWebhookRetryDeferred = fmt.Errorf("%w: retry deferred until the backoff passes", errWebhookDelivery)
 
+// errWebhookUncertain reports a webhook leg that settled failed: the request
+// may have reached the endpoint (an EOF or reset after it went out, a
+// cancellation in flight, an answer other than 2xx, 429, or 503), so the
+// outcome is unknown. A new delivery could duplicate it. It wraps
+// errWebhookDelivery.
+var errWebhookUncertain = fmt.Errorf("%w: the endpoint may have received it", errWebhookDelivery)
+
 // errWebhookFailedReplay reports a Route whose event is already stored in a
 // row whose webhook leg settled failed: the notification was never confirmed
-// delivered, so the producer must not read it as delivered. It wraps
-// errWebhookDelivery.
-var errWebhookFailedReplay = fmt.Errorf("%w: the webhook leg already failed", errWebhookDelivery)
+// delivered, so the producer must not read it as delivered, and its outcome
+// stays unknown. It wraps errWebhookUncertain.
+var errWebhookFailedReplay = fmt.Errorf("%w: the webhook leg already failed", errWebhookUncertain)
+
+// errWebhookUndeliveredReplay reports a Route whose event is stored in a row
+// whose retry window expired without delivery. Ledgers that open a fresh
+// generation for that replay never return it; it keeps the outcome a
+// delivery failure for the ones that do not. It wraps errWebhookDelivery.
+var errWebhookUndeliveredReplay = fmt.Errorf("%w: the webhook leg was not delivered", errWebhookDelivery)
 
 // DeliveryFailed reports whether err is a recorded webhook delivery failure
-// (a failed, deferred, or replayed-failed leg) rather than a ledger write
-// failure the scheduler must see. The ledger already holds the row, so a
-// producer can tell "not delivered" apart from its own failure.
+// (a failed, deferred, undelivered, or replayed leg) rather than a ledger
+// write failure the scheduler must see. The ledger already holds the row, so
+// a producer can tell "not delivered" apart from its own failure.
 func DeliveryFailed(err error) bool {
 	return errors.Is(err, errWebhookDelivery)
+}
+
+// DeliveryUncertain reports whether err is a delivery failure with an
+// unknown outcome: the leg settled failed, and the endpoint may have
+// received the notification. A producer must not retry it, since a retry
+// opens a new delivery that could duplicate it; it surfaces the uncertainty
+// instead. Every other DeliveryFailed error is a provable non-delivery that
+// a replay retries safely.
+func DeliveryUncertain(err error) bool {
+	return errors.Is(err, errWebhookUncertain)
 }
 
 // webhookSettleTimeout bounds each detached ledger write that records a
@@ -765,7 +800,7 @@ func (r *Router) sendWebhookLeg(ctx context.Context, claimedRow Record, now time
 			return serr
 		}
 		r.audit(settle, "notify.webhook_failed", claimedRow, "webhook_failed", webhookCause(sendErr))
-		return fmt.Errorf("%w: %w", errWebhookDelivery, sendErr)
+		return fmt.Errorf("%w: %w", errWebhookUncertain, sendErr)
 	}
 	cause := webhookCause(sendErr)
 	if retryableWebhookError(sendErr) {
@@ -780,13 +815,20 @@ func (r *Router) sendWebhookLeg(ctx context.Context, claimedRow Record, now time
 			r.audit(settle, "notify.webhook_failed", claimedRow, "webhook_failed", cause)
 			return fmt.Errorf("%w: %w", errWebhookDelivery, sendErr)
 		}
-		cause += "; retry window expired"
+		// Every attempt on this row was a provable non-delivery: an
+		// ambiguous one would have settled it failed already. Record the
+		// confirmed outcome, so a replay may open a fresh generation.
+		if serr := r.ledger.SetWebhookState(settle, claimedRow.ID, "undelivered", now); serr != nil {
+			return serr
+		}
+		r.audit(settle, "notify.webhook_failed", claimedRow, "webhook_failed", cause+"; retry window expired")
+		return fmt.Errorf("%w: %w", errWebhookDelivery, sendErr)
 	}
 	if serr := r.ledger.SetWebhookState(settle, claimedRow.ID, "failed", now); serr != nil {
 		return serr
 	}
 	r.audit(settle, "notify.webhook_failed", claimedRow, "webhook_failed", cause)
-	return fmt.Errorf("%w: %w", errWebhookDelivery, sendErr)
+	return fmt.Errorf("%w: %w", errWebhookUncertain, sendErr)
 }
 
 func (r *Router) audit(ctx context.Context, kind string, row Record, reason string, cause ...string) {
