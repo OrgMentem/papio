@@ -5640,6 +5640,11 @@ function validatePayload(
             `page_bulk_status_result.items.local_id ${JSON.stringify(localID)} is duplicated`,
           );
         seenItemIDs.add(localID);
+        if (typeof item["ownership_complete"] !== "boolean") {
+          fail(
+            "page_bulk_status_result.items.ownership_complete must be a boolean",
+          );
+        }
         const status = str(item, "status", "page_bulk_status_result.items", 30);
         if (
           ![

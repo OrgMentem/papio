@@ -2521,6 +2521,27 @@ type PageBulkStatusItem struct {
 	ZotioItemKey      string `json:"zotio_item_key,omitempty"`
 }
 
+// UnmarshalJSON requires every non-omitempty key to be present.
+// OwnershipComplete's zero value is false, so without this an absent
+// ownership_complete decoded as false while the extension parser and the
+// schema both reject the item.
+func (item *PageBulkStatusItem) UnmarshalJSON(data []byte) error {
+	fields, err := browserObjectFields(data, "page_bulk_status_result.items")
+	if err != nil {
+		return err
+	}
+	if err := browserRequireFields(fields, "local_id", "status", "ownership_complete"); err != nil {
+		return err
+	}
+	type plain PageBulkStatusItem
+	var decoded plain
+	if err := strictDecode(data, &decoded); err != nil {
+		return err
+	}
+	*item = PageBulkStatusItem(decoded)
+	return nil
+}
+
 // PageBulkStatusResultPayload is the correlated response to a status
 // request. Truncated is required and explicit, never silent (ADR-0019
 // Decision 3's raw-candidate cap applies one layer up, in the content
