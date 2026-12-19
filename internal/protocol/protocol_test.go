@@ -1976,7 +1976,7 @@ func TestProviderOutcomeHostSchemaAndValidatorAgree(t *testing.T) {
 // could diverge on. validateResolverOriginHint now validates the port
 // explicitly, so Go must never be laxer than this pattern for any of them.
 func TestOriginHintSchemaAndValidatorAgree(t *testing.T) {
-	schemaPattern := regexp.MustCompile(`^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?$`)
+	schemaPattern := regexp.MustCompile(`^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.?(:[0-9]{1,5})?$`)
 	for _, hint := range []string{
 		"https://resolver.example.edu",
 		"https://resolver.example.edu:8443",

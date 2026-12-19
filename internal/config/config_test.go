@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"papio/internal/protocol"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -1684,5 +1685,22 @@ func TestValidateOnReadyShellRefusesPercentPapioOnWindows(t *testing.T) {
 		if (err != nil) != tc.wantErr {
 			t.Errorf("%q on %s: err = %v, wantErr %v", tc.cmd, tc.goos, err, tc.wantErr)
 		}
+	}
+}
+
+// A fully qualified resolver host (trailing dot) is a valid deployment; the
+// advertised origin keeps the dot, as the browser's location.origin does.
+func TestOpenURLBaseTrailingDotHostAccepted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	data := []byte("access_mode = \"conservative\"\n[browser]\nopenurl_base_url = \"https://library.example./openurl\"\n")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got, err := protocol.ResolverOrigin(cfg.Browser.OpenURLBase); err != nil || got != "https://library.example." {
+		t.Fatalf("ResolverOrigin = %q, %v; want https://library.example.", got, err)
 	}
 }

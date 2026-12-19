@@ -77,7 +77,7 @@ var (
 	// session_evidence.origin_hint's pattern in
 	// protocol/browser-v1.schema.json — see validateResolverOriginHint for
 	// why label count is deliberately unconstrained.
-	originHostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+	originHostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.?$`)
 	// originPortRE is the resolver-origin port grammar used ONLY by
 	// validateResolverOriginHint, mirroring the schema pattern's trailing
 	// `(:[0-9]{1,5})?` group: 1-5 decimal digits, never empty. net/url
@@ -5196,7 +5196,10 @@ func validResolverOrigin(s string) bool {
 			return false
 		}
 	}
-	last := host[strings.LastIndexByte(host, '.')+1:]
+	// A fully qualified host keeps its trailing dot (WHATWG preserves it in
+	// the origin); the number rule applies to the label before it.
+	dns := strings.TrimSuffix(host, ".")
+	last := dns[strings.LastIndexByte(dns, '.')+1:]
 	if strings.Trim(last, "0123456789") == "" || strings.HasPrefix(last, "0x") && strings.Trim(last[2:], "0123456789abcdef") == "" {
 		addr, err := netip.ParseAddr(host)
 		return err == nil && addr.Is4() && addr.String() == host

@@ -1907,7 +1907,7 @@ const HOST_RE = /^[a-z0-9.-]{3,253}$/;
 // protocol/browser-v1.schema.json — label count is deliberately
 // unconstrained; see the validation block below for why.
 const ORIGIN_HOST_RE =
-  /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+  /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.?$/;
 const ERROR_CODE_RE = /^[a-z0-9_]{2,50}$/;
 const FILENAME_RE = /^[^/\\]{1,255}$/u;
 export function isBareLowercaseHTTPSOrigin(value: string): boolean {
@@ -1919,7 +1919,7 @@ export function isBareLowercaseHTTPSOrigin(value: string): boolean {
     return false;
   const rest = value.slice("https://".length);
   const match =
-    /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*)((?::[0-9]{1,5})?)$/.exec(
+    /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.?)((?::[0-9]{1,5})?)$/.exec(
       rest,
     );
   return (
