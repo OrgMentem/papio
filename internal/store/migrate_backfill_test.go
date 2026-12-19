@@ -481,12 +481,12 @@ func TestSchema65BackfillKeepsLegacyPropagationSchedule(t *testing.T) {
 	})
 }
 
-// Schema 66 settles expired webhook legs that earlier routers stored from
-// their audit trail: a leg whose every audited attempt failed before the
-// request was sent, ending in an expiry, is undelivered, so a replay may
-// resend it under a fresh key. A leg with any answered or ambiguous attempt
-// in its history is failed, an unknown outcome, whatever the earlier router
-// stored. Deferred legs carry the same answered mark into their expiry.
+// Schema 66 cannot tell which attempts earlier routers had answered: their
+// audits can be missing and do not name a generation, so they prove nothing.
+// Every leg that ever failed is marked answered, so a deferred leg settles
+// failed when its window expires, and every expired leg, failed or
+// undelivered, is failed, an unknown outcome. No leg becomes undelivered,
+// even one whose audits name only connection failures.
 func TestSchema66SettlesLegacyExpiredWebhookLegs(t *testing.T) {
 	t.Parallel()
 	row := func(id int, state, firstFailed string) string {
@@ -510,14 +510,16 @@ func TestSchema66SettlesLegacyExpiredWebhookLegs(t *testing.T) {
 		row(5, "pending", failed), audit(5, "endpoint answered HTTP 429"),
 		row(6, "failed", "NULL"), audit(6, "transport error"),
 		row(7, "failed", failed),
+		row(8, "attempted", "NULL"),
 	}, "\n"))
 	assertRows(t, db, `SELECT id, webhook_state, webhook_answered FROM notification_intents ORDER BY id`, [][]string{
-		{"1", "undelivered", "0"},
+		{"1", "failed", "1"},
 		{"2", "failed", "1"},
 		{"3", "failed", "1"},
-		{"4", "pending", "0"},
+		{"4", "pending", "1"},
 		{"5", "pending", "1"},
 		{"6", "failed", "0"},
 		{"7", "failed", "1"},
+		{"8", "attempted", "0"},
 	})
 }
