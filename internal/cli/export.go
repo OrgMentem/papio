@@ -54,6 +54,16 @@ func newExportCommand(opt *options) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "export",
 		Short: "Export normalized citation records (CSL-JSON, RIS, BibTeX)",
+		// Flag errors are refused before any subcommand contacts the daemon.
+		PersistentPreRunE: func(*cobra.Command, []string) error {
+			if _, err := resolveExportFormat(format, output); err != nil {
+				return err
+			}
+			if opt.jsonOutput && output == "" {
+				return usagef("--json requires -o/--output: stdout carries the operation result, not citation bytes")
+			}
+			return nil
+		},
 	}
 	command.PersistentFlags().StringVar(&format, "format", "", "citation format: csl-json, ris, or bibtex (default csl-json, inferred from -o's extension)")
 	command.PersistentFlags().StringVarP(&output, "output", "o", "", "write citations to this file instead of stdout (required with --json)")
@@ -68,9 +78,6 @@ func newExportCommand(opt *options) *cobra.Command {
 		resolved, err := resolveExportFormat(format, output)
 		if err != nil {
 			return err
-		}
-		if opt.jsonOutput && output == "" {
-			return usagef("--json requires -o/--output: stdout carries the operation result, not citation bytes")
 		}
 		payload, err := cite.Render(resolved, records)
 		if err != nil {

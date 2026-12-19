@@ -441,3 +441,17 @@ func TestExportCampaignUnknownOrInvalidIDErrors(t *testing.T) {
 		t.Fatalf("bad id = %v, want an invalid-id error", err)
 	}
 }
+
+// A flag error is refused before the daemon is contacted, so a mistyped
+// invocation never reads (or fails to reach) the job ledger first.
+func TestExportJobJSONWithoutOutputRefusedBeforeDaemon(t *testing.T) {
+	var out, errOut bytes.Buffer
+	root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, _ any, _ any) error {
+		t.Fatalf("daemon called with %q before the usage error", method)
+		return nil
+	})
+	root.SetArgs([]string{"--json", "export", "job", "job-1"})
+	if err := root.ExecuteContext(context.Background()); err == nil || !strings.Contains(err.Error(), "requires -o") {
+		t.Fatalf("export job --json without -o = %v, want the -o requirement", err)
+	}
+}

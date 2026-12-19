@@ -165,6 +165,14 @@ type initOptions struct {
 }
 
 func runInit(cmd *cobra.Command, opt *options, deps initDependencies, input initOptions) error {
+	// Flag errors are usage errors: refuse them before any progress line, so
+	// --json callers get the invalid_argument object on a clean stdout.
+	if input.attachmentSet && input.attachmentMode != "stored" && input.attachmentMode != "linked-file" {
+		return usagef("--attachment-mode must be stored or linked-file")
+	}
+	if input.institutionURLSet && input.openurlBaseSet {
+		return usagef("--institution-url and --openurl-base cannot be used together")
+	}
 	path := opt.configPath
 	if path == "" {
 		path = filepath.Join(config.Dir(), "config.toml")
@@ -522,13 +530,6 @@ func deliveryBlockerText(b delivery.Blocker) string {
 }
 
 func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exists bool, input *initOptions) error {
-	if input.attachmentSet && input.attachmentMode != "stored" && input.attachmentMode != "linked-file" {
-		return usagef("--attachment-mode must be stored or linked-file")
-	}
-	if input.institutionURLSet && input.openurlBaseSet {
-		return usagef("--institution-url and --openurl-base cannot be used together")
-	}
-
 	reader := bufio.NewReader(cmd.InOrStdin())
 	sections := newInitSections(out, input.skipBrowser)
 	if !input.nonInteractive {

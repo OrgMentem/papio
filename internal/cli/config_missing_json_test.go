@@ -27,3 +27,19 @@ func TestRunMissingExplicitConfigIsInvalidArgumentUnderJSON(t *testing.T) {
 		t.Fatalf("message = %q, want it to name the path and how to create it", message)
 	}
 }
+
+// A bad init flag is a usage error reported as the --json error object,
+// with no progress line written to stdout first.
+func TestInitBadAttachmentModeIsInvalidArgumentUnderJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	var out, errOut bytes.Buffer
+	if code := Run(context.Background(), []string{"--json", "--config", path, "init", "--non-interactive", "--attachment-mode", "bogus"}, &out, &errOut); code != 2 {
+		t.Fatalf("exit = %d, want 2 (stdout %q, stderr %q)", code, out.String(), errOut.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty", out.String())
+	}
+	if got := decodeJSONError(t, errOut.String()); got["code"] != "invalid_argument" {
+		t.Fatalf("error = %v, want code invalid_argument", got)
+	}
+}
