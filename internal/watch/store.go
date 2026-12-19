@@ -409,8 +409,11 @@ func (s *Store) KnownDigestEntries(ctx context.Context, watchID int64, entries [
 // for each work, or "" when it queued none, regardless of arXiv version or the
 // identifier set a later discovery backend supplies. Receipts retain their
 // exact request IDs; identity matching uses the durable submitted/verified
-// identifiers of their jobs, including pre-existing receipts. When several
-// receipts match, the earliest wins.
+// identifiers of their jobs, including pre-existing receipts. A job matches
+// when it shares an identifier with the work and no identifier kind both
+// know disagrees: two works with different DOIs are different works even if
+// a backend gave them one OpenAlex ID. When several receipts match, the
+// earliest wins.
 func (s *Store) SubmittedJobs(ctx context.Context, watchID int64, requests []protocol.WorkRequest) ([]string, error) {
 	if s == nil || s.S == nil {
 		return nil, errors.New("watch store is not configured")
@@ -432,17 +435,27 @@ func (s *Store) SubmittedJobs(ctx context.Context, watchID int64, requests []pro
 	}
 	defer func() { _ = rows.Close() }()
 	receipts := make(map[string]string)
-	identities := make(map[string]string)
+	// jobs keeps receipt order; each job's identifiers are grouped by kind.
+	var jobs []submittedJobIdentity
+	jobIndex := make(map[string]int)
 	for rows.Next() {
 		var requestID, jobID, kind, value string
 		if err := rows.Scan(&requestID, &jobID, &kind, &value); err != nil {
 			return nil, err
 		}
 		receipts[requestID] = jobID
+		index, seen := jobIndex[jobID]
+		if !seen {
+			index = len(jobs)
+			jobIndex[jobID] = index
+			jobs = append(jobs, submittedJobIdentity{jobID: jobID, keys: map[string]map[string]struct{}{}})
+		}
 		if key := submissionIdentityKey(kind, value); key != "" {
-			if _, seen := identities[key]; !seen {
-				identities[key] = jobID
+			kindKey, _, _ := strings.Cut(key, ":")
+			if jobs[index].keys[kindKey] == nil {
+				jobs[index].keys[kindKey] = map[string]struct{}{}
 			}
+			jobs[index].keys[kindKey][key] = struct{}{}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -454,14 +467,41 @@ func (s *Store) SubmittedJobs(ctx context.Context, watchID int64, requests []pro
 		if submitted[i] != "" {
 			continue
 		}
-		for _, key := range submissionIdentityKeys(request.Identifiers) {
-			if jobID, found := identities[key]; found {
-				submitted[i] = jobID
+		keys := submissionIdentityKeys(request.Identifiers)
+		for _, job := range jobs {
+			if job.matches(keys) {
+				submitted[i] = job.jobID
 				break
 			}
 		}
 	}
 	return submitted, nil
+}
+
+// submittedJobIdentity is one queued job's durable identifiers, grouped by
+// kind ("doi", "arxiv", "openalex") as normalized identity keys.
+type submittedJobIdentity struct {
+	jobID string
+	keys  map[string]map[string]struct{}
+}
+
+// matches reports whether the job is the work named by keys: they share an
+// identifier, and every kind both know agrees. A job may know several values
+// of a kind (submitted and verified); the work's value must be one of them.
+func (j submittedJobIdentity) matches(keys []string) bool {
+	shared := false
+	for _, key := range keys {
+		kind, _, _ := strings.Cut(key, ":")
+		known := j.keys[kind]
+		if len(known) == 0 {
+			continue
+		}
+		if _, ok := known[key]; !ok {
+			return false
+		}
+		shared = true
+	}
+	return shared
 }
 
 func submissionIdentityKey(kind, value string) string {

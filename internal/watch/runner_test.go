@@ -579,6 +579,41 @@ func TestAcquireDigestRetryAfterEntryRefreshKeepsOneJob(t *testing.T) {
 	}
 }
 
+// Two works with different DOIs that a backend gave one OpenAlex ID are two
+// works: acquiring the second must queue it, not reuse the first one's job.
+func TestAcquireDigestSharedOpenAlexWithConflictingDOIQueuesBoth(t *testing.T) {
+	ctx := context.Background()
+	watches := testStore(t)
+	created := createWatch(t, watches, CreateInput{
+		Kind: KindDiscovery, Mode: ModeAlert, Query: "digest", Collection: "Reading", CadenceHours: 24, PerRunCap: 2,
+	})
+	now := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
+	cfg := config.Default()
+	cfg.AccessMode = "conservative"
+	runner := &Runner{
+		Store:     watches,
+		Lookup:    &fakeLookup{result: &zotio.LookupWorksResult{Works: []zotio.WorkOwnership{{Status: zotio.OwnershipNotOwned}}}},
+		Submitter: &app.Service{Config: cfg, Jobs: &job.Store{S: watches.S}},
+		DataDir:   t.TempDir(),
+		Now:       func() time.Time { return now },
+	}
+	for i, doi := range []string{"10.1000/shared-openalex-a", "10.1000/shared-openalex-b"} {
+		if _, err := watches.RecordDigest(ctx, created.ID, now, []DigestEntry{{
+			WorkKey: doi, Title: fmt.Sprintf("Shared OpenAlex %d", i), DOI: doi,
+			Identifiers: &protocol.Identifiers{DOI: doi, OpenAlex: "W4100000002"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if queued, err := runner.AcquireDigest(ctx, created.ID, nil); err != nil || queued != 1 {
+			t.Fatalf("AcquireDigest(%s) = %d, %v; want 1, nil", doi, queued, err)
+		}
+	}
+	var jobs int
+	if err := watches.S.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&jobs); err != nil || jobs != 2 {
+		t.Fatalf("job count = %d, %v; want one job per DOI", jobs, err)
+	}
+}
+
 func TestAcquireDigestManifestWriteFailureDoesNotLoseAlreadyCreatedJobs(t *testing.T) {
 	ctx := context.Background()
 	watches := testStore(t)

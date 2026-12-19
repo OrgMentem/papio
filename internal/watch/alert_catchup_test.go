@@ -5,7 +5,7 @@ package watch
 import (
 	"context"
 	"errors"
-	"net/http"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -492,21 +492,18 @@ func TestRunnerAlertWebhookOutageDoesNotDisableWatch(t *testing.T) {
 	}
 }
 
-// statusWebhook answers every POST with status (0 accepts it) and records
+// resultWebhook answers every POST with err (nil accepts it) and records
 // each delivery key.
-type statusWebhook struct {
-	status int
-	keys   []string
+type resultWebhook struct {
+	err  error
+	keys []string
 }
 
-func (w *statusWebhook) Send(context.Context, string) {}
+func (w *resultWebhook) Send(context.Context, string) {}
 
-func (w *statusWebhook) SendEventResult(_ context.Context, event notify.Event) error {
+func (w *resultWebhook) SendEventResult(_ context.Context, event notify.Event) error {
 	w.keys = append(w.keys, event.DeliveryKey)
-	if w.status != 0 {
-		return &notify.WebhookStatusError{StatusCode: w.status, Status: http.StatusText(w.status)}
-	}
-	return nil
+	return w.err
 }
 
 func alertWebhookRunner(t *testing.T, query string, webhook notify.Sender, now func() time.Time) (*Runner, *Store, *notify.Router, int64) {
@@ -539,7 +536,7 @@ func TestRunnerAlertUncertainWebhookReportedOnceNotReplayed(t *testing.T) {
 	ctx := context.Background()
 	clock := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
 	now := func() time.Time { return clock }
-	webhook := &statusWebhook{status: http.StatusInternalServerError}
+	webhook := &resultWebhook{err: &notify.WebhookStatusError{StatusCode: 500, Status: "500 Internal Server Error"}}
 	runner, watches, _, watchID := alertWebhookRunner(t, "uncertain alert", webhook, now)
 
 	_, err := runner.Run(ctx, watchID)
@@ -558,7 +555,7 @@ func TestRunnerAlertUncertainWebhookReportedOnceNotReplayed(t *testing.T) {
 		t.Fatalf("unalerted entries = %+v, %v; want the receipt recorded", unalerted, err)
 	}
 
-	webhook.status = 0
+	webhook.err = nil
 	clock = clock.Add(time.Hour)
 	if _, err := runner.Run(ctx, watchID); err != nil {
 		t.Fatalf("next run: %v", err)
@@ -575,7 +572,7 @@ func TestRunnerAlertConfirmedUndeliveredRetriedUnderFreshKey(t *testing.T) {
 	ctx := context.Background()
 	clock := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
 	now := func() time.Time { return clock }
-	webhook := &statusWebhook{status: http.StatusServiceUnavailable}
+	webhook := &resultWebhook{err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}
 	runner, watches, router, watchID := alertWebhookRunner(t, "expired alert", webhook, now)
 
 	_, err := runner.Run(ctx, watchID)
@@ -588,7 +585,7 @@ func TestRunnerAlertConfirmedUndeliveredRetriedUnderFreshKey(t *testing.T) {
 		t.Fatalf("expiry drain = %v; want a confirmed non-delivery", err)
 	}
 
-	webhook.status = 0
+	webhook.err = nil
 	clock = clock.Add(time.Hour)
 	if _, err := runner.Run(ctx, watchID); err != nil {
 		t.Fatalf("run after the outage: %v", err)
