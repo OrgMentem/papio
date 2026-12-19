@@ -405,39 +405,44 @@ func (s *Store) KnownDigestEntries(ctx context.Context, watchID int64, entries [
 	return known, nil
 }
 
-// SubmittedWorks reports which works this watch already queued, regardless of
-// arXiv version or the identifier set a later discovery backend supplies.
-// Receipts retain their exact request IDs; identity matching uses the durable
-// submitted/verified identifiers of their jobs, including pre-existing receipts.
-func (s *Store) SubmittedWorks(ctx context.Context, watchID int64, requests []protocol.WorkRequest) ([]bool, error) {
+// SubmittedJobs reports, aligned by index, the job this watch already queued
+// for each work, or "" when it queued none, regardless of arXiv version or the
+// identifier set a later discovery backend supplies. Receipts retain their
+// exact request IDs; identity matching uses the durable submitted/verified
+// identifiers of their jobs, including pre-existing receipts. When several
+// receipts match, the earliest wins.
+func (s *Store) SubmittedJobs(ctx context.Context, watchID int64, requests []protocol.WorkRequest) ([]string, error) {
 	if s == nil || s.S == nil {
 		return nil, errors.New("watch store is not configured")
 	}
-	submitted := make([]bool, len(requests))
+	submitted := make([]string, len(requests))
 	if len(requests) == 0 {
 		return submitted, nil
 	}
 	rows, err := s.S.DB().QueryContext(ctx, `
-		SELECT r.request_id, COALESCE(i.kind, ''), COALESCE(i.value, '')
+		SELECT r.request_id, r.job_id, COALESCE(i.kind, ''), COALESCE(i.value, '')
 		FROM submission_receipts r
 		JOIN jobs j ON j.id = r.job_id
 		LEFT JOIN identifiers i ON i.work_request_id = j.work_request_id
 			AND i.provenance IN ('submitted', 'verified')
-		WHERE r.request_id GLOB ?`, fmt.Sprintf("watch-%d-*", watchID))
+		WHERE r.request_id GLOB ?
+		ORDER BY r.created_at, r.request_id`, fmt.Sprintf("watch-%d-*", watchID))
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	receipts := make(map[string]struct{})
-	identities := make(map[string]struct{})
+	receipts := make(map[string]string)
+	identities := make(map[string]string)
 	for rows.Next() {
-		var requestID, kind, value string
-		if err := rows.Scan(&requestID, &kind, &value); err != nil {
+		var requestID, jobID, kind, value string
+		if err := rows.Scan(&requestID, &jobID, &kind, &value); err != nil {
 			return nil, err
 		}
-		receipts[requestID] = struct{}{}
+		receipts[requestID] = jobID
 		if key := submissionIdentityKey(kind, value); key != "" {
-			identities[key] = struct{}{}
+			if _, seen := identities[key]; !seen {
+				identities[key] = jobID
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -445,10 +450,13 @@ func (s *Store) SubmittedWorks(ctx context.Context, watchID int64, requests []pr
 	}
 	prefix := fmt.Sprintf("watch-%d", watchID)
 	for i, request := range requests {
-		_, submitted[i] = receipts[batch.RequestID(prefix, request)]
+		submitted[i] = receipts[batch.RequestID(prefix, request)]
+		if submitted[i] != "" {
+			continue
+		}
 		for _, key := range submissionIdentityKeys(request.Identifiers) {
-			if _, found := identities[key]; found {
-				submitted[i] = true
+			if jobID, found := identities[key]; found {
+				submitted[i] = jobID
 				break
 			}
 		}

@@ -74,7 +74,8 @@ type HoldingsLookup interface {
 type Submitter interface {
 	// SubmitOnceWithAutoImport keeps one job per request ID across terminal
 	// states, so a recurring watch never re-acquires a work it already
-	// queued, and a retried digest acquisition never acquires a work twice.
+	// queued. A retried digest acquisition also checks the watch's receipts
+	// first, because a refreshed digest entry derives a new request ID.
 	SubmitOnceWithAutoImport(context.Context, protocol.WorkRequest, *bool) (string, error)
 }
 
@@ -283,12 +284,28 @@ func (r *Runner) submitDigestEntriesLocked(ctx context.Context, watchID int64, e
 		manifest.Works[i].RequestID = requestID
 		manifest.Works[i].Work.RequestID = requestID
 	}
+	// A work this watch already queued keeps its job, live or terminal. The
+	// once-only submit below cannot guarantee that alone: its request ID and
+	// fingerprint derive from the entry, and RecordDigest can refresh the
+	// entry (an OpenAlex ID joins a DOI entry, a title changes) between a job
+	// creation whose consume failed and the retry. The watch's receipts,
+	// matched by request ID or by the job's durable identifiers, survive
+	// that refresh, as they do for scheduled watches.
+	submitted, err := r.Store.SubmittedJobs(ctx, watchID, eligibleWorks)
+	if err != nil {
+		return 0, err
+	}
+	for i, jobID := range submitted {
+		if jobID != "" {
+			manifest.Works[i].JobID = jobID
+		}
+	}
 	// Carry forward JobIDs a prior attempt made durable for this manifest, so
 	// a retry reports them without asking again. The manifest is keyed by the
 	// UTC day and the eligible set, so it is not what prevents a duplicate: a
 	// retry on another day or with other keys finds no manifest, and a failed
-	// post-submit write leaves none with the JobID. The once-only submit below
-	// is the guard, keyed by the stable request ID across terminal states.
+	// post-submit write leaves none with the JobID. The receipts above and the
+	// once-only submit below are the guard.
 	if existing, loadErr := batch.Load(r.DataDir, manifest.ID); loadErr == nil {
 		existingByRequest := make(map[string]string, len(existing.Works))
 		for _, w := range existing.Works {
@@ -297,7 +314,7 @@ func (r *Runner) submitDigestEntriesLocked(ctx context.Context, watchID int64, e
 			}
 		}
 		for i := range manifest.Works {
-			if jobID, ok := existingByRequest[manifest.Works[i].RequestID]; ok {
+			if jobID, ok := existingByRequest[manifest.Works[i].RequestID]; ok && manifest.Works[i].JobID == "" {
 				manifest.Works[i].JobID = jobID
 			}
 		}
@@ -323,7 +340,7 @@ func (r *Runner) submitDigestEntriesLocked(ctx context.Context, watchID int64, e
 		}
 		// Once-only, as scheduled watches submit: a digest entry left pending
 		// after its job was created must not become a second job once the
-		// first is terminal.
+		// first is terminal, even if no receipt matched above.
 		jobID, submitErr := r.Submitter.SubmitOnceWithAutoImport(ctx, manifest.Works[i].Work, &autoImport)
 		if submitErr != nil {
 			manifest.Works[i].Status = "submission_failed"
@@ -866,13 +883,13 @@ func (r *Runner) newWork(ctx context.Context, watch Watch, works []discovery.Dis
 		for i, request := range fresh {
 			works[i] = request.Work
 		}
-		submitted, err := r.Store.SubmittedWorks(ctx, watch.ID, works)
+		submitted, err := r.Store.SubmittedJobs(ctx, watch.ID, works)
 		if err != nil {
 			return nil, nil, err
 		}
 		kept := fresh[:0]
 		for i, request := range fresh {
-			if !submitted[i] {
+			if submitted[i] == "" {
 				kept = append(kept, request)
 			}
 		}

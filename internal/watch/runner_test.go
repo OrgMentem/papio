@@ -525,6 +525,60 @@ func TestAcquireDigestRetryAfterTerminalJobKeepsOneJob(t *testing.T) {
 	}
 }
 
+// A digest entry refreshed between a job creation whose consume failed and
+// the retry (an OpenAlex ID joins the DOI entry, the title changes) derives a
+// new request ID and once-only fingerprint. The retry must still find the
+// watch's first job instead of creating a second one.
+func TestAcquireDigestRetryAfterEntryRefreshKeepsOneJob(t *testing.T) {
+	ctx := context.Background()
+	watches := testStore(t)
+	created := createWatch(t, watches, CreateInput{
+		Kind: KindDiscovery, Mode: ModeAlert, Query: "digest", Collection: "Reading", CadenceHours: 24, PerRunCap: 1,
+	})
+	now := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
+	const workKey = "10.1000/refreshed-digest"
+	if _, err := watches.RecordDigest(ctx, created.ID, now, []DigestEntry{{
+		WorkKey: workKey, Title: "Refreshed digest", DOI: workKey,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.AccessMode = "conservative"
+	runner := &Runner{
+		Store:     watches,
+		Lookup:    &fakeLookup{result: &zotio.LookupWorksResult{Works: []zotio.WorkOwnership{{Status: zotio.OwnershipNotOwned}}}},
+		Submitter: &app.Service{Config: cfg, Jobs: &job.Store{S: watches.S}},
+		DataDir:   t.TempDir(),
+		Now:       func() time.Time { return now },
+	}
+	if queued, err := runner.AcquireDigest(ctx, created.ID, nil); err != nil || queued != 1 {
+		t.Fatalf("first AcquireDigest() = %d, %v; want 1, nil", queued, err)
+	}
+	if _, err := watches.S.DB().ExecContext(ctx, `UPDATE watch_digest_entries SET consumed = 0 WHERE watch_id = ?`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := watches.S.DB().ExecContext(ctx, `UPDATE jobs SET state = 'failed'`); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(24 * time.Hour)
+	if _, err := watches.RecordDigest(ctx, created.ID, now, []DigestEntry{{
+		WorkKey: workKey, Title: "Refreshed digest, corrected title", DOI: workKey,
+		Identifiers: &protocol.Identifiers{DOI: workKey, OpenAlex: "W4100000001"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := runner.AcquireDigest(ctx, created.ID, nil); err != nil || queued != 1 {
+		t.Fatalf("retried AcquireDigest() = %d, %v; want 1, nil", queued, err)
+	}
+	var jobs int
+	if err := watches.S.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&jobs); err != nil || jobs != 1 {
+		t.Fatalf("job count = %d, %v; want the one job the first acquisition created", jobs, err)
+	}
+	if pending, err := watches.Digest(ctx, created.ID, 0); err != nil || len(pending) != 0 {
+		t.Fatalf("pending digest = %+v, %v; want the entry consumed by the retry", pending, err)
+	}
+}
+
 func TestAcquireDigestManifestWriteFailureDoesNotLoseAlreadyCreatedJobs(t *testing.T) {
 	ctx := context.Background()
 	watches := testStore(t)
