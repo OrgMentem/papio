@@ -125,10 +125,6 @@ func (s *Service) SetRecordSubmissionCommitHookForTest(h func() error) {
 	s.beforeRecordSubmissionCommit = func(*sql.Tx) error { return h() }
 }
 
-// SetBeforeOrphanCASForTest installs a hook invoked in OrphanIfLive after
-// the GetByJobID snapshot but before the CAS UPDATE. Only tests set this.
-var _ = func() error { return nil }
-
 // Test-only fault injection seams for per-injection-point atomicity tests.
 var (
 	beforeUpdateStateTxForTest func() error
@@ -140,6 +136,8 @@ func SetBeforeRecordPollTxForTest(h func() error)  { beforeRecordPollTxForTest =
 
 func (s *Service) DB() *sql.DB { return s.store.DB() }
 
+// SetBeforeOrphanCASForTest installs a hook invoked in OrphanIfLive after
+// the GetByJobID snapshot but before the CAS UPDATE. Only tests set this.
 func (s *Service) SetBeforeOrphanCASForTest(h func() error) {
 	s.beforeOrphanCAS = h
 }
