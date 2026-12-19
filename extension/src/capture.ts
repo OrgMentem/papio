@@ -367,8 +367,12 @@ function scrubSelectorTokens(text: string): string {
 }
 
 /** URL path segments are checked independently. A slash is routing syntax, not
- * evidence that adjacent semantic path words form one opaque credential. */
-const URL_TOKEN_RE = /[A-Za-z0-9+_-]{24,}/g;
+ * evidence that adjacent semantic path words form one opaque credential.
+ * DOM URLs are already percent-encoded, so `%` and `=` (base64 padding) and
+ * `~` belong to the token alphabet: without them a grant whose `+`, `/` or `=`
+ * were escaped breaks into runs under 24 characters and survives. Keep this
+ * alphabet identical to pathTokenRE in internal/redact/redact.go. */
+const URL_TOKEN_RE = /[A-Za-z0-9+_=%~-]{24,}/g;
 
 function scrubURLValue(value: string): string {
   const bare = stripUserinfo(value);

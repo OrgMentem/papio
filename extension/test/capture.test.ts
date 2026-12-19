@@ -67,6 +67,19 @@ test("semantic URL paths survive while opaque path segments and queries are mask
   expect(residualLeak(out)).toBeNull();
 });
 
+test("a percent-escaped grant in a URL path is masked as one token", () => {
+  // Every run between the %XX escapes is shorter than 24 characters, so a
+  // token alphabet without % and = let this grant through. Go's redact.URL
+  // masks it with the same alphabet.
+  const grant = "Zk3q8Wp2Xr7Lm%2BTn4Vb9Hs1%2FJd6Qc0Ye5%3D%3D";
+  const link = `<a href="https://cdn.example/grant/${grant}/x.pdf">PDF</a>`;
+  const out = sanitizeFixture(link, META);
+  expect(out).toContain(`href="https://cdn.example/grant/TOKEN/x.pdf"`);
+  expect(out).not.toContain("Zk3q8Wp2Xr7Lm");
+  expect(residualLeak(out)).toBeNull();
+  expect(residualLeak(link)).not.toBeNull();
+});
+
 test("provider URL metas remain queryless selector evidence while token metas are dropped", () => {
   const out = sanitizeFixture(
     `<meta name="citation_pdf_url" content="https://hal.science/hal-04206682/document?token=${TOKEN}">` +

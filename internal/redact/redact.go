@@ -38,11 +38,13 @@ func URL(raw string) string {
 }
 
 // pathTokenRE matches a token-shaped run inside one path segment: 24 or more
-// contiguous URL-safe, base64, or percent-encoded characters. It mirrors the
-// extension's URL_TOKEN_RE (extension/src/capture.ts) with the padding and
-// escape bytes a Go-escaped path can carry. Long enough to catch signed
-// grants, session ids, JWT segments, and API keys; short enough identifiers
-// (PMC ids, arXiv ids, Elsevier PIIs, DOI suffixes split at dots) survive.
+// contiguous URL-safe, base64, or percent-encoded characters. Its alphabet
+// must stay identical to the extension's URL_TOKEN_RE
+// (extension/src/capture.ts): both scrub percent-encoded paths, so both need
+// the escape and padding bytes to see an escaped grant as one run. Long
+// enough to catch signed grants, session ids, JWT segments, and API keys;
+// short enough identifiers (PMC ids, arXiv ids, Elsevier PIIs, DOI suffixes
+// split at dots) survive.
 var pathTokenRE = regexp.MustCompile(`[A-Za-z0-9+_=%~-]{24,}`)
 
 // semanticWordRE is one ordinary word of a hyphenated or camel-cased slug.
