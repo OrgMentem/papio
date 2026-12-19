@@ -567,8 +567,9 @@ func newJobsCommand(opt *options) *cobra.Command {
 			"random token, so a mistyped id names no job and the daemon refuses it. Run\n" +
 			"`papio jobs get <job-id>` first to see the work and state it would stop. A\n" +
 			"cancelled job cannot be retried; acquire the work again to restart it. After\n" +
-			"the cancel, papio reads the job back and exits nonzero if it was already\n" +
-			"terminal, so nothing was cancelled.",
+			"the cancel, papio reads the job back. It exits nonzero if the job was already in\n" +
+			"another terminal state, so nothing was cancelled. An already-cancelled job is a\n" +
+			"successful no-op: papio exits zero.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var result map[string]any

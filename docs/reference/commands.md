@@ -1203,8 +1203,9 @@ Cancel a nonterminal job. It acts at once and takes no --confirm: a job id is a
 random token, so a mistyped id names no job and the daemon refuses it. Run
 `papio jobs get <job-id>` first to see the work and state it would stop. A
 cancelled job cannot be retried; acquire the work again to restart it. After
-the cancel, papio reads the job back and exits nonzero if it was already
-terminal, so nothing was cancelled.
+the cancel, papio reads the job back. It exits nonzero if the job was already in
+another terminal state, so nothing was cancelled. An already-cancelled job is a
+successful no-op: papio exits zero.
 
 ```
 papio jobs cancel <job-id>
@@ -1515,7 +1516,7 @@ papio native-host status [flags]
 
 Remove native-messaging host manifests and the host executable
 
-Remove the native-messaging manifests of every known browser (Chrome, Edge, Vivaldi, Brave, Opera, Chromium, Firefox) and the shared host executable. With --manifest-dir or --firefox-manifest-dir, act only on the named directories (Chrome manifest, Firefox manifest) and keep the host executable unless --remove-host is given. It asks for no confirmation: --dry-run lists what it would remove, and `papio native-host install` restores every registration.
+Remove the native-messaging manifests of every known browser (Chrome, Edge, Vivaldi, Brave, Opera, Chromium, Firefox) and the shared host executable. With --manifest-dir or --firefox-manifest-dir, act only on the named directories (Chrome manifest, Firefox manifest) and keep the host executable unless --remove-host is given. It asks for no confirmation. --dry-run lists the files it would remove; on Windows the run also removes each browser's HKCU registry key, which the dry run does not list. `papio native-host install` restores the registrations; after an uninstall with --manifest-dir or --firefox-manifest-dir, reinstall with the same directory flags.
 
 ```
 papio native-host uninstall [flags]
