@@ -1765,17 +1765,14 @@ func (js *Store) ClaimNext(ctx context.Context, owner string, lease time.Duratio
 	if id == "" {
 		return nil, nil
 	}
-	// Recompute after any stall so the decisive update judges expiry as of
-	// now and the new lease is born valid.
-	now = store.Now()
-	expires := store.FormatTime(time.Now().Add(lease))
-	res, err := db.ExecContext(ctx,
-		`UPDATE jobs SET lease_owner = ?, lease_expires_at = ? WHERE id = ? AND (lease_owner IS NULL OR lease_expires_at < ?)`,
-		owner, expires, id, now)
+	if claimNextBeforeUpdateForTest != nil {
+		claimNextBeforeUpdateForTest(id)
+	}
+	n, err := js.leaseRunnable(ctx, id, owner, lease)
 	if err != nil {
 		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		return nil, nil // lost the race; caller loops
 	}
 	row, err := js.claimedRow(ctx, id, owner)
@@ -1814,7 +1811,7 @@ func (js *Store) unholdJobIfHolder(jobID, holder string) {
 }
 
 // Claim leases one specific runnable job using the same durable lease
-// predicates as ClaimNext. Maintenance callers use this when a secondary
+// predicate as ClaimNext. Maintenance callers use this when a secondary
 // durable table points at a job and must not accidentally claim another job.
 // A job this process holds for a live worker is never re-handed to another
 // owner; a hold left behind by a completed attempt (its transition cleared
@@ -1835,21 +1832,11 @@ func (js *Store) Claim(ctx context.Context, jobID, owner string, lease time.Dura
 			return nil, nil // held by a live local worker; never steal it
 		}
 	}
-	// Recompute after any stall so the decisive update judges expiry as of
-	// now and the new lease is born valid.
-	now := store.Now()
-	expires := store.FormatTime(time.Now().Add(lease))
-	res, err := db.ExecContext(ctx, `
-		UPDATE jobs SET lease_owner = ?, lease_expires_at = ?
-		WHERE id = ? AND (
-			(state = 'queued' AND (lease_owner IS NULL OR lease_expires_at < ?))
-		 OR (state = 'retry_wait' AND retry_at <= ? AND (lease_owner IS NULL OR lease_expires_at < ?))
-		 OR (state IN ('resolving','fetching','validating') AND (lease_owner IS NULL OR lease_expires_at < ?))
-		)`, owner, expires, jobID, now, now, now, now)
+	n, err := js.leaseRunnable(ctx, jobID, owner, lease)
 	if err != nil {
 		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		return nil, nil
 	}
 	row, err := js.claimedRow(ctx, jobID, owner)
@@ -1861,6 +1848,33 @@ func (js *Store) Claim(ctx context.Context, jobID, owner string, lease time.Dura
 	}
 	js.held[jobID] = owner
 	return row, nil
+}
+
+// claimNextBeforeUpdateForTest runs between ClaimNext's candidate select and
+// its decisive lease update, with heldMu held, so a test can commit a
+// concurrent transition in that window.
+var claimNextBeforeUpdateForTest func(jobID string)
+
+// leaseRunnable is the decisive lease write shared by ClaimNext and Claim. It
+// re-judges the whole runnable predicate, not only lease expiry: a transition
+// that commits after the caller chose the row clears the lease, and the row
+// may then be parked, terminal or waiting on a retry_at in the future. The
+// timestamps are taken here, after any stall, so expiry and retry_at are
+// judged as of now and the new lease is born valid.
+func (js *Store) leaseRunnable(ctx context.Context, jobID, owner string, lease time.Duration) (int64, error) {
+	now := store.Now()
+	expires := store.FormatTime(time.Now().Add(lease))
+	res, err := js.S.DB().ExecContext(ctx, `
+		UPDATE jobs SET lease_owner = ?, lease_expires_at = ?
+		WHERE id = ? AND (
+			(state = 'queued' AND (lease_owner IS NULL OR lease_expires_at < ?))
+		 OR (state = 'retry_wait' AND retry_at <= ? AND (lease_owner IS NULL OR lease_expires_at < ?))
+		 OR (state IN ('resolving','fetching','validating') AND (lease_owner IS NULL OR lease_expires_at < ?))
+		)`, owner, expires, jobID, now, now, now, now)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // claimedRow reads a job this owner has just leased. A failed read releases

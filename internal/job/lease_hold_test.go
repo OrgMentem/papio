@@ -4,6 +4,7 @@ package job
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -43,6 +44,49 @@ func TestClaimNextSkipsLocallyHeldJobAfterWallClockJump(t *testing.T) {
 	}
 	if other, err := js.ClaimNext(ctx, "worker-b", time.Minute); err != nil || other == nil || other.ID != id {
 		t.Fatalf("ClaimNext after release = %#v, %v; want the job for worker-b", other, err)
+	}
+}
+
+// TestClaimNextRejudgesStateAtTheDecisiveUpdate pins papio-578c58beda13ddac:
+// a transition that commits between ClaimNext's candidate select and its
+// lease update clears the lease, so the update must re-judge the state and
+// retry_at too. Otherwise a job just backed off to a future retry_at, or just
+// parked, is leased and dispatched at once.
+func TestClaimNextRejudgesStateAtTheDecisiveUpdate(t *testing.T) {
+	future := store.FormatTime(time.Now().Add(time.Hour))
+	for _, tc := range []struct {
+		name   string
+		update string
+		args   []any
+	}{
+		{"retry_wait not yet due", `UPDATE jobs SET state = 'retry_wait', retry_at = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?`, []any{future}},
+		{"awaiting_human", `UPDATE jobs SET state = 'awaiting_human', lease_owner = NULL, lease_expires_at = NULL WHERE id = ?`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			js := testStore(t)
+			ctx := context.Background()
+			id, err := js.CreateRequest(ctx, "wr_claim_toctou_01", testWork(), "", "", testPolicy(), nil, PrincipalUnknown)
+			if err != nil {
+				t.Fatalf("CreateRequest: %v", err)
+			}
+			claimNextBeforeUpdateForTest = func(jobID string) {
+				if _, err := js.S.DB().ExecContext(ctx, tc.update, append(tc.args, jobID)...); err != nil {
+					t.Errorf("concurrent transition: %v", err)
+				}
+			}
+			t.Cleanup(func() { claimNextBeforeUpdateForTest = nil })
+			row, err := js.ClaimNext(ctx, "worker-a", time.Minute)
+			if err != nil || row != nil {
+				t.Fatalf("ClaimNext = %#v, %v; want nil (row no longer runnable)", row, err)
+			}
+			var owner sql.NullString
+			if err := js.S.DB().QueryRowContext(ctx, `SELECT lease_owner FROM jobs WHERE id = ?`, id).Scan(&owner); err != nil {
+				t.Fatalf("read lease: %v", err)
+			}
+			if owner.Valid {
+				t.Fatalf("lease_owner = %q; want no lease on a row that left the runnable set", owner.String)
+			}
+		})
 	}
 }
 
