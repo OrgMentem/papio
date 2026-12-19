@@ -1779,8 +1779,8 @@ func (js *Store) ClaimNext(ctx context.Context, owner string, lease time.Duratio
 		return nil, nil // lost the race; caller loops
 	}
 	row, err := js.claimedRow(ctx, id, owner)
-	if err != nil {
-		return nil, err
+	if err != nil || row == nil {
+		return nil, err // a lease that moved on is no claim and leaves no hold
 	}
 	if js.held == nil {
 		js.held = make(map[string]string)
@@ -1843,8 +1843,8 @@ func (js *Store) Claim(ctx context.Context, jobID, owner string, lease time.Dura
 		return nil, nil
 	}
 	row, err := js.claimedRow(ctx, jobID, owner)
-	if err != nil {
-		return nil, err
+	if err != nil || row == nil {
+		return nil, err // a lease that moved on is no claim and leaves no hold
 	}
 	if js.held == nil {
 		js.held = make(map[string]string)
