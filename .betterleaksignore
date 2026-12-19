@@ -1,15 +1,24 @@
-# Accepted findings for `betterleaks git .` (see .github/workflows/ci.yml `secrets`).
-# betterleaks 1.8.0 split generic credential detection into `generic-password`
-# and `generic-credential-uri`, which match three placeholder values in test
-# fixtures. Each fixture exists to prove papio redacts credentials, so the
-# literal placeholder is the point of the test and must stay in history.
-# Do not quote those placeholders here — this file is scanned too.
+# Accepted findings for `betterleaks git . --ignore-file .betterleaksignore`
+# (see .github/workflows/ci.yml `secrets`). betterleaks 2 matches each entry
+# against the SHA-256 of the matched value, in every commit and path, so one
+# line covers a value wherever it recurs. Regenerate an entry with
+# `printf '%s' "$VALUE" | betterleaks fingerprint`; never hash a redacted value.
+# Do not quote the values here — this file is scanned too.
 #
-# Institutional-gate detail redaction test.
-9ef3b4fce70c7523f7a66311842d8a330248759e:internal/job/institutional_gates_test.go:generic-password:249
-# Popup URL redaction test.
-197924d76b97a2c846470bba1b3c84f812376ca0:extension/test/popup.test.ts:generic-credential-uri:2202
-# Protocol fixture: a route carrying credentials must be rejected.
-21e58b29620504396eafea21373eb5c6b6daa34e:testdata/protocol/invalid/acquisition-bundle-v2-route-with-credentials.json:generic-credential-uri:17
-# Ledger finding id in a test comment, not a key.
-757378ed6e86fa8b1489afc1a26cfc977fb29e09:internal/browser/bridge_test.go:generic-api-key:483
+# Credential placeholders in tests that prove papio redacts credentials:
+# the institutional-gate detail test (generic-password), the popup URL
+# redaction test and the protocol fixture whose route carries credentials
+# (generic-credential-uri).
+2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
+5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8
+56965e2a1a995c74da500088947af11dfa27951cc350d0b97d0633075969c31b
+# Ledger finding id in a bridge_test.go comment, not a key.
+2f53047f1675dcd7dba120fd672067fdcddf7256ce579dc938eeea137b1a2cef
+# Captured provider pages under extension/fixtures: the ACM event_group_key
+# analytics meta tag, the SAGE per-response CSP script nonce, and ProQuest
+# checkbox element ids. Each is public page markup, not a credential.
+3e92a8b79838aecfd9aabb365ed2e24c754da0f5ffd572b4f19c6882f19857e9
+8982ca420c9367c855f77eecfc5a2e9ccf9ded03fd11124fe2d16a7f2b590460
+088b27c55b4638621cb37322c1c85558950cd916847e7cbcefe972dbda4bffaa
+44d12a8aa2ca074db2fd62ab20cfecf12b78b82d039388378b0532f53c035eb8
+8be00931141b6e12418f5318cf18ffdd792afbe0ae959b9e7f00a7999deb085e
