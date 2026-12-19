@@ -18232,3 +18232,18 @@ func TestNativeViewerOutcomeRequiresNegotiation(t *testing.T) {
 		})
 	}
 }
+
+// Two profiles naming one resolver with a zero-padded and a plain port are
+// one library: they share one authentication entry, keyed on the canonical
+// origin the browser reports.
+func TestAuthenticationEntryIdentityCanonicalPort(t *testing.T) {
+	cfg := &config.Config{Browser: config.Browser{Resolvers: map[string]config.Institution{
+		"padded": {OpenURLBase: "https://library.example.edu:08443/openurl"},
+		"plain":  {OpenURLBase: "https://library.example.edu:8443/openurl"},
+	}}}
+	padded := authenticationEntryIdentity(cfg, "padded", cfg.Browser.Resolvers["padded"])
+	plain := authenticationEntryIdentity(cfg, "plain", cfg.Browser.Resolvers["plain"])
+	if padded != "https://library.example.edu:8443" || plain != padded {
+		t.Fatalf("identities = %q, %q; want both https://library.example.edu:8443", padded, plain)
+	}
+}

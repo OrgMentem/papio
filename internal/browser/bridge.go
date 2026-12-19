@@ -1710,7 +1710,11 @@ func authenticationEntryIdentity(cfg *config.Config, name string, inst config.In
 	if inst.ShibbolethEntityID != "" {
 		return inst.ShibbolethEntityID
 	}
-	origins := cfg.ResolverProfilesForOrigin(resolverOrigin(inst.OpenURLBase))
+	origin, err := protocol.ResolverOrigin(inst.OpenURLBase)
+	if err != nil {
+		origin = ""
+	}
+	origins := cfg.ResolverProfilesForOrigin(origin)
 	declared := ""
 	for _, peer := range origins {
 		peerInst, ok := cfg.InstitutionFor(peer)
@@ -1728,27 +1732,10 @@ func authenticationEntryIdentity(cfg *config.Config, name string, inst config.In
 	if declared != "" {
 		return declared
 	}
-	if origin := resolverOrigin(inst.OpenURLBase); origin != "" {
+	if origin != "" {
 		return origin
 	}
 	return name
-}
-
-// resolverOrigin reduces a configured OpenURL base to its bare https origin,
-// the form ResolverProfilesForOrigin accepts.
-func resolverOrigin(base string) string {
-	if base == "" {
-		return ""
-	}
-	u, err := url.Parse(base)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-		return ""
-	}
-	origin := "https://" + strings.ToLower(u.Hostname())
-	if port := u.Port(); port != "" && port != "443" {
-		origin += ":" + port
-	}
-	return origin
 }
 
 // profileAuthorityDigest is the keyed digest of everything that fixes one
