@@ -32,7 +32,7 @@ column lists anything else sent.
 
 | Service | Data sent besides the lookup | Used for | Default |
 | --- | --- | --- | --- |
-| The configured agent backend: `api.typesafe.ai`, the `[agent] base_url` endpoint, or the local `[agent] command` | your key for that backend (none for a command); for each decision, the work's DOI and title, the page's host, path and title, up to 120 lines of visible page text, control labels and states with link host and path, and the attempt's action history. Never query strings, fragments, cookies, password or card fields, or PDF bytes. A typed value (institution name, DOI or title) is sent only where the page shows it back as text | Optional agent acquisition decisions | Off — requires explicit `papio config agent set` enrollment or `PAPIO_TYPESAFE_API_KEY` in the daemon environment |
+| The configured agent backend: `api.typesafe.ai`, the `[agent] base_url` endpoint, or the local `[agent] command` | your key for that backend (none for a command); for each decision, the work's DOI and title, the page's host, path and title, up to 120 lines of visible page text, control labels and states with link host and path, and the attempt's action history (a v1-protocol request carries only the DOI, title, and control labels, roles and states). Never query strings, fragments, cookies, password or card fields, or PDF bytes. A typed value (institution name, DOI or title) is sent only where the page shows it back as text | Optional agent acquisition decisions | Off — requires explicit `papio config agent set` enrollment or `PAPIO_TYPESAFE_API_KEY` in the daemon environment |
 | `api.unpaywall.org` | your `email` (required by their terms) | Resolving a DOI | **On** |
 | `api.crossref.org` | your `email`, if set | Adding metadata to a title-only request; checking a DOI's registered version relations when other candidates are exhausted | **On** |
 | `api.labs.crossref.org` | your `email`, if configured | Daily retraction checks for papers *papio* acquired (and your wider library when `retraction.scope = "library"`) | **On** |
@@ -179,6 +179,10 @@ backend (TypeSafe, the OpenAI-compatible endpoint at `base_url`, or the local
 - up to 120 controls: their labels, roles and states, the option labels of a
   list, and a link's host and path;
 - up to 12 history lines that describe the attempt's earlier actions.
+
+An extension that falls back to the older v1 agent protocol sends less: the
+work's DOI and title and its controls' labels, roles and enabled states, with
+no page host, path or title, no page text, and no history.
 
 The observation never contains query strings, URL fragments, cookies or
 browser storage, password or card fields, content inside a challenge frame, or
