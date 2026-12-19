@@ -458,9 +458,11 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 		return nil, WithErrorInfo(fmt.Errorf("Zotio apply reservation for plan %s is in progress: %w", plan.ID, job.ErrConflict))
 	}
 	out, commandErr := s.CLI.RunJSON(ctx, plan.ApplyArgs...)
+	var envelope *mutationEnvelope
 	if commandErr != nil {
 		applyErr := fmt.Errorf("applying Zotio mutation: %w", commandErr)
-		if message, ok := mutationFailure(out); ok {
+		message, known := mutationFailure(out)
+		if known {
 			applyErr = fmt.Errorf("applying Zotio mutation: %s", message)
 		}
 		if errors.Is(commandErr, context.DeadlineExceeded) || errors.Is(commandErr, context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
@@ -469,26 +471,38 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 		if evidence := committedCreateEvidence(out); plan.Route == "manifest_create" && evidence != nil {
 			return nil, s.recordCommittedCreate(ctx, idempotencyKey, plan, out, evidence, applyErr)
 		}
-		if len(out) == 0 && !isDefiniteFailure(commandErr) {
-			// No result came back and zotio did not stop of its own accord (a
-			// signal, an output cap, unreadable output): Zotero may already
-			// hold the mutation. Dropping the plan would let the next pass
-			// create the item again.
-			return nil, s.recordAmbiguousApply(ctx, idempotencyKey, plan, out, applyErr)
-		}
-		failure := s.recordFailedApplyAndInvalidatePlan(ctx, idempotencyKey, plan, out, applyErr)
-		if plan.CollectionKey != "" && desktopTargetMissing(out) {
-			// zotio refused before saving anything, and the plan is gone, so
-			// the next plan can safely leave the collection to the follow-up.
-			if err := s.deferCollectionFiling(ctx, plan); err != nil {
-				log.Printf("papio: deferring Zotio collection filing for job %s: %v", plan.JobID, err)
+		if !known {
+			decoded, decodeErr := decodeApply(out)
+			switch {
+			case decodeErr == nil:
+				// zotio reported every operation done and then exited with an
+				// error: the envelope, not the exit status, says what Zotero
+				// holds. Recording a failure would drop the plan and let the
+				// next pass write the mutation again.
+				log.Printf("papio: Zotio apply for job %s reported success but exited with an error: %v", plan.JobID, commandErr)
+				envelope = decoded
+			case !isDefiniteFailure(commandErr):
+				// No apply outcome came back and zotio did not stop of its own
+				// accord (a signal, an output cap, unreadable output, or stray
+				// JSON before a kill): Zotero may already hold the mutation.
+				// Dropping the plan would let the next pass create the item
+				// again.
+				return nil, s.recordAmbiguousApply(ctx, idempotencyKey, plan, out, applyErr)
 			}
-			return nil, fmt.Errorf("%w: %w", errFilingTargetMissing, failure)
 		}
-		return nil, failure
-	}
-	envelope, err := decodeApply(out)
-	if err != nil {
+		if envelope == nil {
+			failure := s.recordFailedApplyAndInvalidatePlan(ctx, idempotencyKey, plan, out, applyErr)
+			if plan.CollectionKey != "" && desktopTargetMissing(out) {
+				// zotio refused before saving anything, and the plan is gone, so
+				// the next plan can safely leave the collection to the follow-up.
+				if err := s.deferCollectionFiling(ctx, plan); err != nil {
+					log.Printf("papio: deferring Zotio collection filing for job %s: %v", plan.JobID, err)
+				}
+				return nil, fmt.Errorf("%w: %w", errFilingTargetMissing, failure)
+			}
+			return nil, failure
+		}
+	} else if envelope, err = decodeApply(out); err != nil {
 		applyErr := fmt.Errorf("decoding Zotio apply result: %w", err)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
 			return nil, s.recordAmbiguousApply(ctx, idempotencyKey, plan, out, applyErr)

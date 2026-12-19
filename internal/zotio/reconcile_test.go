@@ -395,6 +395,62 @@ func TestDefiniteApplyFailureWithoutResultStillInvalidatesPlan(t *testing.T) {
 	}
 }
 
+// A signal-killed zotio that printed some other JSON first reported no apply
+// outcome; that output must not read as a definite failure that drops the plan.
+func TestStrayJSONBeforeKillKeepsApplyAmbiguous(t *testing.T) {
+	cli := &planCLI{manifest: reconcileManifest, preview: reconcilePreview, apply: reconcileCreated}
+	cli.applyFn = func(context.Context) (json.RawMessage, error) {
+		return json.RawMessage(`{"event":"progress","done":1}`), errors.New("zotio import: signal: killed")
+	}
+	service, jobID := readyPlanService(t, "", cli)
+	plans, err := service.PlanJobs(context.Background(), []string{jobID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := plans[0]
+	if _, err := service.Apply(context.Background(), plan.ID, plan.ConfirmationSHA256); err == nil {
+		t.Fatal("killed apply returned no error")
+	}
+	if status := recordedStatus(t, service, plan); status != "ambiguous" {
+		t.Fatalf("killed apply status = %q, want ambiguous", status)
+	}
+	if _, err := os.Stat(filepath.Join(service.DataDir, "zotio", "plans", plan.ID+".json")); err != nil {
+		t.Fatalf("killed apply dropped its plan: %v", err)
+	}
+	if _, _, _, err := service.PlanAndApply(context.Background(), jobID); !isUnconfirmed(err) {
+		t.Fatalf("second PlanAndApply err = %v, want unconfirmed", err)
+	}
+	if cli.applyCalls != 1 {
+		t.Fatalf("second PlanAndApply created again: applyCalls = %d, want 1", cli.applyCalls)
+	}
+}
+
+// zotio printed a complete success envelope and then exited non-zero. The
+// envelope says the attachment is in Zotero, so the apply is recorded and the
+// job imported rather than failed and retried.
+func TestSuccessEnvelopeWithNonZeroExitRecordsApplied(t *testing.T) {
+	cli := &planCLI{preview: reconcilePreview, apply: reconcileAttached}
+	cli.applyFn = func(context.Context) (json.RawMessage, error) {
+		return json.RawMessage(reconcileAttached), &definiteFailure{errors.New("zotio import apply: exit status 1")}
+	}
+	service, jobID := readyPlanService(t, "AB12CD34", cli)
+	plans, err := service.PlanJobs(context.Background(), []string{jobID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := plans[0]
+	result, err := service.Apply(context.Background(), plan.ID, plan.ConfirmationSHA256)
+	if err != nil || result.Status != "applied" {
+		t.Fatalf("apply = %+v, %v; want the applied result", result, err)
+	}
+	if status := recordedStatus(t, service, plan); status != "applied" {
+		t.Fatalf("recorded status = %q, want applied", status)
+	}
+	if state := jobState(t, service, jobID); state != job.StateImported {
+		t.Fatalf("job state = %q, want imported", state)
+	}
+}
+
 // zotio finished and printed its envelope, then the daemon began shutting
 // down. The import is already in Zotero, so the record and the job's
 // transition must still land.
