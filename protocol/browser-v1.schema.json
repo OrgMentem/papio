@@ -2528,7 +2528,8 @@
                 "items": {
                   "type": "string",
                   "maxLength": 300,
-                  "pattern": "^https://[a-z0-9.-]{3,253}(:[0-9]{1,5})?$"
+                  "pattern": "^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[1-9][0-9]{0,4})?$",
+                  "description": "A canonical bare https origin: the WHATWG URL serializer must return it unchanged, because the extension refuses the whole hello_ack otherwise. The host grammar matches session_evidence.origin_hint; the port has no leading zero. The executable parsers also refuse port 443, ports above 65535, and a numeric last label that is not a canonical dotted-decimal IPv4 address."
                 }
               },
               "browser_holder_generation": {

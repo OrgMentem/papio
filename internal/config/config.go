@@ -18,7 +18,6 @@ import (
 	"runtime"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -27,6 +26,7 @@ import (
 	"papio/internal/acquisitionagent"
 	"papio/internal/bibparse"
 	"papio/internal/credential"
+	"papio/internal/protocol"
 	"papio/internal/routes"
 
 	toml "github.com/pelletier/go-toml/v2"
@@ -1482,6 +1482,9 @@ func (c *Config) validate() error {
 		if err := validateOpenURLBase(c.Browser.OpenURLBase); err != nil {
 			return fmt.Errorf("browser.openurl_base_url %w", err)
 		}
+		if _, err := protocol.ResolverOrigin(c.Browser.OpenURLBase); err != nil {
+			return fmt.Errorf("browser.openurl_base_url %w", err)
+		}
 	}
 	if c.Browser.ShibbolethEntityID != "" {
 		if err := validateOpenURLBase(c.Browser.ShibbolethEntityID); err != nil {
@@ -1529,6 +1532,9 @@ func (c *Config) validate() error {
 			return fmt.Errorf("browser.resolvers.%s name must be lowercase alphanumeric", name)
 		}
 		if err := validateOpenURLBase(inst.OpenURLBase); err != nil {
+			return fmt.Errorf("browser.resolvers.%s.openurl_base_url %w", name, err)
+		}
+		if _, err := protocol.ResolverOrigin(inst.OpenURLBase); err != nil {
 			return fmt.Errorf("browser.resolvers.%s.openurl_base_url %w", name, err)
 		}
 		if inst.ShibbolethEntityID != "" {
@@ -2383,21 +2389,12 @@ func (c *Config) resolverOriginList() []string {
 		if base == "" {
 			return
 		}
-		u, err := url.Parse(base)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
+		// Validate refuses a base without a canonical origin; a Config built
+		// without Validate skips it rather than emit a hello_ack entry the
+		// extension would refuse.
+		origin, err := protocol.ResolverOrigin(base)
+		if err != nil {
 			return
-		}
-		host := strings.ToLower(u.Hostname())
-		if host == "" {
-			return
-		}
-		origin := "https://" + host
-		if port := u.Port(); port != "" && port != "443" {
-			n, convErr := strconv.Atoi(port)
-			if convErr != nil || n < 1 || n > 65535 {
-				return
-			}
-			origin += ":" + port
 		}
 		if _, dup := seen[origin]; dup {
 			return
@@ -2436,14 +2433,16 @@ func (c *Config) resolverOriginList() []string {
 // two browser.session_evidence events landed the moment a real library
 // sign-in completed, and nothing was recorded or released.
 func (c *Config) ResolverProfilesForOrigin(origin string) []string {
-	u, err := url.Parse(strings.TrimSpace(origin))
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+	origin = strings.TrimSpace(origin)
+	u, err := url.Parse(origin)
+	if err != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return nil
 	}
-	originHost := strings.ToLower(u.Hostname())
-	originPort := u.Port()
-	if originPort == "" {
-		originPort = "443"
+	// Both sides go through the hello_ack canonical form, so a configured
+	// zero-padded or explicit-443 port matches the origin the browser reports.
+	want, err := protocol.ResolverOrigin(origin)
+	if err != nil {
+		return nil
 	}
 	var matches []string
 	seen := make(map[string]struct{})
@@ -2452,15 +2451,7 @@ func (c *Config) ResolverProfilesForOrigin(origin string) []string {
 		if !ok || inst.OpenURLBase == "" {
 			continue
 		}
-		base, parseErr := url.Parse(inst.OpenURLBase)
-		if parseErr != nil || base.Scheme != "https" || base.Hostname() == "" {
-			continue
-		}
-		basePort := base.Port()
-		if basePort == "" {
-			basePort = "443"
-		}
-		if !strings.EqualFold(base.Hostname(), originHost) || basePort != originPort {
+		if got, err := protocol.ResolverOrigin(inst.OpenURLBase); err != nil || got != want {
 			continue
 		}
 		canonical := resolverProfileName(name)

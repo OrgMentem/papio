@@ -48,6 +48,8 @@ var schemaRuntimeOnly = map[string]string{
 	"browser-triage-snapshot-counts-pending-mismatch-v3.json":    "counts must agree with the item array they summarise; a cross-field arithmetic invariant",
 	"browser-claim-observation-ack-applied-bad-lease-until.json": "lease_until is validated as a real RFC 3339 instant; JSON Schema format is annotation-only by default",
 	"browser-adapter-control-response-unsorted.json":             "suspension lists must be sorted so the digest is canonical; JSON Schema has no ordering vocabulary",
+	"browser-hello-ack-resolver-origin-default-port.json":        "the WHATWG serializer drops the https default port 443; excluding one port value needs a lookahead RE2 patterns lack",
+	"browser-hello-ack-resolver-origin-numeric-host.json":        "WHATWG reparses a host ending in a number as IPv4; matching that rewrite would duplicate the IPv4 grammar in the pattern",
 }
 
 func repoPath(t *testing.T, parts ...string) string {

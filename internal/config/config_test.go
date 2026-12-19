@@ -537,6 +537,20 @@ openurl_base_url = "https://onesearch.library.example-college.edu/discovery/open
 	}
 }
 
+// The browser reports a resolver origin in WHATWG canonical form, so a
+// configured zero-padded port must still match it.
+func TestResolverProfilesForOriginCanonicalPort(t *testing.T) {
+	cfg := Config{Browser: Browser{Resolvers: map[string]Institution{
+		"campus": {OpenURLBase: "https://library.example.edu:08443/openurl"},
+	}}}
+	if got := cfg.ResolverProfilesForOrigin("https://library.example.edu:8443"); !slices.Equal(got, []string{"campus"}) {
+		t.Fatalf("origin profiles = %v, want [campus]", got)
+	}
+	if got := cfg.ResolverProfilesForOrigin("https://library.example.edu"); len(got) != 0 {
+		t.Fatalf("default-port origin profiles = %v, want none", got)
+	}
+}
+
 // The operator's own institution is routinely configured twice: once at the
 // top level as the default, once named so a job can request it explicitly.
 // Both entries carry one openurl_base_url, so this origin serves two profiles.
@@ -595,6 +609,11 @@ func TestBrowserResolverProfilesRejectInvalidNameAndURL(t *testing.T) {
 		{name: "uppercase name", profile: "INSTITUTE", base: "https://onesearch.library.example-institute.edu/discovery/openurl?vid=61INS_INST:INS"},
 		{name: "http URL", profile: "institute", base: "http://onesearch.library.example-institute.edu/discovery/openurl?vid=61INS_INST:INS"},
 		{name: "relative URL", profile: "institute", base: "/discovery/openurl"},
+		// hello_ack.resolver_origins must carry this origin, and the extension
+		// refuses the whole ack for any host its URL parser rewrites.
+		{name: "IPv6 literal", profile: "institute", base: "https://[2001:db8::1]/openurl"},
+		{name: "port out of range", profile: "institute", base: "https://library.example.edu:99999/openurl"},
+		{name: "non-canonical IPv4 host", profile: "institute", base: "https://010.0.0.1/openurl"},
 		// "default" is the implicit top-level institution (reserved by InstitutionFor),
 		// not a valid [browser.resolvers.*] map key. A profile under this name can
 		// never be reached and causes ResolverNames() to duplicate "default".
@@ -757,6 +776,12 @@ func TestResolverOrigins(t *testing.T) {
 				"badport": {OpenURLBase: "https://bad.example.edu:99999/openurl"},
 			},
 			want: []string{"https://library.example.edu:8443", "https://mixedcase.example.edu"}},
+		{name: "rewrites zero-padded ports and skips IPv6", openURL: "https://library.example.edu:08443/openurl",
+			resolvers: map[string]Institution{
+				"padded443": {OpenURLBase: "https://other.example.edu:0443/openurl"},
+				"ipv6":      {OpenURLBase: "https://[::1]/openurl"},
+			},
+			want: []string{"https://library.example.edu:8443", "https://other.example.edu"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := Config{Browser: Browser{OpenURLBase: test.openURL, Resolvers: test.resolvers}}

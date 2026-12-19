@@ -13,9 +13,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -5138,7 +5140,7 @@ func (p *HelloAckPayload) validate() error {
 	}
 	for _, origin := range p.ResolverOrigins {
 		if !validResolverOrigin(origin) {
-			return fmt.Errorf("hello_ack.resolver_origins entries must be bounded https origins")
+			return fmt.Errorf("hello_ack.resolver_origins entry %q must be a canonical bare https origin", origin)
 		}
 	}
 	// The generation is holder-only and bounded. extension/src/protocol.ts and
@@ -5161,15 +5163,74 @@ func (p *HelloAckPayload) validate() error {
 	return enumOK("hello_ack.role", p.Role, "holder", "pending")
 }
 
-// validResolverOrigin reports whether s is a bounded https origin
-// (scheme://host[:port]) with no path, query, or fragment. The extension
-// re-validates with URL() before requesting a host permission for it.
+// validResolverOrigin reports whether s is a hello_ack.resolver_origins
+// entry: a bare https origin (validateBareLowercaseOrigin's grammar) that the
+// WHATWG URL parser serializes back to exactly s. The extension refuses the
+// whole hello_ack unless `${u.protocol}//${u.host}` of new URL(s) equals s,
+// and a refused hello_ack disconnects the port, so the respawned host sends
+// the same ack again and the bridge never becomes ready. The daemon's own
+// outbound self-validation therefore has to refuse every shape that
+// round-trip rewrites, not just the shapes the schema rejects:
+//   - a port with a leading zero or the https default 443, both of which
+//     the serializer drops or rewrites, and a port above 65535, which it
+//     refuses;
+//   - a host whose last label is a number (all digits, or 0x hex), which
+//     WHATWG reparses as an IPv4 address, so only a canonical dotted-decimal
+//     address survives.
+//
+// Bracketed IPv6 literals are rejected by the shared host grammar, for the
+// reason validateBareLowercaseOrigin records.
 func validResolverOrigin(s string) bool {
-	if browserTextLen(s) > 300 || !strings.HasPrefix(s, "https://") {
+	if browserTextLen(s) > 300 || validateBareLowercaseOrigin("hello_ack.resolver_origins", s) != nil {
 		return false
 	}
-	host := s[len("https://"):]
-	return host != "" && !strings.ContainsAny(host, "/?#")
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if port := strings.TrimPrefix(u.Host, host); port != "" {
+		// validateBareLowercaseOrigin bounds port to ":" plus 1-5 digits.
+		n, err := strconv.Atoi(port[1:])
+		if err != nil || port[1] == '0' || n > 65535 || n == 443 {
+			return false
+		}
+	}
+	last := host[strings.LastIndexByte(host, '.')+1:]
+	if strings.Trim(last, "0123456789") == "" || strings.HasPrefix(last, "0x") && strings.Trim(last[2:], "0123456789abcdef") == "" {
+		addr, err := netip.ParseAddr(host)
+		return err == nil && addr.Is4() && addr.String() == host
+	}
+	return true
+}
+
+// ResolverOrigin derives the hello_ack.resolver_origins entry for an https
+// resolver base URL: "https://" plus the lowercased host, plus the port in
+// canonical decimal form unless it is 443. It returns an error when the base
+// has no origin the extension can hold a host permission for (an IPv6
+// literal, a host outside the DNS-label grammar, a port outside 1-65535), so
+// config validation can refuse that base instead of the daemon emitting a
+// hello_ack the extension rejects. The result always passes
+// validResolverOrigin.
+func ResolverOrigin(base string) (string, error) {
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return "", fmt.Errorf("must be an absolute https URL")
+	}
+	origin := "https://" + strings.ToLower(u.Hostname())
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("port %q must be in 1-65535", port)
+		}
+		if n != 443 {
+			origin += ":" + strconv.Itoa(n)
+		}
+	}
+	if !validResolverOrigin(origin) {
+		return "", fmt.Errorf("host %q must be a DNS name or a dotted-decimal IPv4 address (IPv6 literals are not supported)", u.Hostname())
+	}
+	return origin, nil
 }
 
 func (p *ProviderOutcomePayload) validate() error {
@@ -7725,9 +7786,8 @@ func (p *PageBulkSubmitRequestPayload) validate() error {
 //
 // Origin reuses validateBareLowercaseOrigin — the same validator
 // session_evidence.origin_hint enforces (papio-26fa531528e29798) — rather
-// than a third copy of the rule. This field used to call the laxer
-// validResolverOrigin (still used by hello_ack.resolver_origins, which has
-// no case-sensitive counterpart to disagree with), which never compared
+// than a third copy of the rule. This field used to call an older, laxer
+// validResolverOrigin, which never compared
 // host case: "https://Scholar.Example.EDU" decoded here while
 // extension/src/protocol.ts's round-trip check and
 // protocol/browser-v1.schema.json's lowercase-only pattern both rejected
