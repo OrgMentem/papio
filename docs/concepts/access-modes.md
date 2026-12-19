@@ -42,7 +42,10 @@ journal issue; only OA and API sources process batches, and each batch is capped
     and library login and MFA stay human actions.
 
 - **Login stays human and local.** Authentication happens in the user's ordinary
-  browser. The extension has no `cookies` or `debugger` permission. It holds three
+  browser. The extension has no `debugger` permission. Its `cookies` permission
+  serves one recovery: before retrying a stale sign-in request, it may remove
+  session cookies for that identity-provider page's exact host; it never reads,
+  logs, or sends cookie values (see [privacy](../privacy.md)). It holds three
   required host permissions, granted at install on Chrome:
   `https://*.alma.exlibrisgroup.com/*` and `https://*.primo.exlibrisgroup.com/*`,
   used to classify Ex Libris library-resolver pages, and
