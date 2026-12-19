@@ -271,7 +271,7 @@ func newNativeHostCommand(opt *options) *cobra.Command {
 			return opt.printResult(result, "Removed %d native host artifact(s)%s", len(removed), pathLines(removed))
 		},
 	}
-	uninstall.Long = "Remove the native-messaging manifests of every known browser (Chrome, Edge, Vivaldi, Brave, Opera, Chromium, Firefox) and the shared host executable. With --manifest-dir or --firefox-manifest-dir, act only on the named directories (Chrome manifest, Firefox manifest) and keep the host executable unless --remove-host is given."
+	uninstall.Long = "Remove the native-messaging manifests of every known browser (Chrome, Edge, Vivaldi, Brave, Opera, Chromium, Firefox) and the shared host executable. With --manifest-dir or --firefox-manifest-dir, act only on the named directories (Chrome manifest, Firefox manifest) and keep the host executable unless --remove-host is given. It asks for no confirmation: --dry-run lists what it would remove, and `papio native-host install` restores every registration."
 	uninstall.Flags().StringVar(&manifestDir, "manifest-dir", "", "remove only the Chrome manifest in this directory; other browsers and the host executable stay")
 	uninstall.Flags().StringVar(&firefoxManifestDir, "firefox-manifest-dir", "", "remove only the Firefox manifest in this directory; other browsers and the host executable stay")
 	uninstall.Flags().BoolVar(&removeHost, "remove-host", false, "with a directory override, also remove the shared host executable that every browser uses")

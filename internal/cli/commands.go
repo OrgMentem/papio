@@ -563,7 +563,13 @@ func newJobsCommand(opt *options) *cobra.Command {
 	cancel := &cobra.Command{
 		Use:   "cancel <job-id>",
 		Short: "Cancel a nonterminal job",
-		Args:  cobra.ExactArgs(1),
+		Long: "Cancel a nonterminal job. It acts at once and takes no --confirm: a job id is a\n" +
+			"random token, so a mistyped id names no job and the daemon refuses it. Run\n" +
+			"`papio jobs get <job-id>` first to see the work and state it would stop. A\n" +
+			"cancelled job cannot be retried; acquire the work again to restart it. After\n" +
+			"the cancel, papio reads the job back and exits nonzero if it was already\n" +
+			"terminal, so nothing was cancelled.",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var result map[string]any
 			if err := opt.call(cmd.Context(), "jobs.cancel", map[string]string{"job_id": args[0]}, &result); err != nil {

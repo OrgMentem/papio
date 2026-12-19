@@ -1199,6 +1199,13 @@ papio jobs archive <job-id> [flags]
 
 Cancel a nonterminal job
 
+Cancel a nonterminal job. It acts at once and takes no --confirm: a job id is a
+random token, so a mistyped id names no job and the daemon refuses it. Run
+`papio jobs get <job-id>` first to see the work and state it would stop. A
+cancelled job cannot be retried; acquire the work again to restart it. After
+the cancel, papio reads the job back and exits nonzero if it was already
+terminal, so nothing was cancelled.
+
 ```
 papio jobs cancel <job-id>
 ```
@@ -1508,7 +1515,7 @@ papio native-host status [flags]
 
 Remove native-messaging host manifests and the host executable
 
-Remove the native-messaging manifests of every known browser (Chrome, Edge, Vivaldi, Brave, Opera, Chromium, Firefox) and the shared host executable. With --manifest-dir or --firefox-manifest-dir, act only on the named directories (Chrome manifest, Firefox manifest) and keep the host executable unless --remove-host is given.
+Remove the native-messaging manifests of every known browser (Chrome, Edge, Vivaldi, Brave, Opera, Chromium, Firefox) and the shared host executable. With --manifest-dir or --firefox-manifest-dir, act only on the named directories (Chrome manifest, Firefox manifest) and keep the host executable unless --remove-host is given. It asks for no confirmation: --dry-run lists what it would remove, and `papio native-host install` restores every registration.
 
 ```
 papio native-host uninstall [flags]
