@@ -377,22 +377,77 @@ func (s *Service) deliver(ctx context.Context, id int64) error {
 			return err
 		}
 		key := fmt.Sprintf("publication-notice:%d", n.ID)
-		var routed int
-		// The durable router row closes the crash window before notified_at.
-		if err := s.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_intents WHERE event_kind='publication.available' AND aggregate_key=?`, key).Scan(&routed); err != nil {
+		// The durable router row closes the crash window before notified_at,
+		// but only a settled leg proves delivery: the router stores the row
+		// before its POST, so a row also exists when the POST failed.
+		state, err := s.noticeRouteState(ctx, key)
+		if err != nil {
 			return err
 		}
-		if routed == 0 {
+		if state == noticeUnrouted || state == noticeFailed {
+			happened := first
+			if state == noticeFailed {
+				// A replay of the failed row would only report the failure
+				// again. A later event time opens a fresh router generation
+				// with its own delivery key, the same retry the watch alert
+				// path gets; it also re-queues the desktop leg.
+				happened = s.now()
+			}
 			message := fmt.Sprintf("Published version available: %s (original %s remains unchanged)", n.TargetDOI, n.SourceDOI)
-			if err := s.Notifier.Route(ctx, notify.Intent{EventKind: "publication.available", Category: notify.CategoryIntegrityNotice, AggregateKey: key, Phase: notify.PhaseScan, WindowStart: first, HappenedAt: first, Message: message, Detail: notify.Event{Kind: "publication.available", Message: message, Count: 1, Detail: map[string]any{"notice_id": n.ID, "source_doi": n.SourceDOI, "target_doi": n.TargetDOI, "relation_type": n.RelationType, "provider": n.Provider}}}); err != nil {
+			if err := s.Notifier.Route(ctx, notify.Intent{EventKind: "publication.available", Category: notify.CategoryIntegrityNotice, AggregateKey: key, Phase: notify.PhaseScan, WindowStart: first, HappenedAt: happened, Message: message, Detail: notify.Event{Kind: "publication.available", Message: message, Count: 1, Detail: map[string]any{"notice_id": n.ID, "source_doi": n.SourceDOI, "target_doi": n.TargetDOI, "relation_type": n.RelationType, "provider": n.Provider}}}); err != nil {
 				return err
 			}
+			if state, err = s.noticeRouteState(ctx, key); err != nil {
+				return err
+			}
+			if state == noticeUnrouted {
+				// A sink without the router ledger reports delivery only
+				// through Route's result.
+				state = noticeSettled
+			}
+		}
+		if state != noticeSettled {
+			// The router drain owns a pending or claimed leg. A later run
+			// stamps the notice once the leg settles, or routes it again
+			// if the leg settles failed.
+			continue
 		}
 		if _, err := s.Store.DB().ExecContext(ctx, `UPDATE publication_notices SET notified_at=? WHERE id=?`, store.FormatTime(s.now()), n.ID); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// noticeRouteState classifies the router rows stored for one publication
+// notice by their webhook leg.
+type noticeRouteState int
+
+const (
+	noticeUnrouted noticeRouteState = iota // no router row
+	noticeSettled                          // a leg was attempted, delivered, or skipped
+	noticeInFlight                         // a leg is pending or claimed; the drain owns it
+	noticeFailed                           // every leg settled failed
+)
+
+func (s *Service) noticeRouteState(ctx context.Context, key string) (noticeRouteState, error) {
+	var total, settled, inFlight int
+	if err := s.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*),
+		COALESCE(SUM(webhook_state IN ('attempted','delivered','skipped')),0),
+		COALESCE(SUM(webhook_state IN ('pending','sending')),0)
+		FROM notification_intents WHERE event_kind='publication.available' AND aggregate_key=?`, key).Scan(&total, &settled, &inFlight); err != nil {
+		return noticeUnrouted, err
+	}
+	switch {
+	case settled > 0:
+		return noticeSettled, nil
+	case inFlight > 0:
+		return noticeInFlight, nil
+	case total > 0:
+		return noticeFailed, nil
+	default:
+		return noticeUnrouted, nil
+	}
 }
 
 // Acquire is explicit, target-specific, and never files over the source copy.

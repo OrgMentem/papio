@@ -287,7 +287,9 @@ func TestPublicationNoticeDeliveryRoutesOnceAndSurvivesCrashWindow(t *testing.T)
 	}
 
 	// (c) Crash window: the router row exists but notified_at was never
-	// stamped. Delivery must re-stamp without routing a second notification.
+	// stamped. While the drain still owns the leg the run neither routes
+	// again nor stamps; once the leg settles the run stamps without routing
+	// a second notification.
 	if _, err := db.DB().ExecContext(ctx, `UPDATE publication_notices SET notified_at=NULL WHERE id=?`, noticeID); err != nil {
 		t.Fatal(err)
 	}
@@ -299,11 +301,91 @@ func TestPublicationNoticeDeliveryRoutesOnceAndSurvivesCrashWindow(t *testing.T)
 	if _, err := s.Run(ctx, w.ID); err != nil {
 		t.Fatal(err)
 	}
+	if len(sink.intents) != 1 || notifiedAt(noticeID) != "" {
+		t.Fatalf("in-flight run: %d intents, notified_at %q; want no new route and no stamp", len(sink.intents), notifiedAt(noticeID))
+	}
+	if _, err := db.DB().ExecContext(ctx, `UPDATE notification_intents SET webhook_state='attempted' WHERE aggregate_key=?`, wantKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Run(ctx, w.ID); err != nil {
+		t.Fatal(err)
+	}
 	if len(sink.intents) != 1 {
 		t.Fatalf("crash-window run re-routed: %d intents, want 1", len(sink.intents))
 	}
 	if notifiedAt(noticeID) == "" {
 		t.Fatal("crash-window run did not re-stamp notified_at")
+	}
+}
+
+// flakyWebhook answers the first POST with HTTP 500, which settles the leg
+// failed, and accepts every later POST.
+type flakyWebhook struct{ keys []string }
+
+func (w *flakyWebhook) Send(context.Context, string) {}
+
+func (w *flakyWebhook) SendEventResult(_ context.Context, event notify.Event) error {
+	w.keys = append(w.keys, event.DeliveryKey)
+	if len(w.keys) == 1 {
+		return &notify.WebhookStatusError{StatusCode: 500, Status: "500 Internal Server Error"}
+	}
+	return nil
+}
+
+// A webhook leg that settled failed must not read as delivered: the next run
+// routes the notice again under a fresh delivery key instead of stamping it
+// over the failed router row.
+func TestPublicationNoticeRetriesSettledFailedWebhook(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	id, _, _ := acquiredFixture(t, db, "preprint")
+	clock := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	now := func() time.Time { return clock }
+	webhook := &flakyWebhook{}
+	router := notify.NewRouter(notify.RouterOptions{
+		Ledger:  notify.NewStoreLedger(db),
+		Webhook: webhook,
+		Policy:  notify.Policy{Categories: map[notify.Category]notify.CategoryPolicy{notify.CategoryIntegrityNotice: {Desktop: "off", Webhook: "immediate"}}},
+		Now:     now,
+	})
+	relations := &fixtureRelations{edges: []enrich.PublicationRelation{
+		{SourceDOI: "10.1000/preprint", TargetDOI: "10.1000/published", Type: "is-preprint-of", Provider: "fixture"},
+	}}
+	s := NewService(db, relations, nil, router)
+	s.Now = now
+	w, err := s.Add(ctx, AddInput{JobID: id, CadenceHours: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifiedAt := func() string {
+		var v string
+		if err := db.DB().QueryRowContext(ctx, `SELECT COALESCE(notified_at,'') FROM publication_notices WHERE watch_id=?`, w.ID).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	if _, err := s.Run(ctx, w.ID); err == nil {
+		t.Fatal("Run reported a clean pass after the webhook POST failed")
+	}
+	if notifiedAt() != "" {
+		t.Fatal("notice stamped notified after a failed webhook leg")
+	}
+
+	clock = clock.Add(24 * time.Hour)
+	if _, err := s.Run(ctx, w.ID); err != nil {
+		t.Fatalf("retry run: %v", err)
+	}
+	if len(webhook.keys) != 2 || webhook.keys[0] == webhook.keys[1] {
+		t.Fatalf("webhook delivery keys = %v, want a second POST under a fresh key", webhook.keys)
+	}
+	if notifiedAt() == "" {
+		t.Fatal("notice not stamped after the retried webhook was delivered")
+	}
+
+	clock = clock.Add(24 * time.Hour)
+	if _, err := s.Run(ctx, w.ID); err != nil || len(webhook.keys) != 2 {
+		t.Fatalf("delivered notice routed again: %d POSTs, %v", len(webhook.keys), err)
 	}
 }
 
