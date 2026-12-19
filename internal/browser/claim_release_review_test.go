@@ -261,7 +261,7 @@ func TestClaimWallReportWithAHigherOrdinalRenews(t *testing.T) {
 		}
 		entries, claims = append(entries, f.lease(t).LeaseUntil), append(claims, claimLease())
 	}
-	if !(entries[1] > entries[0]) || !(claims[1] > claims[0]) {
+	if entries[1] <= entries[0] || claims[1] <= claims[0] {
 		t.Fatalf("second wall report did not renew: entry %v, claim %v", entries, claims)
 	}
 }
