@@ -356,6 +356,9 @@ func (s *Service) run(ctx context.Context, w Watch) (*RunResult, error) {
 	return result, err
 }
 
+// deliver routes every unstamped notice of the watch. Notices are
+// independent: a notice whose route or bookkeeping fails is reported in the
+// joined error while the later notices are still delivered.
 func (s *Service) deliver(ctx context.Context, id int64) error {
 	if s.Notifier == nil {
 		return nil
@@ -364,59 +367,76 @@ func (s *Service) deliver(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
+	var failures []error
 	for _, n := range notices {
-		var delivered string
-		if err := s.Store.DB().QueryRowContext(ctx, `SELECT COALESCE(notified_at,'') FROM publication_notices WHERE id=?`, n.ID).Scan(&delivered); err != nil {
-			return err
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, err)
+			break
 		}
-		if delivered != "" {
-			continue
-		}
-		first, err := time.Parse(time.RFC3339Nano, n.FirstSeenAt)
-		if err != nil {
-			return err
-		}
-		key := fmt.Sprintf("publication-notice:%d", n.ID)
-		// The durable router row closes the crash window before notified_at,
-		// but only a settled leg proves delivery: the router stores the row
-		// before its POST, so a row also exists when the POST failed.
-		state, err := s.noticeRouteState(ctx, key)
-		if err != nil {
-			return err
-		}
-		if state == noticeUnrouted || state == noticeFailed {
-			happened := first
-			if state == noticeFailed {
-				// A replay of the failed row would only report the failure
-				// again. A later event time opens a fresh router generation
-				// with its own delivery key, the same retry the watch alert
-				// path gets; it also re-queues the desktop leg.
-				happened = s.now()
-			}
-			message := fmt.Sprintf("Published version available: %s (original %s remains unchanged)", n.TargetDOI, n.SourceDOI)
-			if err := s.Notifier.Route(ctx, notify.Intent{EventKind: "publication.available", Category: notify.CategoryIntegrityNotice, AggregateKey: key, Phase: notify.PhaseScan, WindowStart: first, HappenedAt: happened, Message: message, Detail: notify.Event{Kind: "publication.available", Message: message, Count: 1, Detail: map[string]any{"notice_id": n.ID, "source_doi": n.SourceDOI, "target_doi": n.TargetDOI, "relation_type": n.RelationType, "provider": n.Provider}}}); err != nil {
-				return err
-			}
-			if state, err = s.noticeRouteState(ctx, key); err != nil {
-				return err
-			}
-			if state == noticeUnrouted {
-				// A sink without the router ledger reports delivery only
-				// through Route's result.
-				state = noticeSettled
-			}
-		}
-		if state != noticeSettled {
-			// The router drain owns a pending or claimed leg. A later run
-			// stamps the notice once the leg settles, or routes it again
-			// if the leg settles failed.
-			continue
-		}
-		if _, err := s.Store.DB().ExecContext(ctx, `UPDATE publication_notices SET notified_at=? WHERE id=?`, store.FormatTime(s.now()), n.ID); err != nil {
-			return err
+		if err := s.deliverNotice(ctx, n); err != nil {
+			failures = append(failures, fmt.Errorf("publication notice %d: %w", n.ID, err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
+}
+
+func (s *Service) deliverNotice(ctx context.Context, n Notice) error {
+	var delivered string
+	if err := s.Store.DB().QueryRowContext(ctx, `SELECT COALESCE(notified_at,'') FROM publication_notices WHERE id=?`, n.ID).Scan(&delivered); err != nil {
+		return err
+	}
+	if delivered != "" {
+		return nil
+	}
+	first, err := time.Parse(time.RFC3339Nano, n.FirstSeenAt)
+	if err != nil {
+		return err
+	}
+	key := fmt.Sprintf("publication-notice:%d", n.ID)
+	// The durable router row closes the crash window before notified_at,
+	// but only a settled leg ends routing: the router stores the row before
+	// its POST, so a row also exists when the POST failed.
+	state, err := s.noticeRouteState(ctx, key)
+	if err != nil {
+		return err
+	}
+	if state == noticeUnrouted || state == noticeUndelivered {
+		// A confirmed non-delivery is retried by the identical intent: the
+		// router opens a fresh generation, with its own delivery key, for a
+		// replay of an undelivered leg.
+		message := fmt.Sprintf("Published version available: %s (original %s remains unchanged)", n.TargetDOI, n.SourceDOI)
+		if err := s.Notifier.Route(ctx, notify.Intent{EventKind: "publication.available", Category: notify.CategoryIntegrityNotice, AggregateKey: key, Phase: notify.PhaseScan, WindowStart: first, HappenedAt: first, Message: message, Detail: notify.Event{Kind: "publication.available", Message: message, Count: 1, Detail: map[string]any{"notice_id": n.ID, "source_doi": n.SourceDOI, "target_doi": n.TargetDOI, "relation_type": n.RelationType, "provider": n.Provider}}}); err != nil {
+			if !notify.DeliveryUncertain(err) {
+				return err
+			}
+			// The endpoint may have the notice, so it is stamped and never
+			// routed again; the run reports the uncertainty once.
+			if stampErr := s.stampNotified(ctx, n.ID); stampErr != nil {
+				return stampErr
+			}
+			return err
+		}
+		if state, err = s.noticeRouteState(ctx, key); err != nil {
+			return err
+		}
+		if state == noticeUnrouted {
+			// A sink without the router ledger reports delivery only
+			// through Route's result.
+			state = noticeSettled
+		}
+	}
+	if state != noticeSettled {
+		// The router drain owns a pending or claimed leg. A later run
+		// stamps the notice once the leg settles, or routes it again if
+		// the leg settles undelivered.
+		return nil
+	}
+	return s.stampNotified(ctx, n.ID)
+}
+
+func (s *Service) stampNotified(ctx context.Context, id int64) error {
+	_, err := s.Store.DB().ExecContext(ctx, `UPDATE publication_notices SET notified_at=? WHERE id=?`, store.FormatTime(s.now()), id)
+	return err
 }
 
 // noticeRouteState classifies the router rows stored for one publication
@@ -424,16 +444,20 @@ func (s *Service) deliver(ctx context.Context, id int64) error {
 type noticeRouteState int
 
 const (
-	noticeUnrouted noticeRouteState = iota // no router row
-	noticeSettled                          // a leg was attempted, delivered, or skipped
-	noticeInFlight                         // a leg is pending or claimed; the drain owns it
-	noticeFailed                           // every leg settled failed
+	noticeUnrouted    noticeRouteState = iota // no router row
+	noticeSettled                             // a leg settled attempted, delivered, skipped, or failed
+	noticeInFlight                            // a leg is pending or claimed; the drain owns it
+	noticeUndelivered                         // every leg is confirmed undelivered
 )
 
+// noticeRouteState reads the notice's router rows. A failed leg counts as
+// settled: its outcome is unknown, the endpoint may have the notice, and a
+// new delivery could repeat it. Only legs whose retry window expired after
+// provable non-deliveries are retried.
 func (s *Service) noticeRouteState(ctx context.Context, key string) (noticeRouteState, error) {
 	var total, settled, inFlight int
 	if err := s.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*),
-		COALESCE(SUM(webhook_state IN ('attempted','delivered','skipped')),0),
+		COALESCE(SUM(webhook_state IN ('attempted','delivered','skipped','failed')),0),
 		COALESCE(SUM(webhook_state IN ('pending','sending')),0)
 		FROM notification_intents WHERE event_kind='publication.available' AND aggregate_key=?`, key).Scan(&total, &settled, &inFlight); err != nil {
 		return noticeUnrouted, err
@@ -444,7 +468,7 @@ func (s *Service) noticeRouteState(ctx context.Context, key string) (noticeRoute
 	case inFlight > 0:
 		return noticeInFlight, nil
 	case total > 0:
-		return noticeFailed, nil
+		return noticeUndelivered, nil
 	default:
 		return noticeUnrouted, nil
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -318,30 +319,38 @@ func TestPublicationNoticeDeliveryRoutesOnceAndSurvivesCrashWindow(t *testing.T)
 	}
 }
 
-// flakyWebhook answers the first POST with HTTP 500, which settles the leg
-// failed, and accepts every later POST.
-type flakyWebhook struct{ keys []string }
+// statusWebhook answers every POST with status (0 accepts it) and records
+// each delivery key.
+type statusWebhook struct {
+	status int
+	keys   []string
+}
 
-func (w *flakyWebhook) Send(context.Context, string) {}
+func (w *statusWebhook) Send(context.Context, string) {}
 
-func (w *flakyWebhook) SendEventResult(_ context.Context, event notify.Event) error {
+func (w *statusWebhook) SendEventResult(_ context.Context, event notify.Event) error {
 	w.keys = append(w.keys, event.DeliveryKey)
-	if len(w.keys) == 1 {
-		return &notify.WebhookStatusError{StatusCode: 500, Status: "500 Internal Server Error"}
+	if w.status != 0 {
+		return &notify.WebhookStatusError{StatusCode: w.status, Status: http.StatusText(w.status)}
 	}
 	return nil
 }
 
-// A webhook leg that settled failed must not read as delivered: the next run
-// routes the notice again under a fresh delivery key instead of stamping it
-// over the failed router row.
-func TestPublicationNoticeRetriesSettledFailedWebhook(t *testing.T) {
+type webhookNoticeFixture struct {
+	service  *Service
+	router   *notify.Router
+	watchID  int64
+	clock    *time.Time
+	notified func() string
+}
+
+func newWebhookNoticeFixture(t *testing.T, webhook notify.Sender) webhookNoticeFixture {
+	t.Helper()
 	ctx := context.Background()
 	db := testDB(t)
 	id, _, _ := acquiredFixture(t, db, "preprint")
 	clock := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	now := func() time.Time { return clock }
-	webhook := &flakyWebhook{}
 	router := notify.NewRouter(notify.RouterOptions{
 		Ledger:  notify.NewStoreLedger(db),
 		Webhook: webhook,
@@ -357,35 +366,126 @@ func TestPublicationNoticeRetriesSettledFailedWebhook(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	notifiedAt := func() string {
+	return webhookNoticeFixture{service: s, router: router, watchID: w.ID, clock: &clock, notified: func() string {
 		var v string
 		if err := db.DB().QueryRowContext(ctx, `SELECT COALESCE(notified_at,'') FROM publication_notices WHERE watch_id=?`, w.ID).Scan(&v); err != nil {
 			t.Fatal(err)
 		}
 		return v
+	}}
+}
+
+// A webhook leg that settled failed has an unknown outcome: the receiver may
+// have accepted the POST. The run reports it once and stamps the notice; no
+// later run routes it again, because a fresh delivery key could deliver it
+// twice.
+func TestPublicationNoticeUncertainWebhookIsNotRetried(t *testing.T) {
+	ctx := context.Background()
+	webhook := &statusWebhook{status: http.StatusInternalServerError}
+	f := newWebhookNoticeFixture(t, webhook)
+
+	if _, err := f.service.Run(ctx, f.watchID); !notify.DeliveryUncertain(err) {
+		t.Fatalf("Run after an ambiguous POST = %v, want the uncertain delivery reported", err)
+	}
+	if f.notified() == "" {
+		t.Fatal("notice left unstamped after an uncertain delivery; a later run would deliver it twice")
 	}
 
-	if _, err := s.Run(ctx, w.ID); err == nil {
-		t.Fatal("Run reported a clean pass after the webhook POST failed")
+	webhook.status = 0
+	*f.clock = f.clock.Add(24 * time.Hour)
+	if _, err := f.service.Run(ctx, f.watchID); err != nil || len(webhook.keys) != 1 {
+		t.Fatalf("next run = %v with %d POSTs, want a clean run and no second POST", err, len(webhook.keys))
 	}
-	if notifiedAt() != "" {
-		t.Fatal("notice stamped notified after a failed webhook leg")
+}
+
+// A webhook leg whose retry window expired after only provable
+// non-deliveries is confirmed undelivered: the next run routes the notice
+// again under a fresh delivery key and stamps it once that POST lands.
+func TestPublicationNoticeRetriesConfirmedUndeliveredWebhook(t *testing.T) {
+	ctx := context.Background()
+	webhook := &statusWebhook{status: http.StatusServiceUnavailable}
+	f := newWebhookNoticeFixture(t, webhook)
+
+	if _, err := f.service.Run(ctx, f.watchID); !notify.DeliveryFailed(err) || notify.DeliveryUncertain(err) {
+		t.Fatalf("Run during the outage = %v, want a provable non-delivery", err)
+	}
+	*f.clock = f.clock.Add(25 * time.Hour)
+	if err := f.router.RunDueAt(ctx, *f.clock); !notify.DeliveryFailed(err) {
+		t.Fatalf("expiry drain = %v, want the recorded non-delivery", err)
+	}
+	if f.notified() != "" {
+		t.Fatal("notice stamped notified while its webhook leg was undelivered")
 	}
 
-	clock = clock.Add(24 * time.Hour)
-	if _, err := s.Run(ctx, w.ID); err != nil {
+	webhook.status = 0
+	*f.clock = f.clock.Add(time.Hour)
+	if _, err := f.service.Run(ctx, f.watchID); err != nil {
 		t.Fatalf("retry run: %v", err)
 	}
-	if len(webhook.keys) != 2 || webhook.keys[0] == webhook.keys[1] {
-		t.Fatalf("webhook delivery keys = %v, want a second POST under a fresh key", webhook.keys)
+	if len(webhook.keys) != 3 || webhook.keys[2] == webhook.keys[0] {
+		t.Fatalf("webhook delivery keys = %v, want a third POST under a fresh key", webhook.keys)
 	}
-	if notifiedAt() == "" {
+	if f.notified() == "" {
 		t.Fatal("notice not stamped after the retried webhook was delivered")
 	}
-
-	clock = clock.Add(24 * time.Hour)
-	if _, err := s.Run(ctx, w.ID); err != nil || len(webhook.keys) != 2 {
+	*f.clock = f.clock.Add(24 * time.Hour)
+	if _, err := f.service.Run(ctx, f.watchID); err != nil || len(webhook.keys) != 3 {
 		t.Fatalf("delivered notice routed again: %d POSTs, %v", len(webhook.keys), err)
+	}
+}
+
+// keyFailingSink fails Route for one aggregate key and records the rest.
+type keyFailingSink struct {
+	failKey string
+	routed  []string
+}
+
+func (s *keyFailingSink) Route(_ context.Context, in notify.Intent) error {
+	if in.AggregateKey == s.failKey {
+		return errors.New("route refused")
+	}
+	s.routed = append(s.routed, in.AggregateKey)
+	return nil
+}
+
+// A notice that keeps failing to route must not block the notices after it:
+// each is delivered and stamped, and the run reports the failing one.
+func TestPublicationNoticeRouteFailureDoesNotBlockLaterNotices(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	id, _, _ := acquiredFixture(t, db, "preprint")
+	relations := &fixtureRelations{edges: []enrich.PublicationRelation{
+		{SourceDOI: "10.1000/preprint", TargetDOI: "10.1000/published-a", Type: "is-preprint-of", Provider: "fixture"},
+		{SourceDOI: "10.1000/preprint", TargetDOI: "10.1000/published-b", Type: "is-preprint-of", Provider: "fixture"},
+	}}
+	var firstID int64
+	sink := &keyFailingSink{}
+	s := NewService(db, relations, nil, sink)
+	w, err := s.Add(ctx, AddInput{JobID: id, CadenceHours: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Run(ctx, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB().ExecContext(ctx, `UPDATE publication_notices SET notified_at=NULL WHERE watch_id=?`, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DB().QueryRowContext(ctx, `SELECT MIN(id) FROM publication_notices WHERE watch_id=?`, w.ID).Scan(&firstID); err != nil {
+		t.Fatal(err)
+	}
+	sink.failKey = fmt.Sprintf("publication-notice:%d", firstID)
+	sink.routed = nil
+
+	if _, err := s.Run(ctx, w.ID); err == nil || !strings.Contains(err.Error(), "route refused") {
+		t.Fatalf("Run = %v, want the failing notice reported", err)
+	}
+	var stamped, unstamped int
+	if err := db.DB().QueryRowContext(ctx, `SELECT COALESCE(SUM(notified_at IS NOT NULL),0), COALESCE(SUM(notified_at IS NULL),0) FROM publication_notices WHERE watch_id=?`, w.ID).Scan(&stamped, &unstamped); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.routed) != 1 || stamped != 1 || unstamped != 1 {
+		t.Fatalf("routed %v, stamped %d, unstamped %d; want the later notice delivered past the failing one", sink.routed, stamped, unstamped)
 	}
 }
 
