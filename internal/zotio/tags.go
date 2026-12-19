@@ -44,10 +44,6 @@ type TagReconcileResult struct {
 	Removed int `json:"removed"`
 }
 
-type missingPDFKeyReader interface {
-	MissingPDFKeys(context.Context, []string) ([]MissingPDFItem, error)
-}
-
 type tagLedgerState struct {
 	Tag    string
 	Status string
@@ -287,10 +283,6 @@ func (s *Service) keepMissingPDFs(ctx context.Context, desired map[string]string
 	if len(desired) == 0 {
 		return desired, nil
 	}
-	reader, ok := s.CLI.(missingPDFKeyReader)
-	if !ok {
-		return nil, fmt.Errorf("configured Zotio client cannot inspect linked item attachments")
-	}
 	keys := make([]string, 0, len(desired))
 	for key := range desired {
 		keys = append(keys, key)
@@ -298,7 +290,7 @@ func (s *Service) keepMissingPDFs(ctx context.Context, desired map[string]string
 	sort.Strings(keys)
 	missing := make(map[string]struct{}, len(keys))
 	for _, batch := range batchKeys(keys) {
-		items, err := reader.MissingPDFKeys(ctx, batch)
+		items, err := s.CLI.MissingPDFKeys(ctx, batch)
 		if err != nil {
 			return nil, fmt.Errorf("checking linked Zotero attachments: %w", err)
 		}

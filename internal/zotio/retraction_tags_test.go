@@ -55,6 +55,9 @@ func (f *retractionCLI) Preflight(context.Context) (*PreflightResult, error) {
 func (f *retractionCLI) MissingPDF(context.Context, string, int) ([]MissingPDFItem, error) {
 	return nil, errors.New("not used")
 }
+func (f *retractionCLI) MissingPDFKeys(context.Context, []string) ([]MissingPDFItem, error) {
+	return nil, errors.New("not used")
+}
 func (f *retractionCLI) GetItem(context.Context, string) (*Item, error) {
 	return nil, errors.New("not used")
 }

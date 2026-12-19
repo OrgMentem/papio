@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +58,19 @@ func (f *fakeZotioCLI) MissingPDF(context.Context, string, int) ([]zotio.Missing
 		return nil, f.missingErr
 	}
 	return append([]zotio.MissingPDFItem(nil), f.missing...), nil
+}
+
+func (f *fakeZotioCLI) MissingPDFKeys(_ context.Context, keys []string) ([]zotio.MissingPDFItem, error) {
+	if f.missingErr != nil {
+		return nil, f.missingErr
+	}
+	out := []zotio.MissingPDFItem{}
+	for _, item := range f.missing {
+		if slices.Contains(keys, item.Key) {
+			out = append(out, item)
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeZotioCLI) GetItem(_ context.Context, key string) (*zotio.Item, error) {

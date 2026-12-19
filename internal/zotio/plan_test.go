@@ -76,6 +76,13 @@ func (c *planCLI) MissingPDF(context.Context, string, int) ([]MissingPDFItem, er
 	}
 	return nil, fmt.Errorf("unexpected MissingPDF")
 }
+func (c *planCLI) MissingPDFKeys(ctx context.Context, keys []string) ([]MissingPDFItem, error) {
+	items, err := c.MissingPDF(ctx, "", 0)
+	if err != nil {
+		return nil, err
+	}
+	return missingForKeys(items, keys), nil
+}
 func (c *planCLI) GetItem(_ context.Context, key string) (*Item, error) {
 	if c.getItemErr != nil {
 		return nil, c.getItemErr
@@ -974,6 +981,11 @@ func (c *lockedCLI) MissingPDF(ctx context.Context, collection string, limit int
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.inner.MissingPDF(ctx, collection, limit)
+}
+func (c *lockedCLI) MissingPDFKeys(ctx context.Context, keys []string) ([]MissingPDFItem, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inner.MissingPDFKeys(ctx, keys)
 }
 func (c *lockedCLI) GetItem(ctx context.Context, key string) (*Item, error) {
 	c.mu.Lock()

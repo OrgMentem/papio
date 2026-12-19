@@ -92,6 +92,9 @@ func (f *e2eZotio) Preflight(context.Context) (*zotio.PreflightResult, error) {
 func (f *e2eZotio) MissingPDF(context.Context, string, int) ([]zotio.MissingPDFItem, error) {
 	return nil, nil
 }
+func (f *e2eZotio) MissingPDFKeys(context.Context, []string) ([]zotio.MissingPDFItem, error) {
+	return nil, nil
+}
 func (f *e2eZotio) GetItem(context.Context, string) (*zotio.Item, error) { return nil, nil }
 func (f *e2eZotio) Sync(context.Context) error                           { return nil }
 func (f *e2eZotio) RunJSON(_ context.Context, args ...string) (json.RawMessage, error) {

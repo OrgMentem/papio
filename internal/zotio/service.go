@@ -23,6 +23,10 @@ import (
 type CLI interface {
 	Preflight(context.Context) (*PreflightResult, error)
 	MissingPDF(context.Context, string, int) ([]MissingPDFItem, error)
+	// MissingPDFKeys reads missing-PDF state for at most 50 exact item keys.
+	// Whether an owned item holds a PDF is read through it, never inferred
+	// from absence in a bounded page of the library-wide MissingPDF queue.
+	MissingPDFKeys(context.Context, []string) ([]MissingPDFItem, error)
 	GetItem(context.Context, string) (*Item, error)
 	Sync(context.Context) error
 	RunJSON(context.Context, ...string) (json.RawMessage, error)
@@ -208,26 +212,12 @@ func (s *Service) LookupWorks(ctx context.Context, request LookupWorksRequest) (
 	}
 	sort.Strings(ownedKeys)
 	missing := make(map[string]bool, len(ownedKeys))
-	if keyed, ok := s.CLI.(interface {
-		MissingPDFKeys(context.Context, []string) ([]MissingPDFItem, error)
-	}); ok {
-		// The work bound (50) is not the key bound: a full batch of
-		// duplicate-heavy works crosses 50 keys, and one call would fail
-		// the whole lookup. Chunk through 50-key calls the same way
-		// keepMissingPDFs does.
-		for _, batch := range batchKeys(ownedKeys) {
-			items, err := keyed.MissingPDFKeys(ctx, batch)
-			if err != nil {
-				return nil, fmt.Errorf("reading Zotio missing-PDF queue: %w", err)
-			}
-			for _, item := range items {
-				if owned[item.Key] {
-					missing[item.Key] = true
-				}
-			}
-		}
-	} else {
-		items, err := s.CLI.MissingPDF(ctx, "", 500)
+	// The work bound (50) is not the key bound: a full batch of
+	// duplicate-heavy works crosses 50 keys, and one call would fail the
+	// whole lookup. Chunk through 50-key calls the same way keepMissingPDFs
+	// does.
+	for _, batch := range batchKeys(ownedKeys) {
+		items, err := s.CLI.MissingPDFKeys(ctx, batch)
 		if err != nil {
 			return nil, fmt.Errorf("reading Zotio missing-PDF queue: %w", err)
 		}
@@ -278,23 +268,13 @@ func (s *Service) itemsHoldingPDF(ctx context.Context, keys []string) (map[strin
 	}
 	sort.Strings(unique)
 	var missing []MissingPDFItem
-	if keyed, ok := s.CLI.(interface {
-		MissingPDFKeys(context.Context, []string) ([]MissingPDFItem, error)
-	}); ok {
-		// zotio bounds one keyed read at 50 keys; chunk like LookupWorks.
-		for _, batch := range batchKeys(unique) {
-			items, err := keyed.MissingPDFKeys(ctx, batch)
-			if err != nil {
-				return nil, false
-			}
-			missing = append(missing, items...)
-		}
-	} else {
-		items, err := s.CLI.MissingPDF(ctx, "", 500)
+	// zotio bounds one keyed read at 50 keys; chunk like LookupWorks.
+	for _, batch := range batchKeys(unique) {
+		items, err := s.CLI.MissingPDFKeys(ctx, batch)
 		if err != nil {
 			return nil, false
 		}
-		missing = items
+		missing = append(missing, items...)
 	}
 	holding := make(map[string]bool, len(unique))
 	for _, key := range unique {

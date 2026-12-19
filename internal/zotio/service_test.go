@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,9 +16,22 @@ import (
 	"papio/internal/store/storetest"
 )
 
+// missingForKeys narrows a fake's missing-PDF queue to the asked keys, the
+// way zotio answers a keyed missing-PDF read.
+func missingForKeys(items []MissingPDFItem, keys []string) []MissingPDFItem {
+	out := []MissingPDFItem{}
+	for _, item := range items {
+		if slices.Contains(keys, item.Key) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 type fakeCLI struct {
 	collection string
 	limit      int
+	keys       []string
 	items      []MissingPDFItem
 	details    map[string]*Item
 	find       map[string]json.RawMessage
@@ -31,6 +45,10 @@ func (f *fakeCLI) Preflight(context.Context) (*PreflightResult, error) {
 func (f *fakeCLI) MissingPDF(_ context.Context, collection string, limit int) ([]MissingPDFItem, error) {
 	f.collection, f.limit = collection, limit
 	return append([]MissingPDFItem(nil), f.items...), nil
+}
+func (f *fakeCLI) MissingPDFKeys(_ context.Context, keys []string) ([]MissingPDFItem, error) {
+	f.keys = append(f.keys, keys...)
+	return missingForKeys(f.items, keys), nil
 }
 func (f *fakeCLI) GetItem(_ context.Context, key string) (*Item, error) {
 	item, ok := f.details[key]
@@ -259,8 +277,8 @@ func TestLookupWorksClassifiesOwnedPDFMissingPDFAndNewWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cli.syncCalls != 1 || cli.collection != "" || cli.limit != 500 {
-		t.Fatalf("mirror calls = sync:%d collection:%q limit:%d", cli.syncCalls, cli.collection, cli.limit)
+	if cli.syncCalls != 1 || !slices.Equal(cli.keys, []string{"MISS0001", "PDF00001"}) {
+		t.Fatalf("mirror calls = sync:%d keyed missing-PDF read:%v", cli.syncCalls, cli.keys)
 	}
 	if result.StalenessWarning == "" {
 		t.Fatal("missing staleness warning after failed sync")

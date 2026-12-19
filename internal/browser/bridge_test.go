@@ -10108,6 +10108,15 @@ func (f *fakeZotioCLI) Preflight(context.Context) (*zotio.PreflightResult, error
 func (f *fakeZotioCLI) MissingPDF(context.Context, string, int) ([]zotio.MissingPDFItem, error) {
 	return append([]zotio.MissingPDFItem(nil), f.missing...), nil
 }
+func (f *fakeZotioCLI) MissingPDFKeys(_ context.Context, keys []string) ([]zotio.MissingPDFItem, error) {
+	out := []zotio.MissingPDFItem{}
+	for _, item := range f.missing {
+		if slices.Contains(keys, item.Key) {
+			out = append(out, item)
+		}
+	}
+	return out, nil
+}
 func (f *fakeZotioCLI) GetItem(context.Context, string) (*zotio.Item, error) {
 	return nil, fmt.Errorf("fakeZotioCLI: item not found")
 }
