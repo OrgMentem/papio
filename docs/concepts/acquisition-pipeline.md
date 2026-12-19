@@ -82,6 +82,7 @@ stateDiagram-v2
     [*] --> queued
     queued --> resolving
     resolving --> fetching
+    resolving --> ready: validated cache hit
     fetching --> validating
     validating --> ready
     ready --> imported
