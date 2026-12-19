@@ -91,6 +91,19 @@ func TestParseBibTeX(t *testing.T) {
 			}},
 		},
 		{
+			name: "brace-protected quote does not close a quoted value",
+			input: `@article{protected,
+  title = "The {"}Great{"} Paper",
+  note = {A 12" record, then text},
+  doi = {10.1000/x},
+}`,
+			want: []Record{{
+				SourceKey: "protected",
+				DOI:       "10.1000/x",
+				Title:     `The "Great" Paper`,
+			}},
+		},
+		{
 			name: "keeps DOI dashes and braces verbatim",
 			input: `@article{dashes,
   doi = {10.1000/a--b---c{d}},

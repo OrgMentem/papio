@@ -336,14 +336,26 @@ func bibTeXBraced(value string, start int) (string, int, error) {
 	return "", start, errors.New("unterminated braced value")
 }
 
+// bibTeXQuoted reads a "..." value. As in BibTeX, a double quote inside braces
+// ({"}) is text, so only a quote at brace depth zero closes the value.
 func bibTeXQuoted(value string, start int) (string, int, error) {
+	depth := 0
 	for pos := start + 1; pos < len(value); pos++ {
-		if value[pos] == '\\' && pos+1 < len(value) {
-			pos++
-			continue
-		}
-		if value[pos] == '"' {
-			return value[start+1 : pos], pos + 1, nil
+		switch value[pos] {
+		case '\\':
+			if pos+1 < len(value) {
+				pos++
+			}
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case '"':
+			if depth == 0 {
+				return value[start+1 : pos], pos + 1, nil
+			}
 		}
 	}
 	return "", start, errors.New("unterminated quoted value")
@@ -367,7 +379,10 @@ func bibTeXTopLevel(value string, start int, target byte) int {
 				pos++
 			}
 		case '"':
-			quoted = !quoted
+			// A quote inside braces is text, as in bibTeXQuoted.
+			if depth == 0 {
+				quoted = !quoted
+			}
 		case '{':
 			depth++
 		case '}':
