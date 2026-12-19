@@ -338,7 +338,16 @@ func (s *Service) handleNotFound(ctx context.Context, req *Request, now time.Tim
 			}
 			// The listing call itself failed — ordinary transient
 			// discipline, never escalate on a failed reconciliation attempt.
-			return s.recordPollFailure(ctx, req, now, deps, PollErrorClassTransient)
+			// Before a first success this branch opens only after
+			// notFoundPropagationMaxRetries failures, and those belong to the
+			// sub-hour propagation series: counted here, they would start the
+			// exponential schedule hours deep on the first blip.
+			attempt := req.ConsecutivePollFailures + 1
+			if req.LastSuccessfulPollAt == "" {
+				attempt -= notFoundPropagationMaxRetries
+			}
+			nextCheck := s.backoffWithJitter(now, attempt, deps.StatusPollMinutes)
+			return s.recordPollFailureAt(ctx, req, now, PollErrorClassTransient, nextCheck)
 		}
 		if matched != nil {
 			applied, err := s.persistProviderReference(ctx, req, strconv.Itoa(matched.TransactionNumber))

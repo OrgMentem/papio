@@ -753,6 +753,60 @@ func TestPoll404ReconciliationReadFailures(t *testing.T) {
 	}
 }
 
+// TestPoll404ReconciliationOutageAfterPropagationStartsFreshBackoff pins
+// papio-5f315871fc16349c: the three propagation retries before a first
+// success share the failure counter, but a transient listing failure in the
+// reconciliation that follows must back off like a first ordinary failure,
+// not resume the exponential schedule four steps deep (~16h at 60 minutes).
+func TestPoll404ReconciliationOutageAfterPropagationStartsFreshBackoff(t *testing.T) {
+	svc, clock := testServiceClock(t)
+	svc.jitter = func(time.Duration) time.Duration { return 0 }
+	ctx := context.Background()
+	req := newLiveRequest(t, svc, "404-propagation-then-outage", *clock)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/Users/ExternalUserId/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"UserName":"patron1"}`))
+		case strings.HasPrefix(r.URL.Path, "/Transaction/UserRequests/"):
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	deps := PollDeps{
+		Client:    illiad.New(srv.Client(), srv.URL, "key"),
+		PatronRef: "patron1", ReferenceField: "ItemInfo4", StatusPollMinutes: 60,
+	}
+	for range notFoundPropagationMaxRetries {
+		result, err := svc.Poll(ctx, req, deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req, err = svc.Get(ctx, req.ID); err != nil {
+			t.Fatal(err)
+		}
+		if req.LastPollErrorClass != PollErrorClassNotFoundPropagationDelay {
+			t.Fatalf("propagation retry recorded %q", req.LastPollErrorClass)
+		}
+		*clock = result.NextCheckAt
+	}
+	result, err := svc.Poll(ctx, req, deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req, err = svc.Get(ctx, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	if result.Settled || req.State != StateSubmitted || req.LastPollErrorClass != PollErrorClassTransient {
+		t.Fatalf("listing outage = %+v, request = %+v; want an unsettled transient retry", result, req)
+	}
+	if got, want := result.NextCheckAt.Sub(*clock), NextCheck(*clock, 1, 60).Sub(*clock); got != want {
+		t.Fatalf("listing outage retries after %s, want the first ordinary backoff %s", got, want)
+	}
+}
+
 func TestPoll404UnreconciledSettlesUnknownOutcomeOnlyAfterDelayedRecheck(t *testing.T) {
 	svc, clock := testServiceClock(t)
 	ctx := context.Background()
