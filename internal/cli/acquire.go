@@ -519,7 +519,7 @@ func parseBatchInput(path string, reader io.Reader) ([]protocol.WorkRequest, err
 		if isIdentifierList(data) {
 			return parseIdentifierList(data)
 		}
-		return parseBatch(bytes.NewReader(data))
+		return parseBatch(bytes.NewReader(bytes.TrimPrefix(data, []byte("\ufeff"))))
 	}
 	requests, err := ingest.Parse(format, data)
 	if err != nil {

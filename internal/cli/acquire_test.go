@@ -417,3 +417,15 @@ func TestParseBatchInputJSONLStillJSONLWhenFirstByteIsBrace(t *testing.T) {
 		t.Fatalf("error = %v, want JSONL line error", err)
 	}
 }
+
+// Editors on Windows prefix UTF-8 files with a byte-order mark. Every other
+// batch format reads past it, so JSONL must too.
+func TestParseBatchInputAcceptsJSONLByteOrderMark(t *testing.T) {
+	requests, err := parseBatchInput("works.jsonl", strings.NewReader("\ufeff"+`{"doi":"10.1000/first"}`+"\n"+`{"doi":"10.1000/second"}`+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("requests = %d, want 2", len(requests))
+	}
+}
