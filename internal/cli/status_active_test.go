@@ -13,6 +13,7 @@ import (
 
 	"papio/internal/api"
 	"papio/internal/config"
+	"papio/internal/ipc"
 	"papio/internal/job"
 	"papio/internal/store"
 	"papio/internal/work"
@@ -58,6 +59,8 @@ func TestStatusFindsAnActiveJobBehindAFullRecentPage(t *testing.T) {
 				}
 				row := parked
 				*result.(*api.JobDetail) = api.JobDetail{Job: &row}
+			case "jobs.queue_v1":
+				return &ipc.RemoteError{Code: "unknown_method", Message: "an older daemon"}
 			default:
 				t.Fatalf("unexpected method %q", method)
 			}

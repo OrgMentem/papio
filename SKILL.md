@@ -151,6 +151,7 @@ One line each; run `papio <command> --help` for the full flag set.
   including provider adapter missing/drift, rejected adopted files, wrong-work,
   landing-page, and human-authentication reasons. It reports whether one
   selected action can be opened or the job can be retried; it never drains the queue.
+  For a job the daemon still runs, `queue` gives its class and how long it has waited.
 - **`status`** — Dashboard grouped into working, awaiting-human, needs-review, ready,
   imported, failed/unavailable. `--follow` refreshes every 2s (interactive only — do not
   use it from an agent).

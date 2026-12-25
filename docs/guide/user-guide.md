@@ -187,6 +187,10 @@ nonterminal work fills the window. Pause prevents new staged submission;
 it does not cancel existing jobs. Resume enables submission but does not
 submit until the next `run`.
 
+Campaign works run in the background queue. A single paper you request while a
+campaign runs goes ahead of them, and so do batches; the campaign still gets
+regular turns. `papio status` shows how many jobs wait in each queue.
+
 The report retains one row per original record, including owned, invalid,
 and unsuccessful records. Each row carries the source digest, format, ordinal,
 and original BibTeX key, RIS ID, or CSL id when present. Duplicate source

@@ -21,11 +21,14 @@ import (
 	"papio/internal/work"
 )
 
-func TestJobsDiagnosePrefersV2AndRendersCutover(t *testing.T) {
+func TestJobsDiagnoseRendersCutoverFromAV2Daemon(t *testing.T) {
 	var out, errOut bytes.Buffer
 	var calls []string
 	root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
 		calls = append(calls, method)
+		if method == "jobs.diagnose_v3" {
+			return &ipc.RemoteError{Code: "unknown_method", Message: "not supported"}
+		}
 		if method != "jobs.diagnose_v2" {
 			return errors.New("unexpected method: " + method)
 		}
@@ -39,8 +42,8 @@ func TestJobsDiagnosePrefersV2AndRendersCutover(t *testing.T) {
 	if err := root.ExecuteContext(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(calls, ",") != "jobs.diagnose_v2" {
-		t.Fatalf("calls = %v, want only v2", calls)
+	if strings.Join(calls, ",") != "jobs.diagnose_v3,jobs.diagnose_v2" {
+		t.Fatalf("calls = %v, want one fallback to v2", calls)
 	}
 	if !strings.Contains(out.String(), "cutover blocker\tpolicy_gate") || !strings.Contains(out.String(), "canary ready route\tyes") {
 		t.Fatalf("text output = %q", out.String())
@@ -52,7 +55,7 @@ func TestJobsDiagnoseFallsBackToV1OnlyForUnknownMethod(t *testing.T) {
 	var calls []string
 	root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
 		calls = append(calls, method)
-		if method == "jobs.diagnose_v2" {
+		if method == "jobs.diagnose_v3" || method == "jobs.diagnose_v2" {
 			return &ipc.RemoteError{Code: "unknown_method", Message: "not supported"}
 		}
 		if method != "jobs.diagnose_v1" {
@@ -65,8 +68,8 @@ func TestJobsDiagnoseFallsBackToV1OnlyForUnknownMethod(t *testing.T) {
 	if err := root.ExecuteContext(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(calls, ",") != "jobs.diagnose_v2,jobs.diagnose_v1" {
-		t.Fatalf("calls = %v, want one bounded fallback", calls)
+	if strings.Join(calls, ",") != "jobs.diagnose_v3,jobs.diagnose_v2,jobs.diagnose_v1" {
+		t.Fatalf("calls = %v, want the bounded fallbacks in order", calls)
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
@@ -77,7 +80,7 @@ func TestJobsDiagnoseFallsBackToV1OnlyForUnknownMethod(t *testing.T) {
 	}
 }
 
-func TestJobsDiagnoseDoesNotFallbackOnArbitraryV2Failure(t *testing.T) {
+func TestJobsDiagnoseDoesNotFallbackOnArbitraryFailure(t *testing.T) {
 	var out, errOut bytes.Buffer
 	var calls []string
 	root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, _ any, _ any) error {
@@ -86,10 +89,10 @@ func TestJobsDiagnoseDoesNotFallbackOnArbitraryV2Failure(t *testing.T) {
 	})
 	root.SetArgs([]string{"jobs", "diagnose", "job_test"})
 	if err := root.ExecuteContext(context.Background()); err == nil {
-		t.Fatal("arbitrary v2 failure unexpectedly succeeded")
+		t.Fatal("arbitrary failure unexpectedly succeeded")
 	}
-	if strings.Join(calls, ",") != "jobs.diagnose_v2" {
-		t.Fatalf("calls = %v, want no v1 fallback", calls)
+	if strings.Join(calls, ",") != "jobs.diagnose_v3" {
+		t.Fatalf("calls = %v, want no fallback", calls)
 	}
 }
 

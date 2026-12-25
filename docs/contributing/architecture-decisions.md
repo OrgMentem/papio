@@ -590,6 +590,17 @@ working settings on failed publication, and retains compatibility readers.
 credentials retain their existing owners, and dataset-bound incident keys
 retain their existing lifecycle.
 
+## Durable queue classes
+
+**Decision:** ADR-0032 stores a daemon-assigned class on each job: interactive
+for one paper somebody asked for, normal for batches, background for campaigns,
+watches and rechecks. Workers take the highest class first, but a waiting lower
+class gets a turn after a bounded number of claims. No request can name a class.
+
+**Why:** Creation order let a bulk run delay a paper somebody was waiting for.
+The class only orders eligible jobs. Budgets, cost ceilings and institutional
+limits apply after the claim and never read it.
+
 ## Host-aware daemon fetch suppression
 
 **Decision:** ADR-0031 records every failed daemon fetch as an enumerated kind
