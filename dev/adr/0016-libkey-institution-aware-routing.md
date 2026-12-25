@@ -3,9 +3,14 @@
 Status: Proposed (2026-08-07). Drafted from the integration consult
 (dev/scratch/oracle/papio-integrations-r1.md, -r2.md), then reviewed against
 the tree the same day. Keyless `link` mode (Decisions 1, 2's link half, and
-6's fallback rule) is implemented in the Unreleased changelog; `api` mode,
-the Decision 4 presentation carriers, and Decision 7's init/doctor surfaces
-remain unimplemented. Formal acceptance is the maintainer's call.
+6's fallback rule) is implemented, and so is `api` mode
+(`internal/resolvers/libkey`), with Decision 5's credential handling and
+Decision 7's `PAPIO_LIBKEY_API_KEY` setup. Still unimplemented: the Decision 4
+presentation carriers, Decision 7's no-echo key prompt and Library List
+discovery, and its provider probes (the `libkey` doctor check reads local
+configuration only). Third Iron's rate ceiling and error semantics have not
+been confirmed against the live API. Formal acceptance is the maintainer's
+call.
 
 ## Context
 

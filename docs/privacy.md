@@ -38,6 +38,7 @@ column lists anything else sent.
 | `api.labs.crossref.org` | your `email`, if configured | Daily retraction checks for papers *papio* acquired (and your wider library when `retraction.scope = "library"`) | **On** |
 | `www.ebi.ac.uk` (Europe PMC) | — | Resolving a DOI, PMID, or title | **On** |
 | `export.arxiv.org` | — | Resolving an arXiv ID or DOI, and `papio search` when configured | **On** |
+| `public-api.thirdiron.com` (LibKey) | your Third Iron API key and your library's Third Iron id | Checking your library's access to a DOI or PMID before a browser handoff | Off — active only with `libkey_mode = "api"` |
 | `doi.org` | your `email`, in the User-Agent | Confirming that a DOI exists before an institutional handoff | **On** |
 | Your institution's configured delivery API (`document_delivery.base_url` — ILLiad in v1) | your `api_key`, `patron_ref`, and the request's bibliographic identifiers | Submitting or polling one of your document-delivery requests | Off — requires configuration |
 | `api.openalex.org` | your `email`, your API key, if set | `papio search` and watches (the default discovery backend) | **On** |

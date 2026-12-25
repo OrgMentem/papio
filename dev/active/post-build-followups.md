@@ -20,7 +20,7 @@ read (ADR-0019 Decision 10).
 - **SHIPPED** — Title-only asymmetry ruling — `internal/batch/submit.go:Submit`, `docs/guide/user-guide.md` (`acquire --batch`), `dev/adr/0019-on-page-bulk-acquisition.md:Decision`
 - **SHIPPED** — ResolveReview closure and action-kind completeness — `internal/job/job.go:ResolveReview` (verdict application) with the startup sweeper `internal/job/job.go:CloseStaleHumanActions`, and `internal/job/action_kind_coverage_test.go:TestActionKindDispositionIsExhaustive`
 - **DEFERRED-BY-DESIGN** — Later/dormant: DataCite — additive client behind the `VersionRelations` seam; build when a real version chain shows up
-- **DEFERRED-BY-DESIGN** — Later/dormant: LibKey remainder — `api` mode is blocked on Third Iron, doctor link-mode probe and init Library-List discovery remain; keyless link route is live and sufficient
+- **DEFERRED-BY-DESIGN** — Later/dormant: LibKey remainder — `api` mode is built but not confirmed against the live API; doctor provider probes and init Library-List discovery remain
 - **DEFERRED-BY-DESIGN** — Later/dormant: citation-record model — revisit when export users exist beyond the operator
 - **DEFERRED-BY-DESIGN** — Later/dormant: ILLiad live acceptance — wakes if a partner library materializes; #5/#6 must land first regardless
 - **DEFERRED-BY-DESIGN** — Later/dormant: OCLC/Rapido — config kinds stay rejected until built; Rapido must live-verify no auto-set declaration before compiling auto-capable
@@ -135,9 +135,9 @@ door open, v1 unweakened.
 
 - **DataCite version relations** — additive client behind the
   `VersionRelations` seam; build when a real version chain shows up.
-- **LibKey remainder** (ADR-0016): `api` mode (blocked on Third Iron),
-  doctor link-mode probe, init Library-List discovery. Keyless link route
-  is live and sufficient.
+- **LibKey remainder** (ADR-0016): `api` mode is built; confirm it
+  against the live API with a real key. Doctor provider probes and init
+  Library-List discovery remain.
 - **`citation-record/1` durable model** — revisit when export users exist
   beyond the operator.
 - **ILLiad live acceptance** (ADR-0017 3A): wakes if a partner library

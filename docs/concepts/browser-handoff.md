@@ -257,7 +257,7 @@ commits any pending dismissals.
 `[browser.resolvers.<name>]` profiles replace the default institution for a
 selected job. They carry their own `openurl_base_url` and optional
 `shibboleth_entity_id`, `proquest_account_id`, `openathens_domain`, `libkey_mode`, `libkey_library_id`,
-and `document_delivery`; they never inherit a default identity.
+`libkey_api_key`, `libkey_credential_ref`, and `document_delivery`; they never inherit a default identity.
 
 ## Permissions and data boundary
 
@@ -372,7 +372,7 @@ a new attempt. An explicit `papio actions retry-publisher` uses the redirector t
 For multiple libraries, define `[browser.resolvers.<name>]` profiles. Every
 named profile carries its own `openurl_base_url` and optional
 `shibboleth_entity_id`, `proquest_account_id`, `openathens_domain`, `libkey_mode`, `libkey_library_id`,
-and `document_delivery`. A named profile never inherits
+`libkey_api_key`, `libkey_credential_ref`, and `document_delivery`. A named profile never inherits
 the default profile's login identity, so a job stays with the institution that
 was selected for it. The complete key constraints and profile syntax are in the
 [Configuration reference](../reference/config-reference.md#browserresolvers).
