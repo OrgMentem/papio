@@ -295,6 +295,32 @@ func (a *sessionArbitration) consumeDemotedNotice(sessionID string) bool {
 	return true
 }
 
+// oneShotLatches records which once-only frames one Sync call took.
+type oneShotLatches struct {
+	holderAck     bool
+	demotedNotice bool
+	devReload     string
+}
+
+// rearm puts back the latches of frames that never left the daemon. A latch
+// whose session changed role since stays consumed: its frame is no longer true.
+func (a *sessionArbitration) rearm(sessionID string, consumed oneShotLatches) {
+	if session := a.pending[sessionID]; session != nil && consumed.demotedNotice {
+		session.demotedNotice = true
+	}
+	if !a.isHolder(sessionID) {
+		return
+	}
+	if consumed.holderAck {
+		a.holder.needsAck = true
+	}
+	if consumed.devReload != "" && a.holder.pendingDevReload == "" {
+		a.holder.pendingDevReload = consumed.devReload
+		// Nothing went on the wire, so no reload is under way to reserve for.
+		a.clearReloadReservation()
+	}
+}
+
 func (a *sessionArbitration) consumeAdapterUpgradeRepair(now time.Time) *browserSession {
 	if a.holder == nil ||
 		a.holder.Outdated ||

@@ -1207,7 +1207,7 @@ var ErrOutboundFrame = errors.New("outbound frame self-validation failed")
 // error frame instructing the extension to re-hello. Only the holder session
 // receives offer/cancel traffic; goodbye releases the session immediately.
 // Every outbound frame is self-validated by the same decoder before it leaves.
-func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frames []json.RawMessage) ([]json.RawMessage, error) {
+func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frames []json.RawMessage) (_ []json.RawMessage, syncErr error) {
 	b.mu.Lock()
 	b.reofferRanThisSync = map[string]bool{}
 	generationAtStart := b.arbitration.generation()
@@ -1229,8 +1229,18 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 		b.applyPromotion(pollDecision.transition, reason)
 	}
 
+	// The frames below are sent once per latch. An error discards the whole
+	// reply, so it must put back every latch this call consumed: a promoted
+	// browser that never hears its holder ack drops each offer it is sent.
+	var consumed oneShotLatches
+	defer func() {
+		if syncErr != nil {
+			b.arbitration.rearm(sessionID, consumed)
+		}
+	}()
 	var out []json.RawMessage
 	if promoted := b.arbitration.consumeHolderAck(sessionID); promoted != nil {
+		consumed.holderAck = true
 		if promoted.Outdated {
 			// A promoted session skipped the hello path where the outdated
 			// gate normally answers; staying silent would leave an
@@ -1252,6 +1262,7 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 	// the same frame a denied hello gets, so its UI can stop claiming a live
 	// papio connection and name the browser that now holds one.
 	if b.arbitration.consumeDemotedNotice(sessionID) {
+		consumed.demotedNotice = true
 		busy, err := b.sessionBusy("")
 		if err != nil {
 			return nil, err
@@ -1269,6 +1280,7 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 		// Reserve from successful construction of the frame that will go on
 		// the wire, not from the earlier latch.
 		b.arbitration.emitDevReload(sessionID, reloadID, now)
+		consumed.devReload = reloadID
 		out = append(out, frame)
 	}
 	for _, raw := range frames {
@@ -1396,6 +1408,13 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 			if pending != nil {
 				pending.delivered = deliveredBefore[id]
 			}
+		}
+		if len(out) != 0 && !errors.Is(err, ErrInvalidFrame) && !errors.Is(err, ErrOutboundFrame) {
+			// These frames answer work that has already happened: a hello, a
+			// request, a finished agent decision. They do not depend on the
+			// offers, which the next poll builds again.
+			log.Printf("papio: browser offers unavailable, replying without them: %v", err)
+			return out, nil
 		}
 		return nil, err
 	}
