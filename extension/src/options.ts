@@ -182,11 +182,23 @@ function render(
   }
 }
 
+/** Chrome never removes a host permission the manifest requires, and refuses
+ * the whole call when one is named. Firefox treats the same ones as optional,
+ * so they are left out only after the browser refused. */
+async function revokeOrigins(origins: readonly string[]): Promise<void> {
+  try {
+    await chrome.permissions.remove({ origins: [...origins] });
+  } catch (error) {
+    const optional = origins.filter((origin) => !coveredByManifest(origin));
+    if (optional.length === 0 || optional.length === origins.length) throw error;
+    await chrome.permissions.remove({ origins: optional });
+  }
+}
+
 // Bulk grants keep Firefox's one-click prompt. Revocation includes the broad
 // optional origin so its label remains true when that grant is active.
 function wireProviderBulk(sources: readonly Source[]): void {
   const origins = [...new Set(sources.flatMap(sourceOrigins))];
-  const revokeOrigins = [...origins, ALL_SITES_ORIGIN];
   const grantAll = document.getElementById("grant-all");
   const revokeAll = document.getElementById("revoke-all");
   if (grantAll instanceof HTMLButtonElement) {
@@ -201,8 +213,7 @@ function wireProviderBulk(sources: readonly Source[]): void {
   }
   if (revokeAll instanceof HTMLButtonElement) {
     revokeAll.addEventListener("click", () => {
-      const change = chrome.permissions.remove({ origins: revokeOrigins });
-      void change.then(
+      void revokeOrigins([...origins, ALL_SITES_ORIGIN]).then(
         () => void renderPermissionLists(true),
         () => void renderPermissionLists(true),
       );

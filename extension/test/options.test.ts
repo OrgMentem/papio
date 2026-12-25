@@ -27,6 +27,8 @@ interface OptionsPage {
 }
 
 interface OptionsPageOptions {
+  /** The manifest's required host permissions. */
+  manifestHosts?: readonly string[];
   origins?: readonly string[];
   removeTakesEffect?: boolean;
   pageCaptureConsent?: boolean;
@@ -105,7 +107,7 @@ async function optionsDocument(options: OptionsPageOptions = {}): Promise<Option
         },
       },
       runtime: {
-        getManifest: () => ({ version: "0.0.0", host_permissions: [] }),
+        getManifest: () => ({ version: "0.0.0", host_permissions: options.manifestHosts ?? [] }),
         sendMessage: async (message: { type: string; request?: Record<string, unknown> }) => {
           runtimeMessages.push({ type: message.type, request: message.request ?? {} });
           return {};
@@ -579,4 +581,28 @@ test("revoking all-sites access clears the stored opt-in", async () => {
   await settle();
   expect(page.document.getElementById("in-page-toast-row")?.hasAttribute("hidden")).toBe(true);
   expect(page.storageValues["papio_in_page_toast_v1"]).toBe(false);
+});
+
+test("revoke all works in Chrome, which never removes the manifest's own host permissions", async () => {
+  const required: string[] = JSON.parse(
+    readFileSync(new URL("../manifest.json", import.meta.url), "utf8"),
+  ).host_permissions;
+  const page = await optionsDocument({
+    manifestHosts: required,
+    origins: [...required, "https://*.jstor.org/*", "https://*.nature.com/*"],
+  });
+  // Chrome refuses the whole call, removing nothing, if any origin is required.
+  const permissions = (globalThis as unknown as { chrome: { permissions: { remove(p: { origins: string[] }): Promise<boolean> } } })
+    .chrome.permissions;
+  const remove = permissions.remove;
+  permissions.remove = async (request) => {
+    if (request.origins.some((origin) => required.includes(origin)))
+      throw new Error("You cannot remove required permissions.");
+    return remove(request);
+  };
+
+  (page.document.getElementById("revoke-all") as HTMLButtonElement).click();
+  await settle();
+  await settle();
+  expect([...page.grantedOrigins].sort()).toEqual([...required].sort());
 });

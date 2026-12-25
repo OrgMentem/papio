@@ -230,6 +230,9 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **"Revoke all provider access" works in Chrome.** The button did nothing:
+  Chrome refused the whole request because it named the Ex Libris hosts that
+  every install includes. Those two stay on in Chrome; the rest are revoked.
 - **Allowing access to a provider always resumes its papers.** If the
   extension's background worker was asleep when you allowed it, *papio* went
   on asking for access it already had.
