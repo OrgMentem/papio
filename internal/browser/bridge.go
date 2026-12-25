@@ -37,6 +37,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"papio/internal/acquisitionagent"
 	"papio/internal/app"
@@ -6019,7 +6020,9 @@ func pageAcquireRequest(payload *protocol.PageAcquirePayload) (protocol.WorkRequ
 		Identifiers:    &protocol.Identifiers{DOI: normalizedDOI},
 	}
 	title := strings.TrimSpace(payload.Title)
-	if len(title) >= 3 && len(title) <= 500 {
+	// Characters, not bytes: WorkRequest validation counts characters, and a
+	// title it refuses fails the whole request although the DOI is enough.
+	if n := utf8.RuneCountInString(title); n >= 3 && n <= 500 {
 		request.Title = title
 	}
 	identity := "doi:" + normalizedDOI

@@ -2292,6 +2292,41 @@ func TestPageAcquireSubmitsNormalizedDOI(t *testing.T) {
 	}
 }
 
+// The title is optional beside a DOI, and its bounds count characters: a title
+// outside them is left out, never a reason to refuse the paper.
+func TestPageAcquireBoundsTitleInCharacters(t *testing.T) {
+	long := strings.Repeat("\u8ad6", 200)
+	for _, test := range []struct{ name, title, want string }{
+		{"two characters, six bytes", "\u8ad6\u6587", ""},
+		{"three characters", "\u8ad6\u6587\u96c6", "\u8ad6\u6587\u96c6"},
+		{"200 characters, 600 bytes", long, long},
+		{"over the limit", strings.Repeat("\u8ad6", 501), ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b, jobs, _, _ := newBridge(t)
+			runSync(t, b, hello())
+			msgs, _ := runSync(t, b, inFrame(t, protocol.MsgPageAcquire, "", protocol.PageAcquirePayload{
+				URL: "https://publisher.example.edu", DOI: "10.1000/example.42", Title: test.title,
+			}))
+			ack := firstOfType(msgs, protocol.MsgPageAcquireAck)
+			if ack == nil {
+				t.Fatalf("no page_acquire_ack in %v", msgs)
+			}
+			payload := ack.Payload.(*protocol.PageAcquireAckPayload)
+			if payload.Error != "" || payload.JobID == "" {
+				t.Fatalf("page_acquire_ack = %#v, want a submitted job", payload)
+			}
+			row, err := jobs.Get(context.Background(), payload.JobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.Work.Title != test.want {
+				t.Fatalf("submitted title = %q, want %q", row.Work.Title, test.want)
+			}
+		})
+	}
+}
+
 func TestPageAcquireRejectedInputReturnsErrorWithoutSubmit(t *testing.T) {
 	tests := []struct {
 		name          string
