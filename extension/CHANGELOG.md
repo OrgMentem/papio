@@ -230,6 +230,10 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **Closing a provider's sign-in tab always ends that sign-in.** If the
+  extension's background worker was asleep when you closed it, *papio* missed
+  the close and kept the paper waiting, which could hold up other papers from
+  the same institution.
 - **The *papio* tab group folds again after a sign-in.** It stayed expanded
   when the signed-in tab closed within five seconds.
 - **Closing several papers at once shows one notice.** Two tabs closed

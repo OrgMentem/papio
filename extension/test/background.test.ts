@@ -32669,3 +32669,33 @@ test("the group collapses again when the signed-in tab closes inside the debounc
   for (const x of h.timers.filter((x) => x.ms <= 5_000)) await x.fn();
   expect(h.tabGroups!.live.get(g)?.collapsed).toBe(true);
 });
+
+for (const wakes of [false, true])
+  test(`closing a provider's sign-in child tab ends the sign-in${wakes ? " when the close wakes the worker" : " after a worker restart"}`, async () => {
+    const ids = { jobID: "job_child_close", candidateID: "cand_child_close", claimID: "claim_child_close", bindingID: "bind_child_close" };
+    const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+    installManagedTabLedger(h, {});
+    await h.bridge.start();
+    const { tabID, acked } = await signInAtIdP(h, ids);
+    h.tabs.seed({ id: 300, url: "https://viewer.example/session/login", status: "complete", openerTabId: tabID });
+    await (Reflect.get(h.bridge, "enterSignInWait") as (jobID: string, tab: number) => Promise<void>).call(h.bridge, ids.jobID, 300);
+    await settle();
+    // A new worker is a new native host session, so the holder generation rises.
+    const hello = helloAck({ features: CLAIM_SURFACE_FEATURES, resolver_origins: ["https://resolver.example.edu"], browser_holder_generation: 2 });
+    const live = restartWorker(h);
+    if (wakes) {
+      const starting = live.bridge.start();
+      const closing = h.tabs.userClose(300);
+      await Promise.all([starting, closing]);
+      await live.port.inbound(hello);
+    } else {
+      await live.bridge.start();
+      await live.port.inbound(hello);
+      await settle();
+      await h.tabs.userClose(300);
+    }
+    await ackClaimObservations(live, acked);
+    const closed = h.frames().filter((f) => f.type === "claim_observation" && f.payload["event_kind"] === "owner_closed");
+    expect(closed).toHaveLength(1);
+    expect(findByJob(live.backend.store, ids.jobID)).toBeUndefined();
+  });

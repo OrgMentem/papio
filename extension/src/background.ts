@@ -5823,11 +5823,9 @@ export class Bridge {
       await this.reconcileNavigationErrorMarkers();
     });
     await this.signIn.restore();
-    // A sign-in page in a child tab, and the ordinals its wall renewals
-    // spent, outlive the worker in its record.
+    // The ordinals a sign-in's wall renewals spent outlive the worker in its
+    // record.
     for (const record of Object.values(await this.signIn.snapshot())) {
-      if (record.page_tab_id !== undefined && !this.signInPageTabs.has(record.job_id))
-        this.signInPageTabs.set(record.job_id, record.page_tab_id);
       if (record.renewal_occurrence !== undefined && record.renewal_next_ordinal !== undefined)
         this.wallRenewalOrdinals.set(record.renewal_occurrence,
           Math.max(this.wallRenewalOrdinals.get(record.renewal_occurrence) ?? 0, record.renewal_next_ordinal));
@@ -7507,6 +7505,12 @@ export class Bridge {
       // The fence must be known before any job can ask hasDelegatedAuthority:
       // an unread fence blocks positive effects.
       await this.control.load();
+      // A sign-in page in a child tab outlives the worker in its record. Tab
+      // events wait for this barrier alone, and the close of such a child can
+      // be the very event that woke the worker.
+      for (const record of Object.values(await this.signIn.snapshot()))
+        if (record.page_tab_id !== undefined)
+          this.signInPageTabs.set(record.job_id, record.page_tab_id);
       this.hydrated = true;
       await this.update((current) => current);
     });
