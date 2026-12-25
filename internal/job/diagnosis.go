@@ -164,7 +164,7 @@ func Diagnose(row *Row, actions []HumanAction, events []map[string]any) Diagnosi
 	case StateUnavailable:
 		d.Reason = DiagnosisReasonUnavailable
 		d.Why = "papio has no remaining automatic route for this job"
-		d.Next = "inspect papio jobs get and decide whether an explicit retry is warranted"
+		d.Next = "run papio jobs get to list the next steps; if you have the PDF, run papio jobs supply-pdf"
 	case StateReady, StateImported:
 		d.Reason = DiagnosisReasonComplete
 		d.Why = "the acquisition reached a terminal successful state"

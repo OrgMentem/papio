@@ -51,8 +51,11 @@ func TestJobsGetWaitStopsOnTerminalAndHumanStates(t *testing.T) {
 			if polls != 1 {
 				t.Fatalf("polled %d times on %s; want it to stop at once", polls, state)
 			}
-			if want := "job_wait\t" + state + "\ttitle:Waited\n"; out.String() != want {
-				t.Fatalf("stdout = %q, want %q", out.String(), want)
+			// An unavailable job's line is followed by its next steps, which
+			// TestJobsGetNamesTheNextStepsForAnUnavailableJob covers.
+			got, steps, _ := strings.Cut(out.String(), "  next steps:\n")
+			if want := "job_wait\t" + state + "\ttitle:Waited\n"; got != want || (steps != "") != (state == job.StateUnavailable) {
+				t.Fatalf("stdout = %q, want %q, with next steps only when unavailable", out.String(), want)
 			}
 		})
 	}

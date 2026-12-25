@@ -22,6 +22,7 @@ import (
 	"papio/internal/api"
 	"papio/internal/app"
 	"papio/internal/config"
+	"papio/internal/errcat"
 	"papio/internal/incident"
 	"papio/internal/ipc"
 	"papio/internal/job"
@@ -530,8 +531,13 @@ func newJobsCommand(opt *options) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				var steps []errcat.NextStep
+				if detail.Job != nil {
+					cfg, _ := opt.loadConfig() // best-effort, as in status
+					steps = errcat.NextSteps(&detail.Job.Row, detail.Events, cfg)
+				}
 				if opt.jsonOutput {
-					return opt.printJSON(detail)
+					return opt.printJSON(jobGetResult{JobDetailV3: detail, NextSteps: steps})
 				}
 				consumerColumn := ""
 				if detail.Job.Consumer != nil {
@@ -551,7 +557,11 @@ func newJobsCommand(opt *options) *cobra.Command {
 				if err := printDeliverySection(opt, detail.Delivery); err != nil {
 					return err
 				}
-				return nil
+				if len(steps) == 0 {
+					return nil
+				}
+				_, err = fmt.Fprintf(opt.out, "  next steps:\n%s", renderNextSteps(steps))
+				return err
 			},
 		}
 		command.Flags().BoolVar(&wait, "wait", false, "wait for completion or human action")

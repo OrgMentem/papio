@@ -192,6 +192,9 @@ func newAcquireCommand(opt *options) *cobra.Command {
 				if g := errcat.WaitGuidanceWithOpenAction(detail.Job.State, reason, detail.Job.Policy.Resolver, detail.Job.Policy.AccessMode, bareActions(detail.Actions), cfg); g != "" {
 					prose += "\n" + g
 				}
+				if steps := renderNextSteps(errcat.NextSteps(&detail.Job.Row, detail.Events, cfg)); steps != "" {
+					prose += "\n" + strings.TrimSuffix(steps, "\n")
+				}
 			}
 			return opt.printResult(acquireWaitResult{JobDetailV2: detail, Existing: submitted.Existing}, "%s", prose)
 		},

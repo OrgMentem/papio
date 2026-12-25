@@ -29,10 +29,11 @@ func newJobsSupplyPDFCommand(opt *options) *cobra.Command {
 			"data directory and runs the same checks as a browser download: the PDF must be readable\n" +
 			"and must be the requested work. A PDF of a different work goes to identity review or is\n" +
 			"rejected; it never becomes ready unchecked. Your original file is not changed.\n\n" +
-			"The job must still be open: queued, resolving, fetching, waiting to retry (retry_wait),\n" +
-			"or awaiting a human download. A finished job (ready, imported, unavailable, failed, or\n" +
-			"cancelled) cannot take a PDF: submit the work again with `papio acquire`, then supply the\n" +
-			"PDF to the new job id.\n\n" +
+			"The job can be queued, resolving, fetching, waiting to retry (retry_wait), awaiting a\n" +
+			"human download, or unavailable. If papio rejects a PDF for an unavailable job, the job\n" +
+			"stays unavailable and you can supply another file. A ready, imported, failed, or\n" +
+			"cancelled job cannot take a PDF: submit the work again with `papio acquire`, then supply\n" +
+			"the PDF to the new job id.\n\n" +
 			"Use add-component for supplements and appendices.",
 		Annotations: map[string]string{"mcp:hidden": "true"},
 		Args:        cobra.ExactArgs(2),
@@ -66,10 +67,13 @@ func newJobsSupplyPDFCommand(opt *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// A rejected PDF changed nothing and the job still waits for a
+			// A rejected PDF changed nothing and the job can still take another
 			// file, so the exit status must say it was not accepted. The result
 			// is already on stdout. needs_review is a held-for-human outcome,
 			// not a validation failure, and stays exit 0.
+			if result.Outcome == app.AdoptionRejected && result.State == job.StateUnavailable {
+				return fmt.Errorf("job %s did not accept %s: the PDF was rejected by validation; the job stays unavailable and you can supply a different file", result.JobID, args[1])
+			}
 			if result.Outcome == app.AdoptionRejected {
 				return fmt.Errorf("job %s did not accept %s: the PDF was rejected by validation; the job still waits for a different file", result.JobID, args[1])
 			}

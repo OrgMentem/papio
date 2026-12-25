@@ -980,10 +980,11 @@ file. The outcome is one of these:
 - `accepted`: the PDF passed, and the job is `ready`.
 - `needs_review`: the PDF names a different work, or it is encrypted or holds
   active content. The job waits for your review action.
-- `rejected`: the PDF failed validation. The job waits for a different file.
+- `rejected`: the PDF failed validation. The job waits for a different file. An
+  `unavailable` job stays `unavailable`.
 
-The job must still be open: `queued`, `resolving`, `fetching`, `retry_wait`,
-or `awaiting_human`. A paywalled job often waits in `retry_wait` between
+The job can be `queued`, `resolving`, `fetching`, `retry_wait`,
+`awaiting_human`, or `unavailable`. A paywalled job often waits in `retry_wait` between
 attempts; the command takes it from there. The command refuses a job that is
 validating or waiting for review, and a `resolving` or `fetching` job that
 *papio* is working on at that moment. Try again when `papio jobs get <job-id>`
@@ -997,12 +998,34 @@ reads the file. If it then fails before validation starts, it puts a
 `queued`, so it stays in `awaiting_human` with a `manual_download` action, and
 the error says that the job is parked awaiting a PDF. Supply the PDF again.
 
-A finished job (`ready`, `imported`, `unavailable`, `failed`, or `cancelled`)
-cannot take a PDF. Submit the work again, for example with
+An `unavailable` job takes a PDF directly; you do not submit the work again.
+If the PDF is rejected, or the command fails before validation starts, the job
+goes back to `unavailable` with the reason it had, and you can supply another
+file.
+
+A `ready`, `imported`, `failed`, or `cancelled` job cannot take a PDF. Submit the work again, for example with
 `papio acquire --doi <doi>`, and then supply the PDF to the new job id. The
 command prints this remedy when it refuses a finished job.
 
 `papio stats producers` counts a supplied PDF as `manual`.
+
+### When papio could not get a paper
+
+An `unavailable` job is not a dead end. `papio jobs get <job-id>` and
+`papio status` list the next steps for it, best first:
+
+1. Give *papio* the PDF, if you have it, with `papio jobs supply-pdf`.
+2. Retry the job so that your library's document delivery can request the paper.
+   This step appears only when document delivery is configured for the job's
+   institution, the access mode uses it, and the work has an identifier.
+3. Do nothing. *papio* checks the paper again by itself, once, after the date it
+   shows (`[zotio] unavailable_recheck_days`). If it already did, the step names
+   the new job.
+
+If the browser dropped the paper without a reason, the first step is
+`papio jobs redrive <job-id> --revision 0`, which opens it again. With `--json`,
+both commands return the steps as `next_steps`, each with `kind`, `text`, and
+where they apply `command` and `at`.
 
 Use `papio jobs add-component <job-id> <path> --role supplement` (or `appendix`)
 for supplements and appendices. The job must be ready or imported. The file can

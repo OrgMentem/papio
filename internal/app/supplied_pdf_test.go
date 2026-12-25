@@ -603,3 +603,145 @@ func TestSupplyPDFRefusesAStagedFileOverTheFetchLimit(t *testing.T) {
 	}
 	assertStagedFileGone(t, svc, id, name)
 }
+
+// unavailableJob settles a job as unavailable with reason, the way an
+// exhausted acquisition does.
+func unavailableJob(t *testing.T, jobs *job.Store, requestID string, reason job.TerminalReason) string {
+	t.Helper()
+	id := createLiveJob(t, jobs, requestID, [2]string{job.StateQueued, job.StateResolving})
+	if err := jobs.Transition(context.Background(), id, job.StateResolving, job.StateUnavailable,
+		map[string]any{"reason": string(reason)}, job.WithTerminalReason(reason)); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// A PDF is what an unavailable job lacks, so the same job takes it: a
+// matching file makes it ready, and a different work is held for review.
+func TestSupplyPDFReopensAnUnavailableJob(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		validate    ValidateFunc
+		wantOutcome string
+		wantState   string
+	}{
+		{"matching", passValidation(), AdoptionAccepted, job.StateReady},
+		{"contradicted DOI", excerptValidation("DOI: 10.9999/other-paper\nSome unrelated title and content\n"),
+			AdoptionNeedsReview, job.StateNeedsReview},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			svc, jobs := newTestService(t)
+			svc.Validate = tc.validate
+			id := unavailableJob(t, jobs, "wr_supply_unavailable", job.TerminalReasonNoEntitlement)
+			// Conservative mode leaves this advisory open on an unavailable job.
+			if _, err := jobs.OpenHumanAction(ctx, id, job.InformationalActionKind, "advisory", job.Access(false, "")); err != nil {
+				t.Fatal(err)
+			}
+			name := stageSupplied(t, svc, id, "supplied.pdf", pdfBytes("from the author"))
+			got, err := svc.SupplyPDF(ctx, id, name)
+			if err != nil {
+				t.Fatalf("supply: %v", err)
+			}
+			row, err := jobs.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Outcome != tc.wantOutcome || row.State != tc.wantState || row.TerminalReason != "" {
+				t.Fatalf("outcome %q, job %s reason %q; want %q %s with no terminal reason",
+					got.Outcome, row.State, row.TerminalReason, tc.wantOutcome, tc.wantState)
+			}
+			if openActionKinds(t, jobs, id)[job.InformationalActionKind] {
+				t.Fatal("the advisory outlived the recovery")
+			}
+			assertStagedFileGone(t, svc, id, name)
+		})
+	}
+}
+
+// Trying a file must not cost the settled outcome: a rejected PDF, and a
+// supply that fails after the park, both leave the job as it was.
+func TestSupplyPDFLeavesAnUnavailableJobUnavailableWhenItDoesNotTakeTheFile(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, svc *Service, jobs *job.Store, id string)
+		check func(t *testing.T, got SupplyResult, err error)
+	}{
+		{"rejected", func(t *testing.T, svc *Service, jobs *job.Store, id string) {
+			svc.Validate = excerptValidation("Methods for Cultivating Greenhouse Tomatoes\nby Robert Smith\n2021\n")
+			row, err := jobs.Get(context.Background(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := jobs.EnrichWorkRequestMetadata(context.Background(), row.WorkRequestID,
+				"SUVA: A Probabilistic Framework for Auditing LLMs with an Application to Social Preferences",
+				[]string{"Yan Leng", "Yuan Yuan"}, 2026); err != nil {
+				t.Fatal(err)
+			}
+		}, func(t *testing.T, got SupplyResult, err error) {
+			if err != nil || got.Outcome != AdoptionRejected {
+				t.Fatalf("supply = %+v, %v; want rejected", got, err)
+			}
+		}},
+		{"failed after the park", func(t *testing.T, svc *Service, jobs *job.Store, id string) {
+			svc.Validate = passValidation()
+			failCandidateInsert(t, jobs)
+		}, func(t *testing.T, _ SupplyResult, err error) {
+			if err == nil || !strings.Contains(err.Error(), "injected candidate failure") {
+				t.Fatalf("supply error = %v; want the injected failure", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			svc, jobs := newTestService(t)
+			id := unavailableJob(t, jobs, "wr_supply_unavailable_kept", job.TerminalReasonNoEntitlement)
+			if _, err := jobs.OpenHumanAction(ctx, id, job.InformationalActionKind, "advisory", job.Access(false, "")); err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, svc, jobs, id)
+			name := stageSupplied(t, svc, id, "supplied.pdf", pdfBytes("not taken"))
+			got, err := svc.SupplyPDF(ctx, id, name)
+			tc.check(t, got, err)
+			row, err := jobs.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.State != job.StateUnavailable || row.TerminalReason != string(job.TerminalReasonNoEntitlement) || row.LeaseOwner != "" {
+				t.Fatalf("job = %s reason %q lease %q; want unavailable/no_entitlement, unleased", row.State, row.TerminalReason, row.LeaseOwner)
+			}
+			kinds := openActionKinds(t, jobs, id)
+			if kinds["manual_download"] || !kinds[job.InformationalActionKind] {
+				t.Fatalf("open actions = %v; want only the advisory back", kinds)
+			}
+		})
+	}
+}
+
+// The extension's picker saves under the adoption root; the same path runs.
+func TestSupplyPDFFromBrowserReadsOnlyItsReservedDirectory(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := newTestService(t)
+	svc.Validate = passValidation()
+	id := unavailableJob(t, jobs, "wr_supply_browser", job.TerminalReasonNoEntitlement)
+	dir, err := SuppliedPDFDownloadDir(svc.Config.EffectiveAdoptionRoot(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "supplied.pdf"), pdfBytes("picked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SupplyPDFFromBrowser(ctx, id, "../supplied.pdf"); !errors.Is(err, ErrSuppliedPDFName) {
+		t.Fatalf("supply of a path = %v; want ErrSuppliedPDFName", err)
+	}
+	got, err := svc.SupplyPDFFromBrowser(ctx, id, "supplied.pdf")
+	if err != nil || got.Outcome != AdoptionAccepted {
+		t.Fatalf("supply = %+v, %v; want accepted", got, err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("picker directory after supply: %v; want it removed", err)
+	}
+}

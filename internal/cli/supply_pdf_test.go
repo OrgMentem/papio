@@ -82,7 +82,7 @@ func TestSupplyPDFNamesTheAcquireRemedyForAFinishedJob(t *testing.T) {
 	var out, errOut bytes.Buffer
 	root := NewInProcessRoot(&out, &errOut, cfg, func(context.Context, string, any, any) error {
 		return &ipc.RemoteError{
-			Code: "precondition_failed", Message: "the job is unavailable, which is final; it cannot take a supplied PDF",
+			Code: "precondition_failed", Message: "the job is cancelled, which is final; it cannot take a supplied PDF",
 			Detail: &ipc.ErrorDetail{ErrorClass: api.SupplyPDFJobFinishedClass},
 		}
 	})
@@ -90,7 +90,7 @@ func TestSupplyPDFNamesTheAcquireRemedyForAFinishedJob(t *testing.T) {
 	err := root.ExecuteContext(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "submit the work again with `papio acquire`") ||
 		!strings.Contains(err.Error(), "papio jobs supply-pdf <new-job-id> "+source) ||
-		!strings.Contains(err.Error(), "unavailable, which is final") {
+		!strings.Contains(err.Error(), "cancelled, which is final") {
 		t.Fatalf("finished-job refusal = %v; want the acquire remedy and the daemon's reason", err)
 	}
 	stageDir, stageErr := app.SuppliedPDFStagingDir(cfg.DataDir, "job_01")

@@ -47,9 +47,10 @@ var (
 // context may be the reason the supply failed.
 const suppliedPDFCompensationTimeout = 2 * time.Second
 
-// SuppliedPDFJobFinishedError reports a terminal job. A finished job never
-// takes new bytes: the operator submits the work again and supplies the PDF
-// to the new job.
+// SuppliedPDFJobFinishedError reports a job whose end is final: ready,
+// imported, failed, or cancelled. It never takes new bytes: the operator
+// submits the work again and supplies the PDF to the new job. unavailable is
+// not final here, because a PDF is exactly what that job is missing.
 type SuppliedPDFJobFinishedError struct {
 	JobID string
 	State string
@@ -57,6 +58,11 @@ type SuppliedPDFJobFinishedError struct {
 
 func (e *SuppliedPDFJobFinishedError) Error() string {
 	return fmt.Sprintf("job %s is %s, which is final; it cannot take a supplied PDF", e.JobID, e.State)
+}
+
+// takesNoSuppliedPDF reports a state whose end is final for a supplied PDF.
+func takesNoSuppliedPDF(state string) bool {
+	return job.Terminal(state) && state != job.StateUnavailable
 }
 
 // SupplyResult is what SupplyPDF did with one staged file. Outcome is one of
@@ -76,6 +82,21 @@ func SuppliedPDFStagingDir(dataDir, jobID string) (string, error) {
 		return "", fmt.Errorf("invalid job id %q", jobID)
 	}
 	return filepath.Join(dataDir, suppliedPDFDirName, jobID), nil
+}
+
+// SuppliedPDFDownloadDirName is the reserved adoption-root child that holds
+// PDFs the extension's picker saved, one subdirectory per job. It is a
+// sibling of the per-job adoption directories and of grabs/, and no sweep
+// adopts from it: only a manual_supply_request names a file there.
+const SuppliedPDFDownloadDirName = "supplied"
+
+// SuppliedPDFDownloadDir returns <adoptionRoot>/supplied/<jobID>, the only
+// directory SupplyPDFFromBrowser reads from.
+func SuppliedPDFDownloadDir(adoptionRoot, jobID string) (string, error) {
+	if adoptionRoot == "" || !plainFileName(jobID) {
+		return "", fmt.Errorf("invalid job id %q", jobID)
+	}
+	return filepath.Join(adoptionRoot, SuppliedPDFDownloadDirName, jobID), nil
 }
 
 // componentStagingDirName is the data-directory child that holds supplements
@@ -115,7 +136,10 @@ func plainFileName(name string) bool {
 //
 // Unlike a browser download, a supplied PDF is also accepted for a job in
 // retry_wait — where a paywalled job usually sits between attempts — by
-// following retry_wait -> resolving first. A job pinned to a live
+// following retry_wait -> resolving first, and for an unavailable job, which
+// job.Store.ReopenUnavailableTx reopens; if that PDF is rejected or the supply
+// fails before validation, the job goes back to unavailable with the reason it
+// had, so trying a file never costs the settled outcome. A job pinned to a live
 // document-delivery request is refused in every state: its provider request
 // would be left behind, so the operator settles that request first. The
 // refusal is checked up front and again inside the park and the
@@ -126,18 +150,34 @@ func plainFileName(name string) bool {
 // validation took the job, unparkSuppliedPDFJob puts the job back where the
 // state graph allows it.
 func (s *Service) SupplyPDF(ctx context.Context, jobID, name string) (SupplyResult, error) {
-	if !plainFileName(name) {
-		return SupplyResult{}, fmt.Errorf("%w: %q is not a file name", ErrSuppliedPDFName, name)
-	}
 	stageDir, err := SuppliedPDFStagingDir(s.Config.DataDir, jobID)
 	if err != nil {
 		return SupplyResult{}, fmt.Errorf("%w: %w", ErrSuppliedPDFName, err)
+	}
+	return s.supplyPDFFrom(ctx, jobID, stageDir, name)
+}
+
+// SupplyPDFFromBrowser is SupplyPDF for a file the extension's picker saved
+// under SuppliedPDFDownloadDir. PDF bytes never cross native messaging
+// (ADR-0020), so the browser's own download carries them.
+func (s *Service) SupplyPDFFromBrowser(ctx context.Context, jobID, name string) (SupplyResult, error) {
+	stageDir, err := SuppliedPDFDownloadDir(s.Config.EffectiveAdoptionRoot(), jobID)
+	if err != nil {
+		return SupplyResult{}, fmt.Errorf("%w: %w", ErrSuppliedPDFName, err)
+	}
+	return s.supplyPDFFrom(ctx, jobID, stageDir, name)
+}
+
+// supplyPDFFrom runs SupplyPDF for one of the two staging directories.
+func (s *Service) supplyPDFFrom(ctx context.Context, jobID, stageDir, name string) (SupplyResult, error) {
+	if !plainFileName(name) {
+		return SupplyResult{}, fmt.Errorf("%w: %q is not a file name", ErrSuppliedPDFName, name)
 	}
 	row, err := s.Jobs.Get(ctx, jobID)
 	if err != nil {
 		return SupplyResult{}, err
 	}
-	if job.Terminal(row.State) {
+	if takesNoSuppliedPDF(row.State) {
 		return SupplyResult{}, &SuppliedPDFJobFinishedError{JobID: jobID, State: row.State}
 	}
 	// Refused before the staged file is touched, so the operator can supply
@@ -172,7 +212,7 @@ func (s *Service) SupplyPDF(ctx context.Context, jobID, name string) (SupplyResu
 		var stateErr *adoptionStateError
 		if errors.As(err, &stateErr) {
 			// The job can finish between the check above and the park.
-			if job.Terminal(stateErr.state) {
+			if takesNoSuppliedPDF(stateErr.state) {
 				return SupplyResult{}, &SuppliedPDFJobFinishedError{JobID: jobID, State: stateErr.state}
 			}
 			return SupplyResult{}, fmt.Errorf("%w: %w", ErrSuppliedPDFState, err)
@@ -190,7 +230,12 @@ func (s *Service) SupplyPDF(ctx context.Context, jobID, name string) (SupplyResu
 			return s.Jobs.TransitionAwaitingToValidatingForSuppliedPDF(ctx, jobID, candidateID,
 				func(ctx context.Context, tx *sql.Tx) error { return refuseLiveDeliveryRequest(ctx, tx, jobID) })
 		},
-		rejected: s.rejectSuppliedPDF,
+		rejected: func(ctx context.Context, jobID string, access job.AccessClassification) error {
+			if park.from == job.StateUnavailable {
+				return s.restoreSuppliedPDFUnavailable(ctx, jobID, job.StateFetching, park, "supplied_pdf_rejected")
+			}
+			return s.rejectSuppliedPDF(ctx, jobID, access)
+		},
 	})
 	if err != nil && !adopted.validating && park.from != "" {
 		err = s.unparkSuppliedPDFJob(ctx, jobID, park, err)
@@ -233,13 +278,16 @@ type suppliedPDFPark struct {
 	// actionID is the manual_download action the park opened, or 0 when the
 	// park refreshed one that was already open.
 	actionID int64
+	// reopened is what reopening an unavailable job cleared.
+	reopened job.ReopenedUnavailable
 }
 
 // parkSuppliedPDFJob moves a live job to awaiting_human for a supplied PDF
 // and opens a manual_download action, so the adoption fence sees a genuine
 // awaiting-human action; the operator's command is the human gesture that
 // justified the park. queued and retry_wait have no direct edge to
-// awaiting_human, so they follow their legal edge to resolving first.
+// awaiting_human, so they follow their legal edge to resolving first; an
+// unavailable job is reopened by job.Store.ReopenUnavailableTx.
 //
 // Everything happens in one transaction: the state read, the live
 // document-delivery refusal, the transitions and the action. The store has
@@ -261,7 +309,7 @@ func (s *Service) parkSuppliedPDFJob(ctx context.Context, jobID string) (supplie
 	switch current.State {
 	case job.StateAwaitingHuman:
 		return suppliedPDFPark{}, nil
-	case job.StateQueued, job.StateRetryWait, job.StateResolving, job.StateFetching:
+	case job.StateQueued, job.StateRetryWait, job.StateResolving, job.StateFetching, job.StateUnavailable:
 	default:
 		return suppliedPDFPark{}, &adoptionStateError{jobID: jobID, state: current.State}
 	}
@@ -279,7 +327,13 @@ func (s *Service) parkSuppliedPDFJob(ctx context.Context, jobID string) (supplie
 		}
 		from = job.StateResolving
 	}
-	if err := transitionSuppliedPDFTx(ctx, s.Jobs, tx, jobID, from, job.StateAwaitingHuman, "operator_supplied_pdf", "", now); err != nil {
+	park := suppliedPDFPark{from: current.State, retryAt: current.RetryAt}
+	if from == job.StateUnavailable {
+		park.reopened, err = s.Jobs.ReopenUnavailableTx(ctx, tx, jobID, "operator_supplied_pdf", now)
+	} else {
+		err = transitionSuppliedPDFTx(ctx, s.Jobs, tx, jobID, from, job.StateAwaitingHuman, "operator_supplied_pdf", "", now)
+	}
+	if err != nil {
 		return suppliedPDFPark{}, err
 	}
 	var existing int64
@@ -296,7 +350,6 @@ func (s *Service) parkSuppliedPDFJob(ctx context.Context, jobID string) (supplie
 	if err := tx.Commit(); err != nil {
 		return suppliedPDFPark{}, err
 	}
-	park := suppliedPDFPark{from: current.State, retryAt: current.RetryAt}
 	if existing == 0 {
 		park.actionID = actionID
 	}
@@ -324,12 +377,13 @@ func transitionSuppliedPDFTx(ctx context.Context, jobs *job.Store, tx *sql.Tx, j
 }
 
 // unparkSuppliedPDFJob compensates for a supply that failed after
-// parkSuppliedPDFJob parked a queued or retry_wait job and before validation
+// parkSuppliedPDFJob parked a queued, retry_wait or unavailable job and before validation
 // took the job; cause is that failure. A park from resolving or fetching is
 // kept: a job there without a live lease was stranded, and awaiting_human is
 // where a human can reach it.
 //
-// A job from retry_wait goes back to retry_wait with its retry_at, and the
+// A job from unavailable goes back there with its reason. A job from
+// retry_wait goes back to retry_wait with its retry_at, and the
 // action the park opened is cancelled, in one transaction; cause is then
 // returned. queued has no legal edge back from awaiting_human, so a job from
 // there stays parked with its manual_download action, and so does a
@@ -338,7 +392,7 @@ func transitionSuppliedPDFTx(ctx context.Context, jobs *job.Store, tx *sql.Tx, j
 // cause itself goes to the daemon log: it can carry a path, and wrapping it
 // would let its own sentinel hide the notice from the RPC seam.
 func (s *Service) unparkSuppliedPDFJob(ctx context.Context, jobID string, park suppliedPDFPark, cause error) error {
-	if park.from != job.StateQueued && park.from != job.StateRetryWait {
+	if park.from != job.StateQueued && park.from != job.StateRetryWait && park.from != job.StateUnavailable {
 		return cause
 	}
 	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), suppliedPDFCompensationTimeout)
@@ -349,8 +403,8 @@ func (s *Service) unparkSuppliedPDFJob(ctx context.Context, jobID string, park s
 	}
 	log.Printf("papio: supply-pdf for job %s failed after parking it from %s: %v", jobID, park.from, errors.Join(cause, restoreErr))
 	why := "papio cannot return a job to queued"
-	if park.from == job.StateRetryWait {
-		why = "papio could not return it to retry_wait"
+	if park.from != job.StateQueued {
+		why = "papio could not return it to " + park.from
 	}
 	// Kept under the RPC seam's 500-character message bound: past it the
 	// operator would get the bare sentinel, not the parked notice.
@@ -359,7 +413,7 @@ func (s *Service) unparkSuppliedPDFJob(ctx context.Context, jobID string, park s
 }
 
 // restoreSuppliedPDFPark puts a job parkSuppliedPDFJob parked from
-// retry_wait back there. It reports whether the job is still parked by the
+// retry_wait or unavailable back there. It reports whether the job is still parked by the
 // supply: false when it restored the job, or when something else already
 // moved it off awaiting_human. It leaves a job another adoption holds alone.
 func (s *Service) restoreSuppliedPDFPark(ctx context.Context, jobID string, park suppliedPDFPark) (bool, error) {
@@ -375,10 +429,20 @@ func (s *Service) restoreSuppliedPDFPark(ctx context.Context, jobID string, park
 	switch {
 	case current.State != job.StateAwaitingHuman:
 		return false, nil
-	case park.from != job.StateRetryWait || current.LeaseActive(s.Now()):
+	case park.from == job.StateQueued || current.LeaseActive(s.Now()):
 		return true, nil
 	}
 	now := store.FormatTime(s.Now())
+	if park.from == job.StateUnavailable {
+		if err := s.Jobs.RestoreUnavailableTx(ctx, tx, jobID, job.StateAwaitingHuman, park.reopened,
+			map[string]any{"reason": "operator_supplied_pdf_failed"}, now); err != nil {
+			return true, err
+		}
+		if err := tx.Commit(); err != nil {
+			return true, err
+		}
+		return false, nil
+	}
 	retryAt := park.retryAt
 	if retryAt == "" {
 		retryAt = now
@@ -398,6 +462,21 @@ func (s *Service) restoreSuppliedPDFPark(ctx context.Context, jobID string, park
 		return true, err
 	}
 	return false, nil
+}
+
+// restoreSuppliedPDFUnavailable settles a job parkSuppliedPDFJob reopened back
+// to unavailable from from, with the reason it had.
+func (s *Service) restoreSuppliedPDFUnavailable(ctx context.Context, jobID, from string, park suppliedPDFPark, reason string) error {
+	tx, err := s.Jobs.S.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.Jobs.RestoreUnavailableTx(ctx, tx, jobID, from, park.reopened,
+		withSuppressionDetail(ctx, map[string]any{"reason": reason}), store.FormatTime(s.Now())); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // suppliedPDFFailureSummary names why a supply failed in words that carry no

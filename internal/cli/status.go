@@ -50,6 +50,8 @@ type statusJob struct {
 	Institution  string `json:"institution,omitempty"`
 	Command      string `json:"command,omitempty"`
 	QuietReason  string `json:"quiet_reason,omitempty"`
+	// NextSteps is set for an unavailable job only.
+	NextSteps []errcat.NextStep `json:"next_steps,omitempty"`
 }
 
 // statusFollowInterval is the --follow refresh period; tests shorten it.
@@ -227,6 +229,7 @@ func buildStatusSnapshot(rows []job.Row, details map[string]api.JobDetail, now t
 			item.Category = exp.Category
 			item.Guidance = exp.Guidance
 			item.Command = exp.Command
+			item.NextSteps = errcat.NextSteps(&row, detail.Events, cfg)
 			var current *job.HumanAction
 			for i := range detail.Actions {
 				action := &detail.Actions[i]
@@ -490,6 +493,9 @@ func renderStatusRefresh(out io.Writer, snapshot statusSnapshot, terminal bool) 
 					if _, err := fmt.Fprintf(out, "    → %s\n", store.StripTerminalControls(item.Command)); err != nil {
 						return err
 					}
+				}
+				if _, err := fmt.Fprint(out, renderNextSteps(item.NextSteps)); err != nil {
+					return err
 				}
 			}
 		}
