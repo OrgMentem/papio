@@ -384,3 +384,19 @@ func assertBibTeXFieldsBalanced(t *testing.T, out string) {
 		t.Fatalf("BibTeX output has no fields:\n%s", out)
 	}
 }
+
+// Works without identifiers are told apart by their metadata in any script.
+func TestIdentityDistinguishesNonLatinMetadata(t *testing.T) {
+	a := Record{Title: "机器学习", Authors: []string{"王伟"}, Year: 2020}
+	b := Record{Title: "量子计算", Authors: []string{"李娜"}, Year: 2020}
+	kept, collapsed := Dedupe([]Record{a, b})
+	if len(kept) != 2 || collapsed != 0 {
+		t.Fatalf("kept %d, collapsed %d; want both works", len(kept), collapsed)
+	}
+	if a.Key() == b.Key() {
+		t.Fatalf("distinct works share citation key %q", a.Key())
+	}
+	if _, collapsed := Dedupe([]Record{a, a}); collapsed != 1 {
+		t.Fatal("a repeated work must still collapse")
+	}
+}

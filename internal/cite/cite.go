@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"papio/internal/store"
 	"papio/internal/work"
@@ -98,7 +99,7 @@ func (r Record) Identity() string {
 	if len(r.Authors) > 0 {
 		first = r.Authors[0]
 	}
-	return "meta:" + normalizeKeyText(r.Title) + "|" + normalizeKeyText(first) + "|" + strconv.Itoa(r.Year)
+	return "meta:" + normalizeIdentityText(r.Title) + "|" + normalizeIdentityText(first) + "|" + strconv.Itoa(r.Year)
 }
 
 // Key is the stable citation key: firstauthor-year-titleword-hash6. The
@@ -373,6 +374,16 @@ func normalizeKeyText(value string) string {
 		}
 	}
 	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// normalizeIdentityText is normalizeKeyText for the duplicate identity: it
+// keeps letters of every script. Reducing them to spaces would give all works
+// without identifiers in a non-Latin script one identity, and Dedupe would
+// drop all but the first. Combining marks are part of the word in many scripts.
+func normalizeIdentityText(value string) string {
+	return strings.Join(strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r)
+	}), " ")
 }
 
 // Formats lists the supported export formats in documentation order.
