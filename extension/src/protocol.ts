@@ -67,6 +67,8 @@ export type BrowserMessageType =
   | "triage_counts_response"
   | "triage_decide"
   | "triage_decide_result"
+  | "triage_decide_batch"
+  | "triage_decide_batch_result"
   | "human_action_resolve"
   | "human_action_resolve_result"
   | "delivery_reconcile_request"
@@ -1042,6 +1044,42 @@ export interface TriageDecideResultPayload {
   detail?: string;
 }
 
+/** Feature gate and bounds for triage_decide_batch. The bounds keep the largest
+ * legal request and result under MAX_BROWSER_MESSAGE_BYTES; the arithmetic is
+ * in internal/protocol/triage_batch.go. */
+export const TRIAGE_DECIDE_BATCH_FEATURE = "triage_decide_batch_v1";
+export const MAX_TRIAGE_DECIDE_BATCH = 50;
+export const MAX_TRIAGE_BATCH_ITEM_ID_CHARS = 512;
+export const MAX_TRIAGE_BATCH_DETAIL_CHARS = 200;
+export const TRIAGE_BATCH_HIT_ID_RE = /^hit:[^\0]+$/;
+export const TRIAGE_BATCH_ACTION_ID_RE = /^action:[1-9][0-9]{0,15}$/;
+
+/** One batch decision. A watch hit takes acquire or dismiss without a revision;
+ * a human action takes dismiss or reject and must carry the revision the user
+ * saw. Accept is absent: each accept is bound to a viewed file's SHA-256. */
+export interface TriageDecideBatchEntry {
+  item_id: string;
+  op: "acquire" | "dismiss" | "reject";
+  expected_revision?: number;
+}
+
+export interface TriageDecideBatchPayload {
+  request_id: string;
+  entries: TriageDecideBatchEntry[];
+}
+
+export interface TriageDecideBatchEntryResult {
+  item_id: string;
+  outcome: "applied" | "already_applied" | "conflict" | "error";
+  detail?: string;
+}
+
+/** One result per entry, in request order. */
+export interface TriageDecideBatchResultPayload {
+  request_id: string;
+  results: TriageDecideBatchEntryResult[];
+}
+
 export interface HumanActionResolvePayload {
   request_id: string;
   action_id: number;
@@ -1865,6 +1903,8 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   triage_counts_response: true,
   triage_decide: true,
   triage_decide_result: true,
+  triage_decide_batch: true,
+  triage_decide_batch_result: true,
   human_action_resolve: true,
   human_action_resolve_result: true,
   delivery_reconcile_request: true,
@@ -3226,6 +3266,100 @@ function triageResult(p: Record<string, unknown>, what: string): void {
     fail(`${what}.outcome is invalid`);
   if ("detail" in p) triageText(p, "detail", what, 1000);
 }
+/** Validates one batch list: its size, that each row is an object, and that
+ * each row names a different watch hit or human action. */
+function triageBatchRows(
+  p: Record<string, unknown>,
+  key: "entries" | "results",
+  what: string,
+): Array<{ row: Record<string, unknown>; isAction: boolean }> {
+  const rows = p[key];
+  if (
+    !Array.isArray(rows) ||
+    rows.length < 1 ||
+    rows.length > MAX_TRIAGE_DECIDE_BATCH
+  )
+    fail(`${what}.${key} must hold 1..${MAX_TRIAGE_DECIDE_BATCH} rows`);
+  const seen = new Set<string>();
+  return rows.map((value: unknown) => {
+    const row = asRecord(value, `${what}.${key}`);
+    const id = triageText(row, "item_id", what, MAX_TRIAGE_BATCH_ITEM_ID_CHARS);
+    const isAction = TRIAGE_BATCH_ACTION_ID_RE.test(id);
+    if (!isAction && !TRIAGE_BATCH_HIT_ID_RE.test(id))
+      fail(`${what}.item_id must name a watch hit or a human action`);
+    if (seen.has(id)) fail(`${what}.${key} names an item twice`);
+    seen.add(id);
+    return { row, isAction };
+  });
+}
+
+function triageDecideBatch(p: Record<string, unknown>): void {
+  const what = "triage_decide_batch";
+  requireFields<TriageDecideBatchPayload>(p, what, {
+    request_id: "required",
+    entries: "required",
+  });
+  correlationID(p, "request_id", what);
+  triageBatchEntries(p, what);
+}
+
+/** Lets the background worker refuse a bad page request before it reaches the
+ * wire, with the same rules the wire has. */
+export function isTriageDecideBatchEntries(
+  value: unknown,
+): value is TriageDecideBatchEntry[] {
+  try {
+    triageBatchEntries({ entries: value }, "triage_decide_batch");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function triageBatchEntries(p: Record<string, unknown>, what: string): void {
+  for (const { row, isAction } of triageBatchRows(p, "entries", what)) {
+    requireFields<TriageDecideBatchEntry>(row, what, {
+      item_id: "required",
+      op: "required",
+      expected_revision: "optional",
+    });
+    const op = triageText(row, "op", what, 20);
+    if (isAction) {
+      if (op !== "dismiss" && op !== "reject")
+        fail(`${what}.op must be dismiss or reject for a human action`);
+      if (!("expected_revision" in row))
+        fail(`${what}.expected_revision is required for a human action`);
+      int(row, "expected_revision", what, 1);
+    } else {
+      if (op !== "acquire" && op !== "dismiss")
+        fail(`${what}.op must be acquire or dismiss for a watch hit`);
+      if ("expected_revision" in row)
+        fail(`${what}.expected_revision is only valid for a human action`);
+    }
+  }
+}
+
+function triageDecideBatchResult(p: Record<string, unknown>): void {
+  const what = "triage_decide_batch_result";
+  requireFields<TriageDecideBatchResultPayload>(p, what, {
+    request_id: "required",
+    results: "required",
+  });
+  correlationID(p, "request_id", what);
+  for (const { row } of triageBatchRows(p, "results", what)) {
+    requireFields<TriageDecideBatchEntryResult>(row, what, {
+      item_id: "required",
+      outcome: "required",
+      detail: "optional",
+    });
+    const outcome = triageText(row, "outcome", what, 50);
+    if (!["applied", "already_applied", "conflict", "error"].includes(outcome))
+      fail(`${what}.outcome is invalid`);
+    if ("detail" in row)
+      triageText(row, "detail", what, MAX_TRIAGE_BATCH_DETAIL_CHARS);
+  }
+}
+
 function adapterControlRequestID(
   obj: Record<string, unknown>,
   what: string,
@@ -5429,6 +5563,12 @@ function validatePayload(
     }
     case "triage_decide_result":
       triageResult(p, "triage_decide_result");
+      break;
+    case "triage_decide_batch":
+      triageDecideBatch(p);
+      break;
+    case "triage_decide_batch_result":
+      triageDecideBatchResult(p);
       break;
     case "human_action_resolve": {
       requireFields<HumanActionResolvePayload>(p, "human_action_resolve", {

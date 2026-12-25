@@ -226,3 +226,19 @@ The reserved `retry` operation is implemented for human actions, through
   (`protocol.HostRelayedFeatures`), and without it the extension drops `retry`
   from the rows it shows and sends none.
 - A stopped job whose paper another job has or is getting offers no retry.
+## Amendment: bulk triage
+
+`triage_decide_batch` (feature `triage_decide_batch_v1`) carries up to 50
+decisions in one frame. It is a new message type because both parsers reject
+unknown fields. It keeps the rules above for each entry:
+
+- Each entry is its own compare-and-set mutation with its own outcome. A human
+  action needs `expected_revision`; a watch hit is guarded by its pending digest
+  rows. A stale entry reports `conflict` and does not affect the others.
+- The batch is not atomic and is never replayed after a disconnect. The page
+  reads a new snapshot instead.
+- Accept is not batchable, because it is bound to the bytes the reviewer saw.
+  Captured PDFs (dismissing one deletes a file) and retraction notices also stay
+  single decisions.
+- Undo stays in the page: a dismissal is held for the undo window before any
+  frame is sent. Acquire and reject have no undo, singly or in bulk.

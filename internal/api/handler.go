@@ -428,6 +428,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"triage.decide": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return triageDecide(ctx, raw, system)
 		},
+		TriageBatchMethod: func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return triageDecideBatch(ctx, raw, system)
+		},
 		"activity.list": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return listActivity(ctx, raw, system)
 		},

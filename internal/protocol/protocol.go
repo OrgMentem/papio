@@ -942,6 +942,8 @@ const (
 	MsgTriageCountsResponse            = "triage_counts_response"
 	MsgTriageDecide                    = "triage_decide"
 	MsgTriageDecideResult              = "triage_decide_result"
+	MsgTriageDecideBatch               = "triage_decide_batch"
+	MsgTriageDecideBatchResult         = "triage_decide_batch_result"
 	MsgHumanActionResolve              = "human_action_resolve"
 	MsgHumanActionResolveResult        = "human_action_resolve_result"
 	MsgReviewPreviewRequest            = "review_preview_request"
@@ -1455,6 +1457,7 @@ var HostRelayedFeatures = []string{
 	UnavailableRecoveryFeature,
 	TriageRetryFeature,
 	WorkAcquireFeature,
+	TriageDecideBatchFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
@@ -3797,6 +3800,20 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 		err = decodeTriagePayload(env.Payload, payloadFields, "triage_decide_result", []string{"request_id", "outcome"}, p)
 		if err == nil {
 			err = p.validate("triage_decide_result")
+		}
+		msg.Payload = p
+	case MsgTriageDecideBatch:
+		p := &TriageDecideBatchPayload{}
+		err = decodeTriagePayload(env.Payload, payloadFields, "triage_decide_batch", []string{"request_id", "entries"}, p)
+		if err == nil {
+			err = p.validate()
+		}
+		msg.Payload = p
+	case MsgTriageDecideBatchResult:
+		p := &TriageDecideBatchResultPayload{}
+		err = decodeTriagePayload(env.Payload, payloadFields, "triage_decide_batch_result", []string{"request_id", "results"}, p)
+		if err == nil {
+			err = p.validate()
 		}
 		msg.Payload = p
 	case MsgHumanActionResolve:

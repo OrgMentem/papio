@@ -747,6 +747,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		unavailableRecoveryFeature,
 		triageRetryFeature,
 		workAcquireFeature,
+		protocol.TriageDecideBatchFeature,
 	}
 	var grabs *grab.Service
 	var cohorts *batch.Cohorts
@@ -3548,6 +3549,7 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 			protocol.MsgTermsEffectResultRequest,
 			protocol.MsgStatsRequest, protocol.MsgZoteroAutoFetchRequest, protocol.MsgActivityRequest, protocol.MsgTriageDecide,
 			protocol.MsgUnavailableListRequest, protocol.MsgPdfSupplyRequest,
+			protocol.MsgTriageDecideBatch,
 			protocol.MsgHumanActionResolve, protocol.MsgDeliveryReconcileRequest,
 			protocol.MsgReviewPreviewRequest,
 			protocol.MsgAdapterControlRequest, protocol.MsgAdapterControlApplyResult:
@@ -3622,6 +3624,8 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 
 	case protocol.MsgTriageDecide:
 		return b.triageDecide(ctx, msg.Payload.(*protocol.TriageDecidePayload))
+	case protocol.MsgTriageDecideBatch:
+		return b.triageDecideBatch(ctx, msg.Payload.(*protocol.TriageDecideBatchPayload))
 
 	case protocol.MsgHumanActionResolve:
 		return b.humanActionResolve(ctx, msg.Payload.(*protocol.HumanActionResolvePayload))

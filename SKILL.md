@@ -128,8 +128,10 @@ One line each; run `papio <command> --help` for the full flag set.
   runs it within minutes of an item being added to Zotero.
 - **`watch digest <id>`** + **`acquire --from-digest <id>`** — Review what an alert watch
   found, then queue all of it or only `--keys <id>` rows.
-- **`inbox` / `inbox counts` / `inbox decide <item-id> --op acquire|dismiss`** — The triage
-  queue of reported-but-unacquired works.
+- **`inbox` / `inbox counts` / `inbox decide <item-id>... --op acquire|dismiss|reject`** — The
+  triage queue of reported-but-unacquired works. Several items go in one command; write a
+  human action as `action:<id>@<revision>`. Each item is applied on its own and gets its own
+  `outcome`; any that did not apply makes the command exit nonzero.
 
 ### Acquisition
 
@@ -187,6 +189,7 @@ One line each; run `papio <command> --help` for the full flag set.
 - **`actions dismiss <action-id> --revision <n>`** — Close an action permanently, and
   cancel its job when that action is what parks it (`awaiting_human` handoffs and
   downloads, `needs_review` identity). A cancelled job cannot be retried, so ask first.
+  Several at once: `actions dismiss <id>@<revision>...`; a stale revision fails only its own id.
 - **`browser sessions` / `browser use <id>`** — Which connected browser holds the handoff
   flow, and switching it.
 

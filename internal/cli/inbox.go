@@ -70,9 +70,9 @@ func newInboxCommand(opt *options) *cobra.Command {
 	var deleteGrab bool
 	var revision int64
 	decide := &cobra.Command{
-		Use:   "decide <item-id>",
-		Short: "Acquire, dismiss, or retry one triage inbox item",
-		Long: "Acquire, dismiss, or retry one triage inbox item. <item-id> is the first column\n" +
+		Use:   "decide <item-id>...",
+		Short: "Acquire, dismiss or reject inbox items, or retry one action",
+		Long: "Acquire, dismiss or reject inbox items, or retry one action. <item-id> is the first column\n" +
 			"of `papio inbox` (also `id` in `papio inbox --json`).\n\n" +
 			"Dismissing a captured PDF grab (an item id starting with \"" + triage.PdfGrabIDPrefix + "\")\n" +
 			"permanently deletes the captured file and its grab record; `papio grabs\n" +
@@ -82,17 +82,36 @@ func newInboxCommand(opt *options) *cobra.Command {
 			"\"retry\", and needs that item's --revision. It retries a stopped job, or\n" +
 			"redrives a job whose action has waited past actions.stale_after_seconds.\n\n" +
 			"A decision that did not apply (conflict or invalid) exits nonzero after\n" +
-			"printing its outcome.",
-		Args: cobra.ExactArgs(1),
+			"printing its outcome.\n\n" +
+			"Several watch hits and human actions can be decided in one command. Write\n" +
+			"a human action as action:<id>@<revision>, with the revision from\n" +
+			"`papio actions list`; it takes --op dismiss, or --op reject for an\n" +
+			"identity or unsafe-PDF review. To accept a review, use `papio actions\n" +
+			"resolve`: each accept is bound to the file you inspected. Each item is\n" +
+			"applied on its own, so a stale one fails alone, and a dismissed watch hit\n" +
+			"is dismissed for every watch that found it. With several items, or any\n" +
+			"action:<id>@<revision>, --json prints {\"results\": [...], \"truncated\": bool}.",
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if op != "acquire" && op != "dismiss" && op != "retry" {
-				return usagef("--op must be acquire, dismiss, or retry, got %q", op)
+			if op != "acquire" && op != "dismiss" && op != "retry" && op != "reject" {
+				return usagef("--op must be acquire, dismiss, reject or retry, got %q", op)
 			}
 			if op == "retry" && revision <= 0 {
 				return usagef("--op retry requires --revision; take it from `papio inbox --json`")
 			}
 			if op != "retry" && cmd.Flags().Changed("revision") {
 				return usagef("--revision applies only to --op retry")
+			}
+			if op == "retry" && (len(args) != 1 || strings.Contains(args[0], "@")) {
+				return usagef("--op retry takes one action:<id> and --revision")
+			}
+			// One id without a revision keeps its original path, output shape
+			// and errors.
+			if len(args) > 1 || op == "reject" || (strings.HasPrefix(args[0], triage.HumanActionIDPrefix) && strings.Contains(args[0], "@")) {
+				if cmd.Flags().Changed("watch-scope") || cmd.Flags().Changed("delete-grab") {
+					return usagef("--watch-scope and --delete-grab apply to a single item")
+				}
+				return decideInboxBatch(cmd.Context(), opt, args, op)
 			}
 			params := map[string]any{"item_id": args[0], "op": op}
 			if op == "retry" {
@@ -134,9 +153,9 @@ func newInboxCommand(opt *options) *cobra.Command {
 			}
 		},
 	}
-	decide.Flags().StringVar(&op, "op", "", "acquire, dismiss, or retry")
+	decide.Flags().StringVar(&op, "op", "", "acquire, dismiss, reject or retry")
 	decide.Flags().Int64Var(&revision, "revision", 0, "for retry: revision of the human action, from papio inbox --json")
-	decide.Flags().StringVar(&watchScope, "watch-scope", "all", "for dismiss: all, or a comma-separated list of watch IDs")
+	decide.Flags().StringVar(&watchScope, "watch-scope", "all", "for dismissing one watch hit: all, or a comma-separated list of watch IDs")
 	decide.Flags().BoolVar(&deleteGrab, "delete-grab", false, "confirm that dismissing a captured PDF grab permanently deletes its file")
 
 	command.AddCommand(counts, decide)

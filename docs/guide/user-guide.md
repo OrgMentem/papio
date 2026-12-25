@@ -677,6 +677,19 @@ progress — appears in the card below instead, so the icon is never the thing
 reporting a problem. **Select papers on this page** keeps its full label there:
 it is a different, multi-step action that scans only after you click it.
 
+To decide many papers at once, tick their checkboxes in the inbox, or tick one
+and shift-click another to take every row between them. **x** ticks the current
+row. A bar then offers **Acquire**, **Dismiss** and **Reject**, each with the
+number of ticked rows it applies to. It covers only the open tab and only rows
+the filter shows. Dismissed rows share the usual undo, which puts all of them
+back; **Reject** asks once first, and **Acquire** starts at once. If an item changed
+in the meantime, only that item is left alone. Accepting a PDF stays one at a
+time, because it applies to the file you looked at. The inbox does not refresh
+itself while rows are ticked.
+
+The same works from the terminal: `papio inbox decide <item-id>... --op dismiss`
+and `papio actions dismiss <action-id>@<revision>...`.
+
 The inbox keeps itself current without a manual refresh: it updates as soon
 as you return to the tab, and checks in on its own every so often while the
 tab stays open, so a new or resolved job doesn't wait for you to notice. The

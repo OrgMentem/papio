@@ -623,7 +623,7 @@
         border-inline: 1px solid var(--color-border);
         display: grid;
         gap: var(--space-3);
-        grid-template-columns: auto minmax(0, 1fr) auto;
+        grid-template-columns: auto auto minmax(0, 1fr) auto;
         min-width: 0;
         padding: var(--space-3) var(--space-4);
         transition: background-color var(--motion-hover) var(--ease-out-quart);
@@ -991,8 +991,44 @@
       }
 
 
+      .item-check {
+        align-items: center;
+        display: flex;
+        height: var(--row-control-size);
+        margin-top: 1px;
+        width: 18px;
+      }
+
+      .item-check input {
+        accent-color: var(--color-primary);
+        cursor: pointer;
+        height: 18px;
+        margin: 0;
+        width: 18px;
+      }
+
+      #bulk-bar {
+        align-items: center;
+        background: var(--color-surface);
+        border: 1px solid var(--color-control-border);
+        border-radius: var(--radius-card);
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-2);
+        margin-bottom: var(--space-3);
+        padding: var(--space-2) var(--space-4);
+        position: sticky;
+        top: var(--space-2);
+        z-index: 1;
+      }
+
+      #bulk-count {
+        font-weight: 600;
+        margin-inline-end: auto;
+      }
+
       .triage-item > .item-controls {
-        grid-column: 3;
+        grid-column: 4;
         grid-row: 1;
         justify-self: end;
         margin: 0;
@@ -1364,7 +1400,7 @@
         }
 
         .triage-item {
-          grid-template-columns: auto minmax(0, 1fr);
+          grid-template-columns: auto auto minmax(0, 1fr);
         }
 
         .triage-item > .item-controls {
@@ -1433,6 +1469,14 @@
       <button id="watch-tab" class="inbox-tab" type="button" role="tab" aria-controls="watch-panel" aria-selected="false" data-tab="watch" tabindex="-1">Watch hits (0)</button>
       <button id="activity-tab" class="inbox-tab" type="button" role="tab" aria-controls="activity-panel" aria-selected="false" data-tab="activity" tabindex="-1" hidden>Activity</button>
     </nav>
+    <div id="bulk-bar" role="group" aria-label="Selected items" hidden>
+      <span id="bulk-count"></span>
+      <button id="bulk-select-all" type="button">Select all</button>
+      <button id="bulk-acquire" type="button">Acquire</button>
+      <button id="bulk-dismiss" type="button">Dismiss</button>
+      <button id="bulk-reject" type="button">Reject</button>
+      <button id="bulk-clear" type="button">Clear</button>
+    </div>
     <section id="actions-panel" role="tabpanel" aria-labelledby="actions-tab">
       <main id="item-list" aria-label="Actions"></main>
     </section>
@@ -1454,6 +1498,7 @@
     <footer>
       <p id="shortcut-help">
         <kbd>j</kbd>/<kbd>k</kbd> select · <kbd>a</kbd> act · <kbd>d</kbd> dismiss ·
+        <kbd>x</kbd> tick ·
         <kbd>u</kbd> undo · <kbd>o</kbd> open
       </p>
       <time id="generated-at">generated at —</time>

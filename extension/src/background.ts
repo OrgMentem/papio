@@ -59,6 +59,8 @@ import {
   isBareLowercaseHTTPSOrigin,
   isCanonicalKey,
   isDetectorText,
+  isTriageDecideBatchEntries,
+  type TriageDecideBatchEntry,
   type ActivityEntryPayload,
   type ArtifactProducerPayload,
   type NativeDownloadArmRequestV1Payload,
@@ -2146,6 +2148,7 @@ export const INBOX_RUNTIME_MESSAGE_TYPES = [
   "papio.triage.snapshot",
   "papio.triage.counts",
   "papio.triage.decide",
+  "papio.triage.decideBatch",
   "papio.action.resolve",
   "papio.delivery.reconcile",
   "papio.preview",
@@ -13900,6 +13903,17 @@ export class Bridge {
         ? { detail: result.payload["detail"] }
         : {}),
     };
+  }
+
+  async requestTriageDecisionBatch(
+    entries: TriageDecideBatchEntry[],
+  ): Promise<BrokerReply<{ results: unknown }>> {
+    const result = await this.requestCorrelated("triage_decide_batch", {
+      entries,
+    });
+    if (result.kind !== "response" || result.payload === undefined)
+      return this.nativeFailure(result);
+    return { ok: true, results: result.payload["results"] };
   }
 
   async requestActionResolve(request: {
@@ -27708,6 +27722,7 @@ export async function handleInboxRuntimeMessage(
     type !== "papio.triage.snapshot" &&
     type !== "papio.triage.counts" &&
     type !== "papio.triage.decide" &&
+    type !== "papio.triage.decideBatch" &&
     type !== "papio.action.resolve" &&
     type !== "papio.delivery.reconcile" &&
     type !== "papio.preview" &&
@@ -27755,6 +27770,12 @@ export async function handleInboxRuntimeMessage(
       return isDecisionRuntimeRequest(request)
         ? bridge.requestTriageDecision(request)
         : failure("invalid_request", "Invalid triage decision request");
+    case "papio.triage.decideBatch":
+      return isObjectRecord(request) &&
+        hasOnlyKeys(request, ["entries"]) &&
+        isTriageDecideBatchEntries(request["entries"])
+        ? bridge.requestTriageDecisionBatch(request["entries"])
+        : failure("invalid_request", "Invalid triage batch request");
     case "papio.action.resolve":
       return isResolveRuntimeRequest(request)
         ? bridge.requestActionResolve(request)

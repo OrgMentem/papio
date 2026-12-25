@@ -993,9 +993,9 @@ func newActionsCommand(opt *options) *cobra.Command {
 
 	var revision int64
 	dismiss := &cobra.Command{
-		Use:   "dismiss <action-id>",
-		Short: "Close a stale human action; cancels its parked job when it was the last open action",
-		Long: "Close a stale human action.\n\n" +
+		Use:   "dismiss <action-id>...",
+		Short: "Close stale human actions; cancels a parked job when it was the last open action",
+		Long: "Close stale human actions.\n\n" +
 			"An advisory on a terminal job has no other way out: cancel refuses a\n" +
 			"terminal job, resolve is identity-review only, and the startup sweep\n" +
 			"deliberately leaves informational advisories alone so a real trace\n" +
@@ -1007,9 +1007,21 @@ func newActionsCommand(opt *options) *cobra.Command {
 			"verify_identity or unsafe_pdf action), dismissing it also cancels the\n" +
 			"job. Otherwise the job is left untouched.\n\n" +
 			"--revision guards against dismissing an action that changed after you\n" +
-			"listed it; take it from the revision column of `papio actions list`.",
-		Args: cobra.ExactArgs(1),
+			"listed it; take it from the revision column of `papio actions list`.\n\n" +
+			"To dismiss several actions, write each one as <action-id>@<revision>,\n" +
+			"for example `papio actions dismiss 12@1 15@3`. Each is checked and\n" +
+			"applied on its own: a stale revision fails only that action. One row per\n" +
+			"action reports applied, already_applied, conflict or error, and the\n" +
+			"command exits nonzero if any did not apply. --json prints\n" +
+			"{\"results\": [...], \"truncated\": bool}.",
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 1 || strings.Contains(args[0], "@") {
+				if cmd.Flags().Changed("revision") {
+					return usagef("--revision names the revision of one action; write several as <action-id>@<revision>")
+				}
+				return dismissActionsBatch(cmd.Context(), opt, args)
+			}
 			actionID, err := strconv.ParseInt(args[0], 10, 64)
 			if err != nil || actionID <= 0 {
 				return usagef("action-id must be a positive integer")
@@ -1036,7 +1048,7 @@ func newActionsCommand(opt *options) *cobra.Command {
 			return opt.printResult(result, "dismissed action %d; %s left %s", actionID, jobID, after.Job.State)
 		},
 	}
-	dismiss.Flags().Int64Var(&revision, "revision", 0, "revision the action had when you listed it")
+	dismiss.Flags().Int64Var(&revision, "revision", 0, "revision a single action had when you listed it")
 
 	var limit int
 	var dryRun bool

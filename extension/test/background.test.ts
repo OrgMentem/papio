@@ -18670,6 +18670,61 @@ test("an inbox dismiss relays verdict dismiss through the native resolve", async
   });
 });
 
+test("an inbox batch relays its entries and per-item results", async () => {
+  const h = makeHarness();
+  const urls = {
+    runtimeID: "papio-test-id",
+    inboxURL: "chrome-extension://papio-test-id/inbox.html",
+    popupURL: "chrome-extension://papio-test-id/popup.html",
+    historyURL: "chrome-extension://papio-test-id/history.html",
+    optionsURL: "chrome-extension://papio-test-id/options.html",
+    pageBulkURL: "chrome-extension://papio-test-id/page-bulk.html",
+    toastURL: "chrome-extension://papio-test-id/toast.html",
+  };
+  await h.bridge.start();
+  await h.port.inbound(
+    helloAck({
+      daemon_version: CURRENT_DAEMON,
+      features: ["triage_decide_batch_v1"],
+    }),
+  );
+  const entries = [
+    { item_id: "hit:1:10.1000/a", op: "dismiss" },
+    { item_id: "action:7", op: "reject", expected_revision: 2 },
+  ];
+  const send = (request: unknown, url = urls.inboxURL) =>
+    handleInboxRuntimeMessage(
+      h.bridge,
+      { type: "papio.triage.decideBatch", request },
+      { id: urls.runtimeID, url },
+      urls,
+    );
+  const pending = send({ entries });
+  const frame = await h.port.waitForFrame("triage_decide_batch");
+  expect(frame.payload["entries"]).toEqual(entries);
+  const results = [
+    { item_id: "hit:1:10.1000/a", outcome: "applied" },
+    { item_id: "action:7", outcome: "conflict" },
+  ];
+  await h.port.inbound(
+    nativeResult("triage_decide_batch_result", {
+      request_id: frame.payload["request_id"],
+      results,
+    }),
+  );
+  await expect(pending).resolves.toMatchObject({ ok: true, results } as never);
+
+  await expect(
+    send({
+      entries: [{ item_id: "action:7", op: "accept", expected_revision: 2 }],
+    }),
+  ).resolves.toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  await expect(send({ entries }, urls.popupURL)).resolves.toMatchObject({
+    ok: false,
+    error: { code: "unauthorized" },
+  });
+});
+
 test("an inbox delivery reconciliation relays confirm_request_exists/absent through the native delivery_reconcile frame", async () => {
   const h = makeHarness();
   const urls = {

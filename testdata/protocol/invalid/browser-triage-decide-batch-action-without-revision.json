@@ -1,0 +1,1 @@
+{"protocol":"papio-browser/1","type":"triage_decide_batch","msg_id":"decide-batch-01","seq":5,"payload":{"request_id":"request-0101","entries":[{"item_id":"action:7","op":"dismiss"}]}}

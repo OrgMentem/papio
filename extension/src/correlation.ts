@@ -10,6 +10,7 @@ import {
   ZOTERO_AUTO_FETCH_FEATURE,
   UNAVAILABLE_RECOVERY_FEATURE,
   WORK_ACQUIRE_FEATURE,
+  TRIAGE_DECIDE_BATCH_FEATURE,
   type BrowserMessage,
   type BrowserMessageType,
 } from "./protocol";
@@ -222,6 +223,15 @@ const REQUEST_POLICIES = {
     feature: "triage_mutations_v1",
     operation: "mutation",
     transport: "single_attempt",
+  },
+  triage_decide_batch: {
+    responseType: "triage_decide_batch_result",
+    feature: TRIAGE_DECIDE_BATCH_FEATURE,
+    operation: "mutation",
+    transport: "single_attempt",
+    // Up to 50 decisions, and an acquire may ask zotio whether the paper is
+    // already held, so the default 15 s is too short.
+    timeoutMs: 60_000,
   },
   human_action_resolve: {
     responseType: "human_action_resolve_result",

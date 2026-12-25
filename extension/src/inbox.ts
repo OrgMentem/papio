@@ -4,6 +4,8 @@ import { renderWorkEntry, watchWorkReceipts, wireWorkEntry } from "./work-entry"
 import { derivePulseDisplay, pulseIsUnmeasured, requestWorkPulse, type PopupPulseCache } from "./popup";
 import { chromeBackend, getSuccessAckMode, type SuccessAckMode } from "./state";
 import { PDF_GRAB_SUGGEST_FEATURE } from "./deliver";
+import { bulkEntry, bulkOps, decideInBatches, type BulkOp, type BulkOutcome } from "./inbox-bulk";
+import { TRIAGE_DECIDE_BATCH_FEATURE } from "./protocol";
 import type { ActivityEntryPayload, TriageCounts, TriageDelivery, TriageSnapshotItem, TriageSnapshotResponsePayload } from "./protocol";
 
 type Snapshot = Omit<TriageSnapshotResponsePayload, "request_id">;
@@ -64,6 +66,13 @@ interface PageElements {
   undoBar: HTMLElement;
   undoMessage: HTMLElement;
   undoButton: HTMLButtonElement;
+  bulkBar: HTMLElement;
+  bulkCount: HTMLElement;
+  bulkSelectAll: HTMLButtonElement;
+  bulkAcquire: HTMLButtonElement;
+  bulkDismiss: HTMLButtonElement;
+  bulkReject: HTMLButtonElement;
+  bulkClear: HTMLButtonElement;
 }
 let elements: PageElements | null = null;
 
@@ -71,6 +80,8 @@ interface Confirmation {
   itemID: string;
   verdict: Verdict;
   returnFocus: HTMLElement | null;
+  /** The whole selection, when one dialog confirms a bulk reject. */
+  bulk?: TriageSnapshotItem[];
 }
 
 type StatusTone = "actionable" | "continuing" | "degraded" | "danger" | "neutral";
@@ -157,6 +168,10 @@ interface PageState {
    * a genuinely slow daemon says "Connecting…" instead of leaving a blank page. */
   connectingVisible: boolean;
   selectedID: string | null;
+  /** Rows ticked for a bulk decision. `selectedID` is the keyboard cursor. */
+  checked: Set<string>;
+  /** The last ticked row, where a shift-click range starts. */
+  checkAnchor: string | null;
   expandedItemIDs: Set<string>;
   pending: Set<string>;
   previewed: Set<string>;
@@ -212,6 +227,8 @@ const state: PageState = {
   connectionKnown: false,
   connectingVisible: false,
   selectedID: null,
+  checked: new Set(),
+  checkAnchor: null,
   expandedItemIDs: new Set(),
   pending: new Set(),
   previewed: new Set(),
@@ -344,6 +361,10 @@ async function loadDaemonFeatures(): Promise<void> {
 // deliver.ts's sendPdfState, which gates the same way on its own surface.
 function grabPickerAvailable(): boolean {
   return state.connected && state.daemonFeatures.includes(PDF_GRAB_SUGGEST_FEATURE);
+}
+
+function batchDecisionsAvailable(): boolean {
+  return state.connected && state.daemonFeatures.includes(TRIAGE_DECIDE_BATCH_FEATURE);
 }
 
 // A disconnect is usually the daemon's own port healing (extension reload,
@@ -1965,6 +1986,7 @@ function renderItem(item: TriageSnapshotItem, family: FamilyRender | null = null
   card.setAttribute("aria-label", title.text);
   card.addEventListener("focusin", () => selectItem(item.id, false));
   card.addEventListener("click", () => selectItem(item.id, false));
+  card.append(bulkCheckbox(item, title.text));
 
   const status = statusMeta(item, working, waiting);
   const badge = element("span", status.glyph);
@@ -2261,6 +2283,14 @@ function renderDialog(): void {
     elements.dialogConfirm.disabled = false;
     return;
   }
+  if (confirmation.bulk !== undefined) {
+    elements.dialogMessage.textContent = bulkRejectMessage(confirmation.bulk);
+    elements.dialogConfirm.textContent = "Reject";
+    elements.dialogConfirm.disabled = false;
+    elements.dialogCancel.disabled = false;
+    elements.dialog.hidden = false;
+    return;
+  }
   const item = itemForID(confirmation.itemID);
   if (item === null) {
     closeDialog(false);
@@ -2321,6 +2351,7 @@ function render(): void {
     state.selectedID = activeItems[0]?.id ?? null;
   }
   if (state.selectedID === null && activeItems.length > 0) state.selectedID = activeItems[0]?.id ?? null;
+  for (const id of state.checked) if (itemForID(id) === null) state.checked.delete(id);
 
   elements.list.replaceChildren();
   const actionGroups = [
@@ -2394,11 +2425,89 @@ function render(): void {
     elements.generatedAt.textContent = `generated at ${state.generatedAt}`;
   }
 
+  renderBulkBar();
   renderDialog();
   renderFeedbackStrip();
   if (state.focusSelectionAfterRender) {
     state.focusSelectionAfterRender = false;
     if (state.selectedID !== null) rowForItem(state.selectedID)?.focus();
+  }
+}
+
+function isBulkSelectable(item: TriageSnapshotItem): boolean {
+  // A working row hides its mutations, so it must not offer them in bulk.
+  if (state.pending.has(item.id) || waitingSibling(item) || item.attention === "working") return false;
+  return bulkOps(item).length > 0;
+}
+
+/** The selection a bulk button acts on: ticked rows of the open tab that the
+ * filter still shows. A hidden row is never decided. */
+function checkedItems(): TriageSnapshotItem[] {
+  return itemsForTab(state.activeTab).filter((item) => state.checked.has(item.id) && isBulkSelectable(item));
+}
+
+/** Every row has the slot, so rows with and without a checkbox line up. */
+function bulkCheckbox(item: TriageSnapshotItem, title: string): HTMLElement {
+  const slot = element("span");
+  slot.className = "item-check";
+  if (!isBulkSelectable(item)) return slot;
+  const box = element("input");
+  box.type = "checkbox";
+  box.checked = state.checked.has(item.id);
+  box.setAttribute("aria-label", `Select ${title}`);
+  box.addEventListener("click", (event) => {
+    setChecked(item.id, box.checked, (event as MouseEvent).shiftKey);
+  });
+  slot.append(box);
+  return slot;
+}
+
+// Ticking a row updates the boxes and the bar in place. A full render would
+// rebuild the row and drop keyboard focus from the box just used.
+function setChecked(itemID: string, checked: boolean, extend: boolean): void {
+  const rows = itemsForTab(state.activeTab).filter(isBulkSelectable);
+  const to = rows.findIndex((item) => item.id === itemID);
+  if (to < 0) return;
+  const anchor = extend ? rows.findIndex((item) => item.id === state.checkAnchor) : -1;
+  const from = anchor < 0 ? to : anchor;
+  for (const item of rows.slice(Math.min(from, to), Math.max(from, to) + 1)) {
+    if (checked) state.checked.add(item.id);
+    else state.checked.delete(item.id);
+  }
+  state.checkAnchor = itemID;
+  syncChecks();
+}
+
+function syncChecks(): void {
+  if (elements === null) return;
+  for (const list of [elements.list, elements.watchList]) {
+    for (const row of Array.from(list.querySelectorAll<HTMLElement>("[data-triage-item-id]"))) {
+      const box = row.querySelector<HTMLInputElement>(".item-check input");
+      if (box !== null) box.checked = state.checked.has(row.dataset.triageItemId ?? "");
+    }
+  }
+  renderBulkBar();
+}
+
+function renderBulkBar(): void {
+  if (elements === null) return;
+  const items = checkedItems();
+  elements.bulkBar.hidden = items.length === 0;
+  if (items.length === 0) return;
+  const shown = itemsForTab(state.activeTab).filter(isBulkSelectable).length;
+  elements.bulkCount.textContent = `${items.length} selected`;
+  elements.bulkSelectAll.textContent = `Select all ${shown} shown`;
+  elements.bulkSelectAll.hidden = shown === items.length;
+  const buttons: Array<[HTMLButtonElement, BulkOp, string]> = [
+    [elements.bulkAcquire, "acquire", "Acquire"],
+    [elements.bulkDismiss, "dismiss", "Dismiss"],
+    [elements.bulkReject, "reject", "Reject"],
+  ];
+  for (const [button, op, label] of buttons) {
+    const count = items.filter((item) => bulkEntry(item, op) !== null).length;
+    button.textContent = `${label} ${count}`;
+    button.hidden = count === 0;
+    button.disabled = !state.connected;
   }
 }
 
@@ -2668,6 +2777,7 @@ function autoRefreshAllowed(): boolean {
   if (!state.connected || state.loading) return false;
   if (
     state.confirmation !== null ||
+    state.checked.size > 0 ||
     state.pending.size > 0 ||
     state.dismissals.length > 0 ||
     state.dismissalCommitInFlight
@@ -2726,6 +2836,7 @@ function refreshOnReturn(): void {
   if (
     state.loading ||
     state.confirmation !== null ||
+    state.checked.size > 0 ||
     state.pending.size > 0 ||
     state.dismissals.length > 0 ||
     state.dismissalCommitInFlight
@@ -3030,24 +3141,33 @@ function scheduleUndoDeadline(): void {
 }
 
 function scheduleDismissal(item: TriageSnapshotItem): void {
-  if (!state.connected) {
-    operationMessage(item.id, "Daemon unavailable — reconnecting automatically.", "offline");
-    render();
-    return;
-  }
-  if (state.pending.has(item.id) || state.dismissals.some((entry) => entry.item.id === item.id)) return;
-  if (item.kind === "human_action" && (typeof item.action_id !== "number" || typeof item.revision !== "number")) {
-    operationMessage(item.id, "This action is missing its revision and cannot be changed.", "error");
-    render();
-    return;
-  }
-  state.dismissals.push({ item, cancelsJob: dismissCancelsJob(item) });
-  removeItem(item.id);
+  if (!queueDismissal(item)) return;
+  openUndoWindow();
+}
+
+function openUndoWindow(): void {
   state.undoDeadline = Date.now() + UNDO_WINDOW_MS;
   state.undoUndoable = true;
   scheduleUndoDeadline();
   announce(`${undoSummary()} Press u to undo.`);
   render();
+}
+
+function queueDismissal(item: TriageSnapshotItem): boolean {
+  if (!state.connected) {
+    operationMessage(item.id, "Daemon unavailable — reconnecting automatically.", "offline");
+    render();
+    return false;
+  }
+  if (state.pending.has(item.id) || state.dismissals.some((entry) => entry.item.id === item.id)) return false;
+  if (item.kind === "human_action" && (typeof item.action_id !== "number" || typeof item.revision !== "number")) {
+    operationMessage(item.id, "This action is missing its revision and cannot be changed.", "error");
+    render();
+    return false;
+  }
+  state.dismissals.push({ item, cancelsJob: dismissCancelsJob(item) });
+  removeItem(item.id);
+  return true;
 }
 
 // takeDismissals empties the queue before anything can await, so the window
@@ -3084,11 +3204,26 @@ async function commitDismissals(): Promise<void> {
   let applied = 0;
   let conflicted = false;
   try {
+    // Two or more batchable dismissals share frames when the daemon takes
+    // them; the rest, and everything on an older daemon, go one by one.
+    const batchable = batchDecisionsAvailable()
+      ? entries.filter((entry) => bulkEntry(entry.item, "dismiss") !== null)
+      : [];
+    const batched = batchable.length > 1 ? batchable : [];
+    // Started before the first await: a hidden page may not survive one.
+    const batch = decideInBatches(batched.map((entry) => entry.item), "dismiss", sendBatch);
     for (const entry of entries) {
+      if (batched.includes(entry)) continue;
       const outcome = await sendDismissal(entry.item);
       if (outcome === "applied") applied += 1;
       if (outcome === "conflict") conflicted = true;
     }
+    const outcomes = await batch;
+    for (const outcome of outcomes) {
+      if (outcome.status === "applied") applied += 1;
+      else restoreItem(outcome.item);
+    }
+    if (reportBulkFailures(outcomes, "dismissed")) conflicted = true;
     if (applied === entries.length) {
       const message = applied === 1 ? "Dismissal applied." : `${applied} dismissals applied.`;
       announce(message);
@@ -3101,6 +3236,134 @@ async function commitDismissals(): Promise<void> {
     if (next !== undefined && state.feedbackNotice === null) presentSuccessFeedback(next);
     render();
   }
+}
+
+function sendBatch(entries: Parameters<Parameters<typeof decideInBatches>[2]>[0]): Promise<unknown> {
+  return runtimeMessage("papio.triage.decideBatch", { entries });
+}
+
+/** Puts each failure on its own row and announces them once, not once per row.
+ * Returns whether the inbox must be read again: after a conflict, or when the
+ * daemon may have applied a change it did not confirm. */
+function reportBulkFailures(outcomes: BulkOutcome[], verb: string): boolean {
+  const failures = outcomes.filter((outcome) => outcome.status !== "applied");
+  if (failures.length === 0) return false;
+  const offline = failures.find((outcome) => outcome.offline === true);
+  for (const outcome of failures) {
+    state.itemMessages.set(outcome.item.id, {
+      text: outcome.message ?? "The daemon could not apply this change.",
+      tone: outcome.offline === true ? "offline" : outcome.status === "conflict" ? "info" : "error",
+    });
+  }
+  announce(`${outcomes.length - failures.length} of ${outcomes.length} ${verb}. ${failures.length} not changed; see each row.`);
+  if (offline !== undefined) {
+    // Reconnecting reads the inbox again by itself.
+    setConnection(false, offline.message ?? "The daemon is unavailable.");
+    return false;
+  }
+  return failures.some((outcome) => outcome.status === "conflict" || outcome.unknown === true);
+}
+
+/** One acquire or reject for a daemon that has no batch message. */
+async function decideOne(item: TriageSnapshotItem, op: "acquire" | "reject"): Promise<BulkOutcome> {
+  try {
+    const result = resultForMutation(op === "acquire"
+      ? await runtimeMessage("papio.triage.decide", { item_id: item.id, op })
+      : await runtimeMessage("papio.action.resolve", {
+        action_id: item.action_id,
+        verdict: op,
+        expected_revision: item.revision,
+      }));
+    if (!result.ok) return { item, status: "failed", message: result.message };
+    if (result.outcome === "conflict") return { item, status: "conflict", message: "changed elsewhere — refreshed" };
+    if (result.outcome === "error") {
+      return { item, status: "failed", message: result.detail ?? "The daemon could not apply this change." };
+    }
+    return { item, status: "applied" };
+  } catch (error) {
+    return { item, status: "failed", message: error instanceof Error ? error.message : "The daemon is unavailable.", offline: true };
+  }
+}
+
+function dismissChecked(): void {
+  let queued = 0;
+  for (const item of checkedItems()) {
+    if (bulkEntry(item, "dismiss") === null || !queueDismissal(item)) continue;
+    state.checked.delete(item.id);
+    queued += 1;
+  }
+  if (queued === 0) return;
+  state.focusSelectionAfterRender = true;
+  openUndoWindow();
+}
+
+/** Acquire and reject go out at once, like their single-row buttons: only a
+ * dismissal has an undo window. */
+async function decideChecked(op: "acquire" | "reject", chosen = checkedItems()): Promise<void> {
+  const items = chosen.filter((item) => bulkEntry(item, op) !== null && !state.pending.has(item.id));
+  if (items.length === 0 || !state.connected) return;
+  for (const item of items) {
+    state.checked.delete(item.id);
+    state.pending.add(item.id);
+    state.itemMessages.delete(item.id);
+  }
+  state.focusSelectionAfterRender = true;
+  render();
+  let outcomes: BulkOutcome[] = [];
+  if (batchDecisionsAvailable()) {
+    outcomes = await decideInBatches(items, op, sendBatch);
+  } else {
+    for (const item of items) {
+      const outcome = await decideOne(item, op);
+      outcomes.push(outcome);
+      // One lost connection answers for the rest: do not try each in turn.
+      if (outcome.offline === true) break;
+    }
+    for (const item of items.slice(outcomes.length)) {
+      outcomes.push({ item, status: "failed", message: "Not sent: the daemon is unavailable." });
+    }
+  }
+  for (const item of items) state.pending.delete(item.id);
+  const applied = outcomes.filter((outcome) => outcome.status === "applied");
+  for (const outcome of applied) removeItem(outcome.item.id);
+  const verb = op === "acquire" ? "queued" : "rejected";
+  const refresh = reportBulkFailures(outcomes, verb);
+  if (applied.length > 0) {
+    const message = `${applied.length} ${op === "acquire" ? "paper" : "review"}${applied.length === 1 ? "" : "s"} ${verb}.`;
+    if (applied.length === outcomes.length) announce(message);
+    showFeedback(message, applied.length);
+  }
+  render();
+  // The incoming snapshot still holds rows waiting out an undo window, so
+  // commit those first, as an explicit refresh does.
+  if (refresh && !state.dismissalCommitInFlight) {
+    await commitDismissals();
+    await refreshInbox();
+  }
+}
+
+function bulkRejectMessage(items: TriageSnapshotItem[]): string {
+  const unsafe = items.filter((item) => item.action_kind === "unsafe_pdf").length;
+  const cancelled = items.length - unsafe;
+  const effects = [
+    ...(cancelled > 0 ? [`${cancelled} job${cancelled === 1 ? " is" : "s are"} cancelled`] : []),
+    ...(unsafe > 0 ? [`${unsafe} manual download${unsafe === 1 ? " is" : "s are"} requested`] : []),
+  ];
+  return `Reject ${items.length} PDF${items.length === 1 ? "" : "s"}? ${effects.join(" and ")}.`;
+}
+
+function confirmBulkReject(): void {
+  const bulk = checkedItems().filter((item) => bulkEntry(item, "reject") !== null);
+  const first = bulk[0];
+  if (first === undefined) return;
+  state.confirmation = {
+    itemID: first.id,
+    verdict: "reject",
+    returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    bulk,
+  };
+  renderDialog();
+  elements?.dialogCancel.focus();
 }
 
 // A failed dismissal puts its row back rather than vanishing silently: the
@@ -3183,6 +3446,11 @@ function requestConfirmation(item: TriageSnapshotItem, verdict: Verdict): void {
 async function resolveConfirmation(): Promise<void> {
   const confirmation = state.confirmation;
   if (confirmation === null) return;
+  if (confirmation.bulk !== undefined) {
+    closeDialog(false);
+    await decideChecked("reject", confirmation.bulk);
+    return;
+  }
   const item = itemForID(confirmation.itemID);
   if (
     item === null ||
@@ -3578,6 +3846,8 @@ function activatePrimary(item: TriageSnapshotItem): void {
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   const tag = target.tagName;
+  // A row's checkbox takes no text, so the shortcuts keep working from it.
+  if (target instanceof HTMLInputElement && target.type === "checkbox") return false;
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.getAttribute("contenteditable") === "true";
 }
 
@@ -3610,6 +3880,14 @@ function handleKeyboard(event: KeyboardEvent): void {
       if (current >= 0 && target !== undefined && hasOperation(target, "dismiss")) {
         event.preventDefault();
         scheduleDismissal(target);
+      }
+      return;
+    }
+    case "x": {
+      const target = items[current];
+      if (current >= 0 && target !== undefined) {
+        event.preventDefault();
+        setChecked(target.id, !state.checked.has(target.id), false);
       }
       return;
     }
@@ -3683,6 +3961,13 @@ function bootstrap(): void {
   const undoBar = document.getElementById("undo-bar");
   const undoMessage = document.getElementById("undo-message");
   const undoButton = document.getElementById("undo-dismiss");
+  const bulkBar = document.getElementById("bulk-bar");
+  const bulkCount = document.getElementById("bulk-count");
+  const bulkSelectAll = document.getElementById("bulk-select-all");
+  const bulkAcquire = document.getElementById("bulk-acquire");
+  const bulkDismiss = document.getElementById("bulk-dismiss");
+  const bulkReject = document.getElementById("bulk-reject");
+  const bulkClear = document.getElementById("bulk-clear");
   if (
     !(connection instanceof HTMLElement) ||
     !(pulse instanceof HTMLElement) ||
@@ -3711,7 +3996,14 @@ function bootstrap(): void {
     !(dialogConfirm instanceof HTMLButtonElement) ||
     !(undoBar instanceof HTMLElement) ||
     !(undoMessage instanceof HTMLElement) ||
-    !(undoButton instanceof HTMLButtonElement)
+    !(undoButton instanceof HTMLButtonElement) ||
+    !(bulkBar instanceof HTMLElement) ||
+    !(bulkCount instanceof HTMLElement) ||
+    !(bulkSelectAll instanceof HTMLButtonElement) ||
+    !(bulkAcquire instanceof HTMLButtonElement) ||
+    !(bulkDismiss instanceof HTMLButtonElement) ||
+    !(bulkReject instanceof HTMLButtonElement) ||
+    !(bulkClear instanceof HTMLButtonElement)
   ) {
     return;
   }
@@ -3744,6 +4036,13 @@ function bootstrap(): void {
     undoBar,
     undoMessage,
     undoButton,
+    bulkBar,
+    bulkCount,
+    bulkSelectAll,
+    bulkAcquire,
+    bulkDismiss,
+    bulkReject,
+    bulkClear,
   };
   refresh.addEventListener("click", requestRefresh);
   reconnect.addEventListener("click", requestRefresh);
@@ -3777,6 +4076,18 @@ function bootstrap(): void {
     void commitDismissals().then(() => refreshInbox(true));
   });
   undoButton.addEventListener("click", undoDismissals);
+  bulkSelectAll.addEventListener("click", () => {
+    for (const item of itemsForTab(state.activeTab)) if (isBulkSelectable(item)) state.checked.add(item.id);
+    syncChecks();
+  });
+  bulkAcquire.addEventListener("click", () => void decideChecked("acquire"));
+  bulkDismiss.addEventListener("click", dismissChecked);
+  bulkReject.addEventListener("click", confirmBulkReject);
+  bulkClear.addEventListener("click", () => {
+    state.checked.clear();
+    syncChecks();
+    if (state.selectedID !== null) rowForItem(state.selectedID)?.focus();
+  });
   dialogCancel.addEventListener("click", () => closeDialog(true));
   dialogConfirm.addEventListener("click", () => {
     void resolveConfirmation();
