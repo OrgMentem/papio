@@ -585,6 +585,10 @@ func transitionPublicationMainTx(ctx context.Context, tx *sql.Tx, input Publicat
 	if err != nil {
 		return err
 	}
+	from, err := publicationFromStateTx(ctx, tx, input)
+	if err != nil {
+		return err
+	}
 	now := store.Now()
 	releaseLease := releasesLease(input.ToState)
 	candidate := publicationCandidateValue(input.CandidateID)
@@ -595,12 +599,12 @@ func transitionPublicationMainTx(ctx context.Context, tx *sql.Tx, input Publicat
 			lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
 		WHERE id = ? AND state = ?`,
 		input.ToState, now, input.SHA256, candidate, releaseLease, releaseLease,
-		input.JobID, input.FromState)
+		input.JobID, from)
 	if err != nil {
 		return err
 	}
 	if changed, _ := res.RowsAffected(); changed != 1 {
-		return fmt.Errorf("%w: job %s not in state %s", ErrConflict, input.JobID, input.FromState)
+		return fmt.Errorf("%w: job %s not in state %s", ErrConflict, input.JobID, from)
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO events (job_id, at, kind, detail_json) VALUES (?, ?, 'job.transition', ?)`,
@@ -616,6 +620,24 @@ func transitionPublicationMainTx(ctx context.Context, tx *sql.Tx, input Publicat
 		return closeTerminalHumanActions(ctx, tx, input.JobID, input.ToState, now)
 	}
 	return nil
+}
+
+// publicationFromStateTx returns the state the job may leave to complete the
+// journaled transition. That is normally the journal's own from state. A
+// publication deferred while the filesystem was unreadable has its validating
+// job parked in retry_wait, and `jobs retry` or crash recovery moves such a
+// job on to resolving. No pass runs for a job that still has a journal, so in
+// both states the journaled intent is still the job's latest result. Every
+// other state is refused: a person or another candidate may own the outcome.
+func publicationFromStateTx(ctx context.Context, tx *sql.Tx, input PublicationInput) (string, error) {
+	var current string
+	if err := tx.QueryRowContext(ctx, `SELECT state FROM jobs WHERE id = ?`, input.JobID).Scan(&current); err != nil {
+		return "", err
+	}
+	if input.FromState == StateValidating && (current == StateRetryWait || current == StateResolving) {
+		return current, nil
+	}
+	return input.FromState, nil
 }
 
 func addPublicationEdgeTx(ctx context.Context, tx *sql.Tx, input PublicationInput) error {
