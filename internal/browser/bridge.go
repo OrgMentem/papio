@@ -1127,7 +1127,11 @@ func (b *Bridge) recoverMaterializationFocus(ctx context.Context) error {
 		}
 		b.focusPending[row.ID] = true
 		b.materializationTracked[row.ID] = true
-		b.materializationOffered[row.ID] = materializationOffer{CandidateID: candidate.ID}
+		// Only a browser that can take a candidate offer has one outstanding.
+		// For any other, the entry would hold a slot nothing ever frees.
+		if b.institutionalMaterializationAvailable() {
+			b.materializationOffered[row.ID] = materializationOffer{CandidateID: candidate.ID}
+		}
 	}
 	// An explicit CLI open can precede candidate creation (or use a holder
 	// without materialization). The candidate-only recovery above cannot
@@ -4913,7 +4917,13 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 	b.queuedOffers = map[string]bool{}
 	b.cancelSent = map[string]bool{}
 	b.cancelAnnounced = map[string]bool{}
+	// Offers made to the departed browser no longer occupy the offer budget.
+	// Their jobs stay tracked, so a cancel recorded in between is still sent.
 	b.materializationTracked = map[string]bool{}
+	for id := range b.materializationOffered {
+		b.materializationTracked[id] = true
+	}
+	b.materializationOffered = map[string]materializationOffer{}
 	// The owed focus frame goes to this new holder too; see applyPromotion.
 	b.focusSent = map[string]bool{}
 	b.authReleased = map[int64]bool{}
