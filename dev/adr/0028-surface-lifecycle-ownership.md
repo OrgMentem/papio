@@ -417,6 +417,45 @@ Consequences, by owner:
 No enum, frame or schema field changed. The extension needs no new
 observation: `owner_closed` and `claim_abandoned` carry the distinction.
 
+## Amendment 2026-12-25: a confirmed sign-in is shared without an article verdict
+
+The daemon shared a sign-in with an institution's other papers only after
+`entitled_landing`, which needs an adapter to classify the landed page as an
+article. A route that stops at a resolver result or a database page never
+produces one. Measured 2026-08-21 on one store: 209 walled papers returned from
+the identity provider, and two `entitled_landing` records existed.
+
+**Decision.** A completed sign-in is also shared when the library's own page
+confirms the session afterwards
+(`internal/job/shared_sign_in.go:ConfirmedSignInPredicate`). Neither half is
+enough alone. `auth_returned` still resumes nothing, and a keep-alive probe
+still mints no surface and shares nothing without a completed sign-in. All of
+these must hold:
+
+- the entry is `human`, made so by an `auth_returned` of the current browser
+  holder generation;
+- a decisive probe of the configured resolver origin was received after that
+  return, in the same generation, less than 30 minutes ago, for the exact
+  profile and revision (Decision 2: evidence never crosses profiles);
+- no paper of the claim has met a sign-in page since that return, and the
+  profile has not read signed out. A wall withdraws sharing until a later
+  return and then a later probe. This is the 2026-10-14 item 2 rule: a library
+  page that reads signed in does not prove that the publisher route passes.
+
+Admission, the held-elsewhere gate and the bind ask one function
+(`internal/browser/shared_sign_in.go:sharedSignInEvidence`), and the queue
+diagnosis and doctor use the same predicate. A dependent that binds this way
+does not take the owner binding, and the entry is not marked entitled. When the
+owner's own paper exits, the entry is released as before and one waiter
+reserves it at once. The extension's one-unresolved-sign-in latch is unchanged.
+Each shared bind writes `browser.sign_in_shared` with the evidence that allowed
+it, so papers per sign-in can be counted.
+
+The probe that follows a sign-in arrives seconds after the sign-in's own
+`session_evidence`, inside its 60-second window, and both sides dropped it.
+Each side now gives the probe its own window. A probe inside the other frame's
+window is recorded but does not release parked work a second time.
+
 ## Acceptance scenarios
 
 These are the scenarios that verify this decision. They are stated here, not in

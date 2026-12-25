@@ -83,6 +83,8 @@ frame, which is why this needs a deliberate encoding rather than "log the page".
 cause, and the four counts sum to the attempt count. Slice 0 is the only slice
 allowed to ship without knowing the answer.
 
+*Answered 2026-08-30 from existing events; see "Slice 0 answered" below.*
+
 ## Slice 1 — branches, so this plan is falsifiable before it is written
 
 - **If (1) resolver-terminal:** the signal is wrong, not missing. A per-paper
@@ -806,3 +808,14 @@ lint also pass. The final deployment rebuilds both extension bundles and
 confirms a new holder session. Live `jobs diagnose` now reports
 `document_delivery` and the correct request command. That request remains
 prefill-only; no delivery submission or review override occurred.
+
+## Slice 1 built, 2026-12-25 — the resolver-terminal branch
+
+The Slice 0 answer splits the attributable failures about evenly between
+resolver-terminal landings and unpainted pages. The unpainted-page reveal and
+its recovery shipped on 2026-08-30, so branch (1) was the open one. The rule and
+its reasons are in ADR-0028, "Amendment 2026-12-25".
+
+To measure it, count `browser.sign_in_shared` events by their `evidence` value
+against `browser.auth_returned`, and papers reaching `ready` per day at one
+institution against the 2026-08-21 baseline. Not measured live yet.

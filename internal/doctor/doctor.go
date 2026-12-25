@@ -2410,7 +2410,7 @@ func semverLess(a, b string) bool {
 // window with a BOUND surface, which earns lease_until=NULL - the unbounded
 // window a real human needs (institutional_evidence.go's §4.5 rule). It is
 // released when that surface closes, or shared the moment the sign-in lands
-// and is marked entitled. A tab that stays open behind a sign-in nobody
+// and is marked entitled or confirmed (job.ConfirmedSignInPredicate). A tab that stays open behind a sign-in nobody
 // completes satisfies neither, so the slot is held with no deadline.
 //
 // papio deliberately does not evict it on a timer. Measured live 2026-08-23:
@@ -2437,8 +2437,13 @@ func checkInstitutionSignInSlot(ctx context.Context, db *store.Store, add func(s
 		  FROM authentication_entry_leases l
 		 WHERE l.state = 'human' AND l.lease_until IS NULL
 		   AND (l.entitled_at IS NULL OR l.entitled_at = '')
-		   AND l.owner_binding_id IS NOT NULL AND l.owner_binding_id <> ''`,
-		app.OABrowserHandoffDetail+"%")
+		   AND l.owner_binding_id IS NOT NULL AND l.owner_binding_id <> ''
+		   -- A sign-in the library's own page confirmed is shared too.
+		   AND NOT EXISTS (SELECT 1 FROM institution_profiles p
+		         WHERE p.authentication_claim_id = l.authentication_claim_id
+		           AND (p.tombstoned_at IS NULL OR p.tombstoned_at = '')
+		           AND `+job.ConfirmedSignInPredicate+`)`,
+		app.OABrowserHandoffDetail+"%", job.ConfirmedSignInCutoff(time.Now()))
 	if err != nil {
 		add("institution_sign_in_slot", Warn,
 			"papio could not read which paper holds the institution's sign-in slot",

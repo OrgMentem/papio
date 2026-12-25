@@ -29,6 +29,11 @@ for the full pre-split extension history.
   install or update warning.
 
 ### Changed
+- **A sign-in is confirmed to *papio* right away.** The library check that
+  follows a sign-in was held back for a minute because the sign-in itself had
+  just been reported. It is now sent at once, so the matching daemon can
+  release your other papers at that library without waiting for the next
+  keep-warm check.
 - **The agent downloads a declared PDF file directly.** When a page marks a
   link as a PDF download, the agent's click, open or save on it starts one
   normal browser download of that file. It no longer opens the file in a new

@@ -22583,6 +22583,20 @@ test("session_evidence throttling is scoped per origin, not global", async () =>
   ]);
 });
 
+test("a resolver check that confirms a sign-in is sent inside the sign-in's own throttle window", async () => {
+  const h = makeHarness();
+  const origin = "https://resolver.example.edu";
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["session_evidence_v1"] }));
+
+  expect(h.bridge.emitSessionEvidence("auth_returned", origin)).toBe(true);
+  h.clock.now += 5_000;
+  expect(h.bridge.emitSessionEvidence("warm_verified", origin)).toBe(true);
+  // Each kind still keeps its own cadence.
+  expect(h.bridge.emitSessionEvidence("auth_returned", origin)).toBe(false);
+  expect(h.bridge.emitSessionEvidence("warm_verified", origin)).toBe(false);
+});
+
 test("currentSessionEvidence for a job on B is not labelled warm or fresh by A's evidence", async () => {
   const jobA = "job_session_evidence_scope_a";
   const jobB = "job_session_evidence_scope_b";

@@ -748,6 +748,11 @@ forward, and flags a single sign-in request. Sign in normally there; once you're
 back, the extension resumes. This keeps you to one login per research session —
 it does not automate your credentials.
 
+After a paper's sign-in comes back and your library's page confirms that you
+are signed in, the other papers waiting at that library open without a new
+sign-in. If one of them still meets a sign-in page, the rest wait until you
+finish it, so only one sign-in is in front of you at a time.
+
 ### Use your library's OpenAthens link
 
 Some libraries show a resolver page that stays empty in a background tab. If your

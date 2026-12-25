@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"time"
 
 	"papio/internal/store"
 )
@@ -381,8 +382,8 @@ type HandoffQueueBlocker struct {
 // candidate, in the order a poll meets them: the scheduler's safety-domain
 // rule, then (only for an action that requires authentication, as in
 // admitAutomaticMaterializationCandidates) the institution's single sign-in
-// slot. The slot reading mirrors institutionSignInHeldElsewhere: an entitled
-// sign-in is shared, and a lapsed reservation or an ended occupancy is free
+// slot. The slot reading mirrors institutionSignInHeldElsewhere: an entitled or
+// confirmed sign-in is shared, and a lapsed reservation or an ended occupancy is free
 // unless an institutional effect is still in flight on its binding.
 //
 // It is strictly read-only. GetAuthenticationEntryLease retires a lapsed
@@ -422,7 +423,7 @@ func (js *Store) HandoffQueueBlocker(ctx context.Context, jobID string, requires
 		WHERE `+queueBlockerCandidate+`
 		  AND l.owner_id<>c.job_id AND COALESCE(l.human_owner_id,'')<>c.job_id
 		  AND (
-		    (l.state='human' AND COALESCE(l.entitled_at,'')='')
+		    (l.state='human' AND COALESCE(l.entitled_at,'')='' AND NOT (`+ConfirmedSignInPredicate+`))
 		    OR (l.state='reserved' AND (l.lease_until IS NULL OR l.lease_until > ?))
 		    OR (l.state IN ('reserved','expired') AND EXISTS (SELECT 1 FROM effect_permits e
 		        WHERE e.binding_id=l.owner_binding_id AND e.effect_kind='institutional'
@@ -430,7 +431,7 @@ func (js *Store) HandoffQueueBlocker(ctx context.Context, jobID string, requires
 		    OR (l.state='expired' AND l.lease_until > ? AND COALESCE(l.owner_binding_id,'')<>'')
 		  )
 		ORDER BY c.created_at, c.id LIMIT 1`,
-		jobID, now, now).Scan(&blocker.JobID, &blocker.Phase, &blocker.Since)
+		jobID, ConfirmedSignInCutoff(time.Now()), now, now).Scan(&blocker.JobID, &blocker.Phase, &blocker.Since)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

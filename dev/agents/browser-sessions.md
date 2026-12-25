@@ -109,7 +109,8 @@ Read this reference before work in this area. Paths in code spans and commands a
     hold to `StrandedBoundEntryGrace` (30 minutes). A reconcile counts as complete only
     below 32 bindings with no full page earlier in the holder generation, because the
     extension pages longer lists by 32. An entitled sign-in is not released by the
-    owner's own exit.
+    owner's own exit. A sign-in shared because the library's page confirmed it
+    (`internal/job/shared_sign_in.go:ConfirmedSignInPredicate`) is released then.
     `wall_observed`, `login_started`, `mfa` and `challenge` reports renew the owner's
     claim too, but only from the surface that holds the entry; a report from another
     binding is `rejected`. A repeated `wall_observed` for the same occurrence with a

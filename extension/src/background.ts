@@ -16662,7 +16662,11 @@ export class Bridge {
     originHint?: string,
   ): boolean {
     const now = this.deps.now();
-    const throttleKey = originHint ?? "";
+    // One window per kind of evidence: the resolver check that confirms a
+    // sign-in follows its auth_returned within seconds, and the daemon shares
+    // the sign-in with the institution's other papers only once it hears that
+    // confirmation.
+    const throttleKey = `${evidence} ${originHint ?? ""}`;
     const sentAt = this.sessionEvidenceSentAt.get(throttleKey);
     if (sentAt !== undefined) {
       const age = now - sentAt;

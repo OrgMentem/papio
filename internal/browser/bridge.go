@@ -2344,15 +2344,18 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 	// names the surface whose close retires the institution's sign-in, and a
 	// sibling closing its reading tab must not end everyone's session.
 	leaseOwnerClaimID := authenticationClaimID
+	sharedBy := ""
 	if authenticationClaimID != "" {
 		lease, found, leaseErr := b.jobs.GetAuthenticationEntryLease(ctx, authenticationClaimID)
 		if leaseErr != nil {
 			result.Outcome, result.Detail = "error", "authentication entry lease is unavailable"
 			return b.frameInstitutionalBind(jobID, result)
 		}
-		shared := found && lease.State == job.AuthenticationEntryLeaseHuman && lease.EntitledAt != ""
+		if found {
+			sharedBy = b.sharedSignInEvidence(ctx, lease, profile)
+		}
 		ownsEntry := found && (lease.OwnerID == jobID || lease.HumanOwnerID == jobID)
-		if !shared {
+		if sharedBy == "" {
 			leaseID := evidenceObservationID("authentication_claim_lease", authenticationClaimID, jobID, strconv.FormatInt(b.arbitration.generation(), 10))
 			if _, reserveErr := b.jobs.ReserveAuthenticationEntryLease(ctx, job.AuthenticationEntryLeaseInput{
 				AuthenticationClaimID: authenticationClaimID, LeaseID: leaseID, OwnerID: jobID,
@@ -2371,7 +2374,9 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 			}
 			ownsEntry = true
 		}
-		if !ownsEntry {
+		if ownsEntry {
+			sharedBy = ""
+		} else {
 			leaseOwnerClaimID = ""
 		}
 	}
@@ -2407,6 +2412,13 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 			result.Outcome, result.Detail = "error", "binding could not be recorded"
 		}
 		return b.frameInstitutionalBind(jobID, result)
+	}
+	if sharedBy != "" && claim.Phase == "claimed" {
+		// Telemetry only: the bind is already committed.
+		if eventErr := b.jobs.S.AppendEvent(ctx, jobID, job.SignInSharedEvent,
+			map[string]any{"evidence": sharedBy}); eventErr != nil {
+			log.Printf("papio: recording a shared sign-in for %s: %v", jobID, eventErr)
+		}
 	}
 	result.Outcome = "bound"
 	result.ClaimID, result.BindingID = claim.ID, p.BindingID
@@ -7912,12 +7924,23 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 	// profile is not an error and does not veto its siblings: each profile
 	// carries its own evidence row, throttle window and reoffer pin.
 	var recorded []string
+	throttled := func(key string) bool {
+		last := b.lastSessionEvidenceAt[key]
+		age := now.Sub(last)
+		return !last.IsZero() && age >= 0 && age < sessionEvidenceThrottle
+	}
 	for _, profile := range wantedProfiles {
-		if last := b.lastSessionEvidenceAt[profile]; !last.IsZero() {
-			age := now.Sub(last)
-			if age >= 0 && age < sessionEvidenceThrottle {
+		// The resolver probe that confirms a sign-in arrives seconds after the
+		// sign-in's own auth_returned frame, inside that frame's window. It is
+		// recorded on its own window, because sharing the sign-in depends on it
+		// (sharedSignInEvidence); it does not release parked work a second time.
+		probeWindow := profile + "\x00probe"
+		confirms := false
+		if throttled(profile) {
+			if p.Evidence != "warm_verified" || throttled(probeWindow) {
 				continue
 			}
+			confirms = true
 		}
 		obsID := evidenceObservationID("session_evidence", msgID, profile, p.Evidence, p.At)
 		accepted, _, err := b.recordProfileEvidence(ctx, obsID, profile, "", evidenceVerdict(p.Evidence), job.ProfileEvidenceProbe, p.At)
@@ -7927,6 +7950,12 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 		if !accepted {
 			// Uncorrelated and unprovable against the current revision. It is
 			// not recorded, so it must not release parked work either.
+			continue
+		}
+		if p.Evidence == "warm_verified" {
+			b.lastSessionEvidenceAt[probeWindow] = now
+		}
+		if confirms {
 			continue
 		}
 		b.lastSessionEvidenceAt[profile] = now
@@ -12946,10 +12975,14 @@ func (b *Bridge) claimBoundAutomaticMaterializationEnabled() bool {
 //     on its own materialization binding without a fresh login wall
 //     (ADR-0022 Decision 6: "successful resolution resumes eligible
 //     siblings through normal daemon scheduling");
-//   - any other state (reserved by a different job, human-but-not-yet-
-//     entitled, or a lookup failure): parked — this job is a dependent of an
-//     unresolved claim and stays tabless until the daemon observes
-//     entitled_landing or the owner's occupancy ends.
+//   - the lease is human and the institution's own page confirmed the session
+//     after that sign-in returned (job.ConfirmedSignInPredicate): admitted the
+//     same way, for that exact profile only, until a paper meets a sign-in page
+//     again;
+//   - any other state (reserved by a different job, human but neither entitled
+//     nor confirmed, or a lookup failure): parked — this job is a dependent of
+//     an unresolved claim and stays tabless until one of those observations
+//     arrives or the owner's occupancy ends.
 //
 // A descriptor already carrying a live legacy handoff offer (b.offered) is
 // skipped outright: a job migrates from the legacy URL-bearing offer to the
@@ -13103,9 +13136,10 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 				continue
 			}
 			claimSlotUsed[claimID] = true
-		case lease.State == job.AuthenticationEntryLeaseHuman && lease.EntitledAt != "":
-			// Landed and entitled: every eligible dependent proceeds on its
-			// own binding.
+		case b.sharedSignInEvidence(ctx, lease, profile) != "":
+			// Landed and entitled, or confirmed for this exact profile by the
+			// library's own page after the sign-in returned: every eligible
+			// dependent proceeds on its own binding.
 		case lease.State == job.AuthenticationEntryLeaseReserved && lease.OwnerID == descriptor.JobID:
 			if claimSlotUsed[claimID] {
 				continue
@@ -13153,8 +13187,8 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 // has a live entry slot held by a DIFFERENT job, so a sign-in surface for this
 // candidate would be refused at bind. It is the read-only half of the switch in
 // admitAutomaticMaterializationCandidates above and must keep the same three
-// answers: a landed AND entitled sign-in is shared (every dependent proceeds on
-// its own binding), the slot's own owner always proceeds, and an unheld or
+// answers: an entitled or confirmed sign-in is shared (every dependent proceeds
+// on its own binding), the slot's own owner always proceeds, and an unheld or
 // lapsed slot is free. A read error is never a reason to withhold work — this
 // gate exists to stop a spin, not to become a new way for papers to stall.
 func (b *Bridge) institutionSignInHeldElsewhere(ctx context.Context, candidate job.BrowserCandidateDescriptor) bool {
@@ -13199,7 +13233,7 @@ func (b *Bridge) institutionSignInHeldElsewhere(ctx context.Context, candidate j
 		inFlight, err := b.jobs.InstitutionalEffectInFlight(ctx, lease.OwnerBindingID)
 		return err == nil && inFlight
 	case job.AuthenticationEntryLeaseHuman:
-		return lease.EntitledAt == ""
+		return b.sharedSignInEvidence(ctx, lease, profile) == ""
 	case job.AuthenticationEntryLeaseReserved:
 		// A reserved lease is renewed on EVERY same-owner reserve call, so its
 		// deadline is rolling, not absolute: an owner that re-reserves inside

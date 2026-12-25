@@ -6,6 +6,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"papio/internal/app"
 	"papio/internal/store"
@@ -141,5 +142,39 @@ func TestSignInSlotDoesNotCountOpenAccessPapersAsWaiting(t *testing.T) {
 	}
 	if !strings.Contains(checks[0].Detail, "1 other paper is also waiting for an institutional sign-in") {
 		t.Fatalf("the open-access paper must not be counted as waiting: %q", checks[0].Detail)
+	}
+}
+
+// A sign-in the library's own page confirmed is shared without an entitled
+// landing, so nothing waits behind it and there is nothing to warn about.
+func TestSignInSlotStaysQuietForAConfirmedSignIn(t *testing.T) {
+	db := signInSlotStore(t)
+	seedLease(t, db, "human", "", "", "binding-live")
+	seedWaitingHandoff(t, db, "job_waiting_one")
+	now := time.Now()
+	for _, stmt := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO institution_profiles(id, configured_name, revision, authority_digest,
+			authentication_claim_id, created_at, updated_at)
+			VALUES('profile-slot','default',1,'digest','auth-claim-slot',?,?)`,
+			[]any{store.FormatTime(now), store.FormatTime(now)}},
+		{`INSERT INTO profile_evidence(observation_id, browser_holder_generation, institution_profile_id,
+			institution_profile_revision, verdict, source, producer_observed_at, daemon_received_at, expires_at)
+			VALUES('slot-return',7,'profile-slot',1,'auth_returned','auth_return',?1,?1,?1),
+			      ('slot-probe',7,'profile-slot',1,'warm_verified','probe',?2,?2,?2)`,
+			[]any{store.FormatTime(now.Add(-2 * time.Minute)), store.FormatTime(now.Add(-time.Minute))}},
+		{`UPDATE authentication_entry_leases SET evidence_observation_id='slot-return'`, nil},
+	} {
+		if _, err := db.DB().ExecContext(context.Background(), stmt.query, stmt.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checks := collectChecks(t, func(add func(string, string, string, string)) {
+		checkInstitutionSignInSlot(context.Background(), db, add)
+	})
+	if len(checks) != 0 {
+		t.Fatalf("checks = %+v, want silence", checks)
 	}
 }
