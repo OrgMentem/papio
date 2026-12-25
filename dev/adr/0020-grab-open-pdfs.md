@@ -361,4 +361,19 @@ only when the autonomous decision abstains. The 2026-08-16 amendment's sentence
 above as the record of why it was off and of what was found unsafe, all of which
 remains true.
 
+## Amendment 2026-12-25: a picked file for an existing job
 
+The history page lets a person give an `unavailable` job a PDF they already
+have. The rule above still holds: the bytes never ride the wire. The extension
+saves a copy of the picked file under a third reserved adoption-root namespace,
+`supplied/<job_id>/`, beside the per-job directories and `grabs/`, and sends
+`pdf_supply_request` with the job id and the plain file name. The daemon reads
+only that directory and runs the `jobs supply-pdf` path, so ADR-0002's identity
+checks apply unchanged and the file is recorded as operator-supplied.
+
+No sweep adopts from `supplied/` or deletes in it. Both sides remove the copy
+when the request ends. If the browser stops between the save and the request,
+the copy stays; it is a duplicate of a file the person still has.
+
+This path is not a grab. A grab finds out which paper a PDF is; here the person
+names the job, and validation decides whether the file is that paper.

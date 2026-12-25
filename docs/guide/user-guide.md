@@ -1025,7 +1025,8 @@ An `unavailable` job is not a dead end. `papio jobs get <job-id>` and
 If the browser dropped the paper without a reason, the first step is
 `papio jobs redrive <job-id> --revision 0`, which opens it again. With `--json`,
 both commands return the steps as `next_steps`, each with `kind`, `text`, and
-where they apply `command` and `at`.
+where they apply `command` and `at`. The extension's history page shows the same
+steps; see [See your acquisition history and impact](#see-your-acquisition-history-and-impact).
 
 Use `papio jobs add-component <job-id> <path> --role supplement` (or `appendix`)
 for supplements and appendices. The job must be ready or imported. The file can
@@ -1379,6 +1380,16 @@ human handoff. Every figure is an aggregate computed locally from your own
 job history — nothing is sent anywhere to produce it. Against an older
 daemon that doesn't support the feature, the popup hides the summary and the
 history page shows a muted "stats unavailable" note instead of an error.
+
+Below the figures, **Couldn't get** lists the newest 25 papers that *papio*
+could not reach, with the reason and the next steps from
+[When papio could not get a paper](#when-papio-could-not-get-a-paper). A paper
+that another job is getting, or already got, is not in the list. Choose **I
+have the PDF** to give *papio* a file for that paper. It runs the same checks as
+`papio jobs supply-pdf`, so a PDF of a different paper never becomes ready. The
+browser saves a temporary copy under `papio/supplied/` in your download folder
+for *papio* to read, and removes it after the check. Your original file does not
+change. The list needs a matching daemon and extension.
 
 ### See who produced each paper
 

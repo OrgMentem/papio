@@ -168,6 +168,12 @@ for the full pre-split extension history.
   supports it and you have an enabled Zotero backfill watch, the popup shows
   **Auto-fetch new Zotero items**. It turns the watch's `--on-change` option on
   or off, and it never creates a watch. The option needs zotio 0.36.0 or later.
+- **The history page lists the papers *papio* could not get.** **Couldn't get**
+  shows the newest 25, each with the reason and what you can still do. Choose
+  **I have the PDF** to give *papio* a file for that paper; it checks that the
+  file is the right paper. The browser saves a temporary copy under
+  `papio/supplied/` in your download folder and removes it after the check. Works
+  in Chrome and Firefox. Needs the matching daemon.
 - **A handoff at the OpenAthens redirector is a redirect, not a sign-in
   page.** For an institution whose daemon config sets `openathens_domain`,
   *papio* opens the paper's DOI through

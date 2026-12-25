@@ -377,8 +377,8 @@ func transitionSuppliedPDFTx(ctx context.Context, jobs *job.Store, tx *sql.Tx, j
 }
 
 // unparkSuppliedPDFJob compensates for a supply that failed after
-// parkSuppliedPDFJob parked a queued, retry_wait or unavailable job and before validation
-// took the job; cause is that failure. A park from resolving or fetching is
+// parkSuppliedPDFJob parked a queued, retry_wait or unavailable job and before
+// validation took the job; cause is that failure. A park from resolving or fetching is
 // kept: a job there without a live lease was stranded, and awaiting_human is
 // where a human can reach it.
 //
@@ -413,8 +413,8 @@ func (s *Service) unparkSuppliedPDFJob(ctx context.Context, jobID string, park s
 }
 
 // restoreSuppliedPDFPark puts a job parkSuppliedPDFJob parked from
-// retry_wait or unavailable back there. It reports whether the job is still parked by the
-// supply: false when it restored the job, or when something else already
+// retry_wait or unavailable back there. It reports whether the job is still
+// parked by the supply: false when it restored the job, or when something else already
 // moved it off awaiting_human. It leaves a job another adoption holds alone.
 func (s *Service) restoreSuppliedPDFPark(ctx context.Context, jobID string, park suppliedPDFPark) (bool, error) {
 	tx, err := s.Jobs.S.DB().BeginTx(ctx, nil)

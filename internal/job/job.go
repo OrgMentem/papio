@@ -2139,8 +2139,8 @@ func (js *Store) Retry(ctx context.Context, jobID string) error {
 	// the conservative-mode advisory is exempt there and in the startup sweep so
 	// its trace survives on a job that stayed unavailable. The allowed table gives
 	// unavailable no outbound edge; Retry is one of the operator edges out of it
-	// (ReopenUnavailableTx is another), and it is the user acting on exactly the advice the advisory gives - switch
-	// access mode and retry. Left open it outlives its own remedy and keeps
+	// (ReopenUnavailableTx is another), and it is the user acting on exactly the
+	// advice the advisory gives - switch access mode and retry. Left open it outlives its own remedy and keeps
 	// telling the user to do the thing they just did, even once the job reaches
 	// ready. Re-exhausting in conservative mode opens it again.
 	cancelled, err := tx.ExecContext(ctx,

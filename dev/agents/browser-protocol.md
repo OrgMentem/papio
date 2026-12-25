@@ -117,7 +117,8 @@ Read this reference before work in this area. Paths in code spans and commands a
 - **Adding a daemon feature flag breaks one hardcoded assertion** in
   `internal/browser/bridge_test.go`: the exact advertised list in the hello-ack test
   (`slices.Equal(payload.Features, …)`). Add the new feature to the `required` literal in
-  `NewBridge` and to that assertion, in the same order. That applies to a feature
+  `NewBridge` and to that assertion, in the same order, and to the list of features past
+  the 32nd in `internal/browser/sessions_test.go:TestHelloAckSendsLegacyPeersOnlyTheFirst32Features`. That applies to a feature
   every wide peer gets. A feature granted on a condition (the peer advertised it, a
   backend is live) stays out of `required`: `helloAck` appends it after the fixed
   list when the condition holds, as it does `agent_actions_v2`

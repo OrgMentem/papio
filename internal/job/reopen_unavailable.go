@@ -20,10 +20,10 @@ type ReopenedUnavailable struct {
 }
 
 // ReopenUnavailableTx parks an unavailable job at awaiting_human because a
-// person brought the one thing it lacked: a PDF they have. Like Retry and the browser_rejected redrive it
-// is a dedicated operator edge outside the allowed table, whose terminal
-// states stay closed to every ordinary Transition. Any other state is
-// ErrConflict.
+// person brought the one thing it lacked: a PDF they have. Like Retry and the
+// browser_rejected redrive it is a dedicated operator edge outside the allowed
+// table, whose terminal states stay closed to every ordinary Transition. Any
+// other state is ErrConflict.
 func (js *Store) ReopenUnavailableTx(ctx context.Context, tx *sql.Tx, jobID, reason, now string) (ReopenedUnavailable, error) {
 	var reopened ReopenedUnavailable
 	err := tx.QueryRowContext(ctx, `SELECT COALESCE(terminal_reason, '') FROM jobs WHERE id = ? AND state = ?`,
