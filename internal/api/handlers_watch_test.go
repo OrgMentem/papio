@@ -571,6 +571,18 @@ func TestWatchAddAndPublicationHandlersClassifyErrors(t *testing.T) {
 			t.Fatalf("%s %v = %#v, want invalid_argument", tc.method, tc.params, rpcErr)
 		}
 	}
+	// A watch pinned to a backend this daemon did not build would fail every
+	// run, so it is refused until discovery.sources lists that backend.
+	pinned := watch.CreateInput{Query: "q", CadenceHours: 24, PerRunCap: 5, Filters: watch.Filters{Source: "pubmed"}}
+	rpcErr := callMethod(t, router, "watch.add", pinned, nil)
+	if rpcErr == nil || rpcErr.Code != "invalid_argument" || !strings.Contains(rpcErr.Message, "add it to discovery.sources") {
+		t.Fatalf("watch.add pinned to an unconfigured source = %#v, want invalid_argument naming discovery.sources", rpcErr)
+	}
+	system.Config.Discovery.Sources = []string{"openalex", "pubmed"}
+	var created watch.Watch
+	if rpcErr := callMethod(t, router, "watch.add", pinned, &created); rpcErr != nil || created.Filters.Source != "pubmed" {
+		t.Fatalf("watch.add pinned to pubmed = %+v, %#v", created, rpcErr)
+	}
 	// An unknown publication watch is not_found, not an empty page.
 	if rpcErr := callMethod(t, router, "publication.notices_v1", map[string]any{"id": 9999}, nil); rpcErr == nil || rpcErr.Code != "not_found" {
 		t.Fatalf("publication.notices_v1 unknown = %#v, want not_found", rpcErr)

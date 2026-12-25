@@ -996,6 +996,16 @@ func addWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.System
 	if system == nil || system.Watches == nil {
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "watchlists are not configured"}
 	}
+	if source := strings.TrimSpace(input.Filters.Source); source != "" {
+		configured := system.Config.Discovery.Sources
+		if len(configured) == 0 {
+			configured = []string{config.SourceOpenAlex}
+		}
+		// Every scheduled run would fail on a backend the daemon never built.
+		if slices.Contains(config.SourcesInRole(config.RoleDiscoveryBackend), source) && !slices.Contains(configured, source) {
+			return nil, &ipc.RPCError{Code: "invalid_argument", Message: fmt.Sprintf("discovery source %q is not configured; add it to discovery.sources and restart the daemon", source)}
+		}
+	}
 	created, err := system.Watches.Create(ctx, input)
 	if err != nil {
 		return watchInputFailure(err)

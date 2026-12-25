@@ -11,11 +11,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"papio/internal/batch"
+	"papio/internal/config"
 	"papio/internal/ownership"
 	"papio/internal/protocol"
 	"papio/internal/store"
@@ -56,6 +58,9 @@ type Filters struct {
 	Cites     string `json:"cites,omitempty"`
 	CitedBy   string `json:"cited_by,omitempty"`
 	RelatedTo string `json:"related_to,omitempty"`
+	// Source pins the watch to one discovery backend. Empty searches every
+	// backend in discovery.sources.
+	Source string `json:"source,omitempty"`
 }
 
 // Watch is one durable scheduled discovery search or library backfill.
@@ -479,7 +484,7 @@ func (s *Store) SubmittedJobs(ctx context.Context, watchID int64, requests []pro
 }
 
 // submittedJobIdentity is one queued job's durable identifiers, grouped by
-// kind ("doi", "arxiv", "openalex") as normalized identity keys.
+// kind ("doi", "arxiv", "openalex", "pmid") as normalized identity keys.
 type submittedJobIdentity struct {
 	jobID string
 	keys  map[string]map[string]struct{}
@@ -521,11 +526,12 @@ func submissionIdentityKeys(ids *protocol.Identifiers) []string {
 	if ids == nil {
 		return nil
 	}
-	keys := make([]string, 0, 3)
+	keys := make([]string, 0, 4)
 	for _, id := range []ownership.Identifier{
 		{Kind: ownership.KindDOI, Value: ids.DOI},
 		{Kind: ownership.KindArXiv, Value: ids.ArXiv},
 		{Kind: "openalex", Value: ids.OpenAlex},
+		{Kind: ownership.KindPMID, Value: ids.PMID},
 	} {
 		if key := submissionIdentityKey(id.Kind, id.Value); key != "" {
 			keys = append(keys, key)
@@ -1112,7 +1118,8 @@ func digestStableIdentifiersConflict(left, right DigestEntry) bool {
 	rightIDs := digestEntryIdentifiers(right)
 	return (leftIDs.DOI != "" && rightIDs.DOI != "" && !strings.EqualFold(leftIDs.DOI, rightIDs.DOI)) ||
 		(leftIDs.ArXiv != "" && rightIDs.ArXiv != "" && !strings.EqualFold(leftIDs.ArXiv, rightIDs.ArXiv)) ||
-		(leftIDs.OpenAlex != "" && rightIDs.OpenAlex != "" && !strings.EqualFold(leftIDs.OpenAlex, rightIDs.OpenAlex))
+		(leftIDs.OpenAlex != "" && rightIDs.OpenAlex != "" && !strings.EqualFold(leftIDs.OpenAlex, rightIDs.OpenAlex)) ||
+		(leftIDs.PMID != "" && rightIDs.PMID != "" && leftIDs.PMID != rightIDs.PMID)
 }
 
 func digestIdentitiesOverlap(left, right map[string]struct{}) bool {
@@ -1148,7 +1155,6 @@ func digestIdentityAliases(entry DigestEntry) map[string]struct{} {
 		aliases[alias] = struct{}{}
 	}
 	if entry.Identifiers != nil {
-		add("pmid", entry.Identifiers.PMID)
 		add("isbn", entry.Identifiers.ISBN)
 	}
 	return aliases
@@ -1160,7 +1166,7 @@ func digestIdentityAliases(entry DigestEntry) map[string]struct{} {
 // one stable identifier to another) while the logical work stays the same.
 // The receipt therefore matches when it shares any identity alias with the
 // current entry: the canonical key, a normalized title, or a stable
-// identifier (DOI, arXiv, OpenAlex) plus the legacy PMID/ISBN aliases.
+// identifier (DOI, arXiv, OpenAlex, PMID) plus the legacy ISBN alias.
 func digestAlertReceiptMatchesEntry(entryAliases map[string]struct{}, receipt string) bool {
 	receipt = strings.TrimSpace(receipt)
 	if receipt == "" || len(entryAliases) == 0 {
@@ -1208,7 +1214,7 @@ func digestAlertReceiptMatchesEntry(entryAliases map[string]struct{}, receipt st
 			}
 		}
 	}
-	if _, ok := entryAliases["pmid:"+lower]; ok {
+	if _, ok := entryAliases["pmid:"+strings.TrimPrefix(lower, "pmid:")]; ok {
 		return true
 	}
 	if _, ok := entryAliases["isbn:"+lower]; ok {
@@ -1271,7 +1277,7 @@ func digestAlertReceiptSuppressesEntry(entryAliases, entryStable map[string]stru
 			}
 		}
 	}
-	if _, ok := entryAliases["pmid:"+lower]; ok {
+	if _, ok := entryAliases["pmid:"+strings.TrimPrefix(lower, "pmid:")]; ok {
 		return true
 	}
 	if _, ok := entryAliases["isbn:"+lower]; ok {
@@ -1415,7 +1421,7 @@ func digestEntryMatchesTitle(entry DigestEntry, key string) bool {
 
 func digestStableIdentityAliases(entry DigestEntry) map[string]struct{} {
 	identifiers := digestEntryIdentifiers(entry)
-	aliases := make(map[string]struct{}, 3)
+	aliases := make(map[string]struct{}, 4)
 	add := func(kind, value string) {
 		value = strings.TrimSpace(value)
 		if value != "" {
@@ -1425,6 +1431,7 @@ func digestStableIdentityAliases(entry DigestEntry) map[string]struct{} {
 	add("doi", identifiers.DOI)
 	add("arxiv", identifiers.ArXiv)
 	add("openalex", identifiers.OpenAlex)
+	add("pmid", identifiers.PMID)
 	return aliases
 }
 
@@ -1443,6 +1450,9 @@ func digestEntryIdentifiers(entry DigestEntry) protocol.Identifiers {
 	}
 	if identifiers.OpenAlex == "" && strings.HasPrefix(lowerWorkKey, "openalex:") {
 		identifiers.OpenAlex = workKey[len("openalex:"):]
+	}
+	if identifiers.PMID == "" && strings.HasPrefix(lowerWorkKey, "pmid:") {
+		identifiers.PMID = workKey[len("pmid:"):]
 	}
 	if identifiers.DOI == "" && strings.HasPrefix(lowerWorkKey, "10.") && strings.Contains(workKey, "/") {
 		identifiers.DOI = workKey
@@ -1465,6 +1475,9 @@ func canonicalDigestWorkKey(entry DigestEntry, identifiersJSON string) (string, 
 	}
 	if openAlex := strings.TrimSpace(identifiers.OpenAlex); openAlex != "" {
 		return "openalex:" + strings.TrimPrefix(openAlex, "openalex:"), nil
+	}
+	if pmid := strings.TrimSpace(identifiers.PMID); pmid != "" {
+		return "pmid:" + pmid, nil
 	}
 	if titleKey := normalizeDigestTitle(entry.TitleKey); titleKey != "" {
 		return titleKey, nil
@@ -2125,13 +2138,20 @@ func normalizeCreateInput(input CreateInput) (CreateInput, error) {
 	if err := normalizeCitationSnowballFilters(&input.Filters); err != nil {
 		return CreateInput{}, err
 	}
+	if input.Filters.Source = strings.TrimSpace(input.Filters.Source); input.Filters.Source != "" {
+		backends := config.SourcesInRole(config.RoleDiscoveryBackend)
+		if !slices.Contains(backends, input.Filters.Source) {
+			return CreateInput{}, invalidInput("unknown discovery source %q (valid: %s)", input.Filters.Source, strings.Join(backends, ", "))
+		}
+	}
 	switch input.Kind {
 	case KindDiscovery:
 		snowballCount := input.Filters.citationSnowballCount()
 		if input.Query == "" && snowballCount == 0 {
 			return CreateInput{}, invalidInput("watch query is required unless a citation snowball DOI is supplied")
 		}
-		// Watches do not select a single discovery source, so they must use the
+		// A watch searches every configured source unless it is pinned to one,
+		// and discovery.sources can change later, so every watch keeps to the
 		// common Semantic Scholar/OpenAlex snowball subset to avoid failing every
 		// scheduled tick when Semantic Scholar is configured.
 		if snowballCount > 1 {
@@ -2142,6 +2162,9 @@ func normalizeCreateInput(input CreateInput) (CreateInput, error) {
 		}
 		if input.Query != "" && snowballCount != 0 {
 			return CreateInput{}, invalidInput("watch query cannot be combined with a citation snowball because configured discovery sources may include Semantic Scholar")
+		}
+		if snowballCount != 0 && (input.Filters.Source == config.SourceArXiv || input.Filters.Source == config.SourcePubMed) {
+			return CreateInput{}, invalidInput("discovery source %s does not support citation snowballs", input.Filters.Source)
 		}
 		if input.Label == "" {
 			if input.Query != "" {

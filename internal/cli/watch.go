@@ -39,6 +39,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 	var cites, citedBy string
 	var perRunCap, yearFrom, yearTo int
 	var oaOnly bool
+	var source string
 	command := &cobra.Command{
 		Use:   "add [query]",
 		Short: "Add a scheduled discovery watch",
@@ -87,13 +88,13 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 				Label: label, Kind: kind, Mode: mode, Query: query, Collection: collection,
 				Filters: watch.Filters{
 					YearFrom: yearFrom, YearTo: yearTo, OAOnly: oaOnly,
-					Cites: cites, CitedBy: citedBy,
+					Cites: cites, CitedBy: citedBy, Source: source,
 				},
 				CadenceHours: cadenceHours, PerRunCap: perRunCap,
 			}
 			var created watch.Watch
 			if err := opt.call(cmd.Context(), "watch.add", input, &created); err != nil {
-				return err
+				return sourceRequiresCurrentDaemon(source, err)
 			}
 			return opt.printResult(created, "Added watch %d: %s", created.ID, created.Label)
 		},
@@ -108,6 +109,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 	flags.IntVar(&yearFrom, "year-from", 0, "minimum publication year")
 	flags.IntVar(&yearTo, "year-to", 0, "maximum publication year")
 	flags.BoolVar(&oaOnly, "oa-only", false, "return only open-access works")
+	flags.StringVar(&source, "source", "", "search only this discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured)")
 	flags.StringVar(&cites, "cites", "", "DOI to find papers citing it (forward citations; OpenAlex cites: filter); replaces the query and excludes --cited-by")
 	flags.StringVar(&citedBy, "cited-by", "", "DOI to find papers it cites (backward references; OpenAlex cited_by: filter); replaces the query and excludes --cites")
 	command.MarkFlagsMutuallyExclusive("cites", "cited-by")
@@ -481,7 +483,7 @@ func newWatchRunCommand(opt *options) *cobra.Command {
 }
 
 func watchFilterSummary(filters watch.Filters) string {
-	parts := make([]string, 0, 6)
+	parts := make([]string, 0, 7)
 	if filters.YearFrom != 0 || filters.YearTo != 0 {
 		parts = append(parts, fmt.Sprintf("years %d-%d", filters.YearFrom, filters.YearTo))
 	}
@@ -496,6 +498,9 @@ func watchFilterSummary(filters watch.Filters) string {
 	}
 	if filters.RelatedTo != "" {
 		parts = append(parts, "related to "+filters.RelatedTo)
+	}
+	if filters.Source != "" {
+		parts = append(parts, "source "+filters.Source)
 	}
 	return strings.Join(parts, ", ")
 }

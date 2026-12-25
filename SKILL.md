@@ -123,6 +123,7 @@ One line each; run `papio <command> --help` for the full flag set.
   paper: forward citations, backward references, OpenAlex-related works.
 - **`watch add|list|run|remove`** — Repeat a search on a schedule (`--cadence daily|weekly|Nh`,
   `--limit-per-run`), acquiring (`--mode acquire`) or just reporting (`--mode alert`).
+  `--source` pins it to one configured backend.
   `--kind backfill` takes no query and queues Zotero items missing a PDF.
 - **`watch digest <id>`** + **`acquire --from-digest <id>`** — Review what an alert watch
   found, then queue all of it or only `--keys <id>` rows.

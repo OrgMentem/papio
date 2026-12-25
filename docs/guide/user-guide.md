@@ -1057,6 +1057,19 @@ Use the [managed folder destination](hooks.md#managed-folder-filing) or an
 existing best-effort hook for non-Zotero filing.
 
 
+### Pin a watch to one source
+
+A watch searches every backend in `discovery.sources`. `--source` limits it to one
+of them:
+
+```sh
+papio watch add "asthma[mh] AND biologics[tiab]" --source pubmed --cadence weekly --mode alert
+```
+
+*papio* refuses a source that `discovery.sources` does not list, and a citation
+watch on arXiv or PubMed. If you later remove the source from
+`discovery.sources`, the watch's runs fail with an error that names it.
+
 ### How far a watch looks
 
 Each run reads the first page of results, because new papers appear there.

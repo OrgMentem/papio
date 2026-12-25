@@ -1727,6 +1727,7 @@ papio watch add [query] [flags]
 | `--limit-per-run` | `int` | `10` | maximum new papers queued per run (1-50) |
 | `--mode` | `string` | `acquire` | discovery mode: acquire or alert |
 | `--oa-only` | `bool` | `false` | return only open-access works |
+| `--source` | `string` |  | search only this discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured) |
 | `--year-from` | `int` | `0` | minimum publication year |
 | `--year-to` | `int` | `0` | maximum publication year |
 

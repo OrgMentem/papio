@@ -646,3 +646,25 @@ func TestWatchDigestClearRequiresAllAndPreviewsTheFullCount(t *testing.T) {
 		t.Fatalf("mutations = %v, want one clear", mutated)
 	}
 }
+
+func TestWatchAddPinsADiscoverySource(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	var input watch.CreateInput
+	var reply error
+	root := NewInProcessRoot(&stdout, &stderr, config.Config{}, func(_ context.Context, _ string, params any, result any) error {
+		input = params.(watch.CreateInput)
+		*result.(*watch.Watch) = watch.Watch{ID: 1, Label: "asthma"}
+		return reply
+	})
+	root.SetArgs([]string{"watch", "add", "asthma", "--source", "pubmed"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("watch add --source: %v (%s)", err, stderr.String())
+	}
+	if input.Filters.Source != "pubmed" || watchFilterSummary(input.Filters) != "source pubmed" {
+		t.Fatalf("filters = %+v, summary %q", input.Filters, watchFilterSummary(input.Filters))
+	}
+	reply = &ipc.RemoteError{Code: "invalid_argument", Message: `json: unknown field "source"`}
+	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "requires a daemon running this papio version") {
+		t.Fatalf("older daemon error = %v, want upgrade advice", err)
+	}
+}

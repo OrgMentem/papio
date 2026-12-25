@@ -258,8 +258,8 @@ func (r *Runner) submitDigestEntriesLocked(ctx context.Context, watchID int64, e
 		if err != nil {
 			return 0, err
 		}
-		if works[i].Identifiers == nil || (works[i].Identifiers.DOI == "" && works[i].Identifiers.ArXiv == "") {
-			return 0, fmt.Errorf("watch digest entry %q cannot be authoritatively classified without a DOI or arXiv ID", entry.WorkKey)
+		if works[i].Identifiers == nil || (works[i].Identifiers.DOI == "" && works[i].Identifiers.ArXiv == "" && works[i].Identifiers.PMID == "") {
+			return 0, fmt.Errorf("watch digest entry %q cannot be authoritatively classified without a DOI, arXiv ID, or PMID", entry.WorkKey)
 		}
 	}
 	unheld, err := r.classifyUnheld(ctx, works)
@@ -1079,6 +1079,7 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 		Query: watch.Query, Limit: min(watch.PerRunCap*3, scanPageLimit), Slim: true,
 		YearFrom: watch.Filters.YearFrom, YearTo: watch.Filters.YearTo, OAOnly: watch.Filters.OAOnly,
 		Cites: watch.Filters.Cites, CitedBy: watch.Filters.CitedBy, RelatedTo: watch.Filters.RelatedTo,
+		Source: watch.Filters.Source,
 	}
 	var scan *discoveryScan
 	var err error
@@ -1258,7 +1259,7 @@ type discoveredRequest struct {
 
 // appendDiscoveredRequests turns discovered works into work requests,
 // dropping works without a usable identity and any work whose DOI, arXiv ID,
-// or OpenAlex ID is already in seen, which it updates. Passing one seen set
+// OpenAlex ID, or PMID is already in seen, which it updates. Passing one seen set
 // across pages drops a work an earlier page returned.
 func appendDiscoveredRequests(requests []discoveredRequest, seen map[string]struct{}, works []discovery.DiscoveredWork) []discoveredRequest {
 	for _, discovered := range works {
@@ -1271,12 +1272,16 @@ func appendDiscoveredRequests(requests []discoveredRequest, seen map[string]stru
 		if err != nil {
 			openAlexID = ""
 		}
+		pmid, err := work.NormalizePMID(discovered.Work.PMID)
+		if err != nil {
+			pmid = ""
+		}
 		title := strings.TrimSpace(discovered.Work.Title)
 		authors := append([]string(nil), discovered.Work.Authors...)
-		if doi == "" && arXiv == "" && (openAlexID == "" || title == "" || len(authors) == 0 || discovered.Work.Year == 0) {
+		if doi == "" && arXiv == "" && pmid == "" && (openAlexID == "" || title == "" || len(authors) == 0 || discovered.Work.Year == 0) {
 			continue
 		}
-		keys := submissionIdentityKeys(&protocol.Identifiers{DOI: doi, ArXiv: arXiv, OpenAlex: openAlexID})
+		keys := submissionIdentityKeys(&protocol.Identifiers{DOI: doi, PMID: pmid, ArXiv: arXiv, OpenAlex: openAlexID})
 		duplicate := false
 		for _, key := range keys {
 			if _, found := seen[key]; found {
@@ -1291,8 +1296,8 @@ func appendDiscoveredRequests(requests []discoveredRequest, seen map[string]stru
 			seen[key] = struct{}{}
 		}
 		var identifiers *protocol.Identifiers
-		if doi != "" || arXiv != "" || openAlexID != "" {
-			identifiers = &protocol.Identifiers{DOI: doi, ArXiv: arXiv, OpenAlex: openAlexID}
+		if doi != "" || arXiv != "" || openAlexID != "" || pmid != "" {
+			identifiers = &protocol.Identifiers{DOI: doi, PMID: pmid, ArXiv: arXiv, OpenAlex: openAlexID}
 		}
 		requests = append(requests, discoveredRequest{
 			Work: protocol.WorkRequest{
@@ -1313,10 +1318,11 @@ func digestEntriesForDiscovered(requests []discoveredRequest) ([]DigestEntry, er
 	for _, request := range requests {
 		title := strings.TrimSpace(request.Discovered.Work.Title)
 		titleKey := strings.Join(strings.Fields(strings.ToLower(title)), " ")
-		doi, arXiv := "", ""
+		doi, arXiv, pmid := "", "", ""
 		if request.Work.Identifiers != nil {
 			doi = strings.TrimSpace(request.Work.Identifiers.DOI)
 			arXiv = strings.TrimSpace(request.Work.Identifiers.ArXiv)
+			pmid = strings.TrimSpace(request.Work.Identifiers.PMID)
 		}
 		workKey := titleKey
 		if doi != "" {
@@ -1328,9 +1334,11 @@ func digestEntriesForDiscovered(requests []discoveredRequest) ([]DigestEntry, er
 			workKey = doi
 		} else if arXiv != "" {
 			workKey = "arxiv:" + arXiv
+		} else if pmid != "" {
+			workKey = "pmid:" + pmid
 		}
 		if workKey == "" {
-			return nil, errors.New("watch digest work requires a DOI, arXiv ID, or title")
+			return nil, errors.New("watch digest work requires a DOI, arXiv ID, PMID, or title")
 		}
 		authors := append([]string(nil), request.Discovered.Work.Authors...)
 		entries = append(entries, DigestEntry{
