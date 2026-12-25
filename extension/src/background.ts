@@ -4823,6 +4823,9 @@ export class Bridge {
   /** Permission changes invalidate the cache before repainting the durable
    * host-level signal, so an Options-page grant clears it without a page reload. */
   async onPermissionsChanged(): Promise<void> {
+    // The change can wake the worker: blockers are known only once the store
+    // is loaded, and a denial cached before then is dropped with the rest.
+    await this.ready;
     this.providerAccessByHost.clear();
     const retryJobs = new Set<string>();
     for (const host of this.currentBlockedProviderHosts()) {

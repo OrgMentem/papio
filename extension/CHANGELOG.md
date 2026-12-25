@@ -230,6 +230,9 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **Allowing access to a provider always resumes its papers.** If the
+  extension's background worker was asleep when you allowed it, *papio* went
+  on asking for access it already had.
 - **A PDF you navigated away from no longer blocks the next one.** If the
   extension's background worker was asleep at that moment, *papio* kept
   waiting for the old PDF and refused to send another.

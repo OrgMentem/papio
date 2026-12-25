@@ -32723,3 +32723,18 @@ for (const event of ["a commit", "a tab replacement"] as const)
     await settle();
     expect(woken.backend.store.pendingDelivery).toBeUndefined();
   });
+
+test("a permission grant that wakes the worker clears the stored provider blocker", async () => {
+  const h = makeHarness({ ...emptyStore(), connectionStatus: "connected", blockedProviderHosts: [PROVIDER_HOST] });
+  h.deps.permissions.contains = async () => true;
+  const load = h.backend.load.bind(h.backend);
+  let release = (): void => undefined;
+  const loaded = new Promise<void>((resolve) => { release = resolve; });
+  h.backend.load = async () => { await loaded; return load(); };
+  const starting = h.bridge.start();
+  const granted = h.bridge.onPermissionsChanged();
+  await settle();
+  release();
+  await Promise.all([starting, granted]);
+  expect(h.backend.store.blockedProviderHosts ?? []).toEqual([]);
+});
