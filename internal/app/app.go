@@ -5283,13 +5283,35 @@ func (s *Service) consumePublishedPublication(ctx context.Context, publicationID
 // deferral — when the job is newly parked, or the first time per row per
 // process — so maintenance does not log one line per row per pass forever.
 func (s *Service) deferPublicationRow(ctx context.Context, publication job.PreparedPublication, recoveryOwner, why string) {
-	parked := s.parkDeferredPublicationJob(ctx, publication.JobID)
+	parked := s.parkDeferredPublicationJob(ctx, publication.JobID, "publication_presence_unknown")
+	s.logDeferredPublication(publication, parked, why)
+	if recoveryOwner != "" {
+		_ = s.Jobs.Release(context.WithoutCancel(ctx), publication.JobID, recoveryOwner)
+	}
+}
+
+// deferUnsettledPublication keeps the journal of a publication that this pass
+// tried and failed to settle, with the backoff deferPublicationRow gives an
+// unknown presence. It parks the job only when no other holder leases it: the
+// park clears the lease, and a live worker still owns its own outcome. owner
+// is the caller's lease on the job, if any.
+func (s *Service) deferUnsettledPublication(ctx context.Context, publication job.PreparedPublication, owner string, cause error) error {
+	row, err := s.Jobs.Get(ctx, publication.JobID)
+	if err != nil {
+		return errors.Join(cause, err)
+	}
+	parked := false
+	if row.LeaseOwner == "" || row.LeaseOwner == owner || row.LeaseExpiresAt < store.Now() {
+		parked = s.parkDeferredPublicationJob(ctx, publication.JobID, "publication_unsettled")
+	}
+	s.logDeferredPublication(publication, parked, cause.Error())
+	return nil
+}
+
+func (s *Service) logDeferredPublication(publication job.PreparedPublication, parked bool, why string) {
 	first := s.markDeferredLogged(publication.ID)
 	if parked || first {
 		log.Printf("papio: deferring prepared publication %s: %s", publication.ID, why)
-	}
-	if recoveryOwner != "" {
-		_ = s.Jobs.Release(context.WithoutCancel(ctx), publication.JobID, recoveryOwner)
 	}
 }
 
@@ -5317,17 +5339,18 @@ func (s *Service) clearDeferredPublicationState(publicationID, jobID string) {
 	delete(s.deferredDelay, jobID)
 }
 
-// parkDeferredPublicationJob moves a runnable job with an unknown publication
-// presence to retry_wait with a future retry_at, so ClaimNext skips it until
+// parkDeferredPublicationJob moves a runnable job with an unsettled
+// publication to retry_wait with a future retry_at, so ClaimNext skips it until
 // the backoff lapses instead of reclaiming it on the next tick. Repeated
 // deferrals of the same job escalate: the delay doubles per consecutive
 // deferral, capped at one hour, so a permanently broken filesystem does not
 // cycle at a fixed delay. A job already in retry_wait gets its retry_at
 // pushed out the same way. Non-runnable jobs stay where they are; the next
 // startup or maintenance pass retries them. The park makes no request, so it
-// carries retry_kind source_gate and never spends the retry budget. It
-// reports whether it newly scheduled the job.
-func (s *Service) parkDeferredPublicationJob(ctx context.Context, jobID string) bool {
+// carries retry_kind source_gate and never spends the retry budget. reason
+// names the cause on the transition. It reports whether it newly scheduled
+// the job.
+func (s *Service) parkDeferredPublicationJob(ctx context.Context, jobID, reason string) bool {
 	row, err := s.Jobs.Get(ctx, jobID)
 	if err != nil {
 		return false
@@ -5357,7 +5380,7 @@ func (s *Service) parkDeferredPublicationJob(ctx context.Context, jobID string) 
 	}
 	next := nowFn().Add(delay)
 	s.deferredMu.Unlock()
-	detail := map[string]any{"reason": "publication_presence_unknown", "retry_kind": retryKindSourceGate}
+	detail := map[string]any{"reason": reason, "retry_kind": retryKindSourceGate}
 	switch row.State {
 	case job.StateValidating, job.StateFetching, job.StateResolving:
 		if err := s.Jobs.Transition(ctx, jobID, row.State, job.StateRetryWait, detail, job.WithRetryAt(next)); err != nil {
@@ -5419,6 +5442,13 @@ func (s *Service) reconcilePreparedPublications(ctx context.Context, jobID strin
 	return s.reconcilePreparedPublicationsForOwner(ctx, jobID, "")
 }
 
+// reconcilePreparedPublicationsForOwner settles prepared publications: those of
+// jobID, or all of them when jobID is empty. owner is the worker lease the
+// caller holds on the job. A publication whose files cannot be promoted, or
+// whose settlement the store refuses as a conflict, is deferred: it must not
+// stop daemon startup, its worker, or the rows after it. Only a job-scoped
+// call without a lease, an adoption, gets that failure back, because it must
+// report it instead of continuing. A store fault is always returned.
 func (s *Service) reconcilePreparedPublicationsForOwner(ctx context.Context, jobID, owner string) error {
 	prepared, err := s.Jobs.PreparedPublications(ctx, jobID)
 	if err != nil {
@@ -5479,12 +5509,14 @@ func (s *Service) reconcilePreparedPublicationsForOwner(ctx context.Context, job
 				"destination presence is unknown, keeping the journal row for a later pass")
 			continue
 		}
+		var promotionErr error
 		switch {
 		case destExists:
 			_, err = s.Jobs.FinalizePublication(ctx, publication.ID, func() (job.PromotionResult, error) {
 				// The crashed Promote may have exposed this name before its
 				// flushes ran; make it durable before the journal is consumed.
 				if syncErr := s.Artifacts.SyncPublished(publication.SHA256); syncErr != nil {
+					promotionErr = syncErr
 					return job.PromotionResult{}, syncErr
 				}
 				return job.PromotionResult{Path: dest}, nil
@@ -5500,6 +5532,7 @@ func (s *Service) reconcilePreparedPublicationsForOwner(ctx context.Context, job
 			case quarantineExists:
 				_, err = s.Jobs.FinalizePublication(ctx, publication.ID, func() (job.PromotionResult, error) {
 					path, created, promoteErr := s.Artifacts.Promote(publication.QuarantinePath, publication.SHA256)
+					promotionErr = promoteErr
 					return job.PromotionResult{Path: path, Created: created}, promoteErr
 				})
 			default:
@@ -5515,7 +5548,14 @@ func (s *Service) reconcilePreparedPublicationsForOwner(ctx context.Context, job
 				return errors.Join(err, fmt.Errorf("checking ambiguous publication recovery: %w", edgeErr))
 			}
 			if !edge {
-				return err
+				adopting := jobID != "" && owner == ""
+				if adopting || promotionErr == nil && !errors.Is(err, job.ErrConflict) {
+					return err
+				}
+				if err := s.deferUnsettledPublication(ctx, publication, owner, err); err != nil {
+					return err
+				}
+				continue
 			}
 		}
 		s.clearDeferredPublicationState(publication.ID, publication.JobID)

@@ -1925,7 +1925,7 @@ func TestParkDeferredPublicationJobEscalatesBackoff(t *testing.T) {
 	if err := jobs.Transition(ctx, id, job.StateFetching, job.StateValidating, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !svc.parkDeferredPublicationJob(ctx, id) {
+	if !svc.parkDeferredPublicationJob(ctx, id, "publication_presence_unknown") {
 		t.Fatal("first park must schedule the validating job")
 	}
 	first, err := jobs.Get(ctx, id)
@@ -1940,7 +1940,7 @@ func TestParkDeferredPublicationJobEscalatesBackoff(t *testing.T) {
 		t.Fatalf("retry_at = %q, %v; want %s", first.RetryAt, err, wantFirst.Format(time.RFC3339Nano))
 	}
 	svc.Now = func() time.Time { return base.Add(61 * time.Minute) }
-	if !svc.parkDeferredPublicationJob(ctx, id) {
+	if !svc.parkDeferredPublicationJob(ctx, id, "publication_presence_unknown") {
 		t.Fatal("second park must push an already-parked job out again")
 	}
 	second, err := jobs.Get(ctx, id)
@@ -1953,7 +1953,7 @@ func TestParkDeferredPublicationJobEscalatesBackoff(t *testing.T) {
 	}
 	svc.Now = func() time.Time { return base.Add(5 * time.Hour) }
 	for range 10 {
-		if !svc.parkDeferredPublicationJob(ctx, id) {
+		if !svc.parkDeferredPublicationJob(ctx, id, "publication_presence_unknown") {
 			t.Fatal("park must keep pushing retry_at out")
 		}
 	}
