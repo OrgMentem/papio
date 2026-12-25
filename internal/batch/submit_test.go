@@ -81,7 +81,7 @@ type resolverBatchCaller struct {
 
 func (c resolverBatchCaller) Call(ctx context.Context, method string, params, result any) error {
 	switch method {
-	case "acquire.submit_v2":
+	case "acquire.submit_batch_v1":
 		request := params.(submitParams).Request
 		if request.Resolver != c.resolver {
 			c.t.Errorf("resolver = %q, want %q", request.Resolver, c.resolver)
@@ -117,7 +117,7 @@ type collectionBatchCaller struct {
 
 func (c *collectionBatchCaller) Call(ctx context.Context, method string, params, result any) error {
 	switch method {
-	case "acquire.submit_v2":
+	case "acquire.submit_batch_v1":
 		request := params.(submitParams).Request
 		c.mu.Lock()
 		c.collections = append(c.collections, request.Collection)
@@ -149,7 +149,7 @@ func (c *fingerprintBatchCaller) Call(ctx context.Context, method string, params
 			return c.lookupErr
 		}
 		result.(*ownership.Result).Works = make([]ownership.WorkResult, len(request.Works))
-	case "acquire.submit_v2":
+	case "acquire.submit_batch_v1":
 		result.(*submitResult).JobID = "job-fingerprint"
 	default:
 		return c.baseBatchCaller.Call(ctx, method, params, result)
@@ -190,7 +190,7 @@ func TestSubmitDoesNotFallbackOnLibraryPreconditionFailure(t *testing.T) {
 	if caller.called("zotio.lookup_works") {
 		t.Fatal("a library precondition failure must not use the unknown-method fallback")
 	}
-	if caller.called("acquire.submit_v2") {
+	if caller.called("acquire.submit_batch_v1") {
 		t.Fatal("a library precondition failure must not create jobs")
 	}
 }
@@ -374,7 +374,7 @@ func TestBatchRequestIDSeparatesLegacyPrefixCollision(t *testing.T) {
 	}
 }
 
-// legacyDaemonCaller answers acquire.submit_v2 the way a pre-0.13.0 daemon
+// legacyDaemonCaller answers the newer submit methods the way a pre-0.13.0 daemon
 // does, so the batch path has to reach the retained v1 method.
 type legacyDaemonCaller struct {
 	baseBatchCaller
@@ -385,7 +385,7 @@ type legacyDaemonCaller struct {
 
 func (c *legacyDaemonCaller) Call(ctx context.Context, method string, params, result any) error {
 	switch method {
-	case "acquire.submit_v2":
+	case "acquire.submit_batch_v1", "acquire.submit_v2":
 		return &ipc.RemoteError{Code: "unknown_method", Message: "unknown method"}
 	case "acquire.submit":
 		// With no auto-import override the legacy method was always sent a bare
@@ -438,7 +438,7 @@ func TestSubmitRejectsDuplicateWorks(t *testing.T) {
 	if !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("error %q must name the duplicate", err.Error())
 	}
-	if caller.called("acquire.submit_v2") || caller.called("zotio.lookup_works") || caller.called("library.lookup_works") {
+	if caller.called("acquire.submit_batch_v1") || caller.called("zotio.lookup_works") || caller.called("library.lookup_works") {
 		t.Fatal("a duplicate batch must fail before any daemon RPC")
 	}
 }
@@ -481,7 +481,7 @@ type blockingStateCaller struct {
 
 func (c *blockingStateCaller) Call(ctx context.Context, method string, params, result any) error {
 	switch method {
-	case "acquire.submit_v2":
+	case "acquire.submit_batch_v1":
 		c.mu.Lock()
 		c.submits++
 		c.mu.Unlock()
@@ -511,7 +511,7 @@ type replayBatchCaller struct {
 
 func (c *replayBatchCaller) Call(ctx context.Context, method string, params, result any) error {
 	switch method {
-	case "acquire.submit_v2":
+	case "acquire.submit_batch_v1":
 		c.mu.Lock()
 		c.submits++
 		c.mu.Unlock()
@@ -605,7 +605,7 @@ type goneJobBatchCaller struct {
 
 func (c *goneJobBatchCaller) Call(ctx context.Context, method string, params, result any) error {
 	switch method {
-	case "acquire.submit_v2":
+	case "acquire.submit_batch_v1":
 		result.(*submitResult).JobID = c.jobID
 		return nil
 	case "jobs.get":
@@ -732,7 +732,7 @@ type flakyBatchCaller struct {
 
 func (c *flakyBatchCaller) Call(ctx context.Context, method string, params, result any) error {
 	switch method {
-	case "acquire.submit_v2":
+	case "acquire.submit_batch_v1":
 		doi := params.(submitParams).Request.Identifiers.DOI
 		if doi == c.refuseDOI {
 			return errors.New("daemon refused the submission")
@@ -857,7 +857,7 @@ func TestSubmitIntentWriteFailureSubmitsNothing(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "writing batch intent") {
 		t.Fatalf("Submit err = %v, want an intent write failure", err)
 	}
-	if caller.called("acquire.submit_v2") {
+	if caller.called("acquire.submit_batch_v1") {
 		t.Fatal("a batch that cannot persist its intent must not submit")
 	}
 }
@@ -879,7 +879,7 @@ func TestSubmitCorruptManifestAbortsBeforeSubmit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "reading batch manifest") {
 		t.Fatalf("Submit err = %v, want a manifest read failure", err)
 	}
-	if caller.called("acquire.submit_v2") {
+	if caller.called("acquire.submit_batch_v1") {
 		t.Fatal("a batch with an unreadable manifest must not submit")
 	}
 }
@@ -894,7 +894,7 @@ type zotioHoldingCaller struct {
 }
 
 func (c zotioHoldingCaller) Call(ctx context.Context, method string, params, result any) error {
-	if method == "acquire.submit_v2" {
+	if method == "acquire.submit_batch_v1" {
 		result.(*submitResult).JobID = "job-zotio-holding"
 		return nil
 	}
@@ -958,7 +958,7 @@ func (c failingDOICaller) Call(ctx context.Context, method string, params, resul
 		}
 		result.(*zotio.LookupWorksResult).Works[0] = zotio.WorkOwnership{Status: zotio.OwnershipOwnedWithPDF, ItemKey: "OWNED001"}
 		return nil
-	case "acquire.submit_v2":
+	case "acquire.submit_batch_v1":
 		request := params.(submitParams).Request
 		if c.failDOIs[request.Identifiers.DOI] {
 			return fmt.Errorf("resolver refused %s", request.Identifiers.DOI)

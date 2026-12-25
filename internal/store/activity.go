@@ -17,6 +17,10 @@ func (s *Store) RecordSystemEvent(ctx context.Context, kind string, detail map[s
 	return s.AppendEvent(ctx, "", kind, detail)
 }
 
+// EventKindSchedulerSelected is the scheduler's per-claim calibration event. The
+// activity feed leaves it out: it says nothing a reader of the feed can use.
+const EventKindSchedulerSelected = "scheduler.selected"
+
 // ActivityEntry is one durable event joined with the current job read model.
 //
 // Events are append-only, while the title and state are read at query time so
@@ -90,8 +94,9 @@ func (s *Store) recentEvents(limit int, beforeSeq int64, jobID string) ([]Activi
 		FROM events e
 		LEFT JOIN jobs j ON j.id = e.job_id
 		LEFT JOIN work_requests wr ON wr.id = j.work_request_id
-		WHERE 1 = 1`
-	args := make([]any, 0, 3)
+		WHERE e.kind <> ?`
+	args := make([]any, 0, 4)
+	args = append(args, EventKindSchedulerSelected)
 	if beforeSeq > 0 {
 		query += " AND e.seq < ?"
 		args = append(args, beforeSeq)

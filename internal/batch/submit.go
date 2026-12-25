@@ -306,7 +306,27 @@ type submitResult struct {
 	Existing bool   `json:"existing"`
 }
 
-// submitOne prefers acquire.submit_v2 and falls back to the retained v1 method
+// submitOne sends one work of a batch through acquire.submit_batch_v1, so the
+// daemon queues it behind requests somebody made for one paper. A daemon that
+// predates the method gets the single-work methods in submitSingle, which only
+// costs the batch its queue class.
+func submitOne(ctx context.Context, caller Caller, request protocol.WorkRequest, autoImport *bool, consumer string) (submitResult, error) {
+	var params any = submitParams{Request: request, AutoImport: autoImport}
+	if consumer != "" {
+		params = consumerSubmitParams{Request: request, AutoImport: autoImport, Consumer: consumer}
+	}
+	var submitted submitResult
+	err := caller.Call(ctx, "acquire.submit_batch_v1", params, &submitted)
+	if err == nil {
+		return submitted, nil
+	}
+	if !unknownMethod(err) {
+		return submitResult{}, err
+	}
+	return submitSingle(ctx, caller, request, autoImport, consumer)
+}
+
+// submitSingle prefers acquire.submit_v2 and falls back to the retained v1 method
 // when the daemon predates it (v2 shipped in 0.13.0). A batch naming a consumer
 // uses acquire.submit_v3, which carries attribution.
 //
@@ -317,7 +337,7 @@ type submitResult struct {
 //
 // The consumer path deliberately does NOT fall back: dropping the attribution to
 // reach an older daemon would record the whole batch as nobody's work.
-func submitOne(ctx context.Context, caller Caller, request protocol.WorkRequest, autoImport *bool, consumer string) (submitResult, error) {
+func submitSingle(ctx context.Context, caller Caller, request protocol.WorkRequest, autoImport *bool, consumer string) (submitResult, error) {
 	var submitted submitResult
 	if consumer != "" {
 		params := consumerSubmitParams{Request: request, AutoImport: autoImport, Consumer: consumer}

@@ -35,7 +35,7 @@ func (c *holdingsCaller) Call(ctx context.Context, method string, params, result
 		if len(out.Works) == 0 {
 			out.Works = make([]ownership.WorkResult, len(request.Works))
 		}
-	case "acquire.submit_v2":
+	case "acquire.submit_batch_v1":
 		id := c.submitID
 		if id == "" {
 			id = "job-holdings"
@@ -133,7 +133,7 @@ func TestSubmitAbortsWhenASourceIsUnreadable(t *testing.T) {
 	if !strings.Contains(err.Error(), "papis") || !strings.Contains(err.Error(), "--include-owned") {
 		t.Fatalf("error must name the source and the override, got %v", err)
 	}
-	if caller.called("acquire.submit_v2") {
+	if caller.called("acquire.submit_batch_v1") {
 		t.Fatal("no job may be created when ownership could not be verified")
 	}
 }

@@ -57,7 +57,7 @@ func (d *flowDaemon) call(_ context.Context, method string, params, result any) 
 			works[i] = map[string]any{"status": "not_owned"}
 		}
 		reply = map[string]any{"works": works}
-	case "acquire.submit_once_v1", "acquire.submit_v2":
+	case "acquire.submit_once_v1", "acquire.submit_batch_v1":
 		if method == "acquire.submit_once_v1" && d.isRefused(params) {
 			return &ipc.RemoteError{Code: "conflict", Message: "once-only request conflict: once-only filing intent differs (collection) from live job job_live_1 for the same work"}
 		}
@@ -216,14 +216,14 @@ func TestSearchSaveThenAcquireExecutes(t *testing.T) {
 	if _, err := runFlow(t, cfg, d, "search", "acquire", snapshotPath, "--keys", key); err != nil {
 		t.Fatalf("acquire preview: %v", err)
 	}
-	if d.count("acquire.submit_v2") != 0 {
+	if d.count("acquire.submit_batch_v1") != 0 {
 		t.Fatal("acquire without --confirm submitted")
 	}
 	if _, err := runFlow(t, cfg, d, "search", "acquire", snapshotPath, "--keys", key, "--confirm"); err != nil {
 		t.Fatalf("acquire --confirm: %v", err)
 	}
-	if d.count("acquire.submit_v2") != 1 {
-		t.Fatalf("acquire --confirm submitted %d works, want 1", d.count("acquire.submit_v2"))
+	if d.count("acquire.submit_batch_v1") != 1 {
+		t.Fatalf("acquire --confirm submitted %d works, want 1", d.count("acquire.submit_batch_v1"))
 	}
 	if _, err := runFlow(t, cfg, d, "search", "acquire", snapshotPath, "--keys", "nope"); err == nil {
 		t.Fatal("an unknown key must be refused")

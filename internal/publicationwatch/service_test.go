@@ -43,14 +43,14 @@ type fixtureSubmitter struct {
 	lostReply bool
 }
 
-func (s *fixtureSubmitter) SubmitOnceWithAutoImport(ctx context.Context, r protocol.WorkRequest, auto *bool) (string, error) {
+func (s *fixtureSubmitter) SubmitOnceInteractive(ctx context.Context, r protocol.WorkRequest, auto *bool) (string, error) {
 	s.calls++
 	s.request = r
 	s.auto = auto != nil && *auto
 	cfg := config.Default()
 	cfg.AccessMode = "conservative"
 	service := &app.Service{Config: cfg, Jobs: s.jobs}
-	id, err := service.SubmitOnceWithAutoImport(ctx, r, auto)
+	id, err := service.SubmitOnceInteractive(ctx, r, auto)
 	if err != nil {
 		return "", err
 	}

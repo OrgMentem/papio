@@ -78,7 +78,7 @@ func TestAcquireBatchCreatesReportableCLICompatibleManifest(t *testing.T) {
 				{Status: zotio.OwnershipOwnedWithPDF},
 				{Status: zotio.OwnershipOwnedMissingPDF, ItemKey: "EXIST001"},
 			}}, nil
-		case "acquire.submit_v2":
+		case "acquire.submit_batch_v1":
 			var input struct {
 				Request    protocol.WorkRequest `json:"request"`
 				AutoImport *bool                `json:"auto_import"`
@@ -210,7 +210,7 @@ func TestAcquireBatchKeepsOutputWhenSubmitPartiallyFails(t *testing.T) {
 				{Status: zotio.OwnershipNotOwned},
 				{Status: zotio.OwnershipNotOwned},
 			}}, nil
-		case "acquire.submit_v2":
+		case "acquire.submit_batch_v1":
 			var input struct {
 				Request protocol.WorkRequest `json:"request"`
 			}

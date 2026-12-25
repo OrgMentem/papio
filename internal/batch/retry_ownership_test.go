@@ -74,7 +74,7 @@ func TestScopedRetryRetainsJobsAfterWorksBecomeOwned(t *testing.T) {
 			if len(output.Submitted) != 1 || output.Submitted[0].JobID != jobID || output.Submitted[0].State != "queued" {
 				t.Fatalf("retry lost its active job association: %+v", output)
 			}
-			if len(output.SkippedOwned) != 0 || caller.called("acquire.submit_v2") {
+			if len(output.SkippedOwned) != 0 || caller.called("acquire.submit_batch_v1") {
 				t.Fatalf("retry replaced an existing submission with current ownership: %+v", output)
 			}
 			stored, err := Load(dataDir, manifest.ID)

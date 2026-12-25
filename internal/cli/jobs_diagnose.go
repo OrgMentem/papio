@@ -20,13 +20,17 @@ func newJobsDiagnoseCommand(opt *options) *cobra.Command {
 		Annotations: map[string]string{"mcp:read-only": "true"},
 		Args:        cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var diagnosis api.JobDiagnosisV2
-			if err := opt.call(cmd.Context(), "jobs.diagnose_v2", map[string]string{"job_id": args[0]}, &diagnosis); err != nil {
+			var diagnosis api.JobDiagnosisV3
+			err := opt.call(cmd.Context(), "jobs.diagnose_v3", map[string]string{"job_id": args[0]}, &diagnosis)
+			if isUnknownMethod(err) {
+				err = opt.call(cmd.Context(), "jobs.diagnose_v2", map[string]string{"job_id": args[0]}, &diagnosis.DiagnosisV2)
+			}
+			if err != nil {
 				if !isUnknownMethod(err) {
 					return err
 				}
-				// The only bounded compatibility fallback is the unchanged v1
-				// method. Do not hide transport or application failures.
+				// The only bounded compatibility fallbacks are the unchanged v2
+				// and v1 methods. Do not hide transport or application failures.
 				var legacy api.JobDiagnosis
 				if err := opt.call(cmd.Context(), "jobs.diagnose_v1", map[string]string{"job_id": args[0]}, &legacy); err != nil {
 					if isUnknownMethod(err) {
@@ -34,12 +38,15 @@ func newJobsDiagnoseCommand(opt *options) *cobra.Command {
 					}
 					return err
 				}
-				diagnosis = api.JobDiagnosisV2{Diagnosis: legacy}
+				diagnosis = api.JobDiagnosisV3{DiagnosisV2: api.JobDiagnosisV2{Diagnosis: legacy}}
 			}
 			if opt.jsonOutput {
 				return opt.printJSON(diagnosis)
 			}
-			return printJobDiagnosisV2(opt, diagnosis)
+			if err := printJobDiagnosisV2(opt, diagnosis.DiagnosisV2); err != nil {
+				return err
+			}
+			return printJobQueue(opt, diagnosis.Queue)
 		},
 	}
 }

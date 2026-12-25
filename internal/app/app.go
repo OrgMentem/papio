@@ -260,6 +260,22 @@ type SubmitOptions struct {
 	// ADR-0009 Decision 3 places on the transport principal. papio authenticates
 	// nobody and holds no institutional credential.
 	Consumer string
+	// QueueClass is the scheduling class the calling surface maps to. Empty means
+	// background for once-only and recheck submissions, and normal otherwise. It
+	// is set by daemon code only: no request field or RPC param reaches it.
+	QueueClass job.QueueClass
+}
+
+// queueClass resolves the class a submission is queued under.
+func (o SubmitOptions) queueClass() job.QueueClass {
+	switch {
+	case o.QueueClass != "":
+		return o.QueueClass
+	case o.once || o.RecheckOf != "":
+		return job.QueueBackground
+	default:
+		return job.QueueNormal
+	}
 }
 
 // SubmitResult lets callers distinguish a newly queued job from an in-flight
@@ -347,6 +363,13 @@ func (s *Service) SubmitOnceWithAutoImport(ctx context.Context, wr protocol.Work
 	return result.JobID, err
 }
 
+// SubmitOnceInteractive is SubmitOnceWithAutoImport for one work a person chose
+// by itself, such as the published version a notice offers.
+func (s *Service) SubmitOnceInteractive(ctx context.Context, wr protocol.WorkRequest, autoImport *bool) (string, error) {
+	result, err := s.SubmitWithOptionsAs(ctx, job.PrincipalUnknown, wr, SubmitOptions{AutoImport: autoImport, once: true, QueueClass: job.QueueInteractive})
+	return result.JobID, err
+}
+
 // SubmitWithOptions returns Existing when an in-flight job already owns the
 // canonical work. Force deliberately creates a fresh request instead.
 func (s *Service) SubmitWithOptions(ctx context.Context, wr protocol.WorkRequest, options SubmitOptions) (SubmitResult, error) {
@@ -413,19 +436,20 @@ func (s *Service) SubmitWithOptionsAs(ctx context.Context, principal job.Princip
 	if err != nil {
 		return SubmitResult{}, &InvalidRequestError{Err: err}
 	}
+	who := job.Attribution{Principal: principal, Consumer: consumer, QueueClass: options.queueClass()}
 	var created job.CreateResult
 	if options.RecheckOf != "" {
 		if options.RecheckWindowDays <= 0 {
 			return SubmitResult{}, &InvalidRequestError{Err: errors.New("unavailable recheck window must be positive")}
 		}
 		created, err = s.Jobs.CreateRecheckRequestForWork(ctx, wr.RequestID, w, wr.ZotioItemKey, wr.Collection, pol, raw,
-			job.Attribution{Principal: principal, Consumer: consumer}, options.RecheckOf, options.RecheckWindowDays)
+			who, options.RecheckOf, options.RecheckWindowDays)
 	} else if options.once {
 		created, err = s.Jobs.CreateOnceRequestForWork(ctx, wr.RequestID, w, wr.ZotioItemKey, wr.Collection, pol, raw,
-			job.Attribution{Principal: principal, Consumer: consumer})
+			who)
 	} else {
 		created, err = s.Jobs.CreateRequestForWork(ctx, wr.RequestID, w, wr.ZotioItemKey, wr.Collection, pol, raw,
-			job.Attribution{Principal: principal, Consumer: consumer}, options.Force)
+			who, options.Force)
 	}
 	if err != nil {
 		return SubmitResult{}, err

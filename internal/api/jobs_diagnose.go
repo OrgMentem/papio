@@ -23,14 +23,14 @@ type JobDiagnosis = job.Diagnosis
 type JobDiagnosisV2 = job.DiagnosisV2
 
 func diagnoseJob(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
-	return diagnoseJobWithProjection(ctx, raw, system, false)
+	return diagnoseJobWithProjection(ctx, raw, system, 1)
 }
 
 func diagnoseJobV2(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
-	return diagnoseJobWithProjection(ctx, raw, system, true)
+	return diagnoseJobWithProjection(ctx, raw, system, 2)
 }
 
-func diagnoseJobWithProjection(ctx context.Context, raw json.RawMessage, system *bootstrap.System, v2 bool) ([]byte, *ipc.RPCError) {
+func diagnoseJobWithProjection(ctx context.Context, raw json.RawMessage, system *bootstrap.System, version int) ([]byte, *ipc.RPCError) {
 	var params struct {
 		JobID string `json:"job_id"`
 	}
@@ -69,12 +69,19 @@ func diagnoseJobWithProjection(ctx context.Context, raw json.RawMessage, system 
 		}
 		return d.QueuedBehind(*blocker), nil
 	}
-	if v2 {
+	if version >= 2 {
 		diagnosis := job.DiagnoseV2(row, actions, events)
 		if diagnosis.Diagnosis, err = queued(diagnosis.Diagnosis); err != nil {
 			return failure(err)
 		}
-		return marshal(diagnosis)
+		if version == 2 {
+			return marshal(diagnosis)
+		}
+		queue, err := system.Jobs.QueueStatus(ctx, row.ID)
+		if err != nil {
+			return failure(err)
+		}
+		return marshal(JobDiagnosisV3{DiagnosisV2: diagnosis, Queue: queue})
 	}
 	diagnosis, err := queued(job.Diagnose(row, actions, events))
 	if err != nil {

@@ -6019,6 +6019,10 @@ func (b *Bridge) pageAcquire(ctx context.Context, payload *protocol.PageAcquireP
 		return b.pageAcquireError(err)
 	}
 	if liveJobID != "" {
+		// The reader asked for this paper now, whatever queued it first.
+		if err := b.jobs.RaiseQueueClass(ctx, liveJobID, job.QueueInteractive); err != nil {
+			log.Printf("papio: raise queue class for job %s: %v", liveJobID, err)
+		}
 		ack, err := b.frame(protocol.MsgPageAcquireAck, "", protocol.PageAcquireAckPayload{
 			JobID: liveJobID, Duplicate: true, Outcome: "already_queued",
 		})
@@ -6039,7 +6043,7 @@ func (b *Bridge) pageAcquire(ctx context.Context, payload *protocol.PageAcquireP
 	// The browser session ID is in-memory transport state, not durable user
 	// identity. Persist the explicit unknown principal until a durable,
 	// non-secret multi-user identity is available at this boundary.
-	result, err := b.svc.SubmitWithOptionsAs(ctx, job.PrincipalUnknown, request, app.SubmitOptions{})
+	result, err := b.svc.SubmitWithOptionsAs(ctx, job.PrincipalUnknown, request, app.SubmitOptions{QueueClass: job.QueueInteractive})
 	if err != nil {
 		return b.pageAcquireError(err)
 	}

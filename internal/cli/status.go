@@ -25,6 +25,8 @@ type statusSnapshot struct {
 	GeneratedAt        string        `json:"generated_at"`
 	LibraryMissingPDFs *int          `json:"library_missing_pdfs,omitempty"`
 	Groups             []statusGroup `json:"groups"`
+	// Queue counts the jobs the scheduler runs, by queue class.
+	Queue []job.QueueClassSummary `json:"queue,omitempty"`
 	// IncompleteStates names the active states holding more jobs than one
 	// status read returns; the board shows the newest statusListLimit of each.
 	IncompleteStates []string `json:"incomplete_states,omitempty"`
@@ -177,6 +179,7 @@ func loadStatusSnapshot(ctx context.Context, opt *options, now time.Time) (statu
 	cfg, _ := opt.loadConfig() // best-effort; guidance degrades to generic without it
 	snapshot := buildStatusSnapshot(rows, details, now, cfg)
 	snapshot.IncompleteStates = truncated
+	snapshot.Queue = loadQueueSummary(ctx, opt)
 	return snapshot, nil
 }
 
@@ -434,6 +437,9 @@ func renderStatusRefresh(out io.Writer, snapshot statusSnapshot, terminal bool) 
 		if _, err := fmt.Fprint(out, line); err != nil {
 			return err
 		}
+	}
+	if err := renderQueueSummary(out, snapshot.Queue); err != nil {
+		return err
 	}
 	for _, state := range snapshot.IncompleteStates {
 		if _, err := fmt.Fprintf(out, "truncated: more than %d %s jobs; showing the newest %d\n", statusListLimit, state, statusListLimit); err != nil {

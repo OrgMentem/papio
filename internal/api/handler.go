@@ -300,6 +300,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"acquire.submit_once_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return submitOnce(ctx, raw, system)
 		},
+		"acquire.submit_batch_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return submitBatchMember(ctx, raw, system)
+		},
 		"acquire.report": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return acquireReport(ctx, raw, system)
 		},
@@ -479,6 +482,12 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		},
 		"jobs.diagnose_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return diagnoseJobV2(ctx, raw, system)
+		},
+		"jobs.diagnose_v3": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return diagnoseJobV3(ctx, raw, system)
+		},
+		"jobs.queue_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return queueSummary(ctx, raw, system)
 		},
 		"jobs.cancel": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return cancelJob(ctx, raw, system)
@@ -741,6 +750,7 @@ func submitV2(ctx context.Context, raw json.RawMessage, system *bootstrap.System
 	return submitted(ctx, system, params.Request, app.SubmitOptions{
 		AutoImport: params.AutoImport,
 		Force:      params.Force,
+		QueueClass: job.QueueInteractive,
 	})
 }
 
@@ -753,6 +763,7 @@ func submitV3(ctx context.Context, raw json.RawMessage, system *bootstrap.System
 		AutoImport: params.AutoImport,
 		Force:      params.Force,
 		Consumer:   params.Consumer,
+		QueueClass: job.QueueInteractive,
 	})
 }
 
@@ -809,7 +820,7 @@ func submit(ctx context.Context, raw json.RawMessage, system *bootstrap.System) 
 	} else if err := ipc.DecodeParams(raw, &request); err != nil {
 		return badParams(err)
 	}
-	submitted, err := system.App.SubmitWithOptionsAs(ctx, PrincipalFrom(ctx), request, app.SubmitOptions{AutoImport: autoImport})
+	submitted, err := system.App.SubmitWithOptionsAs(ctx, PrincipalFrom(ctx), request, app.SubmitOptions{AutoImport: autoImport, QueueClass: job.QueueInteractive})
 	if err != nil {
 		return nil, submitRPCError(err)
 	}

@@ -222,6 +222,9 @@ const (
 type Attribution struct {
 	Principal Principal
 	Consumer  string
+	// QueueClass is the daemon's scheduling class for the submission, never a
+	// caller's claim. Empty means QueueNormal.
+	QueueClass QueueClass
 }
 
 // Terminal reports whether a state ends the acquisition attempt. ready is the
@@ -489,6 +492,9 @@ type Store struct {
 	// never hand a held job to another owner regardless of lease text.
 	heldMu sync.Mutex
 	held   map[string]string
+	// fairness bounds how long a queue class can be passed over; it shares
+	// heldMu because only a claim reads or moves it.
+	fairness queueFairness
 
 	// cancelHooks holds the in-process subscribers to a job's move to
 	// cancelled. See OnCancelled.
@@ -549,6 +555,12 @@ func (js *Store) CreateRecheckRequestForWork(ctx context.Context, requestID stri
 func (js *Store) createRequest(ctx context.Context, requestID string, w work.Work, zotioKey, collection string, pol Policy, rawIDs map[string]string, who Attribution, force, deduplicateWork bool, recheckOf string, recheckWindowDays int, once bool) (CreateResult, error) {
 	if who.Principal == "" {
 		who.Principal = PrincipalUnknown
+	}
+	if who.QueueClass == "" {
+		who.QueueClass = QueueNormal
+	}
+	if who.QueueClass.rank() < 0 {
+		return CreateResult{}, fmt.Errorf("unknown queue class %q", who.QueueClass)
 	}
 	if requestID == "" || force {
 		// A force request needs its own work_request row so the live-job
@@ -617,9 +629,12 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 				if !compatible {
 					return CreateResult{}, fmt.Errorf("%w: once-only request conflicts with existing live job %s", ErrOnceConflict, existing)
 				}
+				if err := raiseQueueClassTx(ctx, tx, existing, who.QueueClass); err != nil {
+					return CreateResult{}, err
+				}
 				return commitOnceReceipt(ctx, tx, requestID, fingerprint, existing, true)
 			}
-			return CreateResult{JobID: existing, Existing: true}, nil
+			return joinLiveJob(ctx, tx, existing, who.QueueClass)
 		}
 		if deduplicateWork {
 			existing, err = liveJobForCanonicalWork(ctx, tx, w)
@@ -635,12 +650,15 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 					return CreateResult{}, err
 				}
 				if compatible {
+					if err := raiseQueueClassTx(ctx, tx, existing, who.QueueClass); err != nil {
+						return CreateResult{}, err
+					}
 					return commitOnceReceipt(ctx, tx, requestID, fingerprint, existing, true)
 				}
 				existing = ""
 			}
 			if existing != "" {
-				return CreateResult{JobID: existing, Existing: true}, nil
+				return joinLiveJob(ctx, tx, existing, who.QueueClass)
 			}
 		}
 	}
@@ -690,9 +708,9 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 	// creates a new job, and it must carry the name of whoever resubmitted it
 	// rather than inheriting the first submitter's.
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO jobs (id, work_request_id, state, policy_json, consumer, created_at, updated_at)
-		 VALUES (?, ?, 'queued', ?, ?, ?, ?)`,
-		jobID, requestID, string(polJSON), nullable(who.Consumer), now, now); err != nil {
+		`INSERT INTO jobs (id, work_request_id, state, policy_json, consumer, queue_class, enqueued_at, created_at, updated_at)
+		 VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)`,
+		jobID, requestID, string(polJSON), nullable(who.Consumer), who.QueueClass, now, now, now); err != nil {
 		return CreateResult{}, fmt.Errorf("inserting job: %w", err)
 	}
 	// Event detail is real JSON, built with encoding/json like RecordEvent:
@@ -772,6 +790,15 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 		return CreateResult{}, err
 	}
 	return CreateResult{JobID: jobID}, nil
+}
+
+// joinLiveJob answers a submission with the live job that already covers it. The
+// job keeps its attribution, but moves up when the newcomer's class is higher.
+func joinLiveJob(ctx context.Context, tx *sql.Tx, jobID string, class QueueClass) (CreateResult, error) {
+	if err := raiseQueueClassTx(ctx, tx, jobID, class); err != nil {
+		return CreateResult{}, err
+	}
+	return CreateResult{JobID: jobID, Existing: true}, tx.Commit()
 }
 
 func liveJobForRequest(ctx context.Context, tx *sql.Tx, requestID string) (string, error) {
@@ -1203,6 +1230,7 @@ func (js *Store) transition(ctx context.Context, jobID, from, to string, detail 
 	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE jobs SET state = ?, updated_at = ?,
+		        enqueued_at = `+requeuedAt+`,
 		        retry_at = ?,
 		        terminal_reason = COALESCE(?, terminal_reason),
 		        artifact_sha256 = COALESCE(?, artifact_sha256),
@@ -1210,7 +1238,7 @@ func (js *Store) transition(ctx context.Context, jobID, from, to string, detail 
 		        lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END,
 		        lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
 		 WHERE id = ? AND state = ? AND acquisition_disposition = 'active'`,
-		to, now, nullable(cfg.retryAt), nullable(cfg.terminalReason), nullable(cfg.artifactSHA), cfg.candidateID,
+		to, now, to, now, nullable(cfg.retryAt), nullable(cfg.terminalReason), nullable(cfg.artifactSHA), cfg.candidateID,
 		releaseLease, releaseLease, jobID, from)
 	if err != nil {
 		return err
@@ -1300,8 +1328,8 @@ func (js *Store) TransitionTx(ctx context.Context, tx *sql.Tx, jobID, from, to s
 	}
 	releaseLease := releasesLease(to)
 	res, err := tx.ExecContext(ctx,
-		"UPDATE jobs SET state = ?, updated_at = ?, retry_at = ?, terminal_reason = COALESCE(?, terminal_reason), artifact_sha256 = COALESCE(?, artifact_sha256), selected_candidate_id = COALESCE(?, selected_candidate_id), lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END, lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END WHERE id = ? AND state = ?",
-		to, now, nullable(cfg.RetryAt), nil, nil, nil, releaseLease, releaseLease, jobID, from)
+		"UPDATE jobs SET state = ?, updated_at = ?, enqueued_at = "+requeuedAt+", retry_at = ?, terminal_reason = COALESCE(?, terminal_reason), artifact_sha256 = COALESCE(?, artifact_sha256), selected_candidate_id = COALESCE(?, selected_candidate_id), lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END, lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END WHERE id = ? AND state = ?",
+		to, now, to, now, nullable(cfg.RetryAt), nil, nil, nil, releaseLease, releaseLease, jobID, from)
 	if err != nil {
 		return err
 	}
@@ -1333,7 +1361,7 @@ func (js *Store) RepairAwaitingHumanTx(ctx context.Context, tx *sql.Tx, jobID st
 		}
 		expected[actionID] = struct{}{}
 	}
-	res, err := tx.ExecContext(ctx, "UPDATE jobs SET state = ?, updated_at = ?, retry_at = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND state = ? AND (lease_owner IS NULL OR lease_expires_at < ?)", StateResolving, now, jobID, StateAwaitingHuman, now)
+	res, err := tx.ExecContext(ctx, "UPDATE jobs SET state = ?, updated_at = ?, enqueued_at = ?, retry_at = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND state = ? AND (lease_owner IS NULL OR lease_expires_at < ?)", StateResolving, now, now, jobID, StateAwaitingHuman, now)
 	if err != nil {
 		return err
 	}
@@ -1737,57 +1765,27 @@ func WithCandidate(id int64) TransitionOpt {
 	return func(c *transitionCfg) { c.candidateID = id }
 }
 
-// ClaimNext leases the oldest runnable job: queued always; retry_wait when
-// due. Mid-flight stages are claimable when unowned (the durable result of
-// RecoverStale) or when their prior lease expired. A job this process holds
-// for a live worker is never re-handed to another owner: after a wall-clock
-// jump its durable lease text can read as expired while the holder is still
-// alive. The hold check consults the durable owner too, so a hold left
-// behind by a completed attempt (its transition cleared the lease) never
-// blocks the job's next claim.
+// ClaimNext leases the next runnable job: queued always; retry_wait when due.
+// Mid-flight stages are claimable when unowned (the durable result of
+// RecoverStale) or when their prior lease expired. Queue classes and their
+// fairness bounds choose among the runnable jobs (see selectRunnable). A job
+// this process holds for a live worker is never re-handed to another owner:
+// after a wall-clock jump its durable lease text can read as expired while the
+// holder is still alive. The hold check consults the durable owner too, so a
+// hold left behind by a completed attempt (its transition cleared the lease)
+// never blocks the job's next claim.
 func (js *Store) ClaimNext(ctx context.Context, owner string, lease time.Duration) (*Row, error) {
-	db := js.S.DB()
 	// One local claimant at a time from select through register: two workers
 	// must not act on one expired-looking row, and the timestamps below are
 	// computed after any stall, not before it.
 	js.heldMu.Lock()
 	defer js.heldMu.Unlock()
-	now := store.Now()
 
-	rows, err := db.QueryContext(ctx, `
-		SELECT id, lease_owner FROM jobs
-		WHERE (
-		        (state = 'queued' AND (lease_owner IS NULL OR lease_expires_at < ?))
-		     OR (state = 'retry_wait' AND retry_at <= ? AND (lease_owner IS NULL OR lease_expires_at < ?))
-		     OR (state IN ('resolving','fetching','validating') AND (lease_owner IS NULL OR lease_expires_at < ?))
-		      )
-		ORDER BY created_at ASC LIMIT 32`, now, now, now, now)
-	if err != nil {
+	selection, err := js.selectRunnable(ctx, owner)
+	if err != nil || selection == nil {
 		return nil, err
 	}
-	var id string
-	for rows.Next() {
-		var candidate string
-		var leaseOwner sql.NullString
-		if err := rows.Scan(&candidate, &leaseOwner); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		if holder, ok := js.held[candidate]; ok && holder != owner && leaseOwner.Valid && leaseOwner.String == holder {
-			continue // live local holder; the durable text may lie after a wall-clock jump
-		}
-		id = candidate
-		break
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if id == "" {
-		return nil, nil
-	}
+	id := selection.id
 	if claimNextBeforeUpdateForTest != nil {
 		claimNextBeforeUpdateForTest(id)
 	}
@@ -1806,6 +1804,8 @@ func (js *Store) ClaimNext(ctx context.Context, owner string, lease time.Duratio
 		js.held = make(map[string]string)
 	}
 	js.held[id] = owner
+	js.fairness.served(selection.class, selection.offered)
+	js.recordSelection(ctx, selection)
 	return row, nil
 }
 
@@ -2042,10 +2042,10 @@ func (js *Store) Retry(ctx context.Context, jobID string) error {
 	from := current.State
 	now := store.Now()
 	result, err := tx.ExecContext(ctx,
-		`UPDATE jobs SET state = 'resolving', updated_at = ?, lease_owner = NULL,
+		`UPDATE jobs SET state = 'resolving', updated_at = ?, enqueued_at = ?, lease_owner = NULL,
 		        lease_expires_at = NULL, retry_at = NULL, terminal_reason = NULL,
 		        selected_candidate_id = NULL, artifact_sha256 = NULL
-		  WHERE id = ? AND state = ? AND (lease_owner IS NULL OR lease_expires_at < ?)`, now, jobID, from, now)
+		  WHERE id = ? AND state = ? AND (lease_owner IS NULL OR lease_expires_at < ?)`, now, now, jobID, from, now)
 	if err != nil {
 		return err
 	}
@@ -3644,10 +3644,10 @@ func (js *Store) resolveReview(ctx context.Context, input ResolveReviewInput, le
 		return ReviewResolution{}, err
 	}
 	res, err = tx.ExecContext(ctx, `
-		UPDATE jobs SET state = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL,
+		UPDATE jobs SET state = ?, updated_at = ?, enqueued_at = `+requeuedAt+`, lease_owner = NULL, lease_expires_at = NULL,
 		        retry_at = NULL, terminal_reason = ?, selected_candidate_id = NULL, artifact_sha256 = NULL
 		WHERE id = ? AND state = ?`,
-		to, now, nullable(string(terminalReason)), action.JobID, from)
+		to, now, to, now, nullable(string(terminalReason)), action.JobID, from)
 	if err != nil {
 		return ReviewResolution{}, normalizeReviewBusy(err)
 	}

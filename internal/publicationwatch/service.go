@@ -37,7 +37,7 @@ type Relations interface {
 }
 
 type Submitter interface {
-	SubmitOnceWithAutoImport(context.Context, protocol.WorkRequest, *bool) (string, error)
+	SubmitOnceInteractive(context.Context, protocol.WorkRequest, *bool) (string, error)
 }
 
 type Service struct {
@@ -505,7 +505,7 @@ func (s *Service) Acquire(ctx context.Context, noticeID int64) (*Acquisition, er
 		return nil, err
 	}
 	autoImport := false
-	result.JobID, err = s.Submitter.SubmitOnceWithAutoImport(ctx, request, &autoImport)
+	result.JobID, err = s.Submitter.SubmitOnceInteractive(ctx, request, &autoImport)
 	if err != nil {
 		return nil, err
 	}
