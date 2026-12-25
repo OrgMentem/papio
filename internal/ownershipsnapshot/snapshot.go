@@ -633,16 +633,17 @@ func saveHoldingsBaseline(dataDir, name string, count int, observation CollapseO
 	_ = config.SyncDir(dataDir)
 }
 
-// entriesFromRecords indexes each record's DOI, arXiv, and PMID identifiers
+// entriesFromRecords indexes each record's DOI, arXiv, PMID, and PMCID identifiers
 // with the artifact state the source declared. Titles are never indexed.
 func entriesFromRecords(records []bibparse.Record, artifact string) []ownership.Entry {
 	entries := make([]ownership.Entry, 0, len(records))
 	for _, record := range records {
-		identifiers := make([]ownership.Identifier, 0, 3)
+		identifiers := make([]ownership.Identifier, 0, 4)
 		for kind, value := range map[string]string{
 			ownership.KindDOI:   record.DOI,
 			ownership.KindArXiv: record.ArXiv,
 			ownership.KindPMID:  record.PMID,
+			ownership.KindPMCID: record.PMCID,
 		} {
 			if strings.TrimSpace(value) != "" {
 				identifiers = append(identifiers, ownership.Identifier{Kind: kind, Value: value})

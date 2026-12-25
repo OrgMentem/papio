@@ -211,7 +211,7 @@ func (r *UnavailableRecheck) sameWorkAlreadyActiveOrDelivered(ctx context.Contex
 		return false, nil
 	}
 	switch kind {
-	case "doi", "pmid", "arxiv", "isbn", "openalex":
+	case "doi", "pmid", "pmcid", "arxiv", "isbn", "openalex":
 	default:
 		return false, nil
 	}
@@ -270,10 +270,10 @@ func (r *UnavailableRecheck) refusalStillApplies(ctx context.Context, row *job.R
 
 func unavailableWorkRequest(row *job.Row) protocol.WorkRequest {
 	identifiers := &protocol.Identifiers{
-		DOI: row.Work.DOI, PMID: row.Work.PMID, ArXiv: row.Work.ArXiv,
+		DOI: row.Work.DOI, PMID: row.Work.PMID, PMCID: row.Work.PMCID, ArXiv: row.Work.ArXiv,
 		ISBN: row.Work.ISBN, OpenAlex: row.Work.OpenAlex,
 	}
-	if identifiers.DOI == "" && identifiers.PMID == "" && identifiers.ArXiv == "" && identifiers.ISBN == "" && identifiers.OpenAlex == "" {
+	if identifiers.DOI == "" && identifiers.PMID == "" && identifiers.PMCID == "" && identifiers.ArXiv == "" && identifiers.ISBN == "" && identifiers.OpenAlex == "" {
 		identifiers = nil
 	}
 	return protocol.WorkRequest{

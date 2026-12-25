@@ -92,6 +92,8 @@ func fetchSubmittedIdentity(ctx context.Context, q submittedIdentityQuerier, job
 			anchor.Work.DOI = value
 		case "pmid":
 			anchor.Work.PMID = value
+		case "pmcid":
+			anchor.Work.PMCID = value
 		case "arxiv":
 			anchor.Work.ArXiv = value
 		case "isbn":
@@ -134,7 +136,7 @@ func (a SubmittedIdentity) InsufficientIdentityAuthority() bool {
 	if !a.Attested {
 		return false
 	}
-	if a.Fields["year"] || a.Fields["authors"] || a.Fields["doi"] || a.Fields["pmid"] ||
+	if a.Fields["year"] || a.Fields["authors"] || a.Fields["doi"] || a.Fields["pmid"] || a.Fields["pmcid"] ||
 		a.Fields["arxiv"] || a.Fields["openalex"] || a.Fields["isbn"] {
 		return false
 	}

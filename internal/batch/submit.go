@@ -71,6 +71,7 @@ type SubmitOutput struct {
 type workInput struct {
 	DOI            string   `json:"doi,omitempty"`
 	PMID           string   `json:"pmid,omitempty"`
+	PMCID          string   `json:"pmcid,omitempty"`
 	ArXiv          string   `json:"arxiv,omitempty"`
 	ISBN           string   `json:"isbn,omitempty"`
 	OpenAlex       string   `json:"openalex,omitempty"`
@@ -182,6 +183,7 @@ func identifiers(input workInput) (*protocol.Identifiers, error) {
 	}{
 		{"doi", input.DOI, &ids.DOI, work.NormalizeDOI},
 		{"pmid", input.PMID, &ids.PMID, work.NormalizePMID},
+		{"pmcid", input.PMCID, &ids.PMCID, work.NormalizePMCID},
 		{"arxiv", input.ArXiv, &ids.ArXiv, work.NormalizeArXiv},
 		{"isbn", input.ISBN, &ids.ISBN, work.NormalizeISBN},
 		{"openalex", input.OpenAlex, &ids.OpenAlex, work.NormalizeOpenAlex},
@@ -194,7 +196,7 @@ func identifiers(input workInput) (*protocol.Identifiers, error) {
 			return nil, fmt.Errorf("normalizing %s: %w", field.name, err)
 		}
 	}
-	if ids.DOI == "" && ids.PMID == "" && ids.ArXiv == "" && ids.ISBN == "" && ids.OpenAlex == "" {
+	if ids.DOI == "" && ids.PMID == "" && ids.PMCID == "" && ids.ArXiv == "" && ids.ISBN == "" && ids.OpenAlex == "" {
 		return nil, nil
 	}
 	return ids, nil
@@ -226,6 +228,9 @@ func batchRequestID(ids *protocol.Identifiers, title string, authors []string, y
 			key = "isbn:" + ids.ISBN
 		case ids.OpenAlex != "":
 			key = "openalex:" + ids.OpenAlex
+		// Last, so a work that already had a key keeps the same request id.
+		case ids.PMCID != "":
+			key = "pmcid:" + ids.PMCID
 		}
 	}
 	if key == "" {
@@ -758,11 +763,11 @@ func classifyBatchOwnership(ctx context.Context, caller Caller, requests []proto
 func classifyFromHoldings(ctx context.Context, caller Caller, requests []protocol.WorkRequest, options SubmitOptions) (*zotio.LookupWorksResult, error) {
 	queries := make([]ownership.Query, len(requests))
 	for i, request := range requests {
-		var doi, arxiv, pmid string
+		var doi, arxiv, pmid, pmcid string
 		if request.Identifiers != nil {
-			doi, arxiv, pmid = request.Identifiers.DOI, request.Identifiers.ArXiv, request.Identifiers.PMID
+			doi, arxiv, pmid, pmcid = request.Identifiers.DOI, request.Identifiers.ArXiv, request.Identifiers.PMID, request.Identifiers.PMCID
 		}
-		queries[i] = ownership.QueryFor(doi, arxiv, pmid, request.DesiredVersion, "")
+		queries[i] = ownership.QueryFor(doi, arxiv, pmid, request.DesiredVersion, "").WithPMCID(pmcid)
 	}
 	var lookup ownership.Result
 	if err := caller.Call(ctx, "library.lookup_works", libraryLookupParams{

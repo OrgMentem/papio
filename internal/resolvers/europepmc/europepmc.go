@@ -1,6 +1,6 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
 // Package europepmc resolves works to legal open-access full text via the
-// Europe PMC REST search API. It queries by DOI, PMID, or title, parses the
+// Europe PMC REST search API. It queries by PMCID, DOI, PMID, or title, parses the
 // fullTextUrlList and publication metadata, and emits candidates only for
 // results Europe PMC marks open access, filtering the URL list to its OA
 // entries. Non-OA hits, empty results, and 404s are (nil, nil); 429/5xx and
@@ -74,18 +74,9 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 	if r.client == nil {
 		return nil, errClientMissing
 	}
-	queryString, mode := buildQuery(requested)
-	if queryString == "" {
-		return nil, nil
-	}
-	record, err := r.search(ctx, queryString, "core")
-	if err != nil || record == nil {
+	result, mode, err := r.find(ctx, requested)
+	if err != nil || result == nil {
 		return nil, err
-	}
-
-	result := selectResult(record.ResultList.Result, requested, mode)
-	if result == nil {
-		return nil, nil
 	}
 	// Legal-OA gate: only Europe PMC's own open-access flag authorizes emitting
 	// a full-text candidate. "Free to read" is not a reuse/redistribution basis.
@@ -94,13 +85,18 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 	}
 	confidence := 0.6
 	authority := resolver.AuthoritySearch
-	if mode == matchDOI || mode == matchPMID {
+	if mode == matchDOI || mode == matchPMID || mode == matchPMCID {
 		confidence = 0.95
 		authority = resolver.AuthorityExactEcho
 	}
 	license := reuseLicense(result.License)
 	sourceID := safeEvidenceValue(strings.TrimSpace(result.Source) + "/" + strings.TrimSpace(result.ID))
 	resolved := resolvedWork(result)
+	version := resolver.VersionPublished
+	if mode == matchPMCID {
+		resolved.PMCID = result.pmcid()
+		version = result.pmcVersion()
+	}
 
 	var pdfEntries []fullTextURL
 	var htmlLanding string
@@ -121,13 +117,17 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 		}
 	}
 
+	if mode == matchPMCID {
+		pdfEntries = result.withRenderedPDF(pdfEntries)
+	}
+
 	var candidates []resolver.Candidate
 	for _, ft := range pdfEntries {
 		candidate := resolver.Candidate{
 			Source:             "europepmc",
 			URL:                strings.TrimSpace(ft.URL),
 			Landing:            htmlLanding,
-			Version:            resolver.VersionPublished,
+			Version:            version,
 			AccessBasis:        resolver.AccessOpen,
 			ReuseLicense:       license,
 			ExpectedMIME:       "application/pdf",
@@ -153,7 +153,7 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 			Source:             "europepmc",
 			URL:                htmlLanding,
 			Landing:            "",
-			Version:            resolver.VersionPublished,
+			Version:            version,
 			AccessBasis:        resolver.AccessOpen,
 			ReuseLicense:       license,
 			ExpectedMIME:       "text/html",
@@ -263,6 +263,7 @@ type matchMode string
 const (
 	matchDOI   matchMode = "doi"
 	matchPMID  matchMode = "pmid"
+	matchPMCID matchMode = "pmcid"
 	matchTitle matchMode = "title"
 )
 
@@ -323,6 +324,17 @@ func selectResult(results []epmcResult, requested work.Work, mode matchMode) *ep
 			}
 		}
 		return nil
+	case matchPMCID:
+		want, err := work.NormalizePMCID(requested.PMCID)
+		if err != nil {
+			return nil
+		}
+		for i := range results {
+			if results[i].pmcid() == want {
+				return &results[i]
+			}
+		}
+		return nil
 	case matchTitle:
 		for i := range results {
 			if matchesTitleSearch(results[i].Title, authorNames(results[i].AuthorString), publicationYear(results[i].PubYear), requested) {
@@ -345,11 +357,14 @@ type epmcResult struct {
 	ID              string `json:"id"`
 	Source          string `json:"source"`
 	PMID            string `json:"pmid"`
+	PMCID           string `json:"pmcid"`
 	DOI             string `json:"doi"`
 	Title           string `json:"title"`
 	AuthorString    string `json:"authorString"`
 	PubYear         string `json:"pubYear"`
 	IsOpenAccess    string `json:"isOpenAccess"`
+	HasPDF          string `json:"hasPDF"`
+	AuthMan         string `json:"authMan"`
 	License         string `json:"license"`
 	FullTextUrlList struct {
 		FullTextURL []fullTextURL `json:"fullTextUrl"`

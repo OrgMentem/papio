@@ -540,7 +540,7 @@ func TestAgentHelloPreservesLegacyCapAndNativeViewer(t *testing.T) {
 				t.Fatal(err)
 			}
 			features := msg.Payload.(*protocol.HelloAckPayload).Features
-			if len(features) > 32 || !slices.Contains(features, nativeViewerDownloadFeature) || !slices.Contains(features, triageSnapshotSchema5Feature) {
+			if len(features) != len(b.Features) || !slices.Contains(features, nativeViewerDownloadFeature) || !slices.Contains(features, triageSnapshotSchema5Feature) {
 				t.Fatalf("invalid capabilities=%v", features)
 			}
 			if slices.Contains(features, agentFallbackFeature) != (configured && agentPeer) {
@@ -999,7 +999,7 @@ func TestAgentHelloActionsV2Negotiation(t *testing.T) {
 				if len(features) < protocol.LegacyHelloAckFeatures {
 					t.Fatalf("features=%v", features)
 				}
-				if want && (len(features) != protocol.LegacyHelloAckFeatures+1 || features[protocol.LegacyHelloAckFeatures] != protocol.AgentActionsV2Feature) {
+				if want && (len(features) != len(b.Features)+1 || features[len(features)-1] != protocol.AgentActionsV2Feature) {
 					t.Fatalf("agent_actions_v2 is not appended after the legacy prefix: %v", features)
 				}
 			}
@@ -1016,7 +1016,7 @@ func TestAgentHelloActionsV2Negotiation(t *testing.T) {
 	l, _ := protocol.DecodeBrowserMessage(legacy)
 	m, _ := protocol.DecodeBrowserMessage(modern)
 	lf, mf := l.Payload.(*protocol.HelloAckPayload).Features, m.Payload.(*protocol.HelloAckPayload).Features
-	if !slices.Equal(lf, mf[:protocol.LegacyHelloAckFeatures]) {
+	if !slices.Equal(lf, mf[:len(lf)]) {
 		t.Fatalf("legacy prefix changed: %v vs %v", lf, mf)
 	}
 	b.CloseAcquisitionBackend()

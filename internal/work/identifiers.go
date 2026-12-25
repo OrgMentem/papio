@@ -16,6 +16,7 @@ import (
 type Work struct {
 	DOI       string   `json:"doi,omitempty"`
 	PMID      string   `json:"pmid,omitempty"`
+	PMCID     string   `json:"pmcid,omitempty"`
 	ArXiv     string   `json:"arxiv,omitempty"`
 	ISBN      string   `json:"isbn,omitempty"`
 	OpenAlex  string   `json:"openalex,omitempty"`
@@ -30,7 +31,7 @@ type Work struct {
 
 // HasIdentifier reports whether any strong identifier is present.
 func (w Work) HasIdentifier() bool {
-	return w.DOI != "" || w.PMID != "" || w.ArXiv != "" || w.ISBN != "" || w.OpenAlex != ""
+	return w.DOI != "" || w.PMID != "" || w.PMCID != "" || w.ArXiv != "" || w.ISBN != "" || w.OpenAlex != ""
 }
 
 // HasFetchableIdentifier reports whether this work carries an identifier some
@@ -45,7 +46,7 @@ func (w Work) HasIdentifier() bool {
 // institutional handoff may still use ISBN book metadata without changing
 // this predicate.
 func (w Work) HasFetchableIdentifier() bool {
-	return w.DOI != "" || w.PMID != "" || w.ArXiv != "" || w.OpenAlex != ""
+	return w.DOI != "" || w.PMID != "" || w.PMCID != "" || w.ArXiv != "" || w.OpenAlex != ""
 }
 
 // OpenBooksEligible reports whether the open-book ISBN resolver may act on this
@@ -67,6 +68,8 @@ func (w Work) Describe() string {
 		return "arxiv:" + w.ArXiv
 	case w.PMID != "":
 		return "pmid:" + w.PMID
+	case w.PMCID != "":
+		return "pmcid:" + w.PMCID
 	case w.OpenAlex != "":
 		return "openalex:" + w.OpenAlex
 	case w.ISBN != "":

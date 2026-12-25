@@ -12,6 +12,7 @@ type cslJSONItem struct {
 	ID     json.RawMessage `json:"id"`
 	DOI    string          `json:"DOI"`
 	PMID   json.RawMessage `json:"PMID"`
+	PMCID  json.RawMessage `json:"PMCID"`
 	Title  string          `json:"title"`
 	Author []cslJSONAuthor `json:"author"`
 	Issued json.RawMessage `json:"issued"`
@@ -61,6 +62,7 @@ func parseCSLJSON(data []byte) ([]Record, error) {
 			SourceKey: cslJSONValue(item.ID),
 			DOI:       strings.TrimPrefix(item.DOI, "https://doi.org/"),
 			PMID:      cslJSONValue(item.PMID),
+			PMCID:     pmcidValue(cslJSONValue(item.PMCID)),
 			Title:     item.Title,
 			Authors:   cslJSONAuthors(item.Author),
 			Year:      cslJSONYear(item.Issued),

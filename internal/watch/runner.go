@@ -1468,13 +1468,14 @@ func (r *Runner) unownedByZotio(ctx context.Context, works []protocol.WorkReques
 func (r *Runner) unheldByHoldings(ctx context.Context, works []protocol.WorkRequest) ([]bool, error) {
 	queries := make([]ownership.Query, len(works))
 	for i, request := range works {
-		var doi, arxiv, pmid string
+		var doi, arxiv, pmid, pmcid string
 		if request.Identifiers != nil {
 			doi = request.Identifiers.DOI
 			arxiv = request.Identifiers.ArXiv
 			pmid = request.Identifiers.PMID
+			pmcid = request.Identifiers.PMCID
 		}
-		queries[i] = ownership.QueryFor(doi, arxiv, pmid, request.DesiredVersion, "")
+		queries[i] = ownership.QueryFor(doi, arxiv, pmid, request.DesiredVersion, "").WithPMCID(pmcid)
 	}
 	lookup := r.Holdings.Lookup(ctx, queries)
 	if incomplete := lookup.Incomplete(); len(incomplete) != 0 {

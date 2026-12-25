@@ -125,7 +125,7 @@ func (r *Runner) executeGenericBackfill(ctx context.Context, watched Watch, sour
 		if !record.HasIdentifier() {
 			continue
 		}
-		data, err := json.Marshal(map[string]any{"doi": record.DOI, "pmid": record.PMID, "arxiv": record.ArXiv, "title": record.Title, "authors": record.Authors, "year": record.Year})
+		data, err := json.Marshal(map[string]any{"doi": record.DOI, "pmid": record.PMID, "pmcid": record.PMCID, "arxiv": record.ArXiv, "title": record.Title, "authors": record.Authors, "year": record.Year})
 		if err != nil {
 			return result, err
 		}
@@ -143,7 +143,7 @@ func (r *Runner) executeGenericBackfill(ctx context.Context, watched Watch, sour
 	}
 	queries := make([]ownership.Query, len(works))
 	for i, request := range works {
-		queries[i] = ownership.QueryFor(request.Identifiers.DOI, request.Identifiers.ArXiv, request.Identifiers.PMID, "any", "")
+		queries[i] = ownership.QueryFor(request.Identifiers.DOI, request.Identifiers.ArXiv, request.Identifiers.PMID, "any", "").WithPMCID(request.Identifiers.PMCID)
 	}
 	lookup := r.Holdings.Lookup(ctx, queries)
 	if len(lookup.Sources) == 0 || !lookup.Complete() || len(lookup.Works) != len(works) {

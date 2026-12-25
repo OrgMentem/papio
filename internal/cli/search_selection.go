@@ -231,7 +231,7 @@ func newSearchAcquireCommand(opt *options) *cobra.Command {
 			}
 			delete(selected, row.Key)
 			w := row.Hit.Work
-			data, _ := json.Marshal(map[string]any{"doi": w.DOI, "pmid": w.PMID, "arxiv": w.ArXiv, "isbn": w.ISBN, "openalex": w.OpenAlex, "title": w.Title, "authors": w.Authors, "year": w.Year})
+			data, _ := json.Marshal(map[string]any{"doi": w.DOI, "pmid": w.PMID, "pmcid": w.PMCID, "arxiv": w.ArXiv, "isbn": w.ISBN, "openalex": w.OpenAlex, "title": w.Title, "authors": w.Authors, "year": w.Year})
 			request, err := batch.ParseWork(data)
 			if err != nil {
 				return fmt.Errorf("selected key %s: %w", row.Key, err)

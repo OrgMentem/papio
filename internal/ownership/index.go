@@ -142,8 +142,10 @@ func identifierRank(kind string) int {
 		return 1
 	case KindArXiv:
 		return 2
-	default:
+	case KindPMCID:
 		return 3
+	default:
+		return 4
 	}
 }
 

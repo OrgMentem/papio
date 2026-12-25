@@ -20,6 +20,7 @@
       "properties": {
         "doi": { "type": "string", "pattern": "^10\\.[0-9]{4,9}/\\S{1,200}$" },
         "pmid": { "type": "string", "pattern": "^[0-9]{1,10}$" },
+        "pmcid": { "type": "string", "pattern": "^PMC[1-9][0-9]{0,9}$" },
         "arxiv": { "type": "string", "pattern": "^([0-9]{4}\\.[0-9]{4,5})(v[0-9]+)?$|^[a-z-]+(\\.[A-Z]{2})?/[0-9]{7}$" },
         "isbn": { "type": "string", "pattern": "^[0-9Xx-]{10,17}$" },
         "openalex": { "type": "string", "pattern": "^W[0-9]{4,12}$" }

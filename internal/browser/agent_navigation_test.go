@@ -41,7 +41,7 @@ func TestAgentNavigationHelloNegotiatesPrerequisites(t *testing.T) {
 				if slices.Contains(features, protocol.AgentNavigationFeature) != negotiated {
 					t.Fatalf("navigation=%v features=%v", negotiated, features)
 				}
-				if len(features) != len(b.Features) || len(features) > 32 || !slices.Contains(features, triageCountsSchema3Feature) || slices.Contains(features, triageCountsSchema2Feature) == negotiated {
+				if len(features) != len(b.Features) || len(features) > protocol.MaxHelloAckFeatures || !slices.Contains(features, triageCountsSchema3Feature) || slices.Contains(features, triageCountsSchema2Feature) == negotiated {
 					t.Fatalf("invalid feature packing: %v", features)
 				}
 				if !negotiated && mask == 0 {

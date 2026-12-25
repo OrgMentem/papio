@@ -62,6 +62,7 @@ var (
 	zoteroKeyRE      = regexp.MustCompile(`^[A-Za-z0-9]{1,32}$`)
 	doiRE            = regexp.MustCompile(`^10\.[0-9]{4,9}/\S{1,200}$`)
 	pmidRE           = regexp.MustCompile(`^[0-9]{1,10}$`)
+	pmcidRE          = regexp.MustCompile(`^PMC[1-9][0-9]{0,9}$`)
 	arxivRE          = regexp.MustCompile(`^([0-9]{4}\.[0-9]{4,5})(v[0-9]+)?$|^[a-z-]+(\.[A-Z]{2})?/[0-9]{7}$`)
 	isbnRE           = regexp.MustCompile(`^[0-9Xx-]{10,17}$`)
 	openalexRE       = regexp.MustCompile(`^W[0-9]{4,12}$`)
@@ -181,13 +182,14 @@ func browserHasNUL(value string) bool {
 type Identifiers struct {
 	DOI      string `json:"doi,omitempty"`
 	PMID     string `json:"pmid,omitempty"`
+	PMCID    string `json:"pmcid,omitempty"`
 	ArXiv    string `json:"arxiv,omitempty"`
 	ISBN     string `json:"isbn,omitempty"`
 	OpenAlex string `json:"openalex,omitempty"`
 }
 
 func (id Identifiers) empty() bool {
-	return id.DOI == "" && id.PMID == "" && id.ArXiv == "" && id.ISBN == "" && id.OpenAlex == ""
+	return id.DOI == "" && id.PMID == "" && id.PMCID == "" && id.ArXiv == "" && id.ISBN == "" && id.OpenAlex == ""
 }
 
 // WorkRequest is one explicitly requested work.
@@ -262,6 +264,7 @@ func (wr *WorkRequest) Validate() error {
 		}{
 			{"doi", wr.Identifiers.DOI, doiRE},
 			{"pmid", wr.Identifiers.PMID, pmidRE},
+			{"pmcid", wr.Identifiers.PMCID, pmcidRE},
 			{"arxiv", wr.Identifiers.ArXiv, arxivRE},
 			{"isbn", wr.Identifiers.ISBN, isbnRE},
 			{"openalex", wr.Identifiers.OpenAlex, openalexRE},
@@ -1652,6 +1655,10 @@ type PdfGrabResultPayload struct {
 // autonomous binding uses. Advertised only once the daemon can serve
 // Bridge.SuggestGrabCandidates/ConfirmGrabCandidate.
 const PdfGrabSuggestFeature = "pdf_grab_suggest_v1"
+
+// PageBulkPMCIDFeature gates the "pmcid" identifier kind in
+// page_bulk_status_request.
+const PageBulkPMCIDFeature = "page_bulk_pmcid_v1"
 
 // PdfGrabSuggestRequestPayload asks for a ranked candidate-job list for one
 // parked, DOI-less grab (internal/browser.Bridge.SuggestGrabCandidates).
@@ -7728,7 +7735,7 @@ func (p *PageBulkStatusRequestPayload) validate() error {
 		if err := validatePageBulkLocalID("page_bulk_status_request.identifiers", id.LocalID, seen); err != nil {
 			return err
 		}
-		if err := enumRequired("page_bulk_status_request.identifiers.kind", id.Kind, "doi", "pmid", "arxiv", "openalex"); err != nil {
+		if err := enumRequired("page_bulk_status_request.identifiers.kind", id.Kind, "doi", "pmid", "pmcid", "arxiv", "openalex"); err != nil {
 			return err
 		}
 		if id.Value == "" {

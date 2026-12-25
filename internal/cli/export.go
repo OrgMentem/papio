@@ -465,6 +465,7 @@ func recordFromWorkRequest(request protocol.WorkRequest) cite.Record {
 	if request.Identifiers != nil {
 		w.DOI = request.Identifiers.DOI
 		w.PMID = request.Identifiers.PMID
+		w.PMCID = request.Identifiers.PMCID
 		w.ArXiv = request.Identifiers.ArXiv
 		w.ISBN = request.Identifiers.ISBN
 		w.OpenAlex = request.Identifiers.OpenAlex
@@ -504,6 +505,7 @@ func recordFromDigestEntry(entry watch.DigestEntry) cite.Record {
 			record.DOI = strings.TrimSpace(entry.Identifiers.DOI)
 		}
 		record.PMID = strings.TrimSpace(entry.Identifiers.PMID)
+		record.PMCID = strings.TrimSpace(entry.Identifiers.PMCID)
 		record.ArXiv = strings.TrimSpace(entry.Identifiers.ArXiv)
 		record.ISBN = strings.TrimSpace(entry.Identifiers.ISBN)
 		record.OpenAlex = strings.TrimSpace(entry.Identifiers.OpenAlex)

@@ -75,8 +75,8 @@ func TestHelloAckAdvertisesAdapterControlOnlyToExtensionsThatParseIt(t *testing.
 	if ackFor("0.16.0", false).AdapterControl {
 		t.Fatal("a bridge without adapter control advertised it")
 	}
-	if got := len(ackFor("0.16.0", true).Features); got != 32 {
-		t.Fatalf("feature list length = %d, want exactly 32 (adapter_control adds a field, not a feature)", got)
+	if got, want := len(ackFor("0.16.0", true).Features), len(ackFor("0.16.0", false).Features); got != want {
+		t.Fatalf("feature list length = %d, want %d (adapter_control adds a field, not a feature)", got, want)
 	}
 }
 

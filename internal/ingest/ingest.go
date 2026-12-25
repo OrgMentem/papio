@@ -75,6 +75,7 @@ func convert(record Record) (protocol.WorkRequest, error) {
 	for key, value := range map[string]string{
 		"doi":   record.DOI,
 		"pmid":  record.PMID,
+		"pmcid": record.PMCID,
 		"arxiv": record.ArXiv,
 		"title": record.Title,
 	} {
@@ -101,6 +102,8 @@ func describe(record Record) string {
 		return "doi:" + record.DOI
 	case record.PMID != "":
 		return "pmid:" + record.PMID
+	case record.PMCID != "":
+		return "pmcid:" + record.PMCID
 	case record.Title != "":
 		return record.Title
 	}

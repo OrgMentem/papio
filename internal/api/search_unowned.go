@@ -30,7 +30,7 @@ func searchUnowned(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 		if system.Holdings != nil && system.Holdings.Enabled() {
 			queries := make([]ownership.Query, len(works))
 			for i, item := range works {
-				queries[i] = ownership.QueryFor(item.Work.DOI, item.Work.ArXiv, item.Work.PMID, "", "")
+				queries[i] = ownership.QueryFor(item.Work.DOI, item.Work.ArXiv, item.Work.PMID, "", "").WithPMCID(item.Work.PMCID)
 				if len(queries[i].Identifiers) == 0 {
 					return incomplete
 				}

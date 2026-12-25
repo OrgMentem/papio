@@ -28,7 +28,7 @@ import (
 )
 
 func newAcquireCommand(opt *options) *cobra.Command {
-	var doi, pmid, arxivID, isbn, openalex string
+	var doi, pmid, pmcid, arxivID, isbn, openalex string
 	var title, requestID, zotioKey, collection, desiredVersion, accessMode, resolver, label, consumer string
 	var authors, allowSources, denySources []string
 	var year, queueLimit int
@@ -70,7 +70,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 					return usagef("--from-digest cannot be combined with a positional identifier")
 				}
 				for _, name := range []string{
-					"doi", "pmid", "arxiv", "isbn", "openalex", "title", "author", "year", "request-id", "zotio-item-key",
+					"doi", "pmid", "pmcid", "arxiv", "isbn", "openalex", "title", "author", "year", "request-id", "zotio-item-key",
 				} {
 					if cmd.Flags().Changed(name) {
 						return usagef("--from-digest cannot be combined with one-work identity flags")
@@ -103,7 +103,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 				collection = strings.TrimSpace(label)
 			}
 			if fromZotio {
-				if len(args) != 0 || doi != "" || pmid != "" || arxivID != "" || isbn != "" || openalex != "" ||
+				if len(args) != 0 || doi != "" || pmid != "" || pmcid != "" || arxivID != "" || isbn != "" || openalex != "" ||
 					title != "" || requestID != "" || zotioKey != "" || len(authors) != 0 || year != 0 {
 					return usagef("--from-zotio cannot be combined with one-work identity flags")
 				}
@@ -139,7 +139,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 				}
 				return opt.printResult(queued, "Queued %d Zotio item(s); skipped %d", len(queued.Queued), len(queued.Skipped))
 			}
-			identifiers, err := normalizeIdentifiers(args, doi, pmid, arxivID, isbn, openalex)
+			identifiers, err := normalizeIdentifiers(args, doi, pmid, pmcid, arxivID, isbn, openalex)
 			if err != nil {
 				return &usageError{err: err}
 			}
@@ -199,6 +199,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 	flags := command.Flags()
 	flags.StringVar(&doi, "doi", "", "DOI")
 	flags.StringVar(&pmid, "pmid", "", "PubMed ID")
+	flags.StringVar(&pmcid, "pmcid", "", "PubMed Central ID, e.g. PMC1234567")
 	flags.StringVar(&arxivID, "arxiv", "", "arXiv ID")
 	flags.StringVar(&isbn, "isbn", "", "ISBN")
 	flags.StringVar(&openalex, "openalex", "", "OpenAlex work ID")
@@ -233,9 +234,9 @@ func newAcquireCommand(opt *options) *cobra.Command {
 // (protocol.Identifiers, the identifiers table, and the batch parsers all
 // model that), so several flags compose into one request; only mixing them
 // with the positional form is ambiguous.
-func normalizeIdentifiers(args []string, doi, pmid, arxivID, isbn, openalex string) (*protocol.Identifiers, error) {
+func normalizeIdentifiers(args []string, doi, pmid, pmcid, arxivID, isbn, openalex string) (*protocol.Identifiers, error) {
 	explicit := false
-	for _, value := range []string{doi, pmid, arxivID, isbn, openalex} {
+	for _, value := range []string{doi, pmid, pmcid, arxivID, isbn, openalex} {
 		if strings.TrimSpace(value) != "" {
 			explicit = true
 			break
@@ -258,6 +259,8 @@ func normalizeIdentifiers(args []string, doi, pmid, arxivID, isbn, openalex stri
 			ids.OpenAlex, err = work.NormalizeOpenAlex(raw)
 		case strings.HasPrefix(lower, "pmid:"):
 			ids.PMID, err = work.NormalizePMID(raw)
+		case strings.HasPrefix(lower, "pmcid:"):
+			ids.PMCID, err = work.NormalizePMCID(raw)
 		case strings.HasPrefix(lower, "isbn:"):
 			ids.ISBN, err = work.NormalizeISBN(strings.TrimSpace(raw[len("isbn:"):]))
 		default:
@@ -271,6 +274,7 @@ func normalizeIdentifiers(args []string, doi, pmid, arxivID, isbn, openalex stri
 		}{
 			{doi, &ids.DOI, work.NormalizeDOI},
 			{pmid, &ids.PMID, work.NormalizePMID},
+			{pmcid, &ids.PMCID, work.NormalizePMCID},
 			{arxivID, &ids.ArXiv, work.NormalizeArXiv},
 			{isbn, &ids.ISBN, work.NormalizeISBN},
 			{openalex, &ids.OpenAlex, work.NormalizeOpenAlex},
@@ -286,7 +290,7 @@ func normalizeIdentifiers(args []string, doi, pmid, arxivID, isbn, openalex stri
 	if err != nil {
 		return nil, err
 	}
-	if ids.DOI == "" && ids.PMID == "" && ids.ArXiv == "" && ids.ISBN == "" && ids.OpenAlex == "" {
+	if ids.DOI == "" && ids.PMID == "" && ids.PMCID == "" && ids.ArXiv == "" && ids.ISBN == "" && ids.OpenAlex == "" {
 		return nil, nil // a complete title/author/year tuple may identify the work
 	}
 	return ids, nil
@@ -323,14 +327,23 @@ func inferBareIdentifier(raw string, ids *protocol.Identifiers) error {
 	// slash, and an ISBN has neither.
 	case isArXivID(raw):
 		ids.ArXiv, err = work.NormalizeArXiv(raw)
+	// `PMC` plus digits, or a PMC or Europe PMC article URL. NormalizePMCID
+	// refuses a bare number, so this cannot claim a PMID or an ISBN.
+	case isPMCID(raw):
+		ids.PMCID, err = work.NormalizePMCID(raw)
 	default:
-		return fmt.Errorf("cannot infer identifier type %q; use --doi, --arxiv, --pmid, --isbn, or --openalex", raw)
+		return fmt.Errorf("cannot infer identifier type %q; use --doi, --arxiv, --pmid, --pmcid, --isbn, or --openalex", raw)
 	}
 	return err
 }
 
 func isOpenAlexID(raw string) bool {
 	_, err := work.NormalizeOpenAlex(raw)
+	return err == nil
+}
+
+func isPMCID(raw string) bool {
+	_, err := work.NormalizePMCID(raw)
 	return err == nil
 }
 
@@ -433,7 +446,7 @@ func validateBatchFlags(cmd *cobra.Command, args []string, fromZotio, wait bool)
 			"so resubmitting the same works on the same day reproduces them — see `papio batch report <batch-id>`")
 	}
 	for _, name := range []string{
-		"doi", "pmid", "arxiv", "isbn", "openalex", "title", "author", "year", "desired-version",
+		"doi", "pmid", "pmcid", "arxiv", "isbn", "openalex", "title", "author", "year", "desired-version",
 	} {
 		if cmd.Flags().Changed(name) {
 			return usagef("--batch cannot be combined with --%s; set %q on each work in the JSONL instead", name, batchWorkField(name))

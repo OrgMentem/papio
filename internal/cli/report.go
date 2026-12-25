@@ -115,6 +115,7 @@ func reportWorkDescription(request protocol.WorkRequest) string {
 		request.Identifiers.DOI,
 		request.Identifiers.ArXiv,
 		request.Identifiers.PMID,
+		request.Identifiers.PMCID,
 		request.Identifiers.ISBN,
 		request.Identifiers.OpenAlex,
 	} {

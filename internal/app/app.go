@@ -448,6 +448,7 @@ func canonicalWork(wr protocol.WorkRequest) (work.Work, map[string]string, error
 	}{
 		{"doi", wr.Identifiers.DOI, &w.DOI, work.NormalizeDOI},
 		{"pmid", wr.Identifiers.PMID, &w.PMID, work.NormalizePMID},
+		{"pmcid", wr.Identifiers.PMCID, &w.PMCID, work.NormalizePMCID},
 		{"arxiv", wr.Identifiers.ArXiv, &w.ArXiv, work.NormalizeArXiv},
 		{"isbn", wr.Identifiers.ISBN, &w.ISBN, work.NormalizeISBN},
 		{"openalex", wr.Identifiers.OpenAlex, &w.OpenAlex, work.NormalizeOpenAlex},
@@ -792,7 +793,7 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 	if err != nil {
 		return nil, plan, err
 	}
-	// PMID first: a DOI it adopts is what enrichDOIWork, the resolvers, and a
+	// PMID or PMCID first: a DOI it adopts is what enrichDOIWork, the resolvers, and a
 	// later institutional OpenURL (rft_id=info:doi/...) all key on.
 	enrichPMIDPlan, err := s.enrichPMIDWork(ctx, row, anchor)
 	if err != nil {
@@ -1726,20 +1727,21 @@ func (s *Service) enrichDOICitation(ctx context.Context, row *job.Row) (retryPla
 // the identifier, so the record is exact-echo evidence and may fill strong
 // identifiers the anchor left open (enrichmentPersistWork); the PMID stays the
 // submitted anchor. Provider failures are optional; persistence failures abort.
-// A record without a DOI fills bibliography only, and the lookup then repeats
-// on later passes alongside the same source's resolver query.
+// A PMCID-only work gets the same treatment from its own record
+// (recordLookupFor). A record without a DOI fills bibliography only, and the
+// lookup then repeats on later passes alongside the same source's resolver query.
 func (s *Service) enrichPMIDWork(ctx context.Context, row *job.Row, anchor job.SubmittedIdentity) (retryPlan, error) {
 	var plan retryPlan
 	if strings.TrimSpace(row.Work.DOI) != "" {
 		return plan, nil
 	}
-	pmid, err := work.NormalizePMID(row.Work.PMID)
-	if err != nil {
+	record, ok := recordLookupFor(row.Work)
+	if !ok {
 		return plan, nil
 	}
 	for _, entry := range s.Resolvers {
-		lookup, ok := entry.Adapter.(PMIDLookup)
-		if !ok {
+		lookup := record.source(entry.Adapter)
+		if lookup == nil {
 			continue
 		}
 		name := entry.Adapter.Name()
@@ -1764,7 +1766,7 @@ func (s *Service) enrichPMIDWork(ctx context.Context, row *job.Row, anchor job.S
 				return plan, acquireErr
 			}
 		}
-		enriched, matched, err := lookup.LookupPMID(anonymousIfFallback(ctx, entry.Policy, chosen), pmid)
+		enriched, matched, err := lookup(anonymousIfFallback(ctx, entry.Policy, chosen))
 		if errors.Is(err, resolver.ErrNotApplicable) {
 			if err := s.Jobs.FinishAttempt(ctx, attempt, "success", 0, "not_applicable"); err != nil {
 				return plan, err
@@ -1800,9 +1802,9 @@ func (s *Service) enrichPMIDWork(ctx context.Context, row *job.Row, anchor job.S
 			}
 			continue
 		}
-		// The adapter's echo is re-checked here: only the queried PMID's own
-		// record may lend this work a DOI.
-		if !matched || enriched.PMID != pmid {
+		// The adapter's echo is re-checked here: only the queried identifier's
+		// own record may lend this work a DOI.
+		if !matched || !record.echoes(enriched) {
 			if err := s.Jobs.FinishAttempt(ctx, attempt, "success", 0, "no_confident_match"); err != nil {
 				return plan, err
 			}
@@ -2942,7 +2944,7 @@ func SelectInstitutionalHandoffDetail(ctx context.Context, cfg *config.Config, j
 // could actually act on, and — when it does not — the durable classification
 // that says why.
 //
-// The syntactic half is HasFetchableIdentifier: no DOI/PMID/arXiv/OpenAlex id
+// The syntactic half is HasInstitutionalIdentifier: no DOI/PMID/arXiv/OpenAlex id
 // means no automatic fetch route a login can open; ISBN is a deliberate
 // human-assisted catalogue/ebook exception handled by exhaustedCandidates.
 // The second half exists because a DOI that merely *parses* is not a DOI that
@@ -2973,7 +2975,7 @@ func (s *Service) handoffGate(ctx context.Context, w work.Work, resolverName str
 // the registry. It reports whether the registry probe failed so a caller
 // sweeping many parks can stop probing after the first transport error.
 func (s *Service) handoffGateWithProbe(ctx context.Context, w work.Work, resolverName string, allowProbe bool) (ok bool, probeFailed bool, reason string, terminal job.TerminalReason) {
-	if !w.HasFetchableIdentifier() {
+	if !w.HasInstitutionalIdentifier() {
 		// ISBN is deliberately not a fetchable identifier: the institutional
 		// resolver can locate a catalogue or ebook record, but papio cannot
 		// automatically fetch and validate a book PDF from it. The one
@@ -3051,7 +3053,7 @@ func (s *Service) exhaustedCandidates(ctx context.Context, row *job.Row, from, r
 			}
 		case hasBase && base != "" && !institutionalExhausted:
 			var detail string
-			if !row.Work.HasFetchableIdentifier() && row.Work.ISBN != "" {
+			if !row.Work.HasInstitutionalIdentifier() && row.Work.ISBN != "" {
 				// ISBN is an assisted-only rescue: persist the narrower
 				// ceiling before opening the action so a restarted bridge
 				// cannot advertise delegated automation for a catalogue/ebook
@@ -6373,6 +6375,7 @@ func (s *Service) executeReadyHook(ctx context.Context, row *job.Row, sha, trigg
 		"PAPIO_DOI":        row.Work.DOI,
 		"PAPIO_ARXIV":      row.Work.ArXiv,
 		"PAPIO_PMID":       row.Work.PMID,
+		"PAPIO_PMCID":      row.Work.PMCID,
 		"PAPIO_TITLE":      row.Work.Title,
 		"PAPIO_SHA256":     sha,
 		"PAPIO_PDF":        pdfPath,
@@ -6628,7 +6631,7 @@ func autoImportErrorInfo(err error) (class, hint string, httpStatus int) {
 
 func conflicts(base, observed work.Work) bool {
 	for _, pair := range [][2]string{
-		{base.DOI, observed.DOI}, {base.PMID, observed.PMID}, {base.ArXiv, observed.ArXiv},
+		{base.DOI, observed.DOI}, {base.PMID, observed.PMID}, {base.PMCID, observed.PMCID}, {base.ArXiv, observed.ArXiv},
 		{base.ISBN, observed.ISBN}, {base.OpenAlex, observed.OpenAlex},
 	} {
 		if pair[0] != "" && pair[1] != "" && !strings.EqualFold(pair[0], pair[1]) {
@@ -6639,7 +6642,7 @@ func conflicts(base, observed work.Work) bool {
 }
 
 func sameWork(a, b work.Work) bool {
-	if a.DOI != b.DOI || a.PMID != b.PMID || a.ArXiv != b.ArXiv || a.ISBN != b.ISBN ||
+	if a.DOI != b.DOI || a.PMID != b.PMID || a.PMCID != b.PMCID || a.ArXiv != b.ArXiv || a.ISBN != b.ISBN ||
 		a.OpenAlex != b.OpenAlex || a.Title != b.Title || a.Year != b.Year || len(a.Authors) != len(b.Authors) {
 		return false
 	}
@@ -6659,7 +6662,7 @@ func fillMissing(base, observed work.Work) work.Work {
 		dst   *string
 		value string
 	}{
-		{&base.DOI, observed.DOI}, {&base.PMID, observed.PMID}, {&base.ArXiv, observed.ArXiv},
+		{&base.DOI, observed.DOI}, {&base.PMID, observed.PMID}, {&base.PMCID, observed.PMCID}, {&base.ArXiv, observed.ArXiv},
 		{&base.ISBN, observed.ISBN}, {&base.OpenAlex, observed.OpenAlex}, {&base.Title, observed.Title},
 	} {
 		if *pair.dst == "" {

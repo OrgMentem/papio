@@ -43,7 +43,7 @@ func parseIdentifierLines(data []byte) ([]listedIdentifier, error) {
 		if m := pubmedURLRE.FindStringSubmatch(text); m != nil {
 			arg = "pmid:" + m[1]
 		}
-		ids, err := normalizeIdentifiers([]string{arg}, "", "", "", "", "")
+		ids, err := normalizeIdentifiers([]string{arg}, "", "", "", "", "", "")
 		if err != nil {
 			return nil, fmt.Errorf("identifier list line %d: %w", line, err)
 		}

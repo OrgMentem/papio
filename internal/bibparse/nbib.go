@@ -75,6 +75,8 @@ func (r *nbibRecord) addField(tag, value string) {
 	switch tag {
 	case "PMID":
 		r.record.PMID = value
+	case "PMC":
+		r.record.PMCID = pmcidValue(value)
 	case "TI":
 		r.record.Title = value
 	case "FAU":

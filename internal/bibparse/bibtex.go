@@ -190,6 +190,8 @@ func applyBibTeXField(record *Record, eprint *bibTeXEprint, field, value string)
 		record.DOI = normalizeBibTeXDOI(unescapeBibTeXDOI(value))
 	case "pmid":
 		record.PMID = cleanBibTeXValue(value)
+	case "pmcid":
+		record.PMCID = pmcidValue(cleanBibTeXValue(value))
 	case "arxiv":
 		// An explicit arxiv field names its archive; no prefix needed.
 		record.ArXiv = cleanBibTeXValue(value)

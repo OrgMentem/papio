@@ -66,6 +66,9 @@ const (
 //   - DOI: every format.
 //   - PMID: NBIB (`PMID`), CSL-JSON (`PMID`), BibTeX (`pmid`, emitted by
 //     several managers).
+//   - PMCID: NBIB (`PMC`), CSL-JSON (`PMCID`), BibTeX (`pmcid`). Kept only when
+//     the value carries its "PMC" prefix: a bare number in that field cannot be
+//     told from a misfiled PMID, which names a different article.
 //   - ArXiv: BibTeX/BibLaTeX only, via `eprint` + `archiveprefix`/`eprinttype`.
 //     RIS has no standardized arXiv tag and CSL-JSON has no arXiv field; both
 //     are left empty rather than scraped out of a free-text note.
@@ -79,17 +82,21 @@ type Record struct {
 	SourceKey string
 	DOI       string
 	PMID      string
-	ArXiv     string
-	Title     string
-	Authors   []string
-	Year      int
+	// PMCID is omitted from JSON when empty: a campaign manifest embeds this
+	// struct, and an older papio reads that manifest strictly.
+	PMCID   string `json:"PMCID,omitempty"`
+	ArXiv   string
+	Title   string
+	Authors []string
+	Year    int
 }
 
 // HasIdentifier reports whether a record carries any identifier papio can match
 // on exactly. Holdings indexing counts records without one rather than
 // rejecting them.
 func (r Record) HasIdentifier() bool {
-	return strings.TrimSpace(r.DOI) != "" || strings.TrimSpace(r.PMID) != "" || strings.TrimSpace(r.ArXiv) != ""
+	return strings.TrimSpace(r.DOI) != "" || strings.TrimSpace(r.PMID) != "" || strings.TrimSpace(r.PMCID) != "" ||
+		strings.TrimSpace(r.ArXiv) != ""
 }
 
 // Detect classifies batch input, extension first and content sniff second.

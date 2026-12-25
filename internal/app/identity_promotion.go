@@ -14,7 +14,7 @@ import (
 // identity metadata before artifact validation.
 func identityWorkFields(w work.Work) work.Work {
 	return work.Work{
-		DOI: w.DOI, PMID: w.PMID, ArXiv: w.ArXiv, ISBN: w.ISBN, OpenAlex: w.OpenAlex,
+		DOI: w.DOI, PMID: w.PMID, PMCID: w.PMCID, ArXiv: w.ArXiv, ISBN: w.ISBN, OpenAlex: w.OpenAlex,
 		Title: w.Title, Year: w.Year, Authors: append([]string(nil), w.Authors...),
 	}
 }
@@ -67,7 +67,7 @@ func fillMissingFromCandidate(base work.Work, c resolver.Candidate) work.Work {
 		dst   *string
 		value string
 	}{
-		{&base.DOI, observed.DOI}, {&base.PMID, observed.PMID}, {&base.ArXiv, observed.ArXiv},
+		{&base.DOI, observed.DOI}, {&base.PMID, observed.PMID}, {&base.PMCID, observed.PMCID}, {&base.ArXiv, observed.ArXiv},
 		{&base.ISBN, observed.ISBN}, {&base.OpenAlex, observed.OpenAlex}, {&base.Title, observed.Title},
 	} {
 		if *pair.dst == "" {
@@ -126,6 +126,7 @@ func enrichmentPersistWork(anchor job.SubmittedIdentity, enriched work.Work, aut
 			held, record string
 		}{
 			{&out.DOI, anchor.Work.DOI, enriched.DOI}, {&out.PMID, anchor.Work.PMID, enriched.PMID},
+			{&out.PMCID, anchor.Work.PMCID, enriched.PMCID},
 			{&out.ArXiv, anchor.Work.ArXiv, enriched.ArXiv}, {&out.ISBN, anchor.Work.ISBN, enriched.ISBN},
 			{&out.OpenAlex, anchor.Work.OpenAlex, enriched.OpenAlex},
 		} {

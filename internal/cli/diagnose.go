@@ -51,6 +51,7 @@ type diagnosePolicy struct {
 type diagnoseWork struct {
 	DOI   string `json:"doi"`
 	PMID  string `json:"pmid"`
+	PMCID string `json:"pmcid,omitempty"`
 	Title string `json:"title"`
 }
 
@@ -201,6 +202,7 @@ func buildDiagnoseReport(detail api.JobDetail, ping daemonPingResult) diagnoseRe
 			Work: diagnoseWork{
 				DOI:   scrubDiagnoseText(detail.Job.Work.DOI),
 				PMID:  scrubDiagnoseText(detail.Job.Work.PMID),
+				PMCID: scrubDiagnoseText(detail.Job.Work.PMCID),
 				Title: scrubDiagnoseText(detail.Job.Work.Title),
 			},
 		}

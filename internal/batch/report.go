@@ -204,6 +204,12 @@ func workIdentity(request protocol.WorkRequest) string {
 		if ids.OpenAlex != "" {
 			parts = append(parts, "openalex:"+ids.OpenAlex)
 		}
+		// A PMCID names the work only when nothing else does. Adding it beside
+		// another identifier would change the batch and request ids an earlier
+		// papio derived for the same record.
+		if ids.PMCID != "" && len(parts) == 0 {
+			parts = append(parts, "pmcid:"+ids.PMCID)
+		}
 		if len(parts) != 0 {
 			sort.Strings(parts)
 			return strings.Join(parts, "\n")
@@ -675,7 +681,7 @@ func describeRaw(request protocol.WorkRequest) string {
 		return request.Title
 	}
 	if request.Identifiers != nil {
-		for _, value := range []string{request.Identifiers.DOI, request.Identifiers.ArXiv, request.Identifiers.PMID, request.Identifiers.ISBN, request.Identifiers.OpenAlex} {
+		for _, value := range []string{request.Identifiers.DOI, request.Identifiers.ArXiv, request.Identifiers.PMID, request.Identifiers.PMCID, request.Identifiers.ISBN, request.Identifiers.OpenAlex} {
 			if value != "" {
 				return value
 			}

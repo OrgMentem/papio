@@ -31,6 +31,7 @@ const (
 	KindDOI   = "doi"
 	KindArXiv = "arxiv"
 	KindPMID  = "pmid"
+	KindPMCID = "pmcid"
 )
 
 // Identifier is one normalized bibliographic identifier.
@@ -352,6 +353,8 @@ func NormalizeIdentifier(id Identifier) (Identifier, bool) {
 		value = normalizeArXiv(value)
 	case KindPMID:
 		value = normalizePMID(value)
+	case KindPMCID:
+		value = normalizePMCID(value)
 	default:
 		return Identifier{}, false
 	}
@@ -436,6 +439,23 @@ func normalizePMID(value string) string {
 		return ""
 	}
 	return strings.TrimLeft(value, "0")
+}
+
+// normalizePMCID requires the "PMC" prefix. A bare number in a PMCID field is
+// as likely a misfiled PMID, and both number spaces are dense, so reading one
+// as the other would claim a different paper is already held.
+func normalizePMCID(value string) string {
+	value = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "pmcid:")
+	value = strings.TrimSpace(value)
+	digits, ok := strings.CutPrefix(value, "pmc")
+	if !ok || !allDigits(digits) {
+		return ""
+	}
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return ""
+	}
+	return "PMC" + digits
 }
 
 func allDigits(s string) bool {

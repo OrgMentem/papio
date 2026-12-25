@@ -32,6 +32,7 @@ type Record struct {
 	Container string
 	DOI       string
 	PMID      string
+	PMCID     string
 	ArXiv     string
 	ISBN      string
 	OpenAlex  string // identity only; no projection emits it
@@ -58,6 +59,7 @@ func FromWork(w work.Work) Record {
 		Container: strings.TrimSpace(w.Container),
 		DOI:       strings.TrimSpace(w.DOI),
 		PMID:      strings.TrimSpace(w.PMID),
+		PMCID:     strings.TrimSpace(w.PMCID),
 		ArXiv:     strings.TrimSpace(w.ArXiv),
 		ISBN:      strings.TrimSpace(w.ISBN),
 		OpenAlex:  strings.TrimSpace(w.OpenAlex),
@@ -75,7 +77,7 @@ func (r Record) itemType() string {
 }
 
 // Identity is the canonical duplicate identity for one record: DOI, then
-// PMID, then arXiv id, then ISBN, then OpenAlex id, then normalized title + first author + year. Records
+// PMID, then arXiv id, then PMCID, then ISBN, then OpenAlex id, then normalized title + first author + year. Records
 // with equal identities describe the same work for export purposes.
 func (r Record) Identity() string {
 	if r.DOI != "" {
@@ -86,6 +88,9 @@ func (r Record) Identity() string {
 	}
 	if r.ArXiv != "" {
 		return "arxiv:" + strings.ToLower(r.ArXiv)
+	}
+	if r.PMCID != "" {
+		return "pmcid:" + strings.ToUpper(r.PMCID)
 	}
 	// OpenAlex precedes ISBN: chapters of one volume share its ISBN.
 	if r.OpenAlex != "" {
@@ -196,6 +201,10 @@ func CSLJSON(records []Record) ([]byte, error) {
 			// no standard slot, rides in the spec's custom object.
 			item["PMID"] = r.PMID
 		}
+		if r.PMCID != "" {
+			// PMCID is a standard CSL 1.0.2 variable too.
+			item["PMCID"] = r.PMCID
+		}
 		if r.ArXiv != "" {
 			item["custom"] = map[string]string{"arxiv": r.ArXiv}
 		}
@@ -233,6 +242,8 @@ func RIS(records []Record) []byte {
 		if r.PMID != "" {
 			writeRIS(&b, "AN", "PMID:"+r.PMID)
 		}
+		// C2 is where EndNote and PubMed exports carry a PMCID.
+		writeRIS(&b, "C2", r.PMCID)
 		if r.ArXiv != "" {
 			writeRIS(&b, "C1", "arXiv:"+r.ArXiv)
 		}
@@ -289,6 +300,7 @@ func BibTeX(records []Record) []byte {
 			add("archiveprefix", "arXiv")
 		}
 		add("pmid", r.PMID)
+		add("pmcid", r.PMCID)
 		add("abstract", r.Abstract)
 		if r.File != "" {
 			addRaw("file", bibTeXAttachment(r.File))

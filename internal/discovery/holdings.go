@@ -45,7 +45,7 @@ func ClassifyHoldings(ctx context.Context, works []DiscoveredWork, lookup Holdin
 			discovered.Work.PMID,
 			"", // discovery asks "is this in my library at all", not for a version
 			"",
-		)
+		).WithPMCID(discovered.Work.PMCID)
 	}
 	result := lookup.Lookup(ctx, queries)
 	for index := range works {

@@ -137,6 +137,10 @@ const (
 	// showing the old provide_identifier guidance text instead of sending a
 	// frame the daemon has not proven it can answer.
 	pdfGrabSuggestV1Feature = protocol.PdfGrabSuggestFeature
+	// pageBulkPMCIDFeature tells the extension this daemon accepts a "pmcid"
+	// row in page_bulk_status_request. An older daemon refuses the whole frame
+	// over one unknown kind, so the extension withholds such rows from it.
+	pageBulkPMCIDFeature = protocol.PageBulkPMCIDFeature
 	// ProviderDirectGetMinExtensionVersion gates the additive frame away from
 	// released 0.13.x sessions whose strict parser cannot know this message.
 	ProviderDirectGetMinExtensionVersion = "0.14.0"
@@ -738,6 +742,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		// extension sees it. Append later features after it; extensions
 		// below WideHelloAckMinExtensionVersion do not receive them.
 		institutionalAuthenticationClaimFeature,
+		pageBulkPMCIDFeature,
 	}
 	var grabs *grab.Service
 	var cohorts *batch.Cohorts
@@ -6304,7 +6309,7 @@ func (b *Bridge) pageBulkZotioLookup(ctx context.Context, ids []protocol.PageBul
 			work.PMID = value
 		default:
 			// zotio.LookupWork has no W-id field — DOI/ArXiv/PMID only — so an
-			// "openalex" row (a real, reachable kind since normalizePageBulk
+			// "openalex" or "pmcid" row (a real, reachable kind since normalizePageBulk
 			// Identifier learned it) is deliberately never entered here. It
 			// never reaches zotio at all; pageBulkStatusItem's default
 			// ownership branch skips the generic holdings registry for it
@@ -6386,11 +6391,11 @@ func (b *Bridge) pageBulkStatusItem(ctx context.Context, id protocol.PageBulkIde
 	case previouslyUnavailable:
 		item.Status = "previously_unavailable"
 	default:
-		if kind != ownership.KindDOI && kind != ownership.KindArXiv && kind != ownership.KindPMID {
+		if kind != ownership.KindDOI && kind != ownership.KindArXiv && kind != ownership.KindPMID && kind != ownership.KindPMCID {
 			// Neither zotio (pageBulkZotioLookup's LookupWork carries only
 			// DOI/ArXiv/PMID — an openalex row never reaches zotioLookup at
 			// all) nor the generic holdings registry (pageBulkOwnershipQuery
-			// below answers the same three kinds only) can classify this
+			// below answers those three kinds and PMCID) can classify this
 			// identifier — an OpenAlex-only row today. Report the ordinary
 			// not-yet-checked state without ever calling either source: its
 			// completeness follows the same unchecked-source semantics as any
@@ -6433,6 +6438,8 @@ func pageBulkOwnershipQuery(kind, value string) ownership.Query {
 		return ownership.QueryFor("", value, "", ownership.VersionAny, ownership.EntityUnknown)
 	case ownership.KindPMID:
 		return ownership.QueryFor("", "", value, ownership.VersionAny, ownership.EntityUnknown)
+	case ownership.KindPMCID:
+		return ownership.QueryFor("", "", "", ownership.VersionAny, ownership.EntityUnknown).WithPMCID(value)
 	default:
 		return ownership.Query{}
 	}
@@ -6463,6 +6470,9 @@ func normalizePageBulkIdentifier(kind, value string) (string, string, error) {
 		return kind, normalized, err
 	case "pmid":
 		normalized, err := work.NormalizePMID(value)
+		return kind, normalized, err
+	case "pmcid":
+		normalized, err := work.NormalizePMCID(value)
 		return kind, normalized, err
 	case "arxiv":
 		normalized, err := work.NormalizeArXiv(value)
@@ -6564,7 +6574,7 @@ func (b *Bridge) submitPageBulkMembers(ctx context.Context, keys []string) ([]ba
 				continue
 			}
 		}
-		query := ownership.QueryFor(wr.Identifiers.DOI, wr.Identifiers.ArXiv, wr.Identifiers.PMID, wr.DesiredVersion, ownership.EntityUnknown)
+		query := ownership.QueryFor(wr.Identifiers.DOI, wr.Identifiers.ArXiv, wr.Identifiers.PMID, wr.DesiredVersion, ownership.EntityUnknown).WithPMCID(wr.Identifiers.PMCID)
 		decision, _ := b.pageBulkOwnership(ctx, query)
 		if decision.Suppress {
 			outcome.Outcome = "already_owned"
@@ -6701,6 +6711,8 @@ func pageBulkIdentifierOf(wr protocol.WorkRequest) (string, string, bool) {
 		return "arxiv", ids.ArXiv, true
 	case ids.PMID != "":
 		return "pmid", ids.PMID, true
+	case ids.PMCID != "":
+		return "pmcid", ids.PMCID, true
 	case ids.OpenAlex != "":
 		return "openalex", ids.OpenAlex, true
 	}
@@ -6727,6 +6739,8 @@ func pageBulkWorkRequest(canonicalKey string) (protocol.WorkRequest, bool) {
 		ids.DOI = normValue
 	case "pmid":
 		ids.PMID = normValue
+	case "pmcid":
+		ids.PMCID = normValue
 	case "arxiv":
 		ids.ArXiv = normValue
 	case "openalex":
@@ -8722,7 +8736,7 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 		}
 	}
 	if (p.Outcome == "human_auth_required" || p.Outcome == "terms_acceptance_required") &&
-		!rowForEvidence.Work.HasFetchableIdentifier() {
+		!rowForEvidence.Work.HasInstitutionalIdentifier() {
 		if err := b.resolveHandoff(ctx, jobID, "resolved"); err != nil {
 			return err
 		}
@@ -8999,7 +9013,7 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 		if err != nil {
 			return err
 		}
-		if !row.Work.HasFetchableIdentifier() {
+		if !row.Work.HasInstitutionalIdentifier() {
 			// An OA anti-bot offer can still download a title-matched work, but
 			// an auth wall cannot turn a missing identifier into fetchable work.
 			if err := b.resolveHandoff(ctx, jobID, "resolved"); err != nil {
@@ -14405,7 +14419,7 @@ func (b *Bridge) fallbackOAHandoff(ctx context.Context, jobID, failure string) (
 		if _, ok := app.OABrowserHandoffURL(action.Detail); !ok {
 			return false, nil
 		}
-		if !row.Work.HasFetchableIdentifier() {
+		if !row.Work.HasInstitutionalIdentifier() {
 			// The OA URL can still be offered directly, but a failed OA fetch
 			// cannot become an institutional request without identity the
 			// resolver can consume.

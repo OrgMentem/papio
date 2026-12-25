@@ -670,7 +670,7 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 		requestID, now, who.Principal, nullable(zotioKey), nullable(collection), nullable(w.Title), string(authorsJSON), nullableInt(w.Year), pol.DesiredVersion, pol.MaxCostUSD, submittedFieldsVal); err != nil {
 		return CreateResult{}, fmt.Errorf("inserting work request: %w", err)
 	}
-	for kind, value := range map[string]string{"doi": w.DOI, "pmid": w.PMID, "arxiv": w.ArXiv, "isbn": w.ISBN, "openalex": w.OpenAlex} {
+	for kind, value := range map[string]string{"doi": w.DOI, "pmid": w.PMID, "pmcid": w.PMCID, "arxiv": w.ArXiv, "isbn": w.ISBN, "openalex": w.OpenAlex} {
 		if value == "" {
 			continue
 		}
@@ -785,7 +785,7 @@ func liveJobForCanonicalWork(ctx context.Context, tx *sql.Tx, w work.Work) (stri
 		return "", nil
 	}
 	switch kind {
-	case "doi", "pmid", "arxiv", "isbn", "openalex":
+	case "doi", "pmid", "pmcid", "arxiv", "isbn", "openalex":
 	default:
 		return "", nil
 	}
@@ -843,7 +843,7 @@ func liveJobForCanonicalWorkExcept(ctx context.Context, tx *sql.Tx, w work.Work,
 		return "", nil
 	}
 	switch kind {
-	case "doi", "pmid", "arxiv", "isbn", "openalex":
+	case "doi", "pmid", "pmcid", "arxiv", "isbn", "openalex":
 	default:
 		return "", nil
 	}
@@ -869,7 +869,7 @@ func liveJobForCanonicalWorkExcept(ctx context.Context, tx *sql.Tx, w work.Work,
 // still excluded — it describes a work rather than asserting its identity.
 func supersededJobsForCanonicalWork(ctx context.Context, tx *sql.Tx, w work.Work) ([]string, error) {
 	identifiers := map[string]string{
-		"doi": w.DOI, "pmid": w.PMID, "arxiv": w.ArXiv, "isbn": w.ISBN, "openalex": w.OpenAlex,
+		"doi": w.DOI, "pmid": w.PMID, "pmcid": w.PMCID, "arxiv": w.ArXiv, "isbn": w.ISBN, "openalex": w.OpenAlex,
 	}
 	seen := make(map[string]bool)
 	var ids []string
@@ -971,7 +971,7 @@ func (js *Store) FillWorkMetadata(ctx context.Context, jobID string, discovered 
 	}
 
 	observed := map[string]string{
-		"doi": discovered.DOI, "pmid": discovered.PMID, "arxiv": discovered.ArXiv,
+		"doi": discovered.DOI, "pmid": discovered.PMID, "pmcid": discovered.PMCID, "arxiv": discovered.ArXiv,
 		"isbn": discovered.ISBN, "openalex": discovered.OpenAlex,
 	}
 	for kind, value := range observed {
@@ -2287,6 +2287,8 @@ func (js *Store) Get(ctx context.Context, jobID string) (*Row, error) {
 			r.Work.DOI = value
 		case "pmid":
 			r.Work.PMID = value
+		case "pmcid":
+			r.Work.PMCID = value
 		case "arxiv":
 			r.Work.ArXiv = value
 		case "isbn":
@@ -4180,6 +4182,7 @@ func (js *Store) queryOpenHandoffJobs(ctx context.Context, queryer handoffQuerye
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'arxiv'),''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'isbn'),''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'openalex'),''),
+		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'pmcid'),''),
 		       ha.id, ha.job_id, ha.kind, ha.status, COALESCE(ha.detail,''), ha.requires_auth,
 		       COALESCE(ha.blocked_by,''), ha.created_at, COALESCE(ha.candidate_id,0),
 		       COALESCE(ha.quarantine_path,''), COALESCE(ha.quarantine_sha256,''), ha.revision
@@ -4224,14 +4227,14 @@ func (js *Store) queryOpenHandoffJobs(ctx context.Context, queryer handoffQuerye
 		var policyJSON, authorsJSON string
 		var artifact sql.NullString
 		var selectedID sql.NullInt64
-		var doi, pmid, arxiv, isbn, openalex string
+		var doi, pmid, arxiv, isbn, openalex, pmcid string
 		if err := result.Scan(
 			&item.Row.ID, &item.Row.WorkRequestID, &item.Row.State, &policyJSON,
 			&artifact, &selectedID, &item.Row.SpentUSD, &item.Row.TerminalReason, &item.Row.RetryAt,
 			&item.Row.CreatedAt, &item.Row.UpdatedAt, &item.Row.LeaseOwner, &item.Row.LeaseExpiresAt,
 			&item.Row.Work.Title, &authorsJSON, &item.Row.Work.Year, &item.Row.ZotioItemKey,
 			&item.Row.Work.Book.Type, &item.Row.Work.Book.Title, &item.Row.Work.Book.ISBN,
-			&doi, &pmid, &arxiv, &isbn, &openalex,
+			&doi, &pmid, &arxiv, &isbn, &openalex, &pmcid,
 			&item.Action.ID, &item.Action.JobID, &item.Action.Kind, &item.Action.Status,
 			&item.Action.Detail, &item.Action.RequiresAuth, &item.Action.BlockedBy,
 			&item.Action.CreatedAt, &item.Action.CandidateID, &item.Action.QuarantinePath,
@@ -4243,7 +4246,7 @@ func (js *Store) queryOpenHandoffJobs(ctx context.Context, queryer handoffQuerye
 		item.Row.ArtifactSHA256 = artifact.String
 		item.Row.SelectedCandidateID = selectedID.Int64
 		item.Row.Work.DOI, item.Row.Work.PMID, item.Row.Work.ArXiv = doi, pmid, arxiv
-		item.Row.Work.ISBN, item.Row.Work.OpenAlex = isbn, openalex
+		item.Row.Work.ISBN, item.Row.Work.OpenAlex, item.Row.Work.PMCID = isbn, openalex, pmcid
 		if err := json.Unmarshal([]byte(policyJSON), &item.Row.Policy); err != nil {
 			_ = result.Close()
 			return nil, false, fmt.Errorf("job %s policy: %w", item.Row.ID, err)

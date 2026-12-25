@@ -2155,7 +2155,7 @@
           "maxLength": 128,
           "pattern": "^[^\u0000]+$"
         },
-        "kind": { "enum": ["doi", "pmid", "arxiv", "openalex"] },
+        "kind": { "enum": ["doi", "pmid", "pmcid", "arxiv", "openalex"] },
         "value": {
           "type": "string",
           "minLength": 1,

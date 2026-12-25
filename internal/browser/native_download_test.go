@@ -257,7 +257,7 @@ func TestNativeDownloadHelloCapAndLegacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	features := decoded.Payload.(*protocol.HelloAckPayload).Features
-	if len(features) > 32 || !slices.Contains(features, protocol.NativeClickAdoptionFeature) || !slices.Contains(features, triageSnapshotSchema5Feature) {
+	if len(features) > protocol.MaxHelloAckFeatures || !slices.Contains(features, protocol.NativeClickAdoptionFeature) || !slices.Contains(features, triageSnapshotSchema5Feature) {
 		t.Fatalf("features=%v", features)
 	}
 }

@@ -249,7 +249,8 @@ func queryCandidateEligibleJobs(ctx context.Context, q handoffQueryer) ([]Candid
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'pmid'),''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'arxiv'),''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'isbn'),''),
-		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'openalex'),'')
+		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'openalex'),''),
+		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'pmcid'),'')
 		FROM human_actions a
 		JOIN jobs j ON j.id = a.job_id
 		JOIN work_requests w ON w.id = j.work_request_id
@@ -267,7 +268,7 @@ func queryCandidateEligibleJobs(ctx context.Context, q handoffQueryer) ([]Candid
 		var item CandidateEligibleJob
 		var authorsJSON string
 		var zotioKey string
-		var doi, pmid, arxiv, isbn, openalex string
+		var doi, pmid, arxiv, isbn, openalex, pmcid string
 		var year int
 		if err := rows.Scan(
 			&item.JobID,
@@ -276,7 +277,7 @@ func queryCandidateEligibleJobs(ctx context.Context, q handoffQueryer) ([]Candid
 			&year,
 			&zotioKey,
 			&item.Work.Book.Type, &item.Work.Book.Title, &item.Work.Book.ISBN,
-			&doi, &pmid, &arxiv, &isbn, &openalex,
+			&doi, &pmid, &arxiv, &isbn, &openalex, &pmcid,
 		); err != nil {
 			_ = rows.Close()
 			return nil, err
@@ -284,6 +285,7 @@ func queryCandidateEligibleJobs(ctx context.Context, q handoffQueryer) ([]Candid
 		item.Work.Year = year
 		item.Work.DOI = doi
 		item.Work.PMID = pmid
+		item.Work.PMCID = pmcid
 		item.Work.ArXiv = arxiv
 		item.Work.ISBN = isbn
 		item.Work.OpenAlex = openalex

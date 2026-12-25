@@ -198,16 +198,16 @@ func TestReleased014StaysPendingBehindA015Holder(t *testing.T) {
 }
 
 // TestHelloAckSendsLegacyPeersOnlyTheFirst32Features pins the stage-2 raise of
-// the hello_ack feature cap. A 33rd and 34th feature reach a 0.15.0 holder,
+// the hello_ack feature cap. Every feature after the 32nd reaches a 0.15.0 holder,
 // whose parser accepts 64. A released 0.14.0 parser rejects the whole ack above
 // 32, so it must get exactly the first 32, which pass its pinned rule.
 func TestHelloAckSendsLegacyPeersOnlyTheFirst32Features(t *testing.T) {
 	b, _, _, _ := newBridge(t)
-	if len(b.Features) != protocol.LegacyHelloAckFeatures {
-		t.Fatalf("baseline has %d features, want %d", len(b.Features), protocol.LegacyHelloAckFeatures)
+	if len(b.Features) < protocol.LegacyHelloAckFeatures {
+		t.Fatalf("baseline has %d features, want at least %d", len(b.Features), protocol.LegacyHelloAckFeatures)
 	}
-	base := slices.Clone(b.Features)
-	b.Features = append(slices.Clone(base), "test_feature_33_v1", "test_feature_34_v1")
+	base := slices.Clone(b.Features[:protocol.LegacyHelloAckFeatures])
+	b.Features = append(slices.Clone(b.Features), "test_feature_later_1_v1", "test_feature_later_2_v1")
 
 	msgs, _ := runSyncAs(t, b, sessA, helloAs("0.15.0"))
 	ack := firstOfType(msgs, protocol.MsgHelloAck)

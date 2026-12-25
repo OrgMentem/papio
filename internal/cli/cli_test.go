@@ -27,21 +27,21 @@ import (
 )
 
 func TestNormalizeIdentifiersAcceptsCommonDOIAndArXivForms(t *testing.T) {
-	ids, err := normalizeIdentifiers([]string{"https://doi.org/10.48550/arXiv.2601.12345"}, "", "", "", "", "")
+	ids, err := normalizeIdentifiers([]string{"https://doi.org/10.48550/arXiv.2601.12345"}, "", "", "", "", "", "")
 	if err != nil || ids.DOI != "10.48550/arxiv.2601.12345" {
 		t.Fatalf("DOI normalization = %+v, %v", ids, err)
 	}
-	ids, err = normalizeIdentifiers([]string{"arXiv:2601.12345v2"}, "", "", "", "", "")
+	ids, err = normalizeIdentifiers([]string{"arXiv:2601.12345v2"}, "", "", "", "", "", "")
 	if err != nil || ids.ArXiv != "2601.12345v2" {
 		t.Fatalf("arXiv normalization = %+v, %v", ids, err)
 	}
 }
 
 func TestNormalizeIdentifiersRejectsAmbiguousOrMixedInputs(t *testing.T) {
-	if _, err := normalizeIdentifiers([]string{"not-an-id"}, "", "", "", "", ""); err == nil {
+	if _, err := normalizeIdentifiers([]string{"not-an-id"}, "", "", "", "", "", ""); err == nil {
 		t.Fatal("ambiguous identifier accepted")
 	}
-	if _, err := normalizeIdentifiers([]string{"10.1000/example"}, "10.1000/other", "", "", "", ""); err == nil {
+	if _, err := normalizeIdentifiers([]string{"10.1000/example"}, "10.1000/other", "", "", "", "", ""); err == nil {
 		t.Fatal("positional plus explicit identifier accepted")
 	}
 }
@@ -69,7 +69,7 @@ func TestNormalizeIdentifiersInfersUnprefixedShapes(t *testing.T) {
 		{"canonical openalex id url", "https://openalex.org/W2036177018", protocol.Identifiers{OpenAlex: "W2036177018"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ids, err := normalizeIdentifiers([]string{test.in}, "", "", "", "", "")
+			ids, err := normalizeIdentifiers([]string{test.in}, "", "", "", "", "", "")
 			if err != nil {
 				t.Fatalf("normalizeIdentifiers(%q) = %v", test.in, err)
 			}
@@ -92,7 +92,7 @@ func TestNormalizeIdentifiersRefusesIdentifiersThatNameTwoSchemes(t *testing.T) 
 		"works/W2036177018", // the /works/ segment is stripped inside a URL only, never from a bare argument
 		"not-an-id",
 	} {
-		ids, err := normalizeIdentifiers([]string{in}, "", "", "", "", "")
+		ids, err := normalizeIdentifiers([]string{in}, "", "", "", "", "", "")
 		if err == nil {
 			t.Errorf("normalizeIdentifiers(%q) = %+v, want a cannot-infer error", in, ids)
 			continue
@@ -106,7 +106,7 @@ func TestNormalizeIdentifiersRefusesIdentifiersThatNameTwoSchemes(t *testing.T) 
 // A work carries several identifiers at once, and the daemon stores every one
 // it is given, so flags compose instead of excluding one another.
 func TestNormalizeIdentifiersComposesSeveralFlags(t *testing.T) {
-	ids, err := normalizeIdentifiers(nil, "https://doi.org/10.1000/Example", "12345", "arXiv:2601.12345v2", "", "W2741809807")
+	ids, err := normalizeIdentifiers(nil, "https://doi.org/10.1000/Example", "12345", "", "arXiv:2601.12345v2", "", "W2741809807")
 	if err != nil {
 		t.Fatalf("multiple identifier flags rejected: %v", err)
 	}

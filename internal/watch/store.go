@@ -1155,6 +1155,7 @@ func digestIdentityAliases(entry DigestEntry) map[string]struct{} {
 		aliases[alias] = struct{}{}
 	}
 	if entry.Identifiers != nil {
+		add("pmcid", entry.Identifiers.PMCID)
 		add("isbn", entry.Identifiers.ISBN)
 	}
 	return aliases
@@ -1545,6 +1546,9 @@ func mergeDigestIdentifiers(existingJSON string, entry DigestEntry) (string, str
 	if incoming.PMID != "" {
 		payload.PMID = incoming.PMID
 	}
+	if incoming.PMCID != "" {
+		payload.PMCID = incoming.PMCID
+	}
 	if incoming.ArXiv != "" {
 		payload.ArXiv = incoming.ArXiv
 	}
@@ -1579,6 +1583,9 @@ func mergeDigestIdentifierJSON(existingJSON, incomingJSON, incomingDOI string) (
 	}
 	if existing.PMID == "" {
 		existing.PMID = incoming.PMID
+	}
+	if existing.PMCID == "" {
+		existing.PMCID = incoming.PMCID
 	}
 	if existing.ArXiv == "" {
 		existing.ArXiv = incoming.ArXiv

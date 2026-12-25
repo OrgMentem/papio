@@ -48,6 +48,7 @@ type legacyCampaignCitation struct {
 	SourceKey string
 	DOI       string
 	PMID      string
+	PMCID     string
 	ArXiv     string
 	Title     string
 	Authors   []string
@@ -72,7 +73,7 @@ func (r *campaignRecord) UnmarshalJSON(data []byte) error {
 	c := raw.Citation
 	*r = campaignRecord{
 		Ordinal: raw.Ordinal, SourceKey: raw.SourceKey, WorkIndex: raw.WorkIndex, Error: raw.Error,
-		Citation: bibparse.Record{SourceKey: c.SourceKey, DOI: c.DOI, PMID: c.PMID, ArXiv: c.ArXiv, Title: c.Title, Authors: c.Authors, Year: c.Year},
+		Citation: bibparse.Record{SourceKey: c.SourceKey, DOI: c.DOI, PMID: c.PMID, PMCID: c.PMCID, ArXiv: c.ArXiv, Title: c.Title, Authors: c.Authors, Year: c.Year},
 	}
 	return nil
 }
@@ -100,7 +101,7 @@ type campaignManifest struct {
 }
 
 // campaignIdentifierRecords reads a one-identifier-per-line file. A campaign
-// record carries only DOI, PMID and arXiv, so ISBN and OpenAlex lines are
+// record carries only DOI, PMID, PMCID and arXiv, so ISBN and OpenAlex lines are
 // refused rather than silently dropped.
 func campaignIdentifierRecords(data []byte) ([]bibparse.Record, error) {
 	listed, err := parseIdentifierLines(data)
@@ -110,9 +111,9 @@ func campaignIdentifierRecords(data []byte) ([]bibparse.Record, error) {
 	records := make([]bibparse.Record, 0, len(listed))
 	for _, item := range listed {
 		if item.ids.ISBN != "" || item.ids.OpenAlex != "" {
-			return nil, fmt.Errorf("identifier list line %d: campaign import accepts only DOI, arXiv and PMID identifiers, not %q", item.line, item.text)
+			return nil, fmt.Errorf("identifier list line %d: campaign import accepts only DOI, arXiv, PMID and PMCID identifiers, not %q", item.line, item.text)
 		}
-		records = append(records, bibparse.Record{SourceKey: item.text, DOI: item.ids.DOI, PMID: item.ids.PMID, ArXiv: item.ids.ArXiv})
+		records = append(records, bibparse.Record{SourceKey: item.text, DOI: item.ids.DOI, PMID: item.ids.PMID, PMCID: item.ids.PMCID, ArXiv: item.ids.ArXiv})
 	}
 	return records, nil
 }
@@ -158,7 +159,7 @@ func newCampaignCommand(opt *options) *cobra.Command {
 			if len(source.SourceKey) > 1024 {
 				return fmt.Errorf("source key at record %d exceeds 1024 bytes", i+1)
 			}
-			encoded, _ := json.Marshal(map[string]any{"doi": record.DOI, "pmid": record.PMID, "arxiv": record.ArXiv, "title": record.Title, "authors": record.Authors, "year": record.Year})
+			encoded, _ := json.Marshal(map[string]any{"doi": record.DOI, "pmid": record.PMID, "pmcid": record.PMCID, "arxiv": record.ArXiv, "title": record.Title, "authors": record.Authors, "year": record.Year})
 			request, err := batch.ParseWork(encoded)
 			if err != nil {
 				source.Error = err.Error()

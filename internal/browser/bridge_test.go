@@ -1171,7 +1171,7 @@ func TestHelloAckAnnouncesDaemonVersion(t *testing.T) {
 	if payload.DaemonVersion != "0.1.0-test" {
 		t.Fatalf("daemon_version = %q, want 0.1.0-test", payload.DaemonVersion)
 	}
-	// The 32 features every extension receives. A later feature is appended
+	// The first 32 are the features every extension receives. A later feature is appended
 	// after institutionalAuthenticationClaimFeature and reaches only
 	// extensions from WideHelloAckMinExtensionVersion (see
 	// TestHelloAckSendsLegacyPeersOnlyTheFirst32Features).
@@ -1179,6 +1179,7 @@ func TestHelloAckAnnouncesDaemonVersion(t *testing.T) {
 		pageAcquireFeature, triageSnapshotFeature, triageSnapshotSchema2Feature, triageMutationsFeature, reviewPreviewFeature, statsFeature, pageCaptureFeature, pageCaptureRequestFeature, activityFeedFeature, triageCountsSchema2Feature, sessionEvidenceFeature, deliveryContextFeature, pageCaptureTermsFeature, pageBulkAcquireFeature, triageSnapshotSchema3Feature, triageSnapshotSchema4Feature, pdfGrabV1Feature, handoffLinkV1Feature, providerDirectGetV1Feature, providerDriveEpochV1Feature, protocol.EffectPermitFeature, institutionalMaterializationFeature,
 		surfacePresenceFeature, workPulseFeature, activityPageV2Feature, pageBulkCohortV2Feature, triageCountsSchema3Feature, triageSnapshotSchema5Feature, sessionRolesFeature, pdfGrabSuggestV1Feature, surfaceCloseFeature,
 		institutionalAuthenticationClaimFeature,
+		pageBulkPMCIDFeature,
 	}) {
 		t.Fatalf("features = %v", payload.Features)
 	}
@@ -18190,7 +18191,7 @@ func TestNativeViewerCapabilityKeepsOldPeersAndFeatureCap(t *testing.T) {
 				t.Fatal(err)
 			}
 			features := msg.Payload.(*protocol.HelloAckPayload).Features
-			if len(features) != 32 || slices.Contains(features, nativeViewerDownloadFeature) != capable || slices.Contains(features, triageSnapshotSchema2Feature) == capable || !slices.Contains(features, triageSnapshotSchema3Feature) {
+			if len(features) != len(b.Features) || slices.Contains(features, nativeViewerDownloadFeature) != capable || slices.Contains(features, triageSnapshotSchema2Feature) == capable || !slices.Contains(features, triageSnapshotSchema3Feature) {
 				t.Fatalf("role=%s capable=%t features=%v", role, capable, features)
 			}
 		}
@@ -18219,7 +18220,7 @@ func TestNativeViewerDownloadV2TakesV1SlotAndRecordsViewerCapture(t *testing.T) 
 		}
 		features := msg.Payload.(*protocol.HelloAckPayload).Features
 		v2 := len(peer) == 2
-		if len(features) != 32 || slices.Contains(features, nativeViewerDownloadV2Feature) != v2 || slices.Contains(features, nativeViewerDownloadFeature) == v2 {
+		if len(features) != len(b.Features) || slices.Contains(features, nativeViewerDownloadV2Feature) != v2 || slices.Contains(features, nativeViewerDownloadFeature) == v2 {
 			t.Fatalf("peer=%v features=%v", peer, features)
 		}
 	}
