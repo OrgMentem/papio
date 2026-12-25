@@ -135,7 +135,7 @@ var commandClassification = map[string]commandClass{
 	"papio watch publication run":      {kind: kindStructured, rpcMethods: []string{"publication.watch_run_v1"}},
 	"papio watch publication pause":    {kind: kindStructured, rpcMethods: []string{"publication.watch_pause_v1"}},
 	"papio watch publication acquire":  {kind: kindStructured, rpcMethods: []string{"publication.acquire_v1"}},
-	"papio watch list":                 {kind: kindEnvelope, rowKey: "watches", rpcMethods: []string{"watch.list"}},
+	"papio watch list":                 {kind: kindEnvelope, rowKey: "watches", rpcMethods: []string{"watch.list", "watch.change_triggers_v1"}},
 	// watch digest also owns a "digest clear" subcommand; ExactArgs(1) on
 	// "digest" itself accepts a bare watch id, so no daemon state is needed
 	// to reach its --json path.

@@ -366,6 +366,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"watch.list": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return listWatches(ctx, raw, system)
 		},
+		"watch.change_triggers_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return listChangeTriggers(ctx, raw, system)
+		},
 		"watch.remove": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return removeWatch(ctx, raw, system)
 		},

@@ -20,6 +20,7 @@ type EditInput struct {
 	YearFrom     *int    `json:"year_from,omitempty"`
 	YearTo       *int    `json:"year_to,omitempty"`
 	OAOnly       *bool   `json:"oa_only,omitempty"`
+	OnChange     *bool   `json:"on_change,omitempty"`
 }
 
 func (s *Store) Edit(ctx context.Context, input EditInput) (*Watch, error) {
@@ -29,8 +30,8 @@ func (s *Store) Edit(ctx context.Context, input EditInput) (*Watch, error) {
 	if input.ID <= 0 {
 		return nil, invalidInput("watch id must be positive")
 	}
-	if input.Label == nil && input.Collection == nil && input.CadenceHours == nil && input.PerRunCap == nil && input.YearFrom == nil && input.YearTo == nil && input.OAOnly == nil {
-		return nil, invalidInput("at least one of --label, --collection, --cadence, --limit-per-run, --year-from, --year-to or --oa-only is required")
+	if input.Label == nil && input.Collection == nil && input.CadenceHours == nil && input.PerRunCap == nil && input.YearFrom == nil && input.YearTo == nil && input.OAOnly == nil && input.OnChange == nil {
+		return nil, invalidInput("at least one of --label, --collection, --cadence, --limit-per-run, --year-from, --year-to, --oa-only or --on-change is required")
 	}
 	tx, err := s.S.DB().BeginTx(ctx, nil)
 	if err != nil {
@@ -76,6 +77,11 @@ func (s *Store) Edit(ctx context.Context, input EditInput) (*Watch, error) {
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE watches SET label=?, collection=?, cadence_hours=?, per_run_cap=?, filters_json=? WHERE id=?`, next.Label, next.Collection, next.CadenceHours, next.PerRunCap, string(filters), input.ID); err != nil {
 		return nil, fmt.Errorf("editing watch: %w", err)
+	}
+	if input.OnChange != nil {
+		if err := editChangeTriggerTx(ctx, tx, *current, *input.OnChange); err != nil {
+			return nil, err
+		}
 	}
 	updated, err := scanWatch(tx.QueryRowContext(ctx, watchSelect+` WHERE id = ?`, input.ID))
 	if err != nil {

@@ -173,6 +173,9 @@ type Runner struct {
 	Holdings  HoldingsLookup
 	Submitter Submitter
 	Backfill  BackfillQueue
+	// Refresh updates zotio's mirror of the Zotero library, which the backfill
+	// queue reads. Nil skips it.
+	Refresh func(context.Context) error
 	// LibrarySources declares the explicit feeds available for generic backfill.
 	LibrarySources []config.LibrarySource
 	Notifier       notify.Sink
@@ -194,7 +197,7 @@ func (r *Runner) Run(ctx context.Context, id int64) (*RunResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return r.runWatch(ctx, *watch)
+	return r.runWatch(ctx, *watch, TriggerManual)
 }
 
 func (r *Runner) AcquireDigest(ctx context.Context, watchID int64, keys []string) (queued int, err error) {
@@ -503,15 +506,16 @@ func (r *Runner) RunDue(ctx context.Context) error {
 			failures = append(failures, err)
 			break
 		}
-		if _, err := r.runWatch(ctx, watch); err != nil {
+		if _, err := r.runWatch(ctx, watch, TriggerCadence); err != nil {
 			failures = append(failures, fmt.Errorf("watch %d: %w", watch.ID, err))
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func (r *Runner) runWatch(ctx context.Context, watch Watch) (*RunResult, error) {
+func (r *Runner) runWatch(ctx context.Context, watch Watch, trigger string) (*RunResult, error) {
 	runStart := r.now().UTC()
+	r.startTriggeredRun(ctx, watch, trigger)
 	result, err := r.executeAt(ctx, watch, runStart)
 	if err == nil {
 		return result, nil
@@ -1055,13 +1059,7 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 		if err := r.Store.MarkRun(ctx, watch.ID, runStart); err != nil {
 			return result, err
 		}
-		if result.Queued > 0 {
-			r.route(ctx, r.watchIntent(watch, runStart, notify.Event{
-				Kind:    "watch.backfill",
-				Message: fmt.Sprintf("watch %s: %s queued", watch.Label, countedNoun(result.Queued, "missing PDF", "missing PDFs")),
-				WatchID: watch.ID, WatchLabel: watch.Label, Count: result.Queued,
-			}, notify.CategoryDiscoveryNew))
-		}
+		r.notifyBackfill(ctx, watch, runStart, result.Queued)
 		return result, nil
 	}
 	if watch.Kind != KindDiscovery {

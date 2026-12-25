@@ -91,6 +91,10 @@ type CreateInput struct {
 	Collection   string  `json:"collection,omitempty"`
 	CadenceHours int     `json:"cadence_hours"`
 	PerRunCap    int     `json:"per_run_cap"`
+	// OnChange also runs a Zotero backfill watch soon after the library
+	// changes. It is omitted when false, so an older daemon still accepts
+	// every other request.
+	OnChange bool `json:"on_change,omitempty"`
 }
 
 // IDInput names one durable watch.
@@ -173,16 +177,30 @@ func (s *Store) Create(ctx context.Context, input CreateInput) (*Watch, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encoding watch filters: %w", err)
 	}
-	result, err := s.S.DB().ExecContext(ctx, `
+	tx, err := s.S.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("starting watch create transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	createdAt := store.Now()
+	result, err := tx.ExecContext(ctx, `
 		INSERT INTO watches (label, kind, mode, query, filters_json, collection, cadence_hours, per_run_cap, enabled, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-		input.Label, input.Kind, input.Mode, input.Query, string(filters), input.Collection, input.CadenceHours, input.PerRunCap, store.Now())
+		input.Label, input.Kind, input.Mode, input.Query, string(filters), input.Collection, input.CadenceHours, input.PerRunCap, createdAt)
 	if err != nil {
 		return nil, fmt.Errorf("creating watch: %w", err)
 	}
 	id, err := result.LastInsertId()
 	if err != nil {
 		return nil, fmt.Errorf("reading watch ID: %w", err)
+	}
+	if input.OnChange {
+		if err := enableChangeTriggerTx(ctx, tx, id, createdAt); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing watch create: %w", err)
 	}
 	return s.Get(ctx, id)
 }
@@ -2150,6 +2168,9 @@ func normalizeCreateInput(input CreateInput) (CreateInput, error) {
 		if !slices.Contains(backends, input.Filters.Source) {
 			return CreateInput{}, invalidInput("unknown discovery source %q (valid: %s)", input.Filters.Source, strings.Join(backends, ", "))
 		}
+	}
+	if input.OnChange && input.Kind != KindBackfill {
+		return CreateInput{}, invalidInput("--on-change requires --kind backfill")
 	}
 	switch input.Kind {
 	case KindDiscovery:

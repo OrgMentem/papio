@@ -45,6 +45,34 @@ func editWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.Syste
 	return marshal(updated)
 }
 
+// WatchChangeTriggersResult is watch.change_triggers_v1: the on-change
+// backfill watches, and what the daemon's Zotero change listener does now.
+type WatchChangeTriggersResult struct {
+	Listener string                `json:"listener"`
+	Triggers []watch.ChangeTrigger `json:"triggers"`
+}
+
+// listChangeTriggers is its own method because an older CLI refuses a
+// watch.list row that has a field it does not know.
+func listChangeTriggers(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	var input struct{}
+	if err := ipc.DecodeParams(raw, &input); err != nil {
+		return badParams(err)
+	}
+	if system == nil || system.Watches == nil {
+		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "watchlists are not configured"}
+	}
+	triggers, err := system.Watches.ChangeTriggers(ctx)
+	if err != nil {
+		return failure(err)
+	}
+	listener := watch.ListenerUnsupported
+	if system.ZoteroChanges != nil {
+		listener = system.ZoteroChanges.State()
+	}
+	return marshal(WatchChangeTriggersResult{Listener: listener, Triggers: triggers})
+}
+
 func addGenericBackfill(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
 	var input watch.GenericBackfillInput
 	if err := ipc.DecodeParams(raw, &input); err != nil {

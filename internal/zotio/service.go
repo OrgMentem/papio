@@ -74,6 +74,8 @@ type QueueOptions struct {
 	MaxCostUSD         *float64 `json:"max_cost_usd,omitempty"`
 	SourcesAllow       []string `json:"sources_allow,omitempty"`
 	SourcesDeny        []string `json:"sources_deny,omitempty"`
+	// New narrows a run to newly added items. Nil considers the whole queue.
+	New *NewItems `json:"-"`
 }
 
 // QueuedJob links one Zotero parent item to its idempotent papio request/job.
@@ -465,6 +467,13 @@ func (s *Service) QueueMissingPDF(ctx context.Context, options QueueOptions) (*Q
 		if len(result.Queued) >= options.Limit {
 			break
 		}
+		if options.New != nil {
+			if fresh, err := s.isNewItem(ctx, row, *options.New); err != nil {
+				return nil, err
+			} else if !fresh {
+				continue
+			}
+		}
 		request, reason := s.requestForQueueItem(ctx, row, options)
 		if reason != "" {
 			appendSkipped(row, reason)
@@ -604,7 +613,7 @@ func formatCooldown(d time.Duration) string {
 func (s *Service) requestForQueueItem(ctx context.Context, row MissingPDFItem, options QueueOptions) (protocol.WorkRequest, string) {
 	request := protocol.WorkRequest{
 		SchemaVersion:      protocol.WorkRequestSchemaVersion,
-		RequestID:          "request_zotio_" + row.Key,
+		RequestID:          queueRequestID(row.Key),
 		Title:              strings.TrimSpace(row.Title),
 		ZotioItemKey:       row.Key,
 		Collection:         strings.TrimSpace(options.Collection),

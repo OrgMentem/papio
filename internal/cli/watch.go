@@ -38,7 +38,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 	var label, collection, cadence, kind, mode string
 	var cites, citedBy string
 	var perRunCap, yearFrom, yearTo int
-	var oaOnly bool
+	var oaOnly, onChange bool
 	var source string
 	command := &cobra.Command{
 		Use:   "add [query]",
@@ -50,10 +50,17 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 			"every job it submits asks for automatic Zotero import once it is ready,\n" +
 			"whatever zotio.auto_import says (zotio.auto_import_paused still pauses\n" +
 			"it). Use --mode alert to only report new works to the watch digest and\n" +
-			"acquire them on demand.",
+			"acquire them on demand.\n\n" +
+			"With --on-change, a backfill watch also runs a few minutes after an item is\n" +
+			"added to Zotero while Zotero desktop is open. Such a run takes only items\n" +
+			"added since the last look, up to --limit-per-run. The cadence still runs and\n" +
+			"covers everything else.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.MaximumNArgs(1)(cmd, args); err != nil {
 				return err
+			}
+			if onChange && kind != watch.KindBackfill {
+				return usagef("--on-change requires --kind backfill")
 			}
 			switch kind {
 			case watch.KindBackfill:
@@ -90,7 +97,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 					YearFrom: yearFrom, YearTo: yearTo, OAOnly: oaOnly,
 					Cites: cites, CitedBy: citedBy, Source: source,
 				},
-				CadenceHours: cadenceHours, PerRunCap: perRunCap,
+				CadenceHours: cadenceHours, PerRunCap: perRunCap, OnChange: onChange,
 			}
 			var created watch.Watch
 			if err := opt.call(cmd.Context(), "watch.add", input, &created); err != nil {
@@ -106,6 +113,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 	flags.StringVar(&mode, "mode", watch.ModeAcquire, "discovery mode: acquire or alert")
 	flags.StringVar(&cadence, "cadence", "daily", "daily, weekly, or Nh")
 	flags.IntVar(&perRunCap, "limit-per-run", watch.DefaultPerRunCap, "maximum new papers queued per run (1-50)")
+	flags.BoolVar(&onChange, "on-change", false, "backfill only: also run soon after an item is added to Zotero")
 	flags.IntVar(&yearFrom, "year-from", 0, "minimum publication year")
 	flags.IntVar(&yearTo, "year-to", 0, "maximum publication year")
 	flags.BoolVar(&oaOnly, "oa-only", false, "return only open-access works")
@@ -119,7 +127,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 func newWatchEditCommand(opt *options) *cobra.Command {
 	var label, collection, cadence string
 	var cap, yearFrom, yearTo int
-	var oaOnly bool
+	var oaOnly, onChange bool
 	command := &cobra.Command{
 		Use: "edit <id>", Short: "Change operational watch settings without resetting history", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -147,6 +155,9 @@ func newWatchEditCommand(opt *options) *cobra.Command {
 			if flags.Changed("oa-only") {
 				input.OAOnly = &oaOnly
 			}
+			if flags.Changed("on-change") {
+				input.OnChange = &onChange
+			}
 			if flags.Changed("cadence") {
 				hours, err := parseWatchCadence(cadence)
 				if err != nil {
@@ -169,6 +180,7 @@ func newWatchEditCommand(opt *options) *cobra.Command {
 	flags.IntVar(&yearFrom, "year-from", 0, "minimum publication year (0 clears)")
 	flags.IntVar(&yearTo, "year-to", 0, "maximum publication year (0 clears)")
 	flags.BoolVar(&oaOnly, "oa-only", false, "return only open-access works")
+	flags.BoolVar(&onChange, "on-change", false, "Zotero backfill only: also run soon after an item is added (=false turns it off)")
 	return command
 }
 
@@ -180,8 +192,12 @@ func newWatchListCommand(opt *options) *cobra.Command {
 			if err := opt.call(cmd.Context(), "watch.list", struct{}{}, &watches); err != nil {
 				return err
 			}
+			changes, err := watchChangeTriggers(cmd.Context(), opt, watches)
+			if err != nil {
+				return err
+			}
 			if opt.jsonOutput {
-				return printPage(opt, "watches", watches, false)
+				return printPage(opt, "watches", changes.rows(watches), false)
 			}
 			for _, item := range watches {
 				state := "enabled"
@@ -192,6 +208,7 @@ func newWatchListCommand(opt *options) *cobra.Command {
 				if filters != "" {
 					state += " | " + filters
 				}
+				state += changes.summary(item.ID)
 				// last_error carries the last run's failure, or why its
 				// discovery scan was incomplete (failed source, page limit
 				// reached). Backend failure text is sanitized upstream but

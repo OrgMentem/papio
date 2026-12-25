@@ -51,7 +51,9 @@ type DesktopStatus struct {
 	ConnectorReachable bool `json:"connector_reachable"`
 	// State is "ready", "starting", "busy", "unresponsive", "connector_off",
 	// or "stopped".
-	State    string `json:"state,omitempty"`
+	State string `json:"state,omitempty"`
+	// DataDir holds Zotero's database, when zotio could resolve it.
+	DataDir  string `json:"data_dir,omitempty"`
 	Evidence string `json:"evidence,omitempty"`
 	// Outcome is set only by `desktop wait`: "ready", "timeout", or a
 	// failure such as "no_profile".

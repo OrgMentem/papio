@@ -104,6 +104,8 @@ type System struct {
 	// Drive is the paced drive; it runs as a maintenance runner and serves
 	// drive.status / drive.pause / drive.resume.
 	Drive *drive.Pacer
+	// ZoteroChanges runs on-change backfill watches; nil without zotio.
+	ZoteroChanges *watch.ChangeListener
 }
 
 const autoImportRetryBackoff = 2 * time.Second
@@ -589,6 +591,11 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		Holdings:       holdings,
 		LibrarySources: cfg.Library.Sources,
 	}
+	var zoteroChanges *watch.ChangeListener
+	if service.ZoteroDesktop != nil {
+		watchRunner.Refresh = zotioService.CLI.Sync
+		zoteroChanges = &watch.ChangeListener{Runner: watchRunner, Desktop: service.ZoteroDesktop}
+	}
 	var retractions *retraction.Sentinel
 	if policy := credentials.SourcePolicy(config.SourceRetractionWatch); policy.Enabled {
 		retractionHTTPPolicy := metadataPolicy
@@ -643,6 +650,9 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	if watcher := service.ZoteroDesktopWatcher(); watcher != nil {
 		background = append(background, watcher)
 	}
+	if zoteroChanges != nil {
+		background = append(background, zoteroChanges)
+	}
 	scheduler, err := daemon.NewScheduler(jobs, service, daemon.SchedulerConfig{
 		Owner:               job.NewID("daemon"),
 		Workers:             3,
@@ -676,7 +686,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	bridge.SetPulseService(pulseService)
 	system := &System{
 		Config: cfg, Credentials: credentials, Store: db, Jobs: jobs, Artifacts: artifacts, Captures: captureStore, Budgets: budgets,
-		App: service, Notify: router, Pulse: pulseService, Scheduler: scheduler, Watches: watches, WatchRunner: watchRunner,
+		App: service, Notify: router, Pulse: pulseService, Scheduler: scheduler, Watches: watches, WatchRunner: watchRunner, ZoteroChanges: zoteroChanges,
 		PublicationWatches: publicationWatches,
 		Bundle:             bundleExporter,
 		Browser:            bridge,
