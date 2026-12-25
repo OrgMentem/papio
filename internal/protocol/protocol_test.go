@@ -1060,6 +1060,7 @@ func TestTriageFixturePayloadRoundTrips(t *testing.T) {
 		"browser-triage-counts-response-v2.json":                 MsgTriageCountsResponse,
 		"browser-session-evidence.json":                          MsgSessionEvidence,
 		"browser-triage-decide.json":                             MsgTriageDecide,
+		"browser-triage-decide-retry.json":                       MsgTriageDecide,
 		"browser-triage-decide-result.json":                      MsgTriageDecideResult,
 		"browser-human-action-resolve.json":                      MsgHumanActionResolve,
 		"browser-human-action-resolve-result.json":               MsgHumanActionResolveResult,

@@ -175,6 +175,10 @@ for the full pre-split extension history.
   file is the right paper. The browser saves a temporary copy under
   `papio/supplied/` in your download folder and removes it after the check. Works
   in Chrome and Firefox. Needs the matching daemon.
+- **The inbox can retry a stopped or stale paper.** A human action shows a
+  "Retry" button when the daemon offers it: the paper's job stopped, or the
+  action has waited past the daemon's staleness limit. If the daemon refuses,
+  the row stays and shows the reason. Needs the matching daemon.
 - **A handoff at the OpenAthens redirector is a redirect, not a sign-in
   page.** For an institution whose daemon config sets `openathens_domain`,
   *papio* opens the paper's DOI through

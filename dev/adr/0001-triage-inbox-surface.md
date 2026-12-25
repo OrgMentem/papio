@@ -196,3 +196,17 @@ a cursor) over facts the CLI already reaches, and adds no domain transition.
 not add a command only to satisfy that test. The exception is for read views: a
 new domain fact or transition still needs a CLI command.
 
+## Amendment (2026-12-25): the `retry` operation
+
+The reserved `retry` operation is implemented for human actions, through
+`triage.decide` and `triage_decide` with the action's `expected_revision`.
+
+- A job that stopped (`unavailable`, `failed`, `retry_wait`) is retried.
+- A job parked in `awaiting_human` is **redriven**, and only once its action is
+  older than `actions.stale_after_seconds`. ADR-0007 keeps `Retry` closed to
+  parked jobs; redrive is the verb that replaces a spent route.
+- A `document_delivery` action never offers it (ADR-0017).
+- The daemon offers it only when the same check the mutation runs would accept
+  it, so the page never decides eligibility.
+- No feature flag guards it. Only a daemon that supports the operation emits
+  it, and an extension that predates it renders no button.

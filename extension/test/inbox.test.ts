@@ -2257,7 +2257,7 @@ test("human action guidance names only the next step", async () => {
   expect(authDetails?.textContent).toContain("papio continues automatically after the handoff");
 });
 
-test("retry operations declared by the daemon are not rendered", async () => {
+test("retry declared on an item that is not a human action is not rendered", async () => {
   const item = watchHit("hit:retry-placeholder", 1, "Retry placeholder");
   item.ops = ["retry"];
   const fixture = snapshot([item]);
@@ -2265,6 +2265,48 @@ test("retry operations declared by the daemon are not rendered", async () => {
 
   expect(page.document.querySelector("[data-triage-item-id='hit:retry-placeholder'] [data-operation='retry']")).toBeNull();
   expect(page.document.querySelector("[data-triage-item-id='hit:retry-placeholder'] .item-controls")).toBeNull();
+});
+
+test("retry sends the rendered revision and removes the row once applied", async () => {
+  const action = manualAction("action:18", 1, "Stale manual download");
+  action.ops = ["dismiss", "retry"];
+  action.job_state = "awaiting_human";
+  action.revision = 4;
+  const fixture = snapshot([action], {
+    counts: counts({ pending_total: 1, actions: 1, watch_hits: 0, retractions: 0 }),
+  });
+  const page = await inboxDocument((message) => {
+    if (message.type === "papio.triage.decide") return { ok: true, outcome: "applied" };
+    return snapshotReply(fixture, message);
+  });
+  page.document.querySelector<HTMLButtonElement>("[data-triage-item-id='action:18'] [data-operation='retry']")?.click();
+  await settle();
+  expect(page.requests.find((request) => request.type === "papio.triage.decide")?.request).toEqual({
+    item_id: "action:18",
+    op: "retry",
+    expected_revision: 4,
+  });
+  expect(page.document.querySelector("[data-triage-item-id='action:18']")).toBeNull();
+});
+
+test("a refused retry keeps the row and shows the daemon's reason", async () => {
+  const action = manualAction("action:18", 1, "Busy manual download");
+  action.ops = ["retry"];
+  action.job_state = "awaiting_human";
+  const fixture = snapshot([action], {
+    counts: counts({ pending_total: 1, actions: 1, watch_hits: 0, retractions: 0 }),
+  });
+  const page = await inboxDocument((message) => {
+    if (message.type === "papio.triage.decide")
+      return { ok: true, outcome: "conflict", detail: "another browser effect is in progress" };
+    return snapshotReply(fixture, message);
+  });
+  page.document.querySelector<HTMLButtonElement>("[data-operation='retry']")?.click();
+  await settle();
+  const row = page.document.querySelector("[data-triage-item-id='action:18']");
+  expect(row?.querySelector(".item-result")?.textContent).toBe("another browser effect is in progress");
+  expect(row?.querySelector<HTMLButtonElement>("[data-operation='retry']")?.disabled).toBe(false);
+  expect(page.requests.filter((request) => request.type === "papio.triage.snapshot")).toHaveLength(2);
 });
 
 test("challenge-blocked rows show one concise action and hide the mechanism", async () => {

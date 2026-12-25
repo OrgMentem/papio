@@ -16041,6 +16041,41 @@ test("papio.activity and counts accept popup senders while snapshot and mutation
   }
 });
 
+test("an inbox retry must carry a revision and nothing else", async () => {
+  const h = makeHarness();
+  const urls = {
+    runtimeID: "papio-test-id",
+    inboxURL: "chrome-extension://papio-test-id/inbox.html",
+    popupURL: "chrome-extension://papio-test-id/popup.html",
+    historyURL: "chrome-extension://papio-test-id/history.html",
+    optionsURL: "chrome-extension://papio-test-id/options.html",
+    pageBulkURL: "chrome-extension://papio-test-id/page-bulk.html",
+    toastURL: "chrome-extension://papio-test-id/toast.html",
+  };
+  const forwarded: unknown[] = [];
+  h.bridge.requestTriageDecision = async (request) => {
+    forwarded.push(request);
+    return { ok: true as const, outcome: "applied" };
+  };
+  const send = (request: unknown) =>
+    handleInboxRuntimeMessage(
+      h.bridge,
+      { type: "papio.triage.decide", request },
+      { id: urls.runtimeID, url: urls.inboxURL },
+      urls,
+    );
+  const valid = { item_id: "action:18", op: "retry", expected_revision: 4 };
+  await expect(send(valid)).resolves.toMatchObject({ ok: true });
+  for (const request of [
+    { item_id: "action:18", op: "retry" },
+    { item_id: "action:18", op: "retry", expected_revision: 0 },
+    { ...valid, watch_scope: "all" },
+    { item_id: "hit:1", op: "acquire", expected_revision: 4 },
+  ])
+    await expect(send(request)).resolves.toMatchObject({ ok: false });
+  expect(forwarded).toEqual([valid]);
+});
+
 test("papio.stats from any papio page routes to the bridge stats request", async () => {
   const h = makeHarness();
   const urls = {

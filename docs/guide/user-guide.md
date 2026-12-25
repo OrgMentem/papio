@@ -451,6 +451,18 @@ The JSON view retains its phase groups and includes each paper's `command`,
 job list, and `papio jobs retry <job-id>` explicitly retries a failed,
 unavailable, or retry-wait job.
 
+To act on a group of failures at once, take a reason and a provider from
+`papio jobs failures` and list the jobs first:
+
+```sh
+papio jobs retry --reason browser_rejected --provider publisher.example --dry-run
+papio jobs retry --reason browser_rejected --provider publisher.example
+```
+
+`papio jobs redrive` and `papio jobs cancel` take the same filters. A filtered
+cancel also needs `--confirm`, because a cancelled job cannot be retried. Each
+row says what happened to that job, and a skipped row says why.
+
 For a compact event-oriented view of the daemon's durable work, run
 [`papio activity`](../reference/commands.md). It is newest-first and bounded;
 `--limit` changes the number of rows, `--job <job-id>` narrows the view, and

@@ -81,7 +81,7 @@ func addBulkFilter(opt *options, command *cobra.Command, op string) {
 		return nil
 	}
 	flags.StringVar(&filter.State, "state", "", "act on jobs in this state")
-	flags.StringVar(&filter.Reason, "reason", "", "act on jobs with this reason, as printed by `papio jobs failures`")
+	flags.StringVar(&filter.Reason, "reason", "", "act on jobs with this reason, as printed by 'papio jobs failures'")
 	flags.StringVar(&filter.Provider, "provider", "", "act on jobs from this provider host (and its subdomains) or source")
 	flags.StringVar(&filter.Since, "since", "", "act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time")
 	flags.StringVar(&filter.Consumer, "consumer", "", "act on jobs submitted under this consumer name")

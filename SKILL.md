@@ -147,6 +147,11 @@ One line each; run `papio <command> --help` for the full flag set.
   `--max-cost`, `--access-mode`, `--resolver`, `--request-id` (idempotency key), `--force`.
 - **`jobs list --state <state>` / `jobs get <id> [--wait]` / `jobs retry <id>` / `jobs cancel <id>`**
   — The job surface. `jobs receipt <id>` is the outcome plus component index.
+- **`jobs retry|redrive --reason <r> --provider <host>`** — Act on a failure group instead
+  of one job, with the values `jobs failures` prints (also `--state`, `--since`,
+  `--consumer`, `--limit`). Run it with `--dry-run` first and show the user the list.
+- **`jobs cancel --reason <r> --provider <host> --confirm`** — The same filters for cancel,
+  on the user's word after a `--dry-run`.
 - **`jobs diagnose <id>`** — Read-only daemon explanation of the current state,
   including provider adapter missing/drift, rejected adopted files, wrong-work,
   landing-page, and human-authentication reasons. It reports whether one

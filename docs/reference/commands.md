@@ -1261,7 +1261,7 @@ papio jobs cancel [<job-id>] [flags]
 | `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
 | `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
 | `--provider` | `string` |  | act on jobs from this provider host (and its subdomains) or source |
-| `--reason` | `string` |  | act on jobs with this reason, as printed by `papio jobs failures` |
+| `--reason` | `string` |  | act on jobs with this reason, as printed by 'papio jobs failures' |
 | `--since` | `string` |  | act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time |
 | `--state` | `string` |  | act on jobs in this state |
 
@@ -1441,7 +1441,7 @@ papio jobs redrive [<job-id>] [flags]
 | `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
 | `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
 | `--provider` | `string` |  | act on jobs from this provider host (and its subdomains) or source |
-| `--reason` | `string` |  | act on jobs with this reason, as printed by `papio jobs failures` |
+| `--reason` | `string` |  | act on jobs with this reason, as printed by 'papio jobs failures' |
 | `--revision` | `int64` | `0` | revision of the open manual download, open-access handoff, or terms action; 0 if no action is open |
 | `--since` | `string` |  | act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time |
 | `--state` | `string` |  | act on jobs in this state |
@@ -1508,7 +1508,7 @@ papio jobs retry [<job-id>] [flags]
 | `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
 | `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
 | `--provider` | `string` |  | act on jobs from this provider host (and its subdomains) or source |
-| `--reason` | `string` |  | act on jobs with this reason, as printed by `papio jobs failures` |
+| `--reason` | `string` |  | act on jobs with this reason, as printed by 'papio jobs failures' |
 | `--since` | `string` |  | act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time |
 | `--state` | `string` |  | act on jobs in this state |
 
