@@ -1842,15 +1842,28 @@ at a time, and asks for automatic Zotero import
 (zotio.auto_import_paused still pauses it). The cadence still runs and covers
 everything else.
 
+Instead of a query, a watch can follow an author (--author), a journal
+(--venue), new citations of one paper (--cites), or new citations of a
+whole library source or Zotero collection (--cites-library,
+--cites-collection). --author and --venue can be combined with each other,
+a query and a citation flag; a paper must then match all of them. Author,
+venue and collection watches need the openalex discovery source and list
+the newest papers first. A first run also finds older papers; use
+--year-from to skip them.
+`papio search --json` shows the author and venue IDs of each result.
+
 ```
 papio watch add [query] [flags]
 ```
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--author` | `string` |  | follow an author: ORCID iD or OpenAlex author ID (A…) |
 | `--cadence` | `string` | `daily` | daily, weekly, or Nh |
 | `--cited-by` | `string` |  | DOI to find papers it cites (backward references; OpenAlex cited_by: filter); replaces the query and excludes --cites |
 | `--cites` | `string` |  | DOI to find papers citing it (forward citations; OpenAlex cites: filter); replaces the query and excludes --cited-by |
+| `--cites-collection` | `string` |  | follow new citations of every paper in this Zotero collection (8-character key; needs zotio) |
+| `--cites-library` | `string` |  | follow new citations of every paper in this configured library source |
 | `--collection` | `string` |  | zotio collection for queued papers |
 | `--kind` | `string` | `discovery` | watch kind: discovery or backfill |
 | `--label` | `string` |  | human label (defaults to query) |
@@ -1860,6 +1873,7 @@ papio watch add [query] [flags]
 | `--on-change` | `bool` | `false` | backfill only: also run soon after an item is added to Zotero (zotio 0.36.0+) |
 | `--source` | `string` |  | search only this discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured) |
 | `--tag` | `stringArray` | `[]` | Zotero tag to add to the imported item (repeatable; commas are part of the name) |
+| `--venue` | `string` |  | follow a journal or other venue: ISSN or OpenAlex source ID (S…) |
 | `--year-from` | `int` | `0` | minimum publication year |
 | `--year-to` | `int` | `0` | maximum publication year |
 

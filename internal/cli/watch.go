@@ -12,6 +12,7 @@ import (
 
 	"papio/internal/agentjson"
 	"papio/internal/api"
+	"papio/internal/discovery"
 	"papio/internal/ipc"
 	"papio/internal/publicationwatch"
 	"papio/internal/store"
@@ -38,6 +39,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 	var label, collection, cadence, kind, mode string
 	var tagValues []string
 	var cites, citedBy string
+	var follow watchFollowFlags
 	var perRunCap, yearFrom, yearTo int
 	var oaOnly, onChange bool
 	var source string
@@ -57,7 +59,16 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 			"later. Such a run takes only items added since the last look, --limit-per-run\n" +
 			"at a time, and asks for automatic Zotero import\n" +
 			"(zotio.auto_import_paused still pauses it). The cadence still runs and covers\n" +
-			"everything else.",
+			"everything else.\n\n" +
+			"Instead of a query, a watch can follow an author (--author), a journal\n" +
+			"(--venue), new citations of one paper (--cites), or new citations of a\n" +
+			"whole library source or Zotero collection (--cites-library,\n" +
+			"--cites-collection). --author and --venue can be combined with each other,\n" +
+			"a query and a citation flag; a paper must then match all of them. Author,\n" +
+			"venue and collection watches need the openalex discovery source and list\n" +
+			"the newest papers first. A first run also finds older papers; use\n" +
+			"--year-from to skip them.\n" +
+			"`papio search --json` shows the author and venue IDs of each result.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.MaximumNArgs(1)(cmd, args); err != nil {
 				return err
@@ -73,12 +84,13 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 			case watch.KindDiscovery:
 				if (len(args) == 0 || strings.TrimSpace(args[0]) == "") &&
 					strings.TrimSpace(cites) == "" &&
-					strings.TrimSpace(citedBy) == "" {
+					strings.TrimSpace(citedBy) == "" && !follow.hasTarget() {
 					return usagef("query is required unless a citation snowball DOI is supplied")
 				}
 				if len(args) == 1 && strings.TrimSpace(args[0]) != "" &&
-					(strings.TrimSpace(cites) != "" || strings.TrimSpace(citedBy) != "") {
-					return usagef("a query cannot be combined with --cites or --cited-by")
+					(strings.TrimSpace(cites) != "" || strings.TrimSpace(citedBy) != "") &&
+					!follow.hasTarget() && strings.TrimSpace(source) != discovery.SourceOpenAlex {
+					return usagef("a query cannot be combined with --cites or --cited-by unless --source openalex pins the watch")
 				}
 			default:
 				return usagef("unknown watch kind %q", kind)
@@ -102,12 +114,13 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 				},
 				CadenceHours: cadenceHours, PerRunCap: perRunCap, OnChange: onChange,
 			}
+			follow.apply(&input.Filters)
 			tags, err := parseTagFlag(tagValues)
 			if err != nil {
 				return err
 			}
 			if len(tags) != 0 {
-				var created watch.TaggedWatch
+				var created watch.Watch
 				if err := opt.call(cmd.Context(), "watch.add_v2", watch.TaggedCreateInput{CreateInput: input, Tags: tags}, &created); err != nil {
 					if isUnknownMethod(err) {
 						return daemonUpgradeRequired("watch.add_v2 (--tag)")
@@ -117,7 +130,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 				return opt.printResult(created, "Added watch %d: %s", created.ID, created.Label)
 			}
 			var created watch.Watch
-			if err := opt.call(cmd.Context(), "watch.add", input, &created); err != nil {
+			if err := addWatchCall(cmd.Context(), opt, input, &created); err != nil {
 				return sourceRequiresCurrentDaemon(source, err)
 			}
 			return opt.printResult(created, "Added watch %d: %s", created.ID, created.Label)
@@ -138,7 +151,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 	flags.StringVar(&source, "source", "", "search only this discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured)")
 	flags.StringVar(&cites, "cites", "", "DOI to find papers citing it (forward citations; OpenAlex cites: filter); replaces the query and excludes --cited-by")
 	flags.StringVar(&citedBy, "cited-by", "", "DOI to find papers it cites (backward references; OpenAlex cited_by: filter); replaces the query and excludes --cites")
-	command.MarkFlagsMutuallyExclusive("cites", "cited-by")
+	follow.register(command)
 	return command
 }
 
@@ -189,7 +202,7 @@ func newWatchEditCommand(opt *options) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				var updated watch.TaggedWatch
+				var updated watch.Watch
 				if err := opt.call(cmd.Context(), "watch.edit_v2", watch.TaggedEditInput{EditInput: input, Tags: &tags}, &updated); err != nil {
 					if isUnknownMethod(err) {
 						return daemonUpgradeRequired("watch.edit_v2 (--tag)")
@@ -199,7 +212,7 @@ func newWatchEditCommand(opt *options) *cobra.Command {
 				return opt.printResult(updated, "Updated watch %d: %s", updated.ID, updated.Label)
 			}
 			var updated watch.Watch
-			if err := opt.call(cmd.Context(), "watch.edit_v1", input, &updated); err != nil {
+			if err := opt.callOrOlder(cmd.Context(), "watch.edit_v2", "watch.edit_v1", input, &updated); err != nil {
 				return err
 			}
 			return opt.printResult(updated, "Updated watch %d: %s", updated.ID, updated.Label)
@@ -222,7 +235,7 @@ func newWatchListCommand(opt *options) *cobra.Command {
 	return &cobra.Command{
 		Use: "list", Short: "List scheduled discovery watches", Args: cobra.NoArgs, Annotations: map[string]string{"mcp:read-only": "true"},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var watches []watch.TaggedWatch
+			var watches []watch.Watch
 			if err := opt.call(cmd.Context(), "watch.list_v2", struct{}{}, &watches); err != nil {
 				if !isUnknownMethod(err) {
 					return err
@@ -474,7 +487,7 @@ func newWatchResumeCommand(opt *options) *cobra.Command {
 				return err
 			}
 			var result watch.Watch
-			if err := opt.call(cmd.Context(), "watch.resume", watch.IDInput{ID: id}, &result); err != nil {
+			if err := opt.callOrOlder(cmd.Context(), "watch.resume_v2", "watch.resume", watch.IDInput{ID: id}, &result); err != nil {
 				return watchResumeError(id, err)
 			}
 			return opt.printResult(result, "Resumed watch %d (%s); it runs again every %dh", result.ID, result.Label, result.CadenceHours)
@@ -560,9 +573,7 @@ func watchFilterSummary(filters watch.Filters) string {
 	if filters.RelatedTo != "" {
 		parts = append(parts, "related to "+filters.RelatedTo)
 	}
-	if filters.Source != "" {
-		parts = append(parts, "source "+filters.Source)
-	}
+	parts = append(parts, watchFollowSummary(filters)...)
 	return strings.Join(parts, ", ")
 }
 

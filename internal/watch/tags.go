@@ -7,18 +7,6 @@ import (
 	"papio/internal/protocol"
 )
 
-// TaggedWatch is a watch with the Zotero tags it puts on the papers it queues.
-// Watch itself keeps them off the wire: older clients decode the watch.add,
-// watch.edit_v1 and watch.list results strictly, so only the methods that came
-// with the tags carry them.
-type TaggedWatch struct {
-	Watch
-	Tags []string `json:"tags,omitempty"`
-}
-
-// Tagged returns the wire shape that names the watch's tags.
-func (w Watch) Tagged() TaggedWatch { return TaggedWatch{Watch: w, Tags: w.Tags} }
-
 // TaggedCreateInput is CreateInput plus the watch's tags.
 type TaggedCreateInput struct {
 	CreateInput

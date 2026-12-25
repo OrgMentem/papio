@@ -66,7 +66,8 @@ type Page struct {
 // continuation token. An empty token requests the first page. The page size
 // is params.Limit, clamped to MaxLimit like Search. Each call makes exactly
 // one bounded search request through the backend's budget-gated HTTP client
-// (OpenAlex adds one seed lookup per citation DOI on the first page only;
+// (OpenAlex adds one seed lookup per citation DOI and a request per extra CitesWorks
+// batch;
 // PubMed adds one summary request for the page's records), so
 // a budget refusal surfaces as an error rather than as an empty page.
 //
@@ -94,7 +95,9 @@ const (
 	// shape must change the prefix so an older persisted token fails closed.
 	pageTokenPrefix = "dp1."
 	// maxPageTokenBytes bounds the persisted token and what decoding accepts.
-	maxPageTokenBytes = 2048
+	// At most ten citation batches. Each cursor may expand sixfold in JSON
+	// before base64 encoding. Other backends still carry a single position.
+	maxPageTokenBytes = 2048 + 8*maxOpenAlexCursorBytes*(MaxCitesWorks/openAlexSeedChunk)
 )
 
 // pageToken is the decoded continuation. Offset-paged backends (arXiv,
@@ -106,6 +109,12 @@ type pageToken struct {
 	Offset      int               `json:"o,omitempty"`
 	Cursor      string            `json:"c,omitempty"`
 	Seeds       map[string]string `json:"s,omitempty"`
+	Pending     []citingPosition  `json:"p,omitempty"`
+}
+
+type citingPosition struct {
+	Chunk  int    `json:"i"`
+	Cursor string `json:"c"`
 }
 
 func encodePageToken(token pageToken) string {
@@ -152,7 +161,7 @@ func decodePageToken(raw, backend string, params SearchParams) (pageToken, error
 // fixed result window, or zero when it has none; a token at or past the window
 // was never issued, because that page reports PageTruncated instead.
 func (token pageToken) requireOffset(window int) error {
-	if token.Cursor != "" || token.Seeds != nil {
+	if token.Cursor != "" || token.Seeds != nil || token.Pending != nil {
 		return fmt.Errorf("%w: %s tokens carry only an offset", ErrInvalidPageToken, token.Backend)
 	}
 	if token.Offset <= 0 || (window > 0 && token.Offset >= window) {
@@ -178,6 +187,11 @@ func searchFingerprint(params SearchParams) string {
 		Cites     string `json:"c"`
 		CitedBy   string `json:"cb"`
 		RelatedTo string `json:"r"`
+		// Omitted when empty, so a token issued before these existed keeps
+		// its fingerprint.
+		AuthorID   string   `json:"a,omitempty"`
+		SourceISSN string   `json:"v,omitempty"`
+		CitesWorks []string `json:"cw,omitempty"`
 	}{
 		Query:     strings.Join(strings.Fields(params.Query), " "),
 		YearFrom:  params.YearFrom,
@@ -186,6 +200,7 @@ func searchFingerprint(params SearchParams) string {
 		Cites:     fingerprintDOI(params.Cites),
 		CitedBy:   fingerprintDOI(params.CitedBy),
 		RelatedTo: fingerprintDOI(params.RelatedTo),
+		AuthorID:  strings.TrimSpace(params.AuthorID), SourceISSN: strings.TrimSpace(params.SourceISSN), CitesWorks: params.CitesWorks,
 	}
 	data, _ := json.Marshal(key)
 	sum := sha256.Sum256(data)

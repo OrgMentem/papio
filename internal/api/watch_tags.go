@@ -24,7 +24,7 @@ func addWatchV2(ctx context.Context, raw json.RawMessage, system *bootstrap.Syst
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	return marshal(created.Tagged())
+	return marshal(created)
 }
 
 func editWatchV2(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
@@ -36,7 +36,7 @@ func editWatchV2(ctx context.Context, raw json.RawMessage, system *bootstrap.Sys
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	return marshal(updated.Tagged())
+	return marshal(updated)
 }
 
 func listWatchesV2(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
@@ -44,9 +44,5 @@ func listWatchesV2(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	tagged := make([]watch.TaggedWatch, len(watches))
-	for i, item := range watches {
-		tagged[i] = item.Tagged()
-	}
-	return marshal(tagged)
+	return marshal(watches)
 }

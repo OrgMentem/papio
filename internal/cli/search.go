@@ -52,12 +52,12 @@ func newSearchCommand(opt *options) *cobra.Command {
 			var truncated bool
 			if newOnly {
 				scan = &discovery.UnownedResult{}
-				if err := opt.call(cmd.Context(), "discovery.search_unowned_v1", discovery.UnownedRequest{Search: params, Continuation: continuation}, scan); err != nil {
+				if err := opt.callOrOlder(cmd.Context(), "discovery.search_unowned_v2", "discovery.search_unowned_v1", discovery.UnownedRequest{Search: params, Continuation: continuation}, scan); err != nil {
 					return err
 				}
 				works, truncated = scan.Works, scan.Truncated
 			} else {
-				if err := opt.call(cmd.Context(), "discovery.search", params, &works); err != nil {
+				if err := opt.callOrOlder(cmd.Context(), "discovery.search_v2", "discovery.search", params, &works); err != nil {
 					return sourceRequiresCurrentDaemon(source, err)
 				}
 				_, truncated = agentjson.Capped(works, effective)

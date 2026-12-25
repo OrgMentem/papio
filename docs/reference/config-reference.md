@@ -476,7 +476,8 @@ who do not run Zotero. Repeat the table for each source (maximum 8 — every one
 read on every search, batch, and discovery watch pass). Generic
 `library.sources` are ignored while `zotio.executable` is configured; otherwise
 they are the ownership authority for discovery watches: acquire watches, alert
-watches, and `papio acquire --from-digest`.
+watches, and `papio acquire --from-digest`. A watch created with
+`--cites-library` reads the source it names in both cases, whatever its `claim`.
 
 | Key | Type | Default | Effect and constraints |
 | --- | --- | --- | --- |
@@ -807,7 +808,7 @@ to the authenticated ceiling on a credential that can vanish mid-hour would leav
 ## Watch configuration
 
 There is no `[watch]` section or watch-specific key in *papio*'s TOML config.
-Watch query, year filters, OA filter, collection, cadence, per-run cap, and the
+Watch query, follow target, pinned source, tags, year filters, OA filter, collection, cadence, per-run cap, and the
 `--on-change` option of a Zotero backfill watch are
 stored with each watch created by `papio watch add` or the corresponding MCP
 tool. `--on-change` needs no config key: its timing is fixed, and it uses the

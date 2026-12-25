@@ -176,6 +176,9 @@ func (p *PubMed) searchTerm(params SearchParams) (string, error) {
 	if params.HasCitationSnowball() {
 		return "", fmt.Errorf("pubmed: citation snowball is not supported: %w", ErrUnsupportedParams)
 	}
+	if params.HasFollowTarget() {
+		return "", fmt.Errorf("pubmed: follow targets are not supported: %w", ErrUnsupportedParams)
+	}
 	query := strings.TrimSpace(params.Query)
 	if query == "" {
 		return "", errors.New("pubmed: query is required")

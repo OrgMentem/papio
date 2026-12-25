@@ -21,7 +21,7 @@ func TestWatchListShowsWhatStartedAnOnChangeWatch(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		root := NewInProcessRoot(&stdout, &stderr, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
 			switch method {
-			case "watch.list":
+			case "watch.list_v2":
 				*result.(*[]watch.Watch) = []watch.Watch{
 					{ID: 1, Label: "backfill", Kind: watch.KindBackfill, CadenceHours: 24, Enabled: true},
 					{ID: 2, Label: "plain", Kind: watch.KindBackfill, CadenceHours: 24, Enabled: true},

@@ -15,7 +15,7 @@ import (
 // the older results with unknown fields refused.
 func TestWatchTagsTravelOnlyOnV2Methods(t *testing.T) {
 	router := Router(testSystem(t))
-	var created watch.TaggedWatch
+	var created watch.Watch
 	if rpcErr := callMethod(t, router, "watch.add_v2", map[string]any{
 		"query": "tags", "cadence_hours": 24, "per_run_cap": 5, "tags": []string{"papio"},
 	}, &created); rpcErr != nil {
@@ -38,11 +38,11 @@ func TestWatchTagsTravelOnlyOnV2Methods(t *testing.T) {
 		}
 	}
 
-	var updated watch.TaggedWatch
+	var updated watch.Watch
 	if rpcErr := callMethod(t, router, "watch.edit_v2", map[string]any{"id": created.ID, "tags": []string{"a", "b"}}, &updated); rpcErr != nil {
 		t.Fatalf("watch.edit_v2 = %#v", rpcErr)
 	}
-	var listed []watch.TaggedWatch
+	var listed []watch.Watch
 	if rpcErr := callMethod(t, router, "watch.list_v2", struct{}{}, &listed); rpcErr != nil {
 		t.Fatalf("watch.list_v2 = %#v", rpcErr)
 	}

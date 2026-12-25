@@ -185,6 +185,9 @@ func (a *Arxiv) searchQuery(params SearchParams) (string, error) {
 	if params.HasCitationSnowball() {
 		return "", fmt.Errorf("arxiv discovery: citation snowball is not supported: %w", ErrUnsupportedParams)
 	}
+	if params.HasFollowTarget() {
+		return "", fmt.Errorf("arxiv discovery: following an author, a venue or a collection is not supported: %w", ErrUnsupportedParams)
+	}
 	query := strings.TrimSpace(params.Query)
 	if query == "" {
 		return "", errors.New("arxiv discovery: query is required")

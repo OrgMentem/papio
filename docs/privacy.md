@@ -62,6 +62,8 @@ column lists anything else sent.
 it. Unpaywall and OpenAlex require an email address. Crossref metadata, Retraction Watch, DOI lookup, and PubMed search use it
 when configured. The open_books repositories receive it in the `User-Agent` (IRIS on by default; OAPEN when `open_books.oapen` is on). Leaving it empty prevents Unpaywall and OpenAlex lookups.
 
+**Follow watches.** A watch that follows an author or a venue sends that ORCID iD, ISSN or OpenAlex ID to OpenAlex. A watch created with `--cites-library` or `--cites-collection` sends the DOIs of the papers in that collection (at most 500) to OpenAlex to find their OpenAlex IDs. The daemon reuses successful lookups until it restarts or clears its cache. No other watch sends your library's DOIs.
+
 **Retraction checks.** Retraction checks download the Retraction Watch dataset and match the DOIs of papers *papio* acquired (or, with `retraction.scope = "library"`, your wider library) locally on your machine; the request carries no library DOIs, only your configured `email` as a `mailto` parameter when one is set. Disable them with
 `[sources.retraction_watch] enabled = false`. With `zotio.retraction_tags = true`, a verified retraction is also written into your own Zotero library as the `papio:retracted` tag; that step looks up each retracted DOI through your local zotio and sends nothing to a third party.
 

@@ -98,6 +98,8 @@ type discoveredWorkEnvelope struct {
 	OwnedItemKey json.RawMessage `json:"owned_item_key"`
 	Source       json.RawMessage `json:"source"`
 	ISSN         json.RawMessage `json:"issn"`
+	AuthorIDs    json.RawMessage `json:"author_ids"`
+	Venue        json.RawMessage `json:"venue"`
 	MatchScore   json.RawMessage `json:"match_score"`
 	MatchKind    json.RawMessage `json:"match_kind"`
 }

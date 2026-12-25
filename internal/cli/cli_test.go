@@ -146,8 +146,8 @@ func TestSearchCommandAllowsSnowballWithoutQuery(t *testing.T) {
 func TestSearchCommandRendersConfidentMatchMarker(t *testing.T) {
 	var out, errOut bytes.Buffer
 	root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
-		if method != "discovery.search" {
-			t.Fatalf("method = %q, want discovery.search", method)
+		if method != "discovery.search_v2" {
+			t.Fatalf("method = %q, want discovery.search_v2", method)
 		}
 		*result.(*[]discovery.DiscoveredWork) = []discovery.DiscoveredWork{{
 			Work:       work.Work{Year: 2024, Authors: []string{"Ada Lovelace"}, Title: "Attention Is All You Need"},
@@ -289,8 +289,8 @@ func TestSearchCommandStripsTerminalControlBytes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var out, errOut bytes.Buffer
 			root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
-				if method != "discovery.search" {
-					t.Fatalf("method = %q, want discovery.search", method)
+				if method != "discovery.search_v2" {
+					t.Fatalf("method = %q, want discovery.search_v2", method)
 				}
 				*result.(*[]discovery.DiscoveredWork) = []discovery.DiscoveredWork{{Work: tc.work}}
 				return nil

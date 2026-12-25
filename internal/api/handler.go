@@ -315,10 +315,16 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return acquireReport(ctx, raw, system)
 		},
 		"discovery.search": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return searchDiscovery(ctx, raw, system)
+			return searchDiscovery(ctx, raw, system, false)
+		},
+		"discovery.search_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return searchDiscovery(ctx, raw, system, true)
 		},
 		"discovery.search_unowned_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return searchUnowned(ctx, raw, system)
+		},
+		"discovery.search_unowned_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return searchUnownedV2(ctx, raw, system)
 		},
 		"watch.edit_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return editWatch(ctx, raw, system)
@@ -396,7 +402,10 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return removeWatchV2(ctx, raw, system)
 		},
 		"watch.resume": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return resumeWatch(ctx, raw, system)
+			return resumeWatch(ctx, raw, system, false)
+		},
+		"watch.resume_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return resumeWatch(ctx, raw, system, true)
 		},
 		"watch.run": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return runWatch(ctx, raw, system)
@@ -1033,6 +1042,9 @@ func addWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.System
 	if err := ipc.DecodeParams(raw, &input); err != nil {
 		return badParams(err)
 	}
+	if input.Filters.UsesV2Fields() {
+		return badParams(errors.New("author, venue and collection filters need watch.add_v2"))
+	}
 	created, rpcErr := createWatch(ctx, input, system)
 	if rpcErr != nil {
 		return nil, rpcErr
@@ -1054,7 +1066,13 @@ func createWatch(ctx context.Context, input watch.CreateInput, system *bootstrap
 			return nil, &ipc.RPCError{Code: "invalid_argument", Message: fmt.Sprintf("discovery source %q is not configured; add it to discovery.sources and restart the daemon", source)}
 		}
 	}
-	created, err := system.Watches.Create(ctx, input)
+	var created *watch.Watch
+	var err error
+	if input.Filters.UsesV2Fields() {
+		created, err = system.WatchRunner.Add(ctx, input)
+	} else {
+		created, err = system.Watches.Create(ctx, input)
+	}
 	if err != nil {
 		_, rpcErr := watchInputFailure(err)
 		return nil, rpcErr
@@ -1066,6 +1084,9 @@ func listWatches(ctx context.Context, raw json.RawMessage, system *bootstrap.Sys
 	watches, rpcErr := loadWatches(ctx, raw, system)
 	if rpcErr != nil {
 		return nil, rpcErr
+	}
+	for i := range watches {
+		watches[i] = watches[i].V1()
 	}
 	return marshal(watches)
 }
@@ -1217,7 +1238,7 @@ const (
 // resumeWatch re-enables a watch that repeated failures disabled. It is its
 // own method rather than a flag on watch.run so existing IPC shapes stay
 // strict. It refuses unless a forced run has succeeded since the disable.
-func resumeWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+func resumeWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.System, v2 bool) ([]byte, *ipc.RPCError) {
 	var params watch.IDInput
 	if err := ipc.DecodeParams(raw, &params); err != nil || params.ID <= 0 {
 		if err == nil {
@@ -1236,6 +1257,9 @@ func resumeWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.Sys
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: err.Error(), Detail: &ipc.ErrorDetail{ErrorClass: WatchResumeRecoveryNeededClass}}
 	case err != nil:
 		return failure(err)
+	}
+	if !v2 {
+		return marshal(resumed.V1())
 	}
 	return marshal(resumed)
 }
@@ -2268,7 +2292,7 @@ func browserResolveEffectPermit(ctx context.Context, raw json.RawMessage, system
 }
 
 // searchDiscovery maps strict RPC input to the bounded OpenAlex client.
-func searchDiscovery(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+func searchDiscovery(ctx context.Context, raw json.RawMessage, system *bootstrap.System, v2 bool) ([]byte, *ipc.RPCError) {
 	var params discovery.SearchParams
 	if err := ipc.DecodeParams(raw, &params); err != nil {
 		return badParams(err)
@@ -2320,6 +2344,9 @@ func searchDiscovery(ctx context.Context, raw json.RawMessage, system *bootstrap
 		if warning := discovery.ClassifyOwnership(ctx, works, lookup); warning != "" {
 			log.Printf("warning: %s", warning)
 		}
+	}
+	if !v2 {
+		works = discovery.WithoutFollowIDs(works)
 	}
 	return marshal(works)
 }

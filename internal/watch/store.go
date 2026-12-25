@@ -18,6 +18,7 @@ import (
 
 	"papio/internal/batch"
 	"papio/internal/config"
+	"papio/internal/discovery"
 	"papio/internal/ownership"
 	"papio/internal/protocol"
 	"papio/internal/store"
@@ -58,30 +59,38 @@ type Filters struct {
 	Cites     string `json:"cites,omitempty"`
 	CitedBy   string `json:"cited_by,omitempty"`
 	RelatedTo string `json:"related_to,omitempty"`
-	// Source pins the watch to one discovery backend. Empty searches every
-	// backend in discovery.sources.
+
+	// The fields below travel only on the _v2 watch methods; see Watch.V1.
+
+	// AuthorID is an ORCID iD or an OpenAlex author ID.
+	AuthorID string `json:"author_id,omitempty"`
+	// SourceISSN is an ISSN or an OpenAlex source ID.
+	SourceISSN string `json:"source_issn,omitempty"`
+	// CitesLibrary names a [[library.sources]] entry, and CitesCollection a
+	// Zotero collection key, whose papers' new citations the watch follows.
+	CitesLibrary    string `json:"cites_library,omitempty"`
+	CitesCollection string `json:"cites_collection,omitempty"`
+	// Source pins one discovery backend. Empty searches every configured one.
 	Source string `json:"source,omitempty"`
 }
 
 // Watch is one durable scheduled discovery search or library backfill.
 type Watch struct {
-	ID                  int64   `json:"id"`
-	Label               string  `json:"label"`
-	Kind                string  `json:"kind"`
-	Mode                string  `json:"mode"`
-	Query               string  `json:"query"`
-	Filters             Filters `json:"filters"`
-	Collection          string  `json:"collection,omitempty"`
-	CadenceHours        int     `json:"cadence_hours"`
-	PerRunCap           int     `json:"per_run_cap"`
-	Enabled             bool    `json:"enabled"`
-	LastRunAt           string  `json:"last_run_at,omitempty"`
-	CreatedAt           string  `json:"created_at"`
-	ConsecutiveFailures int     `json:"consecutive_failures"`
-	LastError           string  `json:"last_error,omitempty"`
-	// Tags are the Zotero tags of the papers this watch queues; TaggedWatch is
-	// the wire shape that carries them.
-	Tags []string `json:"-"`
+	ID                  int64    `json:"id"`
+	Label               string   `json:"label"`
+	Kind                string   `json:"kind"`
+	Mode                string   `json:"mode"`
+	Query               string   `json:"query"`
+	Filters             Filters  `json:"filters"`
+	Collection          string   `json:"collection,omitempty"`
+	CadenceHours        int      `json:"cadence_hours"`
+	PerRunCap           int      `json:"per_run_cap"`
+	Enabled             bool     `json:"enabled"`
+	LastRunAt           string   `json:"last_run_at,omitempty"`
+	CreatedAt           string   `json:"created_at"`
+	ConsecutiveFailures int      `json:"consecutive_failures"`
+	LastError           string   `json:"last_error,omitempty"`
+	Tags                []string `json:"tags,omitempty"`
 }
 
 // CreateInput is the strict API and CLI input for a new watch.
@@ -562,6 +571,7 @@ func submissionIdentityKeys(ids *protocol.Identifiers) []string {
 		{Kind: ownership.KindArXiv, Value: ids.ArXiv},
 		{Kind: "openalex", Value: ids.OpenAlex},
 		{Kind: ownership.KindPMID, Value: ids.PMID},
+		{Kind: ownership.KindPMCID, Value: ids.PMCID},
 	} {
 		if key := submissionIdentityKey(id.Kind, id.Value); key != "" {
 			keys = append(keys, key)
@@ -1149,6 +1159,7 @@ func digestStableIdentifiersConflict(left, right DigestEntry) bool {
 	return (leftIDs.DOI != "" && rightIDs.DOI != "" && !strings.EqualFold(leftIDs.DOI, rightIDs.DOI)) ||
 		(leftIDs.ArXiv != "" && rightIDs.ArXiv != "" && !strings.EqualFold(leftIDs.ArXiv, rightIDs.ArXiv)) ||
 		(leftIDs.OpenAlex != "" && rightIDs.OpenAlex != "" && !strings.EqualFold(leftIDs.OpenAlex, rightIDs.OpenAlex)) ||
+		(leftIDs.PMCID != "" && rightIDs.PMCID != "" && !strings.EqualFold(leftIDs.PMCID, rightIDs.PMCID)) ||
 		(leftIDs.PMID != "" && rightIDs.PMID != "" && leftIDs.PMID != rightIDs.PMID)
 }
 
@@ -1185,7 +1196,6 @@ func digestIdentityAliases(entry DigestEntry) map[string]struct{} {
 		aliases[alias] = struct{}{}
 	}
 	if entry.Identifiers != nil {
-		add("pmcid", entry.Identifiers.PMCID)
 		add("isbn", entry.Identifiers.ISBN)
 	}
 	return aliases
@@ -1244,6 +1254,9 @@ func digestAlertReceiptMatchesEntry(entryAliases map[string]struct{}, receipt st
 				}
 			}
 		}
+	}
+	if _, ok := entryAliases["pmcid:"+strings.TrimPrefix(lower, "pmcid:")]; ok {
+		return true
 	}
 	if _, ok := entryAliases["pmid:"+strings.TrimPrefix(lower, "pmid:")]; ok {
 		return true
@@ -1307,6 +1320,9 @@ func digestAlertReceiptSuppressesEntry(entryAliases, entryStable map[string]stru
 				}
 			}
 		}
+	}
+	if _, ok := entryAliases["pmcid:"+strings.TrimPrefix(lower, "pmcid:")]; ok {
+		return true
 	}
 	if _, ok := entryAliases["pmid:"+strings.TrimPrefix(lower, "pmid:")]; ok {
 		return true
@@ -1463,6 +1479,7 @@ func digestStableIdentityAliases(entry DigestEntry) map[string]struct{} {
 	add("arxiv", identifiers.ArXiv)
 	add("openalex", identifiers.OpenAlex)
 	add("pmid", identifiers.PMID)
+	add("pmcid", identifiers.PMCID)
 	return aliases
 }
 
@@ -1481,6 +1498,9 @@ func digestEntryIdentifiers(entry DigestEntry) protocol.Identifiers {
 	}
 	if identifiers.OpenAlex == "" && strings.HasPrefix(lowerWorkKey, "openalex:") {
 		identifiers.OpenAlex = workKey[len("openalex:"):]
+	}
+	if identifiers.PMCID == "" && strings.HasPrefix(lowerWorkKey, "pmcid:") {
+		identifiers.PMCID = workKey[len("pmcid:"):]
 	}
 	if identifiers.PMID == "" && strings.HasPrefix(lowerWorkKey, "pmid:") {
 		identifiers.PMID = workKey[len("pmid:"):]
@@ -1509,6 +1529,9 @@ func canonicalDigestWorkKey(entry DigestEntry, identifiersJSON string) (string, 
 	}
 	if pmid := strings.TrimSpace(identifiers.PMID); pmid != "" {
 		return "pmid:" + pmid, nil
+	}
+	if pmcid := strings.TrimSpace(identifiers.PMCID); pmcid != "" {
+		return "pmcid:" + pmcid, nil
 	}
 	if titleKey := normalizeDigestTitle(entry.TitleKey); titleKey != "" {
 		return titleKey, nil
@@ -2098,7 +2121,7 @@ func scanWatch(scanner watchScanner) (*Watch, error) {
 
 func (filters Filters) citationSnowballCount() int {
 	count := 0
-	for _, doi := range []string{filters.Cites, filters.CitedBy, filters.RelatedTo} {
+	for _, doi := range []string{filters.Cites, filters.CitedBy, filters.RelatedTo, filters.CitesLibrary, filters.CitesCollection} {
 		if strings.TrimSpace(doi) != "" {
 			count++
 		}
@@ -2191,14 +2214,19 @@ func normalizeCreateInput(input CreateInput) (CreateInput, error) {
 	if input.OnChange && input.Kind != KindBackfill {
 		return CreateInput{}, invalidInput("--on-change requires --kind backfill")
 	}
+	if err := normalizeFollowFilters(&input.Filters); err != nil {
+		return CreateInput{}, err
+	}
 	switch input.Kind {
 	case KindDiscovery:
 		snowballCount := input.Filters.citationSnowballCount()
-		if input.Query == "" && snowballCount == 0 {
+		if input.Query == "" && snowballCount == 0 && !input.Filters.hasFollowTarget() {
 			return CreateInput{}, invalidInput("watch query is required unless a citation snowball DOI is supplied")
 		}
-		// A watch searches every configured source unless it is pinned to one,
-		// and discovery.sources can change later, so every watch keeps to the
+		if snowballCount > 1 && input.Filters.citesSet() {
+			return CreateInput{}, invalidInput("watch supports exactly one citation target: one DOI, one library source or one Zotero collection")
+		}
+		// Unless they pin one, watches search every discovery source, so they must use the
 		// common Semantic Scholar/OpenAlex snowball subset to avoid failing every
 		// scheduled tick when Semantic Scholar is configured.
 		if snowballCount > 1 {
@@ -2207,7 +2235,7 @@ func normalizeCreateInput(input CreateInput) (CreateInput, error) {
 		if input.Filters.RelatedTo != "" {
 			return CreateInput{}, invalidInput("watch related_to is unsupported because configured discovery sources may include Semantic Scholar")
 		}
-		if input.Query != "" && snowballCount != 0 {
+		if input.Query != "" && snowballCount != 0 && input.Filters.Source != discovery.SourceOpenAlex {
 			return CreateInput{}, invalidInput("watch query cannot be combined with a citation snowball because configured discovery sources may include Semantic Scholar")
 		}
 		if snowballCount != 0 && (input.Filters.Source == config.SourceArXiv || input.Filters.Source == config.SourcePubMed) {
@@ -2217,14 +2245,14 @@ func normalizeCreateInput(input CreateInput) (CreateInput, error) {
 			if input.Query != "" {
 				input.Label = input.Query
 			} else {
-				input.Label = watchSnowballLabel(input.Filters)
+				input.Label = watchTargetLabel(input.Filters)
 			}
 		}
 		if input.Collection == "" {
 			if input.Query != "" {
 				input.Collection = input.Query
 			} else {
-				input.Collection = watchSnowballLabel(input.Filters)
+				input.Collection = watchTargetLabel(input.Filters)
 			}
 		}
 	case KindBackfill:

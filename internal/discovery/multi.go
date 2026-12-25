@@ -215,7 +215,9 @@ func (m *Multi) SearchPages(ctx context.Context, params SearchParams, tokens map
 		return result, errors.Join(hard...)
 	}
 	result.Works = mergeWorks(answered)
-	rank(result.Works, params.Query)
+	if !params.HasFollowTarget() {
+		rank(result.Works, params.Query)
+	}
 	return result, nil
 }
 
@@ -302,7 +304,9 @@ func withSource(works []DiscoveredWork, name string) []DiscoveredWork {
 // cannot promote anything.
 func finalize(results [][]DiscoveredWork, params SearchParams) []DiscoveredWork {
 	merged := mergeWorks(results)
-	rank(merged, params.Query)
+	if !params.HasFollowTarget() {
+		rank(merged, params.Query)
+	}
 	if params.Limit > 0 && len(merged) > params.Limit {
 		return merged[:params.Limit]
 	}
@@ -368,6 +372,7 @@ func fillIdentifiers(kept *DiscoveredWork, other DiscoveredWork) {
 	}{
 		{&kept.Work.DOI, other.Work.DOI},
 		{&kept.Work.PMID, other.Work.PMID},
+		{&kept.Work.PMCID, other.Work.PMCID},
 		{&kept.Work.ArXiv, other.Work.ArXiv},
 		{&kept.OpenAlexID, other.OpenAlexID},
 	} {

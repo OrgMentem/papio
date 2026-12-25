@@ -241,6 +241,9 @@ func (s *SemanticScholar) fetchJSON(ctx context.Context, endpoint *url.URL, into
 }
 
 func semanticScholarSnowball(params SearchParams) (string, string, error) {
+	if params.HasFollowTarget() {
+		return "", "", fmt.Errorf("semanticscholar: following an author, a venue or a collection is not supported: %w", ErrUnsupportedParams)
+	}
 	seeds := []struct {
 		kind string
 		doi  string

@@ -36,7 +36,7 @@ func editWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.Syste
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	return marshal(updated)
+	return marshal(updated.V1())
 }
 
 func updateWatch(ctx context.Context, input watch.EditInput, system *bootstrap.System) (*watch.Watch, *ipc.RPCError) {

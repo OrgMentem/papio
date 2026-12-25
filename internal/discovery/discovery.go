@@ -41,7 +41,7 @@ const (
 // ErrWorkNotFound means the source answered the DOI lookup with no record.
 var ErrWorkNotFound = errors.New("discovery: DOI was not found")
 
-const slimFields = "id,doi,title,display_name,publication_year,authorships,primary_location,open_access,cited_by_count"
+const slimFields = "id,doi,title,display_name,publication_year,publication_date,authorships,primary_location,open_access,cited_by_count"
 
 // HTTPClient is the injected HTTP dependency used to call OpenAlex.
 type HTTPClient interface {
@@ -81,6 +81,13 @@ type SearchParams struct {
 	RelatedTo string `json:"related_to,omitempty"`
 	Source    string `json:"source,omitempty"`
 	Slim      bool   `json:"-"`
+	// AuthorID (ORCID iD or OpenAlex author ID), SourceISSN (ISSN or OpenAlex
+	// source ID) and CitesWorks (OpenAlex work IDs, any of which a hit cites)
+	// follow a target. They are internal-only, like Slim: the params of
+	// discovery.search are strict, so an older daemon would refuse them.
+	AuthorID   string   `json:"-"`
+	SourceISSN string   `json:"-"`
+	CitesWorks []string `json:"-"`
 }
 
 // HasCitationSnowball reports whether the parameters select a citation-based
@@ -98,15 +105,16 @@ func (params SearchParams) HasCitationSnowball() bool {
 // MatchUnscored when no title judgement applied, so the shape never varies by
 // invocation.
 type DiscoveredWork struct {
-	Work         work.Work `json:"work"`
-	OpenAlexID   string    `json:"openalex_id"`
-	IsOA         bool      `json:"is_oa"`
-	OAURL        string    `json:"oa_url"`
-	CitedBy      int       `json:"cited_by"`
-	Abstract     string    `json:"abstract"`
-	Owned        bool      `json:"owned"`
-	OwnedItemKey string    `json:"owned_item_key,omitempty"`
-	Source       string    `json:"source,omitempty"`
+	publicationDate string    // Full OpenAlex date for ordering citation batches; not a wire field.
+	Work            work.Work `json:"work"`
+	OpenAlexID      string    `json:"openalex_id"`
+	IsOA            bool      `json:"is_oa"`
+	OAURL           string    `json:"oa_url"`
+	CitedBy         int       `json:"cited_by"`
+	Abstract        string    `json:"abstract"`
+	Owned           bool      `json:"owned"`
+	OwnedItemKey    string    `json:"owned_item_key,omitempty"`
+	Source          string    `json:"source,omitempty"`
 	// ISSN is the journal's ISSN when the backend reports one (PubMed). It
 	// describes the container, not the work, so it is not an identifier. It is
 	// omitted when empty because IPC results decode strictly.
@@ -116,6 +124,11 @@ type DiscoveredWork struct {
 	// MatchKind explains the score: see the Match* constants. Confident
 	// reports which kinds mean the work is very likely the one asked for.
 	MatchKind string `json:"match_kind"`
+	// AuthorIDs and Venue carry the identifiers that seed an author or venue
+	// watch. Only OpenAlex supplies them, and only the _v2 search methods
+	// return them (WithoutFollowIDs).
+	AuthorIDs []AuthorRef `json:"author_ids,omitempty"`
+	Venue     *VenueRef   `json:"venue,omitempty"`
 }
 
 // Client searches OpenAlex works.
@@ -128,9 +141,17 @@ type Client struct {
 	maxBody int64
 }
 
+// SourceOpenAlex and its siblings are the backend names a search or a watch
+// can pin.
+const (
+	SourceOpenAlex        = "openalex"
+	SourceSemanticScholar = "semanticscholar"
+	SourceArxiv           = "arxiv"
+)
+
 // Name identifies the OpenAlex backend.
 func (c *Client) Name() string {
-	return "openalex"
+	return SourceOpenAlex
 }
 
 // NewWithOptions constructs a client with a bounded ten-second default HTTP
@@ -165,6 +186,10 @@ func (c *Client) Search(ctx context.Context, params SearchParams) ([]DiscoveredW
 	query, err := c.searchQuery(params)
 	if err != nil {
 		return nil, err
+	}
+	if len(params.CitesWorks) > 0 {
+		page, err := c.citingPage(ctx, params, query, "")
+		return page.Works, err
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -201,6 +226,9 @@ func (c *Client) SearchPage(ctx context.Context, params SearchParams, token stri
 	if err != nil {
 		return Page{}, err
 	}
+	if len(params.CitesWorks) > 0 {
+		return c.citingPage(ctx, params, query, token)
+	}
 	cursor := "*"
 	var seeds map[string]string
 	if token != "" {
@@ -220,35 +248,48 @@ func (c *Client) SearchPage(ctx context.Context, params SearchParams, token stri
 			return Page{}, err
 		}
 	}
-	endpoint, err := c.searchURL(params, query, seedFilters(seeds))
+	works, next, err := c.fetchCursorPage(requestCtx, params, query, seedFilters(seeds), cursor)
 	if err != nil {
 		return Page{}, err
 	}
-	values := endpoint.Query()
-	values.Set("cursor", cursor)
-	endpoint.RawQuery = values.Encode()
-	payload, err := c.fetchWorks(requestCtx, endpoint)
-	if err != nil {
-		return Page{}, err
-	}
-	page := Page{Works: payload.works(), State: PageExhausted}
-	next := strings.TrimSpace(payload.Meta.NextCursor)
-	// OpenAlex ends a cursor walk with a null next_cursor, and an empty page
-	// means nothing is left even if a cursor came back with it.
-	if next == "" || len(payload.Results) == 0 {
+	page := Page{Works: works, State: PageExhausted}
+	if next == "" {
 		return page, nil
-	}
-	if next == cursor {
-		return Page{}, errors.New("discovery: OpenAlex cursor did not advance")
-	}
-	if len(next) > maxOpenAlexCursorBytes {
-		return Page{}, fmt.Errorf("discovery: OpenAlex cursor exceeds %d bytes", maxOpenAlexCursorBytes)
 	}
 	page.State = PageMore
 	page.Next = encodePageToken(pageToken{
 		Backend: c.Name(), Fingerprint: searchFingerprint(params), Cursor: next, Seeds: seeds,
 	})
 	return page, nil
+}
+
+// fetchCursorPage requests one cursor page and returns its works with the next
+// cursor, which is empty at the end of the result set.
+func (c *Client) fetchCursorPage(ctx context.Context, params SearchParams, query string, filters []string, cursor string) ([]DiscoveredWork, string, error) {
+	endpoint, err := c.searchURL(params, query, filters)
+	if err != nil {
+		return nil, "", err
+	}
+	values := endpoint.Query()
+	values.Set("cursor", cursor)
+	endpoint.RawQuery = values.Encode()
+	payload, err := c.fetchWorksBounded(ctx, endpoint)
+	if err != nil {
+		return nil, "", err
+	}
+	next := strings.TrimSpace(payload.Meta.NextCursor)
+	// OpenAlex ends a cursor walk with a null next_cursor, and an empty page
+	// means nothing is left even if a cursor came back with it.
+	if next == "" || len(payload.Results) == 0 {
+		return payload.works(), "", nil
+	}
+	if next == cursor {
+		return nil, "", errors.New("discovery: OpenAlex cursor did not advance")
+	}
+	if len(next) > maxOpenAlexCursorBytes {
+		return nil, "", fmt.Errorf("discovery: OpenAlex cursor exceeds %d bytes", maxOpenAlexCursorBytes)
+	}
+	return payload.works(), next, nil
 }
 
 // maxOpenAlexCursorBytes bounds a cursor carried in a page token. Real cursors
@@ -258,7 +299,7 @@ const maxOpenAlexCursorBytes = 1024
 // validateOpenAlexPageToken checks a decoded token's cursor and that it carries
 // a well-formed resolved work ID for exactly the citation seeds params names.
 func validateOpenAlexPageToken(token pageToken, params SearchParams) error {
-	if token.Offset != 0 || token.Cursor == "" || token.Cursor == "*" || len(token.Cursor) > maxOpenAlexCursorBytes {
+	if token.Offset != 0 || len(token.Pending) != 0 || token.Cursor == "" || token.Cursor == "*" || len(token.Cursor) > maxOpenAlexCursorBytes {
 		return fmt.Errorf("%w: openalex token needs a continuation cursor", ErrInvalidPageToken)
 	}
 	wanted := 0
@@ -299,7 +340,7 @@ func (c *Client) searchQuery(params SearchParams) (string, error) {
 		return "", errors.New("discovery: contact email is required for the OpenAlex polite pool")
 	}
 	query := strings.TrimSpace(params.Query)
-	if query == "" && !params.HasCitationSnowball() {
+	if query == "" && !params.HasCitationSnowball() && !params.HasFollowTarget() {
 		return "", errors.New("discovery: query is required unless a citation snowball DOI is supplied")
 	}
 	return query, nil
@@ -508,6 +549,10 @@ func (c *Client) searchURL(params SearchParams, query string, citationFilters []
 	if err != nil {
 		return nil, err
 	}
+	targets, err := followFilters(params)
+	if err != nil {
+		return nil, err
+	}
 	normalized := normalizeParams(params)
 	values := base.Query()
 	if query != "" {
@@ -519,7 +564,10 @@ func (c *Client) searchURL(params SearchParams, query string, citationFilters []
 	if normalized.Slim {
 		values.Set("select", slimFields)
 	}
-	filters := make([]string, 0, 3+len(citationFilters))
+	if normalized.HasFollowTarget() {
+		values.Set("sort", followSort)
+	}
+	filters := make([]string, 0, 3+len(targets)+len(citationFilters))
 	if normalized.YearFrom > 0 {
 		filters = append(filters, fmt.Sprintf("from_publication_date:%04d-01-01", normalized.YearFrom))
 	}
@@ -529,6 +577,7 @@ func (c *Client) searchURL(params SearchParams, query string, citationFilters []
 	if normalized.OAOnly {
 		filters = append(filters, "open_access.is_oa:true")
 	}
+	filters = append(filters, targets...)
 	filters = append(filters, citationFilters...)
 	if len(filters) > 0 {
 		values.Set("filter", strings.Join(filters, ","))
@@ -576,6 +625,7 @@ type workRecord struct {
 	DOI                   string           `json:"doi"`
 	Title                 string           `json:"title"`
 	PublicationYear       int              `json:"publication_year"`
+	PublicationDate       string           `json:"publication_date"`
 	Authorships           []authorship     `json:"authorships"`
 	PrimaryLocation       *primaryLocation `json:"primary_location"`
 	OpenAccess            openAccess       `json:"open_access"`
@@ -585,7 +635,9 @@ type workRecord struct {
 
 type authorship struct {
 	Author struct {
+		ID          string `json:"id"`
 		DisplayName string `json:"display_name"`
+		ORCID       string `json:"orcid"`
 	} `json:"author"`
 }
 
@@ -594,7 +646,9 @@ type primaryLocation struct {
 }
 
 type source struct {
+	ID          string `json:"id"`
 	DisplayName string `json:"display_name"`
+	ISSNL       string `json:"issn_l"`
 }
 
 type openAccess struct {
@@ -604,14 +658,20 @@ type openAccess struct {
 
 func discoveredWork(record workRecord) DiscoveredWork {
 	authors := make([]string, 0, len(record.Authorships))
+	var authorIDs []AuthorRef
 	for _, authorship := range record.Authorships {
 		if name := strings.TrimSpace(authorship.Author.DisplayName); name != "" {
 			authors = append(authors, name)
+			if ref := authorRef(name, authorship); ref.OpenAlexID != "" || ref.ORCID != "" {
+				authorIDs = append(authorIDs, ref)
+			}
 		}
 	}
 	container := ""
+	var venue *VenueRef
 	if record.PrimaryLocation != nil && record.PrimaryLocation.Source != nil {
 		container = strings.TrimSpace(record.PrimaryLocation.Source.DisplayName)
+		venue = venueRef(container, *record.PrimaryLocation.Source)
 	}
 	doi := ""
 	if normalized, err := work.NormalizeDOI(record.DOI); err == nil {
@@ -622,12 +682,15 @@ func discoveredWork(record workRecord) DiscoveredWork {
 			DOI: doi, Title: strings.TrimSpace(record.Title), Authors: authors,
 			Year: record.PublicationYear, Container: container,
 		},
-		OpenAlexID: strings.TrimSpace(record.ID),
-		IsOA:       record.OpenAccess.IsOA,
-		OAURL:      strings.TrimSpace(record.OpenAccess.OAURL),
-		CitedBy:    record.CitedByCount,
-		Abstract:   invertAbstract(record.AbstractInvertedIndex),
-		Source:     "openalex",
+		OpenAlexID:      strings.TrimSpace(record.ID),
+		publicationDate: record.PublicationDate,
+		IsOA:            record.OpenAccess.IsOA,
+		OAURL:           strings.TrimSpace(record.OpenAccess.OAURL),
+		CitedBy:         record.CitedByCount,
+		Abstract:        invertAbstract(record.AbstractInvertedIndex),
+		Source:          SourceOpenAlex,
+		AuthorIDs:       authorIDs,
+		Venue:           venue,
 		// MatchScore/MatchKind are not judged here — Search and LookupWork
 		// return this straight to the caller without going through rank, so
 		// this is the only place their zero value is set. MatchUnscored keeps

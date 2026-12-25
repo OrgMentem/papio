@@ -1234,6 +1234,48 @@ does not remove jobs or Zotero items created by earlier runs. It does delete the
 watch's digest, so `papio watch remove` refuses a watch that still has pending
 digest works until you add `--discard-digest`.
 
+### Follow an author, a journal or a collection's citations
+
+A watch can follow a target instead of a query:
+
+```sh
+papio watch add --author 0000-0002-1825-0097 --mode alert --cadence weekly
+papio watch add --venue 2167-8359 --mode alert --cadence weekly --year-from 2026
+papio watch add --cites 10.1000/example --mode alert
+papio watch add --cites-library citations --mode alert --cadence weekly
+papio watch add --cites-collection ABCD2345 --mode alert --cadence weekly
+```
+
+- `--author` takes an ORCID iD or an OpenAlex author ID (`A…`).
+- `--venue` takes an ISSN or an OpenAlex source ID (`S…`).
+- `--cites-library` follows new citations of every paper in one configured
+  `[[library.sources]]` entry. It works with and without zotio.
+- `--cites-collection` does the same for one Zotero collection. It needs zotio
+  and takes the collection's 8-character key, not its name. Papers in
+  subcollections are not included.
+
+`papio search "<topic>" --json` shows the IDs to use: `author_ids` and `venue`
+on each OpenAlex result.
+
+You can combine `--author` and `--venue` with each other, with a query, and
+with one citation flag. A paper must then match all of them.
+
+Author, venue and collection watches always search OpenAlex, because the other
+sources cannot answer them, so `openalex` must be in `discovery.sources`. `--source` pins any other
+watch to one source; `--source openalex` also lets a query be combined with
+`--cites` or `--cited-by`.
+
+They list the newest papers first. A first run also reports older papers that
+you do not hold, and later runs work back through them; add `--year-from` to
+skip them. The per-run limit still applies.
+
+A collection watch reads the collection again on each run, so papers you add
+are followed from the next run. It follows at most 500 papers with a DOI; the
+run is marked incomplete when the collection has more. Papers without a DOI,
+and papers that OpenAlex does not know, are skipped. In acquire mode, avoid a
+source that also contains the papers *papio* files: each acquired paper would
+then add its own citations to the watch.
+
 ### Change settings without resetting history
 
 ```sh
@@ -1245,7 +1287,7 @@ Edit changes the label, cadence, per-run limit, collection, tags, and OA/year fi
 `--tag` replaces the watch's tags for papers queued from then on, and
 `--tag ""` clears them.
 It keeps the watch id, digest, and previous run history. Query, citation seed,
-and alert/acquire mode do not change through edit; create a new watch for those
+follow target, pinned source, and alert/acquire mode do not change through edit; create a new watch for those
 changes. Editing an alert does not turn it into automatic acquisition.
 
 ### Backfill a non-Zotero citation source
@@ -1282,7 +1324,8 @@ watch on arXiv or PubMed. If you later remove the source from
 
 Each run reads the first page of results, because new papers appear there.
 When that page holds nothing new, the run reads deeper pages, up to four pages
-of at most 25 results for each discovery source.
+of at most 25 results for each discovery source. A collection citation watch
+sends one first-page request for every 50 papers in the collection.
 A work is new when you do not already hold it and, for an alert watch, when it
 is not in the watch's digest. A digest entry you cleared or acquired still
 counts, so an alert watch never reports the same work twice. An acquire watch

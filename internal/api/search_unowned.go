@@ -15,9 +15,27 @@ import (
 )
 
 func searchUnowned(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	result, rpcErr := unownedSearch(ctx, raw, system)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	result.Works = discovery.WithoutFollowIDs(result.Works)
+	return marshal(result)
+}
+
+// searchUnownedV2 is discovery.search_unowned_v1 with author and venue IDs.
+func searchUnownedV2(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	result, rpcErr := unownedSearch(ctx, raw, system)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	return marshal(result)
+}
+
+func unownedSearch(ctx context.Context, raw json.RawMessage, system *bootstrap.System) (*discovery.UnownedResult, *ipc.RPCError) {
 	var request discovery.UnownedRequest
 	if err := ipc.DecodeParams(raw, &request); err != nil {
-		return badParams(err)
+		return nil, invalidParams(err)
 	}
 	if system == nil || system.Discovery == nil {
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "discovery is not configured"}
@@ -81,9 +99,14 @@ func searchUnowned(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 	result, err := discovery.SearchUnowned(ctx, system.Discovery, request, classify)
 	if err != nil {
 		if errors.Is(err, discovery.ErrInvalidPageToken) {
-			return badParams(err)
+			return nil, invalidParams(err)
 		}
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: discovery.SanitizeError(err)}
 	}
-	return marshal(result)
+	return &result, nil
+}
+
+func invalidParams(err error) *ipc.RPCError {
+	_, rpcErr := badParams(err)
+	return rpcErr
 }

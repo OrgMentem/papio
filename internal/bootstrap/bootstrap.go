@@ -598,6 +598,9 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		watchRunner.Refresh = zotioClient.SyncItems
 		zoteroChanges = &watch.ChangeListener{Runner: watchRunner, Desktop: zotioClient}
 	}
+	if browserZotio != nil {
+		watchRunner.Collections = browserZotio
+	}
 	var retractions *retraction.Sentinel
 	if policy := credentials.SourcePolicy(config.SourceRetractionWatch); policy.Enabled {
 		retractionHTTPPolicy := metadataPolicy

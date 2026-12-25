@@ -25,11 +25,11 @@ func TestWatchTagsPersistAndEdit(t *testing.T) {
 	if want := []string{"papio", "lit-review"}; !reflect.DeepEqual(created.Tags, want) {
 		t.Fatalf("created tags = %q, want %q", created.Tags, want)
 	}
-	if wire, _ := json.Marshal(created); strings.Contains(string(wire), `"tags":`) {
+	if wire, _ := json.Marshal(created.V1()); strings.Contains(string(wire), `"tags":`) {
 		t.Fatalf("Watch carries a tags key an older client rejects: %s", wire)
 	}
-	if wire, _ := json.Marshal(created.Tagged()); !strings.Contains(string(wire), `"tags":["papio","lit-review"]`) {
-		t.Fatalf("TaggedWatch = %s, want the tags", wire)
+	if wire, _ := json.Marshal(created); !strings.Contains(string(wire), `"tags":["papio","lit-review"]`) {
+		t.Fatalf("Watch = %s, want the tags", wire)
 	}
 
 	label := "renamed"

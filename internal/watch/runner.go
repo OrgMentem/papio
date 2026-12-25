@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -176,13 +177,17 @@ type Runner struct {
 	// Refresh updates zotio's mirror of the Zotero library, which the backfill
 	// queue reads. Nil skips it.
 	Refresh func(context.Context) error
+	// Collections reads a Zotero collection for a citation watch; nil without
+	// Zotio.
+	Collections CollectionLister
 	// LibrarySources declares the explicit feeds available for generic backfill.
 	LibrarySources []config.LibrarySource
 	Notifier       notify.Sink
 	DataDir        string
 	Now            func() time.Time
 
-	mu sync.Mutex
+	mu      sync.Mutex
+	seedIDs map[string]string // successful OpenAlex mappings, protected by mu
 }
 
 // Run force-runs one watch now, including a disabled watch. It is the explicit
@@ -261,8 +266,8 @@ func (r *Runner) submitDigestEntriesLocked(ctx context.Context, watchID int64, e
 		if err != nil {
 			return 0, err
 		}
-		if works[i].Identifiers == nil || (works[i].Identifiers.DOI == "" && works[i].Identifiers.ArXiv == "" && works[i].Identifiers.PMID == "") {
-			return 0, fmt.Errorf("watch digest entry %q cannot be authoritatively classified without a DOI, arXiv ID, or PMID", entry.WorkKey)
+		if works[i].Identifiers == nil || (works[i].Identifiers.DOI == "" && works[i].Identifiers.ArXiv == "" && works[i].Identifiers.PMID == "" && works[i].Identifiers.PMCID == "") {
+			return 0, fmt.Errorf("watch digest entry %q cannot be authoritatively classified without a DOI, arXiv ID, PMID, or PMCID", entry.WorkKey)
 		}
 	}
 	unheld, err := r.classifyUnheld(ctx, works)
@@ -1078,17 +1083,30 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 		Query: watch.Query, Limit: min(watch.PerRunCap*3, scanPageLimit), Slim: true,
 		YearFrom: watch.Filters.YearFrom, YearTo: watch.Filters.YearTo, OAOnly: watch.Filters.OAOnly,
 		Cites: watch.Filters.Cites, CitedBy: watch.Filters.CitedBy, RelatedTo: watch.Filters.RelatedTo,
-		Source: watch.Filters.Source,
+		AuthorID: watch.Filters.AuthorID, SourceISSN: watch.Filters.SourceISSN, Source: watch.Filters.Source,
 	}
 	var scan *discoveryScan
 	var err error
-	if pager, ok := r.Discovery.(PagedDiscovery); ok {
+	var seedNote string
+	if watch.Filters.citesSet() {
+		params.CitesWorks, seedNote, err = r.citationSeeds(ctx, watch)
+		if err != nil {
+			return result, err
+		}
+	}
+	if watch.Filters.citesSet() && len(params.CitesWorks) == 0 {
+		// Nothing to search for. The run still delivers pending alerts.
+		scan = &discoveryScan{}
+	} else if pager, ok := r.Discovery.(PagedDiscovery); ok {
 		scan, err = r.scanPages(ctx, pager, watch, params)
 	} else {
 		scan, err = r.scanFirstPage(ctx, watch, params)
 	}
 	if err != nil {
 		return result, err
+	}
+	if seedNote != "" {
+		scan.limits = append(scan.limits, seedNote)
 	}
 	if watch.Mode == ModeAlert {
 		if records := append(append([]discoveredRequest(nil), scan.fresh...), scan.known...); len(records) > 0 {
@@ -1275,12 +1293,13 @@ func appendDiscoveredRequests(requests []discoveredRequest, seen map[string]stru
 		if err != nil {
 			pmid = ""
 		}
+		pmcid, _ := work.NormalizePMCID(discovered.Work.PMCID)
 		title := strings.TrimSpace(discovered.Work.Title)
 		authors := protocol.JobAuthors(discovered.Work.Authors)
-		if doi == "" && arXiv == "" && pmid == "" && (openAlexID == "" || title == "" || len(authors) == 0 || discovered.Work.Year == 0) {
+		if doi == "" && arXiv == "" && pmid == "" && pmcid == "" && (openAlexID == "" || title == "" || len(authors) == 0 || discovered.Work.Year == 0) {
 			continue
 		}
-		keys := submissionIdentityKeys(&protocol.Identifiers{DOI: doi, PMID: pmid, ArXiv: arXiv, OpenAlex: openAlexID})
+		keys := submissionIdentityKeys(&protocol.Identifiers{DOI: doi, PMID: pmid, PMCID: pmcid, ArXiv: arXiv, OpenAlex: openAlexID})
 		duplicate := false
 		for _, key := range keys {
 			if _, found := seen[key]; found {
@@ -1295,8 +1314,8 @@ func appendDiscoveredRequests(requests []discoveredRequest, seen map[string]stru
 			seen[key] = struct{}{}
 		}
 		var identifiers *protocol.Identifiers
-		if doi != "" || arXiv != "" || openAlexID != "" || pmid != "" {
-			identifiers = &protocol.Identifiers{DOI: doi, PMID: pmid, ArXiv: arXiv, OpenAlex: openAlexID}
+		if doi != "" || arXiv != "" || openAlexID != "" || pmid != "" || pmcid != "" {
+			identifiers = &protocol.Identifiers{DOI: doi, PMID: pmid, PMCID: pmcid, ArXiv: arXiv, OpenAlex: openAlexID}
 		}
 		requests = append(requests, discoveredRequest{
 			Work: protocol.WorkRequest{
@@ -1317,11 +1336,12 @@ func digestEntriesForDiscovered(requests []discoveredRequest) ([]DigestEntry, er
 	for _, request := range requests {
 		title := strings.TrimSpace(request.Discovered.Work.Title)
 		titleKey := strings.Join(strings.Fields(strings.ToLower(title)), " ")
-		doi, arXiv, pmid := "", "", ""
+		doi, arXiv, pmid, pmcid := "", "", "", ""
 		if request.Work.Identifiers != nil {
 			doi = strings.TrimSpace(request.Work.Identifiers.DOI)
 			arXiv = strings.TrimSpace(request.Work.Identifiers.ArXiv)
 			pmid = strings.TrimSpace(request.Work.Identifiers.PMID)
+			pmcid = strings.TrimSpace(request.Work.Identifiers.PMCID)
 		}
 		workKey := titleKey
 		if doi != "" {
@@ -1335,9 +1355,11 @@ func digestEntriesForDiscovered(requests []discoveredRequest) ([]DigestEntry, er
 			workKey = "arxiv:" + arXiv
 		} else if pmid != "" {
 			workKey = "pmid:" + pmid
+		} else if pmcid != "" {
+			workKey = "pmcid:" + pmcid
 		}
 		if workKey == "" {
-			return nil, errors.New("watch digest work requires a DOI, arXiv ID, PMID, or title")
+			return nil, errors.New("watch digest work requires a DOI, arXiv ID, PMID, PMCID, or title")
 		}
 		authors := append([]string(nil), request.Discovered.Work.Authors...)
 		entries = append(entries, DigestEntry{
@@ -1427,8 +1449,26 @@ func (r *Runner) classifyUnheld(ctx context.Context, works []protocol.WorkReques
 // a digest entry to acquire. A stale mirror (or an unconfigured Zotio)
 // classifies from old or no data, so it fails closed rather than persisting
 // false not-owned verdicts past recovery.
+//
+// The first page of a collection citation watch can hold more works than one
+// lookup accepts, so they go in batches; only the first refreshes the mirror.
 func (r *Runner) unownedByZotio(ctx context.Context, works []protocol.WorkRequest) ([]bool, error) {
-	lookupRequest := zotio.LookupWorksRequest{Works: make([]zotio.LookupWork, len(works))}
+	unowned := make([]bool, 0, len(works))
+	for batch := range slices.Chunk(works, maxOwnershipLookup) {
+		classified, err := r.unownedByZotioBatch(ctx, batch, len(unowned) > 0)
+		if err != nil {
+			return nil, err
+		}
+		unowned = append(unowned, classified...)
+	}
+	return unowned, nil
+}
+
+// maxOwnershipLookup is the most works zotio.Service.LookupWorks accepts.
+const maxOwnershipLookup = 50
+
+func (r *Runner) unownedByZotioBatch(ctx context.Context, works []protocol.WorkRequest, localOnly bool) ([]bool, error) {
+	lookupRequest := zotio.LookupWorksRequest{Works: make([]zotio.LookupWork, len(works)), LocalOnly: localOnly}
 	for i, request := range works {
 		lookupRequest.Works[i] = zotio.LookupWorkFromIdentifiers(request.Identifiers)
 	}

@@ -162,9 +162,9 @@ func TestWatchListRendersCitationFilters(t *testing.T) {
 		if method != "watch.list_v2" {
 			t.Fatalf("method = %q, want watch.list_v2", method)
 		}
-		*result.(*[]watch.TaggedWatch) = []watch.TaggedWatch{{Watch: watch.Watch{
+		*result.(*[]watch.Watch) = []watch.Watch{{
 			ID: 1, Label: "seed", CadenceHours: 24, Enabled: true, Filters: watch.Filters{Cites: "10.1000/seed"},
-		}}}
+		}}
 		return nil
 	})
 	root.SetArgs([]string{"watch", "list"})
@@ -182,9 +182,9 @@ func TestWatchListJSONIncludesCitationFilters(t *testing.T) {
 		if method != "watch.list_v2" {
 			t.Fatalf("method = %q, want watch.list_v2", method)
 		}
-		*result.(*[]watch.TaggedWatch) = []watch.TaggedWatch{{Watch: watch.Watch{
+		*result.(*[]watch.Watch) = []watch.Watch{{
 			ID: 1, Filters: watch.Filters{CitedBy: "10.1000/seed"},
-		}}}
+		}}
 		return nil
 	})
 	root.SetArgs([]string{"--json", "watch", "list"})
@@ -228,10 +228,10 @@ func TestWatchOutputShowsAnIncompleteScan(t *testing.T) {
 		root := NewInProcessRoot(&stdout, &stderr, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
 			switch method {
 			case "watch.list_v2":
-				*result.(*[]watch.TaggedWatch) = []watch.TaggedWatch{{Watch: watch.Watch{
+				*result.(*[]watch.Watch) = []watch.Watch{{
 					ID: 3, Label: "trust", CadenceHours: 24, Enabled: true,
 					LastError: "discovery scan incomplete: openalex: scan limit of 4 pages reached\x1b[31m",
-				}}}
+				}}
 			case "watch.run":
 				*result.(*watch.RunResult) = watch.RunResult{WatchID: 3, Degraded: true}
 			default:
@@ -256,8 +256,8 @@ func TestWatchOutputShowsAnIncompleteScan(t *testing.T) {
 func TestWatchResumeReportsResumedWatch(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	root := NewInProcessRoot(&stdout, &stderr, config.Config{}, func(_ context.Context, method string, params any, result any) error {
-		if method != "watch.resume" {
-			t.Fatalf("method = %q, want watch.resume", method)
+		if method != "watch.resume_v2" {
+			t.Fatalf("method = %q, want watch.resume_v2", method)
 		}
 		if input, ok := params.(watch.IDInput); !ok || input.ID != 7 {
 			t.Fatalf("params = %#v, want watch.IDInput{ID: 7}", params)

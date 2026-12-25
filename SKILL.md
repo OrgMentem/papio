@@ -127,6 +127,9 @@ One line each; run `papio <command> --help` for the full flag set.
   `--source` pins it to one configured backend.
   `--kind backfill` takes no query and queues Zotero items missing a PDF; `--on-change` also
   runs it within minutes of an item being added to Zotero.
+- **`watch add --author|--venue|--cites|--cites-library|--cites-collection`** — Follow an author
+  (ORCID), a journal (ISSN), or new citations of one paper, a library source, or a Zotero
+  collection instead of a query. `search --json` returns the IDs in `author_ids` and `venue`.
 - **`watch digest <id>`** + **`acquire --from-digest <id>`** — Review what an alert watch
   found, then queue all of it or only `--keys <id>` rows.
 - **`inbox` / `inbox counts` / `inbox decide <item-id>... --op acquire|dismiss|reject`** — The
