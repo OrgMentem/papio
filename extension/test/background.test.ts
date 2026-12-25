@@ -32651,3 +32651,21 @@ test("closing papio's group with two papers in it raises one toast window, not t
   const open = [...h.windows!.live.keys()];
   expect(open.length).toBe(1);
 });
+
+test("the group collapses again when the signed-in tab closes inside the debounce", async () => {
+  const { h } = await tabGroupHarness();
+  const ka = await h.tabs.create({ url: "https://resolver.example.edu/", active: false });
+  await h.bridge.foldKeepaliveTab(ka.id!);
+  await h.port.inbound(jobOffer("job_group_f"));
+  const t = trackedTab(h, "job_group_f");
+  const g = h.backend.store.handoffGroupID!;
+  await h.tabs.userNavigate(t, "https://idp.example.edu/sso?SAMLRequest=x");
+  expect(h.tabGroups!.live.get(g)?.collapsed).toBe(false);
+  await h.tabs.completeNavigation(t, `https://${PROVIDER_HOST}/stable/123`);
+  h.clock.now += 3_000;
+  await h.tabs.userClose(t);
+  expect(h.backend.store.activeJobs).toEqual([]);
+  h.clock.now += 2_000;
+  for (const x of h.timers.filter((x) => x.ms <= 5_000)) await x.fn();
+  expect(h.tabGroups!.live.get(g)?.collapsed).toBe(true);
+});

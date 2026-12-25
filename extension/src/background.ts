@@ -6112,16 +6112,22 @@ export class Bridge {
   /** Reduce all human-attention signals to one papio-group state. Updates are
    * trailing-edge debounced so an auth redirect storm cannot thrash expand /
    * collapse; the first transition is immediate and later transitions are
-   * limited to one browser update per five seconds. */
-  private async reduceHandoffGroupState(tabID?: number): Promise<void> {
+   * limited to one browser update per five seconds. The delayed update names
+   * the group, not the tab: the tab may have closed by then, while the group
+   * it expanded still has to fold. */
+  private async reduceHandoffGroupState(
+    tabID?: number,
+    delayedGroupID?: number,
+  ): Promise<void> {
     const tabGroups = this.deps.tabGroups;
     if (tabGroups === undefined) return;
     const desiredExpanded = this.handoffNeedsHumanNow();
     this.handoffGroupDesiredExpanded = desiredExpanded;
     const groupID =
-      tabID === undefined
+      delayedGroupID ??
+      (tabID === undefined
         ? this.store.handoffGroupID
-        : await this.handoffGroupIDForTab(tabID);
+        : await this.handoffGroupIDForTab(tabID));
     if (groupID === undefined) return;
     let current: TabGroupInfo;
     try {
@@ -6129,6 +6135,9 @@ export class Bridge {
     } catch {
       return;
     }
+    // Renamed while the update waited: the operator took the group over.
+    if (delayedGroupID !== undefined && !isHandoffGroupTitle(current.title))
+      return;
     const desiredCollapsed = !desiredExpanded;
     if (current.collapsed === desiredCollapsed) return;
     const elapsed =
@@ -6143,7 +6152,7 @@ export class Bridge {
         async () => {
           if (this.handoffGroupUpdateToken !== token) return;
           this.handoffGroupUpdateToken = undefined;
-          await this.reduceHandoffGroupState(tabID);
+          await this.reduceHandoffGroupState(undefined, groupID);
         },
         5_000 - Math.max(0, elapsed),
       );
