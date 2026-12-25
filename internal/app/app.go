@@ -469,7 +469,7 @@ func canonicalWork(wr protocol.WorkRequest) (work.Work, map[string]string, error
 // resolving after a crash because bearer URLs are never reused, while a
 // prepared publication retains its validating intent and is reconciled and
 // finalized directly (and may reach ready) without re-resolving.
-func (s *Service) Process(ctx context.Context, row *job.Row) error {
+func (s *Service) Process(ctx context.Context, row *job.Row) (err error) {
 	if row == nil {
 		return errors.New("nil job")
 	}
@@ -491,7 +491,7 @@ func (s *Service) Process(ctx context.Context, row *job.Row) error {
 	} else if len(prepared) != 0 {
 		return nil
 	}
-	row, err := s.Jobs.Get(ctx, row.ID)
+	row, err = s.Jobs.Get(ctx, row.ID)
 	if err != nil {
 		return err
 	}
@@ -504,6 +504,9 @@ func (s *Service) Process(ctx context.Context, row *job.Row) error {
 	if row.LeaseOwner != claimant {
 		return nil
 	}
+
+	jobID := row.ID
+	defer func() { err = s.settleCancelledPass(ctx, jobID, err) }()
 
 	// Attribute every credit this pass spends to this job. Set once here, at
 	// the top of the pass, so resolve, enrichment, discovery and the sibling
@@ -2066,6 +2069,27 @@ func (s *Service) settleFetchConflict(ctx context.Context, jobID string, attempt
 	if attempt != 0 {
 		return s.Jobs.FinishAttempt(context.WithoutCancel(ctx), attempt, "cancelled", 0, "job_cancelled")
 	}
+	return nil
+}
+
+// settleCancelledPass accepts a cancellation that won against the pass's last
+// transition. A cancel committed by another process (`papio mcp` serves its
+// own store) reaches this worker only through the store or its next
+// heartbeat, so the pass can lose a transition to it first. That is the
+// cancel working, not a processor failure, which would stop the daemon. A
+// conflict on a job in any other state is still an error.
+func (s *Service) settleCancelledPass(ctx context.Context, jobID string, err error) error {
+	if !errors.Is(err, job.ErrConflict) {
+		return err
+	}
+	current, readErr := s.Jobs.Get(ctx, jobID)
+	if readErr != nil {
+		return errors.Join(err, readErr)
+	}
+	if current.State != job.StateCancelled {
+		return err
+	}
+	log.Printf("papio: job %s was cancelled while it ran: %v", jobID, err)
 	return nil
 }
 
