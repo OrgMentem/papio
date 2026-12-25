@@ -12127,6 +12127,10 @@ jobLoop:
 				}
 			}
 		}
+		if b.withholdUnframeableOffer(ctx, row, action) {
+			delete(b.reofferPending, id)
+			continue
+		}
 		offer, err := b.offer(row, action, accessMode)
 		if err != nil {
 			return nil, err
@@ -12421,6 +12425,9 @@ jobLoop:
 						held++
 						heldIDs[id] = true
 					}
+					continue
+				}
+				if b.withholdUnframeableOffer(ctx, *row, handoff[id]) {
 					continue
 				}
 				offer, offerErr := b.offerAtURL(*row, handoff[id], accessMode, "", true)
@@ -12765,6 +12772,9 @@ func (b *Bridge) serviceMaterializationCandidate(
 	// scheduler re-offers this candidate once the institution is free"; that is
 	// only true if the offer waits for it, which is what this does.
 	if handoffNeedsSignIn(action) && b.institutionSignInHeldElsewhere(ctx, candidate) {
+		return nil, nil
+	}
+	if b.withholdUnframeableOffer(ctx, *row, action) {
 		return nil, nil
 	}
 	now := b.now()
@@ -13719,11 +13729,54 @@ func withPublisherRouteInstitutionHost(hosts []string, action job.HumanAction, i
 	return append(hosts[:len(hosts):len(hosts)], host)
 }
 
-// maxOfferProviderHosts and offerHostGrammar mirror the protocol's
-// provider_hosts validation, which rejects a frame outside them.
-const maxOfferProviderHosts = 20
+// maxOfferProviderHosts, maxOfferURLChars and offerHostGrammar mirror the
+// protocol's provider_hosts and openurl validation, which rejects a frame
+// outside them.
+const (
+	maxOfferProviderHosts = 20
+	maxOfferURLChars      = 4000
+)
 
 var offerHostGrammar = regexp.MustCompile(`^[a-z0-9.-]{3,253}$`)
+
+// offerRouteProblem names why no offer frame can carry this route, or "". The
+// route is data (a metadata source's URL, a configured base), so an unusable
+// one is an ordinary condition of its job, not a daemon contract failure.
+func offerRouteProblem(offerURL string) string {
+	host := strings.TrimSuffix(strings.ToLower(resolverHost(offerURL)), ".")
+	switch {
+	case !strings.HasPrefix(offerURL, "https://"):
+		return "not an https URL"
+	case utf8.RuneCountInString(offerURL) > maxOfferURLChars:
+		return "URL too long"
+	case !offerHostGrammar.MatchString(host):
+		return "unsupported host name"
+	}
+	return ""
+}
+
+// withholdUnframeableOffer reports whether this job's route cannot be offered.
+// Framing it anyway fails self-validation, which ends the browser session, and
+// would do so again on every hello while the job waits. An open-access or
+// publisher-first route moves on to the library, as after any other failure of
+// that route; the next poll offers it. A route with no fallback stays open for
+// the operator and holds back no other paper.
+func (b *Bridge) withholdUnframeableOffer(ctx context.Context, row job.Row, action job.HumanAction) bool {
+	problem := offerRouteProblem(b.handoffURL(row, action))
+	if problem == "" {
+		return false
+	}
+	fellBack, err := b.fallbackOAHandoff(ctx, row.ID, "route_unframeable")
+	switch {
+	case err != nil:
+		log.Printf("papio: moving %s off a route the browser cannot be offered (%s): %v", row.ID, problem, err)
+	case fellBack:
+		log.Printf("papio: %s left a route the browser cannot be offered (%s)", row.ID, problem)
+	default:
+		log.Printf("papio: withholding the browser offer for %s: %s", row.ID, problem)
+	}
+	return true
+}
 
 func browserOfferHostMatches(offerHosts []string, latchHost string) bool {
 	if latchHost == "" {
