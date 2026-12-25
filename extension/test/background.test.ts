@@ -32567,3 +32567,37 @@ for (const presence of ["idle", "active"] as const)
     expect(internals.tabLedgerCache[String(tabID)]?.pending_close).toBeUndefined();
     expect(internals.tabLedgerCache[String(tabID)]?.ceded).toBeUndefined();
   });
+
+async function tabGroupHarness(seed?: StoreShape) {
+  const h = makeHarness(seed, { windows: true, tabGroups: true, handoffSurface: "tab-group" });
+  const ledger = installManagedTabLedger(h, {});
+  h.windows!.live.set(1, { id: 1, state: "normal", focused: true });
+  h.windows!.live.set(2, { id: 2, state: "normal", focused: false });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["handoff_link_v1", "surface_close_v1"], browser_holder_generation: 1 }));
+  return { h, ledger };
+}
+function daemonCancel(jobID: string, seq: number): unknown {
+  return { protocol: "papio-browser/1", type: "cancel", msg_id: `cancel-${jobID}`, seq, job_id: jobID, payload: {} };
+}
+const trackedTab = (h: Harness, id: string) => h.backend.store.activeJobs.find((j) => j.job_id === id)?.tab_id ?? -1;
+
+test("the operator's own group titled papio is not merged into papio's group and closed", async () => {
+  const { h } = await tabGroupHarness();
+  const mine = await h.tabs.create({ url: "https://github.com/me/papio", active: false, windowId: 1 });
+  h.tabs.patch(mine.id!, { groupId: 900, lastAccessed: h.clock.now });
+  h.tabGroups!.live.set(900, { id: 900, collapsed: false, title: "papio", windowId: 1 });
+  await h.port.inbound(jobOffer("job_group_first"));
+  const papioGroup = h.backend.store.handoffGroupID;
+  expect(papioGroup).not.toBe(900);
+  expect(h.tabs.snapshot(mine.id!)?.groupId).toBe(900);
+  // A second fold (next paper, keepalive).
+  const ka = await h.tabs.create({ url: "https://resolver.example.edu/", active: false });
+  await h.bridge.foldKeepaliveTab(ka.id!);
+  const groupAfter = h.tabs.snapshot(mine.id!)?.groupId;
+  h.clock.now += 31 * 60_000;
+  void h.bridge.reconcileOwnedTabs();
+  for (let i = 0; i < 300; i += 1) await Promise.resolve();
+  expect(h.tabs.removed).not.toContain(mine.id!);
+  expect(groupAfter).toBe(900);
+});

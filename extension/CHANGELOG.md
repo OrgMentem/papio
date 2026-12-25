@@ -230,6 +230,10 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **Your own tab group named "papio" stays yours.** *papio* merged any group
+  with that name into its own group in the same window, and later closed the
+  tabs that had been in it. It now merges only groups that hold a tab it
+  opened.
 - **Scanning a Cochrane review no longer lists its own sections as papers.**
   Language, section and PDF links were read as DOIs such as
   `…CD013850.pub2/full/en`, which no registry knows. They now name the review

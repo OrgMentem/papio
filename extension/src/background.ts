@@ -6286,16 +6286,20 @@ export class Bridge {
   }
 
   /** Merge legacy duplicates before another tab is added, so adoption repairs
-   * old reload races instead of merely avoiding the next one. */
+   * old reload races instead of merely avoiding the next one. A group with no
+   * owned member is the operator's own, whatever its title: merging it would
+   * put their tabs where papio closes cold ones. */
   private async foldDuplicateHandoffGroups(
     primary: TabGroupInfo,
     candidates: TabGroupInfo[],
     windowID: number | undefined,
+    ledger: Record<string, SurfaceBirthRecord>,
   ): Promise<void> {
     const tabs = this.deps.tabs;
     if (tabs.group === undefined || tabs.query === undefined) return;
     for (const duplicate of candidates) {
       if (duplicate.id === primary.id) continue;
+      if (!(await this.surfaces.groupHasOwnedMember(duplicate, ledger))) continue;
       try {
         const tabIDs = (await tabs.query({ groupId: duplicate.id }))
           .filter(
@@ -6358,10 +6362,10 @@ export class Bridge {
     if (found !== undefined) {
       const ledger = await this.surfaces.snapshotTabLedger();
       reuse = (await this.preferredHandoffGroup(found, windowID, ledger)) ?? reuse;
+      if (reuse !== undefined)
+        await this.foldDuplicateHandoffGroups(reuse, found, windowID, ledger);
     }
     if (reuse !== undefined) {
-      if (found !== undefined)
-        await this.foldDuplicateHandoffGroups(reuse, found, windowID);
       await tabs.group({ tabIds: [tabID], groupId: reuse.id });
       await this.rememberHandoffGroup(reuse.id, windowID);
       return;
@@ -6424,7 +6428,7 @@ export class Bridge {
     for (const [windowID, groups] of byWindow) {
       const primary = await this.preferredHandoffGroup(groups, windowID, ledger);
       if (primary === undefined) continue;
-      await this.foldDuplicateHandoffGroups(primary, groups, windowID);
+      await this.foldDuplicateHandoffGroups(primary, groups, windowID, ledger);
       this.handoffGroupIDsByWindow.set(windowID, primary.id);
       selected.push({ group: primary, windowID });
     }
