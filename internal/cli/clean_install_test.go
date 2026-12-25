@@ -134,12 +134,12 @@ func TestCleanInstallBootstrapsAndAcceptsWork(t *testing.T) {
 	}
 	databaseReady := false
 	for _, check := range doctorReport.Checks {
-		if check.Name == "database" && check.Status == doctor.Pass && strings.Contains(check.Detail, "schema version 66") {
+		if check.Name == "database" && check.Status == doctor.Pass && strings.Contains(check.Detail, "schema version 67") {
 			databaseReady = true
 		}
 	}
 	if !databaseReady {
-		t.Fatalf("fresh-profile doctor database check missing schema version 66: %+v", doctorReport.Checks)
+		t.Fatalf("fresh-profile doctor database check missing schema version 67: %+v", doctorReport.Checks)
 	}
 
 	cfg, err := config.Load(configPath)
