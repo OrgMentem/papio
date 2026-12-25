@@ -28,6 +28,9 @@ func URL(raw string) string {
 	u.RawQuery = ""
 	u.Fragment = ""
 	path := maskPathTokens(u.EscapedPath())
+	if libKeyHostRE.MatchString(u.Hostname()) {
+		path = libKeyArticleRE.ReplaceAllString(path, "${1}<redacted>")
+	}
 	u.Path, u.RawPath, u.ForceQuery = "", "", false
 	out := u.String() + path
 	if strings.Contains(raw, "?") {
@@ -46,6 +49,13 @@ func URL(raw string) string {
 // short enough identifiers (PMC ids, arXiv ids, Elsevier PIIs, DOI suffixes
 // split at dots) survive.
 var pathTokenRE = regexp.MustCompile(`[A-Za-z0-9+_=%~-]{24,}`)
+
+// LibKey and BrowZine article addresses hold Third Iron's article id. The ids
+// are unstable, so ADR-0016 Decision 6 forbids storing one.
+var (
+	libKeyHostRE    = regexp.MustCompile(`(?i)(?:^|\.)(?:libkey\.io|browzine\.com)\.?$`)
+	libKeyArticleRE = regexp.MustCompile(`(?i)^(/libraries/[0-9]+/articles/)[^/]+`)
+)
 
 // semanticWordRE is one ordinary word of a hyphenated or camel-cased slug.
 var semanticWordRE = regexp.MustCompile(`^[A-Za-z]{2,16}$`)

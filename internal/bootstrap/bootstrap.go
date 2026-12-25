@@ -363,6 +363,13 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	// layer already decided to fetch (an OA candidate's own Landing URL), so
 	// it shares metadataClient's SSRF guard, redirect cap and body bound
 	service.LandingReader = landingmeta.NewReader(metadataClient, metadataPolicy.MaxBytes)
+	libKeyRouter, err := libKeyRouter(cfg, budgets, metadataPolicy, credentials)
+	if err != nil {
+		return nil, err
+	}
+	if libKeyRouter != nil {
+		service.LibKey = libKeyRouter
+	}
 	policy, err := notify.ResolvePolicy(cfg.Notify)
 	if err != nil {
 		return nil, err
@@ -612,6 +619,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	triageService := triage.New(db, watches, jobs)
 	if retractions != nil {
 		triageService.RegisterSource(retractions)
+		service.IntegrityNotices = retractions
 	}
 	if retractions != nil {
 		zotioService.Retractions = retractions
@@ -674,6 +682,9 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		Jobs: jobs, Cohorts: batch.New(db), EffectLimit: 1, Now: time.Now,
 	}
 	bridge.SetPulseService(pulseService)
+	if libKeyRouter != nil {
+		bridge.SetLibKeyRoutes(libKeyRouter)
+	}
 	system := &System{
 		Config: cfg, Credentials: credentials, Store: db, Jobs: jobs, Artifacts: artifacts, Captures: captureStore, Budgets: budgets,
 		App: service, Notify: router, Pulse: pulseService, Scheduler: scheduler, Watches: watches, WatchRunner: watchRunner,

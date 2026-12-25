@@ -116,6 +116,7 @@ func (r *HandoffRepairer) RunDue(ctx context.Context) error {
 	// first failure spends this pass's whole probe budget: the rest of the
 	// page keeps the fail-open "unknown" verdict without another request.
 	registryDown := false
+	libKeyAsked := false
 	for i := range rows {
 		row := &rows[i]
 		open := openByJob[row.ID]
@@ -156,6 +157,10 @@ func (r *HandoffRepairer) RunDue(ctx context.Context) error {
 		case s.pmidEnrichmentDue(ctx, row):
 			repair = pmidEnrichmentRepairReason
 		default:
+			// LibKey routes live in memory only (ADR-0016 Decision 6), so a
+			// restart leaves this job on the OpenURL until its route is
+			// looked up again: one request per pass.
+			libKeyAsked = libKeyAsked || s.refreshLibKeyRoute(ctx, row)
 			continue
 		}
 		actionIDs := make([]int64, 0, len(open))

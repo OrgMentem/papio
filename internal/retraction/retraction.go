@@ -538,21 +538,26 @@ func (s *Sentinel) SnapshotItems(ctx context.Context, tx *sql.Tx) ([]triage.Item
 	}
 	s.mu.Lock()
 	cached, ok, cacheErr := s.readCacheDetailed()
+	reported, reportedErr := s.readReported()
 	s.mu.Unlock()
-	if !ok {
-		if cacheErr != nil {
-			// An existing cache that cannot be read may hide published
-			// notices; report it as unavailable instead of an empty inbox.
-			return nil, cacheErr
-		}
+	if !ok && cacheErr != nil {
+		// An existing cache that cannot be read may hide published
+		// notices; report it as unavailable instead of an empty inbox.
+		return nil, cacheErr
+	}
+	if reportedErr != nil {
+		return nil, reportedErr
+	}
+	if !ok && len(reported) == 0 {
 		return nil, nil
 	}
 	acked, err := s.acknowledged(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	findings := make([]Finding, 0, len(cached.Notices))
-	for _, finding := range cached.Notices {
+	notices := withReported(cached.Notices, reported, acked)
+	findings := make([]Finding, 0, len(notices))
+	for _, finding := range notices {
 		if acked[findingKey(finding)] {
 			continue
 		}
@@ -608,21 +613,33 @@ func (s *Sentinel) AcknowledgeRetraction(ctx context.Context, itemID string) (bo
 	}
 	s.mu.Lock()
 	cached, cacheOK, cacheErr := s.readCacheDetailed()
+	reported, reportedErr := s.readReported()
 	s.mu.Unlock()
-	if !cacheOK {
-		if cacheErr != nil {
-			return false, cacheErr
-		}
-		return false, sql.ErrNoRows
+	if !cacheOK && cacheErr != nil {
+		return false, cacheErr
+	}
+	if reportedErr != nil {
+		return false, reportedErr
+	}
+	acked, err := s.acknowledged(ctx, nil)
+	if err != nil {
+		return false, err
 	}
 	var target Finding
 	found := false
-	for _, finding := range cached.Notices {
-		if finding.DOI != doi {
-			continue
+	// The second pass counts dismissed reports too, so repeating a dismissal
+	// stays harmless.
+	for _, notices := range []map[string]Finding{withReported(cached.Notices, reported, acked), reported} {
+		if found {
+			break
 		}
-		if !found || prefer(finding, target) {
-			target, found = finding, true
+		for _, finding := range notices {
+			if finding.DOI != doi {
+				continue
+			}
+			if !found || prefer(finding, target) {
+				target, found = finding, true
+			}
 		}
 	}
 	if !found {
@@ -678,14 +695,22 @@ func (s *Sentinel) acknowledged(ctx context.Context, tx *sql.Tx) (map[string]boo
 
 // pruneAcks drops acknowledgements whose notice is no longer current, so the
 // table stays bounded by the live notice set and a reissued notice is shown
-// again rather than staying silently acknowledged forever.
+// again rather than staying silently acknowledged forever. A notice another
+// source still reports is current too. Callers hold s.mu.
 func (s *Sentinel) pruneAcks(ctx context.Context, current map[string]Finding) error {
+	reported, err := s.readReported()
+	if err != nil {
+		return err
+	}
 	acked, err := s.acknowledged(ctx, nil)
 	if err != nil {
 		return err
 	}
 	for key := range acked {
 		if _, live := current[key]; live {
+			continue
+		}
+		if _, live := reported[key]; live {
 			continue
 		}
 		parts := strings.SplitN(key, "\x00", 3)
@@ -1387,37 +1412,7 @@ func (s *Sentinel) writeCache(cached cache) error {
 	if len(cached.Notices) > maxNotices {
 		return fmt.Errorf("retraction: notice cache would hold %d notices, limit %d", len(cached.Notices), maxNotices)
 	}
-	if err := os.MkdirAll(s.dataDir, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(s.dataDir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(s.dataDir, ".retraction-cache-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(name, s.cachePath()); err != nil {
-		return err
-	}
-	return config.SyncDir(s.dataDir)
+	return s.replaceFile(s.cachePath(), data)
 }
 
 func decodeBoundedJSON(body io.Reader, maximum int64, destination any) error {

@@ -57,6 +57,7 @@ const (
 	SourceRetractionWatch  = "retraction_watch"
 	SourceOpenAIRE         = "openaire"
 	SourceOpenBooks        = "open_books"
+	SourceLibKey           = "libkey"
 )
 
 // SourceRole is one job papio wires a source into, carried as a bit set in a
@@ -87,6 +88,11 @@ const (
 	// RoleRetractionSource feeds the retraction sentinel
 	// (internal/bootstrap/bootstrap.go's retraction.New wiring).
 	RoleRetractionSource
+	// RoleInstitutionRouter answers what one institution's library offers for a
+	// work after open access is exhausted (internal/bootstrap/bootstrap.go's
+	// Service.LibKey wiring). It acts only for a profile that selects it, so
+	// sources.<name>.enabled alone sends nothing.
+	RoleInstitutionRouter
 )
 
 // has reports whether r declares role.
@@ -143,6 +149,10 @@ var sourceCatalog = []sourceCatalogEntry{
 	// deliberately slow: a lookup costs up to three requests per repository
 	// and the repositories are small public services, not commercial APIs.
 	{Name: SourceOpenBooks, Roles: RoleAcquisitionResolver, Default: Source{Enabled: true, RatePerSec: 0.5, Burst: 1}},
+	// libkey is Third Iron's article lookup (ADR-0016). It is not part of the
+	// resolver chain: only a profile with libkey_mode = "api" and a key uses
+	// it, so an enabled row alone makes no request.
+	{Name: SourceLibKey, Roles: RoleInstitutionRouter, Default: Source{Enabled: true, RatePerSec: 2, Burst: 2}},
 }
 
 // validSourceNames indexes sourceCatalog by name for validate(), which runs
@@ -384,12 +394,18 @@ type Browser struct {
 	// LibKeyMode selects the default institution's LibKey routing: "" or
 	// "off" disables it; "link" routes DOI/PMID handoffs through the
 	// documented keyless LibKey.io institution link ahead of the bare
-	// OpenURL resolver (ADR-0016; api mode is not implemented yet).
+	// OpenURL resolver; "api" asks Third Iron's article lookup, with a key,
+	// what the library offers before any browser handoff (ADR-0016).
 	LibKeyMode string `toml:"libkey_mode,omitempty"`
 	// LibKeyLibraryID is the default institution's numeric Third Iron
-	// library id, required when LibKeyMode is "link". It appears in the
-	// institution's BrowZine/LibKey.io URL (…/libraries/<id>/…).
+	// library id, required when LibKeyMode is "link" or "api". It appears in
+	// the institution's BrowZine/LibKey.io URL (…/libraries/<id>/…).
 	LibKeyLibraryID int64 `toml:"libkey_library_id,omitempty"`
+	// LibKeyAPIKey is the default institution's own Third Iron key. It
+	// overrides sources.libkey for this profile (ADR-0016 Decision 2).
+	LibKeyAPIKey string `toml:"libkey_api_key,omitempty"`
+	// LibKeyCredentialRef selects that key from the credential store instead.
+	LibKeyCredentialRef string `toml:"libkey_credential_ref,omitempty"`
 	// Resolvers contains named institutional access profiles. Each named
 	// profile carries its own OpenURL base and optional federated-login
 	// identity, so a multi-institution user routes each job to the right
@@ -457,12 +473,17 @@ type Institution struct {
 	InstitutionName string `toml:"institution_name,omitempty"`
 	// LibKeyMode selects this profile's LibKey routing: "" or "off"
 	// disables it; "link" routes DOI/PMID handoffs through the keyless
-	// LibKey.io institution link ahead of the bare OpenURL resolver
-	// (ADR-0016; api mode is not implemented yet).
+	// LibKey.io institution link ahead of the bare OpenURL resolver; "api"
+	// uses Third Iron's keyed article lookup (ADR-0016).
 	LibKeyMode string `toml:"libkey_mode,omitempty"`
 	// LibKeyLibraryID is this profile's numeric Third Iron library id,
-	// required when LibKeyMode is "link".
+	// required when LibKeyMode is "link" or "api".
 	LibKeyLibraryID int64 `toml:"libkey_library_id,omitempty"`
+	// LibKeyAPIKey is this profile's own Third Iron key; it overrides
+	// sources.libkey.
+	LibKeyAPIKey string `toml:"libkey_api_key,omitempty"`
+	// LibKeyCredentialRef selects that key from the credential store instead.
+	LibKeyCredentialRef string `toml:"libkey_credential_ref,omitempty"`
 	// DocumentDelivery configures this profile's document delivery / ILL
 	// route (ADR-0017 Decision 2). Nil disables it — the job falls back to
 	// this profile's plain OpenURL route.
@@ -1502,14 +1523,15 @@ func (c *Config) validate() error {
 	if err := validateInstitutionName(c.Browser.InstitutionName); err != nil {
 		return fmt.Errorf("browser.institution_name %w", err)
 	}
-	if err := validateLibKey(c.Browser.LibKeyMode, c.Browser.LibKeyLibraryID); err != nil {
+	defaultInstitution, _ := c.InstitutionFor("")
+	if err := validateLibKey(defaultInstitution, c.Sources[SourceLibKey]); err != nil {
 		return fmt.Errorf("browser.%w", err)
 	}
-	if c.Browser.LibKeyMode == "link" && strings.TrimSpace(c.Browser.OpenURLBase) == "" {
+	if (c.Browser.LibKeyMode == LibKeyModeLink || c.Browser.LibKeyMode == LibKeyModeAPI) && strings.TrimSpace(c.Browser.OpenURLBase) == "" {
 		// Without a resolver base the default profile never opens an
 		// institutional handoff, so a LibKey route configured here would sit
 		// validated but unreachable — the silently-dead-config shape again.
-		return fmt.Errorf("browser.libkey_mode \"link\" requires browser.openurl_base_url: LibKey augments the institutional route, and without a resolver base the default profile opens no handoff to route")
+		return fmt.Errorf("browser.libkey_mode %q requires browser.openurl_base_url: LibKey augments the institutional route, and without a resolver base the default profile opens no handoff to route", c.Browser.LibKeyMode)
 	}
 	if err := validateDocumentDelivery("browser.document_delivery.", c.Browser.DocumentDelivery); err != nil {
 		return err
@@ -1553,7 +1575,7 @@ func (c *Config) validate() error {
 		if err := validateInstitutionName(inst.InstitutionName); err != nil {
 			return fmt.Errorf("browser.resolvers.%s.institution_name %w", name, err)
 		}
-		if err := validateLibKey(inst.LibKeyMode, inst.LibKeyLibraryID); err != nil {
+		if err := validateLibKey(inst, c.Sources[SourceLibKey]); err != nil {
 			return fmt.Errorf("browser.resolvers.%s.%w", name, err)
 		}
 		if err := validateDocumentDelivery(fmt.Sprintf("browser.resolvers.%s.document_delivery.", name), inst.DocumentDelivery); err != nil {
@@ -1883,29 +1905,6 @@ func ValidateOpenAthensDomain(domain string) error {
 		return fmt.Errorf("must be a bare lowercase DNS name such as example.edu (letters, digits, hyphens and dots; no scheme, slash, port or query)")
 	}
 	return nil
-}
-
-// validateLibKey rejects unusable LibKey routing config instead of letting it
-// sit silently dead (the [sources.unpaywal] lesson: config that parses cleanly
-// and does nothing). The %w chains under a "browser." or
-// "browser.resolvers.<name>." prefix, so messages start with the field name.
-func validateLibKey(mode string, libraryID int64) error {
-	switch mode {
-	case "", "off":
-		if libraryID != 0 {
-			return fmt.Errorf("libkey_library_id is set but libkey_mode is not \"link\"")
-		}
-		return nil
-	case "link":
-		if libraryID <= 0 {
-			return fmt.Errorf("libkey_mode \"link\" requires a positive libkey_library_id (the number in the institution's BrowZine/LibKey.io URL)")
-		}
-		return nil
-	case "api":
-		return fmt.Errorf("libkey_mode \"api\" is not implemented; use \"link\" (ADR-0016)")
-	default:
-		return fmt.Errorf("libkey_mode must be \"off\" or \"link\"")
-	}
 }
 
 // validateOpenURLBase requires an absolute https URL that can carry an OpenURL
@@ -2328,14 +2327,16 @@ func (c *Config) SourcePolicy(name string) Source {
 func (c *Config) InstitutionFor(name string) (Institution, bool) {
 	if name == "" || name == "default" {
 		inst := Institution{
-			OpenURLBase:        c.Browser.OpenURLBase,
-			ShibbolethEntityID: c.Browser.ShibbolethEntityID,
-			ProquestAccountID:  c.Browser.ProquestAccountID,
-			OpenAthensDomain:   c.Browser.OpenAthensDomain,
-			InstitutionName:    c.Browser.InstitutionName,
-			LibKeyMode:         c.Browser.LibKeyMode,
-			LibKeyLibraryID:    c.Browser.LibKeyLibraryID,
-			DocumentDelivery:   c.Browser.DocumentDelivery,
+			OpenURLBase:         c.Browser.OpenURLBase,
+			ShibbolethEntityID:  c.Browser.ShibbolethEntityID,
+			ProquestAccountID:   c.Browser.ProquestAccountID,
+			OpenAthensDomain:    c.Browser.OpenAthensDomain,
+			InstitutionName:     c.Browser.InstitutionName,
+			LibKeyMode:          c.Browser.LibKeyMode,
+			LibKeyLibraryID:     c.Browser.LibKeyLibraryID,
+			LibKeyAPIKey:        c.Browser.LibKeyAPIKey,
+			LibKeyCredentialRef: c.Browser.LibKeyCredentialRef,
+			DocumentDelivery:    c.Browser.DocumentDelivery,
 		}
 		return inst, inst.OpenURLBase != ""
 	}

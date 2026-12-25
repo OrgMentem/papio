@@ -29,6 +29,7 @@ const (
 	KindOpenAIREToken   Kind = "openaire_token"
 	KindILLiad          Kind = "illiad"
 	KindWebhook         Kind = "webhook"
+	KindLibKey          Kind = "libkey"
 
 	// MaxEncodedBytes fits Windows Credential Manager's blob limit and the
 	// macOS library's base64-encoded security command, including its arguments.
@@ -98,7 +99,7 @@ func (r Record) Validate() error {
 
 func apiKeyKind(kind Kind) bool {
 	switch kind {
-	case KindTypeSafe, KindOpenAlex, KindSemanticScholar, KindCORE, KindCrossrefTDM, KindOpenAIREToken, KindILLiad:
+	case KindTypeSafe, KindOpenAlex, KindSemanticScholar, KindCORE, KindCrossrefTDM, KindOpenAIREToken, KindILLiad, KindLibKey:
 		return true
 	default:
 		return false

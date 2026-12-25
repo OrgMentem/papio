@@ -141,10 +141,16 @@ type Service struct {
 	Discovery         WorkLookup
 	DOIRegistry       DOIRegistry
 	LandingReader     LandingReader
-	Fetch             FetchFunc
-	Validate          ValidateFunc
-	Sanitize          SanitizeFunc
-	AutoImporter      AutoImporter
+	// LibKey answers for profiles in LibKey api mode (ADR-0016). Nil keeps
+	// every profile on its OpenURL or keyless LibKey.io route.
+	LibKey InstitutionRouter
+	// IntegrityNotices receives the notices LibKey reports. Nil keeps them in
+	// the job's history only.
+	IntegrityNotices IntegrityNotices
+	Fetch            FetchFunc
+	Validate         ValidateFunc
+	Sanitize         SanitizeFunc
+	AutoImporter     AutoImporter
 	// ZoteroDesktop, when set, lets an import that needs Zotero desktop wait
 	// for it instead of failing while it is closed (see zotero_desktop.go).
 	ZoteroDesktop ZoteroDesktop
@@ -873,6 +879,9 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 		all = append(all, siblings...)
 		plan.merge(siblingPlan)
 		searchedBasis = basis
+	}
+	if len(all) == 0 {
+		all = append(all, s.libKeyCandidates(ctx, row, plan)...)
 	}
 
 	ranked, evidence := resolver.Rank(row.Policy.DesiredVersion, all)
@@ -1970,8 +1979,8 @@ func (s *Service) recoverOABrowserHint(ctx context.Context, jobID string, live m
 		if urlKey == "" {
 			continue
 		}
-		if candidate, ok := live[urlKey]; ok && candidate.AccessBasis == resolver.AccessOpen && strings.HasPrefix(candidate.URL, "https://") {
-			return candidate.URL
+		if candidate, ok := live[urlKey]; ok && candidate.AccessBasis == resolver.AccessOpen && browserURLFor(candidate) != "" {
+			return browserURLFor(candidate)
 		}
 	}
 	return ""
@@ -2133,8 +2142,8 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 		if candidate.AccessBasis != resolver.AccessOpen {
 			return nil
 		}
-		if oaBrowserURL == "" && strings.HasPrefix(candidate.URL, "https://") {
-			oaBrowserURL = candidate.URL
+		if target := browserURLFor(candidate); oaBrowserURL == "" && target != "" {
+			oaBrowserURL = target
 			if err := s.Jobs.RecordEvent(ctx, row.ID, oaBrowserHintEventKind, map[string]any{"url_key": stored.URLKey}); err != nil {
 				return err
 			}
@@ -2219,6 +2228,13 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 					if ok {
 						continue
 					}
+					ok, err = s.libKeyHop(ctx, row, live)
+					if err != nil {
+						return err
+					}
+					if ok {
+						continue
+					}
 				}
 			}
 			break
@@ -2261,8 +2277,8 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			// and route it to the OA browser handoff below instead of a
 			// dead-end manual_download. Paywalled landing pages keep the manual
 			// route (or the institutional handoff exhaustedCandidates builds).
-			if oaBrowserURL == "" && candidate.AccessBasis == resolver.AccessOpen && strings.HasPrefix(candidate.URL, "https://") {
-				oaBrowserURL = candidate.URL
+			if target := browserURLFor(candidate); oaBrowserURL == "" && candidate.AccessBasis == resolver.AccessOpen && target != "" {
+				oaBrowserURL = target
 				// Non-direct rows become skipped below and never re-enter the
 				// pending queue. Preserve the route across an unrelated retry,
 				// with the same fresh-URL requirement as a blocked direct PDF.
@@ -2428,7 +2444,7 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			s.observeFetchAttempt(ctx, attempt, class, detail)
 			s.observeRateLimit(ctx, err)
 			if oaBrowserURL == "" && isOABrowserBlocked(candidate, err) {
-				oaBrowserURL = candidate.URL
+				oaBrowserURL = browserURLFor(candidate)
 				// Durable so a later pass whose pending queue is already
 				// empty still knows this candidate is browser-recoverable OA
 				// (see recoverOABrowserHint). Only url_key is stored — never
@@ -2979,6 +2995,9 @@ func (s *Service) exhaustedCandidates(ctx context.Context, row *job.Row, from, r
 				decision.Blocker = job.InstitutionCutoverBlockerNoLegalRoute
 			}
 		case hasBase && base != "" && !institutionalExhausted:
+			// The bridge opens the route this lookup leaves in memory; without
+			// one it opens the plain OpenURL.
+			s.lookUpLibKey(ctx, row)
 			var detail string
 			if !row.Work.HasFetchableIdentifier() && row.Work.ISBN != "" {
 				// ISBN is an assisted-only rescue: persist the narrower
@@ -4329,7 +4348,7 @@ func (s *Service) openDeliveryPrefillAction(ctx context.Context, row *job.Row, f
 // illiad transport call fails, without a second Create attempt.
 func (s *Service) parkDeliveryPrefill(ctx context.Context, row *job.Row, from string, dd *config.DocumentDelivery) error {
 	if _, err := s.Jobs.OpenHumanAction(ctx, row.ID, job.ActionKindDocumentDelivery,
-		DeliveryPrefillActionDetail(dd.BaseURL), job.Access(false, "")); err != nil {
+		DeliveryPrefillActionDetail(s.deliveryFormURL(ctx, row, dd)), job.Access(false, "")); err != nil {
 		return err
 	}
 	return s.park(ctx, row.ID, from, job.StateAwaitingHuman, deliveryCutoverDetail(ctx, map[string]any{"reason": "document_delivery_prefill"}))

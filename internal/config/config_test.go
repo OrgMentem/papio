@@ -1076,9 +1076,37 @@ func TestLibKeyConfigValidationFailsClosed(t *testing.T) {
 			wantErr: "libkey_library_id is set",
 		},
 		{
-			name:    "api mode is not implemented",
-			body:    "[browser]\nopenurl_base_url = \"https://resolver.example.edu/openurl\"\nlibkey_mode = \"api\"\n",
-			wantErr: "not implemented",
+			name:    "api mode without a library id",
+			body:    "[browser]\nopenurl_base_url = \"https://resolver.example.edu/openurl\"\nlibkey_mode = \"api\"\nlibkey_api_key = \"synthetic-key\"\n",
+			wantErr: "libkey_library_id",
+		},
+		{
+			name:    "api mode without any key",
+			body:    "[browser]\nopenurl_base_url = \"https://resolver.example.edu/openurl\"\nlibkey_mode = \"api\"\nlibkey_library_id = 1234\n",
+			wantErr: "needs a Third Iron key",
+		},
+		{
+			name: "api mode with the shared key",
+			body: "[browser]\nopenurl_base_url = \"https://resolver.example.edu/openurl\"\nlibkey_mode = \"api\"\nlibkey_library_id = 1234\n[sources.libkey]\nenabled = true\napi_key = \"synthetic-key\"\n",
+		},
+		{
+			name: "api mode with a key reference on a named profile",
+			body: "[browser.resolvers.campus]\nopenurl_base_url = \"https://campus.example.edu/openurl\"\nlibkey_mode = \"api\"\nlibkey_library_id = 1234\nlibkey_credential_ref = \"env:CAMPUS_LIBKEY\"\n",
+		},
+		{
+			name:    "a key and a reference together",
+			body:    "[browser.resolvers.campus]\nopenurl_base_url = \"https://campus.example.edu/openurl\"\nlibkey_mode = \"api\"\nlibkey_library_id = 1234\nlibkey_api_key = \"synthetic-key\"\nlibkey_credential_ref = \"env:CAMPUS_LIBKEY\"\n",
+			wantErr: "browser.resolvers.campus.libkey cannot combine",
+		},
+		{
+			name:    "a key with LibKey off is silently-dead config",
+			body:    "[browser]\nopenurl_base_url = \"https://resolver.example.edu/openurl\"\nlibkey_api_key = \"synthetic-key\"\n",
+			wantErr: "libkey_mode is not",
+		},
+		{
+			name:    "api mode without an OpenURL base is silently-dead config",
+			body:    "[browser]\nlibkey_mode = \"api\"\nlibkey_library_id = 1234\nlibkey_api_key = \"synthetic-key\"\n",
+			wantErr: "requires browser.openurl_base_url",
 		},
 		{
 			name:    "unknown mode",

@@ -1,0 +1,362 @@
+// Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+package libkey
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"papio/internal/budget"
+	"papio/internal/config"
+	"papio/internal/fetch"
+	"papio/internal/resolver"
+	"papio/internal/work"
+)
+
+// Every fixture is synthetic. The field names and address shapes follow Third
+// Iron's published discovery-service adapters.
+const (
+	testToken = "synthetic-token-0123456789"
+	testDOI   = "10.1000/synthetic.1"
+	resolverB = "https://resolver.example.edu/openurl"
+)
+
+type fakeCredentials struct {
+	source config.Source
+	insts  map[string]config.Institution
+}
+
+func (f fakeCredentials) SourcePolicy(string) config.Source { return f.source }
+func (f fakeCredentials) InstitutionFor(name string) (config.Institution, bool) {
+	if name == "" {
+		name = "default"
+	}
+	inst, ok := f.insts[name]
+	return inst, ok
+}
+
+type fakeBudgets struct {
+	err      error
+	acquired []string
+	deferred []time.Time
+}
+
+func (f *fakeBudgets) Acquire(_ context.Context, source string, policy config.Source, _ float64) error {
+	f.acquired = append(f.acquired, source+" "+budget.IdentityFor(policy))
+	return f.err
+}
+func (f *fakeBudgets) Defer(_ context.Context, _ string, _ config.Source, until time.Time) error {
+	f.deferred = append(f.deferred, until)
+	return nil
+}
+
+type fakeHTTP struct {
+	status  int
+	body    string
+	header  http.Header
+	err     error
+	request []*http.Request
+}
+
+func (f *fakeHTTP) Do(r *http.Request) (*http.Response, error) {
+	f.request = append(f.request, r)
+	if f.err != nil {
+		return nil, f.err
+	}
+	header := f.header
+	if header == nil {
+		header = http.Header{}
+	}
+	return &http.Response{StatusCode: f.status, Header: header, Body: io.NopCloser(strings.NewReader(f.body))}, nil
+}
+
+func apiInstitution() config.Institution {
+	return config.Institution{OpenURLBase: resolverB, LibKeyMode: config.LibKeyModeAPI, LibKeyLibraryID: 1234}
+}
+
+type harness struct {
+	router  *Router
+	http    *fakeHTTP
+	budgets *fakeBudgets
+	now     time.Time
+}
+
+func newHarness(status int, body string) *harness {
+	h := &harness{http: &fakeHTTP{status: status, body: body}, budgets: &fakeBudgets{}, now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	h.router = NewRouter(Options{
+		Client: h.http, Budgets: h.budgets, Now: func() time.Time { return h.now },
+		Credentials: fakeCredentials{
+			source: config.Source{Enabled: true, APIKey: testToken},
+			insts: map[string]config.Institution{
+				"default": apiInstitution(),
+				"campus":  {OpenURLBase: "https://campus.example.edu/openurl", LibKeyMode: config.LibKeyModeAPI, LibKeyLibraryID: 77, LibKeyAPIKey: "campus-own-key"},
+				"linked":  {OpenURLBase: resolverB, LibKeyMode: config.LibKeyModeLink, LibKeyLibraryID: 9},
+				"locked":  {OpenURLBase: resolverB, LibKeyMode: config.LibKeyModeAPI, LibKeyLibraryID: 9, LibKeyCredentialRef: "env:MISSING"},
+			},
+		},
+	})
+	return h
+}
+
+func record(fields string) string {
+	return fmt.Sprintf(`{"data":{"id":555,"type":"articles","doi":%q,"title":"A synthetic article"%s}}`, testDOI, fields)
+}
+
+func doiWork() work.Work { return work.Work{DOI: testDOI} }
+
+func TestResolveDecomposesOneResponse(t *testing.T) {
+	h := newHarness(200, record(`,
+		"openAccess":false,
+		"fullTextFile":"https://libkey.io/libraries/1234/articles/555/full-text-file?utm_source=api_1",
+		"contentLocation":"https://libkey.io/libraries/1234/articles/555/content-location",
+		"retractionNoticeUrl":"https://libkey.io/libraries/1234/10.1000/synthetic.1",
+		"expressionOfConcernNoticeUrl":"",
+		"problematicJournalArticleNoticeUrl":"https://libkey.io/libraries/1234/10.1000/synthetic.1.problematic",
+		"linkResolverOpenUrl":"https://resolver.example.edu/openurl?rft_id=info:doi/10.1000/synthetic.1",
+		"documentDeliveryFulfillmentUrl":"https://libkey.io/libraries/1234/10.1000/synthetic.1/document-delivery-fulfillment",
+		"bestIntegratorLink":{"bestLink":"https://libkey.io/libraries/1234/10.1000/synthetic.1","linkType":"retraction"}`))
+	got := h.router.Resolve(context.Background(), "", doiWork())
+	res := got.Resolution
+	if got.Outcome != OutcomeResolved || !got.Fresh {
+		t.Fatalf("lookup = %+v", got)
+	}
+	if strings.Join(res.IntegrityNotices, ",") != "retraction,problematic_journal" {
+		t.Errorf("notices = %v", res.IntegrityNotices)
+	}
+	if res.OpenCandidate != nil {
+		t.Error("an entitled copy is not an open-access candidate")
+	}
+	if res.FullTextRoute == nil || res.LandingRoute == nil || res.ResolverRoute == nil || res.DeliveryRoute == nil || res.RejectedRoutes != 0 {
+		t.Fatalf("resolution = %+v, want every route kept apart", res)
+	}
+	// The alert page is what bestIntegratorLink names; the browser gets the article.
+	if res.BrowserURL() != "https://libkey.io/libraries/1234/articles/555/full-text-file?utm_source=api_1" {
+		t.Errorf("browser route = %s", res.BrowserURL())
+	}
+	sent := h.http.request[0].URL
+	if sent.String() != "https://public-api.thirdiron.com/public/v1/libraries/1234/articles/doi/10.1000%2Fsynthetic.1?access_token="+testToken {
+		t.Errorf("request does not match the documented lookup path")
+	}
+}
+
+func TestOpenAccessIsACandidateNotARoute(t *testing.T) {
+	h := newHarness(200, record(`,"openAccess":true,"fullTextFile":"https://libkey.io/libraries/1234/articles/555/full-text-file","contentLocation":"https://libkey.io/libraries/1234/articles/555/content-location"`))
+	res := h.router.Resolve(context.Background(), "", doiWork()).Resolution
+	c := res.OpenCandidate
+	if c == nil || !c.Direct || c.AccessBasis != resolver.AccessOpen || c.Source != config.SourceLibKey {
+		t.Fatalf("candidate = %+v", c)
+	}
+	if c.Landing != "https://doi.org/"+testDOI {
+		t.Errorf("landing = %q, want the DOI: it is stored, so it must hold no article id", c.Landing)
+	}
+	if res.BrowserURL() != "" {
+		t.Errorf("open access also produced an institutional route %q", res.BrowserURL())
+	}
+	h = newHarness(200, record(`,"openAccess":true,"contentLocation":"https://libkey.io/libraries/1234/articles/555/content-location"`))
+	if c := h.router.Resolve(context.Background(), "", doiWork()).Resolution.OpenCandidate; c == nil || c.Direct {
+		t.Fatalf("landing-only candidate = %+v, want a non-direct candidate", c)
+	}
+}
+
+func TestRoutePolicyRejects(t *testing.T) {
+	for name, field := range map[string]string{
+		"http":                  `"fullTextFile":"http://libkey.io/libraries/1234/articles/5/full-text-file"`,
+		"other host":            `"fullTextFile":"https://libkey.io.evil.example/libraries/1234/articles/5"`,
+		"suffix host":           `"contentLocation":"https://notlibkey.io/libraries/1234/articles/5"`,
+		"another library":       `"contentLocation":"https://libkey.io/libraries/12345/articles/5"`,
+		"userinfo":              `"contentLocation":"https://user@libkey.io/libraries/1234/articles/5"`,
+		"other port":            `"contentLocation":"https://libkey.io:8443/libraries/1234/articles/5"`,
+		"echoed token":          `"contentLocation":"https://libkey.io/libraries/1234/articles/5?k=` + testToken + `"`,
+		"token parameter":       `"contentLocation":"https://libkey.io/libraries/1234/articles/5?access_token=x"`,
+		"unknown resolver":      `"linkResolverOpenUrl":"https://other-resolver.example.org/openurl"`,
+		"delivery elsewhere":    `"documentDeliveryFulfillmentUrl":"https://forms.example.org/request"`,
+		"delivery with article": `"documentDeliveryFulfillmentUrl":"https://libkey.io/libraries/1234/articles/5/document-delivery-fulfillment"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := newHarness(200, record(","+field)).router.Resolve(context.Background(), "", doiWork()).Resolution
+			if res.BrowserURL() != "" || res.DeliveryRoute != nil || res.RejectedRoutes != 1 {
+				t.Fatalf("resolution = %+v, want one rejected route", res)
+			}
+		})
+	}
+}
+
+func TestDeliveryRouteMayUseTheProfilesOwnHost(t *testing.T) {
+	inst := apiInstitution()
+	inst.DocumentDelivery = &config.DocumentDelivery{Kind: "libkey", AllowedHosts: []string{"forms.example.edu"}}
+	res, err := decode(strings.NewReader(record(`,"documentDeliveryFulfillmentUrl":"https://forms.example.edu/request"`)), 1<<20, doiWork(), inst, testToken)
+	if err != nil || res.DeliveryRoute == nil {
+		t.Fatalf("resolution = %+v, %v", res, err)
+	}
+}
+
+func TestOutcomesFallThrough(t *testing.T) {
+	leak := errors.New(`Get "https://public-api.thirdiron.com/x?access_token=` + testToken + `": refused`)
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		err    error
+		want   Outcome
+		calls  int // requests after a second identical lookup
+	}{
+		{name: "unknown work", status: 404, want: OutcomeNotFound, calls: 1},
+		{name: "unauthorized", status: 401, want: OutcomeCredentialRejected, calls: 1},
+		{name: "forbidden", status: 403, want: OutcomeCredentialRejected, calls: 1},
+		{name: "outage", status: 503, want: OutcomeUnavailable, calls: 1},
+		{name: "redirect", status: 302, want: OutcomeUnavailable, calls: 1},
+		{name: "transport", err: leak, want: OutcomeUnavailable, calls: 1},
+		{name: "not json", status: 200, body: "<html>", want: OutcomeInvalidResponse, calls: 1},
+		{name: "no record", status: 200, body: `{"data":null}`, want: OutcomeInvalidResponse, calls: 1},
+		{name: "another work", status: 200, body: `{"data":{"doi":"10.1000/other"}}`, want: OutcomeInvalidResponse, calls: 1},
+		{name: "no echoed identifier", status: 200, body: `{"data":{"fullTextFile":"https://libkey.io/libraries/1234/articles/5"}}`, want: OutcomeInvalidResponse, calls: 1},
+		{name: "oversized", status: 200, body: `{"data":{"doi":"10.1000/synthetic.1","title":"` + strings.Repeat("x", 1<<20) + `"}}`, want: OutcomeInvalidResponse, calls: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newHarness(test.status, test.body)
+			h.http.err = test.err
+			got := h.router.Resolve(context.Background(), "", doiWork())
+			if got.Outcome != test.want || got.Resolution.BrowserURL() != "" || got.Resolution.OpenCandidate != nil {
+				t.Fatalf("lookup = %+v, want %s with no route", got, test.want)
+			}
+			if strings.Contains(fmt.Sprintf("%+v", got), testToken) {
+				t.Fatal("the lookup result carries the token")
+			}
+			h.router.Resolve(context.Background(), "", doiWork())
+			if len(h.http.request) != test.calls {
+				t.Fatalf("requests = %d, want %d", len(h.http.request), test.calls)
+			}
+		})
+	}
+}
+
+func TestRejectedCredentialStopsOnlyThatCredential(t *testing.T) {
+	h := newHarness(401, "")
+	h.router.Resolve(context.Background(), "", doiWork())
+	got := h.router.Resolve(context.Background(), "", work.Work{DOI: "10.1000/second"})
+	if got.Outcome != OutcomeCredentialRejected || got.Fresh || len(h.http.request) != 1 {
+		t.Fatalf("second work = %+v after %d requests, want no retry loop", got, len(h.http.request))
+	}
+	h.http.status, h.http.body = 200, record("")
+	if got := h.router.Resolve(context.Background(), "campus", doiWork()); got.Outcome != OutcomeResolved {
+		t.Fatalf("another profile's own key = %+v, want it still usable", got)
+	}
+	if h.budgets.acquired[0] == h.budgets.acquired[1] {
+		t.Fatal("two keys shared one budget identity")
+	}
+	if strings.Contains(strings.Join(h.budgets.acquired, " "), testToken) {
+		t.Fatal("budget identity carries the key")
+	}
+}
+
+func TestRateLimitDefersTheSourceBudget(t *testing.T) {
+	for header, want := range map[string]time.Duration{"120": 2 * time.Minute, "": defaultRateLimitWait, "999999999999": maxRateLimitWait} {
+		h := newHarness(429, "")
+		h.http.header = http.Header{"Retry-After": {header}}
+		if got := h.router.Resolve(context.Background(), "", doiWork()); got.Outcome != OutcomeRateLimited {
+			t.Fatalf("lookup = %+v", got)
+		}
+		if len(h.budgets.deferred) != 1 || !h.budgets.deferred[0].Equal(h.now.Add(want)) {
+			t.Fatalf("Retry-After %q deferred to %v, want %v later", header, h.budgets.deferred, want)
+		}
+	}
+	h := newHarness(200, record(""))
+	h.budgets.err = &budget.ErrDeferred{Source: config.SourceLibKey, Until: h.now.Add(time.Hour)}
+	if got := h.router.Resolve(context.Background(), "", doiWork()); got.Outcome != OutcomeRateLimited || got.Fresh || len(h.http.request) != 0 {
+		t.Fatalf("deferred budget = %+v with %d requests", got, len(h.http.request))
+	}
+}
+
+func TestLookupIsOffWithoutConsentOrIdentifier(t *testing.T) {
+	h := newHarness(200, record(""))
+	for _, test := range []struct {
+		profile string
+		w       work.Work
+		want    Outcome
+	}{
+		{"linked", doiWork(), OutcomeOff},
+		{"unknown", doiWork(), OutcomeOff},
+		{"locked", doiWork(), OutcomeNoKey},
+		{"", work.Work{Title: "Only a title"}, OutcomeNoIdentifier},
+		{"", work.Work{DOI: "10.1000/../other"}, OutcomeNoIdentifier},
+	} {
+		if got := h.router.Resolve(context.Background(), test.profile, test.w); got.Outcome != test.want {
+			t.Errorf("%q %+v = %s, want %s", test.profile, test.w, got.Outcome, test.want)
+		}
+	}
+	h.router.credentials = fakeCredentials{source: config.Source{APIKey: testToken}, insts: map[string]config.Institution{"default": apiInstitution()}}
+	if got := h.router.Resolve(context.Background(), "", doiWork()); got.Outcome != OutcomeOff {
+		t.Errorf("disabled source = %s", got.Outcome)
+	}
+	if len(h.http.request) != 0 {
+		t.Fatalf("%d requests left the machine", len(h.http.request))
+	}
+}
+
+func TestPMIDLookupRequiresTheEchoedPMID(t *testing.T) {
+	h := newHarness(200, `{"data":{"pmid":12345,"doi":"10.1000/Synthetic.1","contentLocation":"https://libkey.io/libraries/1234/articles/5"}}`)
+	got := h.router.Resolve(context.Background(), "", work.Work{PMID: "12345"})
+	if got.Outcome != OutcomeResolved || got.Resolution.DOI != testDOI || got.Resolution.LandingRoute == nil {
+		t.Fatalf("lookup = %+v", got)
+	}
+	if !strings.HasSuffix(h.http.request[0].URL.Path, "/articles/pmid/12345") {
+		t.Fatalf("path = %s", h.http.request[0].URL.Path)
+	}
+	if got := h.router.Resolve(context.Background(), "", work.Work{PMID: "99999"}); got.Outcome != OutcomeInvalidResponse {
+		t.Fatalf("mismatched PMID = %+v", got)
+	}
+}
+
+func TestAnswersExpireAndStayPerProfile(t *testing.T) {
+	h := newHarness(200, record(`,"contentLocation":"https://libkey.io/libraries/1234/articles/5"`))
+	h.router.Resolve(context.Background(), "", doiWork())
+	if _, ok := h.router.Cached("default", doiWork()); !ok {
+		t.Fatal(`"" and "default" name one profile`)
+	}
+	if _, ok := h.router.Cached("campus", doiWork()); ok {
+		t.Fatal("one library's answer served another profile")
+	}
+	h.now = h.now.Add(resolutionTTL)
+	if _, ok := h.router.Cached("", doiWork()); ok {
+		t.Fatal("an expired answer is still served")
+	}
+	for i := range maxCacheEntries + 5 {
+		h.router.store(fmt.Sprint(i), Lookup{}, time.Hour)
+	}
+	if len(h.router.entries) > maxCacheEntries {
+		t.Fatalf("cache holds %d entries", len(h.router.entries))
+	}
+}
+
+// The production client must not follow a redirect: the address carries the
+// token, and a followed redirect would also send it as a Referer.
+func TestProductionClientNeverFollowsARedirect(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.EscapedPath())
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	}))
+	defer server.Close()
+	policy := fetch.DefaultPolicy()
+	policy.AllowHTTPLoopback = true
+	client, err := fetch.NewSecureHTTPClientNoRedirect(policy, nil, fetch.MetadataTransport(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := NewRouter(Options{Client: client, Budgets: &fakeBudgets{}, Credentials: fakeCredentials{
+		source: config.Source{Enabled: true, APIKey: testToken, BaseURLForDev: server.URL},
+		insts:  map[string]config.Institution{"default": apiInstitution()},
+	}})
+	if got := router.Resolve(context.Background(), "", doiWork()); got.Outcome != OutcomeUnavailable {
+		t.Fatalf("redirect = %+v", got)
+	}
+	if len(paths) != 1 || paths[0] != "/libraries/1234/articles/doi/10.1000%2Fsynthetic.1" {
+		t.Fatalf("requested paths = %v, want the lookup alone", paths)
+	}
+}

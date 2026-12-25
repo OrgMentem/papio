@@ -767,6 +767,11 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 		}
 		applyLibKey(&cfg.Browser, id)
 	}
+	if note, err := applyLibKeyEnvironmentKey(cfg, takeLibKeyEnvironmentKey()); err != nil {
+		return err
+	} else if note != "" {
+		initLine(out, true, "LibKey", note)
+	}
 	if input.extensionIDSet {
 		id, computedFrom, err := resolveChromeExtensionID(input.extensionID)
 		if err != nil {
@@ -1082,17 +1087,22 @@ func libKeyLibraryIDFromInput(input string) (int64, error) {
 	return 0, fmt.Errorf("no LibKey library id found in %q: paste a BrowZine/LibKey.io URL containing /libraries/<id> or the numeric id", s)
 }
 
-// applyLibKey records a library id as keyless link-mode routing, or clears
+// applyLibKey records a library id, as keyless link routing unless the profile
+// already uses the keyed lookup, or clears
 // LibKey routing entirely for id 0 — never a half-set pair, which strict
 // config validation would reject on the next load.
 func applyLibKey(b *config.Browser, id int64) {
 	if id > 0 {
-		b.LibKeyMode = "link"
+		// A profile already on the keyed lookup keeps it for a new id.
+		if b.LibKeyMode != config.LibKeyModeAPI {
+			b.LibKeyMode = config.LibKeyModeLink
+		}
 		b.LibKeyLibraryID = id
 		return
 	}
 	b.LibKeyMode = ""
 	b.LibKeyLibraryID = 0
+	b.LibKeyAPIKey, b.LibKeyCredentialRef = "", ""
 }
 
 // libKeyPromptDefault renders the current library id as the prompt default.

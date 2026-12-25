@@ -436,6 +436,7 @@ func Run(ctx context.Context, cfg config.Config, db *store.Store, capability pdf
 
 	checkSourceCredentials(cfg, add, credentials...)
 	checkResolverBases(cfg, add)
+	checkLibKey(cfg, add, credentials...)
 	checkDocumentDelivery(ctx, cfg, db, add, credentials...)
 	checkDiscoveryHealth(cfg, discoverySource, add)
 	sort.SliceStable(checks, func(i, j int) bool { return checks[i].Name < checks[j].Name })

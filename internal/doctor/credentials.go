@@ -45,6 +45,9 @@ func (v offlineCredentials) SourcePolicy(name string) config.Source {
 
 func (v offlineCredentials) InstitutionFor(name string) (config.Institution, bool) {
 	inst, ok := v.cfg.InstitutionFor(name)
+	if inst.LibKeyCredentialRef != "" {
+		inst.LibKeyAPIKey = ""
+	}
 	if inst.DocumentDelivery != nil && inst.DocumentDelivery.CredentialRef != "" {
 		dd := *inst.DocumentDelivery
 		dd.APIKey = ""
@@ -93,6 +96,7 @@ func credentialTargets(cfg config.Config) map[string]doctorCredentialTarget {
 		p := cfg.Sources[name]
 		targets["sources."+name] = doctorCredentialTarget{p.CredentialRef, p.Enabled || slices.Contains(discovery, name), name == config.SourceCORE || name == config.SourceCrossrefTDM}
 	}
+	addLibKeyCredentialTargets(cfg, targets)
 	agent := doctorCredentialTarget{required: true}
 	if cfg.Agent != nil {
 		agent.reference = cfg.Agent.CredentialRef
@@ -195,7 +199,9 @@ func checkCredentials(cfg config.Config, add func(string, string, string, string
 		} else if state == "ready" {
 			detail += "; resolved locally, provider authentication has not been tested"
 		} else if status == Warn && target.enabled && !target.required {
-			if strings.HasPrefix(resolved.Target, "sources.") {
+			if isLibKeyCredentialTarget(resolved.Target) {
+				detail += "; continuing with the institution's OpenURL route"
+			} else if strings.HasPrefix(resolved.Target, "sources.") {
 				detail += "; continuing with the supported keyless policy"
 			} else {
 				detail += "; manual prefill remains available"

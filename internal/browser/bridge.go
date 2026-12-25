@@ -52,6 +52,7 @@ import (
 	"papio/internal/preview"
 	"papio/internal/protocol"
 	"papio/internal/pulse"
+	"papio/internal/resolvers/libkey"
 	"papio/internal/routes"
 	"papio/internal/store"
 	"papio/internal/triage"
@@ -360,7 +361,9 @@ type Bridge struct {
 	captureStore *captures.Store
 	cfg          config.Config
 	pulse        *pulse.Service
-	cohorts      *batch.Cohorts
+	// libKey supplies the LibKey routes looked up for this daemon run.
+	libKey  libKeyRoutes
+	cohorts *batch.Cohorts
 	// grabs owns pdf_grabs (ADR-0020); constructed internally in NewBridge
 	// from jobs.S rather than threaded through the constructor signature —
 	// it shares the same *store.Store every other job.Store-backed accessor
@@ -2403,7 +2406,7 @@ func (b *Bridge) institutionalRoute(ctx context.Context, jobID string, p *protoc
 	}
 	// Resolve the route before acquiring, but never return it unless the
 	// daemon-durable permit transaction commits.
-	routeURL, ok := app.ResolveHumanActionURL(*action, *row, b.cfg.InstitutionFor)
+	routeURL, ok := b.resolveHumanActionURL(*action, *row)
 	if !ok || routeURL == "" {
 		result.Outcome, result.Detail = "not_eligible", "no current institutional route is available"
 		return b.frameInstitutionalRoute(jobID, result)
@@ -4587,7 +4590,7 @@ func (b *Bridge) handoffLink(ctx context.Context, request *protocol.HandoffLinkR
 			authorized, frameErr = result(outcome, detail, target)
 			return frameErr
 		}
-		target, ok := app.ResolveHumanActionURL(open.Action, open.Row, b.cfg.InstitutionFor)
+		target, ok := b.resolveHumanActionURL(open.Action, open.Row)
 		if !ok {
 			return setResult("not_openurl", "no usable handoff URL is configured for this job", "")
 		}
@@ -9063,7 +9066,7 @@ func (b *Bridge) handoffURL(row job.Row, action job.HumanAction) string {
 	if target, ok := app.DocumentDeliveryRetrievalHandoffURL(action.Detail); ok {
 		return target
 	}
-	return RouteURL(inst, row.Work)
+	return b.institutionRouteURL(inst, row)
 }
 
 // publisherSafetyDomain is the one provider fence for every DOI browser route.
@@ -13560,8 +13563,7 @@ func (b *Bridge) browserOfferHosts(row job.Row, action job.HumanAction, events [
 		hosts = append(hosts, host)
 	}
 	appendHost(offerHost)
-	libKeyURL := LibKeyURL(inst, row.Work)
-	if libKeyURL != "" && offerURL == libKeyURL {
+	if libkey.IsHost(offerHost) {
 		if host := resolverHost(inst.OpenURLBase); host != "" && host != libKeyHost {
 			appendHost(host)
 		}
