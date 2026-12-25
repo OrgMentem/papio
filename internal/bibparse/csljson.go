@@ -18,9 +18,11 @@ type cslJSONItem struct {
 }
 
 type cslJSONAuthor struct {
-	Literal string `json:"literal"`
-	Given   string `json:"given"`
-	Family  string `json:"family"`
+	Literal     string `json:"literal"`
+	Given       string `json:"given"`
+	Dropping    string `json:"dropping-particle"`
+	NonDropping string `json:"non-dropping-particle"`
+	Family      string `json:"family"`
 }
 
 type cslJSONIssued struct {
@@ -75,7 +77,8 @@ func cslJSONAuthors(authors []cslJSONAuthor) []string {
 			result = append(result, author.Literal)
 			continue
 		}
-		name := strings.TrimSpace(strings.Join([]string{author.Given, author.Family}, " "))
+		// Joining Fields drops the gaps that absent parts would leave.
+		name := strings.Join(strings.Fields(strings.Join([]string{author.Given, author.Dropping, author.NonDropping, author.Family}, " ")), " ")
 		if name != "" {
 			result = append(result, name)
 		}

@@ -168,3 +168,17 @@ func TestParseCSLJSONErrors(t *testing.T) {
 		})
 	}
 }
+
+// Reference managers export "van" and "de" as separate name-part fields.
+func TestParseCSLJSONKeepsNameParticles(t *testing.T) {
+	records, err := parseCSLJSON([]byte(`[{"title":"T","author":[
+		{"given":"Vincent","non-dropping-particle":"van","family":"Gogh"},
+		{"given":"Alexis","dropping-particle":"de","family":"Tocqueville"},
+		{"given":"Ada","family":"Lovelace"}]}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := records[0].Authors, []string{"Vincent van Gogh", "Alexis de Tocqueville", "Ada Lovelace"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("authors = %q, want %q", got, want)
+	}
+}
