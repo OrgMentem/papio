@@ -81,6 +81,8 @@ type workInput struct {
 	Container      string   `json:"container,omitempty"`
 }
 
+// discoveredWorkEnvelope lists every field of discovery.DiscoveredWork, so a
+// search row decodes while a misspelled field is still refused.
 type discoveredWorkEnvelope struct {
 	Work         json.RawMessage `json:"work"`
 	OpenAlexID   json.RawMessage `json:"openalex_id"`
@@ -90,6 +92,9 @@ type discoveredWorkEnvelope struct {
 	Abstract     json.RawMessage `json:"abstract"`
 	Owned        json.RawMessage `json:"owned"`
 	OwnedItemKey json.RawMessage `json:"owned_item_key"`
+	Source       json.RawMessage `json:"source"`
+	MatchScore   json.RawMessage `json:"match_score"`
+	MatchKind    json.RawMessage `json:"match_kind"`
 }
 
 // ParseWork decodes one bare work or discovered-work envelope with the same

@@ -17,9 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"papio/internal/discovery"
 	"papio/internal/ipc"
 	"papio/internal/ownership"
 	"papio/internal/protocol"
+	"papio/internal/work"
 	"papio/internal/zotio"
 
 	_ "modernc.org/sqlite"
@@ -1122,5 +1124,24 @@ func TestCheckRequestIDsRejectsConflictingWork(t *testing.T) {
 	}
 	if err := CheckRequestIDs([]protocol.WorkRequest{a, b}); err == nil {
 		t.Fatal("one request_id for two works accepted")
+	}
+}
+
+// The envelope a client forwards is the row discovery emits, so every field of
+// discovery.DiscoveredWork must decode.
+func TestParseWorkAcceptsEveryDiscoveredWorkField(t *testing.T) {
+	row, err := json.Marshal(discovery.DiscoveredWork{
+		Work: work.Work{DOI: "10.1000/example", Title: "Example"}, OpenAlexID: "W12345",
+		OwnedItemKey: "AB12CD34", Source: "openalex", MatchScore: 0.5, MatchKind: discovery.MatchWeak,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := ParseWork(row)
+	if err != nil {
+		t.Fatalf("ParseWork(%s): %v", row, err)
+	}
+	if request.Identifiers == nil || request.Identifiers.DOI != "10.1000/example" {
+		t.Fatalf("request identifiers = %#v", request.Identifiers)
 	}
 }
