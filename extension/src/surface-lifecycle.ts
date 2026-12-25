@@ -379,8 +379,18 @@ export class SurfaceLifecycle {
     }
     const inWorkWindow =
       tab.windowId !== undefined && tab.windowId === this.ctx.store().workWindowID;
-    const inPapioGroup =
+    // Each window has its own papio group and the store remembers one of them,
+    // so any other is recognized by title. A title proves nothing about a tab
+    // papio never recorded: there the group must also hold one papio owns.
+    let inPapioGroup =
       tab.groupId !== undefined && tab.groupId === this.ctx.store().handoffGroupID;
+    if (!inPapioGroup && tab.groupId !== undefined && tab.groupId >= 0) {
+      const group = await this.ctx.knownHandoffGroup(tab.groupId, tab.windowId);
+      inPapioGroup =
+        group !== undefined &&
+        (!unledgeredContainer ||
+          (await this.groupHasOwnedMember(group, await this.snapshotTabLedger())));
+    }
     // An unrecorded tab is papio's only by GROUP membership. The work window
     // is adopted from wherever papio's tabs live, which is the operator's own
     // window whenever the group sits there, so window membership alone would

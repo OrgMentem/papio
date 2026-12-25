@@ -32601,3 +32601,20 @@ test("the operator's own group titled papio is not merged into papio's group and
   expect(h.tabs.removed).not.toContain(mine.id!);
   expect(groupAfter).toBe(900);
 });
+
+test("a paper's tab in the first window's papio group closes after a second window got its own group", async () => {
+  const { h } = await tabGroupHarness({ ...emptyStore(), authEvidenceByOrigin: { "https://resolver.example.edu": 1_700_000_000_000 } });
+  await h.port.inbound(jobOffer("job_group_w1"));
+  const t1 = trackedTab(h, "job_group_w1");
+  const g1 = h.backend.store.handoffGroupID;
+  // Any second fold in another window: here papio's own keepalive tab.
+  h.tabs.currentWindowID = 2;
+  const ka = await h.tabs.create({ url: "https://resolver.example.edu/", active: false });
+  await h.bridge.foldKeepaliveTab(ka.id!);
+  expect(h.backend.store.handoffGroupID).not.toBe(g1);
+  expect(h.tabs.snapshot(t1)?.groupId).toBe(g1);
+  const from = h.port.posted.length;
+  await h.port.inbound(daemonCancel("job_group_w1", 9) as never);
+  await answerCloseRequests(h, from, 1, "unclaimed");
+  expect(h.tabs.removed).toContain(t1);
+});

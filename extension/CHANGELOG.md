@@ -230,6 +230,9 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **A finished paper's tab closes in every window.** With papers in the tab
+  groups of two windows, *papio* could close only those in the group it used
+  last; the others stayed open for good.
 - **Your own tab group named "papio" stays yours.** *papio* merged any group
   with that name into its own group in the same window, and later closed the
   tabs that had been in it. It now merges only groups that hold a tab it
