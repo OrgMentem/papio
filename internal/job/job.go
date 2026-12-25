@@ -3152,6 +3152,25 @@ func (js *Store) AcceptedIdentityReviewSHA256(ctx context.Context, candidateID i
 	return sha, nil
 }
 
+// CandidateReviewNamesBytes reports whether any resolved review of candidateID,
+// of either kind, recorded the digest of the bytes it was about. When one did,
+// the candidate's review_override can be checked against those bytes instead of
+// being trusted for whatever the candidate serves next.
+func (js *Store) CandidateReviewNamesBytes(ctx context.Context, candidateID int64) (bool, error) {
+	var named bool
+	err := js.S.DB().QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM human_actions
+			WHERE candidate_id = ?
+			  AND kind IN ('verify_identity', 'unsafe_pdf')
+			  AND status = 'resolved'
+			  AND COALESCE(quarantine_sha256, '') <> '')`, candidateID).Scan(&named)
+	if err != nil {
+		return false, fmt.Errorf("loading reviewed bytes of candidate %d: %w", candidateID, err)
+	}
+	return named, nil
+}
+
 type openHumanActionOptions struct {
 	binding                    *HumanActionBinding
 	requiresAuth               bool

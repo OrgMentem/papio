@@ -4761,8 +4761,12 @@ func (s *Service) validateCandidateWithConclusiveReview(
 	// only when they hash to it: a re-fetch under the same candidate that
 	// served other bytes is judged again in full by the automatic checks.
 	var acceptedSHA256 string
+	reviewNamesBytes := false
 	if stored.ReviewOverride {
-		if acceptedSHA256, err = s.Jobs.AcceptedIdentityReviewSHA256(ctx, stored.ID); err != nil {
+		if acceptedSHA256, err = s.Jobs.AcceptedIdentityReviewSHA256(ctx, stored.ID); err == nil {
+			reviewNamesBytes, err = s.Jobs.CandidateReviewNamesBytes(ctx, stored.ID)
+		}
+		if err != nil {
 			_ = s.Jobs.FinishAttempt(context.WithoutCancel(ctx), attempt, "error", 0, safeType(err))
 			return false, false, err
 		}
@@ -4810,6 +4814,12 @@ func (s *Service) validateCandidateWithConclusiveReview(
 		// A review bound the sanitized rewrite when the first pass made one.
 		operatorAccepted = operatorAccepted || (acceptedSHA256 != "" && strings.EqualFold(acceptedSHA256, result.SHA256))
 	}
+	// The override answers an identity doubt only for the bytes the operator
+	// was shown: other bytes, or an unsafe_pdf accept, leave the question open.
+	// The cost is one more review when a source serves a different file after
+	// the accept. An override whose review recorded no digest cannot be checked
+	// and keeps its original meaning.
+	identityOverride := stored.ReviewOverride && (operatorAccepted || !reviewNamesBytes)
 	active := report.Structural.HasJavaScript || report.Structural.HasEmbeddedFiles
 	needsIdentityReview := report.Text.NeedsReview || report.Identity.Result == pdf.IdentityReview
 	// A foreign front-matter DOI is the objection a conclusive review puts to
@@ -4852,12 +4862,12 @@ func (s *Service) validateCandidateWithConclusiveReview(
 		_ = os.Remove(result.TempPath)
 		return false, false, s.Jobs.Transition(ctx, row.ID, job.StateValidating, job.StateFetching,
 			map[string]any{"reason": "invalid_pdf"})
-	case conclusiveVeto.Blocks() && !stored.ReviewOverride:
-		// ReviewOverride still wins: it is set only by an explicit human
-		// review of the quarantined preview (ADR-0002), and without that
-		// escape a legitimately mismatched document (a chapter DOI against a
-		// book job) could never be accepted at all. A job selection never
-		// sets ReviewOverride, so picks stay gated.
+	case conclusiveVeto.Blocks() && !identityOverride:
+		// The operator's accept still wins: it comes only from an explicit
+		// human review of the quarantined preview (ADR-0002), and without
+		// that escape a legitimately mismatched document (a chapter DOI
+		// against a book job) could never be accepted at all. A job selection
+		// never sets ReviewOverride, so picks stay gated.
 		s.settleRejectedValidationAttempt(context.WithoutCancel(ctx), row.ID, attempt, "needs_review", "conclusive_doi_mismatch")
 		identityDetail := fmt.Sprintf("Document front matter DOI %s does not match this job", strings.Join(conclusiveVeto.DOIs, ", "))
 		if conclusiveVeto.Verdict == pdf.VetoAmbiguous {
@@ -4872,7 +4882,7 @@ func (s *Service) validateCandidateWithConclusiveReview(
 		}
 		parked, reviewErr := onConclusiveReview(ctx, row, review)
 		return false, parked, reviewErr
-	case needsIdentityReview && !stored.ReviewOverride:
+	case needsIdentityReview && !identityOverride:
 		s.settleRejectedValidationAttempt(ctx, row.ID, attempt, "needs_review", "semantic_or_identity_review")
 		_ = s.Jobs.MarkCandidate(ctx, stored.ID, "skipped")
 		if err := s.Jobs.ParkWithHumanAction(ctx, row.ID, job.StateValidating, job.StateNeedsReview, "verify_identity",
@@ -4899,7 +4909,7 @@ func (s *Service) validateCandidateWithConclusiveReview(
 		return false, false, err
 	}
 	identityResult := report.Identity.Result
-	if stored.ReviewOverride && (needsIdentityReview || foreignDOIOverride) {
+	if identityOverride && (needsIdentityReview || foreignDOIOverride) {
 		identityResult = "user_confirmed"
 	}
 	art := job.Artifact{
@@ -4919,7 +4929,7 @@ func (s *Service) validateCandidateWithConclusiveReview(
 	}
 	candidateID := stored.ID
 	acceptDetail := map[string]any{"candidate_id": stored.ID, "sha256": result.SHA256}
-	if stored.ReviewOverride && needsIdentityReview {
+	if identityOverride && needsIdentityReview {
 		acceptDetail["reason"] = "human_identity_override"
 	}
 	if operatorAccepted && (foreignDOIOverride || conclusiveVeto.Blocks()) {

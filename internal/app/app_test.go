@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -2136,6 +2137,122 @@ func TestAcceptedIdentityReviewRedownloadsWhenQuarantineIsMissing(t *testing.T) 
 	ready, err := jobs.Get(context.Background(), id)
 	if err != nil || ready.State != job.StateReady || fetches != 2 {
 		t.Fatalf("missing-review-file result = %+v; fetches=%d, err=%v", ready, fetches, err)
+	}
+}
+
+// An accept names one digest. When the reviewed file is gone and the source
+// serves other bytes, nobody has looked at those: they are judged again.
+func TestAcceptedIdentityReviewDoesNotCoverOtherRefetchedBytes(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := newTestService(t)
+	adapter := &fakeResolver{name: "fixture", cands: []resolver.Candidate{{
+		Source: "fixture", URL: "https://example.test/review-changed.pdf", Version: resolver.VersionPublished,
+		AccessBasis: resolver.AccessOpen, ReuseLicense: "unknown", Direct: true, IdentityConfidence: 1,
+	}}}
+	svc.Resolvers = []ResolverEntry{{Adapter: adapter, Policy: config.Source{Enabled: true}}}
+	fetches := 0
+	svc.Fetch = func(_ context.Context, _ resolver.Candidate, dest string) (fetch.Result, error) {
+		fetches++
+		body := pdfBytes(fmt.Sprintf("served body %d", fetches))
+		if err := os.WriteFile(dest, body, 0o600); err != nil {
+			return fetch.Result{}, err
+		}
+		sum := sha256.Sum256(body)
+		return fetch.Result{
+			TempPath: dest, SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(body)),
+			SniffedMIME: "application/pdf", ContentType: "application/pdf", HTTPStatus: 200,
+		}, nil
+	}
+	svc.Validate = func(context.Context, string, string, work.Work) (pdf.ValidationReport, error) {
+		return pdf.ValidationReport{
+			Payload: pdf.PayloadReport{OK: true}, Structural: pdf.StructuralReport{Valid: true, Pages: 2},
+			Text: pdf.TextReport{Chars: 2000}, Identity: pdf.IdentityDecision{Result: pdf.IdentityReview},
+		}, nil
+	}
+	id, err := svc.Submit(ctx, doiRequest("wr_review_changed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := jobs.ClaimNext(ctx, "first-worker", time.Minute)
+	if err != nil || row == nil {
+		t.Fatalf("first claim = %+v, %v", row, err)
+	}
+	if err := svc.Process(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	actions, err := jobs.ListHumanActions(ctx, true)
+	if err != nil || len(actions) != 1 {
+		t.Fatalf("review action = %+v, %v", actions, err)
+	}
+	reviewed := actions[0].QuarantineSHA256
+	if err := os.Remove(actions[0].QuarantinePath); err != nil {
+		t.Fatal(err)
+	}
+	if resolution, err := jobs.ResolveReviewCAS(ctx, job.ResolveReviewInput{
+		ActionID: actions[0].ID, Verdict: "accept", ExpectedRevision: actions[0].Revision, ExpectedSHA256: reviewed,
+	}); err != nil || resolution.Outcome != job.ReviewApplied {
+		t.Fatalf("accept review = %+v, %v", resolution, err)
+	}
+	row, err = jobs.ClaimNext(ctx, "second-worker", time.Minute)
+	if err != nil || row == nil || row.ID != id {
+		t.Fatalf("resumed claim = %+v, %v", row, err)
+	}
+	if err := svc.Process(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	got, err := jobs.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions, err = jobs.ListHumanActions(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != job.StateNeedsReview || fetches != 2 || len(actions) != 1 ||
+		actions[0].QuarantineSHA256 == "" || actions[0].QuarantineSHA256 == reviewed {
+		t.Fatalf("unreviewed bytes after refetch: state=%s artifact=%s fetches=%d actions=%+v; want needs_review on the new bytes",
+			got.State, got.ArtifactSHA256, fetches, actions)
+	}
+}
+
+// An unsafe_pdf accept answers a question about active content. When the file
+// turns out clean afterwards, a doubt about which work it is still goes to the
+// operator, who was never asked.
+func TestAcceptedUnsafeReviewDoesNotAnswerAnIdentityDoubt(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := newTestService(t)
+	row, candidate, body, tempPath, bytesSHA := seedValidatingCandidate(t, svc, jobs, "wr_unsafe_accept_identity", "unsafe-accept", "unsafe accept")
+	if _, err := jobs.S.DB().ExecContext(ctx, `UPDATE candidates SET review_override = 1 WHERE id = ?`, candidate.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jobs.S.DB().ExecContext(ctx, `INSERT INTO human_actions
+		(job_id, kind, status, detail, created_at, resolved_at, candidate_id, quarantine_path, quarantine_sha256)
+		VALUES (?, 'unsafe_pdf', 'resolved', 'reviewed', '2026-09-23T00:00:00Z', '2026-09-23T00:00:01Z', ?, ?, ?)`,
+		row.ID, candidate.ID, tempPath, bytesSHA); err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := jobs.GetCandidate(ctx, candidate.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Validate = func(context.Context, string, string, work.Work) (pdf.ValidationReport, error) {
+		return pdf.ValidationReport{
+			Payload: pdf.PayloadReport{OK: true}, Structural: pdf.StructuralReport{Valid: true, Pages: 2},
+			Text: pdf.TextReport{Chars: 2000}, Identity: pdf.IdentityDecision{Result: pdf.IdentityReview},
+		}, nil
+	}
+	accepted, parked, err := svc.validateCandidate(ctx, row, candidate, fetch.Result{
+		TempPath: tempPath, SHA256: bytesSHA, SizeBytes: int64(len(body)), SniffedMIME: "application/pdf",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions, err := jobs.ListHumanActions(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accepted || !parked || len(actions) != 1 || actions[0].Kind != "verify_identity" {
+		t.Fatalf("accepted=%t parked=%t actions=%+v; want one open verify_identity", accepted, parked, actions)
 	}
 }
 
