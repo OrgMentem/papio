@@ -209,6 +209,7 @@ func (r *Runner) executeGenericBackfill(ctx context.Context, watched Watch, sour
 			break
 		}
 		if errors.Is(err, sql.ErrNoRows) {
+			request.Tags = watched.Tags
 			data, err := json.Marshal(request)
 			if err != nil {
 				return result, err

@@ -119,6 +119,7 @@ type Manifest struct {
 	SourceDigest       string          `json:"source_digest"`
 	Format             bibparse.Format `json:"format"`
 	Collection         string          `json:"collection,omitempty"`
+	Tags               []string        `json:"tags,omitempty"`
 	Resolver           string          `json:"resolver,omitempty"`
 	LibraryFingerprint string          `json:"library_fingerprint"`
 	ZotioExecutable    string          `json:"zotio_executable"`

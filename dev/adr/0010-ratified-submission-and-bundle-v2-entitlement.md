@@ -44,7 +44,7 @@ within the `work-request/1` document the identity subset `schema_version`,
 `conservative | assisted | delegated`.
 
 Deliberately **not** frozen, though still served: `resolver`, `sources_allow`,
-`sources_deny`, `max_cost_usd`, `collection`, `zotio_item_key`,
+`sources_deny`, `max_cost_usd`, `collection`, `tags`, `zotio_item_key`,
 `desired_version`. These are operator policy, and a consumer must not pin
 *papio*'s policy vocabulary.
 

@@ -354,6 +354,10 @@ type Policy struct {
 	FetchMaxBytes  int64    `json:"fetch_max_bytes"`
 	AutoImport     bool     `json:"auto_import,omitempty"`
 	Collection     string   `json:"collection,omitempty"`
+	// ImportTags are the user-chosen Zotero tags the import puts on the
+	// paper's item. policy_json stores them (see storedPolicy); the wire shape
+	// of a job row does not carry them.
+	ImportTags []string `json:"-"`
 }
 
 // SourceAllowed applies the allow/deny lists (deny wins; empty allow = all).
@@ -674,7 +678,7 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 		}
 	}
 
-	polJSON, err := json.Marshal(pol)
+	polJSON, err := encodePolicy(pol)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -727,13 +731,18 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 	// Event detail is real JSON, built with encoding/json like RecordEvent:
 	// Go %q quoting emits \x escapes for non-printable bytes, which JSON
 	// rejects, so a hand-built detail can store invalid JSON.
-	createdJSON, err := json.Marshal(map[string]any{"request_id": requestID, "work": w.Describe()})
+	created := map[string]any{"request_id": requestID, "work": w.Describe()}
+	if len(pol.ImportTags) != 0 {
+		created["import_tags"] = pol.ImportTags
+	}
+	createdJSON, err := json.Marshal(created)
 	if err != nil {
 		return CreateResult{}, fmt.Errorf("encoding job.created detail: %w", err)
 	}
 	createdDetail := string(createdJSON)
 	if recheckOf != "" {
-		createdJSON, err = json.Marshal(map[string]any{"request_id": requestID, "work": w.Describe(), "recheck_of": recheckOf})
+		created["recheck_of"] = recheckOf
+		createdJSON, err = json.Marshal(created)
 		if err != nil {
 			return CreateResult{}, fmt.Errorf("encoding job.created detail: %w", err)
 		}
@@ -2396,7 +2405,7 @@ func (js *Store) Get(ctx context.Context, jobID string) (*Row, error) {
 	if terminal.Valid && terminal.String != "" {
 		r.TerminalReason = string(NormalizeTerminalReason(terminal.String))
 	}
-	if err := json.Unmarshal([]byte(polJSON), &r.Policy); err != nil {
+	if err := decodePolicy(polJSON, &r.Policy); err != nil {
 		return nil, fmt.Errorf("job %s policy: %w", jobID, err)
 	}
 	ids, err := db.QueryContext(ctx, `SELECT kind, value FROM identifiers WHERE work_request_id = ?`, r.WorkRequestID)
@@ -4394,7 +4403,7 @@ func (js *Store) queryOpenHandoffJobs(ctx context.Context, queryer handoffQuerye
 		item.Row.SelectedCandidateID = selectedID.Int64
 		item.Row.Work.DOI, item.Row.Work.PMID, item.Row.Work.ArXiv = doi, pmid, arxiv
 		item.Row.Work.ISBN, item.Row.Work.OpenAlex, item.Row.Work.PMCID = isbn, openalex, pmcid
-		if err := json.Unmarshal([]byte(policyJSON), &item.Row.Policy); err != nil {
+		if err := decodePolicy(policyJSON, &item.Row.Policy); err != nil {
 			_ = result.Close()
 			return nil, false, fmt.Errorf("job %s policy: %w", item.Row.ID, err)
 		}

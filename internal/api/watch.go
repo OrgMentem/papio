@@ -32,6 +32,14 @@ func editWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.Syste
 	if err := ipc.DecodeParams(raw, &input); err != nil {
 		return badParams(err)
 	}
+	updated, rpcErr := updateWatch(ctx, input, system)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	return marshal(updated)
+}
+
+func updateWatch(ctx context.Context, input watch.EditInput, system *bootstrap.System) (*watch.Watch, *ipc.RPCError) {
 	if system == nil || system.Watches == nil {
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "watchlists are not configured"}
 	}
@@ -40,9 +48,10 @@ func editWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.Syste
 		return nil, &ipc.RPCError{Code: "not_found", Message: fmt.Sprintf("watch %d not found; run `papio watch list` to see watch ids", input.ID)}
 	}
 	if err != nil {
-		return watchInputFailure(err)
+		_, rpcErr := watchInputFailure(err)
+		return nil, rpcErr
 	}
-	return marshal(updated)
+	return updated, nil
 }
 
 // WatchChangeTriggersResult is watch.change_triggers_v1: the on-change

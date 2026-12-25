@@ -46,7 +46,7 @@ func PolicyMatches(cfg config.Config, manifest *Manifest) error {
 func SubmitOptions(cfg config.Config, manifest *Manifest) batch.SubmitOptions {
 	autoImport := false
 	created, _ := time.Parse(time.RFC3339Nano, manifest.CreatedAt)
-	return batch.SubmitOptions{IdentityScope: manifest.ID, AutoImport: &autoImport, Collection: manifest.Collection, Resolver: manifest.Resolver, Label: manifest.ID, Holdings: strings.TrimSpace(cfg.Zotio.Executable) == "" && len(cfg.Library.Sources) > 0, LibraryFingerprint: manifest.LibraryFingerprint, Now: created}
+	return batch.SubmitOptions{IdentityScope: manifest.ID, AutoImport: &autoImport, Collection: manifest.Collection, Tags: manifest.Tags, Resolver: manifest.Resolver, Label: manifest.ID, Holdings: strings.TrimSpace(cfg.Zotio.Executable) == "" && len(cfg.Library.Sources) > 0, LibraryFingerprint: manifest.LibraryFingerprint, Now: created}
 }
 
 // Progress counts the distinct jobs the submitted chunks hold. Active jobs fill

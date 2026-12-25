@@ -581,6 +581,11 @@ type Zotio struct {
 	// expressions of concern are never tagged. Off by default because it
 	// mutates the user's library; needs the retraction_watch source.
 	RetractionTags bool `toml:"retraction_tags"`
+	// ImportTags are Zotero tags put on every paper papio imports, beside the
+	// tags the request itself names. They are copied into a job's policy when
+	// it is queued. Empty by default, and omitted from a saved config when
+	// empty so an older strict-mode binary still loads it.
+	ImportTags []string `toml:"import_tags,omitempty"`
 	// UnavailableRecheckDays is how long an unavailable outcome parks an item
 	// before backfill re-checks it (OA availability drifts upward). Range
 	// 1..365, default 14.
@@ -1644,6 +1649,9 @@ func (c *Config) validate() error {
 	}
 	if c.Zotio.UnavailableRecheckDays < 1 || c.Zotio.UnavailableRecheckDays > 365 {
 		return fmt.Errorf("zotio.unavailable_recheck_days must be in 1..365")
+	}
+	if err := protocol.ValidateTags("zotio.import_tags", c.Zotio.ImportTags); err != nil {
+		return err
 	}
 	if strings.TrimSpace(c.Zotio.Executable) == "" && c.Zotio.ExceptionTags {
 		return fmt.Errorf("zotio.exception_tags requires zotio.executable")

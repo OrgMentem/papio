@@ -290,7 +290,7 @@ func (r *Runner) submitDigestEntriesLocked(ctx context.Context, watchID int64, e
 		return 0, nil
 	}
 
-	manifest := batch.NewManifest(eligibleWorks, "watch: "+watch.Label, watch.Collection, r.now())
+	manifest := batch.NewManifest(withTags(eligibleWorks, watch.Tags), "watch: "+watch.Label, watch.Collection, r.now())
 	for i := range manifest.Works {
 		requestID := batch.RequestID(fmt.Sprintf("watch-%d", watch.ID), manifest.Works[i].Work)
 		manifest.Works[i].RequestID = requestID
@@ -1048,6 +1048,7 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 		queued, err := r.Backfill.QueueMissingPDF(ctx, zotio.QueueOptions{
 			Collection: watch.Collection,
 			Limit:      watch.PerRunCap,
+			Tags:       watch.Tags,
 		})
 		if err != nil {
 			return result, fmt.Errorf("queueing missing PDFs: %w", err)
@@ -1150,7 +1151,7 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 	for i, request := range scan.fresh {
 		queuedWorks[i] = request.Work
 	}
-	manifest := batch.NewManifest(queuedWorks, "watch: "+watch.Label, watch.Collection, runStart)
+	manifest := batch.NewManifest(withTags(queuedWorks, watch.Tags), "watch: "+watch.Label, watch.Collection, runStart)
 	for i := range manifest.Works {
 		requestID := batch.RequestID(fmt.Sprintf("watch-%d", watch.ID), manifest.Works[i].Work)
 		manifest.Works[i].RequestID = requestID

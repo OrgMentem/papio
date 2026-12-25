@@ -61,6 +61,7 @@ papio acquire [identifier] [flags]
 | `--request-id` | `string` |  | convergence key: resubmitting it returns the same still-live job; once that job finishes, the same key queues a fresh attempt |
 | `--resolver` | `string` |  | named institutional OpenURL resolver profile |
 | `--source` | `stringSlice` | `[]` | allow only this source (repeatable) |
+| `--tag` | `stringArray` | `[]` | Zotero tag to add to the imported item (repeatable; commas are part of the name) |
 | `--title` | `string` |  | work title |
 | `--wait` | `bool` | `false` | wait for a terminal or human-action state |
 | `--year` | `int` | `0` | publication year |
@@ -535,6 +536,7 @@ papio campaign import <file> [flags]
 | `--auto` | `bool` | `false` | start the campaign too: the daemon submits every chunk with no further command |
 | `--collection` | `string` |  | destination collection; automatic Zotero import stays off |
 | `--resolver` | `string` |  | institution resolver profile |
+| `--tag` | `stringArray` | `[]` | Zotero tag to add to the imported item (repeatable; commas are part of the name) |
 
 ### `papio campaign list`
 
@@ -1857,6 +1859,7 @@ papio watch add [query] [flags]
 | `--oa-only` | `bool` | `false` | return only open-access works |
 | `--on-change` | `bool` | `false` | backfill only: also run soon after an item is added to Zotero (zotio 0.36.0+) |
 | `--source` | `string` |  | search only this discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured) |
+| `--tag` | `stringArray` | `[]` | Zotero tag to add to the imported item (repeatable; commas are part of the name) |
 | `--year-from` | `int` | `0` | minimum publication year |
 | `--year-to` | `int` | `0` | maximum publication year |
 
@@ -1930,6 +1933,7 @@ papio watch edit <id> [flags]
 | `--limit-per-run` | `int` | `0` | maximum papers per run (1-50) |
 | `--oa-only` | `bool` | `false` | return only open-access works |
 | `--on-change` | `bool` | `false` | Zotero backfill only: also run soon after an item is added, with zotio 0.36.0+ (=false turns it off) |
+| `--tag` | `stringArray` | `[]` | Zotero tag for papers queued from now on (repeatable; replaces the watch's tags, and one empty value clears them) |
 | `--year-from` | `int` | `0` | minimum publication year (0 clears) |
 | `--year-to` | `int` | `0` | maximum publication year (0 clears) |
 

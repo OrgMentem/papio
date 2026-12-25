@@ -143,6 +143,9 @@ One line each; run `papio <command> --help` for the full flag set.
   MEDLINE/NBIB, or a plain list with one DOI, arXiv id, PMID, or PMCID per line (`#` comments
   allowed; `-` reads stdin). The reliable way to ingest a discovery interface's own
   export.
+- **`--tag <name>`** (repeatable) — Zotero tags for the imported papers, on `acquire`,
+  `acquire --batch`, `acquire --from-zotio`, `campaign import`, and `watch add|edit`. Use only
+  tags the user asked for: papio adds them after import and never removes them.
 - **`acquire --from-zotio`** — Queue Zotero items that have no attached PDF (`--limit`).
   It refuses `--auto-import`, `--wait`, `--force`, `--resolver`, and every one-work
   identity flag; import policy for those jobs comes from config (`zotio.auto_import`).

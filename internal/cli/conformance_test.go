@@ -127,8 +127,8 @@ var commandClassification = map[string]commandClass{
 	"papio campaign status":            {kind: kindStructured, rpcMethods: []string{"campaigns.status_v1"}},
 	"papio campaign report":            {kind: kindStructured, rpcMethods: []string{"jobs.get", "jobs.disposition"}},
 	"papio watch":                      {kind: kindNone},
-	"papio watch add":                  {kind: kindStructured, rpcMethods: []string{"watch.add"}},
-	"papio watch edit":                 {kind: kindStructured, rpcMethods: []string{"watch.edit_v1"}},
+	"papio watch add":                  {kind: kindStructured, rpcMethods: []string{"watch.add", "watch.add_v2"}},
+	"papio watch edit":                 {kind: kindStructured, rpcMethods: []string{"watch.edit_v1", "watch.edit_v2"}},
 	"papio watch backfill":             {kind: kindNone},
 	"papio watch backfill add":         {kind: kindStructured, rpcMethods: []string{"watch.backfill_add_v1"}},
 	"papio watch publication":          {kind: kindNone},
@@ -138,7 +138,7 @@ var commandClassification = map[string]commandClass{
 	"papio watch publication run":      {kind: kindStructured, rpcMethods: []string{"publication.watch_run_v1"}},
 	"papio watch publication pause":    {kind: kindStructured, rpcMethods: []string{"publication.watch_pause_v1"}},
 	"papio watch publication acquire":  {kind: kindStructured, rpcMethods: []string{"publication.acquire_v1"}},
-	"papio watch list":                 {kind: kindEnvelope, rowKey: "watches", rpcMethods: []string{"watch.list", "watch.change_triggers_v1"}},
+	"papio watch list":                 {kind: kindEnvelope, rowKey: "watches", rpcMethods: []string{"watch.list_v2", "watch.list", "watch.change_triggers_v1"}},
 	// watch digest also owns a "digest clear" subcommand; ExactArgs(1) on
 	// "digest" itself accepts a bare watch id, so no daemon state is needed
 	// to reach its --json path.

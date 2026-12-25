@@ -58,8 +58,13 @@ func campaignIdentifierRecords(data []byte) ([]bibparse.Record, error) {
 func newCampaignCommand(opt *options) *cobra.Command {
 	command := &cobra.Command{Use: "campaign", Short: "Stage a selected citation export in bounded acquisition chunks"}
 	var collection, resolver string
+	var tagValues []string
 	var auto bool
 	create := &cobra.Command{Use: "import <file>", Short: "Preview and persist up to 5,000 source records; --auto also starts the campaign", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		tags, err := parseTagFlag(tagValues)
+		if err != nil {
+			return err
+		}
 		file, err := os.Open(args[0])
 		if err != nil {
 			return err
@@ -90,7 +95,7 @@ func newCampaignCommand(opt *options) *cobra.Command {
 			return err
 		}
 		sum := sha256.Sum256(data)
-		manifest := campaignManifest{Version: 1, ID: job.NewID("campaign"), CreatedAt: store.FormatTime(time.Now()), SourceDigest: hex.EncodeToString(sum[:]), Format: format, Collection: collection, Resolver: resolver, LibraryFingerprint: cfg.LibraryFingerprint(), ZotioExecutable: cfg.Zotio.Executable, Records: []campaignRecord{}, Works: []protocol.WorkRequest{}, Chunks: []campaignChunk{}}
+		manifest := campaignManifest{Version: 1, ID: job.NewID("campaign"), CreatedAt: store.FormatTime(time.Now()), SourceDigest: hex.EncodeToString(sum[:]), Format: format, Collection: collection, Tags: tags, Resolver: resolver, LibraryFingerprint: cfg.LibraryFingerprint(), ZotioExecutable: cfg.Zotio.Executable, Records: []campaignRecord{}, Works: []protocol.WorkRequest{}, Chunks: []campaignChunk{}}
 		indices := map[string]int{}
 		for i, record := range records {
 			source := campaignRecord{Ordinal: i + 1, SourceKey: record.SourceKey, Citation: record, WorkIndex: -1}
@@ -136,6 +141,7 @@ func newCampaignCommand(opt *options) *cobra.Command {
 		return opt.printResult(preview, "Staged campaign %s: %d source record(s), %d work(s), %d chunk(s). Submit all of it with `papio campaign start %s`, or one chunk at a time with `papio campaign run %s`.", manifest.ID, len(manifest.Records), len(manifest.Works), len(manifest.Chunks), manifest.ID, manifest.ID)
 	}}
 	create.Flags().StringVar(&collection, "collection", "", "destination collection; automatic Zotero import stays off")
+	addTagFlag(create, &tagValues, tagFlagUsage)
 	create.Flags().StringVar(&resolver, "resolver", "", "institution resolver profile")
 	create.Flags().BoolVar(&auto, "auto", false, "start the campaign too: the daemon submits every chunk with no further command")
 	list := &cobra.Command{Use: "list", Short: "List staged campaigns: id, creation time, works, acknowledged chunks and paused state", Args: cobra.NoArgs, Annotations: map[string]string{"mcp:read-only": "true"}, RunE: func(cmd *cobra.Command, args []string) error {

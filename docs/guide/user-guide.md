@@ -253,6 +253,32 @@ batch report and can be retried through the normal zotio preview flow.
 `--collection` carries the requested zotio collection with each work; the
 collection is created on demand by zotio, and importing the same work again is safe.
 
+`--tag` adds a Zotero tag of your choice to each imported paper. Repeat it for
+more tags:
+
+```sh
+papio acquire --batch refs.ris --auto-import --tag "to read" --tag "thesis, ch. 2"
+```
+
+A comma is part of the tag name. `--tag` also works on `papio acquire` for one
+work, `acquire --from-zotio`, `campaign import`, and `watch add`, and a JSONL
+record can carry its own `"tags": ["…"]`. To tag every paper *papio* imports,
+set the tags once:
+
+```toml
+[zotio]
+import_tags = ["via papio"]
+```
+
+Each list can have up to 50 tags. *papio* combines the defaults, batch tags
+and individual tags, removes duplicates and adds them after the import as
+*automatic* tags, also when the paper was already in your library and only got
+its PDF. It never removes a tag it added this way and never changes a tag you
+already have. A paper keeps the tags it was submitted with: submitting it again
+with other tags while its job exists does not change them. Papers skipped
+because you already own them get no tags. Names that start with `papio:` are
+reserved. Keywords inside a RIS or BibTeX file are not used as tags.
+
 In `stored` mode, *papio* gives a new paper's collection, DOI and abstract to
 Zotero desktop with the paper, so the paper is in its collection and has its
 abstract as soon as Zotero saves it. The abstract comes from the DOI registry
@@ -271,7 +297,7 @@ this, *papio* looks for the paper's identifiers in your library, so a paper that
 is already there gets the PDF instead of a second item.
 
 Some steps still happen after the import, through the Zotero Web API: filing a
-paper that was already in your library, filing into a collection whose name
+paper that was already in your library, adding your tags, filing into a collection whose name
 matches no collection (zotio creates it) or more than one, and filing into a
 collection that Zotero desktop does not show yet. The Web API has a new item
 only after Zotero desktop syncs it, so such a step can take minutes. *papio*
@@ -1215,7 +1241,9 @@ papio watch edit <watch-id> --cadence weekly --limit-per-run 10 \
   --collection "Revised reading"
 ```
 
-Edit changes the label, cadence, per-run limit, collection, and OA/year filters.
+Edit changes the label, cadence, per-run limit, collection, tags, and OA/year filters.
+`--tag` replaces the watch's tags for papers queued from then on, and
+`--tag ""` clears them.
 It keeps the watch id, digest, and previous run history. Query, citation seed,
 and alert/acquire mode do not change through edit; create a new watch for those
 changes. Editing an alert does not turn it into automatic acquisition.
@@ -1443,7 +1471,8 @@ show acquisition exceptions directly on the linked Zotero items:
   or manual follow-up. The tag clears itself if a later re-check succeeds or you
   attach a PDF manually.
 
-Nothing else is tagged: a clean acquisition's only trace is the attached PDF. Tags
+These options tag nothing else: unless you chose tags with `--tag` or
+`zotio.import_tags`, a clean acquisition's only trace is the attached PDF. Tags
 converge with job state on the daemon's maintenance cadence;
 `papio zotio tags reconcile` forces one pass. Both are automatic-type tags, so
 Zotero's tag selector can hide the whole namespace, and you can assign colors as

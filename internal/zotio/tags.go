@@ -357,6 +357,11 @@ func (s *Service) mutateTagWithReason(ctx context.Context, add bool, key, tag st
 	}
 	args = append(args, "--tag", tag, key)
 	raw, runErr := s.CLI.RunJSON(ctx, args...)
+	return decodeTagMutation(raw, runErr, key)
+}
+
+// decodeTagMutation reads one item's status out of a zotio tag mutation.
+func decodeTagMutation(raw json.RawMessage, runErr error, key string) (string, tagMutationReason, error) {
 	var envelope tagMutationEnvelope
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &envelope); err != nil && runErr == nil {

@@ -119,6 +119,7 @@ func registerCompositeTools(s *server.MCPServer, deps toolDependencies) {
 		mcplib.WithArray("works", mcplib.Required(), mcplib.Description("1 to 50 bare work objects or discovered-work envelopes containing a work field.")),
 		mcplib.WithBoolean("auto_import", mcplib.Description("Automatically import ready jobs into Zotero; defaults to true.")),
 		mcplib.WithString("collection", mcplib.Description("Target Zotero collection for every work; defaults to the label.")),
+		mcplib.WithArray("tags", mcplib.WithStringItems(), mcplib.Description("Zotero tags to add to every imported item, beside each work's own tags field.")),
 		mcplib.WithString("resolver", mcplib.Description("Named institutional OpenURL resolver profile for every work.")),
 		mcplib.WithString("label", mcplib.Description("Batch query context; also the default collection when collection is unset.")),
 		mcplib.WithBoolean("include_owned", mcplib.Description("Submit works already carrying a PDF in Zotio; defaults to false.")),
@@ -173,11 +174,28 @@ func handleAcquireBatch(deps toolDependencies) server.ToolHandlerFunc {
 			autoImport = value
 		}
 		collection, _ := args["collection"].(string)
+		var tags []string
+		if value, ok := args["tags"]; ok && value != nil {
+			list, ok := value.([]any)
+			if !ok {
+				return mcplib.NewToolResultError("tags must be an array of strings"), nil
+			}
+			for _, item := range list {
+				tag, ok := item.(string)
+				if !ok {
+					return mcplib.NewToolResultError("tags must be an array of strings"), nil
+				}
+				tags = append(tags, tag)
+			}
+			if err := protocol.ValidateTags("tags", tags); err != nil {
+				return mcplib.NewToolResultError(err.Error()), nil
+			}
+		}
 		resolver, _ := args["resolver"].(string)
 		label, _ := args["label"].(string)
 		includeOwned, _ := args["include_owned"].(bool)
 		output, err := batch.Submit(ctx, callerFunc(conn.Call), conn.DataDir, requests, batch.SubmitOptions{
-			AutoImport: &autoImport, Collection: collection, Resolver: resolver, Label: label, IncludeOwned: includeOwned, Now: deps.now(),
+			AutoImport: &autoImport, Collection: collection, Tags: tags, Resolver: resolver, Label: label, IncludeOwned: includeOwned, Now: deps.now(),
 		})
 		if err != nil {
 			if output == nil {

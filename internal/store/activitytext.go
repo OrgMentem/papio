@@ -159,6 +159,15 @@ func ActivityText(kind string, detail map[string]any) string {
 		default:
 			return "Zotero collection filing attempted"
 		}
+	case "zotio.tag_filing":
+		switch activityDetailString(detail, "status") {
+		case "applied":
+			return "Zotero tags added"
+		case "error":
+			return "Zotero tagging failed"
+		default:
+			return "Zotero tagging attempted"
+		}
 	case "zotio.enrich":
 		switch activityDetailString(detail, "status") {
 		case "applied":

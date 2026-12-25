@@ -85,6 +85,7 @@ type QueueOptions struct {
 	// Fence, when set, guards each submission: it returns the release to call
 	// after it, or an error that ends the run.
 	Fence func(context.Context) (release func(), err error) `json:"-"`
+	Tags               []string `json:"tags,omitempty"`
 }
 
 // QueuedJob links one Zotero parent item to its idempotent papio request/job.
@@ -667,6 +668,7 @@ func (s *Service) requestForQueueItem(ctx context.Context, row MissingPDFItem, o
 		MaxCostUSD:         options.MaxCostUSD,
 		SourcesAllow:       trimValues(options.SourcesAllow),
 		SourcesDeny:        trimValues(options.SourcesDeny),
+		Tags:               protocol.NormalizeTags(options.Tags),
 	}
 	if row.DOI != "" {
 		doi, err := work.NormalizeDOI(row.DOI)

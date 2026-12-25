@@ -128,6 +128,7 @@ func (r *UnavailableRecheck) runDue(ctx context.Context) error {
 		if _, err := r.svc.SubmitWithOptionsAs(ctx, job.PrincipalUnknown, request, SubmitOptions{
 			AutoImport:        &autoImport,
 			RecheckOf:         row.ID,
+			recheckTags:       row.Policy.ImportTags,
 			RecheckWindowDays: days,
 		}); err != nil {
 			// Preserve invalid snapshots in history without repeating the

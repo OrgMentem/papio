@@ -134,12 +134,12 @@ func TestCleanInstallBootstrapsAndAcceptsWork(t *testing.T) {
 	}
 	databaseReady := false
 	for _, check := range doctorReport.Checks {
-		if check.Name == "database" && check.Status == doctor.Pass && strings.Contains(check.Detail, "schema version 70") {
+		if check.Name == "database" && check.Status == doctor.Pass && strings.Contains(check.Detail, "schema version 71") {
 			databaseReady = true
 		}
 	}
 	if !databaseReady {
-		t.Fatalf("fresh-profile doctor database check missing schema version 70: %+v", doctorReport.Checks)
+		t.Fatalf("fresh-profile doctor database check missing schema version 71: %+v", doctorReport.Checks)
 	}
 
 	cfg, err := config.Load(configPath)
@@ -162,8 +162,8 @@ func TestCleanInstallBootstrapsAndAcceptsWork(t *testing.T) {
 		t.Fatal("daemon bootstrap did not construct a scheduler")
 	}
 	version, err := system.Store.UserVersion(ctx)
-	if err != nil || version != 70 {
-		t.Fatalf("fresh schema version = %d, %v; want 70", version, err)
+	if err != nil || version != 71 {
+		t.Fatalf("fresh schema version = %d, %v; want 71", version, err)
 	}
 
 	stub := &cleanInstallResolver{}

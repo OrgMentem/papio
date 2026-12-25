@@ -284,8 +284,8 @@ func TestOpenRollsForwardSchemaThirteenTagLedger(t *testing.T) {
 	}
 	defer migrated.Close()
 	version, err := migrated.UserVersion(ctx)
-	if err != nil || version != 70 {
-		t.Fatalf("user_version = %d, %v; want 70", version, err)
+	if err != nil || version != 71 {
+		t.Fatalf("user_version = %d, %v; want 71", version, err)
 
 	}
 	assertInstitutionalMaterializationSchema(t, ctx, migrated)
@@ -426,8 +426,8 @@ func TestOpenRollsForwardSchemaOneWithoutLosingDurableRows(t *testing.T) {
 	}
 	defer migrated.Close()
 	version, err := migrated.UserVersion(ctx)
-	if err != nil || version != 70 {
-		t.Fatalf("user_version = %d, %v; want 70", version, err)
+	if err != nil || version != 71 {
+		t.Fatalf("user_version = %d, %v; want 71", version, err)
 
 	}
 	assertInstitutionalMaterializationSchema(t, ctx, migrated)

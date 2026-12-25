@@ -319,6 +319,9 @@ func (s *Service) followUp(ctx context.Context, plan *Plan, result *ApplyResult)
 	} else if _, err := s.fileCollection(ctx, plan, result); err != nil {
 		return err
 	}
+	if _, err := s.fileTags(ctx, plan, result); err != nil {
+		return err
+	}
 	if !plan.SavesDOIAndAbstract || !savedWithImport(plan, result) {
 		if _, err := s.enrichAutoImportedParent(ctx, plan, result); err != nil {
 			return err

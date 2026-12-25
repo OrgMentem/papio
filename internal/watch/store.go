@@ -79,6 +79,9 @@ type Watch struct {
 	CreatedAt           string  `json:"created_at"`
 	ConsecutiveFailures int     `json:"consecutive_failures"`
 	LastError           string  `json:"last_error,omitempty"`
+	// Tags are the Zotero tags of the papers this watch queues; TaggedWatch is
+	// the wire shape that carries them.
+	Tags []string `json:"-"`
 }
 
 // CreateInput is the strict API and CLI input for a new watch.
@@ -95,6 +98,8 @@ type CreateInput struct {
 	// changes. It is omitted when false, so an older daemon still accepts
 	// every other request.
 	OnChange bool `json:"on_change,omitempty"`
+	// Tags arrive through TaggedCreateInput.
+	Tags []string `json:"-"`
 }
 
 // IDInput names one durable watch.
@@ -180,6 +185,10 @@ func (s *Store) Create(ctx context.Context, input CreateInput) (*Watch, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encoding watch filters: %w", err)
 	}
+	tags, err := encodeTags(input.Tags)
+	if err != nil {
+		return nil, fmt.Errorf("encoding watch tags: %w", err)
+	}
 	tx, err := s.S.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("starting watch create transaction: %w", err)
@@ -187,9 +196,9 @@ func (s *Store) Create(ctx context.Context, input CreateInput) (*Watch, error) {
 	defer func() { _ = tx.Rollback() }()
 	createdAt := store.Now()
 	result, err := tx.ExecContext(ctx, `
-		INSERT INTO watches (label, kind, mode, query, filters_json, collection, cadence_hours, per_run_cap, enabled, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-		input.Label, input.Kind, input.Mode, input.Query, string(filters), input.Collection, input.CadenceHours, input.PerRunCap, createdAt)
+		INSERT INTO watches (label, kind, mode, query, filters_json, collection, cadence_hours, per_run_cap, enabled, created_at, import_tags_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+		input.Label, input.Kind, input.Mode, input.Query, string(filters), input.Collection, input.CadenceHours, input.PerRunCap, createdAt, tags)
 	if err != nil {
 		return nil, fmt.Errorf("creating watch: %w", err)
 	}
@@ -2061,7 +2070,7 @@ func (s *Store) SaveScanCoverage(ctx context.Context, watchID int64, at time.Tim
 
 const watchSelect = `
 	SELECT id, label, kind, mode, query, filters_json, collection, cadence_hours, per_run_cap,
-	       enabled, COALESCE(last_run_at, ''), created_at, consecutive_failures, last_error
+	       enabled, COALESCE(last_run_at, ''), created_at, consecutive_failures, last_error, import_tags_json
 	FROM watches`
 
 type watchScanner interface {
@@ -2070,16 +2079,19 @@ type watchScanner interface {
 
 func scanWatch(scanner watchScanner) (*Watch, error) {
 	var watch Watch
-	var filters string
+	var filters, tags string
 	if err := scanner.Scan(
 		&watch.ID, &watch.Label, &watch.Kind, &watch.Mode, &watch.Query, &filters, &watch.Collection,
 		&watch.CadenceHours, &watch.PerRunCap, &watch.Enabled, &watch.LastRunAt,
-		&watch.CreatedAt, &watch.ConsecutiveFailures, &watch.LastError,
+		&watch.CreatedAt, &watch.ConsecutiveFailures, &watch.LastError, &tags,
 	); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(filters), &watch.Filters); err != nil {
 		return nil, fmt.Errorf("decoding watch %d filters: %w", watch.ID, err)
+	}
+	if err := json.Unmarshal([]byte(tags), &watch.Tags); err != nil {
+		return nil, fmt.Errorf("decoding watch %d tags: %w", watch.ID, err)
 	}
 	return &watch, nil
 }
@@ -2133,6 +2145,10 @@ func normalizeCreateInput(input CreateInput) (CreateInput, error) {
 	input.Query = strings.TrimSpace(input.Query)
 	input.Label = strings.TrimSpace(input.Label)
 	input.Collection = strings.TrimSpace(input.Collection)
+	if err := protocol.ValidateTags("--tag", input.Tags); err != nil {
+		return CreateInput{}, invalidInput("%v", err)
+	}
+	input.Tags = protocol.NormalizeTags(input.Tags)
 	if input.Kind == "" {
 		input.Kind = KindDiscovery
 	}

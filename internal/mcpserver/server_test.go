@@ -132,6 +132,7 @@ func TestAcquireBatchCreatesReportableCLICompatibleManifest(t *testing.T) {
 		},
 		"collection": "Reading",
 		"label":      "weekly",
+		"tags":       []any{"papio", "Smith, J."},
 	}, &output)
 	if len(output.Submitted) != 2 || len(output.SkippedOwned) != 1 || len(output.ExistingItem) != 1 {
 		t.Fatalf("batch routing = %+v", output)
@@ -164,6 +165,9 @@ func TestAcquireBatchCreatesReportableCLICompatibleManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := manifest.Works[0].Work.Tags; len(got) != 2 || got[1] != "Smith, J." {
+		t.Fatalf("manifest tags = %q, want the tool's tags", got)
+	}
 	if manifest.Label != "weekly" || manifest.Collection != "Reading" ||
 		manifest.Works[0].Status != "submitted" || manifest.Works[1].Status != "skipped_owned" || manifest.Works[2].Status != "existing_item_attached" {
 		t.Fatalf("manifest = %+v", manifest)
@@ -179,6 +183,9 @@ func TestAcquireBatchCreatesReportableCLICompatibleManifest(t *testing.T) {
 		t.Fatalf("batch report = %+v", report)
 	}
 
+	if res := callTool(t, c, "papio_acquire_batch", map[string]any{"works": []any{map[string]any{"doi": "10.1000/x"}}, "tags": []any{"papio:x"}}); !res.IsError {
+		t.Fatal("papio_acquire_batch accepted a reserved tag")
+	}
 	capResult := callTool(t, c, "papio_acquire_batch", map[string]any{"works": make([]any, 51)})
 	if !capResult.IsError {
 		t.Fatalf("batch cap result should error: %+v", capResult)

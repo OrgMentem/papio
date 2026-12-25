@@ -36,6 +36,7 @@ func newWatchCommand(opt *options) *cobra.Command {
 
 func newWatchAddCommand(opt *options) *cobra.Command {
 	var label, collection, cadence, kind, mode string
+	var tagValues []string
 	var cites, citedBy string
 	var perRunCap, yearFrom, yearTo int
 	var oaOnly, onChange bool
@@ -101,6 +102,20 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 				},
 				CadenceHours: cadenceHours, PerRunCap: perRunCap, OnChange: onChange,
 			}
+			tags, err := parseTagFlag(tagValues)
+			if err != nil {
+				return err
+			}
+			if len(tags) != 0 {
+				var created watch.TaggedWatch
+				if err := opt.call(cmd.Context(), "watch.add_v2", watch.TaggedCreateInput{CreateInput: input, Tags: tags}, &created); err != nil {
+					if isUnknownMethod(err) {
+						return daemonUpgradeRequired("watch.add_v2 (--tag)")
+					}
+					return err
+				}
+				return opt.printResult(created, "Added watch %d: %s", created.ID, created.Label)
+			}
 			var created watch.Watch
 			if err := opt.call(cmd.Context(), "watch.add", input, &created); err != nil {
 				return sourceRequiresCurrentDaemon(source, err)
@@ -111,6 +126,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 	flags := command.Flags()
 	flags.StringVar(&label, "label", "", "human label (defaults to query)")
 	flags.StringVar(&collection, "collection", "", "zotio collection for queued papers")
+	addTagFlag(command, &tagValues, tagFlagUsage)
 	flags.StringVar(&kind, "kind", watch.KindDiscovery, "watch kind: discovery or backfill")
 	flags.StringVar(&mode, "mode", watch.ModeAcquire, "discovery mode: acquire or alert")
 	flags.StringVar(&cadence, "cadence", "daily", "daily, weekly, or Nh")
@@ -128,6 +144,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 
 func newWatchEditCommand(opt *options) *cobra.Command {
 	var label, collection, cadence string
+	var tagValues []string
 	var cap, yearFrom, yearTo int
 	var oaOnly, onChange bool
 	command := &cobra.Command{
@@ -167,6 +184,20 @@ func newWatchEditCommand(opt *options) *cobra.Command {
 				}
 				input.CadenceHours = &hours
 			}
+			if flags.Changed("tag") {
+				tags, err := parseTagEdit(tagValues)
+				if err != nil {
+					return err
+				}
+				var updated watch.TaggedWatch
+				if err := opt.call(cmd.Context(), "watch.edit_v2", watch.TaggedEditInput{EditInput: input, Tags: &tags}, &updated); err != nil {
+					if isUnknownMethod(err) {
+						return daemonUpgradeRequired("watch.edit_v2 (--tag)")
+					}
+					return err
+				}
+				return opt.printResult(updated, "Updated watch %d: %s", updated.ID, updated.Label)
+			}
 			var updated watch.Watch
 			if err := opt.call(cmd.Context(), "watch.edit_v1", input, &updated); err != nil {
 				return err
@@ -177,6 +208,7 @@ func newWatchEditCommand(opt *options) *cobra.Command {
 	flags := command.Flags()
 	flags.StringVar(&label, "label", "", "human label")
 	flags.StringVar(&collection, "collection", "", "destination collection")
+	addTagFlag(command, &tagValues, "Zotero tag for papers queued from now on (repeatable; replaces the watch's tags, and one empty value clears them)")
 	flags.StringVar(&cadence, "cadence", "", "daily, weekly, or Nh")
 	flags.IntVar(&cap, "limit-per-run", 0, "maximum papers per run (1-50)")
 	flags.IntVar(&yearFrom, "year-from", 0, "minimum publication year (0 clears)")
@@ -190,9 +222,16 @@ func newWatchListCommand(opt *options) *cobra.Command {
 	return &cobra.Command{
 		Use: "list", Short: "List scheduled discovery watches", Args: cobra.NoArgs, Annotations: map[string]string{"mcp:read-only": "true"},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var watches []watch.Watch
-			if err := opt.call(cmd.Context(), "watch.list", struct{}{}, &watches); err != nil {
-				return err
+			var watches []watch.TaggedWatch
+			if err := opt.call(cmd.Context(), "watch.list_v2", struct{}{}, &watches); err != nil {
+				if !isUnknownMethod(err) {
+					return err
+				}
+				// A daemon without the method has no tagged watches either.
+				watches = nil
+				if err := opt.call(cmd.Context(), "watch.list", struct{}{}, &watches); err != nil {
+					return err
+				}
 			}
 			changes, err := watchChangeTriggers(cmd.Context(), opt, watches)
 			if err != nil {
@@ -211,6 +250,9 @@ func newWatchListCommand(opt *options) *cobra.Command {
 					state += " | " + filters
 				}
 				state += changes.summary(item.ID)
+				if len(item.Tags) != 0 {
+					state += " | tags: " + store.StripTerminalControls(strings.Join(item.Tags, ", "))
+				}
 				// last_error carries the last run's failure, or why its
 				// discovery scan was incomplete (failed source, page limit
 				// reached). Backend failure text is sanitized upstream but

@@ -14,13 +14,14 @@ import (
 	"papio/internal/store"
 )
 
-// Event kinds of the two follow-ups Apply runs after an import, and of the
+// Event kinds of the follow-ups Apply runs after an import, and of the
 // marker that says it ran them.
 const (
 	followUpCollectionFiling = "zotio.collection_filing"
 	followUpEnrich           = "zotio.enrich"
-	// followUpsComplete is recorded once Apply has run both follow-ups,
-	// whatever each one answered and even when neither applied. It is what
+	followUpTagFiling        = "zotio.tag_filing"
+	// followUpsComplete is recorded once Apply has run every follow-up,
+	// whatever each one answered and even when none applied. It is what
 	// makes their absence readable: without it, an import with no enrichment
 	// event looks the same whether a process death stopped the follow-ups or
 	// auto-enrich was simply off at the time, and repairing the second kind
@@ -57,13 +58,14 @@ const (
 	maxFollowUpsPerPass = 3
 )
 
-// FollowUpRetrier runs a collection filing or a metadata enrichment again
-// when Zotero refused it for a reason that waiting can heal, and completes
-// the ones a process death never ran at all. Apply is the only other caller
-// of either, and it runs them once: the job is then imported, and nothing
-// drives an imported job again. Repeating one is safe because both converge
-// on the same state: filing reuses the named collection and does not add an
-// item twice, and enrichment writes only fields that are still empty.
+// FollowUpRetrier runs a collection filing, a tag filing or a metadata
+// enrichment again when Zotero refused it for a reason that waiting can heal,
+// and completes the ones a process death never ran at all. Apply is the only
+// other caller of any of them, and it runs them once: the job is then imported,
+// and nothing drives an imported job again. Repeating one is safe because each
+// converges on the same state: filing reuses the named collection and does not add an
+// item twice, tagging adds only tags the item lacks, and enrichment writes
+// only fields that are still empty.
 // pendingFollowUps holds the retryable set and says why each one qualifies.
 type FollowUpRetrier struct{ service *Service }
 
@@ -146,8 +148,8 @@ func (s *Service) ensureFollowUpEpoch(ctx context.Context) error {
 	return err
 }
 
-// retryFollowUp repeats exactly what failed: the same collection name, or the
-// same parent, for the import the exports ledger recorded. It reports whether
+// retryFollowUp repeats exactly what failed: the same collection name, the
+// tags the job was queued with, or the same parent, for the import the exports ledger recorded. It reports whether
 // it ran a Zotio command and whether that command's event was durably
 // recorded; a lost event stays retryable on the next pass.
 func (s *Service) retryFollowUp(ctx context.Context, p pendingFollowUp) (bool, error) {
@@ -156,6 +158,8 @@ func (s *Service) retryFollowUp(ctx context.Context, p pendingFollowUp) (bool, e
 	case followUpCollectionFiling:
 		plan.Collection = stringField(p.detail, "collection")
 		return s.fileCollection(ctx, plan, &p.apply)
+	case followUpTagFiling:
+		return s.fileTags(ctx, plan, &p.apply)
 	case followUpEnrich:
 		return s.enrichAutoImportedParent(ctx, plan, &p.apply)
 	default:
@@ -197,7 +201,7 @@ func (s *Service) pendingFollowUps(ctx context.Context) ([]pendingFollowUp, erro
 			FROM jobs j
 			JOIN events e ON e.job_id = j.id
 			WHERE j.state = ?
-				AND e.kind IN (?, ?)
+				AND e.kind IN (?, ?, ?)
 				AND e.seq = (SELECT MAX(l.seq) FROM events l WHERE l.job_id = e.job_id AND l.kind = e.kind)
 				AND json_extract(e.detail_json, '$.status') = 'error'
 				AND (json_extract(e.detail_json, '$.error_http_status') IN (404, 429)
@@ -207,7 +211,7 @@ func (s *Service) pendingFollowUps(ctx context.Context) ([]pendingFollowUp, erro
 		WHERE apply_json IS NOT NULL AND failures <= ?
 		ORDER BY seq DESC
 		LIMIT ?`,
-		job.StateImported, followUpCollectionFiling, followUpEnrich, ErrorClassNetwork,
+		job.StateImported, followUpCollectionFiling, followUpEnrich, followUpTagFiling, ErrorClassNetwork,
 		len(followUpRetryDelays), followUpScanLimit)
 	if err != nil {
 		return nil, err
@@ -246,6 +250,7 @@ func (s *Service) pendingFollowUps(ctx context.Context) ([]pendingFollowUp, erro
 type followUpsOutstanding struct {
 	filing bool
 	enrich bool
+	tags   bool
 	marked bool
 }
 
@@ -255,21 +260,23 @@ type followUpsOutstanding struct {
 // above owns.
 func (s *Service) outstandingFollowUps(ctx context.Context, jobID string) (followUpsOutstanding, error) {
 	var filingStatus sql.NullString
-	var enrichEvents, marks int
+	var enrichEvents, tagEvents, marks int
 	err := s.Store.DB().QueryRowContext(ctx, `
 		SELECT
 			(SELECT json_extract(e.detail_json, '$.status') FROM events e
 				WHERE e.job_id = ? AND e.kind = ? ORDER BY e.seq DESC LIMIT 1),
 			(SELECT COUNT(*) FROM events e WHERE e.job_id = ? AND e.kind = ?),
+			(SELECT COUNT(*) FROM events e WHERE e.job_id = ? AND e.kind = ?),
 			(SELECT COUNT(*) FROM events e WHERE e.job_id = ? AND e.kind = ?)`,
-		jobID, followUpCollectionFiling, jobID, followUpEnrich, jobID, followUpsComplete).
-		Scan(&filingStatus, &enrichEvents, &marks)
+		jobID, followUpCollectionFiling, jobID, followUpEnrich, jobID, followUpTagFiling, jobID, followUpsComplete).
+		Scan(&filingStatus, &enrichEvents, &tagEvents, &marks)
 	if err != nil {
 		return followUpsOutstanding{}, err
 	}
 	return followUpsOutstanding{
 		filing: !filingStatus.Valid || filingStatus.String == filingDeferred,
 		enrich: enrichEvents == 0,
+		tags:   tagEvents == 0,
 		marked: marks > 0,
 	}, nil
 }
@@ -304,6 +311,11 @@ func (s *Service) completeFollowUps(ctx context.Context, plan *Plan, result *App
 			return err
 		}
 	}
+	if outstanding.tags {
+		if _, err := s.fileTags(ctx, plan, result); err != nil {
+			return err
+		}
+	}
 	if outstanding.enrich {
 		if _, err := s.enrichAutoImportedParent(ctx, plan, result); err != nil {
 			return err
@@ -332,7 +344,7 @@ type missingFollowUp struct {
 // of outstandingFollowUps. A job leaves the scan only when its follow-up
 // events and its completion marker are all durably recorded, so a lost event
 // never looks finished. Each Zotio command counts against the pass budget,
-// not each import: one import can run two commands.
+// not each import: one import can run several commands.
 func (s *Service) repairMissingFollowUps(ctx context.Context, ran int) error {
 	if ran >= maxFollowUpsPerPass || ctx.Err() != nil {
 		return nil
@@ -373,6 +385,19 @@ func (s *Service) repairMissingFollowUps(ctx context.Context, ran int) error {
 				return nil
 			}
 			did, err := s.fileCollection(ctx, plan, &m.apply)
+			if did {
+				ran++
+			}
+			if err != nil {
+				log.Printf("papio: recording Zotio follow-up for job %s: %v", m.jobID, err)
+				durable = false
+			}
+		}
+		if outstanding.tags {
+			if ran >= maxFollowUpsPerPass {
+				return nil
+			}
+			did, err := s.fileTags(ctx, plan, &m.apply)
 			if did {
 				ran++
 			}
@@ -427,7 +452,8 @@ func (s *Service) missingFollowUps(ctx context.Context) ([]missingFollowUp, erro
 				AND json_extract(x.result_json, '$.status') IN ('applied', 'no_op')
 				AND COALESCE(json_extract(x.result_json, '$.parent_key'), '') <> ''
 				AND (COALESCE(json_extract(j.policy_json, '$.collection'), '') <> ''
-					OR COALESCE(json_extract(j.policy_json, '$.auto_import'), 0) <> 0)
+					OR COALESCE(json_extract(j.policy_json, '$.auto_import'), 0) <> 0
+					OR COALESCE(json_array_length(j.policy_json, '$.import_tags'), 0) <> 0)
 		)
 		WHERE marks = 0 AND imported_at >= (SELECT MIN(e.at) FROM events e WHERE e.kind = ?)
 		ORDER BY export_id DESC

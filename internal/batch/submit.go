@@ -33,9 +33,11 @@ type SubmitOptions struct {
 	IdentityScope string
 	AutoImport    *bool
 	Collection    string
-	Label         string
-	Resolver      string
-	IncludeOwned  bool
+	// Tags are Zotero tags for every work, joined with the work's own tags.
+	Tags         []string
+	Label        string
+	Resolver     string
+	IncludeOwned bool
 	// Holdings routes ownership through the generic holdings providers
 	// (library.lookup_works) instead of zotio. The caller decides, because only it
 	// knows whether zotio is configured; mixing the two is out of scope
@@ -80,6 +82,7 @@ type workInput struct {
 	Year           int      `json:"year,omitempty"`
 	DesiredVersion string   `json:"desired_version,omitempty"`
 	Container      string   `json:"container,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
 }
 
 // discoveredWorkEnvelope lists every field of discovery.DiscoveredWork, so a
@@ -150,6 +153,7 @@ func ParseWork(data json.RawMessage) (protocol.WorkRequest, error) {
 		SchemaVersion: protocol.WorkRequestSchemaVersion,
 		RequestID:     batchRequestID(identifiers, input.Title, authors, input.Year),
 		Identifiers:   identifiers, Title: strings.TrimSpace(input.Title), Authors: authors, Year: input.Year, DesiredVersion: desired,
+		Tags: input.Tags,
 	}
 	if err := request.Validate(); err != nil {
 		return protocol.WorkRequest{}, err
@@ -416,6 +420,15 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 		for i := range requests {
 			requests[i].Resolver = resolver
 		}
+	}
+	if err := protocol.ValidateTags("batch tags", options.Tags); err != nil {
+		return nil, err
+	}
+	for i := range requests {
+		if err := protocol.ValidateTags("tags", requests[i].Tags); err != nil {
+			return nil, fmt.Errorf("batch work %d: %w", i+1, err)
+		}
+		requests[i].Tags = protocol.NormalizeTags(options.Tags, requests[i].Tags)
 	}
 	if options.Now.IsZero() {
 		options.Now = time.Now()

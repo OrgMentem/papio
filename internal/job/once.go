@@ -36,6 +36,12 @@ func (js *Store) CreateOnceRequestForWork(ctx context.Context, requestID string,
 	}
 	return js.createRequest(ctx, requestID, w, zotioKey, collection, pol, rawIDs, who, false, true, "", 0, true)
 }
+
+// onceFingerprint identifies a once-only submission. Import tags are left out
+// here and in the live-job checks below: they decide nothing about the
+// acquisition, and zotio.import_tags can change between two deliveries of one
+// request, so matching on them would refuse a replay, and lose the paper, over
+// a label. A replay or a join keeps the tags the job was queued with.
 func onceFingerprint(w work.Work, pol Policy, zotioKey, collection string) string {
 	data, _ := json.Marshal(struct {
 		Work                                work.Work

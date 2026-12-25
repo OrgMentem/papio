@@ -54,6 +54,8 @@ func TestActivityTextCoversWrittenEventKinds(t *testing.T) {
 		// metadata enriched" for job_cb931061… on 2026-09-24, while Zotero
 		// held the paper in no collection and without the abstract.
 		{"zotio.collection_filing", map[string]any{"status": "error"}, "Zotero collection filing failed"},
+		{"zotio.tag_filing", map[string]any{"status": "applied"}, "Zotero tags added"},
+		{"zotio.tag_filing", map[string]any{"status": "error"}, "Zotero tagging failed"},
 		{"zotio.enrich", map[string]any{"status": "applied"}, "Zotero metadata enriched"},
 		{"zotio.enrich", map[string]any{"status": "error"}, "Zotero metadata enrichment failed"},
 		{"notify.attempted", map[string]any{"count": int64(2)}, "Notification attempted for 2 items"},

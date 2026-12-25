@@ -202,6 +202,7 @@ type WorkRequest struct {
 	Year               int          `json:"year,omitempty"`
 	ZotioItemKey       string       `json:"zotio_item_key,omitempty"`
 	Collection         string       `json:"collection,omitempty"`
+	Tags               []string     `json:"tags,omitempty"`
 	DesiredVersion     string       `json:"desired_version,omitempty"`
 	AccessModeOverride string       `json:"access_mode_override,omitempty"`
 	Resolver           string       `json:"resolver,omitempty"`
@@ -290,6 +291,10 @@ func (wr *WorkRequest) Validate() error {
 		}
 	}
 	if err := checkTextBounds("collection", wr.Collection, 0, 200); err != nil {
+		return err
+	}
+	// A submitted batch work carries both the batch and record lists.
+	if err := validateTags("tags", wr.Tags, 2*MaxTags); err != nil {
 		return err
 	}
 	if wr.Year != 0 && (wr.Year < 1000 || wr.Year > 2100) {

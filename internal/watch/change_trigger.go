@@ -293,6 +293,7 @@ func (r *Runner) runChange(ctx context.Context, watched changeWatch, at, through
 	autoImport := true
 	queued, err := r.Backfill.QueueMissingPDF(ctx, zotio.QueueOptions{
 		Collection: watched.Collection, Limit: watched.PerRunCap,
+		Tags:       watched.Tags,
 		New:        &zotio.NewItems{After: watched.seenThrough, Through: through},
 		AutoImport: &autoImport,
 		Fence: func(ctx context.Context) (func(), error) {

@@ -323,6 +323,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"watch.edit_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return editWatch(ctx, raw, system)
 		},
+		"watch.edit_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return editWatchV2(ctx, raw, system)
+		},
 		"jobs.archive": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return acquisitionDisposition(ctx, raw, system, "archive")
 		},
@@ -365,6 +368,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"watch.add": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return addWatch(ctx, raw, system)
 		},
+		"watch.add_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return addWatchV2(ctx, raw, system)
+		},
 		"watch.digest": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return watchDigest(ctx, raw, system)
 		},
@@ -379,6 +385,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		},
 		"watch.change_triggers_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return listChangeTriggers(ctx, raw, system)
+		},
+		"watch.list_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return listWatchesV2(ctx, raw, system)
 		},
 		"watch.remove": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return removeWatch(ctx, raw, system)
@@ -1024,6 +1033,14 @@ func addWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.System
 	if err := ipc.DecodeParams(raw, &input); err != nil {
 		return badParams(err)
 	}
+	created, rpcErr := createWatch(ctx, input, system)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	return marshal(created)
+}
+
+func createWatch(ctx context.Context, input watch.CreateInput, system *bootstrap.System) (*watch.Watch, *ipc.RPCError) {
 	if system == nil || system.Watches == nil {
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "watchlists are not configured"}
 	}
@@ -1039,24 +1056,35 @@ func addWatch(ctx context.Context, raw json.RawMessage, system *bootstrap.System
 	}
 	created, err := system.Watches.Create(ctx, input)
 	if err != nil {
-		return watchInputFailure(err)
+		_, rpcErr := watchInputFailure(err)
+		return nil, rpcErr
 	}
-	return marshal(created)
+	return created, nil
 }
 
 func listWatches(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	watches, rpcErr := loadWatches(ctx, raw, system)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	return marshal(watches)
+}
+
+func loadWatches(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]watch.Watch, *ipc.RPCError) {
 	var params struct{}
 	if err := ipc.DecodeParams(raw, &params); err != nil {
-		return badParams(err)
+		_, rpcErr := badParams(err)
+		return nil, rpcErr
 	}
 	if system == nil || system.Watches == nil {
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "watchlists are not configured"}
 	}
 	watches, err := system.Watches.List(ctx)
 	if err != nil {
-		return failure(err)
+		_, rpcErr := failure(err)
+		return nil, rpcErr
 	}
-	return marshal(watches)
+	return watches, nil
 }
 
 type CapturePurgeResult struct {

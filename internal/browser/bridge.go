@@ -10885,7 +10885,7 @@ func (b *Bridge) createGrabJob(ctx context.Context, g *grab.Grab, doi, quarantin
 		return err
 	}
 	result, err := b.jobs.CreateRequestForWork(ctx, job.NewID("wr"), work.Work{DOI: doi}, "", "",
-		job.Policy{AccessMode: mode, DesiredVersion: "any", FetchMaxBytes: b.cfg.Fetch.MaxBytes},
+		job.Policy{AccessMode: mode, DesiredVersion: "any", FetchMaxBytes: b.cfg.Fetch.MaxBytes, ImportTags: protocol.NormalizeTags(b.cfg.Zotio.ImportTags)},
 		nil, job.Attribution{Principal: job.PrincipalUnknown, Consumer: pdfGrabConsumerPrefix + g.URLHost}, false)
 	if err != nil {
 		return err
@@ -11370,7 +11370,7 @@ func (b *Bridge) IdentifyGrab(ctx context.Context, grabID, kind, raw string) Gra
 		return result
 	}
 	created, err := b.jobs.CreateRequestForWork(ctx, job.NewID("wr"), target, "", "",
-		job.Policy{AccessMode: mode, DesiredVersion: "any", FetchMaxBytes: b.cfg.Fetch.MaxBytes},
+		job.Policy{AccessMode: mode, DesiredVersion: "any", FetchMaxBytes: b.cfg.Fetch.MaxBytes, ImportTags: protocol.NormalizeTags(b.cfg.Zotio.ImportTags)},
 		nil, job.Attribution{Principal: job.PrincipalUnknown, Consumer: pdfGrabConsumerPrefix + g.URLHost}, false)
 	if err != nil {
 		result.Outcome, result.Detail = "failed", "canonical job could not be created"

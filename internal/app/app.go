@@ -249,6 +249,7 @@ type SubmitOptions struct {
 	// The job store records its event atomically with the new queued job.
 	RecheckOf         string
 	RecheckWindowDays int
+	recheckTags       []string // Already merged and validated on the original submission.
 	// Consumer names the caller for its own accounting. Empty records no
 	// attribution rather than a placeholder one, and a submission that matches
 	// an in-flight job does not overwrite the attribution that job was queued
@@ -424,6 +425,11 @@ func (s *Service) SubmitWithOptionsAs(ctx context.Context, principal job.Princip
 	if options.AutoImport != nil {
 		auto = *options.AutoImport
 	}
+	tags := options.recheckTags
+	if options.RecheckOf == "" {
+		// The config and request limits apply independently, before the union.
+		tags = protocol.NormalizeTags(s.Config.Zotio.ImportTags, wr.Tags)
+	}
 	pol := job.Policy{
 		AccessMode: mode, DesiredVersion: desired, Resolver: resolverName, MaxCostUSD: wr.MaxCostUSD,
 		SourcesAllow:  append([]string(nil), wr.SourcesAllow...),
@@ -431,6 +437,7 @@ func (s *Service) SubmitWithOptionsAs(ctx context.Context, principal job.Princip
 		FetchMaxBytes: s.Config.Fetch.MaxBytes,
 		AutoImport:    auto,
 		Collection:    strings.TrimSpace(wr.Collection),
+		ImportTags:    tags,
 	}
 	consumer, err := validConsumer(options.Consumer)
 	if err != nil {

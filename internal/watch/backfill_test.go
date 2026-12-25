@@ -49,11 +49,15 @@ func TestGenericBackfillCompleteFeedsCapRestartAndChangedExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tags := []string{"archive"}
+	if _, err := s.Edit(ctx, EditInput{ID: created.Watch.ID, Tags: &tags}); err != nil {
+		t.Fatal(err)
+	}
 	result, err := r.Run(ctx, created.Watch.ID)
 	if err != nil || result.Queued != 1 {
 		t.Fatalf("first run = %+v, %v", result, err)
 	}
-	if len(submitter.calls) != 1 || submitter.calls[0].Identifiers.DOI != "10.1000/one" || submitter.auto[0] == nil || *submitter.auto[0] {
+	if len(submitter.calls) != 1 || len(submitter.calls[0].Tags) != 1 || submitter.calls[0].Tags[0] != "archive" || submitter.calls[0].Identifiers.DOI != "10.1000/one" || submitter.auto[0] == nil || *submitter.auto[0] {
 		t.Fatalf("unexpected submission: %+v, %+v", submitter.calls, submitter.auto)
 	}
 	path := filepath.Dir(s.S.Path())

@@ -31,7 +31,7 @@ import (
 func newAcquireCommand(opt *options) *cobra.Command {
 	var doi, pmid, pmcid, arxivID, isbn, openalex string
 	var title, requestID, zotioKey, collection, desiredVersion, accessMode, resolver, label, consumer string
-	var authors, allowSources, denySources []string
+	var authors, allowSources, denySources, tagValues []string
 	var year, queueLimit int
 	var maxCost float64
 	var wait, fromZotio, autoImport, includeOwned, force bool
@@ -50,6 +50,10 @@ func newAcquireCommand(opt *options) *cobra.Command {
 			if !fromDigestRequested && cmd.Flags().Changed("keys") {
 				return usagef("--keys is supported only with --from-digest")
 			}
+			tags, err := parseTagFlag(tagValues)
+			if err != nil {
+				return err
+			}
 			autoImportOverride := boolOverride(cmd, "auto-import", autoImport)
 			if cmd.Flags().Changed("batch") {
 				if batchPath == "" {
@@ -58,7 +62,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 				if err := validateBatchFlags(cmd, args, fromZotio, wait); err != nil {
 					return err
 				}
-				return acquireBatch(cmd.Context(), cmd, opt, batchPath, autoImportOverride, strings.TrimSpace(collection), strings.TrimSpace(resolver), strings.TrimSpace(label), strings.TrimSpace(consumer), includeOwned)
+				return acquireBatch(cmd.Context(), cmd, opt, batchPath, autoImportOverride, strings.TrimSpace(collection), tags, strings.TrimSpace(resolver), strings.TrimSpace(label), strings.TrimSpace(consumer), includeOwned)
 			}
 			if fromDigestRequested {
 				if fromDigest <= 0 {
@@ -78,7 +82,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 					}
 				}
 				for _, name := range []string{
-					"wait", "auto-import", "collection", "desired-version", "access-mode", "resolver", "max-cost", "source", "deny-source", "limit", "include-owned", "label", "force", "consumer",
+					"wait", "auto-import", "collection", "tag", "desired-version", "access-mode", "resolver", "max-cost", "source", "deny-source", "limit", "include-owned", "label", "force", "consumer",
 				} {
 					if cmd.Flags().Changed(name) {
 						return usagef("--%s is not supported with --from-digest", name)
@@ -130,6 +134,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 					AccessModeOverride: accessMode,
 					SourcesAllow:       trimNonempty(allowSources),
 					SourcesDeny:        trimNonempty(denySources),
+					Tags:               tags,
 				}
 				if cmd.Flags().Changed("max-cost") {
 					options.MaxCostUSD = &maxCost
@@ -161,6 +166,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 				Resolver:           strings.TrimSpace(resolver),
 				SourcesAllow:       trimNonempty(allowSources),
 				SourcesDeny:        trimNonempty(denySources),
+				Tags:               tags,
 			}
 			if cmd.Flags().Changed("max-cost") {
 				request.MaxCostUSD = &maxCost
@@ -213,6 +219,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 	flags.StringVar(&requestID, "request-id", "", "convergence key: resubmitting it returns the same still-live job; once that job finishes, the same key queues a fresh attempt")
 	flags.StringVar(&zotioKey, "zotio-item-key", "", "existing Zotero item key")
 	flags.StringVar(&collection, "collection", "", "target Zotero collection name (key when used with --from-zotio)")
+	addTagFlag(command, &tagValues, tagFlagUsage)
 	flags.StringVar(&desiredVersion, "desired-version", "any", "published, accepted, preprint, or any")
 	flags.StringVar(&accessMode, "access-mode", "", "per-request access-mode override")
 	flags.StringVar(&resolver, "resolver", "", "named institutional OpenURL resolver profile")
@@ -567,7 +574,7 @@ func (c socketBatchCaller) Call(ctx context.Context, method string, params, resu
 	return c.opt.socketCall(ctx, c.socket, method, params, result)
 }
 
-func acquireBatch(ctx context.Context, cmd *cobra.Command, opt *options, path string, autoImport *bool, collection, resolver, label, consumer string, includeOwned bool) error {
+func acquireBatch(ctx context.Context, cmd *cobra.Command, opt *options, path string, autoImport *bool, collection string, tags []string, resolver, label, consumer string, includeOwned bool) error {
 	reader := cmd.InOrStdin()
 	var file *os.File
 	if path != "-" {
@@ -601,7 +608,7 @@ func acquireBatch(ctx context.Context, cmd *cobra.Command, opt *options, path st
 		libraryFingerprint = cfg.LibraryFingerprint()
 	}
 	output, submitErr := batch.Submit(ctx, socketBatchCaller{opt: opt, socket: socket}, cfg.DataDir, requests, batch.SubmitOptions{
-		AutoImport: autoImport, Collection: collection, Resolver: resolver, Label: label, IncludeOwned: includeOwned,
+		AutoImport: autoImport, Collection: collection, Tags: tags, Resolver: resolver, Label: label, IncludeOwned: includeOwned,
 		Holdings: useHoldings, LibraryFingerprint: libraryFingerprint, Consumer: consumer,
 	})
 	if output == nil {
