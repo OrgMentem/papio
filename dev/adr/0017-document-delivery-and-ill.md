@@ -165,8 +165,9 @@ institution runs** from branding, page text, or a landing page. No such
 inference exists anywhere in the resolver profile today, and this decision
 establishes the rule for `document_delivery.kind` rather than inheriting an
 enforced precedent — the consult's config sketch names sibling fields
-(`ezproxy_prefix`, `services_api_kind`) that are likewise proposals, not
-shipped code. A broken or
+(`ezproxy_prefix`, `services_api_kind`) that were likewise proposals, not
+shipped code (`ezproxy_prefix` has since shipped as a browser route field; it
+infers nothing either). A broken or
 misconfigured document-delivery integration falls back to the profile's
 OpenURL route rather than disabling institutional access; it never falls back
 to a *different* institution's profile.

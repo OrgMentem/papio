@@ -295,6 +295,7 @@ the configuration change.
 | `shibboleth_entity_id` | string URL | empty | Default institution's Shibboleth IdP entityID (`https://`). When set, a provider login wall is auto-routed to this IdP (skipping the WAYF selector). Empty disables federated login-routing for the default profile. |
 | `proquest_account_id` | string digits | empty | Default institution's ProQuest account id (digits, max 64). When set, *papio* appends `?accountid=<id>` to unlock the institution's ProQuest link-resolver without a manual sign-in. Empty disables the append. During `papio init` you may paste a ProQuest URL containing `accountid=` instead of the bare id. |
 | `openathens_domain` | string domain | empty | Default institution's OpenAthens organisation domain: the `<domain>` in `go.openathens.net/redirector/<domain>`, such as `example.edu`. It must be a bare lowercase DNS name of at least two labels (letters, digits, hyphens and dots; no scheme, slash, port or query) and is rejected at load otherwise. When set, *papio* sends the DOI browser route through `https://go.openathens.net/redirector/<domain>?url=https://doi.org/<doi>`. That redirector signs in to the publisher with your institution's identity provider and then opens the article, so a paper whose publisher has a packaged adapter reaches its page without the library's discovery layer. *papio* offers it first and falls back to the `openurl_base_url` route when it parks without a PDF. Empty disables it. Built only from this value and the job's validated DOI — never from a page. Because config is strict-mode, deploy the binary that knows this key before you add it. See [Use your library's OpenAthens link](../guide/user-guide.md#use-your-librarys-openathens-link). |
+| `ezproxy_prefix` | string URL | empty | Default institution's EZproxy login prefix: `https://<proxy-host>/login?url=`, such as `https://ezproxy.example.edu/login?url=`, or the same with `qurl=`. It must be `https`, use the path `/login`, and end in an empty `url=` or `qurl=` with no other parameter; a port is allowed. It is rejected at load otherwise. When set, *papio* sends the DOI browser route through the proxy, first for every valid DOI in delegated mode, and falls back to the `openurl_base_url` route when it ends without a PDF. The DOI link follows `url=` as it is and follows `qurl=` percent-encoded, which is how EZproxy reads them. `openathens_domain` wins when both are set. Built only from this value and the job's validated DOI. Because config is strict-mode, deploy the binary that knows this key before you add it. See [Use your library's EZproxy](../guide/user-guide.md#use-your-librarys-ezproxy). |
 | `institution_name` | string | empty | The default institution's name as a publisher's organisation search matches it, such as `Example University`. The acquisition agent may type it into that search. At most 200 characters and no control characters. When empty, the agent uses `openathens_domain`; when both are empty, it does not type an institution. A named profile sets its own under `[browser.resolvers.<name>]`. Because config is strict-mode, deploy the binary that knows this key before you add it. |
 | `libkey_mode` | string | empty | LibKey routing for the default institution: empty or `off` disables it; `link` routes DOI/PMID handoffs through the keyless `libkey.io/libraries/<id>/<doi-or-pmid>` institution link ahead of the bare OpenURL resolver, falling back to OpenURL for works without a DOI or PMID and whenever LibKey is unavailable. `api` is reserved and rejected (not implemented). `link` requires both a positive `libkey_library_id` and a non-empty `openurl_base_url` on the default institution. |
 | `libkey_library_id` | integer | `0` | The institution's numeric Third Iron library id — the number in its BrowZine/LibKey.io URL (`…/libraries/<id>/…`). Required (positive) when `libkey_mode = "link"`; setting it without `link` mode is rejected rather than left silently dead. |
@@ -321,7 +322,7 @@ Named resolver profiles are per-institution tables keyed by a lowercase
 alphanumeric name; `default` is reserved for the implicit top-level
 institution and is rejected at load if used as a profile key. A name that matches a packaged provider route hint (a provider family such as `sage-doi-pdf`, or an exact route revision) is also rejected at load. Each carries
 its own OpenURL base and, optionally, the same `shibboleth_entity_id`,
-`proquest_account_id`, `openathens_domain`, `libkey_mode`, and `libkey_library_id` fields as the
+`proquest_account_id`, `openathens_domain`, `ezproxy_prefix`, `libkey_mode`, and `libkey_library_id` fields as the
 default `[browser]` institution — so a multi-institution user routes each
 job's login to the right library instead of inheriting the default's
 identity:
@@ -332,6 +333,7 @@ openurl_base_url = "https://library.example.edu/discovery/openurl?institution=EX
 shibboleth_entity_id = "https://idp.example.edu/idp/shibboleth"  # optional
 proquest_account_id = "12345"                                     # optional
 openathens_domain = "example.edu"                                 # optional
+ezproxy_prefix = "https://ezproxy.example.edu/login?url="         # optional; openathens_domain wins
 libkey_mode = "link"                                              # optional
 libkey_library_id = 1234                                          # required for link mode
 ```
@@ -367,7 +369,7 @@ acquisition candidate falls back to the profile's plain OpenURL route, the
 same behavior as before this table existed. The identical table nests under
 `[browser.resolvers.<name>.document_delivery]` for a named institution
 profile, alongside that profile's own `openurl_base_url`,
-`shibboleth_entity_id`, `proquest_account_id`, `openathens_domain`, `libkey_mode`, and
+`shibboleth_entity_id`, `proquest_account_id`, `openathens_domain`, `ezproxy_prefix`, `libkey_mode`, and
 `libkey_library_id`.
 
 | Key | Type | Default | Effect and constraints |

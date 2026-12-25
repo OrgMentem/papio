@@ -594,6 +594,37 @@ paper to your library's OpenURL route. It offers the redirector once for each pa
 The redirector does not sign you in by itself. If OpenAthens asks you to sign in,
 sign in normally in the tab.
 
+### Use your library's EZproxy
+
+If your library's links start with an address such as
+`https://ezproxy.example.edu/login?url=`, your library uses EZproxy. *papio* can
+open a paper's DOI through that proxy, so you sign in to your library once and
+land on the publisher's page.
+
+1. Copy the start of any publisher link on your library's site, up to and
+   including `login?url=` (or `login?qurl=`).
+2. Add it to your config, or let `papio init` do it. The flag also accepts the
+   whole link.
+
+   ```sh
+   papio init --non-interactive --ezproxy-prefix "https://ezproxy.example.edu/login?url="
+   ```
+
+   ```toml
+   [browser]
+   ezproxy_prefix = "https://ezproxy.example.edu/login?url="
+   ```
+
+   For a named profile, put the same key under `[browser.resolvers.<name>]`.
+3. Turn on **All sites** in the extension's options, or allow the proxy's hosts
+   when *papio* asks. Publisher pages arrive on the proxy's own host names, and
+   *papio* cannot read them without that access.
+
+As with OpenAthens, update *papio* before you add the key. *papio* tries the proxy
+once for each paper, then your library's OpenURL route. Some libraries have not
+set EZproxy up for `doi.org` links. If every paper stops at an EZproxy page that
+says so, ask your library to add `doi.org`, or remove the key.
+
 ### Watch the institution session
 
 The popup's **Institution session** card reports the browser-local resolver

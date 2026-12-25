@@ -1146,6 +1146,7 @@ papio init [flags]
 | `--check-updates` | `bool` | `true` | check for papio and zotio updates once a day via GitHub releases (sends nothing else) |
 | `--email` | `string` |  | contact email for polite API pools |
 | `--extension-id` | `string` |  | Chrome extension ID allowed to reach the native host, or an unpacked extension folder path (papio computes its ID) |
+| `--ezproxy-prefix` | `string` |  | EZproxy login prefix (https://<proxy-host>/login?url=), or a library link that starts with it; sends DOI links through the proxy (blank disables) |
 | `--firefox-extension-id` | `string` |  | Firefox add-on ID allowed to reach the native host |
 | `--institution-url` | `string` |  | library discovery or resolver URL; papio derives the OpenURL base |
 | `--libkey-library-id` | `string` |  | numeric Third Iron library id, or a BrowZine/LibKey.io URL containing /libraries/<id>; enables LibKey link routing (blank disables) |

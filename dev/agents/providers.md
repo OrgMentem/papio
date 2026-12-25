@@ -50,9 +50,9 @@ Read this reference before work in this area. Paths in code spans and commands a
   intended to kill runaway jobs would have killed a job that succeeded on pass 1,376.
   When the healthy and pathological distributions overlap by a decimal order of
   magnitude, the count is the wrong instrument, not the wrong number.
-- **Route order with an OpenAthens domain is chosen per institution profile and DOI
+- **Route order with an OpenAthens domain or an EZproxy prefix is chosen per institution profile and DOI
   registrant prefix, and the choice is remembered in the store.** In delegated mode
-  with a valid `openathens_domain`, `internal/app/app.go:SelectInstitutionalHandoffDetail`
+  with a valid `openathens_domain` or `ezproxy_prefix`, `internal/app/app.go:SelectInstitutionalHandoffDetail`
   offers the publisher first for every DOI, unless route memory for the key
   (`internal/job/route_memory.go:RouteMemoryKey`: profile, `"default"` for the default
   institution, and `internal/routes/routes.go:DOIRegistrantPrefix`) says the library
@@ -60,6 +60,14 @@ Read this reference before work in this area. Paths in code spans and commands a
   the discovery page renders nothing; memory exists because some prefixes are held on
   a platform only the library resolver names (three of seventeen failed works in
   `dev/live-cohort.md`, "Comparison arm: an agent in a second browser").
+  - **EZproxy decodes only `qurl=`.** It takes what follows `url=` literally, and
+    an encoded destination there opens its menu page (OCLC's troubleshooting page on
+    encoded target URLs), so `internal/app/ezproxy.go:EZproxyLoginURL` encodes for
+    `qurl=` only. `/login?url=…` is a redirect hop, a login form or a refusal; only
+    the page tells them apart
+    (`extension/src/keepalive.ts:isEZproxyLoginURL`). Proxied pages sit on rewritten
+    hosts (`www-example-com.<proxy>`), which match no packaged adapter. No live
+    EZproxy has been measured.
   - **One fallback each way, never a loop.** A publisher refusal (`no_entitlement`,
     also `document_delivery_available`) gives one library attempt, with no publisher
     direct GET. On a library-first job, a refusal, `wrong_work` or terminal

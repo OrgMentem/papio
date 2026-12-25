@@ -158,6 +158,14 @@ for the full pre-split extension history.
   detected along with `tab.lastAccessed`. Without them presence is unknown, no
   offer is held back and no sign-in is ever closed except on the evidence above.
 ### Added
+- **EZproxy's own login form is a sign-in wait.** When the daemon opens a paper
+  through your library's EZproxy (`ezproxy_prefix`), the proxy's `/login` page
+  sits on the offer's own host, so *papio* read it as a provider page. A page
+  there that asks for credentials now waits for you, also after a rejected
+  password. A page there that asks for none is a refusal that *papio* reads and
+  moves on from. That address never counts as a live library session. Publisher
+  pages served under a proxy whose name starts with `login.` are no longer
+  mistaken for sign-in pages.
 - **A handoff at the OpenAthens redirector is a redirect, not a sign-in
   page.** For an institution whose daemon config sets `openathens_domain`,
   *papio* opens the paper's DOI through

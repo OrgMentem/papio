@@ -207,6 +207,7 @@ These flags set the corresponding setup values:
 | `--shibboleth-entity-id` | Shibboleth IdP entityID for federated login-routing. |
 | `--proquest-account-id` | A ProQuest account ID or URL containing `accountid=`. |
 | `--libkey-library-id` | Numeric Third Iron library ID, or a BrowZine/LibKey.io URL containing `/libraries/<id>`; enables [LibKey link routing](../reference/config-reference.md#browser), blank disables it. |
+| `--ezproxy-prefix` | EZproxy login prefix (`https://<proxy-host>/login?url=`), or a library link that starts with it; sends DOI links [through the proxy](user-guide.md#use-your-librarys-ezproxy), blank disables it. |
 | `--extension-id` | Chrome extension ID permitted to reach the connector. |
 | `--firefox-extension-id` | Firefox add-on ID permitted to reach the connector. |
 | `--check-updates` | Allow a once-daily GitHub releases check for new *papio* and zotio versions (default `true`). |
