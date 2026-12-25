@@ -173,7 +173,7 @@ func TestSupervisedDaemonYieldsWithSuccess(t *testing.T) {
 	if err := f.run("daemon", "--supervised"); err != nil {
 		t.Fatalf("supervised daemon beside another one = %v, want success", err)
 	}
-	if !strings.Contains(f.errOut.String(), "daemon already upgrading the database") {
+	if !strings.Contains(f.errOut.String(), "daemon already creating the database") {
 		t.Fatalf("stderr = %q, want the reason it left", f.errOut.String())
 	}
 	if _, err := os.Stat(filepath.Join(f.cfg.DataDir, "papio.db")); !errors.Is(err, os.ErrNotExist) {

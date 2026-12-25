@@ -252,6 +252,7 @@ func invocationPath() (string, error) {
 	if err != nil {
 		return executable, nil
 	}
+	// #nosec G703 -- argv[0], only compared with the file this process runs.
 	if found, err := os.Stat(invoked); err != nil || !os.SameFile(running, found) {
 		return executable, nil
 	}
