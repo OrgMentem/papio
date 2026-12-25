@@ -504,6 +504,20 @@ last row you have. The command
 and the inbox activity panel read the same daemon events; the reference page is
 generated, so use it for the complete option list.
 
+To react to events as they happen, run `papio activity --follow`. It prints new
+events oldest first until you stop it, each one once, also when the daemon
+stops and starts again meanwhile. With `--json` every line is one event:
+
+```bash
+papio activity --follow --json | jq -r 'select(.kind == "job.transition") | "\(.job_id) \(.detail.to)"'
+```
+
+It starts at the newest event. To resume where an earlier run ended, pass the
+`seq` of the last event you handled: `--after-seq <seq>`. `--after-seq 0`
+replays the whole history. `--job <job-id>` or `--batch <batch-id>` narrows the
+stream. An open follower waits for a daemon that you stopped; it does not start
+it again.
+
 ### Use the inbox activity panel
 
 Open **Open inbox** in the extension popup when you want the browser-side
