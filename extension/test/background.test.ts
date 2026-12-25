@@ -32699,3 +32699,27 @@ for (const wakes of [false, true])
     expect(closed).toHaveLength(1);
     expect(findByJob(live.backend.store, ids.jobID)).toBeUndefined();
   });
+
+for (const event of ["a commit", "a tab replacement"] as const)
+  test(`a manual continuation dies with its document when ${event} wakes the worker`, async () => {
+    const viewerURL = "https://pdf.sciencedirectassets.com/271849/1-s2.0-S0360131510X00057/1-s2.0-S0360131510000527/main.pdf";
+    const h = makeHarness();
+    await h.bridge.start();
+    h.tabs.seed({ id: 80, url: viewerURL });
+    await (h.bridge as unknown as { update: (fn: (s: StoreShape) => StoreShape) => Promise<void> }).update((s) =>
+      startPendingDelivery(
+        { ...s, activeJobs: [awaitingJob("job_wake_manual", 1_700_000_000_001)] },
+        {
+          job_id: "job_wake_manual", url: viewerURL, initiated_at: 1_700_000_000_000, status: "waiting_manual",
+          page_identity: { tab_id: 80, nav_seq: 0, source_url: viewerURL, document_id: "doc-1" },
+        },
+      ));
+    const woken = restartWorker(h);
+    const starting = woken.bridge.start();
+    const waking = event === "a commit"
+      ? woken.webNavigation.onCommitted.emit({ tabId: 80, frameId: 0, documentId: "doc-2", url: "https://news.example/other", transitionType: "link" } as never)
+      : woken.webNavigation.onTabReplaced.emit({ tabId: 81, replacedTabId: 80 } as never);
+    await Promise.all([starting, waking]);
+    await settle();
+    expect(woken.backend.store.pendingDelivery).toBeUndefined();
+  });

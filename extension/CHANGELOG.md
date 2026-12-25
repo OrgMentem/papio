@@ -230,6 +230,9 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **A PDF you navigated away from no longer blocks the next one.** If the
+  extension's background worker was asleep at that moment, *papio* kept
+  waiting for the old PDF and refused to send another.
 - **Closing a provider's sign-in tab always ends that sign-in.** If the
   extension's background worker was asleep when you closed it, *papio* missed
   the close and kept the paper waiting, which could hold up other papers from

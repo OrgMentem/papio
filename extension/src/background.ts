@@ -8132,10 +8132,7 @@ export class Bridge {
         );
         // A committed top-frame navigation replaces the document the manual
         // continuation was granted against, so the continuation dies with it.
-        const pi = this.store.pendingDelivery?.page_identity;
-        if (pi !== undefined && pi.tab_id === d.tabId) {
-          void this.update((s) => clearPendingDelivery(s, s.pendingDelivery?.job_id));
-        }
+        void this.endManualContinuation([d.tabId]);
       });
       n.onHistoryStateUpdated?.addListener(observeNavigation);
       n.onReferenceFragmentUpdated?.addListener(observeNavigation);
@@ -8150,10 +8147,7 @@ export class Bridge {
         this.pageNavSeq.delete(d.tabId);
         this.destroyDeliveryChoiceForTab(d.replacedTabId);
         this.destroyDeliveryChoiceForTab(d.tabId);
-        const pi = this.store.pendingDelivery?.page_identity;
-        if (pi !== undefined && (pi.tab_id === d.replacedTabId || pi.tab_id === d.tabId)) {
-          void this.update((s) => clearPendingDelivery(s, s.pendingDelivery?.job_id));
-        }
+        void this.endManualContinuation([d.replacedTabId, d.tabId]);
       });
       // A failed top-frame navigation is a dead end, not a human sign-in
       // wall; the marker it leaves is read (and consumed) by the generic
@@ -8165,6 +8159,17 @@ export class Bridge {
     } catch {
     }
   }
+
+  /** Drop the pending delivery whose page was in one of these tabs. The
+   * navigation may have woken the worker, so the store is read only once it
+   * is loaded. */
+  private async endManualContinuation(tabIDs: readonly number[]): Promise<void> {
+    if (!this.hydrated) await this.ready;
+    const page = this.store.pendingDelivery?.page_identity;
+    if (page === undefined || !tabIDs.includes(page.tab_id)) return;
+    await this.update((s) => clearPendingDelivery(s, s.pendingDelivery?.job_id));
+  }
+
   /** Record navigation-error evidence for a papio-managed tab. Ordering
    * only: no URL is read or persisted, and the job itself is left
    * untouched — the marker is consulted (and consumed) by the generic
