@@ -19,6 +19,16 @@ function isIdPHost(host: string, path: string): boolean {
   return false;
 }
 
+/** The query without the addresses it carries. A sign-in or organisation
+ * chooser URL names the page the person returns to (`return=`, `target=`,
+ * `RelayState=`), and the words in that address describe the paper: a
+ * "measurement-error-models" slug is not an error on this page. */
+function ownQuery(url: URL): string {
+  return [...url.searchParams]
+    .map(([name, value]) => (/^(?:https?(?::|%3a)|\/|%2f)/i.test(value) ? name : `${name}=${value}`))
+    .join("&");
+}
+
 /**
  * Classify a completed handoff-tab navigation as an SSO failure.
  * Returns undefined for anything that is not clearly an IdP failure page.
@@ -46,7 +56,7 @@ export function detectAuthFailure(url: string, title: string | undefined): AuthF
     return "auth_error";
   }
   if (!isIdPHost(host, path)) return undefined;
-  const haystack = (path + " " + parsed.search + " " + (title ?? "")).toLowerCase();
+  const haystack = (path + " " + ownQuery(parsed) + " " + (title ?? "")).toLowerCase();
   if (STALE_MARKERS.some((marker) => haystack.includes(marker))) return "stale_sso";
   if (ERROR_MARKERS.some((marker) => haystack.includes(marker))) return "auth_error";
   return undefined;

@@ -90,3 +90,22 @@ test("Shibboleth stale request is classified from the title alone", () => {
   // No title yet (the update that races `complete`): stay silent, wait for it.
   expect(detectAuthFailure(staleURL, undefined)).toBeUndefined();
 });
+
+// A sign-in URL carries the page the person returns to. Words in that address
+// describe the paper, not this page: an article slug such as
+// "measurement-error-models" must not turn a working chooser or login form
+// into a failure that papio then navigates away from.
+test("a return target's words never classify a working sign-in page", () => {
+  const target = "https%3A%2F%2Fwww.example.org%2Farticle%2Fmeasurement-error-models-expired";
+  for (const url of [
+    `https://wayfinder.openathens.net/?entityID=https%3A%2F%2Fsp.example.org%2Fentity&return=${target}`,
+    `https://sso.example.edu/Shibboleth.sso/Login?SAMLDS=1&target=${encodeURIComponent(target)}`,
+    "https://login.openathens.net/auth/example.edu?t=%2Fsaml%2Fmeasurement-error",
+  ]) {
+    expect(detectAuthFailure(url, "Find your organisation")).toBeUndefined();
+    // The page's own title still decides.
+    expect(detectAuthFailure(url, "Access denied")).toBe("auth_error");
+  }
+  // The identity provider's own error parameter still counts.
+  expect(detectAuthFailure("https://login.openathens.net/auth?error=access_denied", "OpenAthens")).toBe("auth_error");
+});

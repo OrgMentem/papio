@@ -230,6 +230,10 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **A sign-in page is judged by itself, not by the address it returns to.** An
+  organisation chooser or sign-in page whose return address contained a word
+  such as "error" or "expired" (a "measurement-error-models" article) was
+  reported as a failed sign-in, and *papio* could navigate away from it.
 - **An article about CAPTCHAs or redirects is no longer mistaken for one.**
   A page whose text only mentioned a "redirect loop" or "verify you are human"
   was treated as a security check: *papio* asked you to clear a check that did
