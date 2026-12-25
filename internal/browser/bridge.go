@@ -9568,9 +9568,16 @@ func (b *Bridge) recoverDeferredAutoBind(ctx context.Context, grabID, jobID stri
 	}
 	// Prefer the staged file in the adoption directory; fall back to the
 	// rejected/ copy written for terminal jobs.
-	dirs := []string{
-		filepath.Join(b.cfg.EffectiveAdoptionRoot(), jobID),
-		filepath.Join(b.cfg.EffectiveAdoptionRoot(), "rejected", jobID),
+	rejectDir := filepath.Join(b.cfg.EffectiveAdoptionRoot(), "rejected", jobID)
+	dirs := []string{filepath.Join(b.cfg.EffectiveAdoptionRoot(), jobID), rejectDir}
+	// rejected/ also holds files validation refused, kept for the user. Moving
+	// one of those back would validate and refuse it again on every sweep.
+	recoverable := func(path string) (bool, error) {
+		if filepath.Dir(path) != rejectDir {
+			return true, nil
+		}
+		refused, err := b.refusedByValidation(ctx, jobID, path)
+		return !refused, err
 	}
 	var staged string
 	for _, d := range dirs {
@@ -9580,8 +9587,14 @@ func (b *Bridge) recoverDeferredAutoBind(ctx context.Context, grabID, jobID stri
 			return err
 		}
 		if err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-			staged = candidate
-			break
+			ok, err := recoverable(candidate)
+			if err != nil {
+				return err
+			}
+			if ok {
+				staged = candidate
+				break
+			}
 		}
 		matches, err := filepath.Glob(filepath.Join(d, target+"*"))
 		if err != nil {
@@ -9593,8 +9606,14 @@ func (b *Bridge) recoverDeferredAutoBind(ctx context.Context, grabID, jobID stri
 				return err
 			}
 			if err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-				staged = m
-				break
+				ok, err := recoverable(m)
+				if err != nil {
+					return err
+				}
+				if ok {
+					staged = m
+					break
+				}
 			}
 		}
 		if staged != "" {
@@ -9633,6 +9652,28 @@ func (b *Bridge) recoverDeferredAutoBind(ctx context.Context, grabID, jobID stri
 		}
 	}
 	return nil
+}
+
+// refusedByValidation reports whether this job already validated exactly these
+// bytes and refused them. The verdict sits on the candidate that adoption keys
+// by the file's digest, so a different file under the same name is unaffected.
+func (b *Bridge) refusedByValidation(ctx context.Context, jobID, path string) (bool, error) {
+	digest, err := fileDigest(path)
+	if err != nil {
+		return false, err
+	}
+	id, err := b.jobs.CandidateIDByKey(ctx, jobID, "browser-adopt:sha256:"+digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	candidate, err := b.jobs.GetCandidate(ctx, id)
+	if err != nil || candidate == nil {
+		return false, err
+	}
+	return candidate.Status == job.CandidateInvalid, nil
 }
 
 // scanAdoptionDir looks for exactly one settled candidate file in an

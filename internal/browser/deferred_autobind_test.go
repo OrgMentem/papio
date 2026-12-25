@@ -11,6 +11,7 @@ import (
 
 	"papio/internal/grab"
 	"papio/internal/job"
+	"papio/internal/pdf"
 	"papio/internal/work"
 )
 
@@ -434,5 +435,51 @@ func TestCreateGrabJobRetryReusesCopyStagedBeforeCrash(t *testing.T) {
 	}
 	if len(names) != 1 {
 		t.Fatalf("job adoption dir holds %v after the retried bind, want exactly the first copy", names)
+	}
+}
+
+// A rejection is a verdict, not a deferral: the file it moves to
+// rejected/<job>/ is preserved for the user. The sweep must not carry it back
+// and validate it again on every tick, but a preserved file that was never
+// validated stays recoverable under the same name.
+func TestSweepLeavesRejectedDeferredFileAlone(t *testing.T) {
+	b, jobs, cfg, _ := newBridge(t)
+	ctx := context.Background()
+	id := parkManualDownload(t, jobs, "wr_recover_after_reject",
+		deferredWork("10.1234/recover.after.reject.1", "Deferred Recovery After Rejection"))
+	bindGrab(t, b, id, "Recover After Reject", "")
+	validations := 0
+	b.svc.Validate = func(context.Context, string, string, work.Work) (pdf.ValidationReport, error) {
+		validations++
+		return pdf.ValidationReport{
+			Payload: pdf.PayloadReport{OK: true}, Structural: pdf.StructuralReport{Valid: true, Pages: 2},
+			Text: pdf.TextReport{Chars: 2000}, Identity: pdf.IdentityDecision{Result: pdf.IdentityReject},
+		}, nil
+	}
+	rejected := filepath.Join(cfg.EffectiveAdoptionRoot(), "rejected", id, "paper.pdf")
+	writeFixturePDF(t, filepath.Join(cfg.EffectiveAdoptionRoot(), id, "paper.pdf"))
+	recordDeferredAdoption(t, jobs, id, "paper.pdf")
+
+	for sweep := 1; sweep <= 3; sweep++ {
+		if err := b.SweepAdoptions(ctx); err != nil {
+			t.Fatalf("sweep %d: %v", sweep, err)
+		}
+		requireNotAdopted(t, jobs, id)
+		if _, err := os.Stat(rejected); err != nil {
+			t.Fatalf("sweep %d: rejected file not preserved: %v", sweep, err)
+		}
+	}
+	if validations != 1 {
+		t.Fatalf("the rejected file was validated %d times over 3 sweeps, want 1", validations)
+	}
+
+	if err := os.WriteFile(rejected, []byte("%PDF-1.7\nother bytes, never validated\n%%EOF\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SweepAdoptions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if validations != 2 {
+		t.Fatalf("validations = %d, want 2: preserved bytes without a verdict must still be recovered", validations)
 	}
 }
