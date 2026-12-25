@@ -289,6 +289,44 @@ Both commands read local files only: no daemon call, no job, and no file is
 written except the one named by `-o`. `--format`, `-o`, `--force`, `--json` and
 `--include-duplicates` work as for `papio export ledger`.
 
+### Export citations with their PDFs
+
+`papio export ledger`, `papio export job` and `papio export batch` can link
+each record to its validated PDF, so a reference manager that reads attachment
+links can import the citations and the files in one step:
+
+```sh
+papio export ledger --with-files=./review/pdfs -o ./review/refs.ris
+```
+
+- **`--with-files=<dir>`** writes a copy of each PDF in the directory and links
+  it relative to the export file. Keep the file and the directory together when
+  you move them. It needs `-o`. Write the directory after an equals sign.
+- **`--with-files`** alone writes no copies. It links the file that
+  [managed folder filing](hooks.md#managed-folder-filing) already placed.
+
+RIS carries the link as `L1`, and BibTeX carries it as `file`. CSL-JSON has no
+attachment field, so the command refuses that format.
+
+Copies follow the managed folder rules: the filename derives from the job, the
+directory and the PDF's hash, a second export reuses the same copy, and a
+different file with that name is never overwritten, even with `--force`
+(`--force` replaces only the `-o` file). *papio* links only the PDF of a
+`ready` or `imported` job that passed the identity check.
+
+A record without a PDF stays in the export without a link. The command counts
+those records on stderr. With `--json`, the receipt has a `files` object with
+`attached`, `directory`, and a `missing` list of `key`, `job_id` and `reason`:
+
+| Reason | Meaning |
+| --- | --- |
+| `not_acquired` | The work has no job, or its job is not `ready` or `imported`. |
+| `identity_unconfirmed` | The job's PDF has no passing identity result. |
+| `artifact_unavailable` | The stored PDF is missing or no longer matches its hash. |
+| `not_filed` | Bare flag only: managed filing has no filed copy of this PDF. |
+| `filed_copy_unusable` | Bare flag only: the filed copy is gone, changed, unreadable, or has a path that cannot be linked. |
+| `destination_conflict` | A different file already has the copy's name. |
+
 ## 4. Follow the work instead of guessing
 
 `status` groups your jobs into working, awaiting-human, needs-review, ready,

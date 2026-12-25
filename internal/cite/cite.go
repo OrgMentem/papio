@@ -36,6 +36,11 @@ type Record struct {
 	ISBN      string
 	OpenAlex  string // identity only; no projection emits it
 	Abstract  string
+	// File is the slash-separated path of the record's PDF, absolute or
+	// relative to the export file. FromWork never sets it: only a caller that
+	// verified the bytes may. RIS and BibTeX emit it; CSL-JSON has no
+	// attachment slot. The path must pass CheckAttachmentPath.
+	File string
 }
 
 // FromWork projects the canonical work fields into a Record.
@@ -224,6 +229,10 @@ func RIS(records []Record) []byte {
 			writeRIS(&b, "C1", "arXiv:"+r.ArXiv)
 		}
 		writeRIS(&b, "AB", r.Abstract)
+		if r.File != "" {
+			// Not writeRIS: folding whitespace would name a different file.
+			b.WriteString("L1  - " + risAttachment(r.File) + "\r\n")
+		}
 		writeRIS(&b, "ID", r.Key())
 		b.WriteString("ER  - \r\n")
 	}
@@ -273,6 +282,9 @@ func BibTeX(records []Record) []byte {
 		}
 		add("pmid", r.PMID)
 		add("abstract", r.Abstract)
+		if r.File != "" {
+			addRaw("file", bibTeXAttachment(r.File))
+		}
 		if len(fields) == 0 {
 			b.WriteString("}\n")
 			continue

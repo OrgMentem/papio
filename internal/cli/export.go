@@ -42,6 +42,8 @@ type exportResult struct {
 	// SkippedSources counts campaign source records that failed to parse and
 	// so have no work to export; omitted for every other export command.
 	SkippedSources int `json:"skipped_source_records,omitempty"`
+	// Files reports the linked PDFs; omitted without --with-files.
+	Files *exportFilesResult `json:"files,omitempty"`
 }
 
 // newExportCommand exports normalized citation records — never a raw
@@ -53,18 +55,20 @@ func newExportCommand(opt *options) *cobra.Command {
 	// skippedSources counts campaign source records that never became a
 	// work; only `export campaign` sets it, and the --json receipt reports it.
 	var skippedSources int
+	var withFiles withFilesFlag
 	command := &cobra.Command{
 		Use:   "export",
 		Short: "Export normalized citation records (CSL-JSON, RIS, BibTeX)",
 		// Flag errors are refused before any subcommand contacts the daemon.
 		PersistentPreRunE: func(*cobra.Command, []string) error {
-			if _, err := resolveExportFormat(format, output); err != nil {
+			resolved, err := resolveExportFormat(format, output)
+			if err != nil {
 				return err
 			}
 			if opt.jsonOutput && output == "" {
 				return usagef("--json requires -o/--output: stdout carries the operation result, not citation bytes")
 			}
-			return nil
+			return withFiles.preflight(resolved, output, force)
 		},
 	}
 	command.PersistentFlags().StringVar(&format, "format", "", "citation format: csl-json, ris, or bibtex (default csl-json, inferred from -o's extension)")
@@ -72,10 +76,21 @@ func newExportCommand(opt *options) *cobra.Command {
 	command.PersistentFlags().BoolVar(&includeDuplicates, "include-duplicates", false, "keep records whose canonical identity repeats instead of collapsing them")
 	command.PersistentFlags().BoolVar(&force, "force", false, "replace the -o file when it already exists (without it, an existing file is refused)")
 
-	emit := func(cmd *cobra.Command, records []cite.Record) error {
+	// jobIDs, when given, names the job behind each record ("" for none);
+	// only the commands that offer --with-files pass it.
+	emit := func(cmd *cobra.Command, records []cite.Record, jobIDs ...string) error {
 		collapsed := 0
+		scope := records
 		if !includeDuplicates {
 			records, collapsed = cite.Dedupe(records)
+		}
+		var files *exportFilesResult
+		if withFiles.set {
+			var err error
+			if files, err = attachExportFiles(cmd.Context(), opt, &withFiles, output, records, scope, jobIDs); err != nil {
+				return err
+			}
+			files.notice(cmd.ErrOrStderr(), len(records))
 		}
 		resolved, err := resolveExportFormat(format, output)
 		if err != nil {
@@ -102,6 +117,7 @@ func newExportCommand(opt *options) *cobra.Command {
 			Output:              output,
 			Replaced:            replaced,
 			SkippedSources:      skippedSources,
+			Files:               files,
 		}
 		if replaced {
 			return opt.printResult(result, "Exported %d record(s) to %s, replacing the existing file", len(records), output)
@@ -112,7 +128,7 @@ func newExportCommand(opt *options) *cobra.Command {
 	jobCommand := &cobra.Command{
 		Use:   "job <job-id>...",
 		Short: "Export the named jobs in argument order (any state: citation metadata stays useful when retrieval failed)",
-		Args:  cobra.MinimumNArgs(1),
+		Args:  withFiles.args(cobra.MinimumNArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			records := make([]cite.Record, 0, len(args))
 			for _, id := range args {
@@ -130,24 +146,26 @@ func newExportCommand(opt *options) *cobra.Command {
 				}
 				records = append(records, cite.FromWork(detail.Job.Work))
 			}
-			return emit(cmd, records)
+			return emit(cmd, records, args...)
 		},
 	}
 
 	batchCommand := &cobra.Command{
 		Use:   "batch <batch-id>",
 		Short: "Export every work in the batch manifest in manifest order, including skipped and unavailable works",
-		Args:  cobra.ExactArgs(1),
+		Args:  withFiles.args(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var report batch.Report
 			if err := opt.call(cmd.Context(), "acquire.report", api.AcquireReportParams{BatchID: args[0]}, &report); err != nil {
 				return err
 			}
 			records := make([]cite.Record, 0, len(report.Works))
+			jobIDs := make([]string, 0, len(report.Works))
 			for _, reportWork := range report.Works {
 				records = append(records, recordFromWorkRequest(reportWork.Work))
+				jobIDs = append(jobIDs, reportWork.JobID)
 			}
-			return emit(cmd, records)
+			return emit(cmd, records, jobIDs...)
 		},
 	}
 
@@ -182,7 +200,7 @@ func newExportCommand(opt *options) *cobra.Command {
 	ledgerCommand := &cobra.Command{
 		Use:   "ledger",
 		Short: "Export one record per canonical work (validated acquisitions by default)",
-		Args:  cobra.NoArgs,
+		Args:  withFiles.args(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cutoff, err := parseSinceInstant(since)
 			if err != nil {
@@ -229,6 +247,7 @@ func newExportCommand(opt *options) *cobra.Command {
 				sort.SliceStable(rows, func(i, j int) bool { return rows[i].CreatedAt > rows[j].CreatedAt })
 			}
 			records := make([]cite.Record, 0, len(rows))
+			jobIDs := make([]string, 0, len(rows))
 			for _, row := range rows {
 				if !cutoff.IsZero() {
 					created, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
@@ -237,8 +256,9 @@ func newExportCommand(opt *options) *cobra.Command {
 					}
 				}
 				records = append(records, cite.FromWork(row.Work))
+				jobIDs = append(jobIDs, row.ID)
 			}
-			return emit(cmd, records)
+			return emit(cmd, records, jobIDs...)
 		},
 	}
 	ledgerCommand.Flags().StringVar(&state, "state", "acquired", "which works to export: acquired (ready or imported; validated acquisitions), ready (not yet imported) or any (every job)")
@@ -324,6 +344,9 @@ func newExportCommand(opt *options) *cobra.Command {
 		},
 	}
 
+	for _, linked := range []*cobra.Command{jobCommand, batchCommand, ledgerCommand} {
+		withFiles.register(linked)
+	}
 	command.AddCommand(jobCommand, batchCommand, watchCommand, ledgerCommand, searchCommand, campaignCommand)
 	return command
 }

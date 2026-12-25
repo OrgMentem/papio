@@ -924,8 +924,12 @@ papio export
 Export every work in the batch manifest in manifest order, including skipped and unavailable works
 
 ```
-papio export batch <batch-id>
+papio export batch <batch-id> [flags]
 ```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--with-files` | `dir` |  | link each record to its validated PDF (RIS L1, BibTeX file): bare, to the managed folder copy; as --with-files=<dir>, to a copy written in that directory |
 
 ### `papio export campaign`
 
@@ -940,8 +944,12 @@ papio export campaign <campaign-id>
 Export the named jobs in argument order (any state: citation metadata stays useful when retrieval failed)
 
 ```
-papio export job <job-id>...
+papio export job <job-id>... [flags]
 ```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--with-files` | `dir` |  | link each record to its validated PDF (RIS L1, BibTeX file): bare, to the managed folder copy; as --with-files=<dir>, to a copy written in that directory |
 
 ### `papio export ledger`
 
@@ -956,6 +964,7 @@ papio export ledger [flags]
 | `--consumer` | `string` |  | only works submitted by this consumer |
 | `--since` | `string` |  | only works submitted after this instant (RFC3339) or within this duration (e.g. 24h, 7d) |
 | `--state` | `string` | `acquired` | which works to export: acquired (ready or imported; validated acquisitions), ready (not yet imported) or any (every job) |
+| `--with-files` | `dir` |  | link each record to its validated PDF (RIS L1, BibTeX file): bare, to the managed folder copy; as --with-files=<dir>, to a copy written in that directory |
 
 ### `papio export search`
 

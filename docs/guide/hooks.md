@@ -74,6 +74,10 @@ receipts remain inspectable after a configuration change.
 Use `retry --destination <absolute-path>` to select a journaled destination
 explicitly. Empty `filing.folder` disables managed filing.
 
+To bring a whole run into EndNote, JabRef, Mendeley or another reference manager,
+use [`papio export … --with-files`](user-guide.md#export-citations-with-their-pdfs),
+which links each exported citation to its filed PDF or to a copy.
+
 ### Archive and hook execution
 
 Archiving an acquisition prevents new hook execution. A running hook holds a

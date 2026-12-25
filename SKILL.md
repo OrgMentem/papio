@@ -204,6 +204,8 @@ retryable and a removed watch takes its schedule with it. Confirm before either.
 - **`export ledger|job|batch|watch|search|campaign`** — Normalized citations as CSL-JSON, RIS, or BibTeX
   (`--format`, `-o`; `-o` is required with `--json`). `export search <snapshot> [--keys k1,k2]` and
   `export campaign <campaign-id>` read a saved search snapshot or a staged campaign with no daemon call.
+  On `ledger`, `job` and `batch`, `--with-files=<dir>` also copies each validated PDF and links it
+  (RIS or BibTeX); records without one are listed with a reason in the receipt's `files.missing`.
 - **`batch report <batch-id|latest> [--markdown]`** — Manifest joined with live outcomes:
   imported, browser-fetched-then-imported, existing-item-attached, acquired (ready, not
   imported), import-failed, awaiting-human, needs-review, failed, skipped-owned,
