@@ -1713,6 +1713,11 @@ whatever zotio.auto_import says (zotio.auto_import_paused still pauses
 it). Use --mode alert to only report new works to the watch digest and
 acquire them on demand.
 
+With --on-change, a backfill watch also runs a few minutes after an item is
+added to Zotero while Zotero desktop is open. Such a run takes only items
+added since the last look, up to --limit-per-run. The cadence still runs and
+covers everything else.
+
 ```
 papio watch add [query] [flags]
 ```
@@ -1728,6 +1733,7 @@ papio watch add [query] [flags]
 | `--limit-per-run` | `int` | `10` | maximum new papers queued per run (1-50) |
 | `--mode` | `string` | `acquire` | discovery mode: acquire or alert |
 | `--oa-only` | `bool` | `false` | return only open-access works |
+| `--on-change` | `bool` | `false` | backfill only: also run soon after an item is added to Zotero |
 | `--source` | `string` |  | search only this discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured) |
 | `--year-from` | `int` | `0` | minimum publication year |
 | `--year-to` | `int` | `0` | maximum publication year |
@@ -1801,6 +1807,7 @@ papio watch edit <id> [flags]
 | `--label` | `string` |  | human label |
 | `--limit-per-run` | `int` | `0` | maximum papers per run (1-50) |
 | `--oa-only` | `bool` | `false` | return only open-access works |
+| `--on-change` | `bool` | `false` | Zotero backfill only: also run soon after an item is added (=false turns it off) |
 | `--year-from` | `int` | `0` | minimum publication year (0 clears) |
 | `--year-to` | `int` | `0` | maximum publication year (0 clears) |
 

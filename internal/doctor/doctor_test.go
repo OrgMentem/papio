@@ -83,7 +83,7 @@ func TestRunReadyProfilePassesWithoutLeakingSecrets(t *testing.T) {
 	}
 	var dbPass bool
 	for _, c := range report.Checks {
-		if c.Name == "database" && c.Status == Pass && strings.Contains(c.Detail, "schema version 68") {
+		if c.Name == "database" && c.Status == Pass && strings.Contains(c.Detail, "schema version 69") {
 			dbPass = true
 		}
 	}

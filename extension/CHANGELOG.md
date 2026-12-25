@@ -164,6 +164,10 @@ for the full pre-split extension history.
   A PubMed Central article page that declares no DOI is itself offered as a
   row; one that declares a DOI is still covered by the popup's Acquire. Needs
   a daemon that reads PMC IDs; with an older one these rows are left out.
+- **The popup can switch on auto-fetch for new Zotero items.** When the daemon
+  supports it and you have an enabled Zotero backfill watch, the popup shows
+  **Auto-fetch new Zotero items**. It turns the watch's `--on-change` option on
+  or off, and it never creates a watch.
 - **A handoff at the OpenAthens redirector is a redirect, not a sign-in
   page.** For an institution whose daemon config sets `openathens_domain`,
   *papio* opens the paper's DOI through

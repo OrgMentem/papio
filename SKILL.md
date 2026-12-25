@@ -124,7 +124,8 @@ One line each; run `papio <command> --help` for the full flag set.
 - **`watch add|list|run|remove`** — Repeat a search on a schedule (`--cadence daily|weekly|Nh`,
   `--limit-per-run`), acquiring (`--mode acquire`) or just reporting (`--mode alert`).
   `--source` pins it to one configured backend.
-  `--kind backfill` takes no query and queues Zotero items missing a PDF.
+  `--kind backfill` takes no query and queues Zotero items missing a PDF; `--on-change` also
+  runs it within minutes of an item being added to Zotero.
 - **`watch digest <id>`** + **`acquire --from-digest <id>`** — Review what an alert watch
   found, then queue all of it or only `--keys <id>` rows.
 - **`inbox` / `inbox counts` / `inbox decide <item-id> --op acquire|dismiss`** — The triage

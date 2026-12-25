@@ -806,9 +806,13 @@ to the authenticated ceiling on a credential that can vanish mid-hour would leav
 ## Watch configuration
 
 There is no `[watch]` section or watch-specific key in *papio*'s TOML config.
-Watch query, year filters, OA filter, collection, cadence, and per-run cap are
+Watch query, year filters, OA filter, collection, cadence, per-run cap, and the
+`--on-change` option of a Zotero backfill watch are
 stored with each watch created by `papio watch add` or the corresponding MCP
-tool. Use `papio watch list` to inspect them and `papio watch remove <id>` to
+tool. `--on-change` needs no config key: its timing is fixed, and it uses the
+zotio that `[zotio]` configures. See
+[Run when the Zotero library changes](../guide/user-guide.md#run-when-the-zotero-library-changes).
+Use `papio watch list` to inspect them and `papio watch remove <id>` to
 remove one.
 
 ## Validation and file permissions

@@ -205,8 +205,13 @@ Read this reference before work in this area. Paths in code spans and commands a
   (`[browser]` and `[browser.resolvers.<name>]`) is the text the agent may type into a
   publisher's organisation search; `InstitutionFor` carries it. Deploy the binary
   before adding any of these keys.
-- **The latest migration is `0068_pmcid_identifier.sql`** (rebuilds `identifiers` to
-  widen its `kind` CHECK); the next is 0069, and it
+- **On-change backfill watches live in `watch_change_triggers`** (migration
+  `0069_watch_change_triggers.sql`). `internal/watch/change_listener.go:ChangeListener`
+  stats Zotero's database files and never opens them; `internal/watch/change_trigger.go:RunChanges`
+  leaves `last_run_at` and the failure counter alone, so a change run can neither
+  postpone the timed run nor disable the watch. Its state has its own method,
+  `watch.change_triggers_v1`: an older CLI refuses a `watch.list` row with a new field.
+- **The latest migration is `0069_watch_change_triggers.sql`**; the next is 0070, and it
   owes the four `user_version` bumps above. The claim-release work added no
   migration, but two job event kinds that operations can count:
   `browser.authentication_claim_reserved` and `browser.authentication_claim_released`
