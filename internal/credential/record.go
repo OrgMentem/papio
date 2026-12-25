@@ -27,6 +27,7 @@ const (
 	KindCrossrefTDM     Kind = "crossref_tdm"
 	KindOpenAIREClient  Kind = "openaire_client"
 	KindOpenAIREToken   Kind = "openaire_token"
+	KindPubMed          Kind = "pubmed"
 	KindILLiad          Kind = "illiad"
 	KindWebhook         Kind = "webhook"
 
@@ -98,7 +99,7 @@ func (r Record) Validate() error {
 
 func apiKeyKind(kind Kind) bool {
 	switch kind {
-	case KindTypeSafe, KindOpenAlex, KindSemanticScholar, KindCORE, KindCrossrefTDM, KindOpenAIREToken, KindILLiad:
+	case KindTypeSafe, KindOpenAlex, KindSemanticScholar, KindCORE, KindCrossrefTDM, KindOpenAIREToken, KindPubMed, KindILLiad:
 		return true
 	default:
 		return false

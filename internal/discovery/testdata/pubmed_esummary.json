@@ -1,0 +1,39 @@
+{
+  "header": {"type": "esummary", "version": "0.3"},
+  "result": {
+    "uids": ["90000001", "90000002", "90000003"],
+    "90000001": {
+      "uid": "90000001",
+      "pubdate": "2024 Jan 15",
+      "epubdate": "2023 Dec 1",
+      "source": "J Synth Med",
+      "authors": [
+        {"name": "Example AB", "authtype": "Author", "clusterid": ""},
+        {"name": "van der Sample C Jr", "authtype": "Author", "clusterid": ""},
+        {"name": "Synthetic Trial Group", "authtype": "CollectiveName", "clusterid": ""},
+        {"name": "Helper D", "authtype": "Investigator", "clusterid": ""}
+      ],
+      "title": "Effects of &lt;i&gt;Exempli gratia&lt;/i&gt; on test &amp; control groups.",
+      "issn": "1234-5678",
+      "essn": "8765-4321",
+      "articleids": [
+        {"idtype": "pubmed", "idtypen": 1, "value": "90000001"},
+        {"idtype": "doi", "idtypen": 3, "value": "10.5555/Synthetic.001"}
+      ],
+      "fulljournalname": "Journal of synthetic medicine"
+    },
+    "90000002": {
+      "uid": "90000002",
+      "pubdate": "Winter 1998",
+      "epubdate": "",
+      "source": "Old Synth J",
+      "authors": [{"name": "Mononym", "authtype": "Author", "clusterid": ""}],
+      "title": "A record without a DOI.",
+      "issn": "",
+      "essn": "2222-3333",
+      "articleids": [{"idtype": "pubmed", "idtypen": 1, "value": "90000002"}],
+      "fulljournalname": ""
+    },
+    "90000003": {"uid": "90000003", "error": "cannot get document summary"}
+  }
+}

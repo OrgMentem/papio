@@ -533,7 +533,7 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 	reader := bufio.NewReader(cmd.InOrStdin())
 	sections := newInitSections(out, input.skipBrowser)
 	if !input.nonInteractive {
-		sections.header("Contact", "Used for polite API pools (Unpaywall, OpenAlex).")
+		sections.header("Contact", "Used for polite API pools (Unpaywall, OpenAlex) and, if you add it to discovery.sources, PubMed.")
 		if !input.emailSet {
 			value, err := initPrompt(reader, out, "email", cfg.Email)
 			if err != nil {

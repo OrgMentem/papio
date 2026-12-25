@@ -23,7 +23,7 @@ Every request becomes a job. `papio` ranks the possible sources and tries them i
 
 | Stage | Source / tooling | Handles credentials? |
 |---|---|---|
-| **Discovery** | OpenAlex (read-only) | No |
+| **Discovery** | OpenAlex (read-only); arXiv, PubMed and Semantic Scholar opt-in | No |
 | **Download — open** | arXiv · Europe PMC · Unpaywall · OpenAlex · Semantic Scholar · OpenAIRE · Open Books (IRIS; OAPEN opt-in) · CORE and Crossref TDM with a key | No (API keys only where configured) |
 | **Download — institutional** | OpenURL handoff in your ordinary browser session | No — login/2FA/CAPTCHA stay human |
 | **Validation** | Local PDF structure + identity + OCR (Poppler, Tesseract) | No |

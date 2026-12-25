@@ -45,6 +45,7 @@ column lists anything else sent.
 | `api.core.ac.uk` | your API key | Resolving | Off |
 | `api.crossref.org` (TDM) | your subscriber token | Resolving | Off |
 | `api.semanticscholar.org` | your API key, if set | Resolving a DOI, arXiv ID, or PMID, and `papio search` when configured | **On** |
+| `eutils.ncbi.nlm.nih.gov` (PubMed) | your `email` and your NCBI API key, if set | `papio search` and watches when configured | **Off**; adding `pubmed` to `discovery.sources` enables it |
 | `api.openaire.eu` | your personal access token, or the access token exchanged from your client credentials, if set | Resolving | **On** |
 | `aai.openaire.eu` | your OpenAIRE `client_id` and `client_secret` (HTTP Basic), sent only to this token endpoint | Exchanging them for a short-lived access token that `api.openaire.eu` then receives | Off — active only when an `openaire_client` credential (`papio config credentials set sources.openaire`) is configured |
 | `iris.who.int`, and any host you list in `open_books.dspace_servers` | the ISBN; your `email`, in the User-Agent | Resolving a request whose only identifier is an ISBN | **On** (`iris.who.int` only) |
@@ -57,7 +58,7 @@ column lists anything else sent.
 ### Important details
 
 **Email address.** The `email` setting is sent to services that require or accept
-it. Unpaywall and OpenAlex require an email address. Crossref metadata, Retraction Watch, and DOI lookup use it
+it. Unpaywall and OpenAlex require an email address. Crossref metadata, Retraction Watch, DOI lookup, and PubMed search use it
 when configured. The open_books repositories receive it in the `User-Agent` (IRIS on by default; OAPEN when `open_books.oapen` is on). Leaving it empty prevents Unpaywall and OpenAlex lookups.
 
 **Retraction checks.** Retraction checks download the Retraction Watch dataset and match the DOIs of papers *papio* acquired (or, with `retraction.scope = "library"`, your wider library) locally on your machine; the request carries no library DOIs, only your configured `email` as a `mailto` parameter when one is set. Disable them with

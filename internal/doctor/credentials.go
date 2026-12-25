@@ -89,7 +89,7 @@ func credentialTargets(cfg config.Config) map[string]doctorCredentialTarget {
 	if len(discovery) == 0 {
 		discovery = []string{config.SourceOpenAlex}
 	}
-	for _, name := range []string{config.SourceOpenAlex, config.SourceSemanticScholar, config.SourceCORE, config.SourceCrossrefTDM, config.SourceOpenAIRE} {
+	for _, name := range []string{config.SourceOpenAlex, config.SourceSemanticScholar, config.SourceCORE, config.SourceCrossrefTDM, config.SourceOpenAIRE, config.SourcePubMed} {
 		p := cfg.Sources[name]
 		targets["sources."+name] = doctorCredentialTarget{p.CredentialRef, p.Enabled || slices.Contains(discovery, name), name == config.SourceCORE || name == config.SourceCrossrefTDM}
 	}

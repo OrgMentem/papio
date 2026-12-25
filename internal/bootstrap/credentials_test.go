@@ -184,3 +184,53 @@ func TestRuntimeWebhookRecordReachesSender(t *testing.T) {
 		t.Fatal("webhook record was not resolved separately")
 	}
 }
+
+type pubmedHTTP struct{ keys []string }
+
+func (c *pubmedHTTP) Do(req *http.Request) (*http.Response, error) {
+	c.keys = append(c.keys, req.URL.Query().Get("api_key")+"|"+req.URL.Query().Get("email"))
+	body := `{"esearchresult":{"count":"1","idlist":["90000001"]}}`
+	if strings.HasSuffix(req.URL.Path, "/esummary.fcgi") {
+		body = `{"result":{"90000001":{"title":"Synthetic"}}}`
+	}
+	return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// PubMed is searched only when discovery.sources names it, its stored key
+// reaches both requests, and both are counted against the source's budget.
+func TestPubMedDiscoveryUsesResolvedKeyContactAndBudget(t *testing.T) {
+	cfg := config.Default()
+	cfg.Email = "reader@example.test"
+	budgets := floorTestBudgets(t)
+	defaults, err := discoverySources(cfg, budgets, &pubmedHTTP{})
+	if err != nil || len(defaults) != 1 || defaults[0].Name() != config.SourceOpenAlex {
+		t.Fatalf("default backends = %v, %v; want OpenAlex only", defaults, err)
+	}
+	cfg.Discovery.Sources = []string{config.SourcePubMed}
+	p := cfg.Sources[config.SourcePubMed]
+	p.CredentialRef = "env:PAPIO_TEST_NCBI"
+	cfg.Sources[config.SourcePubMed] = p
+	r := runtimecredential.Resolve(context.Background(), cfg, nil, nil, func(name string) (string, bool) { return "synthetic-ncbi-key", name == "PAPIO_TEST_NCBI" })
+	if got := r.SourcePolicy(config.SourcePubMed); got.RatePerSec != config.PubMedKeyedRatePerSec || got.Burst != config.PubMedKeyedBurst {
+		t.Fatalf("policy = %+v, want the keyed tier", got)
+	}
+	inner := &pubmedHTTP{}
+	sources, err := discoverySources(cfg, budgets, inner, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sources[0].Search(context.Background(), discovery.SearchParams{Query: "synthetic"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "synthetic-ncbi-key|reader@example.test"; len(inner.keys) != 2 || inner.keys[0] != want || inner.keys[1] != want {
+		t.Fatalf("requests = %q, want two with the resolved key and contact", inner.keys)
+	}
+	if err := budgets.Defer(context.Background(), config.SourcePubMed, r.SourcePolicy(config.SourcePubMed), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = sources[0].Search(context.Background(), discovery.SearchParams{Query: "synthetic"})
+	var deferred *budget.ErrDeferred
+	if !errors.As(err, &deferred) || len(inner.keys) != 2 {
+		t.Fatalf("err = %v after %d requests, want the budget to refuse", err, len(inner.keys))
+	}
+}

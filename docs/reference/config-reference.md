@@ -11,7 +11,7 @@ with `~/` are expanded when *papio* loads them.
 
 ## Integration credentials
 
-`papio config credentials` manages TypeSafe, OpenAlex, Semantic Scholar, CORE,
+`papio config credentials` manages TypeSafe, OpenAlex, Semantic Scholar, PubMed, CORE,
 Crossref TDM, OpenAIRE, ILLiad and notification-webhook credentials through one
 service. The default store is macOS Keychain, Windows Credential Manager or
 Linux Secret Service. Linux needs an unlocked Secret Service; Papio never falls
@@ -28,7 +28,7 @@ manager can pipe input with `--key-stdin`. Never put a real secret in a command
 argument. Use the global `--config <path>` to select a profile.
 
 The targets are `sources.openalex`, `sources.semanticscholar`, `sources.core`,
-`sources.crossref_tdm`, `sources.openaire`, `agent.typesafe`, `notify.webhook`,
+`sources.crossref_tdm`, `sources.openaire`, `sources.pubmed`, `agent.typesafe`, `notify.webhook`,
 `browser.document_delivery`, and
 `browser.resolvers.<name>.document_delivery`. Delivery targets exist when that
 institution has an ILLiad route configured.
@@ -627,7 +627,7 @@ unknown `[notify]` fields.
 
 | Key | Type | Default | Effect and constraints |
 | --- | --- | --- | --- |
-| `sources` | string array | empty (= `["openalex"]`) | Discovery backends for `papio search` and watches, in merge-preference order. Valid entries: `arxiv`, `openalex`, `semanticscholar` (each at most once). Results merge with DOI-then-title deduplication; earlier backends win ties. arXiv supports text and submitted-year searches but not citation snowballs. Per-backend credentials bind through `sources.<name>.credential_ref` (optional for Semantic Scholar, which works keyless at public rate limits); arXiv needs no credential. |
+| `sources` | string array | empty (= `["openalex"]`) | Discovery backends for `papio search` and watches, in merge-preference order. Valid entries: `arxiv`, `openalex`, `pubmed`, `semanticscholar` (each at most once). Results merge with DOI, then PMID, then title deduplication; earlier backends win ties. arXiv and PubMed support text and year searches but not citation snowballs. `pubmed` is searched only when you list it here. Per-backend credentials bind through `sources.<name>.credential_ref` (optional for Semantic Scholar and PubMed, which work keyless at public rate limits); arXiv needs no credential. |
 
 ## `[open_books]`
 
@@ -711,14 +711,15 @@ separately from *papio*'s general strict-unknown-field rejection: the map
 itself decodes freely, and `validate()` rejects an unrecognized key at load
 with the list below. The valid names are `arxiv`, `europepmc`, `unpaywall`,
 `openalex`, `core`, `crossref_tdm`, `crossref_metadata`, `retraction_watch`,
-`semanticscholar`, `openaire`, and `open_books`. One further name, `openalex_content`, is
+`semanticscholar`, `openaire`, `open_books`, and `pubmed`. One further name, `openalex_content`, is
 a removed key: an earlier *papio* release wrote it into `Default()` and no
 adapter for it ever shipped, so a config carrying it loads normally and
 drops the key silently rather than breaking on upgrade — it is not a valid
 key to add yourself. For `arxiv` and `semanticscholar`, `enabled` governs the
 acquisition resolver. Selection as a search backend is separate and lives in
 `[discovery]`; Semantic Scholar search also uses this section's resolved
-credential. For `openaire`, candidates come from
+credential. `pubmed` is a search backend only: selecting it in `[discovery]`
+is what turns it on, and its `enabled` key has no effect. For `openaire`, candidates come from
 the OpenAIRE Graph (metadata licensed CC-BY, acknowledged here and in
 candidate provenance); the keyless public limit is 60 requests/hour — the
 default `rate_per_sec` honors it. A resolved registered-service client pair
@@ -727,7 +728,7 @@ raises the effective pacing; a short-lived personal token does not. Each named s
 | Key | Type | Default | Effect and constraints |
 | --- | --- | --- | --- |
 | `enabled` | boolean | source-specific; see below | Enables the resolver policy. |
-| `credential_ref` | string | empty | OS-store or environment reference for OpenAlex, Semantic Scholar, CORE, Crossref TDM or OpenAIRE. Cannot coexist with literal credential fields. Resolved before source pacing and quota identity are chosen. |
+| `credential_ref` | string | empty | OS-store or environment reference for OpenAlex, Semantic Scholar, PubMed, CORE, Crossref TDM or OpenAIRE. Cannot coexist with literal credential fields. Resolved before source pacing and quota identity are chosen. |
 | `api_key` | string | empty | Legacy credential or token; use `papio config credentials migrate` to move it into the shared store. CORE and Crossref TDM require a key; OpenAlex supports a smaller keyless allowance and also needs `email`. For `openaire` this holds a *personal access token*, which OpenAIRE expires one hour after issuing it — usable for a manual check, not for unattended operation; use `client_id`/`client_secret` instead. |
 | `client_id` | string | empty | Legacy OpenAIRE registered-service client id. Migrate it together with `client_secret` into one atomic record. Unlike a personal access token these credentials do not expire, so this is the only OpenAIRE credential that survives unattended operation. Must be set together with `client_secret`; half a pair is ignored. |
 | `client_secret` | string | empty | Legacy secret paired with `client_id`. *papio* exchanges the pair for a short-lived access token at OpenAIRE's AAI endpoint and re-exchanges it before expiry; the secret is never logged or echoed in an error. |
@@ -753,6 +754,16 @@ raises the effective pacing; a short-lived personal token does not. Each named s
 | `retraction_watch` | `true` | 1 | 1 |
 | `semanticscholar` | `true` | 1 | 1 |
 | `open_books` | `true` | 0.5 | 1 |
+| `pubmed` | `false` | 2 | 1 |
+
+`pubmed` is paced from [NCBI's documented limits](https://www.ncbi.nlm.nih.gov/books/NBK25497/):
+**3 requests per second** without an API key and **10** with one. Inside one second a
+budget can release `burst + rate_per_sec` requests, so the keyless default is `2` and `1`.
+With a key, *papio* uses `8` and `2` instead, unless you changed either value yourself.
+A page of results costs two requests. NCBI counts requests by key or, without a key, by
+IP address, so other tools on your network share the keyless allowance. *papio* also sends
+`tool=papio` and your configured `email`, which NCBI asks for. Create a key in your NCBI
+account settings and save it with `papio config credentials set sources.pubmed`.
 
 `openaire`'s `rate_per_sec` looks oddly precise because it is pinned to a documented
 ceiling: OpenAIRE allows **60 requests per hour** to unauthenticated callers, and

@@ -944,6 +944,13 @@ func discoverySources(cfg config.Config, budgets *budget.Manager, client sourceg
 				APIKey:  source.SourcePolicy(config.SourceSemanticScholar).APIKey,
 				BaseURL: cfg.Sources[config.SourceSemanticScholar].BaseURLForDev,
 			}))
+		case config.SourcePubMed:
+			sources = append(sources, discovery.NewPubMedWithOptions(discovery.PubMedOptions{
+				Client:       gated,
+				ContactEmail: cfg.Email,
+				APIKey:       source.SourcePolicy(config.SourcePubMed).APIKey,
+				BaseURL:      cfg.Sources[config.SourcePubMed].BaseURLForDev,
+			}))
 		}
 	}
 	return sources, nil

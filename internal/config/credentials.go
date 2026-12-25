@@ -23,6 +23,8 @@ func sourceCredentialKinds(name string) []credential.Kind {
 		return []credential.Kind{credential.KindCrossrefTDM}
 	case SourceOpenAIRE:
 		return []credential.Kind{credential.KindOpenAIREClient, credential.KindOpenAIREToken}
+	case SourcePubMed:
+		return []credential.Kind{credential.KindPubMed}
 	default:
 		return nil
 	}

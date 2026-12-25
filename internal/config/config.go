@@ -57,6 +57,7 @@ const (
 	SourceRetractionWatch  = "retraction_watch"
 	SourceOpenAIRE         = "openaire"
 	SourceOpenBooks        = "open_books"
+	SourcePubMed           = "pubmed"
 )
 
 // SourceRole is one job papio wires a source into, carried as a bit set in a
@@ -143,6 +144,11 @@ var sourceCatalog = []sourceCatalogEntry{
 	// deliberately slow: a lookup costs up to three requests per repository
 	// and the repositories are small public services, not commercial APIs.
 	{Name: SourceOpenBooks, Roles: RoleAcquisitionResolver, Default: Source{Enabled: true, RatePerSec: 0.5, Burst: 1}},
+	// pubmed only searches: it holds records, not PDFs, and the acquisition
+	// resolvers already take the PMIDs it finds. Its one role is selected in
+	// discovery.sources, so enabled ships false and changes nothing. The rate
+	// is the keyless tier; EffectiveSourcePolicy raises it for an API key.
+	{Name: SourcePubMed, Roles: RoleDiscoveryBackend, Default: Source{Enabled: false, RatePerSec: PubMedKeylessRatePerSec, Burst: PubMedKeylessBurst}},
 }
 
 // validSourceNames indexes sourceCatalog by name for validate(), which runs
@@ -1264,6 +1270,16 @@ const (
 	OpenAIREAuthenticatedBurst = 5
 )
 
+// NCBI's two documented E-utilities ceilings are 3 requests per second without
+// an API key and 10 with one. Any one-second window can hold burst +
+// rate_per_sec requests, so each tier's pair adds up to its ceiling.
+const (
+	PubMedKeylessRatePerSec = 2
+	PubMedKeylessBurst      = 1
+	PubMedKeyedRatePerSec   = 8
+	PubMedKeyedBurst        = 2
+)
+
 // EffectiveSourcePolicy raises pacing that is still at a tier's shipped default
 // when the configured credentials move the source to a higher tier. Without it a
 // registered-service credential would authenticate correctly and change nothing
@@ -1272,13 +1288,22 @@ const (
 // keeps it: only the untouched default is derived.
 //
 // It is a pure function of one Source and never writes to Config.Sources, so the
-// derived rate cannot be persisted by Save. Only client credentials promote the
-// tier: a personal access token also raises OpenAIRE's ceiling, but expires an
+// derived rate cannot be persisted by Save. For OpenAIRE only client credentials
+// promote the tier: a personal access token also raises OpenAIRE's ceiling, but expires an
 // hour after issue, and pacing to the authenticated ceiling on a credential that
 // can vanish mid-hour leaves papio at 120x what a keyless caller may do.
 // Credential references alone do not promote a tier; runtime callers supply
 // the resolved policy. This function does not access the credential store.
 func EffectiveSourcePolicy(name string, s Source) Source {
+	if name == SourcePubMed {
+		// An NCBI key does not expire, so unlike an OpenAIRE token it promotes
+		// the tier. Rate and burst share one ceiling, so they move together:
+		// raising one beside an operator's value for the other could pass it.
+		if strings.TrimSpace(s.APIKey) != "" && s.RatePerSec == PubMedKeylessRatePerSec && s.Burst == PubMedKeylessBurst {
+			s.RatePerSec, s.Burst = PubMedKeyedRatePerSec, PubMedKeyedBurst
+		}
+		return s
+	}
 	if name != SourceOpenAIRE || !s.HasClientCredentials() {
 		return s
 	}

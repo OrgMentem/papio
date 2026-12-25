@@ -107,6 +107,10 @@ type DiscoveredWork struct {
 	Owned        bool      `json:"owned"`
 	OwnedItemKey string    `json:"owned_item_key,omitempty"`
 	Source       string    `json:"source,omitempty"`
+	// ISSN is the journal's ISSN when the backend reports one (PubMed). It
+	// describes the container, not the work, so it is not an identifier. It is
+	// omitted when empty because IPC results decode strictly.
+	ISSN string `json:"issn,omitempty"`
 	// MatchScore is how well this work's title answers the query, 0..1.
 	MatchScore float64 `json:"match_score"`
 	// MatchKind explains the score: see the Match* constants. Confident

@@ -251,6 +251,7 @@ func TestMultiUnsupportedCitationSearchDoesNotRecordBackendFailures(t *testing.T
 				sources := []Source{
 					NewArxivWithOptions(ArxivOptions{}),
 					NewSemanticScholarWithOptions(SemanticScholarOptions{}),
+					NewPubMedWithOptions(PubMedOptions{}),
 				}
 				works := []DiscoveredWork{{Work: work.Work{DOI: "10.1000/related", Title: "Related Work"}}}
 				if selection != "unsupported only" {

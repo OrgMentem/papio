@@ -33,7 +33,7 @@ const (
 	PageExhausted PageState = "exhausted"
 	// PageTruncated means the backend holds further results but refuses to
 	// page past a fixed result window (Semantic Scholar relevance search,
-	// arXiv). Those results are unreachable by paging, so this is not
+	// arXiv, PubMed). Those results are unreachable by paging, so this is not
 	// exhaustion. Next is empty.
 	PageTruncated PageState = "truncated"
 	// PageFailed means the backend did not answer this page. Only Multi
@@ -66,7 +66,8 @@ type Page struct {
 // continuation token. An empty token requests the first page. The page size
 // is params.Limit, clamped to MaxLimit like Search. Each call makes exactly
 // one bounded search request through the backend's budget-gated HTTP client
-// (OpenAlex adds one seed lookup per citation DOI on the first page only), so
+// (OpenAlex adds one seed lookup per citation DOI on the first page only;
+// PubMed adds one summary request for the page's records), so
 // a budget refusal surfaces as an error rather than as an empty page.
 //
 // Tokens are serializable strings meant to be persisted by the caller. They
@@ -85,6 +86,7 @@ var (
 	_ PageSearcher = (*Client)(nil)
 	_ PageSearcher = (*Arxiv)(nil)
 	_ PageSearcher = (*SemanticScholar)(nil)
+	_ PageSearcher = (*PubMed)(nil)
 )
 
 const (
@@ -96,7 +98,7 @@ const (
 )
 
 // pageToken is the decoded continuation. Offset-paged backends (arXiv,
-// Semantic Scholar) use Offset; OpenAlex uses Cursor and carries its resolved
+// Semantic Scholar, PubMed) use Offset; OpenAlex uses Cursor and carries its resolved
 // citation seeds so later pages skip the DOI lookup.
 type pageToken struct {
 	Backend     string            `json:"b"`

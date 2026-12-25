@@ -43,7 +43,7 @@ type BackendFailure struct {
 // text is not itself a URL redact.URL can parse and can otherwise echo a
 // nested request's URL verbatim. Recognized shapes: scheme://user:pass@host
 // userinfo, an Authorization: header value (Bearer or otherwise), and
-// query-style key=/api_key=/apikey=/token=/access_token=/secret=/mailto=
+// query-style key=/api_key=/apikey=/token=/access_token=/secret=/mailto=/email=
 // assignments — wherever in the text they occur, not only inside a query
 // string.
 //
@@ -92,7 +92,7 @@ var (
 	userinfoPattern        = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@]+@`)
 	authorizationPattern   = regexp.MustCompile(`(?i)Authorization:[ \t]*\S.*`)
 	bearerPattern          = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
-	credentialParamPattern = regexp.MustCompile(`(?i)\b(access_token|api_key|apikey|mailto|secret|token|key)=[^\s&]+`)
+	credentialParamPattern = regexp.MustCompile(`(?i)\b(access_token|api_key|apikey|email|mailto|secret|token|key)=[^\s&]+`)
 )
 
 // scrubCredentials removes credential-shaped substrings from freeform error

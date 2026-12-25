@@ -28,6 +28,7 @@ var shippedSourceDefaults = map[string]Source{
 	SourceRetractionWatch:  {Enabled: true, RatePerSec: 1, Burst: 1},
 	SourceOpenAIRE:         {Enabled: true, RatePerSec: OpenAIREKeylessRatePerSec, Burst: 1},
 	SourceOpenBooks:        {Enabled: true, RatePerSec: 0.5, Burst: 1},
+	SourcePubMed:           {Enabled: false, RatePerSec: 2, Burst: 1},
 }
 
 // shippedSourceRoles is the role declaration papio has shipped, written out
@@ -47,6 +48,7 @@ var shippedSourceRoles = map[string]SourceRole{
 	SourceRetractionWatch:  RoleRetractionSource,
 	SourceOpenAIRE:         RoleAcquisitionResolver,
 	SourceOpenBooks:        RoleAcquisitionResolver,
+	SourcePubMed:           RoleDiscoveryBackend,
 }
 
 func TestDefaultSourcesAreTheShippedBaseline(t *testing.T) {
@@ -112,8 +114,8 @@ func TestAcquisitionRoleOrderIsResolverPrecedence(t *testing.T) {
 	if got := SourcesInRole(RoleAcquisitionResolver); !reflect.DeepEqual(got, want) {
 		t.Fatalf("acquisition order = %v, want %v", got, want)
 	}
-	if got := SourcesInRole(RoleDiscoveryBackend); !reflect.DeepEqual(got, []string{SourceArXiv, SourceOpenAlex, SourceSemanticScholar}) {
-		t.Fatalf("discovery order = %v, want arxiv, openalex, then semanticscholar (merge preference)", got)
+	if got := SourcesInRole(RoleDiscoveryBackend); !reflect.DeepEqual(got, []string{SourceArXiv, SourceOpenAlex, SourceSemanticScholar, SourcePubMed}) {
+		t.Fatalf("discovery order = %v, want arxiv, openalex, semanticscholar, then pubmed (merge preference)", got)
 	}
 }
 
@@ -194,5 +196,67 @@ func TestLoadFailsClosedOnUnknownSourceAndToleratesRemovedOnes(t *testing.T) {
 		if _, ok := cfg.Sources[removed]; ok {
 			t.Errorf("removed source %q survived Load; the next config save must rewrite the file without it", removed)
 		}
+	}
+}
+
+// NCBI allows 3 requests per second without a key and 10 with one. A token
+// bucket can release burst + rate requests inside one second, so that sum is
+// what has to stay within the ceiling, for the tier the request is made in.
+func TestPubMedPacingStaysWithinTheDocumentedTier(t *testing.T) {
+	shipped := Default().Sources[SourcePubMed]
+	keyed := shipped
+	keyed.APIKey = "synthetic-key"
+	custom := keyed
+	custom.RatePerSec = 5
+	for _, tc := range []struct {
+		name   string
+		source Source
+		want   Source
+		limit  float64
+	}{
+		{"keyless", shipped, shipped, 3},
+		{"keyed", keyed, Source{APIKey: keyed.APIKey, RatePerSec: PubMedKeyedRatePerSec, Burst: PubMedKeyedBurst}, 10},
+		{"keyed, operator's own rate", custom, custom, 10},
+	} {
+		got := EffectiveSourcePolicy(SourcePubMed, tc.source)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s policy = %+v, want %+v", tc.name, got, tc.want)
+		}
+		if perSecond := got.RatePerSec + float64(got.Burst); perSecond > tc.limit {
+			t.Errorf("%s can send %v requests in one second, over NCBI's %v", tc.name, perSecond, tc.limit)
+		}
+	}
+}
+
+// A config written before pubmed existed loads unchanged, gains the shipped
+// pacing row, and does not start searching PubMed. A partial section keeps the
+// shipped pacing: a zero rate would mean unthrottled.
+func TestConfigWithoutPubMedStillLoadsAndDoesNotSelectIt(t *testing.T) {
+	for _, tc := range []struct{ name, extra, ref string }{
+		{"older file", "", ""},
+		{"credential only", "[sources.pubmed]\ncredential_ref='env:PAPIO_TEST_NCBI'\n", "env:PAPIO_TEST_NCBI"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			body := "access_mode='conservative'\n[discovery]\nsources=['openalex','arxiv']\n[sources.arxiv]\nenabled=true\nrate_per_sec=1.0\nburst=1\n" + tc.extra
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(cfg.Discovery.Sources, []string{SourceOpenAlex, SourceArXiv}) {
+				t.Fatalf("discovery.sources = %v, want the file's own selection", cfg.Discovery.Sources)
+			}
+			want := shippedSourceDefaults[SourcePubMed]
+			want.CredentialRef = tc.ref
+			if got := cfg.Sources[SourcePubMed]; !reflect.DeepEqual(got, want) {
+				t.Fatalf("sources.pubmed = %+v, want %+v", got, want)
+			}
+		})
+	}
+	if got := Default().Discovery.Sources; len(got) != 0 {
+		t.Fatalf("default discovery.sources = %v, want empty (OpenAlex only)", got)
 	}
 }

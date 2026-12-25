@@ -37,9 +37,9 @@ after any manual configuration change.
 
 ## 2. Discover a research set
 
-Start with a discovery search (OpenAlex by default; add arXiv or Semantic
-Scholar via `discovery.sources` in config, or pick one backend for a single
-query with `--source arxiv|openalex|semanticscholar`):
+Start with a discovery search (OpenAlex by default; add arXiv, PubMed or Semantic
+Scholar via `discovery.sources` in config, or pick one configured backend for a
+single query with `--source arxiv|openalex|pubmed|semanticscholar`):
 
 ```sh
 papio search "appropriate reliance on AI" --limit 20 --year-from 2023
@@ -79,6 +79,38 @@ exhaustion. Incomplete ownership evidence fails the request instead of calling
 the results unowned. Zotio and generic holdings require a supported exact
 identifier; use ordinary search for title-only results.
 
+### Search PubMed
+
+PubMed is off until you add it to the backends in `config.toml`:
+
+```toml
+[discovery]
+sources = ["openalex", "pubmed"]
+```
+
+Restart the daemon (`papio daemon stop`; the next command starts it again), then
+search every backend, or PubMed alone:
+
+```sh
+papio search "asthma[mh] AND biologics[tiab]" --source pubmed --year-from 2023
+```
+
+The query goes to PubMed as you wrote it, so field tags such as `[mh]`, `[tiab]`
+and `[au]` work with `--source pubmed`. Other backends do not understand them.
+`--year-from` and `--year-to` filter on PubMed's publication date. `--oa-only`
+adds PubMed's `free full text[sb]` filter: the paper is free to read somewhere,
+which is wider than an open licence. Without `--oa-only`, PubMed results are not
+marked open access, because the records do not say.
+
+Results carry the PMID, and the DOI when PubMed has one. A record with a PMID
+alone is still matched against your library and can be acquired.
+
+No API key is needed. With one, *papio* searches faster:
+
+```sh
+papio config credentials set sources.pubmed
+```
+
 ### Grow from a seed paper
 
 The three citation-snowball options take a DOI. Free-text query is optional when
@@ -93,6 +125,10 @@ papio search --related-to 10.1000/example --limit 20
 `--cites` finds papers that cite the DOI (forward citations); `--cited-by`
 finds papers cited by the DOI (backward references); and `--related-to` finds
 OpenAlex-related papers.
+
+arXiv and PubMed have no citation search in *papio*. When one of them is
+configured, it is reported as failed for that search and the other backends still
+answer.
 
 ## 3. Acquire the selected works as a batch
 
@@ -1050,10 +1086,12 @@ adds `discovery scan incomplete`:
   Scholar search do not page past a fixed number of results.
 - `cannot page past its first results`: the source returns only one page.
 
+PubMed also stops at a fixed number of results, about 10,000 for one search.
+
 Result order is not fixed. OpenAlex and Semantic Scholar rank by relevance,
 and the ranking changes as their catalogues grow, so a deeper scan can repeat
-or miss a work. arXiv lists the newest papers first, so it can only repeat a
-work. The deeper scan is a rolling sweep, not proof that *papio* saw every
+or miss a work. arXiv, and PubMed in a watch, list the newest papers first, so
+they can only repeat a work. The deeper scan is a rolling sweep, not proof that *papio* saw every
 match.
 
 ### Alert-only watches: report first, acquire on demand

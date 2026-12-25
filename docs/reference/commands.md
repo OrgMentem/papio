@@ -1605,7 +1605,7 @@ papio search [query] [flags]
 | `--new-only` | `bool` | `false` | page until the requested unowned count or a disclosed scan budget |
 | `--oa-only` | `bool` | `false` | return only open-access works |
 | `--related-to` | `string` |  | DOI to find OpenAlex-related papers (related_to: filter) |
-| `--source` | `string` |  | discovery backend: arxiv, openalex, or semanticscholar (default: all configured) |
+| `--source` | `string` |  | discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured) |
 | `--year-from` | `int` | `0` | minimum publication year |
 | `--year-to` | `int` | `0` | maximum publication year |
 

@@ -15,6 +15,7 @@ func validRecords() []Record {
 		{Kind: KindOpenAlex, APIKey: "synthetic-openalex"},
 		{Kind: KindSemanticScholar, APIKey: "synthetic-semanticscholar"},
 		{Kind: KindCORE, APIKey: "synthetic-core"},
+		{Kind: KindPubMed, APIKey: "synthetic-pubmed"},
 		{Kind: KindCrossrefTDM, APIKey: "synthetic-crossref"},
 		{Kind: KindOpenAIREToken, APIKey: "synthetic-openaire-token"},
 		{Kind: KindILLiad, APIKey: "synthetic-illiad"},
@@ -120,7 +121,7 @@ func TestRecordKindValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, kind := range []Kind{KindOpenAlex, KindSemanticScholar, KindCORE, KindCrossrefTDM, KindOpenAIREToken, KindILLiad} {
+	for _, kind := range []Kind{KindOpenAlex, KindSemanticScholar, KindCORE, KindCrossrefTDM, KindOpenAIREToken, KindPubMed, KindILLiad} {
 		for _, key := range []string{"clé-密钥", " literal secret "} {
 			r := Record{Kind: kind, APIKey: key}
 			encoded, err := Encode(r)

@@ -341,6 +341,11 @@ func discoveredWorkKey(discovered DiscoveredWork) string {
 		}
 		return "doi:" + strings.ToLower(doi)
 	}
+	// Two PMIDs are two records even when title, authors and year agree, which
+	// editorials and author replies often do.
+	if pmid, err := work.NormalizePMID(discovered.Work.PMID); err == nil {
+		return "pmid:" + pmid
+	}
 	title := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(discovered.Work.Title))), " ")
 	if title == "" {
 		return ""

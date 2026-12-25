@@ -139,7 +139,7 @@ func newSearchCommand(opt *options) *cobra.Command {
 	flags.IntVar(&yearFrom, "year-from", 0, "minimum publication year")
 	flags.IntVar(&yearTo, "year-to", 0, "maximum publication year")
 	flags.BoolVar(&oaOnly, "oa-only", false, "return only open-access works")
-	flags.StringVar(&source, "source", "", "discovery backend: arxiv, openalex, or semanticscholar (default: all configured)")
+	flags.StringVar(&source, "source", "", "discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured)")
 	flags.BoolVar(&newOnly, "new-only", false, "page until the requested unowned count or a disclosed scan budget")
 	flags.StringVar(&continuation, "continuation", "", "resume a new-only search with its exact query and filters")
 	flags.StringVar(&cites, "cites", "", "DOI to find papers citing it (forward citations; OpenAlex cites: filter)")

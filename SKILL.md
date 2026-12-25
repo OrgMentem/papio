@@ -116,7 +116,7 @@ One line each; run `papio <command> --help` for the full flag set.
 
 ### Discovery
 
-- **`search`** — Query configured discovery backends (OpenAlex, Semantic Scholar).
+- **`search`** — Query configured discovery backends (OpenAlex by default; arXiv, PubMed, Semantic Scholar).
   `--limit`, `--year-from/--year-to`, `--oa-only`, `--new-only` (omit works already in the
   library), `--source`. Results carry `owned`, `match_score`, and `match_kind` in `--json`.
 - **`search --cites/--cited-by/--related-to <doi>`** — Citation snowballing from a seed

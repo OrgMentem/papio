@@ -331,6 +331,8 @@ func TestCredentialDiagnosticsDiscoverySelectionCountsAsEnabled(t *testing.T) {
 		{"explicit Semantic Scholar", config.SourceSemanticScholar, []string{config.SourceSemanticScholar}, Warn},
 		{"OpenAlex not selected", config.SourceOpenAlex, []string{config.SourceArXiv}, Skip},
 		{"Semantic Scholar not selected", config.SourceSemanticScholar, nil, Skip},
+		{"explicit PubMed", config.SourcePubMed, []string{config.SourcePubMed}, Warn},
+		{"PubMed not selected", config.SourcePubMed, nil, Skip},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Default()
