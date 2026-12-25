@@ -81,7 +81,7 @@ func newInitCommand(opt *options) *cobra.Command {
 func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.Command {
 	var checkUpdates, nonInteractive, skipBrowser bool
 	var email, zotioPath, attachmentMode string
-	var institutionURL, openurlBase, shibbolethEntityID, proquestAccountID, libkeyLibraryID string
+	var institutionURL, openurlBase, shibbolethEntityID, proquestAccountID, libkeyLibraryID, ezproxyPrefix string
 	var extensionID, firefoxExtensionID string
 
 	command := &cobra.Command{
@@ -104,6 +104,7 @@ func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.
 				shibbolethEntityID: shibbolethEntityID,
 				proquestAccountID:  proquestAccountID,
 				libkeyLibraryID:    libkeyLibraryID,
+				ezproxyPrefix:      ezproxyPrefix,
 				extensionID:        extensionID,
 				firefoxExtensionID: firefoxExtensionID,
 				checkUpdates:       checkUpdates,
@@ -115,6 +116,7 @@ func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.
 				entityIDSet:        cmd.Flags().Changed("shibboleth-entity-id"),
 				proquestSet:        cmd.Flags().Changed("proquest-account-id"),
 				libkeySet:          cmd.Flags().Changed("libkey-library-id"),
+				ezproxySet:         cmd.Flags().Changed("ezproxy-prefix"),
 				extensionIDSet:     cmd.Flags().Changed("extension-id"),
 				firefoxIDSet:       cmd.Flags().Changed("firefox-extension-id"),
 				checkUpdatesSet:    cmd.Flags().Changed("check-updates"),
@@ -130,6 +132,7 @@ func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.
 	command.Flags().StringVar(&shibbolethEntityID, "shibboleth-entity-id", "", "Shibboleth IdP entityID for federated login-routing")
 	command.Flags().StringVar(&proquestAccountID, "proquest-account-id", "", "ProQuest account id, or a ProQuest URL containing accountid=")
 	command.Flags().StringVar(&libkeyLibraryID, "libkey-library-id", "", "numeric Third Iron library id, or a BrowZine/LibKey.io URL containing /libraries/<id>; enables LibKey link routing (blank disables)")
+	command.Flags().StringVar(&ezproxyPrefix, "ezproxy-prefix", "", "EZproxy login prefix (https://<proxy-host>/login?url=), or a library link that starts with it; sends DOI links through the proxy (blank disables)")
 	command.Flags().StringVar(&extensionID, "extension-id", "", "Chrome extension ID allowed to reach the native host, or an unpacked extension folder path (papio computes its ID)")
 	command.Flags().StringVar(&firefoxExtensionID, "firefox-extension-id", "", "Firefox add-on ID allowed to reach the native host")
 	command.Flags().BoolVar(&skipBrowser, "skip-browser", false, "skip Chrome extension and native-host setup")
@@ -148,6 +151,7 @@ type initOptions struct {
 	shibbolethEntityID string
 	proquestAccountID  string
 	libkeyLibraryID    string
+	ezproxyPrefix      string
 	extensionID        string
 	firefoxExtensionID string
 	checkUpdates       bool
@@ -159,6 +163,7 @@ type initOptions struct {
 	entityIDSet        bool
 	proquestSet        bool
 	libkeySet          bool
+	ezproxySet         bool
 	extensionIDSet     bool
 	firefoxIDSet       bool
 	checkUpdatesSet    bool
@@ -766,6 +771,13 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 			return err
 		}
 		applyLibKey(&cfg.Browser, id)
+	}
+	if input.ezproxySet {
+		prefix, err := config.EZproxyPrefixFromInput(input.ezproxyPrefix)
+		if err != nil {
+			return err
+		}
+		cfg.Browser.EZproxyPrefix = prefix
 	}
 	if input.extensionIDSet {
 		id, computedFrom, err := resolveChromeExtensionID(input.extensionID)

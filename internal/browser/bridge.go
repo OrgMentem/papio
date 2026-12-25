@@ -1741,9 +1741,9 @@ func authenticationEntryIdentity(cfg *config.Config, name string, inst config.In
 // profileAuthorityDigest is the keyed digest of everything that fixes one
 // institution profile's routing authority; a change bumps the profile revision
 // and so retires evidence and route suppressions earned under the old value.
-// The OpenAthens domain joins it only when set: appending an empty value would
-// change every existing profile's digest, and so bump every revision once on
-// upgrade, for a field those profiles do not use.
+// The OpenAthens domain and the EZproxy prefix join it only when set: appending
+// an empty value would change every existing profile's digest, and so bump
+// every revision once on upgrade, for a field those profiles do not use.
 func profileAuthorityDigest(key []byte, name string, inst config.Institution) string {
 	values := []string{
 		name, inst.OpenURLBase, inst.ShibbolethEntityID, inst.ProquestAccountID,
@@ -1751,6 +1751,9 @@ func profileAuthorityDigest(key []byte, name string, inst config.Institution) st
 	}
 	if inst.OpenAthensDomain != "" {
 		values = append(values, "openathens_domain", inst.OpenAthensDomain)
+	}
+	if inst.EZproxyPrefix != "" {
+		values = append(values, "ezproxy_prefix", inst.EZproxyPrefix)
 	}
 	return materializationMAC(key, "profile_authority", values...)
 }
@@ -9068,8 +9071,8 @@ func (b *Bridge) handoffURL(row job.Row, action job.HumanAction) string {
 
 // publisherSafetyDomain is the one provider fence for every DOI browser route.
 // It names the route class, not the transport: a plain doi.org link and the
-// institution's OpenAthens redirector (app.PublisherHandoffURL) are the same
-// DOI route, so a job's offer, its effect permits and its candidate
+// institution's OpenAthens redirector or EZproxy (app.PublisherHandoffURL) are
+// the same DOI route, so a job's offer, its effect permits and its candidate
 // (candidateSafetyDomain) agree on one value whichever URL carried it, and a
 // config change between two of them cannot split the fence.
 const publisherSafetyDomain = "publisher:doi.org"

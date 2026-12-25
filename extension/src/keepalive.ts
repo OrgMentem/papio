@@ -300,6 +300,28 @@ export function isOpenAthensRedirectorURL(rawURL: string): boolean {
   }
 }
 
+/** An EZproxy starting-point address: `https://<proxy>/login?url=<destination>`
+ * or `?qurl=`. The daemon opens its DOI handoffs there for an institution with
+ * an `ezproxy_prefix`. One address has three meanings. With a proxy session it
+ * redirects at once; without one the page asks for credentials, or EZproxy
+ * refuses a destination it does not proxy. Only the page tells the last two
+ * apart, so this is never a sign-in wall by its address (a refusal would hold
+ * the lane as a sign-in wait), and never evidence of a session. The proxy host
+ * is the institution's own, so the shape decides, not the name. */
+export function isEZproxyLoginURL(rawURL: string): boolean {
+  try {
+    const url = new URL(rawURL);
+    return url.protocol === "https:" && url.username === "" && url.password === "" &&
+      url.pathname === "/login" && /^\?q?url=https?(?::|%3a)/i.test(url.search);
+  } catch {
+    return false;
+  }
+}
+
+/** The first label of a host EZproxy rewrote: `www-example-com` in
+ * `www-example-com.login.proxy.example.edu`. */
+const EZPROXY_REWRITTEN_LABEL = /^[a-z0-9]+(?:-+[a-z0-9]+)*-(?:com|org|net|edu|gov)$/;
+
 /** A page of an identity provider, by its URL alone: a Duo tenant prompt, a
  * dedicated identity-provider host (an exact `idp`/`sso`/`login`/... label, or
  * a hosted single-sign-on domain such as OpenAthens), or an identity-provider
@@ -319,7 +341,13 @@ export function isAuthenticationURL(rawURL: string): boolean {
     // a domain such as "associates.example" would otherwise match a login word.
     if (isOpenAthensRedirectorURL(rawURL)) return false;
     if (isEbookCentralSignInRefusalURL(rawURL)) return false;
-    if (host.split(".").some((segment) => AUTH_HOST_SEGMENTS[segment] === true)) return true;
+    // The page decides whether an EZproxy login address asks for credentials.
+    if (isEZproxyLoginURL(rawURL)) return false;
+    // A proxy named `login.…` puts that label in every publisher host it
+    // rewrites; those pages are the publisher's.
+    const segments = host.split(".");
+    if (!EZPROXY_REWRITTEN_LABEL.test(segments[0] ?? "") &&
+      segments.some((segment) => AUTH_HOST_SEGMENTS[segment] === true)) return true;
     if (IDENTITY_PROVIDER_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`))) return true;
     return IDENTITY_PROVIDER_PATH.test(url.pathname);
   } catch {

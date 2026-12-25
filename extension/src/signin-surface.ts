@@ -36,7 +36,7 @@
 // "no staleness repair and no presence gate", never a close.
 
 import type { TabInfo, WindowInfo } from "./browser-types";
-import { isAuthenticationURL, isNonLandingURL } from "./keepalive";
+import { isAuthenticationURL, isEZproxyLoginURL, isNonLandingURL } from "./keepalive";
 import { isTabAbsenceRejection } from "./surface-lifecycle";
 
 /** How long a sign-in tab can sit untouched, with the operator away, before
@@ -328,6 +328,9 @@ export class SignInLifecycle {
         // e.g. an interstitial on the provider's own host.
         if (record.daemon_held === true) return true;
         const tab = await this.deps.tabs.get(tabID);
+        // The proxy's own login form, once it started a sign-in wait. The
+        // same address without a wait is a refusal and holds nothing.
+        if (record.yielded === true && typeof tab.url === "string" && isEZproxyLoginURL(tab.url)) return true;
         if (
           typeof tab.url === "string" &&
           /^https?:\/\//u.test(tab.url) &&

@@ -376,6 +376,11 @@ type Browser struct {
 	// signs in to the publisher with the institution's identity provider; empty
 	// disables it. A bare lowercase DNS name, never a URL.
 	OpenAthensDomain string `toml:"openathens_domain,omitempty"`
+	// EZproxyPrefix is the default institution's EZproxy login prefix,
+	// `https://<proxy-host>/login?url=` (or `qurl=`). When set, papio sends the
+	// DOI browser route through that proxy; OpenAthensDomain wins when both are
+	// set. Empty disables it.
+	EZproxyPrefix string `toml:"ezproxy_prefix,omitempty"`
 	// InstitutionName is the default institution's name as a publisher's
 	// organisation search matches it. The acquisition agent may type it into
 	// such a search; empty falls back to OpenAthensDomain. At most 200 code
@@ -452,6 +457,9 @@ type Institution struct {
 	// OpenAthensDomain is this profile's OpenAthens organisation domain; empty
 	// disables the OpenAthens redirector route for this profile.
 	OpenAthensDomain string `toml:"openathens_domain,omitempty"`
+	// EZproxyPrefix is this profile's EZproxy login prefix; empty disables the
+	// EZproxy route for this profile. OpenAthensDomain wins when both are set.
+	EZproxyPrefix string `toml:"ezproxy_prefix,omitempty"`
 	// InstitutionName is this profile's name as a publisher's organisation
 	// search matches it; empty falls back to OpenAthensDomain.
 	InstitutionName string `toml:"institution_name,omitempty"`
@@ -1499,6 +1507,11 @@ func (c *Config) validate() error {
 			return fmt.Errorf("browser.openathens_domain %w", err)
 		}
 	}
+	if c.Browser.EZproxyPrefix != "" {
+		if err := ValidateEZproxyPrefix(c.Browser.EZproxyPrefix); err != nil {
+			return fmt.Errorf("browser.ezproxy_prefix %w", err)
+		}
+	}
 	if err := validateInstitutionName(c.Browser.InstitutionName); err != nil {
 		return fmt.Errorf("browser.institution_name %w", err)
 	}
@@ -1548,6 +1561,11 @@ func (c *Config) validate() error {
 		if inst.OpenAthensDomain != "" {
 			if err := ValidateOpenAthensDomain(inst.OpenAthensDomain); err != nil {
 				return fmt.Errorf("browser.resolvers.%s.openathens_domain %w", name, err)
+			}
+		}
+		if inst.EZproxyPrefix != "" {
+			if err := ValidateEZproxyPrefix(inst.EZproxyPrefix); err != nil {
+				return fmt.Errorf("browser.resolvers.%s.ezproxy_prefix %w", name, err)
 			}
 		}
 		if err := validateInstitutionName(inst.InstitutionName); err != nil {
@@ -2332,6 +2350,7 @@ func (c *Config) InstitutionFor(name string) (Institution, bool) {
 			ShibbolethEntityID: c.Browser.ShibbolethEntityID,
 			ProquestAccountID:  c.Browser.ProquestAccountID,
 			OpenAthensDomain:   c.Browser.OpenAthensDomain,
+			EZproxyPrefix:      c.Browser.EZproxyPrefix,
 			InstitutionName:    c.Browser.InstitutionName,
 			LibKeyMode:         c.Browser.LibKeyMode,
 			LibKeyLibraryID:    c.Browser.LibKeyLibraryID,

@@ -114,7 +114,8 @@ func OpenAthensRedirectorURL(domain, target string) (string, bool) {
 // in that institution's redirector, a superset of the
 // plain DOI link (the redirector answers with the publisher's own sign-in for
 // the institution and then the article, or the plain DOI where it has no
-// setup). One derivation serves every use of the action — offer, open and
+// setup). Without one, an EZproxy prefix sends the DOI through that proxy
+// (EZproxyLoginURL). One derivation serves every use of the action — offer, open and
 // safety domain — so they cannot disagree.
 func PublisherHandoffURL(action job.HumanAction, row job.Row, inst config.Institution) (string, bool) {
 	if !job.IsPublisherHandoff(action) {
@@ -133,6 +134,9 @@ func PublisherHandoffURL(action job.HumanAction, row job.Row, inst config.Instit
 			return redirected, true
 		}
 	}
+	if proxied, ok := EZproxyLoginURL(inst.EZproxyPrefix, u.String()); ok {
+		return proxied, true
+	}
 	return u.String(), true
 }
 
@@ -142,7 +146,7 @@ func PublisherHandoffURL(action job.HumanAction, row job.Row, inst config.Instit
 func ResolveHumanActionURL(action job.HumanAction, row job.Row, instFor func(string) (config.Institution, bool)) (string, bool) {
 	if job.IsPublisherHandoff(action) {
 		// The profile may lack an OpenURL base yet still name an OpenAthens
-		// domain, so the lookup's availability flag is not consulted.
+		// domain or an EZproxy prefix, so the lookup's availability flag is not consulted.
 		inst, _ := instFor(row.Policy.Resolver)
 		return PublisherHandoffURL(action, row, inst)
 	}

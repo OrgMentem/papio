@@ -206,6 +206,7 @@ import {
   chromeKeepaliveAPI,
   DEFAULT_RELOAD_SETTLE_MS,
   initKeepalive,
+  isEZproxyLoginURL,
   isAuthenticationURL,
   isNonLandingURL,
   isSignInPathURL,
@@ -16046,6 +16047,8 @@ export class Bridge {
     rawURL: string,
   ): boolean {
     if (job.requires_auth !== true || isNonLandingURL(rawURL)) return false;
+    // A page that settles at the proxy's login address got no further.
+    if (isEZproxyLoginURL(rawURL)) return false;
     try {
       const landing = new URL(rawURL);
       const offered = this.offerURLs.get(job.job_id);
@@ -19471,6 +19474,17 @@ export class Bridge {
       // field, starts a sign-in wait. Loading an unregistered provider is
       // ordinary navigation, not an IdP visit.
       if (isAuthenticationURL(url) || credentialSignIn) await this.enterSignInWait(job.job_id, tabID);
+      return;
+    }
+    // The offer names its EZproxy as a provider host, so the proxy's own login
+    // form is "on the provider". It is still a sign-in: wait for the person. A
+    // rejected password posts back to `/login` without the destination.
+    if (
+      credentialSignIn &&
+      (isEZproxyLoginURL(url) || (job.status === "auth_pending" &&
+        host === job.provider_hosts[0] && new URL(url).pathname === "/login"))
+    ) {
+      await this.enterSignInWait(job.job_id, tabID);
       return;
     }
     let currentFederatedClassification = false;
