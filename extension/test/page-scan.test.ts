@@ -680,3 +680,87 @@ test("the bundled scanDocument runs from its source text alone", async () => {
   const page = doc(`<ul><li><a href="https://doi.org/10.1234/abcd.5678">A paper</a></li></ul>`);
   expect(identifiers(injected(page).papers)).toEqual([{ kind: "doi", value: "10.1234/abcd.5678" }]);
 });
+
+// --- PMCID --------------------------------------------------------------
+
+test("PMC and Europe PMC article URLs are recognized as pmcid", () => {
+  const urls = [
+    "https://pmc.ncbi.nlm.nih.gov/articles/PMC7000001/",
+    "https://www.ncbi.nlm.nih.gov/pmc/articles/pmc7000002",
+    "https://europepmc.org/article/PMC/PMC7000003",
+    "https://europepmc.org/article/PMC/7000004",
+    "https://europepmc.org/articles/PMC7000005",
+  ];
+  const result = scanDocument(doc(`<ul>${urls.map((u) => `<li><a href="${u}">A paper</a></li>`).join("")}</ul>`));
+  expect(identifiers(result.papers)).toEqual(
+    [1, 2, 3, 4, 5].map((n) => ({ kind: "pmcid", value: `PMC700000${n}` })),
+  );
+});
+
+test("a PMC URL that is not an article page, and a bare number, name no paper", () => {
+  const result = scanDocument(
+    doc(`<ul>
+      <li><a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC7000001/bin/supplement.pdf">Supplement</a></li>
+      <li><a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC7000001/figure/F1/">Figure</a></li>
+      <li><a href="https://pmc.ncbi.nlm.nih.gov/articles/7000001/">Digits</a></li>
+      <li><a href="https://pmc.example.org/articles/PMC7000001/">Other host</a></li>
+      <li>PMCID: 7000001 and PMC7000001 and PMCID: PMC7000001.2</li>
+    </ul>`),
+  );
+  expect(result.papers).toEqual([]);
+});
+
+test("a labeled PMCID in text is recognized", () => {
+  expect(identifiers(scanDocument(doc(`<p>Free copy, PMCID: PMC7000001.</p>`)).papers)).toEqual([
+    { kind: "pmcid", value: "PMC7000001" },
+  ]);
+});
+
+test("a PMC link beside a citation's other identifier adds no row and leaves that row unchanged", () => {
+  const rows = (pmc: string) => `<ol class="references">
+    <li>Example A. First. <a href="https://doi.org/10.1234/first.1">DOI</a>${pmc}</li>
+    <li>Example B. Second, only in PMC. <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC7000002/">Free article</a></li>
+  </ol>`;
+  const link = ` <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC7000001/">Free article</a>`;
+  const papers = scanDocument(doc(rows(link))).papers;
+  expect(identifiers(papers)).toEqual([
+    { kind: "doi", value: "10.1234/first.1" },
+    { kind: "pmcid", value: "PMC7000002" },
+  ]);
+  expect(papers.map((paper) => paper.occurrences)).toEqual([1, 1]);
+  const openalex = `<li>Example C. Third. <a href="https://openalex.org/W1976043798">Record</a>${link}</li>`;
+  expect(identifiers(scanDocument(doc(`<ul>${openalex}</ul>`)).papers)).toEqual([
+    { kind: "openalex", value: "W1976043798" },
+  ]);
+});
+
+test("PMC links never displace other identifiers, and the row total stays in one request", () => {
+  const n = PAGE_BULK_RAW_CANDIDATE_CAP;
+  const pmc = Array.from({ length: n + 1 }, (_, i) => `<li><a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC${7000000 + i}/">x</a></li>`);
+  const dois = Array.from({ length: n }, (_, i) => `<li><a href="https://doi.org/10.1234/p${i}">x</a></li>`);
+  const result = scanDocument(doc(`<ul>${pmc.join("")}${dois.join("")}</ul>`));
+  expect(result.papers).toHaveLength(n);
+  expect(result.papers.every((paper) => paper.identifier.kind === "doi")).toBe(true);
+  expect(result.truncated).toBe(true);
+});
+
+test("a PMC article page is offered by PMCID only when it declares no DOI", () => {
+  const url = "https://pmc.ncbi.nlm.nih.gov/articles/PMC7000001/";
+  const page = (head: string) =>
+    parseHTML(
+      `<!doctype html><html><head><title>A synthetic article</title>${head}</head><body>
+        <a href="${url}">Permalink</a><a href="${url}#s1">Section</a></body></html>`,
+      url,
+    );
+  const papers = scanDocument(page(`<link rel="canonical" href="${url}">`)).papers;
+  expect(identifiers(papers)).toEqual([{ kind: "pmcid", value: "PMC7000001" }]);
+  expect(papers[0]?.label).toBe("A synthetic article");
+  // With a DOI the popup's Acquire covers the page, as for every publisher.
+  expect(scanDocument(page(`<meta name="citation_doi" content="10.1234/own.1">`)).papers).toEqual([]);
+});
+
+test("a Europe PMC PDF tab keeps its PDF grab row", () => {
+  const page = doc("", "https://europepmc.org/articles/PMC7000001?pdf=render");
+  Object.defineProperty(page, "contentType", { configurable: true, value: "application/pdf" });
+  expect(scanDocument(page).papers.map((paper) => paper.kind)).toEqual(["pdf_grab"]);
+});

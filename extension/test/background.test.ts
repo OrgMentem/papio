@@ -16437,6 +16437,47 @@ test("a first scan of a never-before-scanned HTTPS origin reads the page and per
   expect(Object.keys(h.pageBulkScans.current.byId)).toEqual([result.snapshot.scanId]);
 });
 
+test("PMCID rows are withheld from a daemon that did not advertise them", async () => {
+  const row = (kind: "doi" | "pmcid", value: string) => ({
+    localId: kind,
+    detector: "generic-identifiers/1",
+    identifier: { kind, value },
+    label: "A paper",
+    occurrences: 1,
+  });
+  for (const supported of [false, true]) {
+    const h = makeHarness();
+    // Private worker state: the features of the last hello_ack.
+    Object.assign((h.bridge as unknown as { store: object }).store, {
+      daemonFeatures: supported ? ["page_bulk_pmcid_v1"] : [],
+    });
+    h.deps.scripting.executeScript = async () => [
+      {
+        result: {
+          papers: [row("doi", "10.1234/a"), row("pmcid", "PMC7000001")],
+          truncated: false,
+          renderedRecordCountHint: null,
+        },
+      },
+    ];
+    h.tabs.seed({ id: 42, url: "https://scholar.example.edu/refs" });
+    const scanned = await h.bridge.runPageBulkScan(42, "https://scholar.example.edu");
+    if (!scanned.ok) throw new Error(scanned.error.message);
+    expect(scanned.snapshot.items.map((item) => item.localId)).toEqual(
+      supported ? ["doi", "pmcid"] : ["doi"],
+    );
+    if (supported) continue;
+    // A row scanned before the daemon was downgraded must not reach it either:
+    // that daemon refuses the frame, not just the row.
+    await expect(
+      h.bridge.requestPageBulkStatus({
+        scan_id: "scan-1",
+        identifiers: [{ local_id: "pmcid", kind: "pmcid", value: "PMC7000001" }],
+      }),
+    ).resolves.toMatchObject({ ok: false, error: { code: "pmcid_unsupported" } });
+  }
+});
+
 function seedSnapshot(
   h: Harness,
   overrides?: Partial<PageBulkSnapshotView>,

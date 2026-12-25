@@ -56,6 +56,7 @@ papio acquire [identifier] [flags]
 | `--limit` | `int` | `25` | maximum zotio items to queue |
 | `--max-cost` | `float64` | `0` | maximum paid-source cost in USD |
 | `--openalex` | `string` |  | OpenAlex work ID |
+| `--pmcid` | `string` |  | PubMed Central ID, e.g. PMC1234567 |
 | `--pmid` | `string` |  | PubMed ID |
 | `--request-id` | `string` |  | convergence key: resubmitting it returns the same still-live job; once that job finishes, the same key queues a fresh attempt |
 | `--resolver` | `string` |  | named institutional OpenURL resolver profile |

@@ -1101,7 +1101,7 @@ export interface ActivityResponsePayload {
 
 export interface PageBulkIdentifier {
   local_id: string;
-  kind: "doi" | "pmid" | "arxiv" | "openalex";
+  kind: "doi" | "pmid" | "arxiv" | "openalex" | "pmcid";
   value: string;
 }
 
@@ -5584,7 +5584,8 @@ function validatePayload(
           kind !== "doi" &&
           kind !== "pmid" &&
           kind !== "arxiv" &&
-          kind !== "openalex"
+          kind !== "openalex" &&
+          kind !== "pmcid"
         )
           fail("page_bulk_status_request.identifiers.kind is invalid");
         const value = triageText(

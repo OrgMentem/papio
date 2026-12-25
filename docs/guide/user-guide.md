@@ -138,10 +138,11 @@ Give `acquire --batch` a JSONL file of work records, or a RIS (`.ris`), BibTeX
 (`.bib` or `.bibtex`), CSL-JSON (a `.json` file whose top level is an array), or
 MEDLINE/NBIB (`.nbib`) file. A plain text file with one identifier per line also
 works: a DOI, a `doi.org` URL, `arXiv:` or an arxiv.org URL, `PMID:` or a
-`pubmed.ncbi.nlm.nih.gov/<pmid>` URL. Blank lines and lines starting with `#`
+`pubmed.ncbi.nlm.nih.gov/<pmid>` URL, a PMC ID such as `PMC7000001` or its
+PubMed Central or Europe PMC article URL. Blank lines and lines starting with `#`
 are skipped. One line that *papio* cannot read refuses the whole file and names
-the line. `papio campaign import` takes the same list for DOI, arXiv and PMID
-lines only. A JSONL line may also be a `work-request/1` document, which keeps
+the line. `papio campaign import` takes the same list for DOI, arXiv, PMID and
+PMC ID lines only. A JSONL line may also be a `work-request/1` document, which keeps
 its own `request_id`. *papio* detects file formats by extension and
 content-sniffs standard input (`-`). A batch holds up to 50 works; identifier
 normalization and deduplication are identical for every format. Reruns reuse
@@ -206,7 +207,7 @@ For example, export a reference list from Zotero, Rayyan, or Covidence as RIS:
 papio acquire --batch refs.ris --label "thesis background"
 ```
 
-Each record needs an identifier (DOI, PMID, arXiv, ISBN, OpenAlex) or a
+Each record needs an identifier (DOI, PMID, PMCID, arXiv, ISBN, OpenAlex) or a
 complete title/authors/year tuple — the same identity rule as JSONL input.
 
 `--auto-import` asks *papio* to plan and apply the zotio import after a job becomes
@@ -275,12 +276,18 @@ You can queue one work instead:
 papio acquire 10.1371/journal.pone.0262026 --auto-import --wait
 ```
 
-The one-work command also accepts `--doi`, `--pmid`, `--arxiv`, `--isbn`, or
-`--openalex`; title-based requests need `--title`, repeatable `--author`, and
+The one-work command also accepts `--doi`, `--pmid`, `--pmcid`, `--arxiv`, `--isbn`,
+or `--openalex`; title-based requests need `--title`, repeatable `--author`, and
 `--year`. Use `--desired-version` with `published`, `accepted`, `preprint`, or
 `any`, `--source` or `--deny-source` to constrain sources, and `--max-cost` to
 cap paid-source cost. `--label` works here too: it records the query context
 and seeds the target collection when `--collection` is unset.
+
+A PMC ID always needs its `PMC` prefix, because a bare number is read as a PMID.
+For a PMC ID, *papio* asks Europe PMC for the article. When the article is in
+the open-access subset and Europe PMC holds its PDF, *papio* fetches it without
+a browser. A free-to-read article outside that subset, such as many author
+manuscripts, uses the browser route through its DOI or PMID.
 
 ### Bulk import from discovery interfaces
 

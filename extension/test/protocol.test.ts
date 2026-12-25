@@ -1300,19 +1300,24 @@ test("page_bulk_status_request rejects malformed identifiers", () => {
     kind: "openalex",
     value: "W2741809807",
   };
+  const pmcidIdentifier = {
+    local_id: "row-3",
+    kind: "pmcid",
+    value: "PMC7000001",
+  };
 
   expect(
     parseBrowserMessage(
       frame({
         request_id: "request-bulk-0001",
         scan_id: "scan-bulk-0001",
-        identifiers: [validIdentifier, openalexIdentifier],
+        identifiers: [validIdentifier, openalexIdentifier, pmcidIdentifier],
       }),
     ).payload,
   ).toEqual({
     request_id: "request-bulk-0001",
     scan_id: "scan-bulk-0001",
-    identifiers: [validIdentifier, openalexIdentifier],
+    identifiers: [validIdentifier, openalexIdentifier, pmcidIdentifier],
   });
 
   for (const identifiers of [

@@ -105,6 +105,7 @@ best-effort script leaves running after its shell exits.
 | `PAPIO_DOI` | DOI (`10.…`) | empty when the work has no DOI |
 | `PAPIO_ARXIV` | arXiv id | empty when absent |
 | `PAPIO_PMID` | PubMed ID | empty when absent |
+| `PAPIO_PMCID` | PubMed Central ID (`PMC…`) | empty unless the request named one |
 | `PAPIO_TITLE` | requested title | empty when absent |
 | `PAPIO_SHA256` | artifact content hash | yes |
 | `PAPIO_PDF` | absolute path to the validated PDF | yes |
@@ -208,10 +209,10 @@ claim  = "pdf_present"
 that is per-manager convention, and a wrong guess would skip a paper you asked
 for. Export the subset you mean, or declare `record_present`.
 
-Ownership matches normalized DOI and PMID identifiers. It also collapses arXiv
+Ownership matches normalized DOI, PMID, and PMCID identifiers. It also collapses arXiv
 version suffixes, so `v2` matches `v1` as the same work. BibTeX
-supports DOI, arXiv, and PMID; CSL-JSON and NBIB support DOI and PMID; RIS
-supports DOI only. No format supports every identifier, and titles are never
+supports DOI, arXiv, PMID, and PMCID; CSL-JSON and NBIB support DOI, PMID, and
+PMCID; RIS supports DOI only. No format supports every identifier, and titles are never
 matched. ISBN is excluded — an edited volume shares one ISBN with every
 chapter in it, so one match would suppress twenty distinct requests. A `.bib`
 also cannot say *which* manifestation it holds, so a source never satisfies an

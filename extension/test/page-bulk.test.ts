@@ -292,17 +292,19 @@ test("every identifier line links to its canonical resolver, opened safely in a 
       paper({ localId: "id-1", identifier: { kind: "doi", value: "10.1234/abcd.5678" } }),
       paper({ localId: "id-2", identifier: { kind: "arxiv", value: "2101.00001" } }),
       paper({ localId: "id-3", identifier: { kind: "pmid", value: "31234567" } }),
+      paper({ localId: "id-4", identifier: { kind: "pmcid", value: "PMC7000001" } }),
     ],
   });
   const page = await pageBulkDocument(
     "scan-1",
-    standardReply(snap, [eligibleStatus("id-1"), eligibleStatus("id-2"), eligibleStatus("id-3")]),
+    standardReply(snap, [eligibleStatus("id-1"), eligibleStatus("id-2"), eligibleStatus("id-3"), eligibleStatus("id-4")]),
   );
 
   const expected: Record<string, string> = {
     "id-1": "https://doi.org/10.1234/abcd.5678",
     "id-2": "https://arxiv.org/abs/2101.00001",
     "id-3": "https://pubmed.ncbi.nlm.nih.gov/31234567/",
+    "id-4": "https://pmc.ncbi.nlm.nih.gov/articles/PMC7000001/",
   };
   for (const [localId, href] of Object.entries(expected)) {
     const link = row(page.document, localId)?.querySelector("a.pb-row-link");

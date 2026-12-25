@@ -158,6 +158,12 @@ for the full pre-split extension history.
   detected along with `tab.lastAccessed`. Without them presence is unknown, no
   offer is held back and no sign-in is ever closed except on the evidence above.
 ### Added
+- **A page scan now finds PubMed Central articles.** Links to PubMed Central
+  and Europe PMC article pages, and text such as `PMCID: PMC7000001`, become
+  rows when the citation names no DOI, PMID, arXiv or OpenAlex ID beside them.
+  A PubMed Central article page that declares no DOI is itself offered as a
+  row; one that declares a DOI is still covered by the popup's Acquire. Needs
+  a daemon that reads PMC IDs; with an older one these rows are left out.
 - **A handoff at the OpenAthens redirector is a redirect, not a sign-in
   page.** For an institution whose daemon config sets `openathens_domain`,
   *papio* opens the paper's DOI through

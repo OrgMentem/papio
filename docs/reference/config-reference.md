@@ -519,12 +519,12 @@ because an edited volume shares one ISBN with every chapter in it. *papio* never
 infers PDF presence from per-manager attachment fields (BibTeX `file`, papis
 `files`) — the source declares it via `claim`.
 
-| Format | DOI | arXiv | PMID |
-| --- | --- | --- | --- |
-| BibTeX | yes | yes | yes |
-| CSL-JSON | yes | no | yes |
-| NBIB | yes | no | yes |
-| RIS | yes | no | no |
+| Format | DOI | arXiv | PMID | PMCID |
+| --- | --- | --- | --- | --- |
+| BibTeX | yes | yes | yes | yes |
+| CSL-JSON | yes | no | yes | yes |
+| NBIB | yes | no | yes | yes |
+| RIS | yes | no | no | no |
 
 A source unreadable to *papio* is reported as unreadable, not as holding
 nothing: `papio acquire --batch` then refuses to create jobs rather than

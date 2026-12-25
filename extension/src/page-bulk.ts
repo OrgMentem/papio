@@ -34,6 +34,7 @@ const KIND_LABEL: Record<DetectedPaper["identifier"]["kind"], string> = {
   pmid: "PMID",
   arxiv: "arXiv",
   openalex: "OpenAlex",
+  pmcid: "PMCID",
 };
 
 const STATUS_LABEL: Record<PageBulkStatus, string> = {
@@ -230,7 +231,7 @@ function isDetectedPaper(value: unknown): value is DetectedPaper {
   const identifier = value["identifier"];
   if (!isRecord(identifier) || typeof identifier["value"] !== "string") return false;
   const kind = identifier["kind"];
-  return kind === "doi" || kind === "pmid" || kind === "arxiv" || kind === "openalex";
+  return kind === "doi" || kind === "pmid" || kind === "arxiv" || kind === "openalex" || kind === "pmcid";
 }
 
 function isWorkspaceSnapshot(value: unknown): value is WorkspaceSnapshot {
@@ -458,6 +459,7 @@ const IDENTIFIER_URL: Record<DetectedPaper["identifier"]["kind"], (encoded: stri
   arxiv: (encoded) => `https://arxiv.org/abs/${encoded}`,
   pmid: (encoded) => `https://pubmed.ncbi.nlm.nih.gov/${encoded}/`,
   openalex: (encoded) => `https://openalex.org/works/${encoded}`,
+  pmcid: (encoded) => `https://pmc.ncbi.nlm.nih.gov/articles/${encoded}/`,
 };
 
 function hasDotSegment(value: string): boolean {
@@ -488,7 +490,7 @@ function identifierURL(identifier: DetectedPaper["identifier"]): string | null {
 }
 
 const IDENTIFIER_PREFIX_RE =
-  /(?:\b(?:doi|arxiv|pmid|openalex)\s*:\s*|https?:\/\/(?:dx\.)?doi\.org\/|https?:\/\/arxiv\.org\/abs\/|https?:\/\/(?:www\.|api\.)?openalex\.org\/(?:works\/)?)\s*$/i;
+  /(?:\b(?:doi|arxiv|pmid|pmcid|openalex)\s*:\s*|https?:\/\/(?:dx\.)?doi\.org\/|https?:\/\/arxiv\.org\/abs\/|https?:\/\/(?:www\.|api\.)?openalex\.org\/(?:works\/)?)\s*$/i;
 
 /** Remove an identifier already repeated in a page-derived display label. */
 function displayLabel(row: RowState): string {

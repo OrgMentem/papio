@@ -205,8 +205,8 @@ Read this reference before work in this area. Paths in code spans and commands a
   (`[browser]` and `[browser.resolvers.<name>]`) is the text the agent may type into a
   publisher's organisation search; `InstitutionFor` carries it. Deploy the binary
   before adding any of these keys.
-- **The latest migration is `0064_route_memory.sql`** (table
-  `route_memory_witnesses`, see [Providers](providers.md)); the next is 0065, and it
+- **The latest migration is `0067_pmcid_identifier.sql`** (rebuilds `identifiers` to
+  widen its `kind` CHECK); the next is 0068, and it
   owes the four `user_version` bumps above. The claim-release work added no
   migration, but two job event kinds that operations can count:
   `browser.authentication_claim_reserved` and `browser.authentication_claim_released`

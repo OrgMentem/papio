@@ -18,7 +18,7 @@ export interface DetectedPaper {
   /** Identifier rows omit kind; the PDF-tab affordance carries kind plus
    * the source URL/title instead of an identifier. */
   kind?: "pdf_grab";
-  identifier: { kind: "doi" | "pmid" | "arxiv" | "openalex"; value: string };
+  identifier: { kind: "doi" | "pmid" | "arxiv" | "openalex" | "pmcid"; value: string };
   url?: string;
   title?: string;
   /** Up to 240 normalized characters of the nearest citation-shaped
@@ -73,6 +73,7 @@ export function scanDocument(root: Document | Element | string = document, tabUR
   const DOI_TEXT_RE = /10\.\d{4,}\/\S+/g;
   const ARXIV_LABELED_RE = /\barXiv\s*:\s*([a-zA-Z0-9./-]+)/gi;
   const PMID_LABELED_RE = /\bPMID\s*:\s*(\d+)/gi;
+  const PMCID_LABELED_RE = /\bPMCID\s*:\s*(PMC[1-9]\d{0,9})(?!\d|\.\d)/gi;
   // Mirrors `DOI_STRICT_RE` in deliver.ts. `\S` was too broad: it admits the URL
   // delimiters `& =`, so a path-carried query fragment could land inside the
   // identifier. This function cannot IMPORT the authoritative extractor —
@@ -105,7 +106,7 @@ export function scanDocument(root: Document | Element | string = document, tabUR
     }
   }
 
-  type Identifier = { kind: "doi" | "pmid" | "arxiv" | "openalex"; value: string };
+  type Identifier = { kind: "doi" | "pmid" | "arxiv" | "openalex" | "pmcid"; value: string };
 
   // Route words that can trail a DOI in a publisher's ARTICLE route — Emerald's
   // `/content/doi/<doi>/full/pdf`, SAGE's `/doi/pdf/<doi>/full`. They name a view
@@ -141,7 +142,8 @@ export function scanDocument(root: Document | Element | string = document, tabUR
   }
 
   /** Recognized-link recognition order (Decision 3): doi.org, publisher
-   * /doi/10.x paths, arXiv /abs|/pdf, PubMed article URLs. */
+   * /doi/10.x paths, arXiv /abs|/pdf, PubMed article URLs, PMC and Europe PMC
+   * article URLs. */
   function identifierFromURL(raw: string, base: string | undefined): Identifier | null {
     let url: URL;
     try {
@@ -203,6 +205,19 @@ export function scanDocument(root: Document | Element | string = document, tabUR
       const m = /^\/(\d+)\/?$/.exec(path);
       if (m?.[1]) return { kind: "pmid", value: m[1] };
     }
+    // The article page only: a deeper PMC path names a figure, a supplement
+    // (/bin/) or a file of the article, not the article.
+    const pmc =
+      host === "pmc.ncbi.nlm.nih.gov"
+        ? /^\/articles\/(PMC[1-9]\d{0,9})\/?$/i.exec(path)
+        : host === "ncbi.nlm.nih.gov" || host === "www.ncbi.nlm.nih.gov"
+          ? /^\/pmc\/articles\/(PMC[1-9]\d{0,9})\/?$/i.exec(path)
+          : host === "europepmc.org" || host === "www.europepmc.org"
+            ? // Europe PMC also serves /article/PMC/<digits>.
+              /^\/articles\/(PMC[1-9]\d{0,9})\/?$/i.exec(path) ??
+              /^\/article\/PMC\/((?:PMC)?[1-9]\d{0,9})\/?$/i.exec(path)
+            : null;
+    if (pmc?.[1]) return { kind: "pmcid", value: `PMC${pmc[1].replace(/^PMC/i, "")}` };
     // OpenAlex work-search result cards carry no doi.org anchor at all —
     // the title anchor itself is the W-id link (openalex.org/works/w<digits>,
     // lowercase w in hrefs) — so this host-specific rule is the ONLY way
@@ -255,7 +270,9 @@ export function scanDocument(root: Document | Element | string = document, tabUR
     contentType === "application/pdf" ||
     fullPageEmbed ||
     opened?.pathname.toLowerCase().endsWith(".pdf") === true;
-  const tabIdentifier = pdfTab && opened !== null ? identifierFromURL(opened.href, undefined) : null;
+  const openedIdentifier = opened === null ? null : identifierFromURL(opened.href, undefined);
+  // A PMC PDF tab keeps its PDF grab row: the bytes are already on screen.
+  const tabIdentifier = pdfTab && openedIdentifier?.kind !== "pmcid" ? openedIdentifier : null;
 
   function isHiddenSelf(el: Element): boolean {
     if (el.hasAttribute("hidden")) return true;
@@ -500,7 +517,7 @@ export function scanDocument(root: Document | Element | string = document, tabUR
   }
 
   interface MergedEntry {
-    kind: "doi" | "pmid" | "arxiv" | "openalex";
+    kind: "doi" | "pmid" | "arxiv" | "openalex" | "pmcid";
     value: string;
     label: string;
     occurrences: number;
@@ -519,9 +536,21 @@ export function scanDocument(root: Document | Element | string = document, tabUR
   // final rows happens once, after the walk finishes (below).
   const candidates: Candidate[] = [];
   let raw = 0;
+  // PMC links get their own budget, so that a reference list full of them never
+  // pushes a DOI out of the cap.
+  let rawPMCID = 0;
   let truncated = false;
 
   function addOccurrence(identifier: Identifier, startEl: Element): void {
+    if (identifier.kind === "pmcid") {
+      if (rawPMCID >= PAGE_BULK_RAW_CANDIDATE_CAP) {
+        truncated = true;
+        return;
+      }
+      rawPMCID += 1;
+      candidates.push({ identifier, startEl });
+      return;
+    }
     if (raw >= PAGE_BULK_RAW_CANDIDATE_CAP) {
       truncated = true;
       return;
@@ -559,6 +588,14 @@ export function scanDocument(root: Document | Element | string = document, tabUR
       }
       const value = m[1] ?? "";
       if (value !== "") addOccurrence({ kind: "pmid", value }, startEl);
+    }
+    for (const m of text.matchAll(PMCID_LABELED_RE)) {
+      if (raw >= PAGE_BULK_RAW_CANDIDATE_CAP) {
+        truncated = true;
+        return;
+      }
+      const value = (m[1] ?? "").toUpperCase();
+      if (value !== "") addOccurrence({ kind: "pmcid", value }, startEl);
     }
   }
 
@@ -611,6 +648,14 @@ export function scanDocument(root: Document | Element | string = document, tabUR
     return null;
   }
 
+  /** The PMCID of the article this page shows, or null. */
+  function ownPMCID(): Identifier | null {
+    if (openedIdentifier?.kind === "pmcid") return openedIdentifier;
+    const canonical = doc.querySelector('link[rel="canonical"]')?.getAttribute("href")?.trim();
+    const found = canonical ? identifierFromURL(canonical, pageBase) : null;
+    return found?.kind === "pmcid" ? found : null;
+  }
+
   const startNode: Node = root.nodeType === 9 ? ((doc.body as Element | null) ?? doc.documentElement) : root;
   if (startNode) walk(startNode);
 
@@ -621,9 +666,34 @@ export function scanDocument(root: Document | Element | string = document, tabUR
   // with no registered sibling in its container becomes its own row,
   // deduplicated by value exactly like every other kind.
   const merged = new Map<string, MergedEntry>();
+  const pmcidOnly = new Map<string, MergedEntry>();
   const registeredContainerKey = new Map<Element, string>();
+  // A citation usually prints its PMC link beside its DOI or PubMed link. Such
+  // a PMCID adds nothing to that row, so it becomes a row of its own only when
+  // its citation (the nearest list item, table row or term) names no other
+  // identifier. Without such an element there is no safe boundary to fold in.
+  const CITATION_ROW = "li, tr, dt";
+  const identifiedRows = new Set<Element>();
   for (const c of candidates) {
-    if (c.identifier.kind === "openalex") continue;
+    if (c.identifier.kind === "pmcid") continue;
+    for (let el = c.startEl.closest(CITATION_ROW); el !== null; el = el.parentElement?.closest(CITATION_ROW) ?? null) {
+      identifiedRows.add(el);
+    }
+  }
+  for (const c of candidates) {
+    if (c.identifier.kind !== "pmcid") continue;
+    const row = c.startEl.closest(CITATION_ROW);
+    if (row !== null && identifiedRows.has(row)) continue;
+    const key = `pmcid:${c.identifier.value}`;
+    let entry = pmcidOnly.get(key);
+    if (entry === undefined) {
+      entry = { kind: "pmcid", value: c.identifier.value, label: containerLabel(c.startEl), occurrences: 0 };
+      pmcidOnly.set(key, entry);
+    }
+    entry.occurrences += 1;
+  }
+  for (const c of candidates) {
+    if (c.identifier.kind === "openalex" || c.identifier.kind === "pmcid") continue;
     const key = `${c.identifier.kind}:${c.identifier.value.toLowerCase()}`;
     let entry = merged.get(key);
     if (entry === undefined) {
@@ -655,6 +725,29 @@ export function scanDocument(root: Document | Element | string = document, tabUR
 
   const own = ownIdentifier();
   if (own !== null) merged.delete(`${own.kind}:${own.value.toLowerCase()}`);
+  // The popup's Acquire needs a DOI. A PMC article that declares one is covered
+  // there; one that declares none is offered here, or nothing would offer it.
+  const pagePMCID = ownPMCID();
+  if (pagePMCID !== null) {
+    const key = `pmcid:${pagePMCID.value}`;
+    pmcidOnly.delete(key);
+    if (own?.kind !== "doi" && !pdfTab && merged.size < PAGE_BULK_RAW_CANDIDATE_CAP) {
+      merged.set(key, {
+        kind: "pmcid",
+        value: pagePMCID.value,
+        label: (doc.title || pagePMCID.value).replace(/\s+/g, " ").trim().slice(0, MAX_LABEL_CHARS),
+        occurrences: 1,
+      });
+    }
+  }
+  // One status request carries at most this many identifiers.
+  for (const [key, entry] of pmcidOnly) {
+    if (merged.size >= PAGE_BULK_RAW_CANDIDATE_CAP) {
+      truncated = true;
+      break;
+    }
+    merged.set(key, entry);
+  }
   // The URL of the opened tab has priority over viewer-wrapper metadata.
   if (tabIdentifier !== null) {
     const key = `${tabIdentifier.kind}:${tabIdentifier.value.toLowerCase()}`;

@@ -499,6 +499,7 @@ const PAGE_CAPTURE_FEATURE = "page_capture_v1";
 const PAGE_CAPTURE_REQUEST_FEATURE = "page_capture_request_v1";
 const PAGE_CAPTURE_TERMS_FEATURE = "page_capture_terms_v1";
 const PAGE_BULK_COHORT_V2_FEATURE = "page_bulk_cohort_v2";
+const PAGE_BULK_PMCID_FEATURE = "page_bulk_pmcid_v1";
 const INSTITUTIONAL_MATERIALIZATION_FEATURE =
   "institutional_materialization_v1";
 const MATERIALIZATION_RFC3339_PATTERN =
@@ -12391,7 +12392,10 @@ export class Bridge {
     }
     return {
       ok: true,
-      items: scanned.papers,
+      // An older daemon refuses a whole status request over one PMCID row.
+      items: this.pageBulkPMCIDAvailable()
+        ? scanned.papers
+        : scanned.papers.filter((paper) => paper.identifier?.kind !== "pmcid"),
       truncated: scanned.truncated,
       renderedRecordCountHint: scanned.renderedRecordCountHint,
     };
@@ -13301,6 +13305,10 @@ export class Bridge {
     };
   }
 
+  private pageBulkPMCIDAvailable(): boolean {
+    return (this.store.daemonFeatures ?? []).includes(PAGE_BULK_PMCID_FEATURE);
+  }
+
   async requestPageBulkStatus(request: {
     scan_id: string;
     identifiers: PageBulkIdentifier[];
@@ -13308,6 +13316,16 @@ export class Bridge {
   }): Promise<
     BrokerReply<{ items: PageBulkStatusItem[]; truncated: boolean }>
   > {
+    // The scan already withholds these rows; this covers a daemon that was
+    // replaced by an older one while the workspace was open.
+    if (
+      !this.pageBulkPMCIDAvailable() &&
+      request.identifiers.some((identifier) => identifier.kind === "pmcid")
+    )
+      return failure(
+        "pmcid_unsupported",
+        "This papio daemon cannot read PubMed Central IDs — rescan the page, or update papio",
+      );
     const result = await this.requestCorrelated("page_bulk_status_request", request);
     if (result.kind !== "response" || result.payload === undefined)
       return this.nativeFailure(result);
@@ -26798,7 +26816,8 @@ function isPageBulkIdentifier(value: unknown): value is PageBulkIdentifier {
     (kind === "doi" ||
       kind === "pmid" ||
       kind === "arxiv" ||
-      kind === "openalex") &&
+      kind === "openalex" ||
+      kind === "pmcid") &&
     typeof value["value"] === "string" &&
     value["value"].length > 0 &&
     value["value"].length <= 512

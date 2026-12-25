@@ -28,6 +28,12 @@ Read this reference before work in this area. Paths in code spans and commands a
   `protocol.Identifiers` ingress, and `ownership.QueryFor` — takes **named fields**. Do not
   add a second guesser or promote this one into `internal/work`: guessing what someone typed
   at a shell prompt is a CLI affordance, not a domain rule.
+- **A PMCID needs its `PMC` prefix everywhere.** PMID and PMCID are separate dense number
+  spaces, so a bare number read as the wrong one names a different real article
+  (`work.NormalizePMCID`, `ownership`'s `normalizePMCID`, `bibparse`'s `pmcidValue`). It has
+  no version axis, and `PMC123.2` is refused. An OpenURL cannot carry one:
+  `Work.HasInstitutionalIdentifier` is false for a PMCID-only work, and Europe PMC's record
+  supplies the DOI or PMID a handoff needs.
 - **A bare ten-digit string must stay an error.** It is simultaneously a valid ISBN-10
   (`isbnDigitsRE`) and a valid PMID (`pmidRE`), so the bare path caps PMIDs at nine digits
   while `--pmid` accepts ten — the flag already states the scheme, the bare form cannot.
