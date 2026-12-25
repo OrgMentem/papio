@@ -47,7 +47,7 @@ Option B.
 
 - **The env-var contract is public API.** `PAPIO_JOB_ID`, `PAPIO_REQUEST_ID`,
   `PAPIO_DOI`, `PAPIO_ARXIV`, `PAPIO_PMID`, `PAPIO_TITLE`, `PAPIO_SHA256`,
-  `PAPIO_PDF`, `PAPIO_STATE` are frozen names; additions are allowed, renames
+  `PAPIO_PDF`, `PAPIO_STATE`, `PAPIO_PMCID` are frozen names; additions are allowed, renames
   are not. `PAPIO_PMID` was added after this ADR shipped, which is exactly the
   permitted direction; the list is pinned to `runReadyHook` and to
   `docs/guide/hooks.md` by `TestReadyHookEnvContractIsPinned`, so a later

@@ -277,7 +277,7 @@ func TestCampaignImportIdentifierList(t *testing.T) {
 	}
 	for _, body := range []string{"10.1000/alpha\nisbn:9780306406157\n", "10.1000/alpha\nW123456789\n"} {
 		_, err := runFlow(t, cfg, &flowDaemon{}, "campaign", "import", write(body))
-		if err == nil || !strings.Contains(err.Error(), "line 2") || !strings.Contains(err.Error(), "DOI, arXiv and PMID") {
+		if err == nil || !strings.Contains(err.Error(), "line 2") || !strings.Contains(err.Error(), "DOI, arXiv, PMID and PMCID") {
 			t.Fatalf("import %q: err = %v, want line 2 refusal", body, err)
 		}
 	}
