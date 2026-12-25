@@ -64,6 +64,9 @@ func openTraceFrom(ctx context.Context) *OpenTrace {
 	return trace
 }
 
+// connectionPragmas configures every connection of a store.
+const connectionPragmas = "_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+
 // Open creates/opens the database at dir/papio.db, applies migrations, and
 // verifies integrity. The connection pool is capped at one connection so all
 // writes serialize in-process.
@@ -79,8 +82,7 @@ func open(ctx context.Context, dir string, migrationCeiling int) (*Store, error)
 		return nil, fmt.Errorf("creating data dir: %w", err)
 	}
 	path := filepath.Join(dir, "papio.db")
-	dsn := FileDSN(path, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", FileDSN(path, connectionPragmas))
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}
@@ -167,6 +169,14 @@ func ensurePdfGrabActiveSourceIndex(ctx context.Context, db *sql.DB) error {
 
 // migrate applies numbered migrations above the current user_version, each in
 // its own transaction, then bumps user_version inside that transaction.
+//
+// Two processes can open an old database together: `papio mcp` and
+// `papio init` open the store without the daemon's instance lock. Each
+// migration therefore takes SQLite's writer lock first and re-reads
+// user_version under it, and skips itself when another opener already applied
+// it. Replaying a migration that happens to be repeatable would set
+// user_version back, and the next one that is not repeatable would then fail
+// on every later open.
 func (s *Store) migrate(ctx context.Context, migrationCeiling int) error {
 	entries, err := fs.ReadDir(migrations, "migrations")
 	if err != nil {
@@ -196,15 +206,22 @@ func (s *Store) migrate(ctx context.Context, migrationCeiling int) error {
 		return fmt.Errorf("reading user_version: %w", err)
 	}
 	if current > latest {
-		return fmt.Errorf(
-			"database schema version %d is newer than this binary supports (%d); refusing to open",
-			current,
-			latest,
-		)
+		return newerSchemaError(current, latest)
 	}
-	if trace := openTraceFrom(ctx); current < latest && trace != nil && trace.Migrating != nil {
+	if current == latest {
+		return nil
+	}
+	if trace := openTraceFrom(ctx); trace != nil && trace.Migrating != nil {
 		trace.Migrating(current, latest)
 	}
+	// Only migrations begin with the writer lock; the store's own handle keeps
+	// SQLite's deferred transactions.
+	db, err := sql.Open("sqlite", FileDSN(s.path, connectionPragmas+"&_txlock=immediate"))
+	if err != nil {
+		return fmt.Errorf("opening %s for migration: %w", s.path, err)
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
 	for _, name := range names {
 		num, err := strconv.Atoi(strings.SplitN(name, "_", 2)[0])
 		if err != nil {
@@ -216,16 +233,28 @@ func (s *Store) migrate(ctx context.Context, migrationCeiling int) error {
 		if num <= current {
 			continue
 		}
-		if num != current+1 {
-			return fmt.Errorf("migration gap: at version %d, next file is %s", current, name)
-		}
 		body, err := fs.ReadFile(migrations, "migrations/"+name)
 		if err != nil {
 			return err
 		}
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("applying %s: %w", name, err)
+		}
+		if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
+			return abortMigration(tx, "reading user_version for "+name, err)
+		}
+		if current > latest {
+			_ = tx.Rollback()
+			return newerSchemaError(current, latest)
+		}
+		if num <= current {
+			_ = tx.Rollback()
+			continue
+		}
+		if num != current+1 {
+			_ = tx.Rollback()
+			return fmt.Errorf("migration gap: at version %d, next file is %s", current, name)
 		}
 		if _, err := tx.ExecContext(ctx, string(body)); err != nil {
 			return abortMigration(tx, "applying "+name, err)
@@ -239,6 +268,14 @@ func (s *Store) migrate(ctx context.Context, migrationCeiling int) error {
 		current = num
 	}
 	return nil
+}
+
+func newerSchemaError(current, latest int) error {
+	return fmt.Errorf(
+		"database schema version %d is newer than this binary supports (%d); refusing to open",
+		current,
+		latest,
+	)
 }
 
 // abortMigration rolls back a migration's transaction after step failed with
