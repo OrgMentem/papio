@@ -182,7 +182,7 @@ func TestJobsDiagnoseNamesTheSiblingAnOpenedHandoffIsQueuedBehind(t *testing.T) 
 			}
 
 			var out, errOut bytes.Buffer
-			root := NewInProcessRoot(&out, &errOut, cfg, api.InProcessCaller(system))
+			root := NewInProcessRoot(&out, &errOut, cfg, routerCall(api.Router(system)))
 			root.SetArgs([]string{"jobs", "diagnose", waiting})
 			if err := root.ExecuteContext(ctx); err != nil {
 				t.Fatalf("jobs diagnose: %v (%s)", err, errOut.String())

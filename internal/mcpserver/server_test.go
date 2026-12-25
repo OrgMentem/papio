@@ -491,18 +491,13 @@ func TestBatchWaitBoundsStalledReport(t *testing.T) {
 // TestResourceEnvelope pins the list-resource contract once for every
 // resource: {"<key>": [...], "truncated": bool}, capped at resourceRowCap.
 func TestResourceEnvelope(t *testing.T) {
-	exports := func(filter string) func(context.Context, *bootstrap.System) (any, error) {
-		return func(ctx context.Context, system *bootstrap.System) (any, error) {
-			return exportsResource(ctx, system, filter)
-		}
-	}
 	seedExports := func(kind string) func(*testing.T, *bootstrap.System, int) {
 		return func(t *testing.T, system *bootstrap.System, count int) { seedResourceExports(t, system, count, kind) }
 	}
 	for _, tc := range []struct {
 		name      string
 		seed      func(*testing.T, *bootstrap.System, int)
-		read      func(context.Context, *bootstrap.System) (any, error)
+		read      resourceLoader
 		key       string
 		count     int
 		truncated bool
@@ -511,15 +506,15 @@ func TestResourceEnvelope(t *testing.T) {
 		{name: "jobs complete", seed: seedResourceJobs, read: jobsResource, key: "jobs", count: 3},
 		{name: "artifacts truncated", seed: seedResourceArtifacts, read: artifactsResource, key: "artifacts", count: resourceRowCap + 1, truncated: true},
 		{name: "artifacts complete", seed: seedResourceArtifacts, read: artifactsResource, key: "artifacts", count: 3},
-		{name: "exports truncated", seed: seedExports("zotio_apply"), read: exports(""), key: "exports", count: resourceRowCap + 1, truncated: true},
-		{name: "exports complete", seed: seedExports("zotio_apply"), read: exports(""), key: "exports", count: 3},
-		{name: "bundles complete", seed: seedExports("bundle"), read: exports("bundle"), key: "bundles", count: 3},
-		{name: "plans complete", seed: seedExports("zotio_plan"), read: exports("zotio_plan"), key: "plans", count: 3},
+		{name: "exports truncated", seed: seedExports("zotio_apply"), read: exportsResource("", "exports"), key: "exports", count: resourceRowCap + 1, truncated: true},
+		{name: "exports complete", seed: seedExports("zotio_apply"), read: exportsResource("", "exports"), key: "exports", count: 3},
+		{name: "bundles complete", seed: seedExports("bundle"), read: exportsResource("bundle", "bundles"), key: "bundles", count: 3},
+		{name: "plans complete", seed: seedExports("zotio_plan"), read: exportsResource("zotio_plan", "plans"), key: "plans", count: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			system := newResourceTestSystem(t)
 			tc.seed(t, system, tc.count)
-			value, err := tc.read(context.Background(), system)
+			value, err := tc.read(context.Background(), callerFunc(RouterCaller(system)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -529,7 +524,7 @@ func TestResourceEnvelope(t *testing.T) {
 }
 
 func TestJobsResourceEmptyEnvelopeUsesArray(t *testing.T) {
-	value, err := jobsResource(context.Background(), newResourceTestSystem(t))
+	value, err := jobsResource(context.Background(), callerFunc(RouterCaller(newResourceTestSystem(t))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,7 +654,13 @@ func (f *fakeRPC) Call(_ context.Context, method string, params, result any) err
 
 func newTestClient(t *testing.T, system *bootstrap.System, deps toolDependencies, factory func(io.Writer, io.Writer) *cobra.Command) *client.Client {
 	t.Helper()
-	s := newServer(system, factory, deps)
+	if system != nil {
+		deps.dataDir = func() (string, error) { return system.Config.DataDir, nil }
+		if deps.caller == nil {
+			deps.caller = callerFunc(RouterCaller(system))
+		}
+	}
+	s := newServer(factory, deps)
 	c, err := client.NewInProcessClient(s)
 	if err != nil {
 		t.Fatal(err)

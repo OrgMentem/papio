@@ -5205,7 +5205,8 @@ const hookOrphanAgeMargin = time.Minute
 // stale_after_restart marks the recovery instead of a hook that ran to
 // completion. An unmatched reservation alone proves nothing — the daemon
 // serves IPC before scheduler recovery runs, so a concurrent refile may
-// reserve first, and an in-process MCP server never takes the daemon lock.
+// reserve first, and a `papio mcp` from before mcp.call_v1 files in its own
+// process without the daemon lock.
 //
 // Released (owner provably gone):
 //   - another pid with no live process behind it;
@@ -6226,8 +6227,8 @@ func (s *Service) RefileJob(ctx context.Context, jobID string) (RefileResult, er
 // hookProcessToken is this process's hook reservation owner identity. It is
 // process-wide (not per Service) so two Services in one process, and a
 // recovery pass in the process that reserved, always recognise their own
-// reservations as live. A daemon, an MCP server, and a CLI refile each run
-// in their own process and so attest different tokens.
+// reservations as live. Two daemons, or a daemon and a `papio mcp` from before
+// mcp.call_v1, run in their own processes and so attest different tokens.
 var hookProcessToken = sync.OnceValue(func() string { return job.NewID("hookowner") })
 
 // beginReadyHook admits one filing run for jobID. The closing check, the

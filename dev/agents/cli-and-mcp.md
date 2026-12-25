@@ -36,4 +36,16 @@ Read this reference before work in this area. Paths in code spans and commands a
   vs `~/.local/bin` note in [Config and daemon](config-and-daemon.md)). Carry new daemon-side information either out of band (a log,
   or a new element in a list an existing result already contains — a `papio doctor` check is
   the cheap one) or behind a new method name; do not widen an existing result.
-
+- **`papio mcp` is a socket client of the daemon, never a second `bootstrap.System`.**
+  It once built its own, whose browser bridge held no session, so `actions open` over
+  MCP opened nothing, and whose budget latches the daemon could not see.
+  `internal/cli/mcp.go` now sends every call through the socket with autostart, and
+  `TestServerOwnsNoDaemonState` keeps the store and bootstrap out of
+  `internal/mcpserver`. A new MCP tool or resource that reads daemon state needs an RPC method.
+- **MCP calls travel inside `mcp.call_v1` (`{method, params}`), which sets the `mcp`
+  principal.** The request envelope is fail-closed, so a principal field there would
+  make an older daemon drop the request. The method grants nothing the socket does not
+  already serve. An older daemon answers `unknown_method`, and `papio mcp` then fails with
+  the restart step. It must not retry untagged: that would record an agent's work as `cli`
+  and pass the refusal in `acknowledgeClosure`. An unknown inner method still reaches the
+  command as `unknown_method`, so the version fallbacks work over MCP too.

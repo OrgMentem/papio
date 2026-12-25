@@ -15,8 +15,8 @@ package mcpserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -29,7 +29,6 @@ import (
 	"papio/internal/agentjson"
 	"papio/internal/api"
 	"papio/internal/batch"
-	"papio/internal/bootstrap"
 	"papio/internal/job"
 	"papio/internal/mcpserver/cobratree"
 	"papio/internal/protocol"
@@ -43,8 +42,10 @@ const (
 	defaultBatchWaitPollSeconds    = 5
 )
 
-// callerFunc adapts the in-process RPC caller to the batch.Caller interface and
-// to direct method calls.
+// Caller sends one method to the running daemon and decodes its result.
+type Caller func(ctx context.Context, method string, params, result any) error
+
+// callerFunc adapts a Caller to the batch.Caller interface.
 type callerFunc func(context.Context, string, any, any) error
 
 func (f callerFunc) Call(ctx context.Context, method string, params, result any) error {
@@ -53,8 +54,11 @@ func (f callerFunc) Call(ctx context.Context, method string, params, result any)
 
 type toolDependencies struct {
 	caller callerFunc
-	now    func() time.Time
-	wait   func(context.Context, time.Duration) error
+	// dataDir names the directory papio_acquire_batch writes its manifest to,
+	// where the daemon reads it back for reports.
+	dataDir func() (string, error)
+	now     func() time.Time
+	wait    func(context.Context, time.Duration) error
 }
 
 // BatchWaitOutput returns the final batch report and whether it fully settled.
@@ -63,35 +67,37 @@ type BatchWaitOutput struct {
 	Settled bool          `json:"settled"`
 }
 
-// New builds the papio MCP server. factory supplies a fresh in-process CLI
-// command tree for the cobratree facade. The embedding cli package provides it:
-// cli imports mcpserver, so the command-tree dependency must flow inward this
-// way rather than mcpserver importing cli (which would cycle).
-func New(system *bootstrap.System, factory cobratree.RootFactory) *server.MCPServer {
-	return newServer(system, factory, toolDependencies{
-		caller: callerFunc(api.InProcessCaller(system)),
-		now:    time.Now,
-		wait:   waitForPoll,
+// New builds the papio MCP server. It holds no store, scheduler or browser
+// bridge: every fact comes from the daemon through call. factory supplies a
+// fresh CLI command tree for the cobratree facade. The embedding cli package
+// provides it: cli imports mcpserver, so the command-tree dependency must flow
+// inward this way rather than mcpserver importing cli (which would cycle).
+func New(call Caller, dataDir func() (string, error), factory cobratree.RootFactory) *server.MCPServer {
+	return newServer(factory, toolDependencies{
+		caller:  callerFunc(call),
+		dataDir: dataDir,
+		now:     time.Now,
+		wait:    waitForPoll,
 	})
 }
 
 // newServer builds the server with injectable tool dependencies so tests can
 // supply a fake caller and clock.
-func newServer(system *bootstrap.System, factory cobratree.RootFactory, deps toolDependencies) *server.MCPServer {
+func newServer(factory cobratree.RootFactory, deps toolDependencies) *server.MCPServer {
 	s := server.NewMCPServer("papio", api.Version,
 		server.WithToolCapabilities(false),
 		server.WithResourceCapabilities(false, true),
 		server.WithInstructions(serverInstructions),
 	)
-	registerCompositeTools(s, system, deps)
-	registerResources(s, system)
+	registerCompositeTools(s, deps)
+	registerResources(s, deps.caller)
 	cobratree.Register(s, factory)
 	return s
 }
 
 // Run serves the papio MCP server over stdio until the context is cancelled.
-func Run(ctx context.Context, system *bootstrap.System, factory cobratree.RootFactory) error {
-	s := New(system, factory)
+func Run(ctx context.Context, call Caller, dataDir func() (string, error), factory cobratree.RootFactory) error {
+	s := New(call, dataDir, factory)
 	// Stdio uses stdout as the JSON-RPC transport. Route any stray process
 	// stdout writes to stderr and hand the real stdout only to the transport.
 	stdout := os.Stdout
@@ -99,7 +105,7 @@ func Run(ctx context.Context, system *bootstrap.System, factory cobratree.RootFa
 	return server.NewStdioServer(s).Listen(ctx, os.Stdin, stdout)
 }
 
-func registerCompositeTools(s *server.MCPServer, system *bootstrap.System, deps toolDependencies) {
+func registerCompositeTools(s *server.MCPServer, deps toolDependencies) {
 	s.AddTool(mcplib.NewTool("papio_acquire_batch",
 		mcplib.WithDescription("Create a durable acquisition batch (1-50 works) with papio's ownership routing, deterministic request IDs, auto-import policy, and manifest. Bulk-input equivalent of `acquire --batch`, whose stdin path is unavailable over MCP."),
 		mcplib.WithArray("works", mcplib.Required(), mcplib.Description("1 to 50 bare work objects or discovered-work envelopes containing a work field.")),
@@ -109,7 +115,7 @@ func registerCompositeTools(s *server.MCPServer, system *bootstrap.System, deps 
 		mcplib.WithString("label", mcplib.Description("Batch query context; also the default collection when collection is unset.")),
 		mcplib.WithBoolean("include_owned", mcplib.Description("Submit works already carrying a PDF in Zotio; defaults to false.")),
 		mcplib.WithDestructiveHintAnnotation(false),
-	), handleAcquireBatch(system, deps))
+	), handleAcquireBatch(deps))
 
 	s.AddTool(mcplib.NewTool("papio_batch_wait",
 		mcplib.WithDescription("Poll a batch report until every work has a settled outcome (including an explicit human-review outcome) or the bounded timeout expires. Does not submit, import, or resolve work."),
@@ -119,12 +125,19 @@ func registerCompositeTools(s *server.MCPServer, system *bootstrap.System, deps 
 		mcplib.WithReadOnlyHintAnnotation(true),
 	), handleBatchWait(deps))
 
-	registerChangesTool(s, system)
+	registerChangesTool(s, deps.caller)
 }
 
-func handleAcquireBatch(system *bootstrap.System, deps toolDependencies) server.ToolHandlerFunc {
+func handleAcquireBatch(deps toolDependencies) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-		if system == nil || strings.TrimSpace(system.Config.DataDir) == "" {
+		if deps.dataDir == nil {
+			return mcplib.NewToolResultError("batch acquisition is not configured"), nil
+		}
+		dataDir, err := deps.dataDir()
+		if err != nil {
+			return mcplib.NewToolResultError(err.Error()), nil
+		}
+		if strings.TrimSpace(dataDir) == "" {
 			return mcplib.NewToolResultError("batch acquisition is not configured"), nil
 		}
 		args := req.GetArguments()
@@ -155,7 +168,7 @@ func handleAcquireBatch(system *bootstrap.System, deps toolDependencies) server.
 		resolver, _ := args["resolver"].(string)
 		label, _ := args["label"].(string)
 		includeOwned, _ := args["include_owned"].(bool)
-		output, err := batch.Submit(ctx, deps.caller, system.Config.DataDir, requests, batch.SubmitOptions{
+		output, err := batch.Submit(ctx, deps.caller, dataDir, requests, batch.SubmitOptions{
 			AutoImport: &autoImport, Collection: collection, Resolver: resolver, Label: label, IncludeOwned: includeOwned, Now: deps.now(),
 		})
 		if err != nil {
@@ -225,9 +238,8 @@ func waitForBatch(ctx context.Context, deps toolDependencies, batchID string, ti
 	}
 
 	// timeoutSeconds bounds the whole operation, not just the gaps between
-	// polls. acquire.report runs in-process through deps.caller (papio mcp
-	// uses api.InProcessCaller), so a report read that does not return — a
-	// stalled handler or store — leaves the call blocked for as long as it
+	// polls. acquire.report carries no deadline of its own, so a report read
+	// that does not return — a stalled handler, store or daemon — leaves the call blocked for as long as it
 	// likes, and a deadline consulted only after the call returns is never
 	// reached. That let a documented 1..600 second read-only wait hang forever
 	// and hold the MCP request goroutine. Every report and every sleep
@@ -240,6 +252,12 @@ func waitForBatch(ctx context.Context, deps toolDependencies, batchID string, ti
 	for {
 		var report batch.Report
 		if err := deps.caller(waitCtx, "acquire.report", api.AcquireReportParams{BatchID: batchID}, &report); err != nil {
+			// The socket enforces the same deadline as waitCtx and can report it
+			// an instant before the context does. Let the context catch up, so
+			// the expiry is not mistaken for a failed call.
+			if end, ok := waitCtx.Deadline(); ok && errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(end) {
+				<-waitCtx.Done()
+			}
 			return boundedWaitResult(ctx, waitCtx, output, batchID, timeoutSeconds, err)
 		}
 		output.Report = &report
@@ -318,27 +336,21 @@ func jsonToolResult(value any) (*mcplib.CallToolResult, error) {
 
 // --- Resources ---
 
-type resourceLoader func(context.Context, *bootstrap.System) (any, error)
+type resourceLoader func(context.Context, callerFunc) (any, error)
 
-func registerResources(s *server.MCPServer, system *bootstrap.System) {
-	addJSONResource(s, system, "papio://jobs", "jobs", "Recent durable acquisition jobs (up to 100 rows; truncated is true when additional rows exist). For filtered or paginated access, use papio_command_run with jobs list --state --limit.", jobsResource)
-	addJSONResource(s, system, "papio://artifacts", "artifacts", "Recent validated content-addressed PDF artifacts (up to 100 rows; truncated is true when additional rows exist).", artifactsResource)
-	addJSONResource(s, system, "papio://bundles", "bundles", "Recent acquisition bundle export records (up to 100 rows; truncated is true when additional rows exist).", func(ctx context.Context, system *bootstrap.System) (any, error) {
-		return exportsResource(ctx, system, "bundle")
-	})
-	addJSONResource(s, system, "papio://zotio/plans", "zotio-plans", "Recent immutable Zotio preview records (up to 100 rows; truncated is true when additional rows exist).", func(ctx context.Context, system *bootstrap.System) (any, error) {
-		return exportsResource(ctx, system, "zotio_plan")
-	})
-	addJSONResource(s, system, "papio://exports", "exports", "Recent bundle, plan, and Zotio apply ledger records (up to 100 rows; truncated is true when additional rows exist).", func(ctx context.Context, system *bootstrap.System) (any, error) {
-		return exportsResource(ctx, system, "")
-	})
+func registerResources(s *server.MCPServer, call callerFunc) {
+	addJSONResource(s, call, "papio://jobs", "jobs", "Recent durable acquisition jobs (up to 100 rows; truncated is true when additional rows exist). For filtered or paginated access, use papio_command_run with jobs list --state --limit.", jobsResource)
+	addJSONResource(s, call, "papio://artifacts", "artifacts", "Recent validated content-addressed PDF artifacts (up to 100 rows; truncated is true when additional rows exist).", artifactsResource)
+	addJSONResource(s, call, "papio://bundles", "bundles", "Recent acquisition bundle export records (up to 100 rows; truncated is true when additional rows exist).", exportsResource("bundle", "bundles"))
+	addJSONResource(s, call, "papio://zotio/plans", "zotio-plans", "Recent immutable Zotio preview records (up to 100 rows; truncated is true when additional rows exist).", exportsResource("zotio_plan", "plans"))
+	addJSONResource(s, call, "papio://exports", "exports", "Recent bundle, plan, and Zotio apply ledger records (up to 100 rows; truncated is true when additional rows exist).", exportsResource("", "exports"))
 }
 
-func addJSONResource(s *server.MCPServer, system *bootstrap.System, uri, name, description string, loader resourceLoader) {
+func addJSONResource(s *server.MCPServer, call callerFunc, uri, name, description string, loader resourceLoader) {
 	s.AddResource(
 		mcplib.NewResource(uri, name, mcplib.WithResourceDescription(description), mcplib.WithMIMEType("application/json")),
 		func(ctx context.Context, _ mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error) {
-			value, err := loader(ctx, system)
+			value, err := loader(ctx, call)
 			if err != nil {
 				return nil, err
 			}
@@ -351,50 +363,23 @@ func addJSONResource(s *server.MCPServer, system *bootstrap.System, uri, name, d
 	)
 }
 
-const resourceRowCap = 100
+const resourceRowCap = api.RecentRowsLimit
 
-func jobsResource(ctx context.Context, system *bootstrap.System) (any, error) {
-	rows, err := system.Jobs.List(ctx, "", resourceRowCap+1)
-	if err != nil {
+func jobsResource(ctx context.Context, call callerFunc) (any, error) {
+	var rows []job.Row
+	if err := call(ctx, "jobs.list", map[string]int{"limit": resourceRowCap + 1}, &rows); err != nil {
 		return nil, err
 	}
 	jobs, truncated := agentjson.Truncate(rows, resourceRowCap)
 	return agentjson.Envelope("jobs", jobs, truncated), nil
 }
 
-func artifactsResource(ctx context.Context, system *bootstrap.System) (any, error) {
-	rows, err := system.Store.DB().QueryContext(ctx, `SELECT sha256 FROM artifacts ORDER BY created_at DESC LIMIT 101`)
-	if err != nil {
+func artifactsResource(ctx context.Context, call callerFunc) (any, error) {
+	var page api.ArtifactsPage
+	if err := call(ctx, "artifacts.recent_v1", struct{}{}, &page); err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	var hashes []string
-	for rows.Next() {
-		var sha string
-		if err := rows.Scan(&sha); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		hashes = append(hashes, sha)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	hashes, truncated := agentjson.Truncate(hashes, resourceRowCap)
-	artifacts := make([]job.Artifact, 0, len(hashes))
-	for _, sha := range hashes {
-		artifact, err := system.Jobs.GetArtifact(ctx, sha)
-		if err != nil {
-			return nil, err
-		}
-		if artifact != nil {
-			artifacts = append(artifacts, *artifact)
-		}
-	}
-	return agentjson.Envelope("artifacts", artifacts, truncated), nil
+	return agentjson.Envelope("artifacts", page.Artifacts, page.Truncated), nil
 }
 
 type exportRecord struct {
@@ -407,45 +392,22 @@ type exportRecord struct {
 	CreatedAt      string          `json:"created_at"`
 }
 
-func exportsResource(ctx context.Context, system *bootstrap.System, kind string) (any, error) {
-	query := `SELECT id, job_id, kind, COALESCE(idempotency_key,''), COALESCE(path,''), COALESCE(result_json,''), created_at FROM exports`
-	args := []any{}
-	if kind != "" {
-		query += ` WHERE kind = ?`
-		args = append(args, kind)
-	}
-	query += ` ORDER BY id DESC LIMIT 101`
-	rows, err := system.Store.DB().QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var records []exportRecord
-	for rows.Next() {
-		var record exportRecord
-		var raw sql.NullString
-		if err := rows.Scan(&record.ID, &record.JobID, &record.Kind, &record.IdempotencyKey, &record.Path, &raw, &record.CreatedAt); err != nil {
-			_ = rows.Close()
+// exportsResource lists the export records of one kind ("" is every kind) under
+// the envelope key.
+func exportsResource(kind, key string) resourceLoader {
+	return func(ctx context.Context, call callerFunc) (any, error) {
+		var page api.ExportsPage
+		if err := call(ctx, "exports.recent_v1", api.ExportsRecentParams{Kind: kind}, &page); err != nil {
 			return nil, err
 		}
-		if raw.Valid && json.Valid([]byte(raw.String)) {
-			record.Result = json.RawMessage(raw.String)
+		records := make([]exportRecord, 0, len(page.Exports))
+		for _, row := range page.Exports {
+			record := exportRecord{ID: row.ID, JobID: row.JobID, Kind: row.Kind, IdempotencyKey: row.IdempotencyKey, Path: row.Path, CreatedAt: row.CreatedAt}
+			if json.Valid([]byte(row.ResultJSON)) {
+				record.Result = json.RawMessage(row.ResultJSON)
+			}
+			records = append(records, record)
 		}
-		records = append(records, record)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	records, truncated := agentjson.Truncate(records, resourceRowCap)
-	switch kind {
-	case "bundle":
-		return agentjson.Envelope("bundles", records, truncated), nil
-	case "zotio_plan":
-		return agentjson.Envelope("plans", records, truncated), nil
-	default:
-		return agentjson.Envelope("exports", records, truncated), nil
+		return agentjson.Envelope(key, records, page.Truncated), nil
 	}
 }

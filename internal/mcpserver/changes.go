@@ -13,21 +13,19 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
-	"papio/internal/batch"
-	"papio/internal/bootstrap"
+	"papio/internal/api"
+	"papio/internal/ipc"
 )
 
 const (
 	defaultChangesLimit = 100
-	maxChangesLimit     = 500
+	maxChangesLimit     = api.MaxEventsAfterLimit
 	// maxSafeJSONInteger is the largest integer a JSON number carries exactly
 	// as float64; a cursor beyond it could not round-trip through a client.
 	maxSafeJSONInteger = 1<<53 - 1
 )
 
-// Change is one durable event row. Seq is the events table's AUTOINCREMENT
-// key: SQLite admits one writer at a time, so a reader never sees a higher seq
-// commit before a lower one, and seq order is commit order.
+// Change is one durable event row; seq order is commit order (api.EventRow).
 type Change struct {
 	Seq    int64           `json:"seq"`
 	JobID  string          `json:"job_id,omitempty"`
@@ -45,7 +43,7 @@ type ChangesOutput struct {
 	NextSeq   int64    `json:"next_seq"`
 }
 
-func registerChangesTool(s *server.MCPServer, system *bootstrap.System) {
+func registerChangesTool(s *server.MCPServer, call callerFunc) {
 	s.AddTool(mcplib.NewTool("papio_changes",
 		mcplib.WithDescription("Read durable job events after a cursor, oldest first. Pass the previous result's next_seq as after_seq to receive each change exactly once across reconnects and daemon restarts; truncated is true when more changes are already waiting. Optionally scope to one batch or one job. Does not wait: call again later, or use papio_batch_wait to block."),
 		mcplib.WithNumber("after_seq", mcplib.Description("Return events with seq greater than this; 0 or omitted starts at the beginning.")),
@@ -53,12 +51,12 @@ func registerChangesTool(s *server.MCPServer, system *bootstrap.System) {
 		mcplib.WithString("batch_id", mcplib.Description("Only events for jobs in this batch (an ID from papio_acquire_batch, or \"latest\").")),
 		mcplib.WithString("job_id", mcplib.Description("Only events for this job.")),
 		mcplib.WithReadOnlyHintAnnotation(true),
-	), handleChanges(system))
+	), handleChanges(call))
 }
 
-func handleChanges(system *bootstrap.System) server.ToolHandlerFunc {
+func handleChanges(call callerFunc) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-		if system == nil || system.Store == nil {
+		if call == nil {
 			return mcplib.NewToolResultError("the change feed is not configured"), nil
 		}
 		args := req.GetArguments()
@@ -89,86 +87,25 @@ func handleChanges(system *bootstrap.System) server.ToolHandlerFunc {
 		if batchID != "" && jobID != "" {
 			return mcplib.NewToolResultError("pass batch_id or job_id, not both"), nil
 		}
-		var jobIDs []string
-		scoped := false
-		switch {
-		case jobID != "":
-			jobIDs, scoped = []string{jobID}, true
-		case batchID != "":
-			manifest, err := batch.Load(system.Config.DataDir, batchID)
-			if err != nil {
-				if errors.Is(err, batch.ErrManifestNotFound) || errors.Is(err, batch.ErrInvalidBatchID) {
-					return mcplib.NewToolResultError(fmt.Sprintf("batch %q: %v", batchID, err)), nil
-				}
-				return nil, err
+		var page api.EventsAfterPage
+		if err := call(ctx, "events.after_v1", api.EventsAfterParams{AfterSeq: afterSeq, Limit: int(limit), BatchID: batchID, JobID: jobID}, &page); err != nil {
+			var remote *ipc.RemoteError
+			if errors.As(err, &remote) {
+				return mcplib.NewToolResultError(remote.Message), nil
 			}
-			scoped = true
-			for i, w := range manifest.Works {
-				if w.JobID != "" {
-					jobIDs = append(jobIDs, w.JobID)
-					continue
-				}
-				// A work still in submission has no job id yet, but its
-				// job may already be writing events. Paging past them now
-				// and adding the job later would skip those events for good.
-				if w.Status != "skipped_owned" && w.Status != "submission_failed" {
-					return mcplib.NewToolResultError(fmt.Sprintf("batch %q work %d has no job yet (submission still running or interrupted); call again once papio_acquire_batch returns, or scope by job_id", manifest.ID, i+1)), nil
-				}
-			}
+			return mcplib.NewToolResultError(err.Error()), nil
 		}
-		output, err := readChanges(ctx, system, afterSeq, int(limit), scoped, jobIDs)
-		if err != nil {
-			return nil, err
+		output := ChangesOutput{Changes: make([]Change, 0, len(page.Events)), Truncated: page.Truncated, NextSeq: afterSeq}
+		for _, event := range page.Events {
+			change := Change{Seq: event.Seq, JobID: event.JobID, At: event.At, Kind: event.Kind}
+			if event.DetailJSON != "{}" && json.Valid([]byte(event.DetailJSON)) {
+				change.Detail = json.RawMessage(event.DetailJSON)
+			}
+			output.Changes = append(output.Changes, change)
+			output.NextSeq = event.Seq
 		}
 		return jsonToolResult(output)
 	}
-}
-
-// readChanges pages the events table by seq. When scoped is true only events
-// for jobIDs match; a scope with no jobs (a batch whose works were all skipped)
-// matches nothing rather than everything.
-func readChanges(ctx context.Context, system *bootstrap.System, afterSeq int64, limit int, scoped bool, jobIDs []string) (ChangesOutput, error) {
-	output := ChangesOutput{Changes: []Change{}, NextSeq: afterSeq}
-	if scoped && len(jobIDs) == 0 {
-		return output, nil
-	}
-	query := `SELECT seq, COALESCE(job_id, ''), at, kind, detail_json FROM events WHERE seq > ?`
-	params := []any{afterSeq}
-	if scoped {
-		query += ` AND job_id IN (?` + strings.Repeat(`,?`, len(jobIDs)-1) + `)`
-		for _, id := range jobIDs {
-			params = append(params, id)
-		}
-	}
-	query += ` ORDER BY seq LIMIT ?`
-	params = append(params, limit+1)
-	rows, err := system.Store.DB().QueryContext(ctx, query, params...)
-	if err != nil {
-		return ChangesOutput{}, err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var change Change
-		var detail string
-		if err := rows.Scan(&change.Seq, &change.JobID, &change.At, &change.Kind, &detail); err != nil {
-			return ChangesOutput{}, err
-		}
-		if detail != "" && detail != "{}" && json.Valid([]byte(detail)) {
-			change.Detail = json.RawMessage(detail)
-		}
-		output.Changes = append(output.Changes, change)
-	}
-	if err := rows.Err(); err != nil {
-		return ChangesOutput{}, err
-	}
-	if len(output.Changes) > limit {
-		output.Changes = output.Changes[:limit]
-		output.Truncated = true
-	}
-	if n := len(output.Changes); n > 0 {
-		output.NextSeq = output.Changes[n-1].Seq
-	}
-	return output, nil
 }
 
 // nonNegativeIntegerArg reads an optional whole, non-negative JSON number.

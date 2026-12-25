@@ -121,8 +121,9 @@ Read this reference before work in this area. Paths in code spans and commands a
   returns only once that pid has exited (or belongs to a process that began at
   another time, so a recycled pid does not fail a successful stop), up to 2 min. Consequences: `daemon stop`
   no longer returns while the daemon drains; a daemon with no socket says what it is
-  doing in `papio.daemon.json`; and `papio mcp`/`papio init`, which open the store
-  in-process, do not take the lock.
+  doing in `papio.daemon.json`; and `papio init`, which opens the store
+  in-process, does not take the lock. `papio mcp` opens no store: it is a client of
+  the daemon's socket (see [CLI and MCP](cli-and-mcp.md)).
 - **macOS TCC can hang the daemon's `open(2)` on `~/Downloads/papio` — and every
   `make dev-deploy` re-arms it.** `download_adoption_root` lives under `~/Downloads`
   (it must: Chrome's `onDeterminingFilename` can only steer downloads to relative

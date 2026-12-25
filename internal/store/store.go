@@ -4,8 +4,8 @@
 // PRAGMA user_version, startup integrity check, and append-only redacted
 // events. Each Store caps its own pool at one connection so writes serialize
 // in-process. The daemon additionally holds the data-directory instance lock
-// for its whole life; `papio init` and `papio mcp` open the store in-process
-// through bootstrap and do not take that lock.
+// for its whole life; `papio init` opens the store in-process through bootstrap
+// and does not take that lock.
 package store
 
 import (

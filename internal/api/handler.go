@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -623,6 +624,7 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return deliveryResume(ctx, raw, system)
 		},
 	}
+	registerMCPReads(methods, system)
 	if shutdown != nil {
 		methods["daemon.shutdown"] = func(_ context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			var params struct{}
@@ -636,39 +638,10 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 	for name, handler := range methods {
 		methods[name] = nameUnknownJob(handler, system)
 	}
+	agentMethods := maps.Clone(methods)
+	delete(agentMethods, "daemon.shutdown")
+	methods[MethodMCPCall] = mcpCall(ipc.Router{Methods: agentMethods})
 	return ipc.Router{Methods: methods}
-}
-
-// InProcessCaller routes RPC methods through the local router in-process,
-// without a socket. It backs the embedded MCP server and the CLI command
-// facade that server exposes, so both reach the same handlers the daemon
-// serves over IPC.
-//
-// Calls through here are tagged as the MCP principal: this is the agent-facing
-// entry point, and an acquisition's principal records whose entitlement obtained
-// the bytes. Socket callers stay on the CLI default (see PrincipalFrom) — papio
-// is single-user, so there is no durable per-user identity to source, and an
-// honest coarse principal beats a fabricated one (ADR-0007).
-func InProcessCaller(system *bootstrap.System) func(context.Context, string, any, any) error {
-	router := Router(system)
-	return func(ctx context.Context, method string, params, result any) error {
-		ctx = WithPrincipal(ctx, job.PrincipalMCP)
-		if router.Methods == nil {
-			return errors.New("papio RPC is not configured")
-		}
-		raw, err := json.Marshal(params)
-		if err != nil {
-			return err
-		}
-		response, rpcErr := router.Handle(ctx, ipc.Request{Method: method, Params: raw})
-		if rpcErr != nil {
-			return rpcErr
-		}
-		if result == nil {
-			return nil
-		}
-		return json.Unmarshal(response, result)
-	}
 }
 
 type statusResult struct {
@@ -840,7 +813,7 @@ func submit(ctx context.Context, raw json.RawMessage, system *bootstrap.System) 
 }
 
 // BatchReport joins a persisted CLI batch manifest to the daemon's durable
-// job/event state. It is shared by IPC and the in-process MCP surface.
+// job/event state.
 func BatchReport(ctx context.Context, system *bootstrap.System, batchID string) (*batch.Report, error) {
 	if system == nil || system.Jobs == nil {
 		return nil, errors.New("batch reports are not configured")

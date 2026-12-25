@@ -1,7 +1,7 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
 
 // External test: exercises the command facade against a real papio CLI command
-// tree wired to the in-process RPC router. Lives in mcpserver_test (not the
+// tree wired to the daemon's RPC router. Lives in mcpserver_test (not the
 // internal package) because it imports cli, which imports mcpserver.
 package mcpserver_test
 
@@ -15,7 +15,6 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/spf13/cobra"
 
-	"papio/internal/api"
 	"papio/internal/bootstrap"
 	"papio/internal/cli"
 	"papio/internal/config"
@@ -40,11 +39,11 @@ func newFacadeClient(t *testing.T) *client.Client {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = system.Close() })
-	call := api.InProcessCaller(system)
+	call := mcpserver.RouterCaller(system)
 	factory := func(out, errOut io.Writer) *cobra.Command {
 		return cli.NewInProcessRoot(out, errOut, cfg, call)
 	}
-	c, err := client.NewInProcessClient(mcpserver.New(system, factory))
+	c, err := client.NewInProcessClient(mcpserver.New(call, func() (string, error) { return cfg.DataDir, nil }, factory))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +182,7 @@ func TestFacadeRunVersionEmitsJSON(t *testing.T) {
 	}
 }
 
-func TestFacadeRunStatusRoutesThroughInProcessRPC(t *testing.T) {
+func TestFacadeRunStatusRoutesThroughCaller(t *testing.T) {
 	c := newFacadeClient(t)
 	res := runTool(t, c, "papio_command_run", map[string]any{"name": "status"})
 	if res.IsError {

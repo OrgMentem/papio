@@ -8,7 +8,8 @@ There are two ways to do that, and they are not equal:
   talks to. Prefer it. Install it as shown in
   [Getting started](getting-started.md#the-agent-skill).
 - **The MCP server** (`papio mcp`) exposes the same surface to hosts that speak
-  MCP rather than shell. Use it when your host cannot run commands.
+  MCP rather than shell, through that same daemon and its browser connection.
+  Use it when your host cannot run commands.
 
 Both obey identical safety boundaries: human gates stay human, `zotio apply`
 is the only path that creates Zotero items or attachments, and `papio zotio

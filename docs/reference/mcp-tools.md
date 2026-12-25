@@ -6,6 +6,13 @@ Run *papio* as an MCP stdio server:
 papio mcp
 ```
 
+The server is a client of the *papio* daemon, like the CLI. It connects to the
+same daemon, starts one when none runs, and holds no database or browser
+connection of its own. A tool therefore sees the connected browser, the
+scheduler and the spending limits that the CLI sees. After an upgrade, a daemon
+from before this version cannot serve MCP: each call fails and asks you to run
+`papio daemon stop`. The next call starts the matching daemon.
+
 The MCP command surface derives from the *papio* CLI command tree, which is
 the single source of truth. The default surface is a compact command facade:
 two command tools, three composite tools, and read resources. All tool results
@@ -18,7 +25,10 @@ the CLI's `--json` list output uses (see the [command reference](commands.md#jso
 JSON output contract): `{"<name>": [...], "truncated": false}`, never a bare
 array. `papio_command_run` inherits this contract from whichever CLI command
 it runs. They expose recent durable state; they do not create jobs, export
-bundles, or mutate Zotero.
+bundles, or mutate Zotero. The daemon sends at most 1 MiB per answer, so an
+export resource can hold fewer than 100 rows; `truncated` is then `true`. One
+record too large to send keeps its row, with `result` replaced by
+`{"omitted": "too_large", "bytes": <size>}`.
 
 | Resource | Contents |
 | --- | --- |
@@ -35,7 +45,7 @@ The default command surface contains these two tools:
 | Tool | Parameters | Result and boundary |
 | --- | --- | --- |
 | `papio_command_search` | `query` (optional case-insensitive substring match over command names and summaries); `name` (optional exact, space-separated command path, such as `"zotio apply"`) | Returns JSON. Omitting both parameters returns a bare JSON array of command summaries — the one tool result that is not the `{"<name>": [...], "truncated": ...}` envelope. Supplying `name` returns that command's summary, `read_only`, `takes_args`, and command-local `flags` (each flag's name, type, default, and description). |
-| `papio_command_run` | `name` (required exact, space-separated command path, such as `"status"` or `"zotio apply"`); `flags` (optional object of command-local flags by name); `args` (optional string of positional arguments only) | Executes the command in-process against the same daemon, jobs, and zotio boundary as the CLI, and returns JSON. The server injects `--json`. Raw flag tokens in `args` are rejected. Inherited global `--config` and `--json` flags are never exposed and are rejected. |
+| `papio_command_run` | `name` (required exact, space-separated command path, such as `"status"` or `"zotio apply"`); `flags` (optional object of command-local flags by name); `args` (optional string of positional arguments only) | Executes the command against the same daemon, jobs, and zotio boundary as the CLI, and returns JSON. The server injects `--json`. Raw flag tokens in `args` are rejected. Inherited global `--config` and `--json` flags are never exposed and are rejected. |
 
 The facade therefore reaches `papio jobs receipt`, `papio jobs
 repair-awaiting-human`, and `papio inbox decide` for
@@ -103,7 +113,7 @@ because no single CLI command supplies their MCP operation.
 | --- | --- | --- |
 | `papio_acquire_batch` | `works` (required; 1–50 bare work objects or discovered-work envelopes); `auto_import` (optional, default `true`); `collection` (optional; defaults to `label`); `resolver` (optional); `label` (optional); `include_owned` (optional, default `false`) | Bulk-input equivalent of `acquire --batch`, whose stdin path is unavailable over MCP. Returns the batch manifest/routing result, including `batch_id`. |
 | `papio_batch_wait` | `batch_id` (required persisted batch ID or `latest`); `timeout_seconds` (optional, whole seconds 1–600, default `300`); `poll_seconds` (optional, whole seconds, default `5`); a fractional value is rejected | Read-only polling of one batch report. Returns `report` and `settled`. A human-review outcome is settled, not implicitly successful. `timeout_seconds` bounds the whole call, including a report read that never finishes: the expiry returns the last report read with `settled: false`, and fails naming the timeout when no report arrived at all. |
-| `papio_changes` | `after_seq` (optional cursor, whole number ≥ 0, default `0`); `limit` (optional, 1–500, default `100`); `batch_id` (optional batch ID or `latest`) or `job_id` (optional), not both | Read-only page of durable job events with `seq` greater than `after_seq`, oldest first. Returns `changes` (`seq`, `job_id`, `at`, `kind`, `detail`), `truncated` (more events are already waiting), and `next_seq`. Pass `next_seq` back as `after_seq`: each event arrives once, across reconnects and daemon restarts. Returns immediately; it does not wait for new events. A `batch_id` scope is refused while any of its works has no job yet (submission still running or interrupted), because those events would otherwise be paged past. |
+| `papio_changes` | `after_seq` (optional cursor, whole number ≥ 0, default `0`); `limit` (optional, 1–500, default `100`); `batch_id` (optional batch ID or `latest`) or `job_id` (optional), not both | Read-only page of durable job events with `seq` greater than `after_seq`, oldest first. Returns `changes` (`seq`, `job_id`, `at`, `kind`, `detail`), `truncated` (more events are already waiting), and `next_seq`. Pass `next_seq` back as `after_seq`: each event arrives once, across reconnects and daemon restarts. Returns immediately; it does not wait for new events. A page can end before `limit` to stay under the daemon's 1 MiB answer size, with `truncated: true`; an event too large to send keeps its row, with `detail` replaced by `{"omitted": "too_large", "bytes": <size>}`. A `batch_id` scope is refused while any of its works has no job yet (submission still running or interrupted), because those events would otherwise be paged past. |
 
 ## Hidden commands
 

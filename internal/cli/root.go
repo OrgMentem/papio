@@ -38,6 +38,10 @@ type options struct {
 	configLoader   func(string) (config.Config, error)
 	newAutostarter func(string) *daemon.Autostarter
 	rpcCall        func(context.Context, string, string, any, any) error
+	// rpcCallIsClient says rpcCall is itself a full daemon client (mcpClient),
+	// which starts the daemon, bounds a ping and points at the daemon log.
+	// Bounding here too would count the daemon's start against a ping.
+	rpcCallIsClient bool
 }
 
 // NewRoot builds a command tree with no process-global output state.
@@ -46,15 +50,19 @@ func NewRoot(out, errOut io.Writer) *cobra.Command {
 }
 
 // NewInProcessRoot builds a papio command tree whose RPC calls route through
-// call instead of the daemon socket, for embedding the CLI command surface in
-// the in-process MCP server. It performs no autostart and no daemon version
-// handshake: the embedding process already owns the configured services.
+// call instead of the tree's own socket client, for embedding the CLI command
+// surface in another process (the MCP server). It performs no autostart and no
+// daemon version handshake: those belong to call.
 func NewInProcessRoot(out, errOut io.Writer, cfg config.Config, call func(context.Context, string, any, any) error) *cobra.Command {
-	opt := &options{
+	return newRoot(inProcessOptions(out, errOut, func(string) (config.Config, error) { return cfg, nil }, call))
+}
+
+func inProcessOptions(out, errOut io.Writer, load func(string) (config.Config, error), call func(context.Context, string, any, any) error) *options {
+	return &options{
 		out:                  out,
 		errOut:               errOut,
 		daemonVersionChecked: true,
-		configLoader:         func(string) (config.Config, error) { return cfg, nil },
+		configLoader:         load,
 		newAutostarter: func(socket string) *daemon.Autostarter {
 			return &daemon.Autostarter{SocketPath: socket, Ready: func(context.Context, string) error { return nil }}
 		},
@@ -62,7 +70,6 @@ func NewInProcessRoot(out, errOut io.Writer, cfg config.Config, call func(contex
 			return call(ctx, method, params, result)
 		},
 	}
-	return newRoot(opt)
 }
 
 func newRoot(opt *options) *cobra.Command {
@@ -251,6 +258,9 @@ func (o *options) autostarter(socket string) *daemon.Autostarter {
 }
 
 func (o *options) socketCall(ctx context.Context, socket, method string, params, result any) error {
+	if o.rpcCallIsClient {
+		return o.rpcCall(ctx, socket, method, params, result)
+	}
 	if method == "ping" || method == "daemon.shutdown" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)

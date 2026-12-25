@@ -13,7 +13,7 @@
 //     mirrorable command, giving hosts native per-command schemas.
 //
 // Both surfaces execute the mirrored command in-process against a fresh command
-// tree whose RPC is routed to the embedding daemon (see cli.NewInProcessRoot),
+// tree whose RPC is sent to the running daemon (see cli.NewInProcessRoot),
 // inject --json out-of-band for structured output, and share one arg-safety
 // guard so validation and schema exposure never diverge.
 //

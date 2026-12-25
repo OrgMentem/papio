@@ -31,7 +31,7 @@ type AcknowledgeClosureResult struct {
 // acknowledgeClosure reopens paid egress for one source (ADR-0024 §8). It is
 // the operator's decision alone: an MCP caller is refused here as well as by
 // the hidden CLI command, so a prompt-injected agent that reaches the router
-// in-process still cannot spend the operator's money.
+// through mcp.call_v1 still cannot spend the operator's money.
 func acknowledgeClosure(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
 	var params AcknowledgeClosureParams
 	if err := ipc.DecodeParams(raw, &params); err != nil {
