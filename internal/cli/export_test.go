@@ -16,6 +16,7 @@ import (
 
 	"papio/internal/api"
 	"papio/internal/batch"
+	"papio/internal/campaign"
 	"papio/internal/config"
 	"papio/internal/discovery"
 	"papio/internal/job"
@@ -399,7 +400,7 @@ func exportCampaignFixture(t *testing.T) (config.Config, string) {
 		Works:  works,
 		Chunks: []campaignChunk{{Start: 0, End: 2, BatchID: batch.ScopedID(works, created, id), State: "pending"}},
 	}
-	if err := writeCampaign(cfg.DataDir, manifest); err != nil {
+	if err := campaign.Write(cfg.DataDir, manifest); err != nil {
 		t.Fatal(err)
 	}
 	return cfg, id

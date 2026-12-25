@@ -1,0 +1,214 @@
+// Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"papio/internal/api"
+	"papio/internal/bootstrap"
+	"papio/internal/campaign"
+	"papio/internal/config"
+	"papio/internal/daemon"
+	"papio/internal/ipc"
+	"papio/internal/job"
+	"papio/internal/store/storetest"
+)
+
+// TestStartedCampaignCompletesWithOneApproval runs the real job store, RPC
+// handlers and scheduler with a local processor in place of every resolver:
+// 120 works, one start command, a restart and a pause on the way.
+func TestStartedCampaignCompletesWithOneApproval(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.AccessMode = config.ModeConservative
+	cfg.DataDir = storetest.DataDir(t)
+	cfg.Browser.AdoptionRoot = filepath.Join(cfg.DataDir, "adoptions")
+	cfg.Zotio.Executable = ""
+	system, err := bootstrap.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = system.Close() })
+
+	command := func(result any, args ...string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		root := NewInProcessRoot(&out, &errOut, cfg, api.InProcessCaller(system))
+		root.SetArgs(append([]string{"--json", "campaign"}, args...))
+		if err := root.ExecuteContext(ctx); err != nil {
+			t.Fatalf("campaign %v: %v (%s)", args, err, errOut.String())
+		}
+		if err := json.Unmarshal(out.Bytes(), result); err != nil {
+			t.Fatalf("campaign %v printed %q: %v", args, out.String(), err)
+		}
+	}
+
+	var list strings.Builder
+	for i := range 120 {
+		fmt.Fprintf(&list, "10.1000/synthetic-%03d\n", i)
+	}
+	file := filepath.Join(t.TempDir(), "ids.txt")
+	if err := os.WriteFile(file, []byte(list.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var imported struct {
+		Manifest campaignManifest `json:"manifest"`
+	}
+	command(&imported, "import", file)
+	id := imported.Manifest.ID
+
+	// A job finishes only while the gate is open. A closed gate leaves it
+	// claimed again and again, still unfinished.
+	var gate atomic.Int64
+	system.Scheduler.Processor = daemon.ProcessorFunc(func(ctx context.Context, row *job.Row) error {
+		if gate.Add(-1) < 0 {
+			gate.Add(1)
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Millisecond):
+			}
+			return nil
+		}
+		if row.State == job.StateQueued {
+			if err := system.Jobs.Transition(ctx, row.ID, job.StateQueued, job.StateResolving, nil); err != nil {
+				return err
+			}
+		}
+		return system.Jobs.Transition(ctx, row.ID, job.StateResolving, job.StateReady, nil)
+	})
+	system.Scheduler.Config.Maintenance = nil // no other runner belongs in this test
+	system.Scheduler.Config.MaintenanceInterval = 20 * time.Millisecond
+	system.Scheduler.Config.PollInterval = 5 * time.Millisecond
+	api.AttachCampaignAdvancer(system)
+	runScheduler := func() (stop func()) {
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- system.Scheduler.Run(runCtx) }()
+		return func() {
+			t.Helper()
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("scheduler: %v", err)
+			}
+		}
+	}
+	status := func() campaign.Status {
+		t.Helper()
+		var got campaign.Status
+		command(&got, "status", id)
+		if got.Acquisition.Active > campaign.Window {
+			t.Fatalf("%d active works, want at most %d", got.Acquisition.Active, campaign.Window)
+		}
+		return got
+	}
+	waitFor := func(what string, ok func(campaign.Status) bool) {
+		t.Helper()
+		deadline := time.Now().Add(60 * time.Second)
+		for {
+			got := status()
+			if ok(got) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s: %+v", what, got)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	stop := runScheduler()
+	time.Sleep(100 * time.Millisecond)
+	if got := status(); got.AutoAdvance || got.Acquisition.Jobs != 0 {
+		t.Fatalf("an unapproved campaign submitted work: %+v", got)
+	}
+	var started campaign.Status
+	command(&started, "start", id)
+	if !started.AutoAdvance || started.State != campaign.StateReady {
+		t.Fatalf("start = %+v", started)
+	}
+	waitFor("the first chunk", func(s campaign.Status) bool {
+		return s.State == campaign.StateWaiting && s.Acquisition.Jobs == 50
+	})
+
+	stop()
+	var paused campaignManifest
+	command(&paused, "pause", id)
+	stop = runScheduler()
+	gate.Store(50)
+	waitFor("the first chunk to finish", func(s campaign.Status) bool { return s.Acquisition.Finished == 50 })
+	time.Sleep(100 * time.Millisecond)
+	if got := status(); got.State != campaign.StatePaused || got.Acquisition.Jobs != 50 {
+		t.Fatalf("a paused campaign advanced: %+v", got)
+	}
+	command(&paused, "resume", id)
+	gate.Store(1000)
+	waitFor("the campaign to complete", func(s campaign.Status) bool { return s.Acquisition.Complete })
+	stop()
+
+	got := status()
+	var rows int
+	if err := system.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if got.State != campaign.StateAllSubmitted || got.Acquisition.Finished != 120 || rows != 120 {
+		t.Fatalf("status = %+v with %d stored jobs, want 120 finished once each", got, rows)
+	}
+	var report struct {
+		Summary map[string]int `json:"summary"`
+	}
+	command(&report, "report", id)
+	if report.Summary["ready"] != 120 {
+		t.Fatalf("report summary = %v", report.Summary)
+	}
+}
+
+func TestCampaignStopWithdrawsApprovalWithoutADaemon(t *testing.T) {
+	cfg, id := exportCampaignFixture(t)
+	path, err := campaignPath(cfg.DataDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := campaign.Load(path, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.AutoAdvance = &campaign.AutoAdvance{StartedAt: "2026-01-01T00:00:00Z"}
+	if err := campaign.Write(cfg.DataDir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (string, error) {
+		var out, errOut bytes.Buffer
+		root := NewInProcessRoot(&out, &errOut, cfg, func(context.Context, string, any, any) error {
+			return &ipc.RemoteError{Code: "unknown_method", Message: "unknown method"}
+		})
+		root.SetArgs(append([]string{"campaign"}, args...))
+		err := root.ExecuteContext(context.Background())
+		return out.String(), err
+	}
+	if out, err := run("list"); err != nil || !strings.Contains(out, "| started") {
+		t.Fatalf("list = %q, %v", out, err)
+	}
+	if out, err := run("stop", id); err != nil || !strings.Contains(out, "stopped") {
+		t.Fatalf("stop = %q, %v", out, err)
+	}
+	if manifest, err = campaign.Load(path, id); err != nil || manifest.AutoAdvance != nil {
+		t.Fatalf("approval after stop = %+v, %v", manifest, err)
+	}
+	// An older daemon would never advance the campaign, so start must say so.
+	if _, err := run("start", id); err == nil || !strings.Contains(err.Error(), "daemon stop") {
+		t.Fatalf("start on an old daemon = %v", err)
+	}
+	if _, err := run("start", "campaign_missing"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("start of an unknown campaign = %v", err)
+	}
+}

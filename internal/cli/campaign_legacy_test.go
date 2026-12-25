@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"papio/internal/campaign"
 	"papio/internal/config"
 	"path/filepath"
 	"strings"
@@ -22,7 +23,7 @@ func TestCampaignLoadLegacyCitationISBN(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := loadCampaign(path, id)
+		_, err := campaign.Load(path, id)
 		return err
 	}
 	for name, extra := range map[string]string{

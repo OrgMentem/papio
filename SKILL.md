@@ -156,6 +156,9 @@ One line each; run `papio <command> --help` for the full flag set.
   imported, failed/unavailable. `--follow` refreshes every 2s (interactive only — do not
   use it from an agent).
 - **`activity --limit N [--job <id>]`** — Newest-first daemon event feed.
+- **`campaign start <id>`** — Submit a staged bibliography (`campaign import <file>`, up to 200
+  records) unattended: the daemon sends each chunk of 50 as the previous one finishes. Start it
+  only on the user's word. `campaign status <id>` shows the state; `campaign pause <id>` holds it.
 
 ### Human-in-the-loop
 

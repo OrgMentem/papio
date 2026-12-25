@@ -559,7 +559,7 @@ papio campaign report <id>
 
 ### `papio campaign resume`
 
-Allow staged submission without submitting yet
+Allow staged submission; only a started campaign then continues without another run
 
 ```
 papio campaign resume <id>
@@ -571,6 +571,30 @@ Submit at most one chunk within the 50-active-work window
 
 ```
 papio campaign run <id>
+```
+
+### `papio campaign start`
+
+Approve the campaign once: the daemon submits its remaining chunks as the 50-active-work window frees
+
+```
+papio campaign start <id>
+```
+
+### `papio campaign status`
+
+Show whether the campaign is ready, waiting for capacity, paused, retrying, blocked by changed configuration, or all submitted
+
+```
+papio campaign status <id>
+```
+
+### `papio campaign stop`
+
+Withdraw the start approval; submitted jobs continue and manual runs stay available
+
+```
+papio campaign stop <id>
 ```
 
 ## `papio config`

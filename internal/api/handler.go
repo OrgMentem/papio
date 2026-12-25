@@ -27,6 +27,7 @@ import (
 	"papio/internal/bootstrap"
 	"papio/internal/browser"
 	"papio/internal/bundle"
+	"papio/internal/campaign"
 	"papio/internal/config"
 	"papio/internal/discovery"
 	"papio/internal/drive"
@@ -302,6 +303,12 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		},
 		"acquire.submit_batch_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return submitBatchMember(ctx, raw, system)
+		},
+		"campaigns.start_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return campaignCall(ctx, raw, system, (*campaign.Service).Start)
+		},
+		"campaigns.status_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return campaignCall(ctx, raw, system, (*campaign.Service).Status)
 		},
 		"acquire.report": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return acquireReport(ctx, raw, system)

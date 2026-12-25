@@ -171,9 +171,12 @@ through batch acquisition; automatic Zotero import remains off.
 ```sh
 papio campaign import screening.json
 papio campaign preview <campaign-id>
-papio campaign run <campaign-id>
+papio campaign start <campaign-id>    # approve once; the daemon submits the rest
+papio campaign status <campaign-id>
+papio campaign run <campaign-id>      # or submit one chunk by hand
 papio campaign pause <campaign-id>
 papio campaign resume <campaign-id>
+papio campaign stop <campaign-id>
 papio campaign report <campaign-id> --json
 ```
 
@@ -184,8 +187,33 @@ Import accepts 1–200 source records and stores the selected set and ownership
 configuration before submission. Each `run` submits at most one chunk of 50
 canonical works. A 50-active-work window prevents advancing while prior
 nonterminal work fills the window. Pause prevents new staged submission;
-it does not cancel existing jobs. Resume enables submission but does not
-submit until the next `run`.
+it does not cancel existing jobs. Resume enables submission; a campaign you
+have not started does not submit until the next `run`.
+
+`start` approves the whole campaign once. The daemon then submits the next
+chunk, within about a minute, whenever the unfinished works leave room for all
+of it in the 50-active-work window. A paper that waits for you, for example at
+a CAPTCHA or a review, is unfinished and keeps its place in the window. The
+approval, a pause and the receipts survive a daemon restart, and `start` and
+`run` cannot submit the same work twice. A pause stays in force until you
+resume, and one requested during a submission takes effect after that chunk.
+`stop` withdraws the approval and returns the campaign to manual runs.
+
+`status` reports what happens next:
+
+| State | Meaning |
+| --- | --- |
+| `ready` | The next chunk can be submitted: by the daemon if the campaign is started, otherwise by `run`. |
+| `waiting_for_capacity` | Unfinished works leave no room for the next chunk. |
+| `paused` | Nothing is submitted until you resume. |
+| `policy_changed` | The Zotero or library source configuration is not the one you staged the campaign with. Restore it to continue. |
+| `retrying` | The last submission did not finish. The daemon tries again after a delay that grows from one minute to one hour; `start` or `resume` tries again at once. |
+| `all_submitted` | Every chunk is submitted. The jobs may still be running. |
+
+With `--json`, `submission.complete` means that every chunk was submitted.
+`acquisition.complete` means that every submitted job has also finished, with
+or without a paper; `report` gives each outcome. An earlier *papio* version
+cannot read a started campaign: run `stop` before you downgrade.
 
 Campaign works run in the background queue. A single paper you request while a
 campaign runs goes ahead of them, and so do batches; the campaign still gets

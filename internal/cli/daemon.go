@@ -71,6 +71,7 @@ func newDaemonCommand(opt *options) *cobra.Command {
 					runErr = closeErr
 				}
 			}()
+			api.AttachCampaignAdvancer(system)
 			runCtx, cancel := context.WithCancel(cmd.Context())
 			defer cancel()
 			// Shutdown starts when runCtx ends; from then until the process

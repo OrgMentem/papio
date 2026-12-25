@@ -19,6 +19,7 @@ import (
 
 	"papio/internal/api"
 	"papio/internal/batch"
+	"papio/internal/campaign"
 	"papio/internal/cite"
 	"papio/internal/discovery"
 	"papio/internal/job"
@@ -333,7 +334,7 @@ func newExportCommand(opt *options) *cobra.Command {
 			if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 				return fmt.Errorf("campaign %q not found in %s; ids look like campaign_… (run `papio campaign list` to see them)", args[0], filepath.Dir(path))
 			}
-			manifest, err := loadCampaign(path, args[0])
+			manifest, err := campaign.Load(path, args[0])
 			if err != nil {
 				return err
 			}
