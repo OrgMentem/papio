@@ -85,12 +85,17 @@ func parseBibTeXEntry(entry string) (record Record, err error) {
 	}
 	record.SourceKey = strings.TrimSpace(entry[:comma])
 
-	// The eprint metadata is resolved on every successful exit, since the parse
-	// loop returns from several points and declarations may follow `eprint`.
+	// The eprint metadata and the date fallback are resolved on every
+	// successful exit, since the parse loop returns from several points and
+	// the fields may come in any order.
 	var eprint bibTeXEprint
+	var dateYear int
 	defer func() {
 		if err == nil {
 			resolveBibTeXEprint(&record, eprint)
+			if record.Year == 0 {
+				record.Year = dateYear
+			}
 		}
 	}()
 
@@ -113,7 +118,11 @@ func parseBibTeXEntry(entry string) (record Record, err error) {
 		if err != nil {
 			return Record{}, fmt.Errorf("field %q: %w", field, err)
 		}
-		applyBibTeXField(&record, &eprint, field, value)
+		if field == "date" {
+			dateYear = bibLaTeXDateYear(cleanBibTeXValue(value))
+		} else {
+			applyBibTeXField(&record, &eprint, field, value)
+		}
 
 		pos = skipBibTeXSpace(entry, next)
 		if pos == len(entry) {
@@ -252,6 +261,17 @@ func bibTeXYear(value string) int {
 		return year
 	}
 	return 0
+}
+
+// bibLaTeXDateYear reads the year of a BibLaTeX `date`, the field that replaced
+// `year`. A year no work request accepts is left out, so a record that carries
+// an identifier is not refused for its date.
+func bibLaTeXDateYear(value string) int {
+	year := bibTeXYear(value)
+	if year < 1000 || year > 2100 {
+		return 0
+	}
+	return year
 }
 
 func splitBibTeXAuthors(value string) []string {
