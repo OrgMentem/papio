@@ -1,0 +1,1 @@
+{"protocol":"papio-browser/1","type":"watch_manage_request","msg_id":"watch-fixture-26","seq":26,"payload":{"request_id":"request-0001","op":"create","watch_id":3,"create":{"mode":"alert","query":"appropriate reliance","cadence_hours":24,"per_run_cap":10}}}

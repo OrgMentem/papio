@@ -717,6 +717,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 const (
 	hookShutdownGraceCap   = 5 * time.Second
 	hookShutdownCancelWait = 5 * time.Second
+	watchRunShutdownWait   = 5 * time.Second
 )
 
 // Close releases the process-wide services and database connection.
@@ -726,6 +727,9 @@ func (s *System) Close() error {
 	}
 	if s.Browser != nil {
 		s.Browser.CloseAcquisitionBackend()
+		// A watch run the browser started writes to the store, so stop it
+		// before the store closes.
+		s.Browser.CloseWatchRuns(watchRunShutdownWait)
 	}
 	// A library exporter still running at shutdown would outlive the daemon, so
 	// stop it before the store closes.

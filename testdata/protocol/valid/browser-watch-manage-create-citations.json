@@ -1,0 +1,1 @@
+{"protocol":"papio-browser/1","type":"watch_manage_request","msg_id":"watch-fixture-06","seq":6,"payload":{"request_id":"request-0001","op":"create","create":{"mode":"acquire","cites":"10.1000/example","label":"Follow","collection":"Reading","year_from":2020,"year_to":2026,"oa_only":true,"cadence_hours":168,"per_run_cap":50}}}

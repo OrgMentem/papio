@@ -16201,6 +16201,8 @@ test("papio.activity and counts accept popup senders while snapshot and mutation
 
   for (const type of [
     "papio.triage.snapshot",
+    "papio.watches.list",
+    "papio.watches.manage",
     "papio.triage.decide",
     "papio.action.resolve",
     "papio.delivery.reconcile",
@@ -18724,6 +18726,46 @@ test("an inbox batch relays its entries and per-item results", async () => {
     ok: false,
     error: { code: "unauthorized" },
   });
+});
+
+test("the inbox lists and changes watches through the two native watch requests", async () => {
+  const h = makeHarness();
+  const urls = {
+    runtimeID: "papio-test-id",
+    inboxURL: "chrome-extension://papio-test-id/inbox.html",
+    popupURL: "chrome-extension://papio-test-id/popup.html",
+    historyURL: "chrome-extension://papio-test-id/history.html",
+    optionsURL: "chrome-extension://papio-test-id/options.html",
+    pageBulkURL: "chrome-extension://papio-test-id/page-bulk.html",
+    toastURL: "chrome-extension://papio-test-id/toast.html",
+  };
+  const ask = (type: string, request: Record<string, unknown>) =>
+    handleInboxRuntimeMessage(h.bridge, { type, request }, { id: urls.runtimeID, url: urls.inboxURL }, urls);
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ daemon_version: CURRENT_DAEMON, features: ["watch_manage_v1"] }));
+
+  const listing = ask("papio.watches.list", { after_id: 20 });
+  const listFrame = await h.port.waitForFrame("watch_list_request");
+  expect(listFrame.payload["after_id"]).toBe(20);
+  const page = { generated_at: "2026-01-01T00:00:00Z", total: 20, watches: [], has_more: false };
+  await h.port.inbound(nativeResult("watch_list_response", { request_id: listFrame.payload["request_id"], ...page }));
+  await expect(listing as Promise<unknown>).resolves.toEqual({ ok: true, list: page });
+
+  const removal = ask("papio.watches.manage", { op: "remove", watch_id: 3 });
+  const frame = await h.port.waitForFrame("watch_manage_request");
+  expect(frame.payload).toEqual({ request_id: frame.payload["request_id"], op: "remove", watch_id: 3 });
+  await h.port.inbound(nativeResult("watch_manage_result", { request_id: frame.payload["request_id"], outcome: "digest_pending", detail: "hits" }));
+  await expect(removal).resolves.toEqual({ ok: true, outcome: "digest_pending", detail: "hits" });
+
+  for (const [type, request] of [
+    ["papio.watches.list", { limit: 5 }],
+    ["papio.watches.manage", { op: "run" }],
+    ["papio.watches.manage", { op: "run", watch_id: 3, discard_pending: true }],
+    ["papio.watches.manage", { op: "remove", watch_id: 3, request_id: "chosen-by-page" }],
+    ["papio.watches.manage", { op: "create", create: { query: "x", cadence_hours: 24, per_run_cap: 10 } }],
+  ] as const) {
+    await expect(ask(type, request)).resolves.toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  }
 });
 
 test("an inbox delivery reconciliation relays confirm_request_exists/absent through the native delivery_reconcile frame", async () => {

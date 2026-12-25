@@ -1,0 +1,1 @@
+{"protocol":"papio-browser/1","type":"watch_manage_request","msg_id":"watch-fixture-29","seq":29,"payload":{"request_id":"request-0001","op":"edit","watch_id":3,"edit":{"mode":"acquire"}}}

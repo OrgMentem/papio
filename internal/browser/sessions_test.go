@@ -388,6 +388,16 @@ func TestNonHolderHumanInitiatedFramesAreAdmitted(t *testing.T) {
 				RequestID: "arb-preview-0001", ActionID: 999999,
 			})
 		}},
+		{"watch_list_request", protocol.MsgWatchListResponse, func(t *testing.T, _ string) json.RawMessage {
+			return inFrame(t, protocol.MsgWatchListRequest, "", protocol.WatchListRequestPayload{
+				RequestID: "arb-watches-0001",
+			})
+		}},
+		{"watch_manage_request", protocol.MsgWatchManageResult, func(t *testing.T, _ string) json.RawMessage {
+			return inFrame(t, protocol.MsgWatchManageRequest, "", protocol.WatchManageRequestPayload{
+				RequestID: "arb-watches-0002", Op: protocol.WatchOpResume, WatchID: 999999,
+			})
+		}},
 		// The inbox is a plain extension page and is routinely open in a
 		// session that does not hold the bridge, so its ranked candidate
 		// picker has to be served to a non-holder or the feature simply does

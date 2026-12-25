@@ -4485,6 +4485,48 @@ test("the chevron expands a layout row offering the bulk add", async () => {
   expect(more.getAttribute("aria-expanded")).toBe("false");
 });
 
+test("following citations is offered only for a DOI page and a daemon that manages watches", async () => {
+  const doc = popupDocument();
+  const page = binding({ url: "https://doi.org/10.1000/x", doi: "https://doi.org/10.1000/X" });
+  const follow = doc.getElementById("header-follow-citations") as HTMLButtonElement;
+  renderPageAcquire(doc, async () => ({ job_id: "job_1" }));
+  const render = (target: PageActionBinding, daemonFeatures: string[]): void =>
+    renderPageContext(doc, target, [], undefined, [], {}, false, { connectionStatus: "connected", daemonFeatures });
+
+  render(page, []);
+  expect(follow.hidden).toBe(true);
+  render(binding({ url: "https://example.test/" }), ["watch_manage_v1"]);
+  expect(follow.hidden).toBe(true);
+  render(page, ["watch_manage_v1"]);
+  expect(follow.hidden).toBe(false);
+
+  const sent: unknown[] = [];
+  const stored: Record<string, unknown>[] = [];
+  const previous = globalThis.chrome;
+  const previousWindow = globalThis.window;
+  let closed = 0;
+  Object.assign(globalThis, {
+    window: { close: () => { closed += 1; } },
+    chrome: {
+      runtime: { sendMessage: async (message: unknown) => { sent.push(message); return { opened: true }; } },
+      storage: { session: { set: async (value: Record<string, unknown>) => { stored.push(value); } } },
+    },
+  });
+  try {
+    (doc.getElementById("header-add-more") as HTMLButtonElement).click();
+    follow.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+  } finally {
+    Object.assign(globalThis, { chrome: previous, window: previousWindow });
+  }
+  expect(stored).toHaveLength(1);
+  expect(stored[0]!["papio_citation_follow_v1"]).toMatchObject({ doi: "10.1000/x" });
+  // The popup opens the inbox and asks for nothing else.
+  expect(sent).toEqual([{ type: "papio.openInbox" }]);
+  expect(closed).toBe(1);
+});
+
 // The bulk offer must NOT be derived from the specific control's state. Acquire
 // hides itself while a job for that DOI is in flight, and hanging bulk off the
 // same condition made "add all papers" vanish for the whole acquisition.

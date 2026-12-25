@@ -96,6 +96,8 @@ import {
   ZOTERO_AUTO_FETCH_FEATURE,
   UNAVAILABLE_RECOVERY_FEATURE,
   TRIAGE_RETRY_FEATURE,
+  type WatchManageRequestPayload,
+  isWatchManageCommand,
 } from "./protocol";
 import { PickedPDFs, PickedPDFSaveError } from "./picked-pdf";
 import {
@@ -2151,6 +2153,8 @@ export const INBOX_RUNTIME_MESSAGE_TYPES = [
   "papio.triage.counts",
   "papio.triage.decide",
   "papio.triage.decideBatch",
+  "papio.watches.list",
+  "papio.watches.manage",
   "papio.action.resolve",
   "papio.delivery.reconcile",
   "papio.preview",
@@ -13925,6 +13929,46 @@ export class Bridge {
     if (result.kind !== "response" || result.payload === undefined)
       return this.nativeFailure(result);
     return { ok: true, results: result.payload["results"] };
+  }
+
+  /** One page of standing watches (watch_manage_v1). */
+  async requestWatchList(request: {
+    after_id?: number;
+  }): Promise<BrokerReply<{ list: Record<string, unknown> }>> {
+    const result = await this.requestCorrelated("watch_list_request", request);
+    if (result.kind !== "response" || result.payload === undefined)
+      return this.nativeFailure(result);
+    if (result.code !== undefined)
+      return failure(
+        result.code,
+        result.message ?? "The request is unavailable",
+      );
+    const { request_id: _requestID, ...list } = result.payload;
+    return { ok: true, list };
+  }
+
+  /** One watch operation. Never retried: a lost reply is resolved by reading
+   * the list again. */
+  async requestWatchManage(
+    request: Omit<WatchManageRequestPayload, "request_id">,
+  ): Promise<BrokerReply<{ outcome: string; detail?: string }>> {
+    const result = await this.requestCorrelated("watch_manage_request", {
+      ...request,
+    });
+    if (result.kind !== "response" || result.payload === undefined)
+      return this.nativeFailure(result);
+    if (result.code !== undefined)
+      return failure(
+        result.code,
+        result.message ?? "The request is unavailable",
+      );
+    return {
+      ok: true,
+      outcome: result.payload["outcome"] as string,
+      ...(typeof result.payload["detail"] === "string"
+        ? { detail: result.payload["detail"] }
+        : {}),
+    };
   }
 
   async requestActionResolve(request: {
@@ -26703,6 +26747,17 @@ function isPositiveSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
 
+function isWatchListRuntimeRequest(
+  value: unknown,
+): value is { after_id?: number } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    hasOnlyKeys(value as Record<string, unknown>, ["after_id"]) &&
+    (!("after_id" in value) || isPositiveSafeInteger(value.after_id))
+  );
+}
+
 function isInboxSender(
   sender: InboxRuntimeSender,
   urls: InboxRuntimeURLs,
@@ -27765,6 +27820,8 @@ export async function handleInboxRuntimeMessage(
     type !== "papio.triage.counts" &&
     type !== "papio.triage.decide" &&
     type !== "papio.triage.decideBatch" &&
+    type !== "papio.watches.list" &&
+    type !== "papio.watches.manage" &&
     type !== "papio.action.resolve" &&
     type !== "papio.delivery.reconcile" &&
     type !== "papio.preview" &&
@@ -27818,6 +27875,14 @@ export async function handleInboxRuntimeMessage(
         isTriageDecideBatchEntries(request["entries"])
         ? bridge.requestTriageDecisionBatch(request["entries"])
         : failure("invalid_request", "Invalid triage batch request");
+    case "papio.watches.list":
+      return isWatchListRuntimeRequest(request)
+        ? bridge.requestWatchList(request)
+        : failure("invalid_request", "Invalid watch list request");
+    case "papio.watches.manage":
+      return isWatchManageCommand(request)
+        ? bridge.requestWatchManage(request)
+        : failure("invalid_request", "Invalid watch management request");
     case "papio.action.resolve":
       return isResolveRuntimeRequest(request)
         ? bridge.requestActionResolve(request)

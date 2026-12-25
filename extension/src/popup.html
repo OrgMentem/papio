@@ -1066,8 +1066,8 @@
             <line x1="12" y1="15" x2="18" y2="15"/>
           </svg>
         </button>
-        <!-- Shown only when the page offers BOTH adds. The main control keeps
-             doing the specific one on a single click, so the common case never
+        <!-- Shown only when the page offers BOTH adds, or a paper whose
+             citations can be followed. The main control keeps doing the specific one on a single click, so the common case never
              costs two, and this is the deliberate target for the other option.
              A separate button rather than a hover zone: a browser-action popup
              opens UNDER the pointer, so a hover expansion fires unbidden. -->
@@ -1092,6 +1092,7 @@
          step, so the click stays inside the researcher's own gesture. -->
     <div id="header-add-menu" class="header-add-menu" role="group" aria-label="More ways to add" hidden>
       <button id="header-add-many" type="button">Add all papers in this tab</button>
+      <button id="header-follow-citations" type="button" hidden>Follow papers that cite this one…</button>
     </div>
     <!-- A paper by identifier, for one that is not on this page. Hidden until
          the daemon says it can answer. The result carries no live role: the

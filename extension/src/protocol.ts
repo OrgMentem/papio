@@ -81,6 +81,10 @@ export type BrowserMessageType =
   | "zotero_auto_fetch_result"
   | "stats_request"
   | "stats_response"
+  | "watch_list_request"
+  | "watch_list_response"
+  | "watch_manage_request"
+  | "watch_manage_result"
   | "activity_request"
   | "activity_response"
   | "unavailable_list_request"
@@ -609,6 +613,8 @@ export interface ProviderDriveEpochResultPayload extends ProviderDriveEpochTuple
 }
 export const EFFECT_PERMIT_FEATURE = "effect_permit_v1" as const;
 export const SURFACE_CLOSE_FEATURE = "surface_close_v1" as const;
+/** The daemon answers the watch_list and watch_manage requests. */
+export const WATCH_MANAGE_FEATURE = "watch_manage_v1" as const;
 export const INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE =
   "institutional_authentication_claim_v1" as const;
 
@@ -1178,6 +1184,103 @@ export interface StatsResponsePayload {
   handoffs_required: number;
   access: StatsAccess;
   series: StatsBucket[];
+}
+
+export type WatchMode = "acquire" | "alert";
+
+export interface WatchListRequestPayload {
+  request_id: string;
+  after_id?: number;
+}
+
+/** One standing watch for display. The daemon shortens long text, so an
+ * editor sends back only the fields the user changed. `next_run_at` is absent
+ * when the scheduler will not run the watch. */
+export interface WatchListItem {
+  id: number;
+  label: string;
+  kind: "discovery" | "backfill";
+  mode: WatchMode;
+  query?: string;
+  cites?: string;
+  cited_by?: string;
+  collection?: string;
+  year_from?: number;
+  year_to?: number;
+  oa_only: boolean;
+  cadence_hours: number;
+  per_run_cap: number;
+  enabled: boolean;
+  recovered: boolean;
+  running: boolean;
+  consecutive_failures: number;
+  pending_hits: number;
+  last_run_at?: string;
+  next_run_at?: string;
+  last_error?: string;
+}
+
+export interface WatchListResponsePayload {
+  request_id: string;
+  generated_at: string;
+  total: number;
+  watches: WatchListItem[];
+  has_more: boolean;
+}
+
+/** Exactly one of query, cites and cited_by is set. */
+export interface WatchCreateFields {
+  mode: WatchMode;
+  query?: string;
+  cites?: string;
+  cited_by?: string;
+  label?: string;
+  collection?: string;
+  year_from?: number;
+  year_to?: number;
+  oa_only?: boolean;
+  cadence_hours: number;
+  per_run_cap: number;
+}
+
+/** Only the settings to change. A year of 0 clears that limit. */
+export interface WatchEditFields {
+  label?: string;
+  collection?: string;
+  year_from?: number;
+  year_to?: number;
+  oa_only?: boolean;
+  cadence_hours?: number;
+  per_run_cap?: number;
+}
+
+export interface WatchManageRequestPayload {
+  request_id: string;
+  op: "create" | "edit" | "run" | "resume" | "remove";
+  watch_id?: number;
+  create?: WatchCreateFields;
+  edit?: WatchEditFields;
+  discard_pending?: boolean;
+}
+
+export const WATCH_MANAGE_OUTCOMES = [
+  "applied",
+  "started",
+  "already_running",
+  "digest_pending",
+  "recovery_required",
+  "not_disabled",
+  "not_found",
+  "busy",
+  "invalid",
+  "error",
+] as const;
+export type WatchManageOutcome = (typeof WATCH_MANAGE_OUTCOMES)[number];
+
+export interface WatchManageResultPayload {
+  request_id: string;
+  outcome: WatchManageOutcome;
+  detail?: string;
 }
 
 export interface ActivityRequestPayload {
@@ -1917,6 +2020,10 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   zotero_auto_fetch_result: true,
   stats_request: true,
   stats_response: true,
+  watch_list_request: true,
+  watch_list_response: true,
+  watch_manage_request: true,
+  watch_manage_result: true,
   activity_request: true,
   activity_response: true,
   unavailable_list_request: true,
@@ -3316,6 +3423,213 @@ export function isTriageDecideBatchEntries(
   }
 }
 
+const MAX_WATCH_LIST_ITEMS = 20;
+
+function watchInt(
+  p: Record<string, unknown>,
+  key: string,
+  what: string,
+  min: number,
+  max: number,
+): void {
+  if (key in p && int(p, key, what, min) > max)
+    fail(`${what}.${key} must be <= ${max}`);
+}
+
+function watchBool(p: Record<string, unknown>, key: string, what: string): void {
+  if (key in p && typeof p[key] !== "boolean")
+    fail(`${what}.${key} must be a boolean`);
+}
+
+function watchText(
+  p: Record<string, unknown>,
+  what: string,
+  limits: Record<string, number>,
+): void {
+  for (const [key, max] of Object.entries(limits))
+    if (key in p) triageText(p, key, what, max);
+}
+
+function watchEnum(
+  p: Record<string, unknown>,
+  key: string,
+  what: string,
+  allowed: readonly string[],
+): void {
+  if (!allowed.includes(triageText(p, key, what, 50)))
+    fail(`${what}.${key} is invalid`);
+}
+
+function watchSettings(p: Record<string, unknown>, what: string): void {
+  watchText(p, what, { label: 200, collection: 200 });
+  watchInt(p, "year_from", what, 0, 9999);
+  watchInt(p, "year_to", what, 0, 9999);
+  watchInt(p, "cadence_hours", what, 1, 87_600);
+  watchInt(p, "per_run_cap", what, 1, 50);
+  watchBool(p, "oa_only", what);
+}
+
+function watchListRequest(p: Record<string, unknown>): void {
+  requireFields<WatchListRequestPayload>(p, "watch_list_request", {
+    request_id: "required",
+    after_id: "optional",
+  });
+  correlationID(p, "request_id", "watch_list_request");
+  if ("after_id" in p) int(p, "after_id", "watch_list_request", 1);
+}
+
+function watchListResponse(p: Record<string, unknown>): void {
+  requireFields<WatchListResponsePayload>(p, "watch_list_response", {
+    request_id: "required",
+    generated_at: "required",
+    total: "required",
+    watches: "required",
+    has_more: "required",
+  });
+  correlationID(p, "request_id", "watch_list_response");
+  triageTime(p, "generated_at", "watch_list_response");
+  int(p, "total", "watch_list_response", 0);
+  watchBool(p, "has_more", "watch_list_response");
+  const watches = p["watches"];
+  if (!Array.isArray(watches) || watches.length > MAX_WATCH_LIST_ITEMS)
+    fail(`watch_list_response.watches must have at most ${MAX_WATCH_LIST_ITEMS} entries`);
+  const what = "watch_list_response.watches";
+  for (const raw of watches) {
+    const item = asRecord(raw, what);
+    requireFields<WatchListItem>(item, what, {
+      id: "required",
+      label: "required",
+      kind: "required",
+      mode: "required",
+      query: "optional",
+      cites: "optional",
+      cited_by: "optional",
+      collection: "optional",
+      year_from: "optional",
+      year_to: "optional",
+      oa_only: "required",
+      cadence_hours: "required",
+      per_run_cap: "required",
+      enabled: "required",
+      recovered: "required",
+      running: "required",
+      consecutive_failures: "required",
+      pending_hits: "required",
+      last_run_at: "optional",
+      next_run_at: "optional",
+      last_error: "optional",
+    });
+    watchEnum(item, "kind", what, ["discovery", "backfill"]);
+    watchEnum(item, "mode", what, ["acquire", "alert"]);
+    watchText(item, what, {
+      label: 200,
+      query: 500,
+      cites: 512,
+      cited_by: 512,
+      collection: 200,
+      last_error: 500,
+    });
+    for (const key of ["id", "cadence_hours", "per_run_cap"]) int(item, key, what, 1);
+    for (const key of ["consecutive_failures", "pending_hits"]) int(item, key, what, 0);
+    for (const key of ["year_from", "year_to"]) if (key in item) int(item, key, what, 0);
+    for (const key of ["oa_only", "enabled", "recovered", "running"]) watchBool(item, key, what);
+    for (const key of ["last_run_at", "next_run_at"]) if (key in item) triageTime(item, key, what);
+  }
+}
+
+function watchManageRequest(p: Record<string, unknown>): void {
+  const what = "watch_manage_request";
+  requireFields<WatchManageRequestPayload>(p, what, {
+    request_id: "required",
+    op: "required",
+    watch_id: "optional",
+    create: "optional",
+    edit: "optional",
+    discard_pending: "optional",
+  });
+  correlationID(p, "request_id", what);
+  watchEnum(p, "op", what, ["create", "edit", "run", "resume", "remove"]);
+  const op = p["op"] as WatchManageRequestPayload["op"];
+  const required = {
+    create: ["create"],
+    edit: ["watch_id", "edit"],
+    run: ["watch_id"],
+    resume: ["watch_id"],
+    remove: ["watch_id"],
+  }[op];
+  for (const key of ["watch_id", "create", "edit", "discard_pending"]) {
+    const needed = required.includes(key);
+    if (needed && !(key in p)) fail(`${what}.${key} is required for ${op}`);
+    if (!needed && key in p && !(op === "remove" && key === "discard_pending"))
+      fail(`${what}.${key} is not valid for ${op}`);
+  }
+  if ("watch_id" in p) int(p, "watch_id", what, 1);
+  watchBool(p, "discard_pending", what);
+  if (op === "create") {
+    const create = asRecord(p["create"], `${what}.create`);
+    requireFields<WatchCreateFields>(create, `${what}.create`, {
+      mode: "required",
+      query: "optional",
+      cites: "optional",
+      cited_by: "optional",
+      label: "optional",
+      collection: "optional",
+      year_from: "optional",
+      year_to: "optional",
+      oa_only: "optional",
+      cadence_hours: "required",
+      per_run_cap: "required",
+    });
+    watchEnum(create, "mode", `${what}.create`, ["acquire", "alert"]);
+    const seeds = ["query", "cites", "cited_by"].filter((key) => key in create);
+    if (seeds.length !== 1)
+      fail(`${what}.create needs exactly one of query, cites and cited_by`);
+    if (create[seeds[0]!] === "") fail(`${what}.create.${seeds[0]} must not be empty`);
+    watchText(create, `${what}.create`, { query: 500, cites: 512, cited_by: 512 });
+    watchSettings(create, `${what}.create`);
+  }
+  if (op === "edit") {
+    const edit = asRecord(p["edit"], `${what}.edit`);
+    requireFields<WatchEditFields>(edit, `${what}.edit`, {
+      label: "optional",
+      collection: "optional",
+      year_from: "optional",
+      year_to: "optional",
+      oa_only: "optional",
+      cadence_hours: "optional",
+      per_run_cap: "optional",
+    });
+    if (Object.keys(edit).length === 0)
+      fail(`${what}.edit must change at least one setting`);
+    watchSettings(edit, `${what}.edit`);
+  }
+}
+
+function watchManageResult(p: Record<string, unknown>): void {
+  requireFields<WatchManageResultPayload>(p, "watch_manage_result", {
+    request_id: "required",
+    outcome: "required",
+    detail: "optional",
+  });
+  correlationID(p, "request_id", "watch_manage_result");
+  watchEnum(p, "outcome", "watch_manage_result", WATCH_MANAGE_OUTCOMES);
+  watchText(p, "watch_manage_result", { detail: 1000 });
+}
+
+/** Whether a page's runtime request is a valid watch_manage_request apart from
+ * the request ID, which the worker adds. */
+export function isWatchManageCommand(
+  value: unknown,
+): value is Omit<WatchManageRequestPayload, "request_id"> {
+  if (typeof value !== "object" || value === null || "request_id" in value) return false;
+  try {
+    watchManageRequest({ ...value, request_id: "validation" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function triageBatchEntries(p: Record<string, unknown>, what: string): void {
   for (const { row, isAction } of triageBatchRows(p, "entries", what)) {
     requireFields<TriageDecideBatchEntry>(row, what, {
@@ -3359,7 +3673,6 @@ function triageDecideBatchResult(p: Record<string, unknown>): void {
       triageText(row, "detail", what, MAX_TRIAGE_BATCH_DETAIL_CHARS);
   }
 }
-
 function adapterControlRequestID(
   obj: Record<string, unknown>,
   what: string,
@@ -5802,6 +6115,18 @@ function validatePayload(
         fail("zotero_auto_fetch_result.enabled requires available");
       break;
     }
+    case "watch_list_request":
+      watchListRequest(p);
+      break;
+    case "watch_list_response":
+      watchListResponse(p);
+      break;
+    case "watch_manage_request":
+      watchManageRequest(p);
+      break;
+    case "watch_manage_result":
+      watchManageResult(p);
+      break;
     case "stats_request": {
       requireFields<StatsRequestPayload>(p, "stats_request", {
         request_id: "required",

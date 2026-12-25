@@ -29,7 +29,8 @@ import {
   TOOLBAR_COUNT_MODE_KEY,
   type ToolbarCountMode,
 } from "./state";
-import type { ActivityEntryPayload, TriageCounts, WorkPulseResponsePayload } from "./protocol";
+import { WATCH_MANAGE_FEATURE, type ActivityEntryPayload, type TriageCounts, type WorkPulseResponsePayload } from "./protocol";
+import { requestCitationFollow } from "./citation-follow";
 import {
   classifyPage,
   isPDFPage,
@@ -3298,13 +3299,20 @@ function renderHeaderAddControl(specific: HTMLButtonElement, bulk: HTMLButtonEle
   setGlyphHidden(one, !hasSpecific);
   setGlyphHidden(many, hasSpecific);
   const both = hasSpecific && hasBulk;
-  if (more instanceof HTMLButtonElement) more.hidden = !both;
+  // Following citations is a third offer. It lives only in the expanded row,
+  // so it costs the popup no height until the researcher asks for it.
+  const follow = doc.getElementById("header-follow-citations");
+  const canFollow = follow instanceof HTMLButtonElement && follow.dataset.doi !== undefined;
+  if (follow instanceof HTMLButtonElement) follow.hidden = !canFollow;
+  const bulkChoice = doc.getElementById("header-add-many");
+  if (bulkChoice instanceof HTMLButtonElement) bulkChoice.hidden = !both;
+  if (more instanceof HTMLButtonElement) more.hidden = !both && !canFollow;
   // A single click always DOES something. The disclosure is a separate control,
   // so the common case — add the paper in front of me — never costs two clicks.
   const label = hasSpecific ? specific.title : bulk?.textContent ?? "Select papers on this page";
   header.title = label;
   header.setAttribute("aria-label", label);
-  if (!both) collapseHeaderAddMenu(doc);
+  if (!both && !canFollow) collapseHeaderAddMenu(doc);
   // The rail keeps a control only when the header cannot carry it.
   if (hasSpecific) specific.hidden = true;
   if (hasBulk && bulk !== undefined) {
@@ -3336,7 +3344,8 @@ function wireHeaderAddMenu(doc: Document): void {
       menu.hidden = !open;
       more.setAttribute("aria-expanded", String(open));
       if (open) {
-        const first = doc.getElementById("header-add-many");
+        const many = doc.getElementById("header-add-many");
+        const first = many instanceof HTMLButtonElement && !many.hidden ? many : doc.getElementById("header-follow-citations");
         if (first instanceof HTMLButtonElement) first.focus();
       }
     });
@@ -3344,6 +3353,24 @@ function wireHeaderAddMenu(doc: Document): void {
   const menu = doc.getElementById("header-add-menu");
   if (!(menu instanceof HTMLElement) || menu.dataset.wired) return;
   menu.dataset.wired = "1";
+  const follow = doc.getElementById("header-follow-citations");
+  if (follow instanceof HTMLButtonElement) {
+    // Opens a filled-in form in the inbox. Nothing is saved until the
+    // researcher has read what the watch will do and saves it there.
+    follow.addEventListener("click", () => {
+      const doi = follow.dataset.doi;
+      if (doi === undefined) return;
+      follow.disabled = true;
+      void requestCitationFollow(doi)
+        .then(openInbox)
+        .then(() => window.close())
+        .catch((error: unknown) => {
+          follow.disabled = false;
+          const status = doc.getElementById("open-inbox-status");
+          if (status) status.textContent = error instanceof Error ? error.message : "Could not open inbox";
+        });
+    });
+  }
   const bulkChoice = doc.getElementById("header-add-many");
   if (bulkChoice instanceof HTMLButtonElement) {
     bulkChoice.addEventListener("click", () => {
@@ -3941,6 +3968,13 @@ export function renderPageContext(
     return;
   }
   const scan = scanButton instanceof HTMLButtonElement ? scanButton : undefined;
+  const follow = doc.getElementById("header-follow-citations");
+  if (follow instanceof HTMLButtonElement) {
+    // Decided before any setAcquireButton call, which derives the header from it.
+    const doi = page?.doi === undefined ? "" : normalizeExpectedDOI(page.doi);
+    if (doi !== "" && (daemon.daemonFeatures ?? []).includes(WATCH_MANAGE_FEATURE)) follow.dataset.doi = doi;
+    else delete follow.dataset.doi;
+  }
   if (liveCard instanceof HTMLElement) liveCard.hidden = true;
   const choiceEl = doc.getElementById("page-acquire-choice");
   const pageKey = page === undefined ? undefined : popupPageKey(page);

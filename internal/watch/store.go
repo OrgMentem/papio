@@ -1746,6 +1746,12 @@ func (s *Store) RemoveIfNoPendingDigest(ctx context.Context, id int64, discard b
 	}
 	s.submissionMu.Lock()
 	defer s.submissionMu.Unlock()
+	return s.removeIfNoPendingDigestLocked(ctx, id, discard)
+}
+
+// removeIfNoPendingDigestLocked is the shared body; the caller holds
+// submissionMu.
+func (s *Store) removeIfNoPendingDigestLocked(ctx context.Context, id int64, discard bool) error {
 	tx, err := s.S.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("starting watch remove transaction: %w", err)

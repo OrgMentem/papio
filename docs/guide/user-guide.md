@@ -1290,6 +1290,33 @@ It keeps the watch id, digest, and previous run history. Query, citation seed,
 follow target, pinned source, and alert/acquire mode do not change through edit; create a new watch for those
 changes. Editing an alert does not turn it into automatic acquisition.
 
+### Manage watches in the browser
+
+Open the inbox, choose **Watch hits**, then **Manage watches**. The view lists
+every watch with its search or DOI, its mode, how often it runs, the most papers
+per run, the next run, and the last failure.
+
+- **New watch** follows a search, the papers that cite a DOI, or the papers that
+  a DOI cites. Alert mode is preselected: a run only lists new papers. Acquire
+  mode queues papers without asking you and asks Zotero to import each finished
+  PDF; the form states this before you save.
+- **Edit** changes the same settings as `papio watch edit` and keeps the hits and
+  the run history.
+- **Run now** starts one run in the background. It is also the repair step for a
+  watch that failed runs switched off: when a run succeeds, **Resume** puts the
+  watch back on its schedule.
+- **Remove** asks first. If the watch has hits that you have not reviewed, the
+  question names how many it deletes.
+
+To follow the citations of the paper in the current tab, open the *papio* popup,
+choose the arrow beside **+**, and choose **Follow papers that cite this one**.
+The inbox opens with the form filled in; nothing is saved until you save it.
+
+When there are no hits, the Watch hits tab says whether you have no watches, no
+new hits, or a watch that is off. These controls need a daemon that supports
+them; with an older daemon the page does not show them. Create a backfill watch
+in the terminal, as described next.
+
 ### Backfill a non-Zotero citation source
 
 ```sh

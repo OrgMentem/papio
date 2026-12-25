@@ -11,6 +11,7 @@ import {
   UNAVAILABLE_RECOVERY_FEATURE,
   WORK_ACQUIRE_FEATURE,
   TRIAGE_DECIDE_BATCH_FEATURE,
+  WATCH_MANAGE_FEATURE,
   type BrowserMessage,
   type BrowserMessageType,
 } from "./protocol";
@@ -143,6 +144,18 @@ const REQUEST_POLICIES = {
     feature: "browser_stats_v1",
     operation: "read",
     transport: "retry_once",
+  },
+  watch_list_request: {
+    responseType: "watch_list_response",
+    feature: WATCH_MANAGE_FEATURE,
+    operation: "read",
+    transport: "retry_once",
+  },
+  watch_manage_request: {
+    responseType: "watch_manage_result",
+    feature: WATCH_MANAGE_FEATURE,
+    operation: "mutation",
+    transport: "single_attempt",
   },
   work_pulse_request: {
     responseType: "work_pulse_response",

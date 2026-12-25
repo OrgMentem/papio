@@ -1221,6 +1221,180 @@
         text-align: center;
       }
 
+      #watch-toolbar {
+        align-items: center;
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-2) var(--space-4);
+        justify-content: space-between;
+        margin-top: var(--space-4);
+      }
+
+      #watch-summary {
+        color: var(--color-muted);
+        font-size: var(--font-size-small);
+        margin: 0;
+      }
+
+      #watch-manage {
+        display: grid;
+        gap: var(--space-4);
+        margin-top: var(--space-4);
+      }
+
+      #watch-manage h2,
+      #watch-manage h3,
+      #watch-manage p {
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
+
+      #watch-manage h2 {
+        font-size: var(--font-size-title);
+      }
+
+      #watch-manage h3 {
+        font-size: var(--font-size-item-title);
+      }
+
+      .watch-form,
+      .watch-row {
+        background: var(--color-surface);
+        border: 1px solid var(--color-border);
+        border-radius: var(--radius-card);
+        display: grid;
+        gap: var(--space-3);
+        padding: var(--space-4);
+      }
+
+      .watch-row {
+        gap: var(--space-2);
+      }
+
+      .watch-rows {
+        display: grid;
+        gap: var(--space-3);
+      }
+
+      .watch-head,
+      .watch-fields,
+      .watch-buttons {
+        align-items: end;
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-3);
+      }
+
+      .watch-head {
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .watch-field {
+        color: var(--color-muted);
+        display: grid;
+        flex: 1 1 9rem;
+        font-size: var(--font-size-small);
+        gap: var(--space-1);
+        min-width: 0;
+      }
+
+      .watch-field.wide {
+        flex-basis: 100%;
+      }
+
+      .watch-field input,
+      .watch-field select {
+        background: var(--color-surface);
+        border: 1px solid var(--color-control-border);
+        border-radius: var(--radius-control);
+        color: var(--color-ink);
+        font: inherit;
+        min-height: var(--control-height);
+        min-width: 0;
+        padding: var(--space-1) var(--space-2);
+        width: 100%;
+      }
+
+      .watch-field input:focus-visible,
+      .watch-field select:focus-visible,
+      .watch-choice input:focus-visible {
+        outline: 2px solid var(--color-primary);
+        outline-offset: 2px;
+      }
+
+      .watch-modes {
+        border: 0;
+        display: grid;
+        gap: var(--space-2);
+        margin: 0;
+        padding: 0;
+      }
+
+      .watch-modes legend {
+        color: var(--color-muted);
+        font-size: var(--font-size-small);
+        padding: 0 0 var(--space-1);
+      }
+
+      .watch-choice {
+        align-items: center;
+        display: flex;
+        gap: var(--space-2);
+      }
+
+      .watch-facts,
+      .watch-note {
+        color: var(--color-muted);
+        font-size: var(--font-size-small);
+      }
+
+      .watch-consequence,
+      .watch-state {
+        border: 1px solid var(--color-border);
+        border-radius: var(--radius-control);
+        font-size: var(--font-size-small);
+        padding: var(--space-2) var(--space-3);
+      }
+
+      .watch-consequence[data-mode="acquire"],
+      .watch-state[data-tone="warning"] {
+        background: var(--color-warning-surface);
+        border-color: var(--color-warning-border);
+        color: var(--color-warning);
+      }
+
+      .watch-state[data-tone="ok"] {
+        background: var(--color-ok-surface);
+        border-color: var(--color-ok-border);
+        color: var(--color-ok);
+      }
+
+      .watch-error {
+        color: var(--color-danger);
+      }
+
+      button.watch-primary {
+        background: var(--color-primary-solid);
+        border-color: var(--color-primary-solid);
+        color: var(--color-on-primary);
+      }
+
+      button.watch-primary:hover:not(:disabled) {
+        background: var(--color-primary-solid-hover);
+      }
+
+      button.watch-danger {
+        border-color: var(--color-danger-border);
+        color: var(--color-danger);
+      }
+
+      #watch-list > p {
+        color: var(--color-muted);
+        padding: var(--space-8) 0;
+        text-align: center;
+      }
+
       /* Screen-reader announcer only: operation feedback renders visibly on
        * the affected row (item-result); a visible global line went stale and
        * leaked across panels ("PDF opened" inside the Watch empty state). */
@@ -1481,6 +1655,11 @@
       <main id="item-list" aria-label="Actions"></main>
     </section>
     <section id="watch-panel" role="tabpanel" aria-labelledby="watch-tab" hidden>
+      <div id="watch-toolbar" hidden>
+        <p id="watch-summary"></p>
+        <button id="watch-manage-toggle" type="button" aria-expanded="false" aria-controls="watch-manage">Manage watches</button>
+      </div>
+      <section id="watch-manage" aria-label="Manage watches" hidden></section>
       <div id="watch-list" aria-label="Watch hits"></div>
     </section>
     <section id="activity-panel" role="tabpanel" aria-labelledby="activity-tab" hidden>

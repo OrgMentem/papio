@@ -366,6 +366,7 @@ type Bridge struct {
 	zotio        *zotio.Service
 	triage       *triage.Service
 	watchRunner  *watch.Runner
+	watchRuns    browserWatchRuns
 	preview      *preview.Server
 	captureStore *captures.Store
 	cfg          config.Config
@@ -752,6 +753,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		triageRetryFeature,
 		workAcquireFeature,
 		protocol.TriageDecideBatchFeature,
+		protocol.WatchManageFeature,
 	}
 	var grabs *grab.Service
 	var cohorts *batch.Cohorts
@@ -3673,6 +3675,7 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 			protocol.MsgTriageDecideBatch,
 			protocol.MsgHumanActionResolve, protocol.MsgDeliveryReconcileRequest,
 			protocol.MsgReviewPreviewRequest,
+			protocol.MsgWatchListRequest, protocol.MsgWatchManageRequest,
 			protocol.MsgAdapterControlRequest, protocol.MsgAdapterControlApplyResult:
 			// A frame is holder-independent when the human initiated it in
 			// this browser, it starts no browser-side effect — no tab opened,
@@ -3775,6 +3778,10 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		return b.zoteroAutoFetch(ctx, msg.Payload.(*protocol.ZoteroAutoFetchRequestPayload))
 	case protocol.MsgStatsRequest:
 		return b.stats(ctx, msg.Payload.(*protocol.StatsRequestPayload))
+	case protocol.MsgWatchListRequest:
+		return b.watchList(ctx, msg.Payload.(*protocol.WatchListRequestPayload))
+	case protocol.MsgWatchManageRequest:
+		return b.watchManage(ctx, msg.Payload.(*protocol.WatchManageRequestPayload))
 	case protocol.MsgActivityRequest:
 		return b.activity(ctx, msg.Payload.(*protocol.ActivityRequestPayload))
 	case protocol.MsgUnavailableListRequest:

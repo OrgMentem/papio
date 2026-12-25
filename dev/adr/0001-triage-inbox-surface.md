@@ -242,3 +242,28 @@ unknown fields. It keeps the rules above for each entry:
   single decisions.
 - Undo stays in the page: a dismissal is held for the undo window before any
   frame is sent. Acquire and reject have no undo, singly or in bulk.
+
+## Addendum: watch management in the inbox (2026-12-25)
+
+The inbox consumed watch hits, but a watch could be created or repaired only in
+the terminal. `watch_manage_v1` adds `watch_list_request/response` and
+`watch_manage_request/result` under the protocol rules above.
+
+- **Finite operations.** `create`, `edit`, `run`, `resume` and `remove`, each
+  with its own strict fields. They call the watch services that the CLI calls,
+  so the recovery-run and pending-digest guards have one implementation.
+- **No revision compare-and-set.** An edit names only the settings the user
+  changed, and the guards run in the store's own transaction. A lost reply is
+  resolved by reading the list again; the page never resends.
+- **A run is not awaited.** `Sync` holds the bridge lock, and a run waits on
+  discovery networks. The reply is `started`, and the list reports `running`.
+  Shutdown cancels these runs before the store closes.
+- **Removal does not block.** A backfill run holds the submission fence for its
+  whole queue call, so a browser removal returns `busy` instead of waiting.
+- **The user chooses the mode.** `mode` is required on the wire. The form
+  preselects `alert` and shows the consequence beside the choice.
+- **The popup does not create watches.** It leaves a DOI in browser-local
+  session storage, and the inbox opens a form with it. The inbox URL cannot
+  carry the DOI, because the worker authorizes that page by its exact URL.
+- **Backfill watches are listed but created only in the terminal.** They name
+  configured library sources, which the page does not know.

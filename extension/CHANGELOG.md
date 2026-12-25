@@ -204,6 +204,16 @@ for the full pre-split extension history.
   dismissal. An item that changed elsewhere is left alone and the others still
   apply. Accepting a PDF stays one at a time. An older daemon still works; it
   gets one request per item.
+- **Create and manage watches in the inbox.** **Manage watches** in the Watch
+  hits tab lists each watch with its search or DOI, mode, schedule, limit, next
+  run and last failure. You can create, edit, run, resume and remove watches
+  there. The form states what acquire mode queues and files before you save.
+  With no hits, the tab now says whether you have no watches, no new hits, or
+  a watch that is off. Needs the matching daemon; with an older daemon the
+  page is unchanged.
+- **Follow the citations of the current paper.** The arrow beside **+** in the
+  popup now offers **Follow papers that cite this one**. It opens a filled-in
+  watch form in the inbox and saves nothing by itself.
 - **A handoff at the OpenAthens redirector is a redirect, not a sign-in
   page.** For an institution whose daemon config sets `openathens_domain`,
   *papio* opens the paper's DOI through

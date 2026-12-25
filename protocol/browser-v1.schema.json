@@ -77,6 +77,10 @@
         "review_preview_result",
         "stats_request",
         "stats_response",
+        "watch_list_request",
+        "watch_list_response",
+        "watch_manage_request",
+        "watch_manage_result",
         "activity_request",
         "activity_response",
         "unavailable_list_request",
@@ -5043,6 +5047,478 @@
               },
               "state": { "type": "string", "maxLength": 40, "pattern": "^[^\u0000]*$" },
               "detail": { "type": "string", "maxLength": 1000, "pattern": "^[^\u0000]*$" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "watch_list_request"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "after_id": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "watch_list_response"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id", "generated_at", "total", "watches", "has_more"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "generated_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "watches": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "label", "kind", "mode", "oa_only", "cadence_hours", "per_run_cap", "enabled", "recovered", "running", "consecutive_failures", "pending_hits"],
+                  "properties": {
+                    "id": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "label": {
+                      "type": "string",
+                      "maxLength": 200,
+                      "pattern": "^[^\u0000]*$"
+                    },
+                    "kind": {
+                      "enum": ["discovery", "backfill"]
+                    },
+                    "mode": {
+                      "enum": ["acquire", "alert"]
+                    },
+                    "query": {
+                      "type": "string",
+                      "maxLength": 500,
+                      "pattern": "^[^\u0000]*$"
+                    },
+                    "cites": {
+                      "type": "string",
+                      "maxLength": 512,
+                      "pattern": "^[^\u0000]*$"
+                    },
+                    "cited_by": {
+                      "type": "string",
+                      "maxLength": 512,
+                      "pattern": "^[^\u0000]*$"
+                    },
+                    "collection": {
+                      "type": "string",
+                      "maxLength": 200,
+                      "pattern": "^[^\u0000]*$"
+                    },
+                    "year_from": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "year_to": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "oa_only": {
+                      "type": "boolean"
+                    },
+                    "cadence_hours": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "per_run_cap": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "recovered": {
+                      "type": "boolean"
+                    },
+                    "running": {
+                      "type": "boolean"
+                    },
+                    "consecutive_failures": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "pending_hits": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "last_run_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "next_run_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "last_error": {
+                      "type": "string",
+                      "maxLength": 500,
+                      "pattern": "^[^\u0000]*$"
+                    }
+                  }
+                }
+              },
+              "has_more": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "watch_manage_request"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id", "op"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "op": {
+                "enum": ["create", "edit", "run", "resume", "remove"]
+              },
+              "watch_id": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "create": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode", "cadence_hours", "per_run_cap"],
+                "oneOf": [
+                  {
+                    "required": ["query"]
+                  },
+                  {
+                    "required": ["cites"]
+                  },
+                  {
+                    "required": ["cited_by"]
+                  }
+                ],
+                "properties": {
+                  "mode": {
+                    "enum": ["acquire", "alert"]
+                  },
+                  "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500,
+                    "pattern": "^[^\u0000]*$"
+                  },
+                  "cites": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "pattern": "^[^\u0000]*$"
+                  },
+                  "cited_by": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "pattern": "^[^\u0000]*$"
+                  },
+                  "label": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "pattern": "^[^\u0000]*$"
+                  },
+                  "collection": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "pattern": "^[^\u0000]*$"
+                  },
+                  "year_from": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9999
+                  },
+                  "year_to": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9999
+                  },
+                  "oa_only": {
+                    "type": "boolean"
+                  },
+                  "cadence_hours": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 87600
+                  },
+                  "per_run_cap": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50
+                  }
+                }
+              },
+              "edit": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "pattern": "^[^\u0000]*$"
+                  },
+                  "collection": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "pattern": "^[^\u0000]*$"
+                  },
+                  "year_from": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9999
+                  },
+                  "year_to": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9999
+                  },
+                  "oa_only": {
+                    "type": "boolean"
+                  },
+                  "cadence_hours": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 87600
+                  },
+                  "per_run_cap": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50
+                  }
+                }
+              },
+              "discard_pending": {
+                "type": "boolean"
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "op": {
+                      "const": "create"
+                    }
+                  },
+                  "required": ["op"]
+                },
+                "then": {
+                  "required": ["create"],
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": ["watch_id"]
+                      },
+                      {
+                        "required": ["edit"]
+                      },
+                      {
+                        "required": ["discard_pending"]
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "op": {
+                      "const": "edit"
+                    }
+                  },
+                  "required": ["op"]
+                },
+                "then": {
+                  "required": ["watch_id", "edit"],
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": ["create"]
+                      },
+                      {
+                        "required": ["discard_pending"]
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "op": {
+                      "const": "run"
+                    }
+                  },
+                  "required": ["op"]
+                },
+                "then": {
+                  "required": ["watch_id"],
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": ["create"]
+                      },
+                      {
+                        "required": ["edit"]
+                      },
+                      {
+                        "required": ["discard_pending"]
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "op": {
+                      "const": "resume"
+                    }
+                  },
+                  "required": ["op"]
+                },
+                "then": {
+                  "required": ["watch_id"],
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": ["create"]
+                      },
+                      {
+                        "required": ["edit"]
+                      },
+                      {
+                        "required": ["discard_pending"]
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "op": {
+                      "const": "remove"
+                    }
+                  },
+                  "required": ["op"]
+                },
+                "then": {
+                  "required": ["watch_id"],
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": ["create"]
+                      },
+                      {
+                        "required": ["edit"]
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "watch_manage_result"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id", "outcome"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "outcome": {
+                "enum": ["applied", "started", "already_running", "digest_pending", "recovery_required", "not_disabled", "not_found", "busy", "invalid", "error"]
+              },
+              "detail": {
+                "type": "string",
+                "maxLength": 1000,
+                "pattern": "^[^\u0000]*$"
+              }
             }
           }
         }

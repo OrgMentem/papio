@@ -5,7 +5,9 @@ import { derivePulseDisplay, pulseIsUnmeasured, requestWorkPulse, type PopupPuls
 import { chromeBackend, getSuccessAckMode, type SuccessAckMode } from "./state";
 import { PDF_GRAB_SUGGEST_FEATURE } from "./deliver";
 import { bulkEntry, bulkOps, decideInBatches, type BulkOp, type BulkOutcome } from "./inbox-bulk";
-import { TRIAGE_DECIDE_BATCH_FEATURE } from "./protocol";
+import { TRIAGE_DECIDE_BATCH_FEATURE, WATCH_MANAGE_FEATURE } from "./protocol";
+import { watchCitationFollow } from "./citation-follow";
+import { createWatchManager, type WatchManager } from "./watch-manage";
 import type { ActivityEntryPayload, TriageCounts, TriageDelivery, TriageSnapshotItem, TriageSnapshotResponsePayload } from "./protocol";
 
 type Snapshot = Omit<TriageSnapshotResponsePayload, "request_id">;
@@ -74,6 +76,10 @@ interface PageElements {
   bulkReject: HTMLButtonElement;
   bulkClear: HTMLButtonElement;
 }
+/** The Manage watches view. It owns its DOM, because render() runs on every
+ * poll and would erase a form that the user is typing in. */
+let watchManager: WatchManager | null = null;
+
 let elements: PageElements | null = null;
 
 interface Confirmation {
@@ -2339,6 +2345,8 @@ function render(): void {
   }
   elements.refresh.disabled = state.loading;
   elements.reconnect.disabled = state.loading;
+  watchManager?.setAvailable(state.connected && state.daemonFeatures.includes(WATCH_MANAGE_FEATURE));
+  elements.watchList.hidden = watchManager?.isOpen() === true;
   renderCounts();
   renderPulse();
   renderTabs();
@@ -2404,7 +2412,7 @@ function render(): void {
         ),
       );
     } else if (snapshotWatchItems.length === 0) {
-      elements.watchList.append(element("p", "Your watch list is clear."));
+      elements.watchList.append(element("p", watchManager?.emptyMessage() ?? "Your watch list is clear."));
     } else if (watchItems.length === 0) {
       elements.watchList.append(element("p", `No watch hits match "${state.filterQuery.trim()}".`));
     }
@@ -2420,7 +2428,7 @@ function render(): void {
   const watchPending = (state.counts?.watch_hits ?? 0) > 0;
   const loadMoreSuppressed =
     state.activeTab === "activity" ||
-    (state.activeTab === "watch" && !snapshotHasWatch && !watchPending);
+    (state.activeTab === "watch" && (watchManager?.isOpen() === true || (!snapshotHasWatch && !watchPending)));
   elements.loadMore.hidden = state.snapshot?.has_more !== true || loadMoreSuppressed;
   elements.loadMore.disabled = state.loading || !state.connected;
   if (state.generatedAt === null) {
@@ -2664,6 +2672,10 @@ async function refreshInbox(append = false): Promise<void> {
   state.loading = false;
   if (!append) state.pulse = pulseResult;
 
+  // On a cold start the worker learns the features in the handshake that the
+  // snapshot waited for, so the read beside it came too early.
+  if (snapshotResult.ok && state.daemonFeatures.length === 0) await loadDaemonFeatures();
+
   if (snapshotResult.ok) {
     const snapshot = {
       ...snapshotResult.value,
@@ -2696,6 +2708,7 @@ async function refreshInbox(append = false): Promise<void> {
   }
   if (!append) await refreshActivity();
   render();
+  if (!append) void watchManager?.refresh();
   autoLoadWatchHits();
 }
 
@@ -3865,6 +3878,8 @@ function isTypingTarget(target: EventTarget | null): boolean {
 function handleKeyboard(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
   if (state.confirmation !== null || isTypingTarget(event.target)) return;
+  // The hits are hidden behind Manage watches; a shortcut must not act on them.
+  if (state.activeTab === "watch" && watchManager?.isOpen() === true) return;
   const items = itemsForTab(state.activeTab);
   const current = state.selectedID === null ? -1 : items.findIndex((item) => item.id === state.selectedID);
   switch (event.key) {
@@ -4112,6 +4127,29 @@ function bootstrap(): void {
   document.addEventListener("visibilitychange", flushDismissalsWhenHidden);
   boundDocument = document;
   wireWorkEntry(document);
+  const watchToolbar = document.getElementById("watch-toolbar");
+  const watchSummary = document.getElementById("watch-summary");
+  const watchToggle = document.getElementById("watch-manage-toggle");
+  const watchManageView = document.getElementById("watch-manage");
+  if (
+    watchToolbar instanceof HTMLElement &&
+    watchSummary instanceof HTMLElement &&
+    watchToggle instanceof HTMLButtonElement &&
+    watchManageView instanceof HTMLElement
+  ) {
+    watchManager = createWatchManager({
+      toolbar: watchToolbar,
+      summary: watchSummary,
+      toggle: watchToggle,
+      view: watchManageView,
+      send: runtimeMessage,
+      announce,
+      changed: render,
+      hitsChanged: requestRefresh,
+      show: () => selectTab("watch", false),
+    });
+    watchCitationFollow((doi) => watchManager?.followCitations(doi));
+  }
   void loadSuccessAckMode();
   sendInboxPresence(true);
   render();
