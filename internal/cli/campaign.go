@@ -560,9 +560,9 @@ func campaignReport(ctx context.Context, opt *options, cfg config.Config, manife
 		}
 		for i, item := range stored.Works {
 			outcome := campaignOutcome{Outcome: item.Status, JobID: item.JobID, Reason: item.Error}
-			if item.JobID == "" && chunk.State == "inflight" && item.Status == "submitted" {
+			if item.JobID == "" && chunk.State == "inflight" && (item.Status == "submitted" || item.Status == "existing_item_attached") {
 				// The batch manifest is an intent record: every work is pre-marked
-				// submitted before any RPC. A job-less row in an inflight chunk
+				// submitted, or existing_item_attached, before any submit RPC. A job-less row in an inflight chunk
 				// is an unsubmitted row, matching batch report's failed/missing_job.
 				outcome.Outcome = "failed"
 				outcome.Reason = "missing_job"

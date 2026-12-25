@@ -464,3 +464,55 @@ func TestCampaignRunAcknowledgesFilingIntentConflict(t *testing.T) {
 		t.Fatalf("report summary = %v; want exactly one submission_failed", report.Summary)
 	}
 }
+
+// A run killed after its first job leaves later rows job-less but already
+// classified. Attaching to an existing item is an intent, not an outcome.
+func TestCampaignReportInflightExistingItemWithoutJobShowsMissingJob(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.Zotio.Executable = "zotio"
+	export := filepath.Join(t.TempDir(), "refs.txt")
+	if err := os.WriteFile(export, []byte("10.1000/alpha\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runFlow(t, cfg, &flowDaemon{}, "campaign", "import", export)
+	if err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	var imported struct {
+		Manifest campaignManifest `json:"manifest"`
+	}
+	if err := json.Unmarshal([]byte(out), &imported); err != nil {
+		t.Fatal(err)
+	}
+	id := imported.Manifest.ID
+	if _, err := runFlowLookup(t, cfg, &flowDaemonFailingLookup{}, "campaign", "run", id); err == nil {
+		t.Fatal("run succeeded, want the injected lookup failure")
+	}
+	stored, err := batch.Load(cfg.DataDir, imported.Manifest.Chunks[0].BatchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored.Works[0].Status = "existing_item_attached"
+	if err := batch.Write(cfg.DataDir, stored); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runFlow(t, cfg, &flowDaemon{}, "campaign", "report", id)
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	var report struct {
+		Records []campaignReportRow `json:"records"`
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Records) != 1 || report.Records[0] != (campaignReportRow{Outcome: "failed", Reason: "missing_job"}) {
+		t.Fatalf("records = %+v, want one failed/missing_job", report.Records)
+	}
+}
+
+type campaignReportRow struct {
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason"`
+}
