@@ -551,6 +551,12 @@ func (s *Service) Process(ctx context.Context, row *job.Row) (err error) {
 	default:
 		return nil // terminal and parked human states are not runnable
 	}
+	// Recovery may have rewound a job whose review was just accepted. The
+	// reviewed file is still the answer, so promote it before the cleanup below
+	// would delete it.
+	if reused, err := s.resumeAcceptedReview(ctx, row); err != nil || reused {
+		return err
+	}
 	// Runnable jobs cannot retain a user-review file unless an accepted identity
 	// review still binds a verified quarantined PDF for promotion. All other
 	// contents belong to a crashed attempt rewound before fresh resolver URLs.
@@ -695,6 +701,33 @@ func (s *Service) reuseAcceptedReview(ctx context.Context, row *job.Row) (bool, 
 		return false, err
 	}
 	return accepted || parked, nil
+}
+
+// resumeAcceptedReview promotes the file of an accepted review for a job that
+// crash or restart recovery rewound to resolving. It leaves the job alone
+// unless the reviewed bytes are still in quarantine, unchanged. When they are
+// not promoted after all, the job is back in resolving for a normal pass.
+func (s *Service) resumeAcceptedReview(ctx context.Context, row *job.Row) (bool, error) {
+	binding, err := s.Jobs.AcceptedReviewBinding(ctx, row.ID)
+	if err != nil || binding == nil {
+		return false, err
+	}
+	if _, ok := reviewedFetchResult(binding); !ok {
+		return false, nil
+	}
+	if err := s.Jobs.Transition(ctx, row.ID, job.StateResolving, job.StateFetching,
+		map[string]any{"reason": "review_accepted_resume"}); err != nil {
+		return false, err
+	}
+	reused, err := s.reuseAcceptedReview(ctx, row)
+	if err != nil || reused {
+		return reused, err
+	}
+	if err := s.Jobs.Transition(ctx, row.ID, job.StateFetching, job.StateResolving,
+		map[string]any{"reason": "missing_live_candidate_after_recovery"}); err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 // reviewedFetchResult verifies the review binding without loading a PDF into
@@ -4776,7 +4809,11 @@ func (s *Service) validateCandidateWithConclusiveReview(
 	if validateErr != nil {
 		if ctx.Err() != nil {
 			s.settleCancelledAttempt(ctx, attempt, "cancelled", "context_cancelled")
-			_ = os.Remove(result.TempPath)
+			// A reviewed file outlives a shutdown: the accept still names it
+			// and the next pass promotes it. Any other bytes are fetched again.
+			if !reviewNamesBytes {
+				_ = os.Remove(result.TempPath)
+			}
 			return false, false, ctx.Err()
 		}
 		// A partial report is the most useful thing anyone will ever have about

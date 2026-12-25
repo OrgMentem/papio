@@ -2256,6 +2256,105 @@ func TestAcceptedUnsafeReviewDoesNotAnswerAnIdentityDoubt(t *testing.T) {
 	}
 }
 
+// The accept is what makes the reviewed file the answer, so a daemon restart
+// must not delete that file and fetch another, whether it comes before a worker
+// reaches the job, while the file is validated, or as a crash whose lease
+// outlives the restart.
+func TestAcceptedIdentityReviewSurvivesDaemonRestart(t *testing.T) {
+	for _, interruption := range []string{"queued", "shutdown", "crash"} {
+		t.Run(interruption, func(t *testing.T) {
+			ctx := context.Background()
+			svc, jobs := newTestService(t)
+			adapter := &fakeResolver{name: "fixture", cands: []resolver.Candidate{{
+				Source: "fixture", URL: "https://example.test/review-restart.pdf", Version: resolver.VersionPublished,
+				AccessBasis: resolver.AccessOpen, ReuseLicense: "unknown", Direct: true, IdentityConfidence: 1,
+			}}}
+			svc.Resolvers = []ResolverEntry{{Adapter: adapter, Policy: config.Source{Enabled: true}}}
+			fetches := 0
+			svc.Fetch = fakeDownload(&fetches)
+			svc.Validate = func(context.Context, string, string, work.Work) (pdf.ValidationReport, error) {
+				return pdf.ValidationReport{
+					Payload: pdf.PayloadReport{OK: true}, Structural: pdf.StructuralReport{Valid: true, Pages: 2},
+					Text: pdf.TextReport{Chars: 2000}, Identity: pdf.IdentityDecision{Result: pdf.IdentityReview},
+				}, nil
+			}
+			id, err := svc.Submit(ctx, doiRequest("wr_review_restart_"+interruption))
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, err := jobs.ClaimNext(ctx, "first-worker", time.Minute)
+			if err != nil || row == nil {
+				t.Fatalf("first claim = %+v, %v", row, err)
+			}
+			if err := svc.Process(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+			actions, err := jobs.ListHumanActions(ctx, true)
+			if err != nil || len(actions) != 1 {
+				t.Fatalf("review action = %+v, %v", actions, err)
+			}
+			reviewed := actions[0].QuarantineSHA256
+			if resolution, err := jobs.ResolveReviewCAS(ctx, job.ResolveReviewInput{
+				ActionID: actions[0].ID, Verdict: "accept", ExpectedRevision: actions[0].Revision, ExpectedSHA256: reviewed,
+			}); err != nil || resolution.Outcome != job.ReviewApplied {
+				t.Fatalf("accept review = %+v, %v", resolution, err)
+			}
+			switch interruption {
+			case "shutdown":
+				running, stop := context.WithCancel(ctx)
+				validate := svc.Validate
+				svc.Validate = func(ctx context.Context, _, _ string, _ work.Work) (pdf.ValidationReport, error) {
+					stop()
+					return pdf.ValidationReport{}, ctx.Err()
+				}
+				row, err = jobs.ClaimNext(ctx, "stopping-worker", time.Minute)
+				if err != nil || row == nil {
+					t.Fatalf("claim before shutdown = %+v, %v", row, err)
+				}
+				if err := svc.Process(running, row); !errors.Is(err, context.Canceled) {
+					t.Fatalf("interrupted pass = %v, want context canceled", err)
+				}
+				if err := jobs.Release(ctx, id, "stopping-worker"); err != nil {
+					t.Fatal(err)
+				}
+				svc.Validate = validate
+			case "crash":
+				if err := jobs.Transition(ctx, id, job.StateFetching, job.StateValidating, nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := jobs.S.DB().ExecContext(ctx,
+					`UPDATE jobs SET lease_owner = 'dead-worker', lease_expires_at = '2999-01-01T00:00:00Z' WHERE id = ?`, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// What Scheduler.Run does at startup before any worker claims a job.
+			if err := svc.RecoverPreparedPublications(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := jobs.RecoverStale(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if interruption == "crash" {
+				if _, err := jobs.S.DB().ExecContext(ctx,
+					`UPDATE jobs SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?`, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			row, err = jobs.ClaimNext(ctx, "second-worker", time.Minute)
+			if err != nil || row == nil || row.ID != id {
+				t.Fatalf("resumed claim = %+v, %v", row, err)
+			}
+			if err := svc.Process(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+			ready, err := jobs.Get(ctx, id)
+			if err != nil || ready.State != job.StateReady || ready.ArtifactSHA256 != reviewed || fetches != 1 {
+				t.Fatalf("after restart: job=%+v fetches=%d err=%v; want ready with the reviewed bytes and no refetch", ready, fetches, err)
+			}
+		})
+	}
+}
+
 // Live 2026-09-23: job_c988… parked verify_identity because its PDF was
 // JSTOR's copy of the requested SAGE article, whose front matter prints
 // JSTOR's own 10.2307 DOI. The operator accepted those exact bytes, and the
