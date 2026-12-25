@@ -88,17 +88,10 @@ func (s *Store) FailureSummaries(ctx context.Context, limit int, byProvider bool
 		if err != nil {
 			return nil, false, fmt.Errorf("parsing job %s updated_at: %w", jobID, err)
 		}
-		reason, err := decisiveFailureReason(eventKind, detailJSON)
+		provider, reason, err := FailureLabels(terminalReason, source, candidateURL, eventKind, detailJSON)
 		if err != nil {
 			return nil, false, fmt.Errorf("decoding decisive event for job %s: %w", jobID, err)
 		}
-		if reason == "" {
-			reason = strings.TrimSpace(terminalReason)
-		}
-		if reason == "" {
-			reason = "unknown"
-		}
-		provider := failureProviderHost(candidateURL, source)
 
 		key := reason
 		if byProvider {
@@ -154,6 +147,21 @@ func (s *Store) FailureSummaries(ctx context.Context, limit int, byProvider bool
 		out = out[:effective]
 	}
 	return out, truncated, nil
+}
+
+// FailureLabels names one job's provider and reason exactly as FailureSummaries
+// groups it, so a caller that acts on a group selects the jobs it counted.
+func FailureLabels(terminalReason, source, candidateURL, eventKind, detailJSON string) (provider, reason string, err error) {
+	if reason, err = decisiveFailureReason(eventKind, detailJSON); err != nil {
+		return "", "", err
+	}
+	if reason == "" {
+		reason = strings.TrimSpace(terminalReason)
+	}
+	if reason == "" {
+		reason = "unknown"
+	}
+	return failureProviderHost(candidateURL, source), reason, nil
 }
 
 func decisiveFailureReason(kind, detailJSON string) (string, error) {

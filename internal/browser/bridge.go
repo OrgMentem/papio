@@ -5768,6 +5768,7 @@ func (b *Bridge) triageDecide(ctx context.Context, request *protocol.TriageDecid
 	}
 	result, err := b.triage.Decide(ctx, triage.DecisionInput{
 		ItemID: request.ItemID, Operation: triage.DecisionOperation(request.Op), Scope: scope,
+		ExpectedRevision: request.ExpectedRevision,
 	}, b.watchRunner)
 	if err != nil {
 		return b.triageDecisionResult(request.RequestID, "error", err.Error())

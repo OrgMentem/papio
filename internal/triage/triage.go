@@ -112,6 +112,8 @@ type DecisionOperation string
 const (
 	DecisionAcquire DecisionOperation = "acquire"
 	DecisionDismiss DecisionOperation = "dismiss"
+	// DecisionRetry applies only to a human action that offers "retry".
+	DecisionRetry DecisionOperation = "retry"
 )
 
 // WatchScope selects the watch digests a dismissal may consume. Transport
@@ -126,6 +128,9 @@ type DecisionInput struct {
 	ItemID    string
 	Operation DecisionOperation
 	Scope     WatchScope
+	// ExpectedRevision is the human-action revision the caller rendered. Only
+	// DecisionRetry carries one.
+	ExpectedRevision int64
 }
 
 // DecisionOutcome reports the durable result of one triage mutation.
@@ -165,6 +170,7 @@ type HumanAction struct {
 	RequiresAuth    *bool  `json:"requires_auth,omitempty"`
 	BlockedBy       string `json:"blocked_by,omitempty"`
 	DiagnosisReason string `json:"-"`
+	CreatedAt       string `json:"-"`
 	DeliveryState   string `json:"-"`
 }
 
@@ -406,6 +412,8 @@ type Service struct {
 	Store   *store.Store
 	Watches *watch.Store
 	Jobs    *job.Store
+	// Retrier backs the retry operation. Nil offers it on no item.
+	Retrier ActionRetrier
 
 	mu      sync.RWMutex
 	sources []ItemSource
@@ -440,8 +448,10 @@ func (s *Service) Decide(ctx context.Context, input DecisionInput, runner *watch
 	}
 	switch input.Operation {
 	case DecisionAcquire, DecisionDismiss:
+	case DecisionRetry:
+		return s.retryAction(ctx, input)
 	default:
-		return DecisionResult{Outcome: DecisionInvalid, Detail: "operation must be acquire or dismiss"}, nil
+		return DecisionResult{Outcome: DecisionInvalid, Detail: "operation must be acquire, dismiss, or retry"}, nil
 	}
 	if strings.HasPrefix(input.ItemID, RetractionIDPrefix) {
 		if input.Operation != DecisionDismiss {
@@ -685,6 +695,7 @@ func (s *Service) Snapshot(ctx context.Context, request SnapshotRequest) (Snapsh
 	if items == nil {
 		items = []Item{}
 	}
+	s.offerRetry(ctx, items)
 	snapshot := Snapshot{
 		Schema: SchemaVersion, GeneratedAt: generatedAt, Counts: counts, Items: items,
 		HasMore: end < len(all), UnsupportedItemsCount: unsupported,
@@ -1676,7 +1687,7 @@ func humanActionItems(ctx context.Context, tx *sql.Tx) ([]Item, error) {
 		SELECT a.id, a.job_id, a.kind, j.state, COALESCE(a.detail, ''),
 			a.revision, a.quarantine_sha256, a.requires_auth, a.blocked_by, j.work_request_id,
 			COALESCE(w.title, ''), COALESCE(w.authors_json, '[]'), COALESCE(w.year, 0),
-			COALESCE(a.diagnosis, '')
+			COALESCE(a.diagnosis, ''), a.created_at
 		FROM human_actions a
 		JOIN jobs j ON j.id = a.job_id
 		JOIN work_requests w ON w.id = j.work_request_id
@@ -1701,7 +1712,7 @@ func humanActionItems(ctx context.Context, tx *sql.Tx) ([]Item, error) {
 	for rows.Next() {
 		var r row
 		if err := rows.Scan(&r.action.ActionID, &r.action.JobID, &r.action.ActionKind, &r.action.JobState, &r.detail,
-			&r.action.Revision, &r.action.SHA256, &r.requiresAuth, &r.blockedBy, &r.workRequestID, &r.title, &r.authorsJSON, &r.year, &r.diagnosisReason); err != nil {
+			&r.action.Revision, &r.action.SHA256, &r.requiresAuth, &r.blockedBy, &r.workRequestID, &r.title, &r.authorsJSON, &r.year, &r.diagnosisReason, &r.action.CreatedAt); err != nil {
 			return nil, err
 		}
 		r.action.DiagnosisReason = r.diagnosisReason

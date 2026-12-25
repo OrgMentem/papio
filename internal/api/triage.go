@@ -71,15 +71,19 @@ func triageStats(ctx context.Context, raw json.RawMessage, system *bootstrap.Sys
 
 func triageDecide(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
 	var params struct {
-		ItemID     string          `json:"item_id"`
-		Op         string          `json:"op"`
-		WatchScope json.RawMessage `json:"watch_scope,omitempty"`
+		ItemID           string          `json:"item_id"`
+		Op               string          `json:"op"`
+		WatchScope       json.RawMessage `json:"watch_scope,omitempty"`
+		ExpectedRevision int64           `json:"expected_revision,omitempty"`
 	}
-	if err := ipc.DecodeParams(raw, &params); err != nil || params.ItemID == "" || (params.Op != "acquire" && params.Op != "dismiss") {
+	if err := ipc.DecodeParams(raw, &params); err != nil || params.ItemID == "" || (params.Op != "acquire" && params.Op != "dismiss" && params.Op != "retry") {
 		if err == nil {
-			err = errors.New("item_id and operation (acquire or dismiss) are required")
+			err = errors.New("item_id and operation (acquire, dismiss, or retry) are required")
 		}
 		return badParams(err)
+	}
+	if (params.Op == "retry") != (params.ExpectedRevision > 0) {
+		return badParams(errors.New("a positive expected_revision is required for retry and refused for every other operation"))
 	}
 	if system == nil || system.Triage == nil || system.WatchRunner == nil {
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "triage inbox is not configured"}
@@ -97,6 +101,7 @@ func triageDecide(ctx context.Context, raw json.RawMessage, system *bootstrap.Sy
 	}
 	result, err := system.Triage.Decide(ctx, triage.DecisionInput{
 		ItemID: params.ItemID, Operation: triage.DecisionOperation(params.Op), Scope: scope,
+		ExpectedRevision: params.ExpectedRevision,
 	}, system.WatchRunner)
 	if err != nil {
 		var watchErr *triage.WatchMutationError

@@ -2340,12 +2340,14 @@ type TriageCountsResponsePayload struct {
 	Counts    TriageCounts `json:"counts"`
 }
 
-// TriageDecidePayload consumes one current watch-hit item.
+// TriageDecidePayload decides one current inbox item. ExpectedRevision is the
+// human-action revision the inbox rendered; only retry carries it.
 type TriageDecidePayload struct {
-	RequestID  string          `json:"request_id"`
-	ItemID     string          `json:"item_id"`
-	Op         string          `json:"op"`
-	WatchScope json.RawMessage `json:"watch_scope,omitempty"`
+	RequestID        string          `json:"request_id"`
+	ItemID           string          `json:"item_id"`
+	Op               string          `json:"op"`
+	WatchScope       json.RawMessage `json:"watch_scope,omitempty"`
+	ExpectedRevision int64           `json:"expected_revision,omitempty"`
 }
 
 // TriageDecideResultPayload reports a non-replayable mutation result.
@@ -7452,10 +7454,17 @@ func (p *TriageDecidePayload) validate() error {
 	if err := validateTriageText("triage_decide.item_id", p.ItemID, 1024); err != nil {
 		return err
 	}
-	if err := enumRequired("triage_decide.op", p.Op, "acquire", "dismiss"); err != nil {
+	if err := enumRequired("triage_decide.op", p.Op, "acquire", "dismiss", "retry"); err != nil {
 		return err
 	}
-	if p.Op == "acquire" && len(p.WatchScope) != 0 {
+	if p.Op == "retry" {
+		if p.ExpectedRevision <= 0 || p.ExpectedRevision > MaxBrowserInteger {
+			return fmt.Errorf("triage_decide.expected_revision must be a positive browser integer for retry")
+		}
+	} else if p.ExpectedRevision != 0 {
+		return fmt.Errorf("triage_decide.expected_revision is only valid for retry")
+	}
+	if p.Op != "dismiss" && len(p.WatchScope) != 0 {
 		return fmt.Errorf("triage_decide.watch_scope is only valid for dismiss")
 	}
 	if p.Op == "dismiss" {

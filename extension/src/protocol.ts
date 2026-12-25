@@ -991,8 +991,10 @@ export interface TriageCountsResponsePayload {
 export interface TriageDecidePayload {
   request_id: string;
   item_id: string;
-  op: "acquire" | "dismiss";
+  op: "acquire" | "dismiss" | "retry";
   watch_scope?: "all" | number[];
+  /** The human-action revision the inbox rendered. Only retry carries it. */
+  expected_revision?: number;
 }
 
 export interface TriageDecideResultPayload {
@@ -5238,14 +5240,19 @@ function validatePayload(
         item_id: "required",
         op: "required",
         watch_scope: "optional",
+        expected_revision: "optional",
       });
       correlationID(p, "request_id", "triage_decide");
       if (triageText(p, "item_id", "triage_decide", 1024) === "")
         fail("triage_decide.item_id is required");
       const op = triageText(p, "op", "triage_decide", 20);
-      if (op !== "acquire" && op !== "dismiss")
-        fail("triage_decide.op must be acquire or dismiss");
-      if (op === "acquire" && "watch_scope" in p)
+      if (op !== "acquire" && op !== "dismiss" && op !== "retry")
+        fail("triage_decide.op must be acquire, dismiss, or retry");
+      if (op === "retry")
+        int(p, "expected_revision", "triage_decide", 1);
+      else if ("expected_revision" in p)
+        fail("triage_decide.expected_revision is only valid for retry");
+      if (op !== "dismiss" && "watch_scope" in p)
         fail("triage_decide.watch_scope is only valid for dismiss");
       if (op === "dismiss") {
         if (!("watch_scope" in p))

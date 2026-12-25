@@ -579,7 +579,9 @@ func newJobsCommand(opt *options) *cobra.Command {
 			"cancelled job cannot be retried; acquire the work again to restart it. After\n" +
 			"the cancel, papio reads the job back. It exits nonzero if the job was already in\n" +
 			"another terminal state, so nothing was cancelled. An already-cancelled job is a\n" +
-			"successful no-op: papio exits zero.",
+			"successful no-op: papio exits zero.\n\n" +
+			"With filter flags instead of a job id, cancel every matching nonterminal job.\n" +
+			"That form needs --confirm; list the jobs first with --dry-run.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var result map[string]any
@@ -615,7 +617,15 @@ func newJobsCommand(opt *options) *cobra.Command {
 	retry := &cobra.Command{
 		Use:   "retry <job-id>",
 		Short: "Explicitly retry a failed, unavailable, or retry-wait job",
-		Args:  cobra.ExactArgs(1),
+		Long: "Return a failed, unavailable, or retry-wait job to resolving at once. The recheck\n" +
+			"wait for unavailable Zotero items does not delay it.\n\n" +
+			"With filter flags instead of a job id, retry every matching job. Take the\n" +
+			"values from `papio jobs failures`, and check the list with --dry-run:\n\n" +
+			"  papio jobs retry --reason no_entitlement --provider example.com --since 7d --dry-run\n\n" +
+			"The filter form acts on failed and unavailable jobs. A retry-wait job already\n" +
+			"has a scheduled attempt; name --state retry_wait to start those now. It skips a\n" +
+			"job whose document-delivery request may still be open at the library.",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var result map[string]any
 			if err := opt.call(cmd.Context(), "jobs.retry", map[string]string{"job_id": args[0]}, &result); err != nil {
@@ -650,7 +660,11 @@ func newJobsCommand(opt *options) *cobra.Command {
 			"consent the job parks on terms again.\n\n" +
 			"Use the revision column of `papio actions list`. For a job\n" +
 			"whose action is already resolved and has no open action, use --revision 0.\n" +
-			"This runs once per observed browser outcome. It does not open a tab.",
+			"This runs once per observed browser outcome. It does not open a tab.\n\n" +
+			"With filter flags instead of a job id, redrive every matching awaiting_human\n" +
+			"job and every unavailable job that ended browser_rejected. papio reads each\n" +
+			"job's current revision and prints the reason for each job it skips. A\n" +
+			"needs_review job is redriven only by its id.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !cmd.Flags().Changed("revision") || redriveRevision < 0 {
@@ -676,6 +690,9 @@ func newJobsCommand(opt *options) *cobra.Command {
 		},
 	}
 	redrive.Flags().Int64Var(&redriveRevision, "revision", 0, "revision of the open manual download, open-access handoff, or terms action; 0 if no action is open")
+	addBulkFilter(opt, cancel, api.BulkCancel)
+	addBulkFilter(opt, retry, api.BulkRetry)
+	addBulkFilter(opt, redrive, api.BulkRedrive)
 	var filingFilter string
 	var filingLimit int
 	unfiled := &cobra.Command{

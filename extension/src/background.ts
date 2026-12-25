@@ -13763,8 +13763,9 @@ export class Bridge {
 
   async requestTriageDecision(request: {
     item_id: string;
-    op: "acquire" | "dismiss";
+    op: "acquire" | "dismiss" | "retry";
     watch_scope?: "all" | number[];
+    expected_revision?: number;
   }): Promise<BrokerReply<{ outcome: string; detail?: string }>> {
     const result = await this.requestCorrelated("triage_decide", request);
     if (result.kind !== "response" || result.payload === undefined)
@@ -26706,12 +26707,13 @@ function isSurfacePresenceRuntimeRequest(
 
 function isDecisionRuntimeRequest(value: unknown): value is {
   item_id: string;
-  op: "acquire" | "dismiss";
+  op: "acquire" | "dismiss" | "retry";
   watch_scope?: "all" | number[];
+  expected_revision?: number;
 } {
   if (
     !isObjectRecord(value) ||
-    !hasOnlyKeys(value, ["item_id", "op", "watch_scope"])
+    !hasOnlyKeys(value, ["item_id", "op", "watch_scope", "expected_revision"])
   )
     return false;
   const itemID = value["item_id"];
@@ -26719,7 +26721,13 @@ function isDecisionRuntimeRequest(value: unknown): value is {
   const watchScope = value["watch_scope"];
   if (typeof itemID !== "string" || itemID.length === 0 || itemID.length > 1024)
     return false;
+  if (op === "retry")
+    return (
+      watchScope === undefined &&
+      isPositiveSafeInteger(value["expected_revision"])
+    );
   if (op !== "acquire" && op !== "dismiss") return false;
+  if (value["expected_revision"] !== undefined) return false;
   if (op === "acquire") return watchScope === undefined;
   if (watchScope === "all") return true;
   if (

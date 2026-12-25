@@ -43,6 +43,7 @@ import (
 	"papio/internal/preview"
 	"papio/internal/publicationwatch"
 	"papio/internal/pulse"
+	"papio/internal/recovery"
 	"papio/internal/resolver"
 	"papio/internal/resolvers/arxiv"
 	coreresolver "papio/internal/resolvers/core"
@@ -702,6 +703,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		Triage:             triageService,
 		PDFCapability:      capability, WorkerBinary: executable,
 	}
+	triageService.Retrier = &recovery.Service{Jobs: jobs, Captures: captureStore, Config: &system.Config}
 	failed = false
 	return system, nil
 }

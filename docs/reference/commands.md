@@ -1144,15 +1144,19 @@ papio inbox counts
 
 ### `papio inbox decide`
 
-Acquire or dismiss one triage inbox item
+Acquire, dismiss, or retry one triage inbox item
 
-Acquire or dismiss one triage inbox item. <item-id> is the first column
+Acquire, dismiss, or retry one triage inbox item. <item-id> is the first column
 of `papio inbox` (also `id` in `papio inbox --json`).
 
 Dismissing a captured PDF grab (an item id starting with "pdf_grab:")
 permanently deletes the captured file and its grab record; `papio grabs
 suggest` and `papio grabs identify` cannot recover it afterwards. That
 dismissal is refused unless --delete-grab confirms it.
+
+Retry applies to a human action whose `ops` in `papio inbox --json` include
+"retry", and needs that item's --revision. It retries a stopped job, or
+redrives a job whose action has waited past actions.stale_after_seconds.
 
 A decision that did not apply (conflict or invalid) exits nonzero after
 printing its outcome.
@@ -1164,7 +1168,8 @@ papio inbox decide <item-id> [flags]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--delete-grab` | `bool` | `false` | confirm that dismissing a captured PDF grab permanently deletes its file |
-| `--op` | `string` |  | acquire or dismiss |
+| `--op` | `string` |  | acquire, dismiss, or retry |
+| `--revision` | `int64` | `0` | for retry: revision of the human action, from papio inbox --json |
 | `--watch-scope` | `string` | `all` | for dismiss: all, or a comma-separated list of watch IDs |
 
 ## `papio init`
@@ -1242,9 +1247,23 @@ the cancel, papio reads the job back. It exits nonzero if the job was already in
 another terminal state, so nothing was cancelled. An already-cancelled job is a
 successful no-op: papio exits zero.
 
+With filter flags instead of a job id, cancel every matching nonterminal job.
+That form needs --confirm; list the jobs first with --dry-run.
+
 ```
-papio jobs cancel <job-id>
+papio jobs cancel [<job-id>] [flags]
 ```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--confirm` | `bool` | `false` | confirm cancelling every job a filter matches |
+| `--consumer` | `string` |  | act on jobs submitted under this consumer name |
+| `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
+| `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
+| `--provider` | `string` |  | act on jobs from this provider host (and its subdomains) or source |
+| `--reason` | `string` |  | act on jobs with this reason, as printed by `papio jobs failures` |
+| `--since` | `string` |  | act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time |
+| `--state` | `string` |  | act on jobs in this state |
 
 ### `papio jobs diagnose`
 
@@ -1407,13 +1426,25 @@ Use the revision column of `papio actions list`. For a job
 whose action is already resolved and has no open action, use --revision 0.
 This runs once per observed browser outcome. It does not open a tab.
 
+With filter flags instead of a job id, redrive every matching awaiting_human
+job and every unavailable job that ended browser_rejected. papio reads each
+job's current revision and prints the reason for each job it skips. A
+needs_review job is redriven only by its id.
+
 ```
-papio jobs redrive <job-id> [flags]
+papio jobs redrive [<job-id>] [flags]
 ```
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--consumer` | `string` |  | act on jobs submitted under this consumer name |
+| `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
+| `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
+| `--provider` | `string` |  | act on jobs from this provider host (and its subdomains) or source |
+| `--reason` | `string` |  | act on jobs with this reason, as printed by `papio jobs failures` |
 | `--revision` | `int64` | `0` | revision of the open manual download, open-access handoff, or terms action; 0 if no action is open |
+| `--since` | `string` |  | act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time |
+| `--state` | `string` |  | act on jobs in this state |
 
 ### `papio jobs refile`
 
@@ -1455,9 +1486,31 @@ papio jobs restore <job-id>
 
 Explicitly retry a failed, unavailable, or retry-wait job
 
+Return a failed, unavailable, or retry-wait job to resolving at once. The recheck
+wait for unavailable Zotero items does not delay it.
+
+With filter flags instead of a job id, retry every matching job. Take the
+values from `papio jobs failures`, and check the list with --dry-run:
+
+  papio jobs retry --reason no_entitlement --provider example.com --since 7d --dry-run
+
+The filter form acts on failed and unavailable jobs. A retry-wait job already
+has a scheduled attempt; name --state retry_wait to start those now. It skips a
+job whose document-delivery request may still be open at the library.
+
 ```
-papio jobs retry <job-id>
+papio jobs retry [<job-id>] [flags]
 ```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--consumer` | `string` |  | act on jobs submitted under this consumer name |
+| `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
+| `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
+| `--provider` | `string` |  | act on jobs from this provider host (and its subdomains) or source |
+| `--reason` | `string` |  | act on jobs with this reason, as printed by `papio jobs failures` |
+| `--since` | `string` |  | act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time |
+| `--state` | `string` |  | act on jobs in this state |
 
 ### `papio jobs show`
 

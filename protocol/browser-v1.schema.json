@@ -4365,7 +4365,12 @@
                 "maxLength": 1024,
                 "pattern": "^[^\u0000]+$"
               },
-              "op": { "enum": ["acquire", "dismiss"] },
+              "op": { "enum": ["acquire", "dismiss", "retry"] },
+              "expected_revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
               "watch_scope": {
                 "oneOf": [
                   { "const": "all" },
@@ -4393,10 +4398,18 @@
               },
               {
                 "if": {
-                  "properties": { "op": { "const": "acquire" } },
+                  "properties": { "op": { "enum": ["acquire", "retry"] } },
                   "required": ["op"]
                 },
                 "then": { "not": { "required": ["watch_scope"] } }
+              },
+              {
+                "if": {
+                  "properties": { "op": { "const": "retry" } },
+                  "required": ["op"]
+                },
+                "then": { "required": ["expected_revision"] },
+                "else": { "not": { "required": ["expected_revision"] } }
               }
             ]
           }

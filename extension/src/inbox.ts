@@ -544,6 +544,7 @@ function isMutation(operation: TriageOperation): boolean {
     operation === "dismiss" ||
     operation === "accept" ||
     operation === "reject" ||
+    operation === "retry" ||
     operation === "confirm_request_exists" ||
     operation === "confirm_request_absent"
   );
@@ -1157,10 +1158,14 @@ function operationOpenLabel(item: TriageSnapshotItem): string {
   return "Open";
 }
 
+function retryable(item: TriageSnapshotItem): boolean {
+  return item.kind === "human_action" && typeof item.revision === "number";
+}
+
 function operationButton(item: TriageSnapshotItem, operation: TriageOperation): HTMLButtonElement | null {
-  // Retry is reserved for a newer inbox contract. Do not expose a dead,
-  // permanently disabled placeholder when the daemon includes it.
-  if (operation === "retry") return null;
+  // The daemon retries human actions only, and fences each on its revision.
+  // A row without one gets no button rather than one that must fail.
+  if (operation === "retry" && !retryable(item)) return null;
   if (operation === "accept" && item.action_kind === "unsafe_pdf") return null;
   const label = operation === "open"
     ? operationOpenLabel(item)
@@ -2059,7 +2064,7 @@ function renderItem(item: TriageSnapshotItem, family: FamilyRender | null = null
   for (const operation of item.ops) {
     // A working row may expose only non-decision context (open/history).
     // Never present a mutation as if the researcher owns the next turn.
-    if ((working && isMutation(operation)) || (waiting && operation === "open")) continue;
+    if ((working && isMutation(operation)) || (waiting && (operation === "open" || operation === "retry"))) continue;
     const button = operationButton(item, operation);
     if (button !== null) controls.append(button);
   }
@@ -2791,6 +2796,32 @@ async function acquire(item: TriageSnapshotItem): Promise<void> {
   }
 }
 
+// requestRetry puts the paper behind a human action back to work. The daemon
+// chooses the verb: it retries a stopped job and redrives a stale parked one.
+async function requestRetry(item: TriageSnapshotItem): Promise<void> {
+  if (!retryable(item) || !beginMutation(item)) return;
+  try {
+    const response = await runtimeMessage("papio.triage.decide", {
+      item_id: item.id,
+      op: "retry",
+      expected_revision: item.revision,
+    });
+    const result = resultForMutation(response);
+    if (result.ok && result.outcome === "conflict" && result.detail !== undefined) {
+      // The daemon refused for a stated reason, such as another browser effect
+      // in progress. "changed elsewhere" would hide it.
+      state.pending.delete(item.id);
+      operationMessage(item.id, boundedProse(result.detail, 240), "info");
+      render();
+      await refreshInbox();
+      return;
+    }
+    await finishMutation(item, response);
+  } catch (error) {
+    failMutationOffline(item, error);
+  }
+}
+
 // requestDeliveryReconcile drives Decision 4's confirm_request_exists/absent
 // mutations. open_request_history is deliberately not here — it never
 // mutates anything and is handled by expanding the item's own disclosure
@@ -3500,8 +3531,7 @@ function activateOperation(item: TriageSnapshotItem, operation: TriageOperation)
       return;
     }
     case "retry":
-      operationMessage(item.id, "Retry is not available from this inbox version.", "error");
-      render();
+      void requestRetry(item);
       return;
     case "open_request_history": {
       const row = rowForItem(item.id);

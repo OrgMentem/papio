@@ -502,6 +502,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"jobs.cancel": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return cancelJob(ctx, raw, system)
 		},
+		"jobs.bulk_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return bulkJobs(ctx, raw, system)
+		},
 		"jobs.retry": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return retryJob(ctx, raw, system)
 		},
@@ -1714,28 +1717,8 @@ func retryJob(ctx context.Context, raw json.RawMessage, system *bootstrap.System
 		}
 		return badParams(err)
 	}
-	// Release the capture lease BEFORE the job becomes active again: once
-	// Retry commits, a new attempt can pin its own captures under the same
-	// job, and a late release would drop them. A refused retry commits
-	// nothing, so the same retryability rule Retry enforces gates the
-	// release: a job Retry would refuse keeps its lease even when it has no
-	// stale lease to drop (for example a job parked awaiting_human with a
-	// pinned capture after this read). A release failure here leaves nothing
-	// committed and the retry can simply be repeated.
-	if system.Captures != nil {
-		row, err := system.Jobs.Get(ctx, params.JobID)
-		if err != nil {
-			return jobFailure(err, params.JobID)
-		}
-		if err := job.CheckRetryable(row); err != nil {
-			return failure(err)
-		}
-		if err := system.Captures.ReleaseJob(ctx, params.JobID); err != nil {
-			return failure(err)
-		}
-	}
-	if err := system.Jobs.Retry(ctx, params.JobID); err != nil {
-		return failure(err)
+	if err := recoveryService(system).Retry(ctx, params.JobID); err != nil {
+		return jobFailure(err, params.JobID)
 	}
 	return marshal(map[string]any{"job_id": params.JobID, "state": job.StateResolving})
 }

@@ -68,23 +68,36 @@ func newInboxCommand(opt *options) *cobra.Command {
 	var op string
 	var watchScope string
 	var deleteGrab bool
+	var revision int64
 	decide := &cobra.Command{
 		Use:   "decide <item-id>",
-		Short: "Acquire or dismiss one triage inbox item",
-		Long: "Acquire or dismiss one triage inbox item. <item-id> is the first column\n" +
+		Short: "Acquire, dismiss, or retry one triage inbox item",
+		Long: "Acquire, dismiss, or retry one triage inbox item. <item-id> is the first column\n" +
 			"of `papio inbox` (also `id` in `papio inbox --json`).\n\n" +
 			"Dismissing a captured PDF grab (an item id starting with \"" + triage.PdfGrabIDPrefix + "\")\n" +
 			"permanently deletes the captured file and its grab record; `papio grabs\n" +
 			"suggest` and `papio grabs identify` cannot recover it afterwards. That\n" +
 			"dismissal is refused unless --delete-grab confirms it.\n\n" +
+			"Retry applies to a human action whose `ops` in `papio inbox --json` include\n" +
+			"\"retry\", and needs that item's --revision. It retries a stopped job, or\n" +
+			"redrives a job whose action has waited past actions.stale_after_seconds.\n\n" +
 			"A decision that did not apply (conflict or invalid) exits nonzero after\n" +
 			"printing its outcome.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if op != "acquire" && op != "dismiss" {
-				return usagef("--op must be acquire or dismiss, got %q", op)
+			if op != "acquire" && op != "dismiss" && op != "retry" {
+				return usagef("--op must be acquire, dismiss, or retry, got %q", op)
+			}
+			if op == "retry" && revision <= 0 {
+				return usagef("--op retry requires --revision; take it from `papio inbox --json`")
+			}
+			if op != "retry" && cmd.Flags().Changed("revision") {
+				return usagef("--revision applies only to --op retry")
 			}
 			params := map[string]any{"item_id": args[0], "op": op}
+			if op == "retry" {
+				params["expected_revision"] = revision
+			}
 			// watch_scope is required for a dismiss and meaningless otherwise: the
 			// daemon needs to know whether one watch or every watch that surfaced
 			// this work is being answered.
@@ -121,7 +134,8 @@ func newInboxCommand(opt *options) *cobra.Command {
 			}
 		},
 	}
-	decide.Flags().StringVar(&op, "op", "", "acquire or dismiss")
+	decide.Flags().StringVar(&op, "op", "", "acquire, dismiss, or retry")
+	decide.Flags().Int64Var(&revision, "revision", 0, "for retry: revision of the human action, from papio inbox --json")
 	decide.Flags().StringVar(&watchScope, "watch-scope", "all", "for dismiss: all, or a comma-separated list of watch IDs")
 	decide.Flags().BoolVar(&deleteGrab, "delete-grab", false, "confirm that dismissing a captured PDF grab permanently deletes its file")
 
