@@ -666,3 +666,17 @@ test("a 100% PDF embed inside a small HTML container is not offered as a grab", 
   const result = scanDocument(page);
   expect(result.papers.some((paper) => paper.kind === "pdf_grab")).toBe(false);
 });
+
+// executeScript sends only the function's own source into the page, so a
+// module-level name it reads is undefined there and every scan throws. The
+// bundle is what ships; the test runtime inlines such constants and hides it.
+test("the bundled scanDocument runs from its source text alone", async () => {
+  const built = await Bun.build({ entrypoints: [`${import.meta.dir}/../src/page-scan.ts`], target: "browser" });
+  const code = (await built.outputs[0]!.text()).replace(/export\s*\{[^}]*\};?\s*$/, "");
+  const source = (new Function(`${code}\nreturn scanDocument;`)() as typeof scanDocument).toString();
+  const injected = new Function("document", `return (${source})(document);`) as (
+    root: Document,
+  ) => { papers: DetectedPaper[] };
+  const page = doc(`<ul><li><a href="https://doi.org/10.1234/abcd.5678">A paper</a></li></ul>`);
+  expect(identifiers(injected(page).papers)).toEqual([{ kind: "doi", value: "10.1234/abcd.5678" }]);
+});

@@ -49,6 +49,8 @@ export type ScanResult = { papers: DetectedPaper[]; truncated: boolean; rendered
 export const PAGE_BULK_RAW_CANDIDATE_CAP = 200;
 
 export function scanDocument(root: Document | Element | string = document, tabURL?: string): ScanResult {
+  // Shadows the export on purpose: the injected copy cannot see this module.
+  const PAGE_BULK_RAW_CANDIDATE_CAP = 200;
   const MAX_LABEL_CHARS = 240;
   const SKIP_TAGS: Record<string, true> = { SCRIPT: true, STYLE: true, NOSCRIPT: true, TEMPLATE: true };
   const CONTAINER_SELECTOR = "li, tr, p, article, [class*='result']";

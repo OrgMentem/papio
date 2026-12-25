@@ -230,6 +230,9 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **A page scan no longer fails on every page.** The scan code read a limit
+  that does not exist inside the page, so each scan stopped with "Could not
+  scan the page".
 - **Revoking a provider in Firefox also revokes access allowed from the
   popup.** Access given with the popup's Allow button survived both the
   provider's switch and "Revoke all provider access". Access to your own
