@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"papio/internal/artifact"
@@ -432,7 +433,7 @@ func (s *Service) rejectAdoptedDownload(ctx context.Context, jobID, path string,
 	rejectDir := filepath.Join(s.Config.EffectiveAdoptionRoot(), "rejected", jobID)
 	moved := false
 	if mkErr := os.MkdirAll(rejectDir, 0o700); mkErr == nil {
-		if renErr := os.Rename(path, filepath.Join(rejectDir, filepath.Base(path))); renErr == nil {
+		if dest, ok := freeRejectedPath(rejectDir, filepath.Base(path)); ok && os.Rename(path, dest) == nil {
 			moved = true
 		}
 	}
@@ -463,6 +464,30 @@ func (s *Service) rejectAdoptedDownload(ctx context.Context, jobID, path string,
 	}
 	s.notifyParked(ctx, jobID, job.StateAwaitingHuman)
 	return nil
+}
+
+// freeRejectedPath returns a name in dir that nothing occupies: name itself, or
+// name with a "-2", "-3", … suffix. An earlier rejected download may hold the
+// name already, because the browser reuses it once that file has left the
+// landing directory, and os.Rename would replace it. Only a confirmed absence
+// frees a name; ok is false when none can be confirmed.
+func freeRejectedPath(dir, name string) (string, bool) {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for n := 1; n < 1000; n++ {
+		dest := filepath.Join(dir, name)
+		if n > 1 {
+			dest = filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, n, ext))
+		}
+		_, err := os.Lstat(dest)
+		if errors.Is(err, os.ErrNotExist) {
+			return dest, true
+		}
+		if err != nil {
+			return "", false
+		}
+	}
+	return "", false
 }
 
 type adoptionCandidateResultKey struct{}

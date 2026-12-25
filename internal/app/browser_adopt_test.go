@@ -3,6 +3,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -2040,5 +2041,60 @@ func TestAdoptDownloadStaleAttemptChangesNothing(t *testing.T) {
 	after, err := jobs.Events(ctx, id)
 	if err != nil || len(after) != len(before) {
 		t.Fatalf("stale adoption wrote events: %d -> %d (%v)", len(before), len(after), err)
+	}
+}
+
+// The rejected/<job>/ directory exists to preserve the user's files. A browser
+// reuses a name as soon as the first file has left the landing directory, so a
+// second rejected download commonly carries the same one.
+func TestAdoptDownloadRejectionKeepsEarlierRejectedFileOfTheSameName(t *testing.T) {
+	svc, jobs := newTestService(t)
+	svc.Validate = func(context.Context, string, string, work.Work) (pdf.ValidationReport, error) {
+		return pdf.ValidationReport{
+			Payload:    pdf.PayloadReport{OK: true},
+			Structural: pdf.StructuralReport{Valid: true, Pages: 2},
+			Text:       pdf.TextReport{Chars: 2000},
+			Identity:   pdf.IdentityDecision{Result: pdf.IdentityReject},
+		}, nil
+	}
+	id := parkAwaitingHuman(t, jobs, "wr_reject_same_name")
+	root := svc.Config.EffectiveAdoptionRoot()
+	dir := filepath.Join(root, id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bodies := [][]byte{pdfBytes("first rejected download"), pdfBytes("second rejected download")}
+	for _, body := range bodies {
+		path := filepath.Join(dir, "paper.pdf")
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.AdoptDownload(context.Background(), id, path); err != nil {
+			t.Fatalf("adopt: %v", err)
+		}
+		row, err := jobs.Get(context.Background(), id)
+		if err != nil || row.State != job.StateAwaitingHuman {
+			t.Fatalf("job after rejection = %+v, %v; want awaiting_human", row, err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("rejected file is still in the landing directory: %v", err)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "rejected", id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, body := range bodies {
+		kept := false
+		for _, entry := range entries {
+			got, err := os.ReadFile(filepath.Join(root, "rejected", id, entry.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept = kept || bytes.Equal(got, body)
+		}
+		if !kept {
+			t.Errorf("rejected download %d was not preserved; rejected/ holds %d file(s)", i+1, len(entries))
+		}
 	}
 }
