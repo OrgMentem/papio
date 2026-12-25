@@ -230,6 +230,11 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **Scanning a Cochrane review no longer lists its own sections as papers.**
+  Language, section and PDF links were read as DOIs such as
+  `…CD013850.pub2/full/en`, which no registry knows. They now name the review
+  or nothing. A Cochrane address with a language in front is read correctly
+  too.
 - **A title with italics or subscripts matches its page.** Reference managers
   store titles such as "<i>Escherichia coli</i>"; the tags made *papio* report
   "Wrong paper reached" on the right page at providers it checks by title, and

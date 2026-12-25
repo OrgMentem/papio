@@ -158,6 +158,24 @@ export function scanDocument(root: Document | Element | string = document, tabUR
     // names a supplement or a cited-by list, not the article whose DOI it
     // contains, and trimming the tail would yield that article.
     if (NON_ARTICLE_SEGMENTS.test(path)) return null;
+    // Cochrane puts the review's views, languages, sections and PDF file below
+    // its DOI, so the generic rules would read `…pub2/full/fr`,
+    // `…pub2/information` or `…pub2/pdf/CDSR/CD013850/CD013850` as DOIs.
+    // Mirrors `cochraneDOIFromURL` in deliver.ts; the abstract view and the
+    // bare link, which it leaves out, name the same review here.
+    if (
+      (host === "cochranelibrary.com" || host === "www.cochranelibrary.com") &&
+      /^(?:\/[a-z]{2}(?:_[a-z]{2,4})?)?\/cdsr\/doi\//i.test(path)
+    ) {
+      const review =
+        /^(?:\/[a-z]{2}(?:_[a-z]{2,4})?)?\/cdsr\/doi\/(10\.1002\/14651858\.([A-Z]{2}\d+)(?:\.pub\d+)?)(?:\/(?:full|abstract|pdf\/full)(?:\/[a-z]{2}(?:_[a-z]{2,4})?)?|\/pdf\/CDSR\/([^/]+)\/([^/]+)\.pdf)?\/?$/i.exec(
+          decodeSafe(path),
+        );
+      if (review?.[1] === undefined) return null;
+      const code = review[2]?.toLowerCase();
+      if (review[3] !== undefined && (review[3].toLowerCase() !== code || review[4]?.toLowerCase() !== code)) return null;
+      return qualifyDOI(review[1], false);
+    }
     const doiPath = /\/doi\/(?:abs\/|full\/|e?pdf\/|full-xml\/)?(10\.\d{4,}\/[^?#]+)/i.exec(path);
     if (doiPath?.[1]) {
       const doi = qualifyDOI(trimTrailingPunct(decodeSafe(doiPath[1]).replace(/\.pdf$/i, "")), true);

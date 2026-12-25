@@ -4,6 +4,7 @@
 // document built by harness.ts's parseHTML \u2014 no extension runtime needed.
 
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
 import { parseHTML } from "./harness";
 import { PAGE_BULK_RAW_CANDIDATE_CAP, scanDocument, type DetectedPaper } from "../src/page-scan";
@@ -46,6 +47,16 @@ test("the page scanner and the delivery extractor agree on DOI-bearing URLs", ()
     "https://www.biorxiv.org/content/10.1101/2024.06.04.594010v1.full.pdf",
     // A component DOI's own multi-segment suffix is not a route.
     "https://doi.org/10.1109/tem.2022.3197196/mm1",
+    // Cochrane puts views, languages and the PDF file below the DOI; every
+    // other route there names a section of the review, not a DOI.
+    "https://www.cochranelibrary.com/cdsr/doi/10.1002/14651858.CD013850.pub2/full",
+    "https://www.cochranelibrary.com/cdsr/doi/10.1002/14651858.CD013850.pub2/full/zh_HANS",
+    "https://www.cochranelibrary.com/es/cdsr/doi/10.1002/14651858.CD013850.pub2/full/es",
+    "https://www.cochranelibrary.com/cdsr/doi/10.1002/14651858.CD013850.pub2/pdf/full/en",
+    "https://www.cochranelibrary.com/cdsr/doi/10.1002/14651858.CD013850.pub2/pdf/CDSR/CD013850/CD013850.pdf",
+    "https://www.cochranelibrary.com/cdsr/doi/10.1002/14651858.CD013850.pub2/pdf/CDSR/OTHER/OTHER.pdf",
+    "https://www.cochranelibrary.com/cdsr/doi/10.1002/14651858.CD013850.pub2/pdf/abstract/en",
+    "https://www.cochranelibrary.com/cdsr/doi/10.1002/14651858.CD013850.pub2/information",
     "https://example.com/news/story-42",
   ];
   const differsByDesign = new Set<string>([
@@ -58,6 +69,22 @@ test("the page scanner and the delivery extractor agree on DOI-bearing URLs", ()
       .filter((paper) => paper.identifier.kind === "doi")
       .map((paper) => paper.identifier.value)[0];
     expect({ url, doi: scanned }).toEqual({ url, doi: doiFromURL(url) });
+  }
+});
+
+test("a Cochrane review page lists no section or language route as a paper", () => {
+  const html = readFileSync(new URL("../fixtures/cochrane/success.html", import.meta.url), "utf8");
+  const page = parseHTML(html, "https://www.cochranelibrary.com/cdsr/doi/10.1002/14651858.CD013850.pub2/full");
+  const bogus = identifiers(scanDocument(page).papers)
+    .filter(({ value }) => value.startsWith("10.1002/14651858.") && !/^10\.1002\/14651858\.[A-Z]{2}\d+(?:\.pub\d+)?$/.test(value));
+  expect(bogus).toEqual([]);
+});
+
+test("the scanner keeps Cochrane's abstract and bare review links", () => {
+  for (const tail of ["", "/abstract", "/abstract/fr"]) {
+    const url = `https://www.cochranelibrary.com/cdsr/doi/10.1002/14651858.CD013850.pub2${tail}`;
+    expect(identifiers(scanDocument(doc(`<li><a href="${url}">A review</a></li>`)).papers))
+      .toEqual([{ kind: "doi", value: "10.1002/14651858.CD013850.pub2" }]);
   }
 });
 

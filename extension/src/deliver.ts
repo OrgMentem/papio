@@ -233,7 +233,8 @@ function qualifyURLDOI(candidate: string, routed = false): string | undefined {
 
 /** Cochrane names the same article through an HTML view, a PDF viewer route,
  * and a nested PDF file route, each of which can carry a language segment —
- * the live institutional hop lands on one (`/full/fr`, 2026-08-24). The route
+ * the live institutional hop lands on one (`/full/fr`, 2026-08-24). The
+ * language switcher also puts one in front (`/es/cdsr/doi/…/full/es`). The route
  * boundary is provider-specific: treating the file hierarchy as part of the
  * DOI produces a different, syntactically valid identifier. */
 function cochraneDOIFromURL(url: URL): string | undefined {
@@ -244,7 +245,7 @@ function cochraneDOIFromURL(url: URL): string | undefined {
   )
     return undefined;
   const match =
-    /^\/cdsr\/doi\/(10\.1002\/14651858\.([A-Z]{2}\d+)(?:\.pub\d+)?)\/(full(?:\/[a-z]{2}(?:_[a-z]{2,4})?)?|pdf\/(?:full(?:\/[a-z]{2}(?:_[a-z]{2,4})?)?|CDSR\/[^/]+\/[^/]+\.pdf))$/i.exec(
+    /^(?:\/[a-z]{2}(?:_[a-z]{2,4})?)?\/cdsr\/doi\/(10\.1002\/14651858\.([A-Z]{2}\d+)(?:\.pub\d+)?)\/(full(?:\/[a-z]{2}(?:_[a-z]{2,4})?)?|pdf\/(?:full(?:\/[a-z]{2}(?:_[a-z]{2,4})?)?|CDSR\/[^/]+\/[^/]+\.pdf))$/i.exec(
       decodeURLPart(url.pathname),
     );
   if (match?.[1] === undefined) return undefined;
@@ -262,6 +263,7 @@ function cochraneDOIFromURL(url: URL): string | undefined {
 function isCochraneDirectPDFRoute(url: URL): boolean {
   return (
     url.protocol === "https:" &&
+    url.pathname.startsWith("/cdsr/") &&
     cochraneDOIFromURL(url) !== undefined &&
     /\/pdf\/(?:full(?:\/[a-z]{2}(?:_[a-z]{2,4})?)?|CDSR\/[^/]+\/[^/]+\.pdf)$/i.test(
       decodeURLPart(url.pathname),
@@ -310,7 +312,7 @@ export function doiFromURL(value: string, base?: string, depth = 0): string | un
     cochraneDOI === undefined &&
     (host === "cochranelibrary.com" ||
       host === "www.cochranelibrary.com") &&
-    path.toLowerCase().startsWith("/cdsr/doi/")
+    /^(?:\/[a-z]{2}(?:_[a-z]{2,4})?)?\/cdsr\/doi\//i.test(path)
   ) {
     return undefined;
   }

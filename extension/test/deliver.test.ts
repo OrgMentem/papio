@@ -334,6 +334,11 @@ test("Europe PMC direct PDF routes require the exact host, path, and PMCID query
   }
 });
 
+test("a Cochrane language prefix does not leak the view into the DOI", () => {
+  const review = "10.1002/14651858.CD013850.pub2";
+  expect(doiFromURL(`https://www.cochranelibrary.com/es/cdsr/doi/${review}/full/es`)).toBe(review);
+  expect(doiFromURL(`https://www.cochranelibrary.com/zh_HANS/cdsr/doi/${review}/information`)).toBeUndefined();
+});
 test("Cochrane PDF routes keep the DOI boundary and expose the viewer", () => {
   const doi = "10.1002/14651858.CD013850.pub2";
   const article = `https://www.cochranelibrary.com/cdsr/doi/${doi}/full`;
