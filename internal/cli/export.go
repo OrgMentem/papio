@@ -19,6 +19,7 @@ import (
 	"papio/internal/api"
 	"papio/internal/batch"
 	"papio/internal/cite"
+	"papio/internal/discovery"
 	"papio/internal/job"
 	"papio/internal/protocol"
 	"papio/internal/watch"
@@ -277,7 +278,7 @@ func newExportCommand(opt *options) *cobra.Command {
 			}
 			records := make([]cite.Record, 0, len(rows))
 			for _, row := range rows {
-				records = append(records, cite.FromWork(row.Hit.Work))
+				records = append(records, recordFromSearchHit(row.Hit))
 			}
 			return emit(cmd, records)
 		},
@@ -434,6 +435,19 @@ func recordFromWorkRequest(request protocol.WorkRequest) cite.Record {
 	return cite.FromWork(w)
 }
 
+// recordFromSearchHit carries the hit's OpenAlex ID, which discovery reports
+// beside the work rather than in it, so hits it names as different works are
+// not collapsed as duplicates.
+func recordFromSearchHit(hit discovery.DiscoveredWork) cite.Record {
+	record := cite.FromWork(hit.Work)
+	if record.OpenAlex == "" {
+		if id, err := work.NormalizeOpenAlex(hit.OpenAlexID); err == nil {
+			record.OpenAlex = id
+		}
+	}
+	return record
+}
+
 func recordFromDigestEntry(entry watch.DigestEntry) cite.Record {
 	record := cite.Record{
 		Title:    strings.TrimSpace(entry.Title),
@@ -455,6 +469,7 @@ func recordFromDigestEntry(entry watch.DigestEntry) cite.Record {
 		record.PMID = strings.TrimSpace(entry.Identifiers.PMID)
 		record.ArXiv = strings.TrimSpace(entry.Identifiers.ArXiv)
 		record.ISBN = strings.TrimSpace(entry.Identifiers.ISBN)
+		record.OpenAlex = strings.TrimSpace(entry.Identifiers.OpenAlex)
 	}
 	return record
 }

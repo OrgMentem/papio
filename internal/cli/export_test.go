@@ -455,3 +455,29 @@ func TestExportJobJSONWithoutOutputRefusedBeforeDaemon(t *testing.T) {
 		t.Fatalf("export job --json without -o = %v, want the -o requirement", err)
 	}
 }
+
+// Two digest entries with different OpenAlex IDs are different works even when
+// title, author and year agree, as a yearly editorial's do.
+func TestRecordFromDigestEntryKeepsOpenAlexIdentity(t *testing.T) {
+	entry := func(id string) watch.DigestEntry {
+		return watch.DigestEntry{Title: "Editorial", Authors: "Ada Example", Year: 2024, Identifiers: &protocol.Identifiers{OpenAlex: id}}
+	}
+	a, b := recordFromDigestEntry(entry("W1001")), recordFromDigestEntry(entry("W1002"))
+	if a.Identity() == b.Identity() {
+		t.Fatalf("distinct digest entries share identity %q", a.Identity())
+	}
+}
+
+func TestExportSearchKeepsRowsWithDifferentOpenAlexIDs(t *testing.T) {
+	hit := func(id, second string) discovery.DiscoveredWork {
+		return discovery.DiscoveredWork{OpenAlexID: "https://openalex.org/" + id, Work: work.Work{Title: "Editorial", Authors: []string{"Ada Example", second}, Year: 2024}}
+	}
+	path := filepath.Join(t.TempDir(), "snapshot.json")
+	if err := writeSearchSnapshot(path, discovery.SearchParams{Query: "q", Limit: 10}, []discovery.DiscoveredWork{hit("W1001", "Ben Example"), hit("W1002", "Cy Example")}); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runExport(t, config.Config{}, "export", "search", path, "--format", "ris")
+	if err != nil || strings.Count(out, "TY  - ") != 2 {
+		t.Fatalf("export = %q, %v; want two records", out, err)
+	}
+}
