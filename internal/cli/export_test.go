@@ -456,6 +456,20 @@ func TestExportJobJSONWithoutOutputRefusedBeforeDaemon(t *testing.T) {
 	}
 }
 
+// An unsupported --format is a usage error like any other bad flag value.
+func TestExportUnsupportedFormatRefusedBeforeDaemon(t *testing.T) {
+	var out, errOut bytes.Buffer
+	root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, _ any, _ any) error {
+		t.Errorf("daemon called with %q before the usage error", method)
+		return errors.New("unexpected daemon call")
+	})
+	root.SetArgs([]string{"export", "ledger", "--format", "endnote"})
+	err := root.ExecuteContext(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "unsupported export format") || exitCode(err) != exitUsage {
+		t.Fatalf("export --format endnote = %v (exit %d), want an unsupported-format usage error", err, exitCode(err))
+	}
+}
+
 // Two digest entries with different OpenAlex IDs are different works even when
 // title, author and year agree, as a yearly editorial's do.
 func TestRecordFromDigestEntryKeepsOpenAlexIdentity(t *testing.T) {

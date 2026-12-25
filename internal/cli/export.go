@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -332,6 +333,9 @@ func newExportCommand(opt *options) *cobra.Command {
 func resolveExportFormat(format, output string) (string, error) {
 	format = strings.ToLower(strings.TrimSpace(format))
 	if format != "" {
+		if !slices.Contains(cite.Formats(), format) {
+			return "", usagef("unsupported export format %q (supported: %s)", format, strings.Join(cite.Formats(), ", "))
+		}
 		return format, nil
 	}
 	switch strings.ToLower(filepath.Ext(output)) {
