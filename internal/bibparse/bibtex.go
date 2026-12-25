@@ -303,6 +303,16 @@ func splitBibTeXAuthors(value string) []string {
 	return authors
 }
 
+// bibTeXLetterCommands are the LaTeX control words that print a letter rather
+// than modify an argument. The dotless i and j appear only under an accent,
+// and accents are folded to the plain letter.
+var bibTeXLetterCommands = map[string]string{
+	"ss": "ß", "o": "ø", "O": "Ø", "l": "ł", "L": "Ł",
+	"ae": "æ", "AE": "Æ", "oe": "œ", "OE": "Œ", "aa": "å", "AA": "Å",
+	"i": "i", "j": "j", "dh": "ð", "DH": "Ð", "th": "þ", "TH": "Þ",
+	"dj": "đ", "DJ": "Đ", "ng": "ŋ", "NG": "Ŋ",
+}
+
 func cleanBibTeXValue(value string) string {
 	value = strings.ReplaceAll(value, "---", "-")
 	value = strings.ReplaceAll(value, "--", "-")
@@ -322,10 +332,20 @@ func cleanBibTeXValue(value string) string {
 				// LaTeX-escaped punctuation is a literal character.
 				cleaned.WriteByte(value[pos])
 			default:
-				// A control word or accent marker: drop the command and keep its argument.
+				// A control word or accent marker: drop the command and keep its
+				// argument. A control word that is itself a letter has no argument,
+				// so it becomes that letter.
 				if isBibTeXLetter(value[pos]) {
+					start := pos
 					for pos+1 < len(value) && isBibTeXLetter(value[pos+1]) {
 						pos++
+					}
+					if letter, ok := bibTeXLetterCommands[value[start:pos+1]]; ok {
+						cleaned.WriteString(letter)
+						// TeX swallows the spaces that end a control word.
+						for pos+1 < len(value) && isBibTeXSpace(value[pos+1]) {
+							pos++
+						}
 					}
 				}
 			}

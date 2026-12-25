@@ -1,6 +1,9 @@
 package bibparse
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 // BibLaTeX names the publication date `date`; `year` is the legacy field.
 func TestParseBibTeXReadsBibLaTeXDate(t *testing.T) {
@@ -25,5 +28,22 @@ func TestParseBibTeXReadsBibLaTeXDate(t *testing.T) {
 				t.Fatalf("year = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+// Some LaTeX control words are letters, not commands with an argument.
+func TestParseBibTeXKeepsLetterCommands(t *testing.T) {
+	records, err := parseBibTeX([]byte(`@article{a,
+  title = {Stra{\ss}e and \emph{b{\ae}r} in \O stfold},
+  author = {S{\o}rensen, \AA ke and {\L}ukasz, J and M{\"u}ller, F and D\i az, M},
+}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := records[0].Title, "Straße and bær in Østfold"; got != want {
+		t.Errorf("title = %q, want %q", got, want)
+	}
+	if got, want := records[0].Authors, []string{"Sørensen, Åke", "Łukasz, J", "Muller, F", "Diaz, M"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("authors = %q, want %q", got, want)
 	}
 }
