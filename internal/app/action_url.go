@@ -27,12 +27,12 @@ func OpenURL(base string, w work.Work) string {
 		v.Set("rft.genre", "book")
 		v.Set("rft.isbn", w.ISBN)
 	}
+	titleKey := "rft.atitle"
+	if book {
+		titleKey = "rft.btitle"
+	}
 	if w.Title != "" {
-		if book {
-			v.Set("rft.btitle", w.Title)
-		} else {
-			v.Set("rft.atitle", w.Title)
-		}
+		v.Set(titleKey, w.Title)
 	}
 	if len(w.Authors) > 0 && w.Authors[0] != "" {
 		v.Set("rft.au", w.Authors[0])
@@ -44,7 +44,20 @@ func OpenURL(base string, w work.Work) string {
 	if strings.Contains(base, "?") {
 		sep = "&"
 	}
-	return base + sep + v.Encode()
+	link := base + sep + v.Encode()
+	// Percent-encoding makes one character up to twelve, so a valid title can
+	// outgrow the longest URL a browser offer carries. The start of the title
+	// is enough for a resolver; a link nothing can open is not.
+	for title := []rune(w.Title); len(link) > maxActionURLLen && len(title) > 0; {
+		title = title[:len(title)-min(len(title), (len(link)-maxActionURLLen+11)/12)]
+		if len(title) == 0 {
+			v.Del(titleKey)
+		} else {
+			v.Set(titleKey, string(title))
+		}
+		link = base + sep + v.Encode()
+	}
+	return link
 }
 
 const libKeyHost = "libkey.io"
@@ -82,8 +95,11 @@ func RouteURL(inst config.Institution, w work.Work) string {
 	return OpenURL(inst.OpenURLBase, w)
 }
 
+// maxActionURLLen is the longest URL the browser protocol's job_offer carries.
+const maxActionURLLen = 4000
+
 func validActionURL(value string) bool {
-	if len(value) == 0 || len(value) > 4000 {
+	if len(value) == 0 || len(value) > maxActionURLLen {
 		return false
 	}
 	parsed, err := url.ParseRequestURI(value)
