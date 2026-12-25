@@ -166,8 +166,8 @@ function render(
       // permissions.request must be invoked directly in the trusted click
       // callback. Awaiting a state read first loses Chrome's user gesture.
       toggle.disabled = true;
-      const change = specificallyGranted
-        ? chrome.permissions.remove({ origins: sourceOrigins(source) })
+      const change: Promise<unknown> = specificallyGranted
+        ? revokeOrigins(sourceOrigins(source))
         : chrome.permissions.request({ origins: sourceOrigins(source) });
       const refresh = (): void => {
         void renderPermissionLists().then(() => {
@@ -184,10 +184,26 @@ function render(
 
 /** Chrome never removes a host permission the manifest requires, and refuses
  * the whole call when one is named. Firefox treats the same ones as optional,
- * so they are left out only after the browser refused. */
-async function revokeOrigins(origins: readonly string[]): Promise<void> {
+ * so they are left out only after the browser refused.
+ *
+ * Firefox removes only the patterns named, so a grant for one host that a
+ * source's wildcard covers (the popup's Allow button makes these) is named
+ * too. The all-sites pattern covers every grant and stands for itself only. */
+async function revokeOrigins(patterns: readonly string[]): Promise<void> {
+  const granted = await chrome.permissions.getAll().then(
+    (permissions) => permissions.origins ?? [],
+    () => [],
+  );
+  const wildcards = patterns.filter((pattern) => pattern !== ALL_SITES_ORIGIN);
+  const origins = [
+    ...patterns,
+    ...granted.filter(
+      (origin) =>
+        origin !== ALL_SITES_ORIGIN && !patterns.includes(origin) && coveredByPatterns(origin, wildcards),
+    ),
+  ];
   try {
-    await chrome.permissions.remove({ origins: [...origins] });
+    await chrome.permissions.remove({ origins });
   } catch (error) {
     const optional = origins.filter((origin) => !coveredByManifest(origin));
     if (optional.length === 0 || optional.length === origins.length) throw error;

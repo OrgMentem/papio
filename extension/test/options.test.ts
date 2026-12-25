@@ -606,3 +606,20 @@ test("revoke all works in Chrome, which never removes the manifest's own host pe
   await settle();
   expect([...page.grantedOrigins].sort()).toEqual([...required].sort());
 });
+
+for (const control of ["the row's switch", "revoke all"] as const)
+  test(`${control} also revokes the single-host grant the popup made`, async () => {
+    // Firefox removes only the exact patterns named; the popup's Allow button
+    // grants the page's own host, not the row's wildcard.
+    const resolver = "https://onesearch.library.example.edu/*";
+    const page = await optionsDocument({
+      origins: ["https://www.jstor.org/*", resolver, ...(control === "revoke all" ? [] : ["https://*.jstor.org/*"])],
+    });
+    const button = control === "revoke all"
+      ? page.document.getElementById("revoke-all")
+      : sourceRow(page.document, "sources", "https://*.jstor.org/*")?.querySelector("button[role='switch']");
+    (button as HTMLButtonElement).click();
+    await settle();
+    // A configured library's grant is not a provider's.
+    expect([...page.grantedOrigins]).toEqual([resolver]);
+  });
