@@ -71,6 +71,9 @@ type Status struct {
 	FromSchema int `json:"from_schema,omitempty"`
 	// Socket is the socket this daemon serves, or will serve.
 	Socket string `json:"socket,omitempty"`
+	// Supervised is set when the service that 'papio daemon install' registers
+	// started this daemon, and so restarts it after a crash.
+	Supervised bool `json:"supervised,omitempty"`
 }
 
 // Activity names what the daemon is doing, for a person.
@@ -220,6 +223,17 @@ func (i *Instance) StoreTrace() *store.OpenTrace {
 	}
 }
 
+// MarkSupervised records that a service manager started this daemon.
+func (i *Instance) MarkSupervised() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.released {
+		return
+	}
+	i.status.Supervised = true
+	i.record()
+}
+
 // Release gives up the claim and removes the status. A daemon calls it after
 // it has closed its store.
 func (i *Instance) Release() {
@@ -242,7 +256,7 @@ func (i *Instance) advance(next Status) error {
 	if i.released || phaseOrder[next.Phase] <= phaseOrder[i.status.Phase] {
 		return nil
 	}
-	next.PID, next.Socket = i.status.PID, i.status.Socket
+	next.PID, next.Socket, next.Supervised = i.status.PID, i.status.Socket, i.status.Supervised
 	if next.Phase.storeWork() {
 		// A phase that could not be announced is not entered.
 		if err := i.recordStoreWork(next); err != nil {

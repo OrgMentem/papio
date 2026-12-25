@@ -24,6 +24,7 @@ import (
 	"papio/internal/daemon"
 	"papio/internal/ipc"
 	"papio/internal/job"
+	"papio/internal/service"
 	"papio/internal/update"
 )
 
@@ -46,6 +47,8 @@ type options struct {
 	// which starts the daemon, bounds a ping and points at the daemon log.
 	// Bounding here too would count the daemon's start against a ping.
 	rpcCallIsClient bool
+	// serviceManager replaces service.Current in tests.
+	serviceManager func() (*service.Manager, error)
 }
 
 // NewRoot builds a command tree with no process-global output state.

@@ -23,6 +23,7 @@ import (
 
 func newDaemonCommand(opt *options) *cobra.Command {
 	var socket string
+	var supervised bool
 	command := &cobra.Command{
 		Use:         "daemon",
 		Short:       "Run or control the local acquisition daemon",
@@ -40,7 +41,7 @@ func newDaemonCommand(opt *options) *cobra.Command {
 			probeErr := ipc.WaitForSocket(probeCtx, socket, 5*time.Millisecond)
 			cancelProbe()
 			if probeErr == nil {
-				return fmt.Errorf("daemon already running at %s", socket)
+				return yieldToRunningDaemon(opt, supervised, fmt.Errorf("daemon already running at %s", socket))
 			}
 			// The data directory is claimed before the store is opened and held
 			// until the process exits, so exactly one daemon migrates and writes
@@ -48,13 +49,16 @@ func newDaemonCommand(opt *options) *cobra.Command {
 			// that is still stopping.
 			instance, err := daemon.AcquireInstance(cfg.DataDir, socket)
 			if errors.Is(err, daemon.ErrInstanceHeld) {
-				return daemonInstanceHeld(cfg.DataDir)
+				return yieldToRunningDaemon(opt, supervised, daemonInstanceHeld(cfg.DataDir))
 			}
 			if err != nil {
 				return err
 			}
 			// Deferred first, so it runs last: the claim outlives the store.
 			defer instance.Release()
+			if supervised {
+				instance.MarkSupervised()
+			}
 			// Bootstrap reads credentials from the OS keychain before it opens
 			// the store; that read can wait on an access prompt, so say so. A
 			// daemon that cannot say so would be stopped by the command that
@@ -143,6 +147,8 @@ func newDaemonCommand(opt *options) *cobra.Command {
 		},
 	}
 	command.PersistentFlags().StringVar(&socket, "socket", "", "Unix socket path")
+	command.Flags().BoolVar(&supervised, "supervised", false, "run as the service that 'papio daemon install' registers")
+	_ = command.Flags().MarkHidden("supervised")
 	callExisting := func(ctx context.Context, method string, result any) error {
 		if socket == "" {
 			return opt.callExisting(ctx, method, struct{}{}, result)
@@ -162,6 +168,7 @@ func newDaemonCommand(opt *options) *cobra.Command {
 				}
 				stopSocket = filepath.Join(cfg.DataDir, "papio.sock")
 			}
+			service := supervisedDaemon(opt, stopSocket)
 			var result map[string]bool
 			shutdown := func(ctx context.Context) error { return callExisting(ctx, "daemon.shutdown", &result) }
 			// Returning only once the process has exited is what keeps the next
@@ -186,6 +193,9 @@ func newDaemonCommand(opt *options) *cobra.Command {
 				// daemon is already down.
 				return opt.printResult(map[string]bool{"stopping": false}, "Daemon not running")
 			}
+			if service {
+				noteServiceStopped(opt)
+			}
 			return opt.printResult(result, "Daemon stopped")
 		},
 	}
@@ -204,7 +214,7 @@ func newDaemonCommand(opt *options) *cobra.Command {
 			return opt.printResult(result, "Daemon %s (%s)", result.Status, result.Version)
 		},
 	}
-	command.AddCommand(stop, status)
+	command.AddCommand(stop, status, newDaemonInstallCommand(opt, &socket), newDaemonSuperviseCommand(opt, &socket))
 	return command
 }
 

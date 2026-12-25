@@ -72,6 +72,9 @@ func defaultDoctorDependencies(opt *options) doctor.IntegrationDependencies {
 			return update.NewZotio(cfg.DataDir).Check(ctx)
 		},
 		LibrarySources: probeLibrarySources,
+		DaemonService: func(ctx context.Context, cfg config.Config) (doctor.DaemonServiceStatus, error) {
+			return probeDaemonService(ctx, opt, cfg)
+		},
 	}
 }
 

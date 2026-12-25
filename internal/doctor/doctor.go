@@ -1945,6 +1945,9 @@ type IntegrationDependencies struct {
 	// function is an unavailable probe facility, reported as a bounded Skip when
 	// sources are configured.
 	LibrarySources func(context.Context, config.Config) ([]LibrarySourceStatus, error)
+	// DaemonService reads the optional background service. When nil the check
+	// is left out.
+	DaemonService func(context.Context, config.Config) (DaemonServiceStatus, error)
 }
 
 // LibrarySourceStatus is one holdings source's standing state, as probed for
@@ -1997,6 +2000,9 @@ func RunIntegration(ctx context.Context, deps IntegrationDependencies) Report {
 		return report
 	}
 	add("config", Pass, "parsed "+cfg.Path, "")
+	// Before the daemon check, whose failure ends the report: a daemon that is
+	// down is when the service's state matters most.
+	runDaemonServiceCheck(ctx, cfg, deps, add)
 
 	status, err := deps.DaemonStatus(ctx, cfg)
 	if err != nil {

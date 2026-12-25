@@ -245,6 +245,8 @@ var commandClassification = map[string]commandClass{
 	"papio zotio tags reconcile":       {kind: kindStructured, rpcMethods: []string{"zotio.tags.reconcile"}},
 	"papio zotio tags retractions":     {kind: kindStructured, rpcMethods: []string{"zotio.tags.retractions"}},
 	"papio daemon":                     {kind: kindNone},
+	"papio daemon install":             {kind: kindStructured, rpcMethods: []string{"daemon.shutdown"}},
+	"papio daemon supervise":           {kind: kindNone},
 	"papio daemon stop":                {kind: kindStructured, rpcMethods: []string{"daemon.shutdown"}},
 	"papio daemon status":              {kind: kindStructured, rpcMethods: []string{"ping"}},
 	"papio native-host":                {kind: kindNone},

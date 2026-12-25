@@ -43,6 +43,11 @@ type initDependencies struct {
 	CheckZotio    initZotioChecker
 	InstallNative initNativeInstaller
 	RunDoctor     initDoctorRunner
+	// OfferService reports whether to ask about the background service, and
+	// InstallService installs it and says what happened. Without them init
+	// leaves the service out.
+	OfferService   func(context.Context, *options) bool
+	InstallService func(context.Context, *options, config.Config) (string, error)
 }
 
 func defaultInitDependencies() initDependencies {
@@ -50,7 +55,9 @@ func defaultInitDependencies() initDependencies {
 		Bootstrap: func(ctx context.Context, cfg config.Config) (io.Closer, error) {
 			return bootstrap.New(ctx, cfg)
 		},
-		CheckZotio: checkZotioVersion,
+		CheckZotio:     checkZotioVersion,
+		OfferService:   offerInitService,
+		InstallService: installInitService,
 		InstallNative: func(cfg config.Config) error {
 			_, err := installNativeHost(cfg, "", "")
 			return err
@@ -79,7 +86,7 @@ func newInitCommand(opt *options) *cobra.Command {
 }
 
 func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.Command {
-	var checkUpdates, nonInteractive, skipBrowser bool
+	var checkUpdates, nonInteractive, skipBrowser, installService bool
 	var email, zotioPath, attachmentMode string
 	var institutionURL, openurlBase, shibbolethEntityID, proquestAccountID, libkeyLibraryID string
 	var extensionID, firefoxExtensionID string
@@ -107,6 +114,7 @@ func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.
 				extensionID:        extensionID,
 				firefoxExtensionID: firefoxExtensionID,
 				checkUpdates:       checkUpdates,
+				installService:     installService,
 				emailSet:           cmd.Flags().Changed("email"),
 				zotioPathSet:       cmd.Flags().Changed("zotio-path"),
 				attachmentSet:      cmd.Flags().Changed("attachment-mode"),
@@ -118,6 +126,7 @@ func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.
 				extensionIDSet:     cmd.Flags().Changed("extension-id"),
 				firefoxIDSet:       cmd.Flags().Changed("firefox-extension-id"),
 				checkUpdatesSet:    cmd.Flags().Changed("check-updates"),
+				installServiceSet:  cmd.Flags().Changed("install-service"),
 			})
 		},
 	}
@@ -134,6 +143,7 @@ func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.
 	command.Flags().StringVar(&firefoxExtensionID, "firefox-extension-id", "", "Firefox add-on ID allowed to reach the native host")
 	command.Flags().BoolVar(&skipBrowser, "skip-browser", false, "skip Chrome extension and native-host setup")
 	command.Flags().BoolVar(&checkUpdates, "check-updates", true, "check for papio and zotio updates once a day via GitHub releases (sends nothing else)")
+	command.Flags().BoolVar(&installService, "install-service", false, "run the daemon as a background service that starts when you sign in (see papio daemon install)")
 	return command
 }
 
@@ -162,6 +172,11 @@ type initOptions struct {
 	extensionIDSet     bool
 	firefoxIDSet       bool
 	checkUpdatesSet    bool
+	// installService asks for the background service; offerService lets the
+	// guided flow ask about it.
+	installService    bool
+	installServiceSet bool
+	offerService      bool
 }
 
 func runInit(cmd *cobra.Command, opt *options, deps initDependencies, input initOptions) error {
@@ -189,6 +204,8 @@ func runInit(cmd *cobra.Command, opt *options, deps initDependencies, input init
 	if err != nil {
 		return initRequiredFailure(opt.out, "Configuration", err)
 	}
+	input.offerService = !input.nonInteractive && !input.installServiceSet &&
+		deps.OfferService != nil && deps.InstallService != nil && deps.OfferService(cmd.Context(), opt)
 	if err := applyInitConfig(cmd, opt.out, &cfg, exists, &input); err != nil {
 		return initRequiredFailure(opt.out, "Configuration", err)
 	}
@@ -232,6 +249,17 @@ func runInit(cmd *cobra.Command, opt *options, deps initDependencies, input init
 	} else {
 		initLine(opt.out, true, "Browser", "native messaging host installed")
 		browserInstalled = true
+	}
+
+	// Before the doctor step, which would otherwise start a daemon that the
+	// service then has to replace. papio works without the service, so a
+	// failure here is reported and setup goes on.
+	if input.installService && deps.InstallService != nil {
+		if detail, err := deps.InstallService(cmd.Context(), opt, cfg); err != nil {
+			initLine(opt.out, false, "Service", fmt.Sprintf("%v; try again with papio daemon install", err))
+		} else {
+			initLine(opt.out, true, "Service", detail)
+		}
 	}
 
 	// A daemon that cannot start, or a doctor that finds a failing check,
@@ -532,6 +560,9 @@ func deliveryBlockerText(b delivery.Blocker) string {
 func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exists bool, input *initOptions) error {
 	reader := bufio.NewReader(cmd.InOrStdin())
 	sections := newInitSections(out, input.skipBrowser)
+	if input.offerService {
+		sections.total++
+	}
 	if !input.nonInteractive {
 		sections.header("Contact", "Used for polite API pools (Unpaywall, OpenAlex) and, if you add it to discovery.sources, PubMed.")
 		if !input.emailSet {
@@ -610,7 +641,7 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 		if !yes {
 			input.skipBrowser = true
 			// The Institution section is skipped with the browser; advance
-			// its slot so the final section still renders [5/5].
+			// its slot so the final section still renders the full count.
 			sections.index++
 		}
 	}
@@ -793,6 +824,14 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 			return err
 		}
 		cfg.Updates.Check = enabled
+	}
+	if input.offerService {
+		sections.header("Background service", "Keeps watches, retries and alerts running when no browser or terminal is open. Remove it with papio daemon install --uninstall.")
+		install, err := initYesNo(reader, out, "Start papio when you sign in?", false)
+		if err != nil {
+			return err
+		}
+		input.installService = install
 	}
 	return nil
 }
