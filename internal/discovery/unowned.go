@@ -159,8 +159,13 @@ func SearchUnowned(ctx context.Context, source Source, request UnownedRequest, c
 		for _, item := range page.Works {
 			cursor.Scanned++
 			result.Scanned++
-			key := discoveredWorkKey(item)
+			key := unownedWorkKey(item)
 			if key == "" {
+				// Nothing to deduplicate on is no reason to hide the row;
+				// mergeWorks keeps such rows too.
+				if !item.Owned {
+					result.Works = append(result.Works, item)
+				}
 				continue
 			}
 			sum := sha256.Sum256([]byte(key))
@@ -211,4 +216,20 @@ func SearchUnowned(ctx context.Context, source Source, request UnownedRequest, c
 		result.Detail = "a source reached its paging window or cannot page"
 	}
 	return result, nil
+}
+
+// unownedWorkKey is discoveredWorkKey, falling back to another identifier for a
+// row whose DOI and metadata give no key. The fallback stays out of
+// discoveredWorkKey because issued continuations hold hashes of its keys.
+func unownedWorkKey(item DiscoveredWork) string {
+	if key := discoveredWorkKey(item); key != "" {
+		return key
+	}
+	switch {
+	case item.Work.ArXiv != "":
+		return "arxiv:" + item.Work.ArXiv
+	case item.Work.PMID != "":
+		return "pmid:" + item.Work.PMID
+	}
+	return ""
 }

@@ -93,3 +93,29 @@ func TestUnownedSearchDisclosesBudgetAndRefusesIncompleteOwnership(t *testing.T)
 		t.Fatalf("ownership failure hidden: %v", err)
 	}
 }
+
+// A row without a deduplication key is still a result: ordinary search keeps
+// it, so new-only search must not scan it and drop it.
+func TestUnownedSearchKeepsRowsWithoutDeduplicationKey(t *testing.T) {
+	row := DiscoveredWork{Work: work.Work{ArXiv: "2401.00001", Title: "Untitled Report"}}
+	source := onePageSource{works: []DiscoveredWork{row, row, {Work: work.Work{Title: "No identity"}}}}
+	result, err := SearchUnowned(context.Background(), source, UnownedRequest{Search: SearchParams{Query: "report", Limit: 5}}, func(context.Context, []DiscoveredWork) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Scanned != 3 || len(result.Works) != 2 {
+		t.Fatalf("scanned %d, returned %d; want 3 scanned and the repeated arXiv row returned once", result.Scanned, len(result.Works))
+	}
+}
+
+type onePageSource struct{ works []DiscoveredWork }
+
+func (s onePageSource) Name() string { return "one-page" }
+
+func (s onePageSource) Search(context.Context, SearchParams) ([]DiscoveredWork, error) {
+	return s.works, nil
+}
+
+func (s onePageSource) SearchPage(context.Context, SearchParams, string) (Page, error) {
+	return Page{Works: s.works, State: PageExhausted}, nil
+}
