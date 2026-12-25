@@ -32618,3 +32618,19 @@ test("a paper's tab in the first window's papio group closes after a second wind
   await answerCloseRequests(h, from, 1, "unclaimed");
   expect(h.tabs.removed).toContain(t1);
 });
+
+test("a tab the operator dragged out of papio's group in their own window survives a worker restart and the job's end", async () => {
+  const { h } = await tabGroupHarness();
+  await h.port.inbound(jobOffer("job_group_out"));
+  const t = trackedTab(h, "job_group_out");
+  const ka = await h.tabs.create({ url: "https://resolver.example.edu/", active: false });
+  await h.bridge.foldKeepaliveTab(ka.id!);
+  const r = restartWorker(h);
+  await r.bridge.start();
+  await r.port.inbound(helloAck({ features: ["handoff_link_v1", "surface_close_v1"], browser_holder_generation: 1 }));
+  r.tabs.patch(t, { groupId: -1 });
+  const from = r.port.posted.length;
+  await r.port.inbound(daemonCancel("job_group_out", 9) as never);
+  await answerCloseRequests(r, from, 1, "unclaimed");
+  expect(r.tabs.removed).not.toContain(t);
+});

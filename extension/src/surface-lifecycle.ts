@@ -1319,9 +1319,16 @@ export class SurfaceLifecycle {
   /** Rediscover the dedicated work window through an owned member instead
    * of trusting the persisted id: a stale id can 404 (openWorkWindowTab's
    * own fallback already handles that) or, worse, collide with a window
-   * Chrome reassigned the same numeric id to after a restart. */
+   * Chrome reassigned the same numeric id to after a restart.
+   *
+   * With `groupIsContainer` papio's tabs sit in a group inside the operator's
+   * own window. That window is never adopted: every tab the operator moved
+   * out of the group would still count as papio's to close. A stored work
+   * window that still holds an owned tab is kept, so tabs from before a
+   * settings change are still retired. */
   async adoptWorkWindowFromOwnedMembers(
     ledger: Record<string, SurfaceBirthRecord>,
+    groupIsContainer: boolean,
   ): Promise<void> {
     if (this.deps.tabs.query === undefined) return;
     const owned: TabInfo[] = [];
@@ -1334,7 +1341,9 @@ export class SurfaceLifecycle {
     const current = this.ctx.store().workWindowID;
     if (current !== undefined && owned.some((tab) => tab.windowId === current))
       return;
-    const adopted = owned.find((tab) => tab.windowId !== undefined)?.windowId;
+    const adopted = groupIsContainer
+      ? undefined
+      : owned.find((tab) => tab.windowId !== undefined)?.windowId;
     if (adopted !== current) {
       await this.ctx.update((s) => {
         const next = { ...s };

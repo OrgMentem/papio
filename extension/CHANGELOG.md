@@ -230,6 +230,9 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **A tab you drag out of the *papio* group stays open.** In tab-group mode,
+  after the browser had restarted the extension's background worker, *papio*
+  took your whole window for its own and closed such a tab with its paper.
 - **A finished paper's tab closes in every window.** With papers in the tab
   groups of two windows, *papio* could close only those in the group it used
   last; the others stayed open for good.

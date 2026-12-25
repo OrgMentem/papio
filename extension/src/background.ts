@@ -5814,7 +5814,10 @@ export class Bridge {
       await this.hydrateClaimObservationOutbox();
       const ledger = await this.surfaces.snapshotTabLedger();
       await this.reconcileHandoffGroups();
-      await this.surfaces.adoptWorkWindowFromOwnedMembers(ledger);
+      await this.surfaces.adoptWorkWindowFromOwnedMembers(
+        ledger,
+        (await this.handoffSurface()) === "tab-group",
+      );
       this.rehydrateBrowserHolderGenerationFromMaterializations();
       await this.surfaces.replayPendingCloseTombstones();
       await this.reconcileNavigationErrorMarkers();
