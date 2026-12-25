@@ -75,6 +75,11 @@ the extension recognizes the fresh service, closes its stale connection,
 reconnects, and re-offers your saved browser jobs. It re-offers them within
 about two seconds and does not duplicate browser tabs.
 
+If you installed the service with `papio daemon install`, `papio daemon stop` says
+so, and the service does not start the daemon again until your next sign-in. To
+restart it under the service in one step, run `papio daemon install`. See
+[Keep the background service running](user-guide.md#keep-the-background-service-running).
+
 If a handoff is still stale after the service is back, reload the extension using
 the procedure above, then inspect `papio actions list` and `papio status`.
 Do not cancel a job merely because its old popup row is stale.
@@ -243,7 +248,8 @@ report not OK. The checks below explain the common ones; run `papio doctor --jso
 | `access_mode` | An explicit allowed access mode is configured. | Set `access_mode` to `conservative`, `assisted`, or `delegated`; `papio init` creates a conservative profile. |
 | `fetch_policy` | HTTPS-only fetch policy is active. | A warning means `fetch.allow_http_loopback` is on; disable it outside loopback fixture work. |
 | `data_dir` | The data directory is private and writable. | Correct ownership or permissions so *papio* can create and write the configured directory. |
-| `retraction` | The latest Retraction Watch fetch succeeded, and the last successful sweep is less than 48 hours old. | `SKIP` means the source is disabled or no sweep has completed. `WARN` means the latest fetch failed, the last success is older than 48 hours, or the local status is invalid. Check access to `api.labs.crossref.org`, keep the daemon running through its next daily maintenance sweep, or follow the row's cache repair instruction. |
+| `daemon_service` | The background service from `papio daemon install` is registered. The row also says when the running daemon was started outside it. | `SKIP` means the service is not installed, which is fine, or that it serves another config. `WARN` means the service is no longer registered or its `papio` program is gone: run `papio daemon install` again. |
+| `retraction` | The latest Retraction Watch fetch succeeded, and the last successful sweep is less than 48 hours old. | `SKIP` means the source is disabled or no sweep has completed. `WARN` means the latest fetch failed, the last success is older than 48 hours, or the local status is invalid. Check access to `api.labs.crossref.org`, keep the daemon running through its next daily maintenance sweep (`papio daemon install` does that across restarts), or follow the row's cache repair instruction. |
 | `config_permissions` | The config is user-only. | A missing config is a warning; create it with `papio init`. A group/world-readable config is a failure; set it to mode `0600`. |
 | `config_ignored_settings` | Only emitted as `WARN`. | The config still sets a key this *papio* no longer supports, such as `browser.native_viewer_helper`. *papio* ignores the value. Delete the key from the config file. |
 | `database` | The local database passed its integrity and version checks. | If unavailable in this run, run doctor through the background service. For an integrity failure, restore a verified backup before acquiring more work. |

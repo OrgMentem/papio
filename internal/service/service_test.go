@@ -238,7 +238,8 @@ func TestInstallAndUninstallCommands(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := []string{
-			"schtasks /create /f /tn papio daemon reader /xml " + manager.DefinitionPath(), "schtasks /run /tn papio daemon reader",
+			"schtasks /create /f /tn papio daemon reader /xml " + manager.DefinitionPath(),
+			"schtasks /end /tn papio daemon reader", "schtasks /run /tn papio daemon reader",
 			"schtasks /query /tn papio daemon reader", "schtasks /end /tn papio daemon reader", "schtasks /delete /f /tn papio daemon reader",
 		}
 		if !slices.Equal(*calls, want) {

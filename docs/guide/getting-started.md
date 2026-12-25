@@ -182,6 +182,11 @@ The interactive setup asks for:
    account ID. If Zotero is installed with a resolver already configured,
    `papio init` offers it as the default. For scripted setup, use
    `--institution-url`.
+6. Whether to start *papio* when you sign in. It defaults to no. Answer yes if
+   you plan to use watches: see
+   [Keep the background service running](user-guide.md#keep-the-background-service-running).
+   The question does not appear where *papio* cannot install the service, or
+   when it is already installed.
 
 ```sh
 papio init --institution-url "https://university.primo.exlibrisgroup.com/discovery/search?vid=UNIV:LIBRARY"
@@ -210,6 +215,7 @@ These flags set the corresponding setup values:
 | `--extension-id` | Chrome extension ID permitted to reach the connector. |
 | `--firefox-extension-id` | Firefox add-on ID permitted to reach the connector. |
 | `--check-updates` | Allow a once-daily GitHub releases check for new *papio* and zotio versions (default `true`). |
+| `--install-service` | Run the daemon as a background service that starts when you sign in, like `papio daemon install` (default `false`). |
 | `--non-interactive` | Do not prompt; retain existing values unless a flag overrides them. |
 | `--skip-browser` | Skip Chrome extension and connector setup. |
 

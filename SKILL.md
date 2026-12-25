@@ -100,7 +100,8 @@ Non-obvious facts that defy reasonable assumptions — read before running comma
 - **Most commands autostart the daemon; `daemon status`, `daemon stop`, and `doctor` do
   not** — that is what makes `doctor` able to report the daemon as down instead of
   papering over it. There is no `daemon restart`: stop it and let the next command start
-  the new one.
+  the new one. After a reboot nothing runs until a command or the browser starts the
+  daemon; for unattended watches, suggest `papio daemon install`, and let the user decide.
 - **papio never logs in, accepts terms, solves CAPTCHAs, or automates MFA.** Those park
   as human actions by design, and `access_mode` decides how far it goes:
   `conservative` records an institutional route without opening it, `assisted` opens it

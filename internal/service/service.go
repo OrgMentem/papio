@@ -326,6 +326,9 @@ func (m *Manager) Install(ctx context.Context, spec Spec) error {
 		if out, err := m.Run(ctx, "schtasks", "/create", "/f", "/tn", m.taskName(), "/xml", path); err != nil {
 			return commandError("schtasks /create", out, err)
 		}
+		// A supervisor whose daemon was just stopped can still be exiting, and
+		// a task that is running ignores /run. /end fails when none is.
+		_, _ = m.Run(ctx, "schtasks", "/end", "/tn", m.taskName())
 		if out, err := m.Run(ctx, "schtasks", "/run", "/tn", m.taskName()); err != nil {
 			return commandError("schtasks /run", out, err)
 		}

@@ -124,6 +124,18 @@ Read this reference before work in this area. Paths in code spans and commands a
   doing in `papio.daemon.json`; and `papio init`, which opens the store
   in-process, does not take the lock. `papio mcp` opens no store: it is a client of
   the daemon's socket (see [CLI and MCP](cli-and-mcp.md)).
+- **`papio daemon install` registers a user service, and only a failed daemon is
+  restarted.** `internal/service` writes a launchd agent, a systemd user unit or a
+  Windows logon task whose definition carries its own `service.Spec` as a comment;
+  a definition without that comment is someone else's and is never replaced or
+  removed. The service runs `papio daemon --supervised` (hidden flag), which records
+  `supervised` in `papio.daemon.json`. A supervised daemon that finds another daemon
+  in place must exit **0** (`internal/cli/daemon_service.go:yieldToRunningDaemon`),
+  because launchd and systemd restart every failure. `daemon stop` also ends with 0,
+  so the deploy order above still holds, but the daemon that the next command
+  autostarts runs outside the service until the next sign-in or another `papio daemon
+  install`. Task Scheduler does not restart a program that failed, so the Windows
+  task runs the hidden `papio daemon supervise`, which does.
 - **macOS TCC can hang the daemon's `open(2)` on `~/Downloads/papio` — and every
   `make dev-deploy` re-arms it.** `download_adoption_root` lives under `~/Downloads`
   (it must: Chrome's `onDeterminingFilename` can only steer downloads to relative

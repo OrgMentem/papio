@@ -789,6 +789,20 @@ papio daemon
 | --- | --- | --- | --- |
 | `--socket` | `string` |  | Unix socket path |
 
+### `papio daemon install`
+
+Run the daemon as a background service that starts when you sign in
+
+Register the daemon with your own service manager and start it: a launchd agent on macOS, a systemd user unit on Linux, a logon task on Windows. The service starts the daemon when you sign in and restarts it after a crash, so watches, retries and alerts run with no browser or terminal open. It needs no administrator rights. The service runs the papio binary you invoked with the current --config. There is one service for each user: installing it again updates it, restarts the daemon under it, and moves it to the current --config. A running daemon is stopped first. --uninstall stops the service and removes it; papio commands and the browser then start the daemon when they need it.
+
+```
+papio daemon install [flags]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--uninstall` | `bool` | `false` | stop the service and remove it |
+
 ### `papio daemon status`
 
 Check the running daemon without autostarting one
@@ -1206,6 +1220,7 @@ papio init [flags]
 | `--email` | `string` |  | contact email for polite API pools |
 | `--extension-id` | `string` |  | Chrome extension ID allowed to reach the native host, or an unpacked extension folder path (papio computes its ID) |
 | `--firefox-extension-id` | `string` |  | Firefox add-on ID allowed to reach the native host |
+| `--install-service` | `bool` | `false` | run the daemon as a background service that starts when you sign in (see papio daemon install) |
 | `--institution-url` | `string` |  | library discovery or resolver URL; papio derives the OpenURL base |
 | `--libkey-library-id` | `string` |  | numeric Third Iron library id, or a BrowZine/LibKey.io URL containing /libraries/<id>; enables LibKey link routing (blank disables) |
 | `--non-interactive` | `bool` | `false` | do not prompt; retain existing values unless a flag overrides them |

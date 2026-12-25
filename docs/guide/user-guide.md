@@ -1287,6 +1287,54 @@ or miss a work. arXiv lists the newest papers first, and PubMed in a watch lists
 the most recently added records first, so they can only repeat a work. The
 deeper scan is a rolling sweep, not proof that *papio* saw every match.
 
+### Keep the background service running
+
+Watches, alert digests, the paced drive, delivery polls and Zotero retries run
+inside the *papio* background service. A command or the browser extension starts
+that service when it needs it, and it then keeps running after you close them.
+It does not come back by itself after you restart the computer or sign out, or
+after a crash. To have it start when you sign in, install it once:
+
+```sh
+papio daemon install
+```
+
+This registers the service with your own account and starts it. It needs no
+administrator rights:
+
+| System | What it creates |
+| --- | --- |
+| macOS | A launchd agent, `~/Library/LaunchAgents/com.orgmentem.papio.plist` |
+| Linux | A systemd user unit, `~/.config/systemd/user/papio.service` |
+| Windows | A scheduled task that runs when you sign in, `papio daemon <user name>` |
+
+The service restarts the daemon after a crash. `papio daemon stop` still stops
+it, and it stays stopped until your next sign-in, the next *papio* command or the
+browser starts it. A daemon that a command or the browser starts runs outside the
+service, so a crash does not restart it. Run `papio daemon install` again to put
+it back under the service, and also after you move the `papio` program.
+
+- **One service for each user.** It runs the config you installed it with. If you
+  run `papio --config other.toml daemon install`, the service moves to that config.
+- **Shell variables.** The service gets your `PATH` from the time of the install,
+  but no other variable from your shell, except the ones that move *papio*'s
+  config or your downloads folder. If you keep a key in an environment variable,
+  store it with `papio config credentials set` instead. On Windows the task gets
+  your account's environment.
+- **Linux: running after you sign out.** systemd stops your services when you sign
+  out. To keep them, run `loginctl enable-linger`. A service that starts before you
+  sign in cannot read keys from a locked keyring. A system without systemd needs
+  its own service definition that runs `papio daemon`.
+- **macOS: Downloads access.** macOS can ask whether *papio* may open your
+  Downloads folder, even if your terminal already may. Allow it, or *papio* cannot
+  pick up browser downloads.
+
+`papio doctor` shows the service in its `daemon_service` row. To remove it:
+
+```sh
+papio daemon install --uninstall
+```
+
 ### Alert-only watches: report first, acquire on demand
 
 `--mode alert` runs the same discovery and ownership filtering but records new
