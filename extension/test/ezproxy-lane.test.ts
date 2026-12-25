@@ -5,6 +5,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE } from "../src/protocol";
 import { isAuthenticationURL, isEZproxyLoginURL, isNonLandingURL, isSignInPathURL } from "../src/keepalive";
+import type { SignInLifecycle } from "../src/signin-surface";
 import { cleanup, flush, harness, jobID, observationOf, tabID, until, v2Features } from "./agent-loop-v2-harness";
 
 afterEach(cleanup);
@@ -27,8 +28,14 @@ for (const proxy of ["ezproxy.example.edu", "login.ezproxy.example.edu"]) {
 
   test(`${proxy}: the proxy's login form is a sign-in wait that ends on the article`, async () => {
     const h = await open(loginHTML);
+    const signIn = Reflect.get(h.bridge, "signIn") as SignInLifecycle;
+    await signIn.surfaceOpened(jobID, tabID);
     await h.arrive(tabID, start);
     await until(() => h.job()?.status === "auth_pending");
+    await until(() => !h.drives().has(jobID));
+    await flush();
+    // Nothing may retire the tab while the person signs in there.
+    expect(await signIn.holdsTab(tabID)).toBe(true);
     expect(h.of("auth_pending")).toHaveLength(1);
     expect(h.drives().has(jobID)).toBe(false);
     expect(h.of("provider_outcome")).toHaveLength(0);
@@ -49,9 +56,12 @@ for (const proxy of ["ezproxy.example.edu", "login.ezproxy.example.edu"]) {
 
   test(`${proxy}: a refusal at the login address is read, not waited on, and proves no session`, async () => {
     const h = await open(refusalHTML);
+    const signIn = Reflect.get(h.bridge, "signIn") as SignInLifecycle;
+    await signIn.surfaceOpened(jobID, tabID);
     await h.arrive(tabID, start);
     await h.started();
     expect(observationOf(await h.decision(1)).page.host).toBe(proxy);
+    expect(await signIn.holdsTab(tabID)).toBe(false);
     expect(h.of("auth_pending")).toHaveLength(0);
     expect(h.backend.store.authEvidenceByOrigin ?? {}).toEqual({});
   });
