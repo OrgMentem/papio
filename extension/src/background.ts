@@ -876,12 +876,20 @@ export function isBotChallenge(doc: Document | null): boolean {
         '[id*="cf-chl-"], [class*="cf-chl-"], ' +
         '#captcha-box .main-wrapper[role="main"]',
     ) !== null;
+  const challengePhrase =
+    /verif(?:y|ying)\s+you\s+are\s+human|checking\s+your\s+browser|needs\s+to\s+review\s+the\s+security\s+of\s+your\s+connection/i;
+  // An interstitial replaces the article and publishes no citation metadata.
+  // On a page that does, these words in the text are the article's own
+  // subject (or a script's labels), so only a challenge title or a widget counts.
+  const namesArticle =
+    root.querySelector(
+      'meta[name^="citation_" i], meta[name="publication_doi" i]',
+    ) !== null;
   const challengeWords =
     /^just a moment/i.test(title) ||
     /are\s+you\s+a\s+robot\??/i.test(title) ||
-    /verif(?:y|ying)\s+you\s+are\s+human|checking\s+your\s+browser|needs\s+to\s+review\s+the\s+security\s+of\s+your\s+connection/i.test(
-      `${title}\n${text}`,
-    );
+    (!namesArticle && challengePhrase.test(title)) ||
+    ((!namesArticle || turnstileStructural) && challengePhrase.test(text));
   return hardStructural || challengeWords || (turnstileStructural && challengeWords);
 }
 
@@ -896,7 +904,14 @@ export function isRedirectLoopPage(
   const root: Document = doc ?? document;
   const title = (root.title ?? "").trim().slice(0, 256);
   const text = (root.body?.textContent ?? "").slice(0, 40_000);
+  // As in isBotChallenge: a page with citation metadata is an article, and an
+  // article may be about redirects.
+  const namesArticle =
+    root.querySelector(
+      'meta[name^="citation_" i], meta[name="publication_doi" i]',
+    ) !== null;
   const genericLoop =
+    !namesArticle &&
     /\btoo\s+many\s+redirects\b|\berr_too_many_redirects\b|\bredirect\s+loop\b/i.test(
       `${title}\n${text}`,
     );
@@ -942,16 +957,25 @@ export function assessDrivenPage(
         '[id*="cf-chl-"], [class*="cf-chl-"], ' +
         '#captcha-box .main-wrapper[role="main"]',
     ) !== null;
+  const challengePhrase =
+    /verif(?:y|ying)\s+you\s+are\s+human|checking\s+your\s+browser|needs\s+to\s+review\s+the\s+security\s+of\s+your\s+connection/i;
+  // An interstitial replaces the article and publishes no citation metadata.
+  // On a page that does, these words in the text are the article's own
+  // subject (or a script's labels), so only a challenge title or a widget counts.
+  const namesArticle =
+    root.querySelector(
+      'meta[name^="citation_" i], meta[name="publication_doi" i]',
+    ) !== null;
   const challengeWords =
     /^just a moment/i.test(title) ||
     /are\s+you\s+a\s+robot\??/i.test(title) ||
-    /verif(?:y|ying)\s+you\s+are\s+human|checking\s+your\s+browser|needs\s+to\s+review\s+the\s+security\s+of\s+your\s+connection/i.test(
-      `${title}\n${text}`,
-    );
+    (!namesArticle && challengePhrase.test(title)) ||
+    ((!namesArticle || turnstileStructural) && challengePhrase.test(text));
   if (hardStructural || challengeWords || (turnstileStructural && challengeWords)) {
     return { kind: "challenge" };
   }
   const genericLoop =
+    !namesArticle &&
     /\btoo\s+many\s+redirects\b|\berr_too_many_redirects\b|\bredirect\s+loop\b/i.test(
       `${title}\n${text}`,
     );

@@ -230,6 +230,11 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **An article about CAPTCHAs or redirects is no longer mistaken for one.**
+  A page whose text only mentioned a "redirect loop" or "verify you are human"
+  was treated as a security check: *papio* asked you to clear a check that did
+  not exist and paused that provider for ten minutes. On a page that carries
+  citation metadata, only a challenge title or a real challenge widget counts.
 - **A sign-in that ends on the identity provider's "stale request" page now
   recovers.** Some identity providers show that page after a completed
   sign-in when their own session cookie is old, and every later sign-in then

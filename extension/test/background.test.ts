@@ -9656,6 +9656,46 @@ test("driven-page assessment separates challenge, load failure, redirect loop, a
     "example.co.uk",
   );
 });
+test("an article about redirects or CAPTCHAs is not a redirect loop or a challenge", () => {
+  const page = (meta: string, body: string): Document => {
+    const window = new Window({
+      url: "https://dl.acm.org/doi/10.1145/1000000.1000001",
+      settings: { disableJavaScriptEvaluation: true, disableJavaScriptFileLoading: true },
+    });
+    window.document.write(
+      `<html><head><title>A study of the web</title>${meta}</head><body>${body}</body></html>`,
+    );
+    return window.document as unknown as Document;
+  };
+  const subjects = [
+    "<main>We measure how often a redirect loop ends in too many redirects.</main>",
+    "<main>CAPTCHAs ask a visitor to verify you are human while checking your browser.</main>",
+    '<main>Abstract</main><script>const labels = { wait: "Checking your browser" };</script>',
+  ];
+  for (const meta of [
+    '<meta name="citation_title" content="A study of the web">',
+    '<meta name="citation_doi" content="10.1145/1000000.1000001">',
+    '<meta name="publication_doi" content="10.1145/1000000.1000001">',
+  ])
+    for (const body of subjects) {
+      const article = page(meta, body);
+      expect(assessDrivenPage(article)).toEqual({ kind: "normal" });
+      expect(isBotChallenge(article)).toBe(false);
+      expect(isRedirectLoopPage(article)).toBe(false);
+    }
+  const cited = '<meta name="citation_title" content="A study of the web">';
+  // A real check drawn over an article page keeps its own markers.
+  for (const body of [
+    '<form id="challenge-form"></form>',
+    '<p>Verify you are human to continue</p><div class="cf-turnstile"></div>',
+  ]) {
+    expect(assessDrivenPage(page(cited, body)).kind).toBe("challenge");
+    expect(isBotChallenge(page(cited, body))).toBe(true);
+  }
+  // The same words on a page that names no article still decide alone.
+  expect(assessDrivenPage(page("", subjects[0]!)).kind).toBe("redirect_loop");
+  expect(assessDrivenPage(page("", subjects[1]!)).kind).toBe("challenge");
+});
 test("a Turnstile widget alone is not a challenge", () => {
   // doi.org embeds a Turnstile widget in the error-report form of every "DOI
   // Not Found" 404, and blogs embed one in comment widgets. Both read as
