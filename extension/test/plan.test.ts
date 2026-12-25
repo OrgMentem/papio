@@ -1192,3 +1192,24 @@ test("ClinicalKey binds the article title without toolbar text or section headin
   );
   expect(wrongWork).toMatchObject({ verdict: { kind: "wrong_work" }, required_consequence: "none" });
 });
+
+// Reference managers store rich-text titles ("<i>Escherichia coli</i>") and the
+// daemon passes them on as written. The page prints the same title without
+// tags, so the tags must not decide which paper it is.
+test("inline markup in a requested title is not a different work", () => {
+  const spec = adapters.find((candidate) => candidate.id === "oup")!;
+  const html = (title: string): string =>
+    `<html><head><meta name="citation_title" content="${title}"></head>` +
+    '<body><a class="article-pdfLink" href="/article-pdf/1/1.pdf">PDF</a></body></html>';
+  const kind = (page: string, title: string): string =>
+    verdictOf(planExecution(
+      parseHTML(html(page), "https://academic.oup.com/example/article/1/1/1/1"),
+      spec, { title }, { access_mode: "delegated" },
+    )).kind;
+  expect(kind("Escherichia coli growth in H2O", "<i>Escherichia coli</i> growth in H<sub>2</sub>O")).toBe("article");
+  expect(kind("Escherichia coli growth", '<span style="font-variant:small-caps;">Escherichia</span> coli growth')).toBe("article");
+  expect(kind("&lt;i&gt;Escherichia coli&lt;/i&gt; growth", "Escherichia coli growth")).toBe("article");
+  // Only tags go: comparison signs and every word still count.
+  expect(kind("Effects where p &lt; 0.05 and n &gt; 3", "Effects where p < 0.05 and n > 3")).toBe("article");
+  expect(kind("Escherichia coli growth", "<i>Escherichia coli</i> decline")).toBe("wrong_work");
+});

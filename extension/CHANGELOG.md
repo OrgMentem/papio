@@ -230,6 +230,10 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **A title with italics or subscripts matches its page.** Reference managers
+  store titles such as "<i>Escherichia coli</i>"; the tags made *papio* report
+  "Wrong paper reached" on the right page at providers it checks by title, and
+  at any provider when the title was short.
 - **A sign-in page is judged by itself, not by the address it returns to.** An
   organisation chooser or sign-in page whose return address contained a word
   such as "error" or "expired" (a "measurement-error-models" article) was

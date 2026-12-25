@@ -874,6 +874,28 @@ test.skipIf(!fixtureExists("proquest", "success"))(
   },
 );
 
+// The effect executor re-reads the page title with its own copy of plan.ts's
+// normalization, so a title it bound through inline tags must re-validate.
+test("a page title with escaped inline tags re-validates in the effect executor", async () => {
+  const href = "https://academic.oup.com/example/article/1/1/1/1";
+  const doc = parseHTML(
+    '<html><head><meta name="citation_title" content="&lt;i&gt;Escherichia coli&lt;/i&gt; growth"></head>' +
+      '<body><a class="article-pdfLink" href="/article-pdf/1/1.pdf">PDF</a></body></html>',
+    href,
+  );
+  const spec = adapters.find((a) => a.id === "oup") as AdapterSpec;
+  const plan = planExecution(doc, spec, { title: "Escherichia coli growth" }, { access_mode: "delegated" }) as Plan;
+  expect(plan.verdict.kind).toBe("article");
+  const prev = { document: globalThis.document, location: globalThis.location };
+  Object.assign(globalThis, { document: doc, location: { href, origin: "https://academic.oup.com" } });
+  try {
+    expect(await executePlannedPageEffect(plan, spec.download as DownloadRule))
+      .toEqual({ ok: true, url: "https://academic.oup.com/article-pdf/1/1.pdf" });
+  } finally {
+    Object.assign(globalThis, prev);
+  }
+});
+
 // THE defect behind "papio sees the article and never downloads it".
 //
 // `planExecution` runs in the page, its result is serialized back to the

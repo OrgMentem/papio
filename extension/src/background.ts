@@ -2873,12 +2873,13 @@ export async function executePlannedPageEffect(
       );
     }
     // Same normalization as plan.ts's normalizeTitle (this function is
-    // injected into the page, so it cannot import it): case, diacritics,
-    // dashes, punctuation and whitespace are typography, not identity. The
+    // injected into the page, so it cannot import it): case, inline tags,
+    // diacritics, dashes, punctuation and whitespace are typography, not identity. The
     // plan already bound `requested` in that form; re-read the page the same
     // way or an entitled ProQuest docview refuses its own plan here.
     const normalizeTitle = (raw: string): string =>
       raw.toLowerCase().normalize("NFD")
+        .replace(/<\/?(?:i|b|u|em|strong|sub|sup|sc|scp|span)(?:\s[^<>]*)?\/?>/g, "")
         .replace(/\p{M}/gu, "")
         .replace(/[\p{Pd}\u2212]+/gu, " ")
         .replace(/[^\p{L}\p{N}\s]/gu, "")

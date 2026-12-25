@@ -555,8 +555,12 @@ export function planExecution(
     }
     return normalized;
   };
+  // Reference managers and registries keep inline tags in a title
+  // ("<i>Escherichia coli</i>"). They are typography too: left in, the tag
+  // names fuse with the words and every correct page reads as another work.
   const normalizeTitle = (raw: string): string =>
     raw.toLowerCase().normalize("NFD")
+      .replace(/<\/?(?:i|b|u|em|strong|sub|sup|sc|scp|span)(?:\s[^<>]*)?\/?>/g, "")
       .replace(/\p{M}/gu, "")
       .replace(/[\p{Pd}\u2212]+/gu, " ")
       .replace(/[^\p{L}\p{N}\s]/gu, "")
