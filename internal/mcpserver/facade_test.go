@@ -313,3 +313,22 @@ func TestFacadeRunRejectsUnknownFlagAndHiddenCommand(t *testing.T) {
 		t.Errorf("hidden command should not be runnable: %s", toolText(res))
 	}
 }
+
+// A follower never returns, so an MCP call must not be able to start one. The
+// command itself stays, and papio_changes serves the same feed in pages.
+func TestFacadeHidesActivityFollow(t *testing.T) {
+	c := newFacadeClient(t)
+	res := runTool(t, c, "papio_command_search", map[string]any{"name": "activity"})
+	if res.IsError || !strings.Contains(toolText(res), `"before-seq"`) {
+		t.Fatalf("activity detail = %s", toolText(res))
+	}
+	for _, flag := range []string{"follow", "after-seq", "batch"} {
+		if strings.Contains(toolText(res), `"name": "`+flag+`"`) || strings.Contains(toolText(res), `"name":"`+flag+`"`) {
+			t.Errorf("activity detail exposes --%s", flag)
+		}
+	}
+	res = runTool(t, c, "papio_command_run", map[string]any{"name": "activity", "flags": map[string]any{"follow": true}})
+	if !res.IsError || !strings.Contains(toolText(res), "does not expose --follow") {
+		t.Fatalf("activity --follow over MCP = %v %s", res.IsError, toolText(res))
+	}
+}

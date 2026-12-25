@@ -20,6 +20,7 @@ func newActivityCommand(opt *options) *cobra.Command {
 	var limit int
 	var jobID string
 	var beforeSeq int64
+	var following activityFollowFlags
 	command := &cobra.Command{
 		Use:         "activity",
 		Short:       "Show recent daemon activity",
@@ -28,6 +29,12 @@ func newActivityCommand(opt *options) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if beforeSeq < 0 {
 				return usagef("--before-seq must be non-negative")
+			}
+			if err := following.validate(cmd); err != nil {
+				return err
+			}
+			if following.follow {
+				return followActivity(cmd.Context(), opt, following, cmd.Flags().Changed("after-seq"), jobID)
 			}
 			var page api.ActivityPage
 			if err := opt.call(cmd.Context(), "activity.list", map[string]any{
@@ -61,6 +68,7 @@ func newActivityCommand(opt *options) *cobra.Command {
 	command.Flags().IntVar(&limit, "limit", 30, "maximum activity rows (1-200)")
 	command.Flags().StringVar(&jobID, "job", "", "filter activity to one job ID")
 	command.Flags().Int64Var(&beforeSeq, "before-seq", 0, "show only events older than this sequence number (the seq of the last row of the previous page); 0 starts at the newest")
+	following.register(command)
 	return command
 }
 
