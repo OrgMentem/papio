@@ -32634,3 +32634,20 @@ test("a tab the operator dragged out of papio's group in their own window surviv
   await answerCloseRequests(r, from, 1, "unclaimed");
   expect(r.tabs.removed).not.toContain(t);
 });
+
+test("closing papio's group with two papers in it raises one toast window, not two", async () => {
+  const jobs = ["job_group_t1", "job_group_t2"].map((job_id, i) => ({
+    job_id, tab_id: 400 + i, offered_at: 1_700_000_000_000, expires_at: 1_800_000_000_000,
+    status: "accepted", provider_hosts: [PROVIDER_HOST], parked_with_tab: true, access_mode: "delegated",
+  })) as unknown as ActiveJob[];
+  const h = makeHarness({ ...emptyStore(), activeJobs: jobs }, { windows: true, tabGroups: true, handoffSurface: "tab-group" });
+  installManagedTabLedger(h, {});
+  h.tabs.seed({ id: 400, url: `https://${PROVIDER_HOST}/stable/1` });
+  h.tabs.seed({ id: 401, url: `https://${PROVIDER_HOST}/stable/2` });
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  await Promise.all([h.tabs.userClose(400), h.tabs.userClose(401)]);
+  for (let i = 0; i < 300; i += 1) await Promise.resolve();
+  const open = [...h.windows!.live.keys()];
+  expect(open.length).toBe(1);
+});

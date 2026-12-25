@@ -368,8 +368,20 @@ export class ToastDelivery {
 
   /** Raise the seventh surface for a loss papio observed itself, or for
    * papio's own close of a paper it filed. Returns whether a surface was
-   * delivered, so the caller can fall back to silence rather than assume. */
-  async raiseToast(payload: ToastPayload): Promise<boolean> {
+   * delivered, so the caller can fall back to silence rather than assume.
+   *
+   * One at a time: a raise retires the previous toast window by its id, and a
+   * window still being created has none yet, so two raises at once left two
+   * windows with only one tracked. */
+  raiseToast(payload: ToastPayload): Promise<boolean> {
+    const raised = this.raiseChain.then(() => this.raiseToastUnlocked(payload));
+    this.raiseChain = raised.catch(() => undefined);
+    return raised;
+  }
+
+  private raiseChain: Promise<unknown> = Promise.resolve();
+
+  private async raiseToastUnlocked(payload: ToastPayload): Promise<boolean> {
     // A papio surface already in front reports the same event, and Decision 9's
     // presence hint is exactly the signal for that. Interrupting a researcher
     // who is looking at the popup would be a duplicate, not an aid.

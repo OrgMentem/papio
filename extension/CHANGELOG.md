@@ -230,6 +230,8 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **Closing several papers at once shows one notice.** Two tabs closed
+  together left two notice windows open, and *papio* could close only one.
 - **A tab you drag out of the *papio* group stays open.** In tab-group mode,
   after the browser had restarted the extension's background worker, *papio*
   took your whole window for its own and closed such a tab with its paper.
