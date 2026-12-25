@@ -746,6 +746,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		protocol.ZoteroAutoFetchFeature,
 		unavailableRecoveryFeature,
 		triageRetryFeature,
+		workAcquireFeature,
 	}
 	var grabs *grab.Service
 	var cohorts *batch.Cohorts
@@ -3538,7 +3539,7 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 	}
 	if b.arbitration.holderSession() == nil || b.arbitration.holderSession().ID != sessionID {
 		switch msg.Type {
-		case protocol.MsgPageAcquire, protocol.MsgTriageSnapshotRequest, protocol.MsgTriageCountsRequest,
+		case protocol.MsgPageAcquire, protocol.MsgWorkAcquire, protocol.MsgTriageSnapshotRequest, protocol.MsgTriageCountsRequest,
 			protocol.MsgPageBulkStatusRequest, protocol.MsgPageBulkSubmitRequest, protocol.MsgPageBulkSubmitV2Request,
 			protocol.MsgPdfGrabRequest, protocol.MsgPdfGrabStatusRequest, protocol.MsgPdfGrabAbandonRequest,
 			protocol.MsgPdfGrabSuggestRequest, protocol.MsgPdfGrabConfirmRequest,
@@ -3610,6 +3611,8 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		return b.activityPage(ctx, msg.Payload.(*protocol.ActivityPageRequestPayload))
 	case protocol.MsgPageAcquire:
 		return b.pageAcquire(ctx, msg.Payload.(*protocol.PageAcquirePayload))
+	case protocol.MsgWorkAcquire:
+		return b.workAcquire(ctx, msg.Payload.(*protocol.WorkAcquirePayload))
 
 	case protocol.MsgTriageSnapshotRequest:
 		return b.triageSnapshot(ctx, msg.Payload.(*protocol.TriageSnapshotRequestPayload))
@@ -6026,64 +6029,12 @@ func (b *Bridge) pageAcquire(ctx context.Context, payload *protocol.PageAcquireP
 	if err != nil {
 		return b.pageAcquireError(err)
 	}
-	liveJobID, validatedJobID, _, err := b.canonicalJobStatus(ctx, "doi", request.Identifiers.DOI)
+	jobID, outcome, err := b.submitBrowserWork(ctx, request, "doi", request.Identifiers.DOI, app.SubmitOptions{})
 	if err != nil {
 		return b.pageAcquireError(err)
-	}
-	if liveJobID != "" {
-		// The reader asked for this paper now, whatever queued it first.
-		if err := b.jobs.RaiseQueueClass(ctx, liveJobID, job.QueueInteractive); err != nil {
-			log.Printf("papio: raise queue class for job %s: %v", liveJobID, err)
-		}
-		ack, err := b.frame(protocol.MsgPageAcquireAck, "", protocol.PageAcquireAckPayload{
-			JobID: liveJobID, Duplicate: true, Outcome: "already_queued",
-		})
-		if err != nil {
-			return nil, err
-		}
-		return []json.RawMessage{ack}, nil
-	}
-	if validatedJobID != "" {
-		ack, err := b.frame(protocol.MsgPageAcquireAck, "", protocol.PageAcquireAckPayload{
-			JobID: validatedJobID, Duplicate: true, Outcome: "already_validated",
-		})
-		if err != nil {
-			return nil, err
-		}
-		return []json.RawMessage{ack}, nil
-	}
-	// The browser session ID is in-memory transport state, not durable user
-	// identity. Persist the explicit unknown principal until a durable,
-	// non-secret multi-user identity is available at this boundary.
-	result, err := b.svc.SubmitWithOptionsAs(ctx, job.PrincipalUnknown, request, app.SubmitOptions{QueueClass: job.QueueInteractive})
-	if err != nil {
-		return b.pageAcquireError(err)
-	}
-	if result.Existing {
-		ack, err := b.frame(protocol.MsgPageAcquireAck, "", protocol.PageAcquireAckPayload{
-			JobID: result.JobID, Duplicate: true, Outcome: "already_queued",
-		})
-		if err != nil {
-			return nil, err
-		}
-		return []json.RawMessage{ack}, nil
-	}
-	// The preflight cannot close the window between itself and the submit: another
-	// route can reach ready/imported in between, and canonical dedupe skips
-	// terminal states so `Existing` never reports it. Recheck rather than claim a
-	// bare "submitted" about a paper papio has already validated.
-	//
-	// The newly created job is still returned and still legitimate — papio
-	// supports re-acquisition, and `liveJobForCanonicalWork` skipping terminals
-	// is what makes that possible. Only the OUTCOME is corrected, so the
-	// researcher learns papio already holds a validated copy.
-	outcome := "submitted"
-	if _, revalidated, _, statusErr := b.canonicalJobStatus(ctx, "doi", request.Identifiers.DOI); statusErr == nil &&
-		revalidated != "" {
-		outcome = "already_validated"
 	}
 	ack, err := b.frame(protocol.MsgPageAcquireAck, "", protocol.PageAcquireAckPayload{
-		JobID: result.JobID, Duplicate: outcome != "submitted", Outcome: outcome,
+		JobID: jobID, Duplicate: outcome != "submitted", Outcome: outcome,
 	})
 	if err != nil {
 		return nil, err

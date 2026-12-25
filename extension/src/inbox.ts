@@ -1,5 +1,6 @@
 // Copyright 2026 OrgMentem. Licensed under MIT.
 
+import { renderWorkEntry, watchWorkReceipts, wireWorkEntry } from "./work-entry";
 import { derivePulseDisplay, pulseIsUnmeasured, requestWorkPulse, type PopupPulseCache } from "./popup";
 import { chromeBackend, getSuccessAckMode, type SuccessAckMode } from "./state";
 import { PDF_GRAB_SUGGEST_FEATURE } from "./deliver";
@@ -329,6 +330,7 @@ async function loadDaemonFeatures(): Promise<void> {
   try {
     const store = await chromeBackend(chrome.storage).load();
     state.daemonFeatures = store.daemonFeatures ?? [];
+    renderWorkEntry(document, state.daemonFeatures);
   } catch {
     // Storage may be unavailable in private/test contexts; keep whatever
     // was last learned rather than silently disabling the picker.
@@ -3787,10 +3789,12 @@ function bootstrap(): void {
   window.addEventListener("pagehide", () => sendInboxPresence(false));
   document.addEventListener("visibilitychange", flushDismissalsWhenHidden);
   boundDocument = document;
+  wireWorkEntry(document);
   void loadSuccessAckMode();
   sendInboxPresence(true);
   render();
   startConnectionGrace();
+  watchWorkReceipts(document, chrome.storage);
   void refreshInbox();
   scheduleCountsPoll();
 }

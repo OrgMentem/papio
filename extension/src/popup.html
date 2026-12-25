@@ -432,6 +432,42 @@
         width: 100%;
       }
 
+      .work-entry {
+        display: grid;
+        gap: var(--space-2);
+        grid-template-columns: minmax(0, 1fr) auto;
+        margin-bottom: var(--space-2);
+      }
+
+      .work-entry[hidden] {
+        display: none;
+      }
+
+      .work-entry > input {
+        appearance: none;
+        background: var(--color-surface);
+        border: 1px solid var(--color-control-border);
+        border-radius: var(--radius-control);
+        color: var(--color-ink);
+        font: inherit;
+        font-size: var(--font-size-small);
+        min-width: 0;
+        padding: var(--space-1) var(--space-3);
+      }
+
+      .work-entry > input::placeholder {
+        color: var(--color-muted);
+      }
+
+      .work-entry > input:focus-visible {
+        outline: 2px solid var(--color-primary);
+        outline-offset: 2px;
+      }
+
+      .work-entry > p {
+        grid-column: 1 / -1;
+      }
+
       .page-acquire-live {
         display: grid;
         gap: var(--space-2);
@@ -1057,6 +1093,14 @@
     <div id="header-add-menu" class="header-add-menu" role="group" aria-label="More ways to add" hidden>
       <button id="header-add-many" type="button">Add all papers in this tab</button>
     </div>
+    <!-- A paper by identifier, for one that is not on this page. Hidden until
+         the daemon says it can answer. The result carries no live role: the
+         popup's one announcer speaks it. -->
+    <form id="work-entry" class="work-entry" hidden>
+      <input id="work-entry-input" type="text" maxlength="2000" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="DOI, PMID, arXiv, ISBN or OpenAlex ID" aria-label="Get a paper by identifier" aria-describedby="work-entry-result" />
+      <button id="work-entry-submit" type="submit">Get paper</button>
+      <p id="work-entry-result" class="popup-result" hidden></p>
+    </form>
     <div id="daemon-status" class="daemon-status" role="status" aria-live="polite" hidden>
       <div id="daemon-status-message" class="daemon-status-message"></div>
       <div id="daemon-status-hint" class="daemon-status-hint"></div>

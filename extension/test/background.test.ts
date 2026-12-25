@@ -3,6 +3,7 @@
 // a fake native port. No real chrome, and no wall-clock timers: every fake
 // emitter awaits the handler promises it triggers, so the flow is deterministic.
 
+import { DirectAcquire, LINK_MENU_ID, SELECTION_MENU_ID } from "../src/direct-acquire";
 import { describe, expect, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { Window } from "happy-dom";
@@ -1874,6 +1875,168 @@ test("relays page acquisition and routes its acknowledgement to the popup", asyn
     job_id: "job_page_acquire_001",
     duplicate: true,
   });
+});
+
+test("work_acquire carries typed text to a capable daemon and returns its answer", async () => {
+  const h = makeHarness();
+  const urls = {
+    runtimeID: "papio-test-id",
+    inboxURL: "chrome-extension://papio-test-id/inbox.html",
+    popupURL: "chrome-extension://papio-test-id/popup.html",
+    historyURL: "chrome-extension://papio-test-id/history.html",
+    optionsURL: "chrome-extension://papio-test-id/options.html",
+    toastURL: "chrome-extension://papio-test-id/toast.html",
+    pageBulkURL: "chrome-extension://papio-test-id/page-bulk.html",
+  };
+  const ask = (input: unknown, url = urls.popupURL) =>
+    handleInboxRuntimeMessage(
+      h.bridge,
+      { type: "papio.work.acquire", request: { input } },
+      { id: urls.runtimeID, url },
+      urls,
+    );
+  const requests = () => h.frames().filter((frame) => frame.type === "work_acquire");
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ daemon_version: CURRENT_DAEMON, features: ["page_acquire"] }));
+  // A daemon without the feature would end the session on the unknown type.
+  expect(await ask("15676839")).toMatchObject({ ok: false, error: { code: "feature_unavailable" } });
+  expect(requests()).toHaveLength(0);
+
+  await h.port.inbound(helloAck({ daemon_version: CURRENT_DAEMON, features: ["page_acquire", "work_acquire_v1"] }));
+  expect(await ask("15676839", "https://publisher.example.edu/")).toMatchObject({ error: { code: "unauthorized" } });
+  expect(await ask("   ")).toMatchObject({ error: { code: "invalid_request" } });
+  expect(await ask("x".repeat(2001))).toMatchObject({ error: { code: "invalid_request" } });
+  expect(await ask(42)).toMatchObject({ error: { code: "invalid_request" } });
+  expect(requests()).toHaveLength(0);
+
+  const exchange = async (input: string, url: string, answer: Record<string, unknown>) => {
+    const reply = ask(input, url);
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    const request = requests().at(-1)!;
+    // No classification here: the daemon receives exactly what was typed.
+    expect(request.payload).toEqual({ request_id: request.payload["request_id"], input: input.trim() });
+    await h.port.inbound({
+      protocol: "papio-browser/1", type: "work_acquire_ack", msg_id: "work-acquire-ack-001", seq: 3,
+      payload: { request_id: request.payload["request_id"], ...answer },
+    });
+    return reply;
+  };
+  expect(
+    await exchange(" arXiv:2301.08745 ", urls.popupURL, { job_id: "job_work_0001", outcome: "submitted", work: "arxiv:2301.08745" }),
+  ).toEqual({ ok: true, job_id: "job_work_0001", outcome: "submitted", work: "arxiv:2301.08745" });
+  expect(await exchange("1234567890", urls.inboxURL, { error: "papio cannot tell" })).toEqual({
+    ok: false, error: { code: "work_acquire", message: "papio cannot tell" },
+  });
+});
+
+/** A right-click on a real Bridge: menu click in, native frame out. */
+function rightClick(h: Harness, click: { linkUrl?: string; selectionText?: string }, url: string) {
+  const shown: unknown[] = [];
+  const tab = { id: 7, url };
+  const direct = new DirectAcquire({
+    acquire: (request) => h.bridge.requestIdentifierAcquire(request),
+    getTab: async () => tab,
+    activeTab: async () => tab,
+    executeScript: async (injection) => {
+      shown.push(injection.args?.[0]);
+      return [{}];
+    },
+    successAckMode: async () => "all",
+  });
+  const done = direct.menuClicked(
+    { menuItemId: click.linkUrl === undefined ? SELECTION_MENU_ID : LINK_MENU_ID, ...click },
+    tab,
+  );
+  return { done, shown };
+}
+
+test("a right-clicked DOI link becomes one page_acquire frame", async () => {
+  for (const [linkUrl, pageURL, origin] of [
+    ["https://doi.org/10.1000/example.42", "https://scholar.example.org/results?q=private", "https://scholar.example.org"],
+    ["https://publisher.example.org/doi/10.1000/example.42", "file:///home/reader/refs.html", "https://doi.org"],
+  ] as const) {
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ daemon_version: CURRENT_DAEMON, features: ["page_acquire"] }));
+    const click = rightClick(h, { linkUrl }, pageURL);
+    await settle();
+    expect(h.frames().at(-1)?.type).toBe("page_acquire");
+    expect(h.frames().at(-1)?.payload).toEqual({
+      url: origin,
+      doi: "10.1000/example.42",
+      source: "context_menu",
+    });
+    await h.port.inbound({
+      protocol: "papio-browser/1",
+      type: "page_acquire_ack",
+      msg_id: "page-acquire-ack-menu",
+      seq: 2,
+      payload: { job_id: "job_context_menu_001" },
+    });
+    await click.done;
+    expect(click.shown).toEqual(["queued"]);
+  }
+});
+
+test("a selected arXiv ID or PMID becomes a one-paper page-bulk submit", async () => {
+  for (const [selectionText, pageURL, key, origin, counts, shown] of [
+    ["arXiv:2401.00001", "https://mail.example.org/inbox/1", "arxiv:2401.00001", "https://mail.example.org", { submitted: 1 }, "queued"],
+    ["arXiv:2401.00001v2", "http://plain.example.org/", "arxiv:2401.00001v2", "https://arxiv.org", { joined: 1 }, "already_queued"],
+    ["PMID: 12345678", "file:///home/reader/refs.html", "pmid:12345678", "https://pubmed.ncbi.nlm.nih.gov", { already_owned: 1 }, "already_held"],
+    ["PMID: 12345678", "https://mail.example.org/", "pmid:12345678", "https://mail.example.org", { invalid: 1 }, "failed"],
+  ] as const) {
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ daemon_version: CURRENT_DAEMON, features: ["page_bulk_acquire_v1"] }));
+    const click = rightClick(h, { selectionText }, pageURL);
+    await settle();
+    const frame = h.frames().at(-1);
+    expect(frame?.type).toBe("page_bulk_submit_request");
+    const payload = frame?.payload as Record<string, unknown>;
+    expect(payload["canonical_keys"]).toEqual([key]);
+    expect(payload["source"]).toEqual({ kind: "browser_page", origin, detector: "context_menu/1" });
+    await h.port.inbound(nativeResult("page_bulk_submit_result", {
+      request_id: payload["request_id"], scan_id: payload["scan_id"],
+      submitted: 0, joined: 0, already_owned: 0, invalid: 0, batch_id: "batch_menu_001", ...counts,
+    }));
+    await click.done;
+    expect(click.shown).toEqual([shown]);
+  }
+});
+
+test("a refused right-click and a daemon without the feature send no frame", async () => {
+  for (const [click, features, shown] of [
+    [{ linkUrl: "https://publisher.example.org/doi/suppl/10.1000/example.42/suppl_file/s1.pdf" }, ["page_acquire", "page_bulk_acquire_v1"], "no_identifier"],
+    [{ selectionText: "12345678" }, ["page_acquire", "page_bulk_acquire_v1"], "no_identifier"],
+    [{ linkUrl: "https://doi.org/10.1000/example.42" }, ["page_bulk_acquire_v1"], "unavailable"],
+    [{ selectionText: "PMID: 12345678" }, ["page_acquire"], "unavailable"],
+  ] as const) {
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ daemon_version: CURRENT_DAEMON, features: [...features] }));
+    const before = h.frames().length;
+    const result = rightClick(h, click, "https://scholar.example.org/");
+    await result.done;
+    expect(h.frames().length).toBe(before);
+    expect(result.shown).toEqual([shown]);
+  }
+});
+
+test("a right-click that wakes the worker waits for the daemon handshake", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  const click = rightClick(h, { linkUrl: "https://doi.org/10.1000/example.42" }, "https://scholar.example.org/");
+  await settle();
+  expect(h.frames().map((frame) => frame.type)).toEqual(["hello"]);
+  await h.port.inbound(helloAck({ daemon_version: CURRENT_DAEMON, features: ["page_acquire"] }));
+  await settle();
+  expect(h.frames().at(-1)?.type).toBe("page_acquire");
+  await h.port.inbound({
+    protocol: "papio-browser/1", type: "page_acquire_ack", msg_id: "page-acquire-ack-wake", seq: 2,
+    payload: { error: "synthetic refusal" },
+  });
+  await click.done;
+  expect(click.shown).toEqual(["failed"]);
 });
 
 test("page acquisition drops a URL-shaped title and refuses an unrepresentable address", async () => {

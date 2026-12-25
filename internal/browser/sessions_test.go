@@ -406,6 +406,11 @@ func TestNonHolderHumanInitiatedFramesAreAdmitted(t *testing.T) {
 				RequestID: "arb-confirm-0001", GrabID: "grab_00000000000000000000000000", JobID: jobID,
 			})
 		}},
+		{"work_acquire", protocol.MsgWorkAcquireAck, func(t *testing.T, _ string) json.RawMessage {
+			return inFrame(t, protocol.MsgWorkAcquire, "", protocol.WorkAcquirePayload{
+				RequestID: "arb-work-0001", Input: "15676839",
+			})
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

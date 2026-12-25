@@ -22,12 +22,14 @@ Read this reference before work in this area. Paths in code spans and commands a
   the **work** normalizer would make `acquire.submit_v2` return `existing: true`
   pointing a ratified consumer at a job for a **different work** (ADR-0010). Do
   not add a second equivalence axis to this split without checking both.
-- **`papio acquire <arg>` is the ONLY bare-string identifier classifier in the tree**
-  (`inferBareIdentifier` in `internal/cli/acquire.go`). Every other entry point — the
+- **`internal/typedid` is the ONLY bare-string identifier classifier in the tree**
+  (`typedid.Classify`). It serves only the places where a person types: `papio acquire <arg>`,
+  the identifier-list file, and the browser's entry box and address-bar keyword, whose text
+  the daemon classifies from `work_acquire.input`. Every other entry point — the
   identifier flags, `papio batch`/MCP via `batch.ParseWork`, the daemon's
   `protocol.Identifiers` ingress, and `ownership.QueryFor` — takes **named fields**. Do not
-  add a second guesser or promote this one into `internal/work`: guessing what someone typed
-  at a shell prompt is a CLI affordance, not a domain rule.
+  add a second guesser (a TypeScript port in the extension included) or promote this one into
+  `internal/work`: guessing what someone typed is an input affordance, not a domain rule.
 - **A PMCID needs its `PMC` prefix everywhere.** PMID and PMCID are separate dense number
   spaces, so a bare number read as the wrong one names a different real article
   (`work.NormalizePMCID`, `ownership`'s `normalizePMCID`, `bibparse`'s `pmcidValue`). It has

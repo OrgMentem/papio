@@ -4,10 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"papio/internal/protocol"
+	"papio/internal/typedid"
 )
 
 // listedIdentifier is one classified line of an identifier-list file.
@@ -25,8 +25,6 @@ func isIdentifierList(data []byte) bool {
 	return len(trimmed) != 0 && trimmed[0] != '{' && trimmed[0] != '['
 }
 
-var pubmedURLRE = regexp.MustCompile(`(?i)^https?://pubmed\.ncbi\.nlm\.nih\.gov/([0-9]+)/?(?:[?#].*)?$`)
-
 // parseIdentifierLines classifies one identifier per line by reusing the
 // positional classifier of `papio acquire <arg>`. Blank and `#` lines are
 // skipped. Any unclassifiable line refuses the whole file, naming its number.
@@ -39,16 +37,9 @@ func parseIdentifierLines(data []byte) ([]listedIdentifier, error) {
 		if text == "" || strings.HasPrefix(text, "#") {
 			continue
 		}
-		arg := text
-		if m := pubmedURLRE.FindStringSubmatch(text); m != nil {
-			arg = "pmid:" + m[1]
-		}
-		ids, err := normalizeIdentifiers([]string{arg}, "", "", "", "", "", "")
+		ids, err := typedid.ClassifyPasted(text)
 		if err != nil {
-			return nil, fmt.Errorf("identifier list line %d: %w", line, err)
-		}
-		if ids == nil {
-			return nil, fmt.Errorf("identifier list line %d: no identifier in %q", line, text)
+			return nil, fmt.Errorf("identifier list line %d: %w", line, withSchemeFlags(err))
 		}
 		listed = append(listed, listedIdentifier{line: line, text: text, ids: ids})
 	}

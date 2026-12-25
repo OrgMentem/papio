@@ -914,6 +914,8 @@ const (
 	MsgHelloAck                        = "hello_ack"
 	MsgPageAcquire                     = "page_acquire"
 	MsgPageAcquireAck                  = "page_acquire_ack"
+	MsgWorkAcquire                     = "work_acquire"
+	MsgWorkAcquireAck                  = "work_acquire_ack"
 	MsgPageCapture                     = "page_capture"
 	MsgPageCaptureRequest              = "page_capture_request"
 	MsgPageCaptureRequestResult        = "page_capture_request_result"
@@ -3096,6 +3098,10 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 			err = p.validate()
 		}
 		msg.Payload = p
+	case MsgWorkAcquire:
+		msg.Payload, err = decodeWorkAcquire(env.Payload, payloadFields)
+	case MsgWorkAcquireAck:
+		msg.Payload, err = decodeWorkAcquireAck(env.Payload, payloadFields)
 	case MsgPageCapture:
 		p := &PageCapturePayload{}
 		if err = browserRequireFields(payloadFields, "host", "scenario", "encoding", "bytes", "body"); err == nil {

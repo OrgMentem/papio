@@ -62,6 +62,18 @@ state, both of which remain authoritative; if injection is refused on a viewer
 or privileged page, the inline popup result stands alone and no broader
 permission or content script is requested.
 
+**Amended 2026-12-25.** The acknowledgement also answers a right-click acquire and
+the acquire-page shortcut (`extension/src/direct-acquire.ts`). Those gestures have
+no popup, so no inline result exists and the chip is the only receipt. Two rules
+above change for them, and only for them. The chip may state a refusal or a
+failure, from the same closed label set (no identifier found, several identifiers,
+not connected, not added), and `SuccessAckMode` hides its successes only, because
+its settings copy promises that errors are never hidden. It is a `status` region
+instead of `aria-hidden`, because no popup announcer has spoken. Everything else
+holds: three seconds, noninteractive, the exact tab and address the gesture was
+made on, no identifier or daemon prose, and no broader permission when a page
+refuses injection.
+
 This surface does not change Decision 3: the daemon remains the sole owner of
 desktop notification policy, and the rejection of browser notification channels
 stands. A page-local acknowledgement inside the tab the researcher already

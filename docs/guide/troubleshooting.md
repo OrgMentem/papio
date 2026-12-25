@@ -229,7 +229,7 @@ holder yields within about ten seconds. If you never want a browser to hold
 the session, disable the *papio* extension there. Only daemon-initiated offers
 and handoffs are holder-routed: a waiting browser is acknowledged with its own
 connection, and anything you initiate yourself — **Acquire this page**,
-**Send PDF**, reading the inbox — still works where you click. Its popup and
+a paper requested by identifier, **Send PDF**, reading the inbox — still works where you click. Its popup and
 inbox stay usable; the holder switch only changes where automatic handoffs
 land. Both surfaces resume by themselves in the browser you claim.
 

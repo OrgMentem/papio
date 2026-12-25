@@ -22,6 +22,8 @@ export type BrowserMessageType =
   | "hello_ack"
   | "page_acquire"
   | "page_acquire_ack"
+  | "work_acquire"
+  | "work_acquire_ack"
   | "page_capture"
   | "page_capture_request"
   | "page_capture_request_result"
@@ -191,6 +193,43 @@ export interface PageAcquireAckPayload {
   /** Absent on an older daemon: fall back to `duplicate`, which stays
    * consistent with this field for exactly that reason. */
   outcome?: "submitted" | "already_queued" | "already_validated";
+  error?: string;
+}
+
+/** Gates work_acquire/work_acquire_ack. A daemon that did not advertise it
+ * rejects the unknown type and ends the session, so nothing may send it. */
+export const WORK_ACQUIRE_FEATURE = "work_acquire_v1";
+
+/** One work the user named in the browser, independent of any page: `input` is
+ * the typed text, which only the daemon classifies, and the structured fields
+ * are its exclusive alternative (identifiers, or title + authors + year). */
+export interface WorkAcquirePayload {
+  request_id: string;
+  input?: string;
+  identifiers?: {
+    doi?: string;
+    pmid?: string;
+    pmcid?: string;
+    arxiv?: string;
+    isbn?: string;
+    openalex?: string;
+  };
+  title?: string;
+  authors?: string[];
+  year?: number;
+  collection?: string;
+  /** Default target collection when `collection` is absent. */
+  label?: string;
+  auto_import?: boolean;
+}
+
+export interface WorkAcquireAckPayload {
+  request_id: string;
+  job_id?: string;
+  duplicate?: boolean;
+  outcome?: "submitted" | "already_queued" | "already_validated";
+  /** What the daemon understood, "<kind>:<normalized value>". */
+  work?: string;
   error?: string;
 }
 
@@ -1781,6 +1820,8 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   hello_ack: true,
   page_acquire: true,
   page_acquire_ack: true,
+  work_acquire: true,
+  work_acquire_ack: true,
   page_capture: true,
   page_capture_request: true,
   page_capture_request_result: true,
@@ -3391,6 +3432,107 @@ export function parseBrowserMessageBytes(text: string): BrowserMessage {
   return parseBrowserMessage(doc);
 }
 
+function nonEmptyText(
+  obj: Record<string, unknown>,
+  key: string,
+  what: string,
+  max: number,
+): string {
+  const value = triageText(obj, key, what, max);
+  if (value === "") fail(`${what}.${key} must be non-empty`);
+  return value;
+}
+
+function validateWorkAcquire(p: Record<string, unknown>): void {
+  const what = "work_acquire";
+  requireFields<WorkAcquirePayload>(p, what, {
+    request_id: "required",
+    input: "optional",
+    identifiers: "optional",
+    title: "optional",
+    authors: "optional",
+    year: "optional",
+    collection: "optional",
+    label: "optional",
+    auto_import: "optional",
+  });
+  correlationID(p, "request_id", what);
+  const structured = "identifiers" in p || "title" in p || "authors" in p || "year" in p;
+  if ("input" in p === structured)
+    fail(`${what} requires either input or structured fields`);
+  if (
+    structured &&
+    !("identifiers" in p) &&
+    !("title" in p && "authors" in p && "year" in p)
+  )
+    fail(`${what} needs identifiers or a title/authors/year tuple`);
+  if ("input" in p) nonEmptyText(p, "input", what, 2000);
+  if ("identifiers" in p) {
+    const ids = asRecord(p["identifiers"], `${what}.identifiers`);
+    requireFields<NonNullable<WorkAcquirePayload["identifiers"]>>(ids, `${what}.identifiers`, {
+      doi: "optional",
+      pmid: "optional",
+      pmcid: "optional",
+      arxiv: "optional",
+      isbn: "optional",
+      openalex: "optional",
+    });
+    const keys = Object.keys(ids);
+    if (keys.length === 0) fail(`${what}.identifiers must be non-empty`);
+    for (const key of keys) nonEmptyText(ids, key, `${what}.identifiers`, 512);
+  }
+  if ("title" in p) nonEmptyText(p, "title", what, 500);
+  if ("authors" in p) {
+    const authors = p["authors"];
+    if (!Array.isArray(authors) || authors.length === 0 || authors.length > 100)
+      fail(`${what}.authors must have 1..100 entries`);
+    for (const author of authors) nonEmptyText({ author }, "author", what, 200);
+  }
+  if ("year" in p && int(p, "year", what, 1000) > 2100)
+    fail(`${what}.year is invalid`);
+  if ("collection" in p) nonEmptyText(p, "collection", what, 200);
+  if ("label" in p) nonEmptyText(p, "label", what, 200);
+  if ("auto_import" in p && typeof p["auto_import"] !== "boolean")
+    fail(`${what}.auto_import must be a boolean`);
+}
+
+function validateWorkAcquireAck(p: Record<string, unknown>): void {
+  const what = "work_acquire_ack";
+  requireFields<WorkAcquireAckPayload>(p, what, {
+    request_id: "required",
+    job_id: "optional",
+    duplicate: "optional",
+    outcome: "optional",
+    work: "optional",
+    error: "optional",
+  });
+  correlationID(p, "request_id", what);
+  if ("error" in p) {
+    if ("job_id" in p || "duplicate" in p || "outcome" in p || "work" in p)
+      fail(`${what}.error excludes every result field`);
+    nonEmptyText(p, "error", what, 1000);
+    return;
+  }
+  if (!JOB_ID_RE.test(str(p, "job_id", what, 128)))
+    fail(`${what}.job_id is invalid`);
+  const outcome = str(p, "outcome", what, 32);
+  if (
+    outcome !== "submitted" &&
+    outcome !== "already_queued" &&
+    outcome !== "already_validated"
+  )
+    fail(`${what}.outcome is invalid`);
+  if ("duplicate" in p && typeof p["duplicate"] !== "boolean")
+    fail(`${what}.duplicate must be a boolean`);
+  if ((p["duplicate"] === true) !== (outcome !== "submitted"))
+    fail(`${what}.duplicate contradicts outcome`);
+  if (
+    "work" in p &&
+    !/^(?:doi|pmid|pmcid|arxiv|isbn|openalex):./su.test(triageText(p, "work", what, 600))
+  )
+    fail(`${what}.work is invalid`);
+}
+
 function validatePayload(
   type: BrowserMessageType,
   p: Record<string, unknown>,
@@ -4008,6 +4150,12 @@ function validatePayload(
         );
       break;
     }
+    case "work_acquire":
+      validateWorkAcquire(p);
+      break;
+    case "work_acquire_ack":
+      validateWorkAcquireAck(p);
+      break;
     case "page_acquire_ack": {
       requireFields<PageAcquireAckPayload>(p, "page_acquire_ack", {
         job_id: "optional",

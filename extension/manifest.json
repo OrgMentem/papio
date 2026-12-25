@@ -27,8 +27,17 @@
     "idle",
     "declarativeNetRequestWithHostAccess",
     "offscreen",
-    "cookies"
+    "cookies",
+    "contextMenus"
   ],
+  "commands": {
+    "acquire-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "Acquire the paper on this page with papio"
+    }
+  },
   "host_permissions": [
     "https://*.alma.exlibrisgroup.com/*",
     "https://*.primo.exlibrisgroup.com/*",
@@ -52,6 +61,9 @@
     "https://*/*"
   ],
   "options_page": "dist/options.html",
+  "omnibox": {
+    "keyword": "papio"
+  },
   "action": {
     "default_title": "papio",
     "default_popup": "dist/popup.html",

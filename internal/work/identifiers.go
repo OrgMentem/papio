@@ -351,9 +351,9 @@ func NormalizeOpenAlex(raw string) (string, error) {
 		// The API and the web UI carry a "works/" collection segment the
 		// canonical id form does not; both name the same work. It is stripped
 		// only once a prefix has matched, so a bare argument must still be the
-		// id itself: cli.inferBareIdentifier classifies a positional argument
-		// by calling this function, and "works/W…" is not a bare identifier
-		// shape it should start accepting.
+		// id itself: typedid.Classify classifies typed text by calling this
+		// function, and "works/W…" is not a bare identifier shape it should
+		// start accepting.
 		if strings.HasPrefix(lower, "works/") {
 			s = s[len("works/"):]
 		}

@@ -23,6 +23,7 @@
 import { createPageSpikeDeliveryHandler, PAGE_SPIKE_DELIVERY, type PageSpikeDeliveryFence } from "../tools/page-spike-delivery";
 declare const __PAPIO_PAGE_SPIKE__: unknown;
 
+import { WORK_INPUT_MAX, WORK_RECEIPT_KEY, wireOmnibox, type WorkAcquireReply } from "./work-entry";
 import {
   TOAST_PAGE_ACTION_MESSAGE,
   TOAST_PAGE_DISMISS_MESSAGE,
@@ -70,6 +71,7 @@ import {
   type DeliverySessionEvidence,
   type PageAcquireAckPayload,
   type PageAcquirePayload,
+  type WorkAcquireAckPayload,
   type PageBulkIdentifier,
   type PageBulkStatusItem,
   type PageBulkSubmitSource,
@@ -152,7 +154,14 @@ import {
   isURLLike,
   MATERIALIZATION_ID_PATTERN,
   getInPageToastEnabled,
+  getSuccessAckMode,
 } from "./state";
+import {
+  DirectAcquire,
+  registerAcquireMenus,
+  type IdentifierAcquireOutcome,
+  type IdentifierAcquireRequest,
+} from "./direct-acquire";
 import {
   doiFromURL,
   isPDFPage,
@@ -2108,6 +2117,7 @@ export function respondToRuntimePromise(
 export const INBOX_RUNTIME_MESSAGE_TYPES = [
   "papio.page_capture",
   "papio.openInbox",
+  "papio.work.acquire",
   "papio.stats",
   "papio.zotero.autoFetch",
   "papio.unavailable.list",
@@ -7926,6 +7936,78 @@ export class Bridge {
         resolve({ error: "Could not send page acquisition request" });
       }
     });
+  }
+
+  /** Queue the work a person typed or pasted. The text is passed on as typed:
+   * the daemon holds the only identifier classifier. */
+  async requestWorkAcquire(typed: string): Promise<WorkAcquireReply> {
+    const input = typed.trim();
+    if (input === "" || Array.from(input).length > WORK_INPUT_MAX || input.includes("\0"))
+      return failure("invalid_request", "Enter one identifier, such as a DOI");
+    const result = await this.requestCorrelated("work_acquire", { input });
+    if (result.kind !== "response" || result.payload === undefined) {
+      return result.code === "feature_unavailable"
+        ? failure("feature_unavailable", "This papio daemon is too old for this. Update papio, then try again")
+        : this.nativeFailure(result);
+    }
+    const ack = result.payload as unknown as WorkAcquireAckPayload;
+    if (ack.job_id === undefined || ack.outcome === undefined)
+      return failure("work_acquire", ack.error ?? "The daemon did not return a job");
+    return {
+      ok: true,
+      job_id: ack.job_id,
+      outcome: ack.outcome,
+      ...(ack.work !== undefined ? { work: ack.work } : {}),
+    };
+  }
+
+  /** Acquire one identifier from a right-click or the keyboard shortcut. These
+   * gestures can wake a sleeping worker, so this waits for the daemon
+   * handshake, unlike the popup, which repaints until it is connected.
+   *
+   * `page_acquire` carries a DOI and nothing else. An arXiv ID or a PMID goes
+   * as a one-paper page-bulk submit, the only browser request that names them. */
+  async requestIdentifierAcquire(
+    request: IdentifierAcquireRequest,
+  ): Promise<IdentifierAcquireOutcome> {
+    if (!(await this.ensureConnected())) return "unavailable";
+    const { identifier } = request;
+    if (identifier.kind === "doi") {
+      if (!this.pageAcquireAvailable()) return "unavailable";
+      const ack = await this.requestPageAcquire({
+        // The daemon requires an address and discards it. A local file or a
+        // viewer page has no web origin, so the DOI's resolver stands in.
+        url: pageAcquireOrigin(request.pageURL) ?? "https://doi.org",
+        doi: identifier.value,
+        ...(request.title !== undefined ? { title: request.title } : {}),
+        source: request.source,
+      });
+      if (ack.job_id === undefined) return "failed";
+      return ack.duplicate === true ? "already_queued" : "queued";
+    }
+    if (!(this.store.daemonFeatures ?? []).includes("page_bulk_acquire_v1")) {
+      return "unavailable";
+    }
+    // The batch records where its input came from as a bare HTTPS origin. Any
+    // other page falls back to the site that issues the identifier.
+    const pageOrigin = pageAcquireOrigin(request.pageURL) ?? "";
+    const reply = await this.requestPageBulkSubmit({
+      scan_id: this.deps.randomUUID().replace(/-/g, ""),
+      canonical_keys: [`${identifier.kind}:${identifier.value}`],
+      source: {
+        kind: "browser_page",
+        origin: isBareLowercaseHTTPSOrigin(pageOrigin)
+          ? pageOrigin
+          : identifier.kind === "arxiv"
+            ? "https://arxiv.org"
+            : "https://pubmed.ncbi.nlm.nih.gov",
+        detector: `${request.source}/1`,
+      },
+    });
+    if (!reply.ok) return "failed";
+    if (reply.submitted > 0) return "queued";
+    if (reply.joined > 0) return "already_queued";
+    return reply.already_owned > 0 ? "already_held" : "failed";
   }
 
   private deliveryJobForDOI(doi: string | undefined): ActiveJob | undefined {
@@ -26444,6 +26526,7 @@ interface InboxRuntimeURLs {
 
 type InboxRuntimeReply =
   | BrokerFailure
+  | WorkAcquireReply
   | { opened: true }
   | { captured: true }
   | { ok: true }
@@ -27202,6 +27285,19 @@ export async function handleInboxRuntimeMessage(
     } catch {
       return failure("open_failed", "Could not open the inbox");
     }
+  }
+  if (type === "papio.work.acquire") {
+    if (!isInboxOrPopupSender(sender, urls))
+      return failure("unauthorized", "This sender cannot request a paper");
+    const request = message["request"];
+    if (
+      !hasOnlyKeys(message, ["type", "request"]) ||
+      !isObjectRecord(request) ||
+      !hasOnlyKeys(request, ["input"]) ||
+      typeof request["input"] !== "string"
+    )
+      return failure("invalid_request", "Invalid paper request");
+    return bridge.requestWorkAcquire(request["input"]);
   }
   if (type === "papio.work.pulse") {
     if (!isInboxOrPopupSender(sender, urls))
@@ -28201,7 +28297,35 @@ if (typeof chrome !== "undefined" && chrome.runtime?.id) {
       .remove(["papio_scanner_allowlist_v1", "papio_native_viewer_latches_v1"])
       .catch(() => {});
   });
-  chrome.runtime.onInstalled.addListener(() => {});
+  chrome.runtime.onInstalled.addListener(() => {
+    if (chrome.contextMenus !== undefined) registerAcquireMenus(chrome.contextMenus);
+  });
+  // Bound at top level so a click or a key press can wake this worker.
+  const directAcquire = new DirectAcquire({
+    acquire: (request) => bridge.requestIdentifierAcquire(request),
+    getTab: (tabID) => chrome.tabs.get(tabID),
+    activeTab: async () =>
+      (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0],
+    executeScript: (injection) =>
+      chrome.scripting.executeScript(
+        injection as Parameters<typeof chrome.scripting.executeScript>[0],
+      ),
+    successAckMode: () => getSuccessAckMode(),
+  });
+  chrome.contextMenus?.onClicked.addListener((info, tab) => {
+    void directAcquire.menuClicked(info, tab);
+  });
+  chrome.commands?.onCommand.addListener((command, tab) => {
+    void directAcquire.commandPressed(command, tab);
+  });
+  // Registered at top level so an address-bar entry wakes a sleeping worker.
+  if (chrome.omnibox !== undefined) {
+    wireOmnibox(chrome.omnibox, {
+      acquire: (input) => bridge.requestWorkAcquire(input),
+      remember: (receipt) => chrome.storage.session.set({ [WORK_RECEIPT_KEY]: receipt }),
+      openInbox: () => bridge.openInbox(inboxRuntimeURLs.inboxURL),
+    });
+  }
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (pageSpikeDelivery && isObjectRecord(message) && message["type"] === PAGE_SPIKE_DELIVERY) {
       respondToRuntimePromise(pageSpikeDelivery(message, _sender), sendResponse);

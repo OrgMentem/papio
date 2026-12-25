@@ -119,6 +119,13 @@ duplicate). Badge precedence, documented: (1) disconnected/broken `!`,
 the existing alarm heartbeat with a lightweight count request — never color
 alone; tooltip and inbox header carry full state.
 
+Amended 2026-12-25: papers named by identifier have an entry point too. The popup
+and the inbox carry one entry box, and the `papio` address-bar keyword sends the
+same request and then opens the inbox, which shows the result. The text goes to
+the daemon unclassified. The box is hidden until the daemon advertises
+`work_acquire_v1`. This is a submission, like "Acquire this page", so the popup
+may send it; every triage mutation stays inbox-only.
+
 ### Security posture
 
 This widens the browser plane from acquisition observation into an

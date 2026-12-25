@@ -1187,6 +1187,7 @@ func TestHelloAckAnnouncesDaemonVersion(t *testing.T) {
 		protocol.ZoteroAutoFetchFeature,
 		unavailableRecoveryFeature,
 		triageRetryFeature,
+		workAcquireFeature,
 	}) {
 		t.Fatalf("features = %v", payload.Features)
 	}

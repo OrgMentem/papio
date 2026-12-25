@@ -9,6 +9,7 @@ import {
   SURFACE_CLOSE_FEATURE,
   ZOTERO_AUTO_FETCH_FEATURE,
   UNAVAILABLE_RECOVERY_FEATURE,
+  WORK_ACQUIRE_FEATURE,
   type BrowserMessage,
   type BrowserMessageType,
 } from "./protocol";
@@ -249,6 +250,12 @@ const REQUEST_POLICIES = {
   pdf_grab_confirm_request: {
     responseType: "pdf_grab_confirm_response",
     feature: PDF_GRAB_SUGGEST_FEATURE,
+    operation: "mutation",
+    transport: "single_attempt",
+  },
+  work_acquire: {
+    responseType: "work_acquire_ack",
+    feature: WORK_ACQUIRE_FEATURE,
     operation: "mutation",
     transport: "single_attempt",
   },

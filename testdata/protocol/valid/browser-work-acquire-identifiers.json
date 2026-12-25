@@ -1,0 +1,24 @@
+{
+  "protocol": "papio-browser/1",
+  "type": "work_acquire",
+  "msg_id": "work-acquire-001",
+  "seq": 1,
+  "payload": {
+    "request_id": "work-req-0001",
+    "identifiers": {
+      "doi": "10.1000/example.42",
+      "pmid": "15676839",
+      "arxiv": "2301.08745",
+      "isbn": "9781461330875",
+      "openalex": "W2036177018"
+    },
+    "title": "An Example Paper",
+    "authors": [
+      "A. Researcher"
+    ],
+    "year": 2026,
+    "collection": "Reading",
+    "label": "seminar",
+    "auto_import": false
+  }
+}

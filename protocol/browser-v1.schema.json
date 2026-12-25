@@ -14,6 +14,8 @@
         "hello_ack",
         "page_acquire",
         "page_acquire_ack",
+        "work_acquire",
+        "work_acquire_ack",
         "page_capture",
         "page_capture_request",
         "page_capture_request_result",
@@ -2693,6 +2695,125 @@
                 "maxLength": 1000,
                 "pattern": "^[^\u0000]+$"
               }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "work_acquire" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id"],
+            "oneOf": [
+              {
+                "required": ["input"],
+                "not": {
+                  "anyOf": [
+                    { "required": ["identifiers"] },
+                    { "required": ["title"] },
+                    { "required": ["authors"] },
+                    { "required": ["year"] }
+                  ]
+                }
+              },
+              {
+                "required": ["identifiers"],
+                "not": { "required": ["input"] }
+              },
+              {
+                "required": ["title", "authors", "year"],
+                "not": {
+                  "anyOf": [
+                    { "required": ["input"] },
+                    { "required": ["identifiers"] }
+                  ]
+                }
+              }
+            ],
+            "properties": {
+              "request_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+              "input": { "type": "string", "minLength": 1, "maxLength": 2000, "pattern": "^[^\u0000]*$" },
+              "identifiers": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "doi": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\u0000]*$" },
+                  "pmid": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\u0000]*$" },
+                  "pmcid": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\u0000]*$" },
+                  "arxiv": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\u0000]*$" },
+                  "isbn": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\u0000]*$" },
+                  "openalex": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\u0000]*$" }
+                }
+              },
+              "title": { "type": "string", "minLength": 1, "maxLength": 500, "pattern": "^[^\u0000]*$" },
+              "authors": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 100,
+                "items": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\u0000]*$" }
+              },
+              "year": { "type": "integer", "minimum": 1000, "maximum": 2100 },
+              "collection": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\u0000]*$" },
+              "label": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\u0000]*$" },
+              "auto_import": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "work_acquire_ack" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id"],
+            "oneOf": [
+              {
+                "required": ["error"],
+                "not": {
+                  "anyOf": [
+                    { "required": ["job_id"] },
+                    { "required": ["duplicate"] },
+                    { "required": ["outcome"] },
+                    { "required": ["work"] }
+                  ]
+                }
+              },
+              {
+                "required": ["job_id", "outcome"],
+                "properties": {
+                  "outcome": { "const": "submitted" },
+                  "duplicate": { "const": false }
+                },
+                "not": { "required": ["error"] }
+              },
+              {
+                "required": ["job_id", "outcome", "duplicate"],
+                "properties": {
+                  "outcome": { "enum": ["already_queued", "already_validated"] },
+                  "duplicate": { "const": true }
+                },
+                "not": { "required": ["error"] }
+              }
+            ],
+            "properties": {
+              "request_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+              "job_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,128}$" },
+              "duplicate": { "type": "boolean" },
+              "outcome": { "enum": ["submitted", "already_queued", "already_validated"] },
+              "work": {
+                "type": "string",
+                "maxLength": 600,
+                "pattern": "^(doi|pmid|pmcid|arxiv|isbn|openalex):[^\u0000]+$"
+              },
+              "error": { "type": "string", "minLength": 1, "maxLength": 1000, "pattern": "^[^\u0000]*$" }
             }
           }
         }

@@ -4773,6 +4773,25 @@ test("each acknowledgement kind maps to exactly its own label and tone", () => {
   }
 });
 
+test("an acknowledgement with no popup behind it announces itself, failures included", () => {
+  const expected: [InPageAcknowledgementKind, string][] = [
+    ["queued", "✓Added to papio"],
+    ["already_held", "•You already have this paper"],
+    ["no_identifier", "!No DOI, arXiv ID or PMID found"],
+    ["several_identifiers", "!Select one identifier at a time"],
+    ["unavailable", "!papio is not connected"],
+    ["failed", "!papio could not add this paper"],
+  ];
+  for (const [kind, text] of expected) {
+    const page = ackPage();
+    renderInPageAcknowledgement(kind, true);
+    const host = page.document.getElementById("papio-extension-action-ack-v1");
+    expect(host?.getAttribute("role")).toBe("status");
+    expect(host?.hasAttribute("aria-hidden")).toBe(false);
+    expect(host?.shadowRoot?.textContent).toBe(text);
+  }
+});
+
 test("a second acknowledgement replaces the first host rather than stacking", () => {
   const page = ackPage();
   renderInPageAcknowledgement("queued");

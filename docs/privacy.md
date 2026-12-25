@@ -102,6 +102,7 @@ for the full field list.
 - **The loss toast prefers the page when all-sites access is active.** When *papio* loses a tab it opened for a paper, it can offer to reopen that route. With all-sites access granted, "Show the lost-tab message in the page you are reading" is on by default and draws the message into the page in front of you. Turn it off to use the small *papio* window instead. Revoking all-sites access turns the in-page route off, and re-granting access does not restore an explicit opt-out. Both routes show the same fixed sentence, one button, and *papio*'s own mark. They carry no identifier, title, URL, provider name, or job reference, disappear eight seconds after arriving, and commit nothing when they go. Neither appears while a *papio* surface holds focus.
 - **The in-page loss message reads nothing.** The all-sites grant lets *papio* reach the current HTTPS page. The loss-toast setting selects the integrated route or the separate window. When *papio* draws the message, it adds one element and reads nothing from the page. No selector runs, no page text is collected, and nothing about the page is stored or sent. The message renders inside a shadow root, so the page's scripts and styles do not reach it. It removes itself before reporting your choice. It is never drawn into a page *papio* is driving, a non-HTTPS page, or a PDF. A withdrawn grant, blocked injection, or unsafe page always falls back to *papio*'s own window.
 - **Focused-surface presence is minimal and local.** The feature-gated `surface_presence_v1` hint carries only an opaque per-instance id, the focused surface type (`popup` or `inbox`), a boolean focused value, and a timestamp. It goes to the local daemon only. It contains no URL, title, tab id, host, identifier, or page content.
+- **A typed identifier goes to the local application only.** Text you enter in the popup or inbox box, or after the `papio` keyword in the address bar, goes to the local *papio* application, which reads it as an identifier and queues the paper. The extension sees only what you enter after the keyword, not your other address-bar input. An address-bar request and its result are held in the browser's session storage until the inbox shows them.
 - **Page-bulk recovery is origin-bounded.** The browser-local restart-safe cohort record stores only a bare lowercase HTTPS origin, a bounded detector identifier, and canonical keys (plus the recovery bookkeeping needed to replay chunks). It stores no path, query, fragment, page title, or bearer value.
 - **Ownership marks come from a local check, not the network.** A page-bulk row's `owned_with_pdf` / `owned_missing_pdf` / `ownership_unknown` marks can come from your Zotero library through zotio, which the local application invokes as a local subprocess in local-only mode: the lookup answers from zotio's existing on-disk library mirror, and no network request is made for this check — in particular, papio never triggers a Zotero-account sync from a workspace scan. The mirror refreshes only through your own zotio activity (for example, when a paper is filed after acquisition), so a stale or failed check reports `ownership_unknown` honestly rather than a false "not owned."
 - **Normal browser session.** The extension uses browser extension APIs and native messaging. It does not use WebDriver, CDP, or other browser-automation frameworks.
@@ -241,12 +242,17 @@ needed for that job, run an explicit one-shot scan of the current tab, check a
 configured library session while a paper is waiting for sign-in, or report a
 result to the local application. For example, `nativeMessaging` reaches the
 local daemon, `downloads` saves the requested PDF, `activeTab` permits the
-top-frame scan only after you click it, and host permissions allow the
+top-frame scan only after you click it, `contextMenus` adds the right-click items
+that acquire a linked or selected paper, and host permissions allow the
 extension to read the relevant library and publisher pages. On Firefox only,
 `webRequest`, `webRequestBlocking` and `webRequestFilterResponse` let the
 extension keep a copy of a publisher's one-time PDF response in a tab *papio*
 opened for a paper, and save it to your download folder; the bytes do not leave
-your computer. The `cookies` permission lets *papio* recover from a stale
+your computer. When you choose a right-click item, the extension reads the DOI, arXiv ID or PMID
+from that link or selection and sends only the identifier and the page's bare
+origin to the local daemon. The selected text itself is not sent or stored. The
+keyboard shortcut reads the current page's paper metadata once, as the popup
+does. The `cookies` permission lets *papio* recover from a stale
 sign-in request. Before retrying, it can remove session cookies for the exact
 identity-provider host in the sign-in tab's cookie store. It does this at most
 once per sign-in, and only with host access. It keeps persistent cookies and
