@@ -87,6 +87,7 @@ import {
   type AdapterControlResponsePayload,
   type ClaimObservationAckPayload,
   type ViewerCapturePayload,
+  ZOTERO_AUTO_FETCH_FEATURE,
 } from "./protocol";
 import {
   NativeRequestCorrelation,
@@ -2105,6 +2106,7 @@ export const INBOX_RUNTIME_MESSAGE_TYPES = [
   "papio.page_capture",
   "papio.openInbox",
   "papio.stats",
+  "papio.zotero.autoFetch",
   "papio.work.pulse",
   "papio.surface.presence",
   "papio.handoff.open",
@@ -12173,6 +12175,30 @@ export class Bridge {
       ok: true,
       counts: record,
       generated_at: new Date(this.deps.now()).toISOString(),
+    };
+  }
+  /** Reads the Zotero auto-fetch switch, or sets it when `enabled` is given.
+   * An older daemon, or one without a Zotero backfill watch, has no switch. */
+  async requestZoteroAutoFetch(
+    enabled?: boolean,
+  ): Promise<BrokerReply<{ available: boolean; enabled: boolean }>> {
+    if (!(this.store.daemonFeatures ?? []).includes(ZOTERO_AUTO_FETCH_FEATURE))
+      return { ok: true, available: false, enabled: false };
+    const result = await this.requestCorrelated(
+      "zotero_auto_fetch_request",
+      enabled === undefined ? {} : { enabled },
+    );
+    if (result.kind !== "response" || result.payload === undefined)
+      return this.nativeFailure(result);
+    if (result.code !== undefined)
+      return failure(
+        result.code,
+        result.message ?? "The request is unavailable",
+      );
+    return {
+      ok: true,
+      available: result.payload["available"] === true,
+      enabled: result.payload["enabled"] === true,
     };
   }
   async requestStats(): Promise<
@@ -27106,6 +27132,20 @@ export async function handleInboxRuntimeMessage(
       return failure("invalid_request", "Invalid surface presence");
     }
     return bridge.sendSurfacePresence(message["payload"]);
+  }
+  if (type === "papio.zotero.autoFetch") {
+    if (sender.id !== urls.runtimeID || sender.url !== urls.popupURL)
+      return failure(
+        "unauthorized",
+        "This sender cannot change Zotero auto-fetch",
+      );
+    const enabled = message["enabled"];
+    if (
+      !hasOnlyKeys(message, ["type", "enabled"]) ||
+      (enabled !== undefined && typeof enabled !== "boolean")
+    )
+      return failure("invalid_request", "Invalid Zotero auto-fetch request");
+    return bridge.requestZoteroAutoFetch(enabled);
   }
   if (type === "papio.stats") {
     if (!isStatsSender(sender, urls))

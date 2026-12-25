@@ -68,7 +68,7 @@ func TestHelloAckAdvertisesAdapterControlOnlyToExtensionsThatParseIt(t *testing.
 		t.Fatal("0.16.0 was not told the daemon answers adapter control")
 	}
 	// Released 0.15.x rejects the whole ack when it carries the field, so the
-	// field must never reach it. The feature list is unchanged and still capped.
+	// field must never reach it. The feature list is unchanged.
 	if ackFor("0.15.0", true).AdapterControl {
 		t.Fatal("adapter_control was sent to 0.15.0, whose strict hello_ack parser rejects it")
 	}

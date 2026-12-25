@@ -967,7 +967,7 @@ func TestAgentDecisionV2RefusedWithoutNegotiatedFeature(t *testing.T) {
 }
 
 // agent_actions_v2 goes only to a peer that advertised it, takes the wide
-// ack, and meets a live backend; it follows the unchanged 32-entry prefix.
+// ack, and meets a live backend; it follows the unchanged baseline list.
 func TestAgentHelloActionsV2Negotiation(t *testing.T) {
 	b, _, _, _ := newBridge(t)
 	backend := agentBackendV2Func(func(context.Context, acquisitionagent.ObservationV2) (acquisitionagent.DecisionV2, error) {

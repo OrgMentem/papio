@@ -344,6 +344,11 @@ func TestNonHolderHumanInitiatedFramesAreAdmitted(t *testing.T) {
 				RequestID: "arb-stats-0001",
 			})
 		}},
+		{"zotero_auto_fetch_request", protocol.MsgZoteroAutoFetchResult, func(t *testing.T, _ string) json.RawMessage {
+			return inFrame(t, protocol.MsgZoteroAutoFetchRequest, "", protocol.ZoteroAutoFetchRequestPayload{
+				RequestID: "arb-zotero-0001",
+			})
+		}},
 		{"activity_request", protocol.MsgActivityResponse, func(t *testing.T, _ string) json.RawMessage {
 			return inFrame(t, protocol.MsgActivityRequest, "", protocol.ActivityRequestPayload{
 				RequestID: "arb-activity-0001", Limit: 1,

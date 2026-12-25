@@ -736,6 +736,13 @@
         opacity: 0;
       }
 
+      .zotero-auto-fetch-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+      }
+
       .leftover-tabs-message {
         color: var(--color-muted);
         font-size: var(--font-size-small);
@@ -1152,6 +1159,13 @@
              researcher did not initiate, so the local operation announcer is not
              its owner. -->
         <div id="institution-session-unblocked" class="institution-session-unblocked" role="status" aria-live="polite" hidden></div>
+      </section>
+
+      <section id="zotero-auto-fetch" class="launcher-action" hidden aria-label="Zotero">
+        <label class="zotero-auto-fetch-row">
+          <input id="zotero-auto-fetch-toggle" type="checkbox" />
+          <span>Auto-fetch new Zotero items</span>
+        </label>
       </section>
 
       <section id="leftover-tabs" class="launcher-action leftover-tabs" hidden aria-labelledby="leftover-tabs-heading">

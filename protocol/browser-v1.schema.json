@@ -85,6 +85,8 @@
         "pdf_grab_status_result",
         "pdf_grab_abandon_request",
         "pdf_grab_abandon_result",
+        "zotero_auto_fetch_request",
+        "zotero_auto_fetch_result",
         "pdf_grab_suggest_request",
         "pdf_grab_suggest_response",
         "pdf_grab_confirm_request",
@@ -4567,6 +4569,47 @@
                 }
               }
             ]
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "zotero_auto_fetch_request" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "enabled": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "zotero_auto_fetch_result" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id", "available", "enabled"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "available": { "type": "boolean" },
+              "enabled": { "type": "boolean" }
+            },
+            "if": { "properties": { "enabled": { "const": true } } },
+            "then": { "properties": { "available": { "const": true } } }
           }
         }
       }

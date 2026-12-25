@@ -392,6 +392,7 @@ test("puts every current-page action in one rail, in the accepted hierarchy", ()
     "current-page-actions",
     "needs-you-section",
     "institution-session",
+    "zotero-auto-fetch",
     "leftover-tabs",
     "popup-catchup",
     "resolver-grant",

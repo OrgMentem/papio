@@ -73,6 +73,8 @@ export type BrowserMessageType =
   | "handoff_link_result"
   | "review_preview_request"
   | "review_preview_result"
+  | "zotero_auto_fetch_request"
+  | "zotero_auto_fetch_result"
   | "stats_request"
   | "stats_response"
   | "activity_request"
@@ -1053,6 +1055,22 @@ export interface ReviewPreviewResultPayload {
   expires_at?: string;
 }
 
+/** Gates the popup's "auto-fetch new Zotero items" switch. */
+export const ZOTERO_AUTO_FETCH_FEATURE = "zotero_auto_fetch_v1";
+
+/** Reads the switch, or sets it when `enabled` is present. */
+export interface ZoteroAutoFetchRequestPayload {
+  request_id: string;
+  enabled?: boolean;
+}
+
+/** `available` is false when no Zotero backfill watch exists to act on. */
+export interface ZoteroAutoFetchResultPayload {
+  request_id: string;
+  available: boolean;
+  enabled: boolean;
+}
+
 export interface StatsRequestPayload {
   request_id: string;
 }
@@ -1752,6 +1770,8 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   handoff_link_result: true,
   review_preview_request: true,
   review_preview_result: true,
+  zotero_auto_fetch_request: true,
+  zotero_auto_fetch_result: true,
   stats_request: true,
   stats_response: true,
   activity_request: true,
@@ -5346,6 +5366,30 @@ function validatePayload(
       }
       int(p, "size_bytes", "review_preview_result", 0);
       triageTime(p, "expires_at", "review_preview_result");
+      break;
+    }
+    case "zotero_auto_fetch_request": {
+      requireFields<ZoteroAutoFetchRequestPayload>(
+        p,
+        "zotero_auto_fetch_request",
+        { request_id: "required", enabled: "optional" },
+      );
+      correlationID(p, "request_id", "zotero_auto_fetch_request");
+      if ("enabled" in p && typeof p["enabled"] !== "boolean")
+        fail("zotero_auto_fetch_request.enabled must be boolean");
+      break;
+    }
+    case "zotero_auto_fetch_result": {
+      requireFields<ZoteroAutoFetchResultPayload>(
+        p,
+        "zotero_auto_fetch_result",
+        { request_id: "required", available: "required", enabled: "required" },
+      );
+      correlationID(p, "request_id", "zotero_auto_fetch_result");
+      if (typeof p["available"] !== "boolean" || typeof p["enabled"] !== "boolean")
+        fail("zotero_auto_fetch_result flags must be boolean");
+      if (p["enabled"] && !p["available"])
+        fail("zotero_auto_fetch_result.enabled requires available");
       break;
     }
     case "stats_request": {

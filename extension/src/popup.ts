@@ -47,6 +47,7 @@ import {
 import { renderPapio } from "./dom";
 import type { AdapterControlNotice } from "./control";
 import { formatShare, parseStatsReply, type AcquisitionStats } from "./stats";
+import { renderZoteroAutoFetch, requestZoteroAutoFetch } from "./zotero-auto-fetch";
 import { deliveryOriginsForHost, providerViewerPDFURL } from "./adapters/types";
 
 
@@ -4455,7 +4456,7 @@ export async function refresh(): Promise<void> {
   // synchronous pass. Sections revealing one by one over the next seconds
   // shift later cards mid-aim — a live mis-click hit "Focus" where the
   // leftover-tabs control had been a moment earlier.
-  const [freshActivity, _pulse, freshCounts, countMode, delivery, pageMetadata, session, orphanCount, consent, ungranted] =
+  const [freshActivity, _pulse, freshCounts, countMode, delivery, pageMetadata, session, orphanCount, consent, ungranted, zoteroAutoFetch] =
     await Promise.all([
       readPopupActivity(),
       requestWorkPulse(),
@@ -4483,8 +4484,10 @@ export async function refresh(): Promise<void> {
         }
         return pending;
       })(),
+      requestZoteroAutoFetch(),
     ]);
   if (generation !== popupRefreshGeneration) return;
+  renderZoteroAutoFetch(document, zoteroAutoFetch, (message) => announcePopupOperation(document, message));
   // Drop operation state whose owner is gone. An error persists until the
   // researcher retries it or its owner disappears — never merely because the
   // next poll happened.

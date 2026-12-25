@@ -743,6 +743,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		// below WideHelloAckMinExtensionVersion do not receive them.
 		institutionalAuthenticationClaimFeature,
 		pageBulkPMCIDFeature,
+		protocol.ZoteroAutoFetchFeature,
 	}
 	var grabs *grab.Service
 	var cohorts *batch.Cohorts
@@ -3542,7 +3543,7 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 			protocol.MsgSurfacePresence, protocol.MsgWorkPulseRequest, protocol.MsgActivityPageRequest,
 			protocol.MsgProviderDriveEpochResultRequest, protocol.MsgProviderDirectGetResult,
 			protocol.MsgTermsEffectResultRequest,
-			protocol.MsgStatsRequest, protocol.MsgActivityRequest, protocol.MsgTriageDecide,
+			protocol.MsgStatsRequest, protocol.MsgZoteroAutoFetchRequest, protocol.MsgActivityRequest, protocol.MsgTriageDecide,
 			protocol.MsgHumanActionResolve, protocol.MsgDeliveryReconcileRequest,
 			protocol.MsgReviewPreviewRequest,
 			protocol.MsgAdapterControlRequest, protocol.MsgAdapterControlApplyResult:
@@ -3639,6 +3640,8 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 	case protocol.MsgReviewPreviewRequest:
 		return b.reviewPreview(ctx, msg.Payload.(*protocol.ReviewPreviewRequestPayload))
 
+	case protocol.MsgZoteroAutoFetchRequest:
+		return b.zoteroAutoFetch(ctx, msg.Payload.(*protocol.ZoteroAutoFetchRequestPayload))
 	case protocol.MsgStatsRequest:
 		return b.stats(ctx, msg.Payload.(*protocol.StatsRequestPayload))
 	case protocol.MsgActivityRequest:

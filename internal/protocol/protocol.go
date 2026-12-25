@@ -1016,6 +1016,8 @@ const (
 	MsgPdfGrabSuggestResponse  = "pdf_grab_suggest_response"
 	MsgPdfGrabConfirmRequest   = "pdf_grab_confirm_request"
 	MsgPdfGrabConfirmResponse  = "pdf_grab_confirm_response"
+	MsgZoteroAutoFetchRequest  = "zotero_auto_fetch_request"
+	MsgZoteroAutoFetchResult   = "zotero_auto_fetch_result"
 	MsgSurfacePresence         = "surface_presence"
 	MsgSurfacePresenceAck      = "surface_presence_ack"
 	MsgWorkPulseRequest        = "work_pulse_request"
@@ -3892,6 +3894,21 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 		err = decodeTriagePayload(env.Payload, payloadFields, "stats_request", []string{"request_id"}, p)
 		if err == nil {
 			err = validateCorrelationID("stats_request.request_id", p.RequestID)
+		}
+		msg.Payload = p
+	case MsgZoteroAutoFetchRequest:
+		p := &ZoteroAutoFetchRequestPayload{}
+		err = decodeTriagePayload(env.Payload, payloadFields, MsgZoteroAutoFetchRequest, []string{"request_id"}, p)
+		if err == nil {
+			err = p.validate(payloadFields)
+		}
+		msg.Payload = p
+	case MsgZoteroAutoFetchResult:
+		p := &ZoteroAutoFetchResultPayload{}
+		err = decodeTriagePayload(env.Payload, payloadFields, MsgZoteroAutoFetchResult,
+			[]string{"request_id", "available", "enabled"}, p)
+		if err == nil {
+			err = p.validate()
 		}
 		msg.Payload = p
 	case MsgStatsResponse:

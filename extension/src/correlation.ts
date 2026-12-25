@@ -7,6 +7,7 @@ import {
   NATIVE_CLICK_ADOPTION_FEATURE,
   INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE,
   SURFACE_CLOSE_FEATURE,
+  ZOTERO_AUTO_FETCH_FEATURE,
   type BrowserMessage,
   type BrowserMessageType,
 } from "./protocol";
@@ -126,6 +127,13 @@ const REQUEST_POLICIES = {
     feature: "triage_snapshot_v1",
     operation: "read",
     transport: "retry_once",
+  },
+  // One attempt for reads too: the popup asks again on its next refresh.
+  zotero_auto_fetch_request: {
+    responseType: "zotero_auto_fetch_result",
+    feature: ZOTERO_AUTO_FETCH_FEATURE,
+    operation: "mutation",
+    transport: "single_attempt",
   },
   stats_request: {
     responseType: "stats_response",
