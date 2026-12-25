@@ -87,7 +87,7 @@ func SuppliedPDFStagingDir(dataDir, jobID string) (string, error) {
 // SuppliedPDFDownloadDirName is the reserved adoption-root child that holds
 // PDFs the extension's picker saved, one subdirectory per job. It is a
 // sibling of the per-job adoption directories and of grabs/, and no sweep
-// adopts from it: only a manual_supply_request names a file there.
+// adopts from it: only a pdf_supply_request names a file there.
 const SuppliedPDFDownloadDirName = "supplied"
 
 // SuppliedPDFDownloadDir returns <adoptionRoot>/supplied/<jobID>, the only

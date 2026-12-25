@@ -79,6 +79,10 @@ export type BrowserMessageType =
   | "stats_response"
   | "activity_request"
   | "activity_response"
+  | "unavailable_list_request"
+  | "unavailable_list_response"
+  | "pdf_supply_request"
+  | "pdf_supply_result"
   | "page_bulk_status_request"
   | "page_bulk_status_result"
   | "page_bulk_submit_request"
@@ -1117,6 +1121,59 @@ export interface ActivityResponsePayload {
   entries: ActivityEntryPayload[];
 }
 
+/** Gates the history page's "Couldn't get" list and its file picker. */
+export const UNAVAILABLE_RECOVERY_FEATURE = "unavailable_recovery_v1";
+
+export interface UnavailableListRequestPayload {
+  request_id: string;
+}
+
+/** `kind` is open: show the text of a kind this build does not know. */
+export interface UnavailableNextStep {
+  kind: string;
+  text: string;
+  command?: string;
+  at?: string;
+}
+
+export interface UnavailableItem {
+  job_id: string;
+  title: string;
+  identifier?: string;
+  settled_at: string;
+  category?: string;
+  guidance?: string;
+  next_steps: UnavailableNextStep[];
+}
+
+export interface UnavailableListResponsePayload {
+  request_id: string;
+  generated_at: string;
+  /** Every such paper; `items` holds only the newest 25. */
+  total: number;
+  items: UnavailableItem[];
+}
+
+export interface PdfSupplyRequestPayload {
+  request_id: string;
+  job_id: string;
+  filename: string;
+}
+
+const PDF_SUPPLY_OUTCOMES = ["accepted", "needs_review", "rejected", "refused", "error"] as const;
+export type PdfSupplyOutcome = (typeof PDF_SUPPLY_OUTCOMES)[number];
+
+export interface PdfSupplyResultPayload {
+  request_id: string;
+  job_id: string;
+  outcome: PdfSupplyOutcome;
+  state?: string;
+  detail?: string;
+}
+
+/** Mirrors pdfSupplyFilenameRE in internal/protocol: never a path. */
+export const PDF_SUPPLY_FILENAME_RE = /^[A-Za-z0-9_-]{1,64}( \([0-9]{1,4}\))?\.pdf$/;
+
 export interface PageBulkIdentifier {
   local_id: string;
   kind: "doi" | "pmid" | "arxiv" | "openalex" | "pmcid";
@@ -1776,6 +1833,10 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   stats_response: true,
   activity_request: true,
   activity_response: true,
+  unavailable_list_request: true,
+  unavailable_list_response: true,
+  pdf_supply_request: true,
+  pdf_supply_result: true,
   page_bulk_status_request: true,
   page_bulk_status_result: true,
   page_bulk_submit_request: true,
@@ -2400,6 +2461,57 @@ function triageText(
   const value = str(obj, key, what, max);
   rejectNUL(value, `${what}.${key}`);
   return value;
+}
+
+function parseUnavailableList(p: Record<string, unknown>): void {
+  const what = "unavailable_list_response";
+  const required = (obj: Record<string, unknown>, key: string, of: string, max: number): void => {
+    if (triageText(obj, key, of, max) === "") fail(`${of}.${key} is required`);
+  };
+  requireFields<UnavailableListResponsePayload>(p, what, {
+    request_id: "required",
+    generated_at: "required",
+    total: "required",
+    items: "required",
+  });
+  correlationID(p, "request_id", what);
+  triageTime(p, "generated_at", what);
+  const items = p["items"];
+  if (!Array.isArray(items) || items.length > 25) fail(`${what}.items must have at most 25 items`);
+  if (int(p, "total", what, 0) < items.length) fail(`${what}.total is below the number of items`);
+  for (const rawItem of items) {
+    const item = asRecord(rawItem, `${what}.item`);
+    requireFields<UnavailableItem>(item, `${what}.item`, {
+      job_id: "required",
+      title: "required",
+      identifier: "optional",
+      settled_at: "required",
+      category: "optional",
+      guidance: "optional",
+      next_steps: "required",
+    });
+    if (!JOB_ID_RE.test(str(item, "job_id", `${what}.item`, 128))) fail(`${what}.item.job_id is invalid`);
+    required(item, "title", `${what}.item`, 500);
+    triageTime(item, "settled_at", `${what}.item`);
+    if ("identifier" in item) triageText(item, "identifier", `${what}.item`, 300);
+    if ("category" in item) triageText(item, "category", `${what}.item`, 100);
+    if ("guidance" in item) triageText(item, "guidance", `${what}.item`, 1000);
+    const steps = item["next_steps"];
+    if (!Array.isArray(steps) || steps.length > 6) fail(`${what}.item.next_steps must have at most 6 steps`);
+    for (const rawStep of steps) {
+      const step = asRecord(rawStep, `${what}.next_step`);
+      requireFields<UnavailableNextStep>(step, `${what}.next_step`, {
+        kind: "required",
+        text: "required",
+        command: "optional",
+        at: "optional",
+      });
+      required(step, "kind", `${what}.next_step`, 40);
+      required(step, "text", `${what}.next_step`, 1000);
+      if ("command" in step) triageText(step, "command", `${what}.next_step`, 300);
+      if ("at" in step) triageTime(step, "at", `${what}.next_step`);
+    }
+  }
 }
 
 function correlationID(
@@ -5515,6 +5627,42 @@ function validatePayload(
         fail(`${type}.gap must be boolean`);
       if (p["gap"] === true && "new_count_since" in p)
         fail(`${type}.gap cannot include new_count_since`);
+      break;
+    }
+    case "unavailable_list_request": {
+      requireFields<UnavailableListRequestPayload>(p, type, { request_id: "required" });
+      correlationID(p, "request_id", type);
+      break;
+    }
+    case "unavailable_list_response":
+      parseUnavailableList(p);
+      break;
+    case "pdf_supply_request": {
+      requireFields<PdfSupplyRequestPayload>(p, type, {
+        request_id: "required",
+        job_id: "required",
+        filename: "required",
+      });
+      correlationID(p, "request_id", type);
+      if (!JOB_ID_RE.test(str(p, "job_id", type, 128))) fail(`${type}.job_id is invalid`);
+      if (!PDF_SUPPLY_FILENAME_RE.test(str(p, "filename", type, 80)))
+        fail(`${type}.filename must be a plain .pdf name`);
+      break;
+    }
+    case "pdf_supply_result": {
+      requireFields<PdfSupplyResultPayload>(p, type, {
+        request_id: "required",
+        job_id: "required",
+        outcome: "required",
+        state: "optional",
+        detail: "optional",
+      });
+      correlationID(p, "request_id", type);
+      if (!JOB_ID_RE.test(str(p, "job_id", type, 128))) fail(`${type}.job_id is invalid`);
+      if (!(PDF_SUPPLY_OUTCOMES as readonly string[]).includes(str(p, "outcome", type, 40)))
+        fail(`${type}.outcome is invalid`);
+      if ("state" in p) triageText(p, "state", type, 40);
+      if ("detail" in p) triageText(p, "detail", type, 1000);
       break;
     }
     case "activity_request": {

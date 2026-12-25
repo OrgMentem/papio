@@ -354,6 +354,16 @@ func TestNonHolderHumanInitiatedFramesAreAdmitted(t *testing.T) {
 				RequestID: "arb-activity-0001", Limit: 1,
 			})
 		}},
+		{"unavailable_list_request", protocol.MsgUnavailableListResponse, func(t *testing.T, _ string) json.RawMessage {
+			return inFrame(t, protocol.MsgUnavailableListRequest, "", protocol.UnavailableListRequestPayload{
+				RequestID: "arb-unavailable-0001",
+			})
+		}},
+		{"pdf_supply_request", protocol.MsgPdfSupplyResult, func(t *testing.T, jobID string) json.RawMessage {
+			return inFrame(t, protocol.MsgPdfSupplyRequest, "", protocol.PdfSupplyRequestPayload{
+				RequestID: "arb-supply-0001", JobID: jobID, Filename: "absent.pdf",
+			})
+		}},
 		{"triage_decide", protocol.MsgTriageDecideResult, func(t *testing.T, _ string) json.RawMessage {
 			return inFrame(t, protocol.MsgTriageDecide, "", protocol.TriageDecidePayload{
 				RequestID: "arb-dismiss-0001", ItemID: "arb-watch-hit-absent", Op: "dismiss",

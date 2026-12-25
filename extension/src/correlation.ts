@@ -8,6 +8,7 @@ import {
   INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE,
   SURFACE_CLOSE_FEATURE,
   ZOTERO_AUTO_FETCH_FEATURE,
+  UNAVAILABLE_RECOVERY_FEATURE,
   type BrowserMessage,
   type BrowserMessageType,
 } from "./protocol";
@@ -158,6 +159,20 @@ const REQUEST_POLICIES = {
     feature: "activity_page_v1",
     operation: "read",
     transport: "retry_once",
+  },
+  unavailable_list_request: {
+    responseType: "unavailable_list_response",
+    feature: UNAVAILABLE_RECOVERY_FEATURE,
+    operation: "read",
+    transport: "retry_once",
+  },
+  // The daemon answers after it has checked the whole file.
+  pdf_supply_request: {
+    responseType: "pdf_supply_result",
+    feature: UNAVAILABLE_RECOVERY_FEATURE,
+    operation: "mutation",
+    transport: "single_attempt",
+    timeoutMs: 60_000,
   },
   activity_request: {
     responseType: "activity_response",

@@ -75,6 +75,10 @@
         "stats_response",
         "activity_request",
         "activity_response",
+        "unavailable_list_request",
+        "unavailable_list_response",
+        "pdf_supply_request",
+        "pdf_supply_result",
         "page_bulk_status_request",
         "page_bulk_status_result",
         "page_bulk_submit_request",
@@ -1152,6 +1156,34 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
+        }
+      }
+    },
+    "unavailable_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id", "title", "settled_at", "next_steps"],
+      "properties": {
+        "job_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,128}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 500, "pattern": "^[^\u0000]*$" },
+        "identifier": { "type": "string", "maxLength": 300, "pattern": "^[^\u0000]*$" },
+        "settled_at": { "type": "string", "format": "date-time" },
+        "category": { "type": "string", "maxLength": 100, "pattern": "^[^\u0000]*$" },
+        "guidance": { "type": "string", "maxLength": 1000, "pattern": "^[^\u0000]*$" },
+        "next_steps": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "text"],
+            "properties": {
+              "kind": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[^\u0000]*$" },
+              "text": { "type": "string", "minLength": 1, "maxLength": 1000, "pattern": "^[^\u0000]*$" },
+              "command": { "type": "string", "maxLength": 300, "pattern": "^[^\u0000]*$" },
+              "at": { "type": "string", "format": "date-time" }
+            }
+          }
         }
       }
     },
@@ -4675,6 +4707,96 @@
                 "maxItems": 60,
                 "items": { "$ref": "#/$defs/stats_bucket" }
               }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "unavailable_list_request" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "unavailable_list_response" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id", "generated_at", "total", "items"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "generated_at": { "type": "string", "format": "date-time" },
+              "total": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "items": {
+                "type": "array",
+                "maxItems": 25,
+                "items": { "$ref": "#/$defs/unavailable_item" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "pdf_supply_request" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id", "job_id", "filename"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "job_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,128}$" },
+              "filename": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}( \\([0-9]{1,4}\\))?\\.pdf$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "pdf_supply_result" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id", "job_id", "outcome"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "job_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,128}$" },
+              "outcome": {
+                "enum": ["accepted", "needs_review", "rejected", "refused", "error"]
+              },
+              "state": { "type": "string", "maxLength": 40, "pattern": "^[^\u0000]*$" },
+              "detail": { "type": "string", "maxLength": 1000, "pattern": "^[^\u0000]*$" }
             }
           }
         }

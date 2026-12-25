@@ -744,6 +744,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		institutionalAuthenticationClaimFeature,
 		pageBulkPMCIDFeature,
 		protocol.ZoteroAutoFetchFeature,
+		unavailableRecoveryFeature,
 	}
 	var grabs *grab.Service
 	var cohorts *batch.Cohorts
@@ -3544,6 +3545,7 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 			protocol.MsgProviderDriveEpochResultRequest, protocol.MsgProviderDirectGetResult,
 			protocol.MsgTermsEffectResultRequest,
 			protocol.MsgStatsRequest, protocol.MsgZoteroAutoFetchRequest, protocol.MsgActivityRequest, protocol.MsgTriageDecide,
+			protocol.MsgUnavailableListRequest, protocol.MsgPdfSupplyRequest,
 			protocol.MsgHumanActionResolve, protocol.MsgDeliveryReconcileRequest,
 			protocol.MsgReviewPreviewRequest,
 			protocol.MsgAdapterControlRequest, protocol.MsgAdapterControlApplyResult:
@@ -3646,6 +3648,10 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		return b.stats(ctx, msg.Payload.(*protocol.StatsRequestPayload))
 	case protocol.MsgActivityRequest:
 		return b.activity(ctx, msg.Payload.(*protocol.ActivityRequestPayload))
+	case protocol.MsgUnavailableListRequest:
+		return b.unavailableList(ctx, msg.Payload.(*protocol.UnavailableListRequestPayload))
+	case protocol.MsgPdfSupplyRequest:
+		return b.pdfSupply(ctx, msg.Payload.(*protocol.PdfSupplyRequestPayload))
 
 	case protocol.MsgPageBulkStatusRequest:
 		return b.pageBulkStatus(ctx, msg.Payload.(*protocol.PageBulkStatusRequestPayload))
@@ -9907,7 +9913,7 @@ func (b *Bridge) sweepAdoptionsIn(ctx context.Context, root string, orphan *job.
 	}
 	itemErrs := []error{b.recoverAdmittedNativeStages(ctx, root, entries)}
 	for _, e := range entries {
-		if !e.IsDir() || e.Name() == "rejected" || e.Name() == grabsDirName {
+		if !e.IsDir() || e.Name() == "rejected" || e.Name() == grabsDirName || e.Name() == app.SuppliedPDFDownloadDirName {
 			continue
 		}
 		jobID := e.Name()
@@ -10057,7 +10063,7 @@ func (b *Bridge) sweepTerminalAdoptionsIn(ctx context.Context, root string, coll
 			}
 			continue
 		}
-		if !e.IsDir() || e.Name() == "rejected" || e.Name() == grabsDirName {
+		if !e.IsDir() || e.Name() == "rejected" || e.Name() == grabsDirName || e.Name() == app.SuppliedPDFDownloadDirName {
 			continue
 		}
 		row, err := b.jobs.Get(ctx, e.Name())

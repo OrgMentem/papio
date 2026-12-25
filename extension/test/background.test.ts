@@ -16083,6 +16083,69 @@ test("papio.stats from any papio page routes to the bridge stats request", async
   expect(statsCalls).toBe(3);
 });
 
+test("a PDF picked on the history page is saved, supplied to its job and cleaned up", async () => {
+  const jobID = "job_picked_page_01";
+  const url = "blob:chrome-extension://papio-test-id/0001";
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ daemon_version: CURRENT_DAEMON, features: ["unavailable_recovery_v1"] }));
+  const reply = h.bridge.supplyPickedPDF(jobID, url);
+  await settle();
+  const started = h.downloads.started.at(-1)!;
+  expect(started.filename).toMatch(new RegExp(`^papio/supplied/${jobID}/supplied-[A-Za-z0-9_-]+\\.pdf$`));
+  const id = 900 + h.downloads.started.length;
+  // Chrome's listener must keep the reserved name rather than steer the file.
+  expect(await suggestFilenameFor(h, { id, url, filename: "0001.pdf", state: "in_progress" })).toEqual([started.filename]);
+  await h.downloads.onCreated.emit({ id, url, filename: "", state: "in_progress" });
+  h.downloads.items.set(id, { id, url, filename: `/home/reader/Downloads/${started.filename}`, state: "complete" });
+  await h.downloads.onChanged.emit({ id, state: { current: "complete" } });
+
+  const request = await h.port.waitForFrame("pdf_supply_request");
+  expect(request.payload).toMatchObject({ job_id: jobID, filename: started.filename.split("/").pop() });
+  await h.port.inbound({
+    protocol: "papio-browser/1", type: "pdf_supply_result", msg_id: "supply_result_01", seq: 2,
+    payload: { request_id: request.payload["request_id"], job_id: jobID, outcome: "accepted", state: "ready" },
+  });
+  expect(await reply).toMatchObject({ ok: true, outcome: "accepted" });
+  expect(h.downloads.removedFiles).toEqual([id]);
+  // The copy belonged to no handoff, so the daemon heard of no download.
+  expect(h.port.posted.map((frame) => (frame as { type: string }).type)).not.toContain("download_complete");
+});
+
+test("only the history page may list missing papers or supply a PDF, and only its own blob", async () => {
+  const h = makeHarness();
+  const urls = {
+    runtimeID: "papio-test-id",
+    inboxURL: "chrome-extension://papio-test-id/inbox.html",
+    popupURL: "chrome-extension://papio-test-id/popup.html",
+    historyURL: "chrome-extension://papio-test-id/history.html",
+    optionsURL: "chrome-extension://papio-test-id/options.html",
+    pageBulkURL: "chrome-extension://papio-test-id/page-bulk.html",
+    toastURL: "chrome-extension://papio-test-id/toast.html",
+  };
+  const calls: string[] = [];
+  h.bridge.requestUnavailableList = async () => { calls.push("list"); return { ok: true, items: [], total: 0 }; };
+  h.bridge.supplyPickedPDF = async (jobID) => { calls.push(jobID); return { ok: true, outcome: "accepted" }; };
+  const send = (type: string, request: unknown, url = urls.historyURL): Promise<unknown> =>
+    handleInboxRuntimeMessage(h.bridge, { type, request }, { id: urls.runtimeID, url }, urls);
+  const good = { job_id: "job_picked_page_01", url: "blob:chrome-extension://papio-test-id/0001" };
+
+  await expect(send("papio.unavailable.list", {}, urls.toastURL)).resolves.toMatchObject({ ok: false, error: { code: "unauthorized" } });
+  await expect(send("papio.unavailable.supply", good, urls.inboxURL)).resolves.toMatchObject({ ok: false, error: { code: "unauthorized" } });
+  for (const bad of [
+    { ...good, url: "https://publisher.example/paper.pdf" },
+    { ...good, url: "blob:https://publisher.example/0001" },
+    { ...good, job_id: "../elsewhere" },
+    { ...good, path: "/tmp/x" },
+  ]) {
+    await expect(send("papio.unavailable.supply", bad)).resolves.toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  }
+  expect(calls).toEqual([]);
+  await expect(send("papio.unavailable.list", {})).resolves.toMatchObject({ ok: true });
+  await expect(send("papio.unavailable.supply", good)).resolves.toMatchObject({ ok: true });
+  expect(calls).toEqual(["list", good.job_id]);
+});
+
 test("papio.stats rejects foreign senders and malformed requests without touching the bridge", async () => {
   const h = makeHarness();
   const urls = {

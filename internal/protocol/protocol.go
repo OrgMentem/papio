@@ -948,6 +948,10 @@ const (
 	MsgStatsResponse                   = "stats_response"
 	MsgActivityRequest                 = "activity_request"
 	MsgActivityResponse                = "activity_response"
+	MsgUnavailableListRequest          = "unavailable_list_request"
+	MsgUnavailableListResponse         = "unavailable_list_response"
+	MsgPdfSupplyRequest                = "pdf_supply_request"
+	MsgPdfSupplyResult                 = "pdf_supply_result"
 	MsgPageBulkStatusRequest           = "page_bulk_status_request"
 	MsgPageBulkStatusResult            = "page_bulk_status_result"
 	MsgPageBulkSubmitRequest           = "page_bulk_submit_request"
@@ -3920,6 +3924,8 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 			err = p.validate()
 		}
 		msg.Payload = p
+	case MsgUnavailableListRequest, MsgUnavailableListResponse, MsgPdfSupplyRequest, MsgPdfSupplyResult:
+		msg.Payload, err = decodeUnavailableRecovery(env.Type, env.Payload, payloadFields)
 	case MsgActivityRequest:
 		p := &ActivityRequestPayload{}
 		err = decodeTriagePayload(env.Payload, payloadFields, "activity_request", []string{"request_id"}, p)

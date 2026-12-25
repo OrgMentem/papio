@@ -1,0 +1,1 @@
+{"protocol":"papio-browser/1","type":"pdf_supply_result","msg_id":"recovery-msg-0004","seq":4,"payload":{"request_id":"request-supply-1","job_id":"job_recovery_001","outcome":"rejected","state":"unavailable"}}

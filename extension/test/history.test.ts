@@ -32,6 +32,8 @@ async function historyDocument(
     chrome: {
       runtime: {
         sendMessage: async (message: RuntimeRequest) => {
+          // could-not-get.test.ts covers the "Couldn't get" list's own request.
+          if (message.type === "papio.unavailable.list") return { ok: false };
           requests.push(message);
           return reply(message);
         },

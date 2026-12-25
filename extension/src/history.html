@@ -409,6 +409,40 @@
         white-space: nowrap;
       }
 
+      #could-not-get {
+        margin-bottom: var(--space-8);
+      }
+
+      .could-not-get-list {
+        display: grid;
+        gap: var(--space-4);
+        list-style: none;
+        padding: 0;
+      }
+
+      .could-not-get-row {
+        border-top: 1px solid var(--color-border);
+        display: grid;
+        gap: var(--space-1);
+        justify-items: start;
+        overflow-wrap: anywhere;
+        padding-top: var(--space-3);
+      }
+
+      .could-not-get-title {
+        font-size: var(--font-size-item-title);
+        font-weight: 600;
+      }
+
+      .could-not-get-text,
+      .could-not-get-steps {
+        font-size: var(--font-size-small);
+      }
+
+      .could-not-get-steps {
+        padding-left: var(--space-4);
+      }
+
       #stats-unavailable {
         color: var(--color-muted);
         padding: var(--space-8) 0;
@@ -534,6 +568,14 @@
     <p id="stats-unavailable" hidden>
       Stats are unavailable — connect the <em>papio</em> daemon to see your acquisition history.
     </p>
+    <section class="panel" id="could-not-get" aria-labelledby="could-not-get-heading" hidden>
+      <h2 id="could-not-get-heading">Couldn't get</h2>
+      <p class="stat-note">Papers <em>papio</em> could not reach, and what you can still do. If you have the PDF, <em>papio</em> checks that it is the right paper.</p>
+      <p class="could-not-get-text" id="could-not-get-status" role="status" aria-live="polite"></p>
+      <ul id="could-not-get-list" class="could-not-get-list"></ul>
+      <p class="panel-empty" id="could-not-get-more" hidden></p>
+      <input type="file" id="could-not-get-file" accept="application/pdf,.pdf" aria-label="PDF file" hidden />
+    </section>
     <footer>
       <time id="generated-at">generated at —</time>
     </footer>

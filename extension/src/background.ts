@@ -88,7 +88,9 @@ import {
   type ClaimObservationAckPayload,
   type ViewerCapturePayload,
   ZOTERO_AUTO_FETCH_FEATURE,
+  UNAVAILABLE_RECOVERY_FEATURE,
 } from "./protocol";
+import { PickedPDFs, PickedPDFSaveError } from "./picked-pdf";
 import {
   NativeRequestCorrelation,
   type CorrelatedRequestKind,
@@ -2107,6 +2109,8 @@ export const INBOX_RUNTIME_MESSAGE_TYPES = [
   "papio.openInbox",
   "papio.stats",
   "papio.zotero.autoFetch",
+  "papio.unavailable.list",
+  "papio.unavailable.supply",
   "papio.work.pulse",
   "papio.surface.presence",
   "papio.handoff.open",
@@ -3728,7 +3732,14 @@ export class Bridge {
     Promise<BrokerReply<{ opened: true }>>
   >();
   private readonly correlation: NativeRequestCorrelation;
+  private readonly pickedPDFs: PickedPDFs;
+
   constructor(private readonly deps: BridgeDeps) {
+    this.pickedPDFs = new PickedPDFs({
+      downloads: deps.downloads,
+      setTimeout: deps.setTimeout,
+      randomName: () => `supplied-${deps.randomUUID().replace(/-/g, "").slice(0, 16)}`,
+    });
     this.control = new AdapterControl(deps.adapterControl);
     this.correlation = new NativeRequestCorrelation({
       randomUUID: deps.randomUUID,
@@ -12215,6 +12226,30 @@ export class Bridge {
     const { request_id: _requestID, ...stats } = result.payload;
     return { ok: true, stats };
   }
+  /** The history page's "Couldn't get" list. */
+  async requestUnavailableList(): Promise<BrokerReply<{ items: unknown; total: unknown }>> {
+    const result = await this.requestCorrelated("unavailable_list_request", {});
+    if (result.kind !== "response" || result.payload === undefined) return this.nativeFailure(result);
+    if (result.code !== undefined) return failure(result.code, result.message ?? "The request is unavailable");
+    return { ok: true, items: result.payload["items"], total: result.payload["total"] };
+  }
+  /** Give an unavailable job the PDF a person picked on the history page. The
+   * page owns the blob URL and keeps it alive until this resolves. */
+  async supplyPickedPDF(jobID: string, url: string): Promise<BrokerReply<{ outcome: unknown; detail?: unknown }>> {
+    if (!(this.store.daemonFeatures ?? []).includes(UNAVAILABLE_RECOVERY_FEATURE))
+      return failure("feature_unavailable", "Update papio to give it a PDF here");
+    try {
+      return await this.pickedPDFs.withSavedCopy(jobID, url, async (filename) => {
+        const result = await this.requestCorrelated("pdf_supply_request", { job_id: jobID, filename });
+        if (result.kind !== "response" || result.payload === undefined) return this.nativeFailure(result);
+        if (result.code !== undefined) return failure(result.code, result.message ?? "The request is unavailable");
+        return { ok: true as const, outcome: result.payload["outcome"], detail: result.payload["detail"] };
+      });
+    } catch (error) {
+      if (error instanceof PickedPDFSaveError) return failure("save_failed", error.message);
+      throw error;
+    }
+  }
   async requestWorkPulse(): Promise<
     BrokerReply<{
       available: boolean;
@@ -14263,6 +14298,8 @@ export class Bridge {
   private downloadFilenameSuggestion(
     item: DownloadItemLike,
   ): { filename: string; conflictAction: "uniquify" } | undefined {
+    const picked = this.pickedPDFs.filenameFor(item);
+    if (picked !== undefined) return { filename: picked, conflictAction: "uniquify" };
     // An EXACT job binding means this extension started this download for that
     // job, so nothing may hijack it. `correlate()` is different in kind: an
     // inference from the tab, DOI or host.
@@ -25557,6 +25594,7 @@ export class Bridge {
   }
 
   private async onDownloadCreated(item: DownloadItemLike): Promise<void> {
+    if (this.pickedPDFs.owns(item)) return;
     if (this.isFirefox() && await this.onNativeDownloadCreated(item)) return;
     const agentJob = !this.isFirefox() ? this.correlate(item) : undefined;
     const agentTrack = agentJob && this.downloads.get(agentJob.job_id);
@@ -25789,6 +25827,10 @@ export class Bridge {
   }
 
   private async onDownloadChanged(delta: DownloadDeltaLike): Promise<void> {
+    if (this.pickedPDFs.owns(delta)) {
+      this.pickedPDFs.noteChanged(delta);
+      return;
+    }
     await this.ready;
     // A saved PDF's blob and offscreen document live until its download ends.
     if (delta.state?.current === "complete" || delta.state?.current === "interrupted") {
@@ -26541,6 +26583,29 @@ function isPageBulkSender(
 // Stats is a read consumed by the popup summary and the history page as well
 // as the inbox, so it accepts any of papio's own extension pages — never a
 // content script or a foreign extension.
+function isHistorySender(sender: InboxRuntimeSender, urls: InboxRuntimeURLs): boolean {
+  return sender.id === urls.runtimeID && sender.url === urls.historyURL;
+}
+
+/** The url must be a blob the extension's own page made: the worker saves it
+ * to disk, so no other scheme or origin may reach the download. */
+function isPickedPDFRuntimeRequest(
+  value: unknown,
+  urls: InboxRuntimeURLs,
+): value is { job_id: string; url: string } {
+  if (typeof value !== "object" || value === null) return false;
+  const request = value as Record<string, unknown>;
+  const origin = /^[a-z-]+:\/\/[^/]+\//.exec(urls.historyURL)?.[0];
+  return (
+    hasOnlyKeys(request, ["job_id", "url"]) &&
+    typeof request["job_id"] === "string" &&
+    /^[A-Za-z0-9_-]{8,128}$/.test(request["job_id"]) &&
+    typeof request["url"] === "string" &&
+    origin !== undefined &&
+    request["url"].startsWith(`blob:${origin}`)
+  );
+}
+
 function isStatsSender(
   sender: InboxRuntimeSender,
   urls: InboxRuntimeURLs,
@@ -27155,6 +27220,21 @@ export async function handleInboxRuntimeMessage(
     return isCountsRuntimeRequest(message["request"])
       ? bridge.requestStats()
       : failure("invalid_request", "Invalid stats request");
+  }
+  if (type === "papio.unavailable.list") {
+    if (!isHistorySender(sender, urls))
+      return failure("unauthorized", "This sender cannot list the papers papio could not get");
+    return hasOnlyKeys(message, ["type", "request"]) && isCountsRuntimeRequest(message["request"])
+      ? bridge.requestUnavailableList()
+      : failure("invalid_request", "Invalid unavailable list request");
+  }
+  if (type === "papio.unavailable.supply") {
+    if (!isHistorySender(sender, urls))
+      return failure("unauthorized", "This sender cannot give papio a PDF");
+    const request = message["request"];
+    return hasOnlyKeys(message, ["type", "request"]) && isPickedPDFRuntimeRequest(request, urls)
+      ? bridge.supplyPickedPDF(request.job_id, request.url)
+      : failure("invalid_request", "Invalid PDF supply request");
   }
   if (type === "papio.handoff.open") {
     if (!isInboxOrPopupSender(sender, urls)) {

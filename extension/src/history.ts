@@ -2,12 +2,14 @@
 // History: a full-tab read-only page showing what papio has delivered — papers
 // acquired, success rate, access routes, and how often a human handoff was
 // needed. Every figure is a measured count or a ratio of measured counts; the
-// page never estimates time saved or any other unmeasured quantity. All data
-// arrives through one papio.stats runtime request to the background broker; the
-// page never talks to the native host. Refresh happens on page open and
+// page never estimates time saved or any other unmeasured quantity. The figures
+// arrive through one papio.stats runtime request to the background broker, and
+// the "Couldn't get" list (could-not-get.ts) through its own; the page never
+// talks to the native host. Refresh happens on page open and
 // whenever the tab becomes visible again.
 
 import type { StatsAccess, StatsBucket } from "./protocol";
+import { mountCouldNotGet } from "./could-not-get";
 import { renderPapio } from "./dom";
 import { formatShare, parseStatsReply, type AcquisitionStats, type StatsReply } from "./stats";
 
@@ -48,6 +50,7 @@ const state: PageState = {
 };
 
 let elements: PageElements | null = null;
+let refreshCouldNotGet: () => Promise<void> = async () => {};
 
 // A disconnect is usually the daemon's own port healing (extension reload,
 // SW nap, brief restart) — the background worker already reconnects with its
@@ -230,6 +233,7 @@ async function refreshStats(): Promise<void> {
     state.stats = reply.stats;
     state.unavailableCode = null;
     setConnection(true, "Connected to daemon.");
+    void refreshCouldNotGet();
   } else {
     state.unavailableCode = reply.code;
     setConnection(false, reply.message);
@@ -311,6 +315,7 @@ function bootstrap(): void {
   reconnect.addEventListener("click", () => {
     void refreshStats();
   });
+  refreshCouldNotGet = mountCouldNotGet();
   document.addEventListener("visibilitychange", refreshOnReturn);
   window.addEventListener("focus", refreshOnReturn);
   render();
