@@ -75,7 +75,7 @@ func TestStartedCampaignCompletesWithOneApproval(t *testing.T) {
 			gate.Add(1)
 			select {
 			case <-ctx.Done():
-			case <-time.After(5 * time.Millisecond):
+			case <-time.After(50 * time.Millisecond):
 			}
 			return nil
 		}
@@ -87,8 +87,11 @@ func TestStartedCampaignCompletesWithOneApproval(t *testing.T) {
 		return system.Jobs.Transition(ctx, row.ID, job.StateResolving, job.StateReady, nil)
 	})
 	system.Scheduler.Config.Maintenance = nil // no other runner belongs in this test
-	system.Scheduler.Config.MaintenanceInterval = 20 * time.Millisecond
-	system.Scheduler.Config.PollInterval = 5 * time.Millisecond
+	system.Scheduler.Config.MaintenanceInterval = 100 * time.Millisecond
+	system.Scheduler.Config.PollInterval = 20 * time.Millisecond
+	// A stopped scheduler leaves its leases to expire, as after a crash.
+	system.Scheduler.Config.LeaseDuration = 2 * time.Second
+	system.Scheduler.Config.HeartbeatInterval = 500 * time.Millisecond
 	api.AttachCampaignAdvancer(system)
 	runScheduler := func() (stop func()) {
 		runCtx, cancel := context.WithCancel(ctx)
@@ -122,12 +125,12 @@ func TestStartedCampaignCompletesWithOneApproval(t *testing.T) {
 			if time.Now().After(deadline) {
 				t.Fatalf("timed out waiting for %s: %+v", what, got)
 			}
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
 		}
 	}
 
 	stop := runScheduler()
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 	if got := status(); got.AutoAdvance || got.Acquisition.Jobs != 0 {
 		t.Fatalf("an unapproved campaign submitted work: %+v", got)
 	}
@@ -146,7 +149,7 @@ func TestStartedCampaignCompletesWithOneApproval(t *testing.T) {
 	stop = runScheduler()
 	gate.Store(50)
 	waitFor("the first chunk to finish", func(s campaign.Status) bool { return s.Acquisition.Finished == 50 })
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 	if got := status(); got.State != campaign.StatePaused || got.Acquisition.Jobs != 50 {
 		t.Fatalf("a paused campaign advanced: %+v", got)
 	}
