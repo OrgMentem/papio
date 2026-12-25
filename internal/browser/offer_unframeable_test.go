@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"papio/internal/app"
+	"papio/internal/config"
 	"papio/internal/job"
 	"papio/internal/protocol"
 	"papio/internal/work"
@@ -86,5 +87,80 @@ func TestUnframeableRouteWithoutFallbackIsWithheld(t *testing.T) {
 	msgs, _ := runSync(t, b, hello())
 	if firstOfType(msgs, protocol.MsgHelloAck) == nil || firstOfType(msgs, protocol.MsgJobOffer) != nil {
 		t.Fatalf("messages = %+v, want a hello_ack and no offer", msgs)
+	}
+}
+
+// One poll moves a paper at most one route on: the publisher still comes
+// before the library.
+func TestUnframeableOpenAccessURLKeepsThePublisherRoute(t *testing.T) {
+	b, jobs, _, _ := newBridgeWithHoldingsAndZotio(t, nil, nil, func(c *config.Config) { c.Browser.OpenAthensDomain = "example.edu" })
+	ctx := context.Background()
+	runSync(t, b, helloAs("0.12.0"))
+	id := parkInstitutional(t, jobs, "wr_publisher_next", handoffWork(), "")
+	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, app.OABrowserHandoffActionDetail("https://oa_repository.example.org/paper.pdf"), job.Access(false, "")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.FocusHandoffs(ctx, []string{id}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := runSync(t, b)
+	more, _ := runSync(t, b)
+	offer := firstOfType(append(msgs, more...), protocol.MsgJobOffer)
+	if offer == nil || resolverHost(offer.Payload.(*protocol.JobOfferPayload).OpenURL) != app.OpenAthensRedirectorHost {
+		t.Fatalf("offer = %+v, want the publisher route", offer)
+	}
+}
+
+// The library cannot look up a work with no identifier, so its open-access URL
+// is all it has. The operator can still open it.
+func TestUnframeableOpenAccessURLWithoutIdentifierStaysOpen(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	ctx := context.Background()
+	id := park(t, jobs, "wr_title_only", work.Work{Title: "Only a Title"})
+	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, app.OABrowserHandoffActionDetail("https://oa_repository.example.org/paper.pdf"), job.Access(false, "")); err != nil {
+		t.Fatal(err)
+	}
+	runSync(t, b, hello())
+	if row, err := jobs.Get(ctx, id); err != nil || row.State != job.StateAwaitingHuman {
+		t.Fatalf("job = %+v, %v; want it still awaiting the operator", row, err)
+	}
+}
+
+// A withheld paper takes no slot, sign-in or reoffer hold from its siblings.
+func TestWithheldRouteDoesNotStarveASibling(t *testing.T) {
+	for _, focus := range []bool{false, true} {
+		t.Run(map[bool]string{false: "automatic", true: "focused"}[focus], func(t *testing.T) {
+			b, jobs, _, _ := newBridge(t)
+			ctx := context.Background()
+			runSync(t, b, materializationHello(t))
+			bad := parkInstitutional(t, jobs, "wr_withheld", handoffWork(), "")
+			if _, err := jobs.OpenHumanAction(ctx, bad, handoffActionKind, app.DocumentDeliveryRetrievalHandoffDetail+"\nhttps://ill_portal.example.edu/x", job.Access(false, "")); err != nil {
+				t.Fatal(err)
+			}
+			explicitMaterializationCandidate(t, jobs, bad, "domain-withheld")
+			sibling := parkInstitutional(t, jobs, "wr_sibling", work.Work{DOI: "10.1002/example.77", Title: "Sibling Paper"}, "")
+			explicitMaterializationCandidate(t, jobs, sibling, "domain-sibling")
+			if focus {
+				if _, _, err := b.FocusHandoffs(ctx, []string{bad}); err != nil {
+					t.Fatal(err)
+				}
+				b.reofferPending[sibling] = true
+			}
+			offers := 0
+			for range 3 {
+				msgs, _ := runSync(t, b)
+				for _, msg := range msgs {
+					if msg.JobID == bad {
+						t.Fatalf("withheld paper was sent %s", msg.Type)
+					}
+					if msg.JobID == sibling && (msg.Type == protocol.MsgInstitutionalCandidateOffer || msg.Type == protocol.MsgJobOffer) {
+						offers++
+					}
+				}
+			}
+			if offers == 0 {
+				t.Fatal("the sibling was never offered")
+			}
+		})
 	}
 }

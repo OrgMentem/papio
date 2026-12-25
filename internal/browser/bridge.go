@@ -455,6 +455,9 @@ type Bridge struct {
 	// materializationTracked keeps cancellation delivery alive after the
 	// candidate offer is claimed and the reoffer state is cleared.
 	materializationTracked map[string]bool
+	// unframeableLogged keeps a withheld offer to one log line per job and
+	// reason; every poll meets it again.
+	unframeableLogged map[string]string
 	// materializationRecoveryPending requests a durable scan after holder
 	// promotion so explicit candidate work survives daemon/worker restart.
 	materializationRecoveryPending bool
@@ -777,6 +780,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		presence:               map[string]presenceLease{},
 		unavailableLog:         map[string]unavailableLogState{},
 		materializationTracked: map[string]bool{},
+		unframeableLogged:      map[string]string{},
 		now:                    time.Now,
 		agentMaxDecisions:      agentDecisionLimit,
 		agentAttemptLimit:      agentAttemptDuration,
@@ -11830,6 +11834,21 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 	for _, item := range handoffJobs {
 		addCandidate(item.Row)
 	}
+	// A route no offer can carry leaves this poll before anything is admitted
+	// for it: a slot, its institution's sign-in, or the reoffer hold.
+	withheld := map[string]bool{}
+	for _, id := range candidateIDs {
+		if b.withholdUnframeableOffer(ctx, rows[id], handoff[id]) {
+			withheld[id] = true
+			delete(handoff, id)
+			delete(rows, id)
+			delete(seen, id)
+		}
+	}
+	candidateIDs = slices.DeleteFunc(candidateIDs, func(id string) bool { return withheld[id] })
+	scheduled = slices.DeleteFunc(slices.Clone(scheduled), func(candidate job.BrowserCandidateDescriptor) bool {
+		return withheld[candidate.JobID]
+	})
 	for id := range b.reofferPending {
 		if !seen[id] {
 			delete(b.reofferPending, id)
@@ -12127,10 +12146,6 @@ jobLoop:
 				}
 			}
 		}
-		if b.withholdUnframeableOffer(ctx, row, action) {
-			delete(b.reofferPending, id)
-			continue
-		}
 		offer, err := b.offer(row, action, accessMode)
 		if err != nil {
 			return nil, err
@@ -12332,6 +12347,10 @@ jobLoop:
 				delete(b.focusPending, id)
 				continue
 			}
+			// A focused job can lie beyond the handoff page screened above.
+			if b.withholdUnframeableOffer(ctx, *row, handoff[id]) {
+				continue
+			}
 			accessMode, offerable := b.offerableAccessMode(*row)
 			if !offerable {
 				delete(b.focusPending, id)
@@ -12425,9 +12444,6 @@ jobLoop:
 						held++
 						heldIDs[id] = true
 					}
-					continue
-				}
-				if b.withholdUnframeableOffer(ctx, *row, handoff[id]) {
 					continue
 				}
 				offer, offerErr := b.offerAtURL(*row, handoff[id], accessMode, "", true)
@@ -12772,9 +12788,6 @@ func (b *Bridge) serviceMaterializationCandidate(
 	// scheduler re-offers this candidate once the institution is free"; that is
 	// only true if the offer waits for it, which is what this does.
 	if handoffNeedsSignIn(action) && b.institutionSignInHeldElsewhere(ctx, candidate) {
-		return nil, nil
-	}
-	if b.withholdUnframeableOffer(ctx, *row, action) {
 		return nil, nil
 	}
 	now := b.now()
@@ -13758,21 +13771,33 @@ func offerRouteProblem(offerURL string) string {
 // withholdUnframeableOffer reports whether this job's route cannot be offered.
 // Framing it anyway fails self-validation, which ends the browser session, and
 // would do so again on every hello while the job waits. An open-access or
-// publisher-first route moves on to the library, as after any other failure of
-// that route; the next poll offers it. A route with no fallback stays open for
-// the operator and holds back no other paper.
+// publisher-first route that would have been offered now moves on to the
+// library, as after any other failure of that route. A route with no fallback,
+// or a work the library cannot look up, stays open for the operator, whose
+// `papio actions open` still has the URL.
 func (b *Bridge) withholdUnframeableOffer(ctx context.Context, row job.Row, action job.HumanAction) bool {
 	problem := offerRouteProblem(b.handoffURL(row, action))
 	if problem == "" {
 		return false
 	}
-	fellBack, err := b.fallbackOAHandoff(ctx, row.ID, "route_unframeable")
-	switch {
-	case err != nil:
-		log.Printf("papio: moving %s off a route the browser cannot be offered (%s): %v", row.ID, problem, err)
-	case fellBack:
+	fellBack := false
+	if row.Work.HasFetchableIdentifier() && (b.focusPending[row.ID] || !action.Quiesced(b.now())) {
+		if _, offerable := b.offerableAccessMode(row); offerable {
+			var err error
+			if fellBack, err = b.fallbackOAHandoff(ctx, row.ID, "route_unframeable"); err != nil {
+				log.Printf("papio: moving %s off a route the browser cannot be offered (%s): %v", row.ID, problem, err)
+				return true
+			}
+		}
+	}
+	if fellBack {
+		// An explicit open still waits for the route that replaces this one.
 		log.Printf("papio: %s left a route the browser cannot be offered (%s)", row.ID, problem)
-	default:
+		return true
+	}
+	delete(b.focusPending, row.ID)
+	if b.unframeableLogged[row.ID] != problem {
+		b.unframeableLogged[row.ID] = problem
 		log.Printf("papio: withholding the browser offer for %s: %s", row.ID, problem)
 	}
 	return true
