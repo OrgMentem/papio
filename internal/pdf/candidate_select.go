@@ -176,7 +176,7 @@ func QualifyCandidate(doc BindDocument, candidate BindCandidate) CandidateQualif
 	// similarity alone. CheckConclusiveIdentity is reused single-sourced so
 	// the window definition never diverges.
 	q.reach(GateConclusiveVeto)
-	veto := CheckConclusiveIdentity(doc.Excerpt, candidate.Bound)
+	veto := CheckConclusiveIdentityOf(doc.Excerpt, candidate.Work, candidate.Bound)
 	if veto.Blocks() {
 		q.Reason = "conclusive_identity_blocks: " + veto.Verdict
 		q.Evidence = append([]string(nil), veto.Evidence...)

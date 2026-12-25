@@ -11336,10 +11336,11 @@ func (b *Bridge) confirmGrabCandidate(ctx context.Context, grabID, jobID string,
 		return result
 	}
 	var boundDOIs []string
+	var picked work.Work
 	found := false
 	for _, c := range candidates {
 		if c.JobID == jobID {
-			boundDOIs, found = c.BoundDOIs, true
+			boundDOIs, picked, found = c.BoundDOIs, c.Work, true
 			break
 		}
 	}
@@ -11368,7 +11369,7 @@ func (b *Bridge) confirmGrabCandidate(ctx context.Context, grabID, jobID string,
 	// the work I said it was", not "is this any work in the pool". A
 	// blocking verdict means the document conclusively names a different
 	// work than the human picked, and that outranks the pick.
-	if veto := pdf.CheckConclusiveIdentity(report.Text.Excerpt, boundDOIs); veto.Blocks() {
+	if veto := pdf.CheckConclusiveIdentityOf(report.Text.Excerpt, picked, boundDOIs); veto.Blocks() {
 		result.Outcome, result.Detail = "refused_identity", veto.Verdict
 		return result
 	}

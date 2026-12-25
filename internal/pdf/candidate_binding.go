@@ -4,6 +4,8 @@ package pdf
 import (
 	"sort"
 	"strings"
+
+	"papio/internal/work"
 )
 
 // Veto verdicts.
@@ -61,7 +63,47 @@ func CheckConclusiveIdentity(excerpt string, bound []string) ConclusiveIdentity 
 	// bound set — which arrives as whatever the job durably recorded — meets
 	// the document set under one relation, and so the comparison is right
 	// regardless of what the extractor did first.
-	dois, _ := normalizedDOISet(FrontMatterDOIs(excerpt))
+	return conclusiveIdentity(FrontMatterDOIs(excerpt), bound)
+}
+
+// CheckConclusiveIdentityOf is CheckConclusiveIdentity for a work whose
+// Crossref type is known. A publisher prints a chapter's own DOI beside the DOI
+// of the book it sits in, which read as two competing works and parked every
+// such file. When the work is an attested chapter and the document prints that
+// chapter's own bound DOI, the book's DOI (work.IsContainerDOI) is expected and
+// leaves the comparison.
+//
+// The book's DOI alone proves nothing: it is also what the whole book and every
+// other chapter print, so without the chapter's own DOI the verdict is
+// unchanged. A sibling chapter's DOI or any other DOI still blocks.
+func CheckConclusiveIdentityOf(excerpt string, w work.Work, bound []string) ConclusiveIdentity {
+	printed := FrontMatterDOIs(excerpt)
+	chapter := normalizeDOI(w.DOI)
+	if !w.Book.IsChapter() || chapter == "" {
+		return conclusiveIdentity(printed, bound)
+	}
+	_, printedSet := normalizedDOISet(printed)
+	_, boundSet := normalizedDOISet(bound)
+	if !printedSet[chapter] || !boundSet[chapter] {
+		return conclusiveIdentity(printed, bound)
+	}
+	var kept, containers []string
+	for _, doi := range printed {
+		if work.IsContainerDOI(doi, chapter) {
+			containers = append(containers, doi)
+			continue
+		}
+		kept = append(kept, doi)
+	}
+	verdict := conclusiveIdentity(kept, bound)
+	if len(containers) != 0 {
+		verdict.Evidence = append(verdict.Evidence, "containing book DOI: "+strings.Join(containers, ", "))
+	}
+	return verdict
+}
+
+func conclusiveIdentity(printed, bound []string) ConclusiveIdentity {
+	dois, _ := normalizedDOISet(printed)
 	boundNorm, boundSeen := normalizedDOISet(bound)
 
 	if len(dois) == 0 {

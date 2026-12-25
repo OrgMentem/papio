@@ -2254,11 +2254,13 @@ func (js *Store) Get(ctx context.Context, jobID string) (*Row, error) {
 		SELECT j.id, j.work_request_id, j.state, j.policy_json, j.artifact_sha256, j.selected_candidate_id,
 		       j.spent_usd, j.terminal_reason, j.retry_at, j.created_at, j.updated_at,
 		       COALESCE(j.lease_owner,''), COALESCE(j.lease_expires_at,''),
-		       COALESCE(w.title,''), COALESCE(w.authors_json,'[]'), COALESCE(w.year,0), COALESCE(w.zotio_item_key,'')
+		       COALESCE(w.title,''), COALESCE(w.authors_json,'[]'), COALESCE(w.year,0), COALESCE(w.zotio_item_key,''),
+		       COALESCE(w.work_type,''), COALESCE(w.book_title,''), COALESCE(w.book_isbn,'')
 		FROM jobs j JOIN work_requests w ON w.id = j.work_request_id
 		WHERE j.id = ?`, jobID).Scan(
 		&r.ID, &r.WorkRequestID, &r.State, &polJSON, &artifact, &selected, &r.SpentUSD, &terminal, &retryAt, &r.CreatedAt, &r.UpdatedAt,
-		&r.LeaseOwner, &r.LeaseExpiresAt, &r.Work.Title, &jsonScanner{&r.Work.Authors}, &r.Work.Year, &r.ZotioItemKey)
+		&r.LeaseOwner, &r.LeaseExpiresAt, &r.Work.Title, &jsonScanner{&r.Work.Authors}, &r.Work.Year, &r.ZotioItemKey,
+		&r.Work.Book.Type, &r.Work.Book.Title, &r.Work.Book.ISBN)
 	if err != nil {
 		return nil, err
 	}
@@ -4172,6 +4174,7 @@ func (js *Store) queryOpenHandoffJobs(ctx context.Context, queryer handoffQuerye
 		       j.spent_usd, COALESCE(j.terminal_reason,''), COALESCE(j.retry_at,''),
 		       j.created_at, j.updated_at, COALESCE(j.lease_owner,''), COALESCE(j.lease_expires_at,''),
 		       COALESCE(w.title,''), COALESCE(w.authors_json,'[]'), COALESCE(w.year,0), COALESCE(w.zotio_item_key,''),
+		       COALESCE(w.work_type,''), COALESCE(w.book_title,''), COALESCE(w.book_isbn,''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'doi'),''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'pmid'),''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'arxiv'),''),
@@ -4227,6 +4230,7 @@ func (js *Store) queryOpenHandoffJobs(ctx context.Context, queryer handoffQuerye
 			&artifact, &selectedID, &item.Row.SpentUSD, &item.Row.TerminalReason, &item.Row.RetryAt,
 			&item.Row.CreatedAt, &item.Row.UpdatedAt, &item.Row.LeaseOwner, &item.Row.LeaseExpiresAt,
 			&item.Row.Work.Title, &authorsJSON, &item.Row.Work.Year, &item.Row.ZotioItemKey,
+			&item.Row.Work.Book.Type, &item.Row.Work.Book.Title, &item.Row.Work.Book.ISBN,
 			&doi, &pmid, &arxiv, &isbn, &openalex,
 			&item.Action.ID, &item.Action.JobID, &item.Action.Kind, &item.Action.Status,
 			&item.Action.Detail, &item.Action.RequiresAuth, &item.Action.BlockedBy,

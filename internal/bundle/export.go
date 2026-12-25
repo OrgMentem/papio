@@ -26,6 +26,7 @@ import (
 	"papio/internal/redact"
 	"papio/internal/resolver"
 	"papio/internal/store"
+	"papio/internal/work"
 )
 
 // Exporter materializes bundles from the durable job/artifact stores.
@@ -269,6 +270,20 @@ func (e *Exporter) locate(ctx context.Context, jobID string) (*job.Row, *job.Art
 	return row, art, nil
 }
 
+// workTypeEvidence reports a book or chapter on the bundle's existing identity
+// evidence lines. acquisition-bundle/2 is ratified and closed to new keys, so a
+// typed field would need a new schema version.
+func workTypeEvidence(book work.BookContext) []string {
+	if !book.IsChapter() && !book.IsBook() {
+		return nil
+	}
+	lines := []string{"crossref work type: " + book.Type}
+	if book.ISBN != "" {
+		lines = append(lines, "book isbn: "+book.ISBN)
+	}
+	return lines
+}
+
 // Document builds and validates the bundle for one ready job and returns it
 // without writing anything. bundle.export materialises; a ratified reader must
 // not, so the two phases are separated here rather than at the handler.
@@ -313,6 +328,7 @@ func (e *Exporter) Document(ctx context.Context, jobID string) (*protocol.Acquis
 		JobID:         jobID, RequestID: row.WorkRequestID,
 		Identity: protocol.BundleIdentity{
 			DOI: row.Work.DOI, Title: row.Work.Title, Authors: append([]string(nil), row.Work.Authors...), Year: row.Work.Year,
+			Evidence: workTypeEvidence(row.Work.Book),
 		},
 		Candidate: protocol.BundleCandidate{
 			Source: candidate.Source, Version: candidate.Version, AccessBasis: candidate.AccessBasis,

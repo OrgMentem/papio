@@ -146,6 +146,27 @@ survived review in a change that read as obviously safe, because the measurement
 a one-off nobody re-ran. The report names the operator's own papers and must never be
 pasted into a commit, an issue, or the changelog.
 
+### 9. A chapter's containing book is expected, never sufficient
+
+*Added 2026-12-25.* A chapter PDF legitimately prints its own DOI and its book's.
+The conclusive-identity veto read the pair as two competing works and parked it.
+`CheckConclusiveIdentityOf` (`internal/pdf/candidate_binding.go`) drops the book's
+DOI from that comparison only when all of these hold:
+
+- the Crossref record that echoes the job's stored DOI types it as a part of a
+  book (`work_requests.work_type`, written by `RecordWorkType`);
+- the front matter prints the chapter's own DOI, and the job is bound to it;
+- the other DOI is the book's by name: identical to the chapter's through the
+  embedded, check-digit-valid ISBN, then nothing or Oxford's `.001.0001`
+  (`work.IsContainerDOI`).
+
+The book's DOI alone still blocks, because the whole book and every other chapter
+print it too. A sibling chapter's DOI still blocks. The type is stored only for a
+durable DOI, never for one a title search holds in memory (Decision 2), and the
+book's ISBN is stored apart from `identifiers`, because it does not identify the
+chapter. Decision 8's corpus measurement needs the operator's own library and had
+not been run for this change when it was written.
+
 ## Remediation targets (audited against the invariant)
 
 - `matchesTitleSearch` — accepts on title alone when the request carries no year and

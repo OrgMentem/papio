@@ -1,0 +1,251 @@
+// Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+package app
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"papio/internal/config"
+	"papio/internal/enrich"
+	"papio/internal/job"
+	"papio/internal/pdf"
+	"papio/internal/protocol"
+	"papio/internal/resolver"
+	"papio/internal/work"
+)
+
+const (
+	testChapterDOI = "10.1093/oso/9780306406157.003.0005"
+	testBookDOI    = "10.1093/oso/9780306406157.001.0001"
+)
+
+func chapterRequest(id, doi string) protocol.WorkRequest {
+	return protocol.WorkRequest{
+		SchemaVersion: protocol.WorkRequestSchemaVersion, RequestID: id,
+		Identifiers: &protocol.Identifiers{DOI: doi},
+		Title:       "An Example Chapter About Rivers", Authors: []string{"Ada Example"}, Year: 2020,
+	}
+}
+
+// crossrefFixture serves one synthetic record and counts requests.
+func crossrefFixture(t *testing.T, svc *Service, status int, body string) *int {
+	t.Helper()
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(server.Close)
+	svc.Enricher = enrich.NewWithOptions(enrich.Options{BaseURL: server.URL})
+	return &calls
+}
+
+const chapterRecord = `{"message":{"DOI":"` + testChapterDOI + `","type":"book-chapter","container-title":["An Example Book"],"ISBN":["9780306406157"]}}`
+
+func processChapter(t *testing.T, svc *Service, jobs *job.Store, request protocol.WorkRequest) *job.Row {
+	t.Helper()
+	ctx := context.Background()
+	id, err := svc.Submit(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := jobs.ClaimNext(ctx, "worker", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Process(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	got, err := jobs.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestChapterPDFPrintingItsBookDOIReachesReady(t *testing.T) {
+	for _, test := range []struct{ name, printed, wantState string }{
+		{"book and chapter", "Book DOI: " + testBookDOI + "\nChapter DOI: " + testChapterDOI, job.StateReady},
+		{"sibling chapter", "Book DOI: " + testBookDOI + "\nChapter DOI: 10.1093/oso/9780306406157.003.0006", job.StateNeedsReview},
+		{"book only", "Book DOI: " + testBookDOI, job.StateNeedsReview},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			svc, jobs := newTestService(t)
+			crossrefFixture(t, svc, 200, chapterRecord)
+			svc.Resolvers = []ResolverEntry{{
+				Adapter: &fakeResolver{name: "fixture", cands: []resolver.Candidate{conclusiveQueueCandidate("https://example.test/chapter.pdf", 1)}},
+				Policy:  config.Source{Enabled: true},
+			}}
+			fetches := 0
+			svc.Fetch = fakeDownload(&fetches)
+			excerpt := "An Example Chapter About Rivers\nAda Example\n" + test.printed + "\n"
+			svc.Validate = func(_ context.Context, _, _ string, target work.Work) (pdf.ValidationReport, error) {
+				return pdf.ValidationReport{
+					Payload: pdf.PayloadReport{OK: true}, Structural: pdf.StructuralReport{Valid: true, Pages: 20},
+					Text:     pdf.TextReport{Chars: int64(len(excerpt)), Excerpt: excerpt},
+					Identity: pdf.MatchIdentityWithThreshold(excerpt, target, 0.6),
+				}, nil
+			}
+			got := processChapter(t, svc, jobs, chapterRequest("wr_chapter_ready_01", testChapterDOI))
+			if got.State != test.wantState {
+				t.Fatalf("state = %s, want %s", got.State, test.wantState)
+			}
+			if want := (work.BookContext{Type: "book-chapter", Title: "An Example Book", ISBN: "9780306406157"}); got.Work.Book != want {
+				t.Fatalf("book = %+v, want %+v", got.Work.Book, want)
+			}
+			if got.Work.ISBN != "" {
+				t.Fatalf("the book's ISBN became the chapter's identifier: %q", got.Work.ISBN)
+			}
+		})
+	}
+}
+
+func TestWorkTypeLookupIsBoundedAndOptional(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name, doi, body, want string
+		status, calls         int
+	}{
+		{"an article DOI is never looked up", "10.1002/example.42", "", "", 200, 0},
+		{"an unregistered DOI is asked about once", testChapterDOI, "", work.WorkTypeUnknown, 404, 1},
+		{"a refused record leaves the type open", testChapterDOI, "{}", "", 200, 2},
+		{"an outage leaves the type open", testChapterDOI, "", "", 503, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			svc, jobs := newTestService(t)
+			calls := crossrefFixture(t, svc, test.status, test.body)
+			id, err := svc.Submit(ctx, chapterRequest("wr_worktype_0001", test.doi))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				row, err := jobs.Get(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := svc.enrichWorkType(ctx, row); err != nil {
+					t.Fatal(err)
+				}
+			}
+			row, _ := jobs.Get(ctx, id)
+			if row.Work.Book.Type != test.want || *calls != test.calls {
+				t.Fatalf("type = %q after %d requests, want %q after %d", row.Work.Book.Type, *calls, test.want, test.calls)
+			}
+		})
+	}
+}
+
+// A DOI held only in memory came from a title search. Its type must not be
+// stored on the submitted work (ADR-0025).
+func TestWorkTypeIgnoresAnUnstoredDOI(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := newTestService(t)
+	calls := crossrefFixture(t, svc, 200, chapterRecord)
+	request := chapterRequest("wr_worktype_0002", "")
+	request.Identifiers = nil
+	id, err := svc.Submit(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, _ := jobs.Get(ctx, id)
+	row.Work.DOI = testChapterDOI
+	if _, err := svc.enrichWorkType(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	if row.Work.Book.Type != "" || *calls != 0 {
+		t.Fatalf("type = %q after %d requests, want none", row.Work.Book.Type, *calls)
+	}
+	if err := jobs.RecordWorkType(ctx, id, testChapterDOI, work.BookContext{Type: "book-chapter"}); err != nil {
+		t.Fatal(err)
+	}
+	if stored, _ := jobs.Get(ctx, id); stored.Work.Book.Type != "" {
+		t.Fatalf("stored type %q for a DOI the work does not hold", stored.Work.Book.Type)
+	}
+}
+
+func TestOpenURLDescribesChaptersAndBooks(t *testing.T) {
+	const base = "https://openurl.example.edu/resolve"
+	query := func(w work.Work) url.Values {
+		t.Helper()
+		u, err := url.Parse(OpenURL(base, w))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u.Query()
+	}
+	chapter := query(work.Work{DOI: testChapterDOI, Title: "A Chapter",
+		Book: work.BookContext{Type: "book-chapter", Title: "An Example Book", ISBN: "9780306406157"}})
+	for key, want := range map[string]string{
+		"rft_id": "info:doi/" + testChapterDOI, "rft_val_fmt": "info:ofi/fmt:kev:mtx:book", "rft.genre": "bookitem",
+		"rft.atitle": "A Chapter", "rft.btitle": "An Example Book", "rft.isbn": "9780306406157",
+	} {
+		if chapter.Get(key) != want {
+			t.Errorf("chapter %s = %q, want %q", key, chapter.Get(key), want)
+		}
+	}
+	book := query(work.Work{DOI: testBookDOI, Title: "An Example Book", Book: work.BookContext{Type: "monograph", ISBN: "9780306406157"}})
+	if book.Get("rft.genre") != "book" || book.Get("rft.btitle") != "An Example Book" || book.Has("rft.atitle") || book.Get("rft.isbn") != "9780306406157" {
+		t.Errorf("book query = %v", book)
+	}
+	article := query(work.Work{DOI: "10.1002/example.42", Title: "An Article", Book: work.BookContext{Type: "journal-article"}})
+	if article.Get("rft.atitle") != "An Article" || article.Has("rft_val_fmt") || article.Has("rft.genre") || article.Has("rft.isbn") {
+		t.Errorf("article query changed: %v", article)
+	}
+}
+
+func TestStoredChapterTypeReachesHandoffAndBindRows(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := newTestService(t)
+	id, err := svc.Submit(ctx, chapterRequest("wr_worktype_0003", testChapterDOI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := work.BookContext{Type: "book-chapter", Title: "An Example Book", ISBN: "9780306406157"}
+	if err := jobs.RecordWorkType(ctx, id, testChapterDOI, want); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.Transition(ctx, id, job.StateQueued, job.StateResolving, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.ParkWithHumanAction(ctx, id, job.StateResolving, job.StateAwaitingHuman, "manual_download", "fixture", nil, job.Access(true, "")); err != nil {
+		t.Fatal(err)
+	}
+	eligible, err := jobs.ListCandidateEligibleJobs(ctx)
+	if err != nil || len(eligible) != 1 || eligible[0].Work.Book != want || eligible[0].Work.DOI != testChapterDOI {
+		t.Fatalf("eligible = %+v, %v", eligible, err)
+	}
+}
+
+func TestChapterHandoffOpensABookItemRequest(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := newTestService(t)
+	id, err := svc.Submit(ctx, chapterRequest("wr_worktype_0004", testChapterDOI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.RecordWorkType(ctx, id, testChapterDOI, work.BookContext{Type: "book-chapter", Title: "An Example Book", ISBN: "9780306406157"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.Transition(ctx, id, job.StateQueued, job.StateResolving, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.ParkWithHumanAction(ctx, id, job.StateResolving, job.StateAwaitingHuman, "openurl_handoff", "institutional handoff", nil, job.Access(true, "")); err != nil {
+		t.Fatal(err)
+	}
+	open, err := jobs.ListOpenHandoffJobs(ctx)
+	if err != nil || len(open) != 1 {
+		t.Fatalf("handoffs = %+v, %v", open, err)
+	}
+	target, ok := ResolveHumanActionURL(open[0].Action, open[0].Row, func(string) (config.Institution, bool) {
+		return config.Institution{OpenURLBase: "https://openurl.example.edu/resolve"}, true
+	})
+	if !ok || !strings.Contains(target, "rft.genre=bookitem") || !strings.Contains(target, "rft.btitle=An+Example+Book") {
+		t.Fatalf("handoff URL = %q, %v", target, ok)
+	}
+}

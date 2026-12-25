@@ -1416,3 +1416,29 @@ func TestLocateSucceedsWhereBundleConstructionFails(t *testing.T) {
 		t.Fatalf("locate = %+v, want artifact %s", art, sha)
 	}
 }
+
+func TestBundleEvidenceNamesAChapter(t *testing.T) {
+	ctx := context.Background()
+	exporter, id, _ := readyFixture(t)
+	before, _, err := exporter.Document(ctx, id)
+	if err != nil || len(before.Identity.Evidence) != 0 {
+		t.Fatalf("untyped work: evidence = %v, %v", before, err)
+	}
+	if err := exporter.Jobs.RecordWorkType(ctx, id, "10.1002/example", work.BookContext{Type: "book-chapter", Title: "Book", ISBN: "9780306406157"}); err != nil {
+		t.Fatal(err)
+	}
+	typed, _, err := exporter.Document(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(typed.Identity.Evidence, "|"); got != "crossref work type: book-chapter|book isbn: 9780306406157" {
+		t.Fatalf("evidence = %q", got)
+	}
+	encoded, err := EncodeDocument(typed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := protocol.DecodeAcquisitionBundle(encoded); err != nil {
+		t.Fatalf("strict bundle decoder refused the document: %v", err)
+	}
+}

@@ -1354,6 +1354,21 @@ with a handoff that could never be completed. An unregistered DOI now settles
 re-submit. If the registry itself is unreachable the handoff is offered as
 before, because an outage must not terminate fetchable work.
 
+### Book chapters
+
+Request a chapter by its own DOI. When the DOI has the book's ISBN built into
+it, as in `10.1007/978-3-319-57379-3_20`, *papio* asks Crossref once what the
+DOI names (source `crossref_metadata`). For a chapter, the institutional link
+then asks your library for a part of a book: it carries the chapter title, the
+book title and the book's ISBN. For a whole book with a DOI it asks for the book.
+A LibKey link carries the DOI alone, so it does not change.
+
+Chapter PDFs often print two DOIs, the chapter's and the book's. *papio* accepts
+that pair when Crossref lists the work as a chapter and the chapter's own DOI is
+on the page. If the page prints only the book's DOI, or the DOI of another
+chapter, the file waits in `needs_review`. A chapter whose DOI does not contain
+the ISBN is handled as an article, as before.
+
 ### ISBN-only requests
 
 `papio acquire --isbn <isbn>` (with no DOI, PMID, arXiv or OpenAlex id) asks

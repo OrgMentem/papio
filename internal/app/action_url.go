@@ -12,20 +12,36 @@ import (
 )
 
 // OpenURL builds an OpenURL 1.0 link to the institution's resolver for one work.
+// A work whose Crossref record is a chapter or a book is described in the book
+// format even though it has a DOI: a resolver told a chapter is a journal
+// article only offers journal targets.
 func OpenURL(base string, w work.Work) string {
 	v := url.Values{}
 	v.Set("url_ver", "Z39.88-2004")
-	book := w.DOI == "" && w.PMID == "" && w.ISBN != ""
+	chapter := w.DOI != "" && w.Book.IsChapter()
+	book := (w.DOI == "" && w.PMID == "" && w.ISBN != "") || (w.DOI != "" && w.Book.IsBook())
+	isbn := w.ISBN
+	if w.Book.ISBN != "" && (chapter || book) {
+		isbn = w.Book.ISBN
+	}
 	switch {
 	case w.DOI != "":
 		v.Set("rft_id", "info:doi/"+w.DOI)
 	case w.PMID != "":
 		v.Set("rft_id", "info:pmid/"+w.PMID)
 	}
-	if book {
+	if book || chapter {
 		v.Set("rft_val_fmt", "info:ofi/fmt:kev:mtx:book")
 		v.Set("rft.genre", "book")
-		v.Set("rft.isbn", w.ISBN)
+		if chapter {
+			v.Set("rft.genre", "bookitem")
+			if w.Book.Title != "" {
+				v.Set("rft.btitle", w.Book.Title)
+			}
+		}
+		if isbn != "" {
+			v.Set("rft.isbn", isbn)
+		}
 	}
 	titleKey := "rft.atitle"
 	if book {

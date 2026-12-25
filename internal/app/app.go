@@ -933,6 +933,12 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 		}
 		row.Work = updated.Work
 	}
+	// After promotion, so a DOI this pass adopted is covered too.
+	workTypePlan, err := s.enrichWorkType(ctx, row)
+	if err != nil {
+		return nil, plan, err
+	}
+	plan.merge(workTypePlan)
 
 	if anchor.InsufficientIdentityAuthority() && len(ranked) > 0 {
 		if err := s.settleInsufficientIdentity(ctx, row, job.StateResolving); err != nil {
@@ -3744,9 +3750,8 @@ func deliveryProfileName(resolver string) string {
 
 // deliveryRequestClass returns v1's only supported request class,
 // digital_journal_article, when the work carries a strong article
-// identifier — DOI or PMID. work.Work has no work-type/container
-// discriminator anywhere in this pipeline (enrichDOIWork/enrich only ever
-// copy title/authors/year out of a discovery lookup), so DOI-or-PMID is the
+// identifier — DOI or PMID. work.Work.Book now types some DOIs as books or
+// chapters, but this test does not read it yet, so DOI-or-PMID is still the
 // entire "article-shaped" test v1 can make — the same signal
 // HasFetchableIdentifier and the ISBN-exclusion precedent already treat as
 // papio's article-vs-monograph distinction (see work.Work.HasFetchableIdentifier:
@@ -4898,7 +4903,7 @@ func (s *Service) validateCandidateWithConclusiveReview(
 	// IdentityPass and the bytes get promoted under the wrong citation.
 	// That silent wrong-accept is what this arm closes. Computed once
 	// alongside needsIdentityReview so switch and verdict share one value.
-	conclusiveVeto := pdf.CheckConclusiveIdentity(report.Text.Excerpt, job.BoundDOIs(anchor, row.Work))
+	conclusiveVeto := pdf.CheckConclusiveIdentityOf(report.Text.Excerpt, row.Work, job.BoundDOIs(anchor, row.Work))
 	// Recorded before the branch, not inside each arm: the verdict is a function
 	// of the report alone, so one call site cannot drift from the decision below,
 	// and evidence survives even for the candidates papio throws away — which is

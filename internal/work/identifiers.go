@@ -23,6 +23,9 @@ type Work struct {
 	Authors   []string `json:"authors,omitempty"`
 	Container string   `json:"container,omitempty"`
 	Year      int      `json:"year,omitempty"`
+	// Book is daemon-side evidence and stays off the wire: job rows are decoded
+	// with DisallowUnknownFields, so a new key would break an older client.
+	Book BookContext `json:"-"`
 }
 
 // HasIdentifier reports whether any strong identifier is present.

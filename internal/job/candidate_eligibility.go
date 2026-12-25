@@ -244,6 +244,7 @@ func queryCandidateEligibleJobs(ctx context.Context, q handoffQueryer) ([]Candid
 		       COALESCE(w.authors_json,'[]'),
 		       COALESCE(w.year,0),
 		       COALESCE(w.zotio_item_key,''),
+		       COALESCE(w.work_type,''), COALESCE(w.book_title,''), COALESCE(w.book_isbn,''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'doi'),''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'pmid'),''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'arxiv'),''),
@@ -274,6 +275,7 @@ func queryCandidateEligibleJobs(ctx context.Context, q handoffQueryer) ([]Candid
 			&authorsJSON,
 			&year,
 			&zotioKey,
+			&item.Work.Book.Type, &item.Work.Book.Title, &item.Work.Book.ISBN,
 			&doi, &pmid, &arxiv, &isbn, &openalex,
 		); err != nil {
 			_ = rows.Close()
