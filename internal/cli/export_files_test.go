@@ -51,9 +51,14 @@ func newExportFilesFixture(t *testing.T) *exportFilesFixture {
 // job creates a job; a non-empty body also stores it as the ready artifact.
 func (f *exportFilesFixture) job(request, doi, body, identity string) (id, sha string) {
 	f.t.Helper()
+	return f.jobFor(request, work.Work{Title: "Synthetic " + request, DOI: doi}, body, identity)
+}
+
+func (f *exportFilesFixture) jobFor(request string, w work.Work, body, identity string) (id, sha string) {
+	f.t.Helper()
 	ctx := context.Background()
 	jobs := f.system.Jobs
-	id, err := jobs.CreateRequest(ctx, request, work.Work{Title: "Synthetic " + request, DOI: doi}, "", "",
+	id, err := jobs.CreateRequest(ctx, request, w, "", "",
 		job.Policy{AccessMode: config.ModeConservative, DesiredVersion: "any", FetchMaxBytes: 1 << 20}, nil, job.PrincipalCLI)
 	if err != nil {
 		f.t.Fatal(err)
@@ -254,6 +259,34 @@ func TestExportWithFilesTakesThePDFFromACollapsedDuplicate(t *testing.T) {
 	}
 	if mustRead(t, filepath.Join(pdfs, filing.Key(ready, pdfs, sha)+".pdf")) != "%PDF-1.4 same" {
 		t.Fatal("copy does not hold the ready job's PDF")
+	}
+}
+
+func TestExportWithFilesNeverBorrowsWithoutAWorkIdentifier(t *testing.T) {
+	for name, pair := range map[string][2]work.Work{
+		"title, first author and year": {
+			{Title: "Editorial", Authors: []string{"A. Author", "B. First"}, Year: 2020},
+			{Title: "Editorial", Authors: []string{"A. Author", "C. Second"}, Year: 2020},
+		},
+		"chapters of one volume": {
+			{Title: "Chapter one", ISBN: "9783161484100"},
+			{Title: "Chapter two", ISBN: "9783161484100"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newExportFilesFixture(t)
+			kept, _ := f.jobFor("kept", pair[0], "", "")
+			other, _ := f.jobFor("other", pair[1], "%PDF-1.4 other", "pass")
+			dir := t.TempDir()
+			ris := filepath.Join(dir, "refs.ris")
+			result := f.runJSON("job", kept, other, "--with-files="+filepath.Join(dir, "pdfs"), "-o", ris)
+			if result.Records != 1 || result.Files.Attached != 0 || len(result.Files.Missing) != 1 || result.Files.Missing[0].JobID != kept {
+				t.Fatalf("result = %+v files %+v", result, result.Files)
+			}
+			if payload := mustRead(t, ris); strings.Contains(payload, "L1  - ") {
+				t.Fatalf("RIS = %q, want no borrowed PDF", payload)
+			}
+		})
 	}
 }
 

@@ -171,7 +171,8 @@ func (f *withFilesFlag) link(output, name string) (string, error) {
 // attachExportFiles sets File on every record whose job holds a validated PDF.
 // scope and jobIDs are the records before duplicates collapsed: a kept record
 // takes its PDF from any job for the same work, because the first job in scope
-// order may be the one that failed.
+// order may be the one that failed. Without a work identifier, only the kept
+// record's own job is known to be for the same work.
 func attachExportFiles(ctx context.Context, opt *options, flag *withFilesFlag, output string, records, scope []cite.Record, jobIDs []string) (*exportFilesResult, error) {
 	result := &exportFilesResult{Directory: flag.dir, Missing: []exportMissingFile{}}
 	collapsed := len(records) != len(scope)
@@ -186,6 +187,9 @@ func attachExportFiles(ctx context.Context, opt *options, flag *withFilesFlag, o
 		candidates := []string{}
 		if collapsed {
 			candidates = byIdentity[records[i].Identity()]
+			if !records[i].IdentifiesWork() {
+				candidates = candidates[:1]
+			}
 		} else {
 			candidates = append(candidates, jobIDs[i])
 		}

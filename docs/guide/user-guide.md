@@ -313,7 +313,9 @@ directory and the PDF's hash, a second export reuses the same copy, and a
 different file with that name is never overwritten, even with `--force`
 (`--force` replaces only the `-o` file, and `-o` cannot name a `.pdf` file).
 *papio* links only the PDF of a `ready` or `imported` job that passed the
-identity check.
+identity check. When duplicate records collapse, the kept record takes the PDF
+of another job only if a DOI, PMID, arXiv id or OpenAlex id shows that both
+are the same work.
 
 A record without a PDF stays in the export without a link. The command counts
 those records on stderr. With `--json`, the receipt has a `files` object with
