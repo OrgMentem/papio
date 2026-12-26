@@ -9,6 +9,7 @@ import (
 
 	"papio/internal/config"
 	"papio/internal/job"
+	"papio/internal/work"
 )
 
 func stepKinds(steps []NextStep) []string {
@@ -29,6 +30,8 @@ func TestNextStepsForAnUnavailableJob(t *testing.T) {
 	}
 	plain := config.Default()
 	plain.AccessMode = config.ModeDelegated
+	resolver := plain
+	resolver.Browser.OpenURLBase = "https://resolver.example.edu/openurl"
 	for _, tc := range []struct {
 		name   string
 		cfg    config.Config
@@ -42,14 +45,16 @@ func TestNextStepsForAnUnavailableJob(t *testing.T) {
 		{"conservative mode never delivers", configured(config.ModeConservative), job.TerminalReasonNoEntitlement, nil,
 			[]string{StepSupplyPDF, StepWaitForRecheck}},
 		{"no identifier", configured(config.ModeDelegated), job.TerminalReasonNoIdentifier, nil, []string{StepSupplyPDF}},
-		{"browser rejected", plain, job.TerminalReasonBrowserRejected, nil, []string{StepReopenHandoff, StepSupplyPDF}},
+		{"browser rejected", resolver, job.TerminalReasonBrowserRejected, nil, []string{StepReopenHandoff, StepSupplyPDF}},
+		{"browser rejected with no resolver route", plain, job.TerminalReasonBrowserRejected, nil, []string{StepSupplyPDF}},
 		{"recheck refused", plain, job.TerminalReasonNoEntitlement,
 			[]map[string]any{settled, {"kind": "unavailable.recheck_refused"}}, []string{StepSupplyPDF}},
 		{"refusal of an earlier outcome", plain, job.TerminalReasonNoEntitlement,
 			[]map[string]any{{"kind": "unavailable.recheck_refused"}, settled}, []string{StepSupplyPDF, StepWaitForRecheck}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			row := &job.Row{ID: "job_1", State: job.StateUnavailable, TerminalReason: string(tc.reason), UpdatedAt: "2026-12-01T00:00:00Z"}
+			row := &job.Row{ID: "job_1", State: job.StateUnavailable, TerminalReason: string(tc.reason), UpdatedAt: "2026-12-01T00:00:00Z",
+				Work: work.Work{DOI: "10.1000/next"}}
 			steps := NextSteps(row, tc.events, tc.cfg)
 			if got := stepKinds(steps); !slices.Equal(got, tc.want) {
 				t.Fatalf("steps = %v, want %v", got, tc.want)

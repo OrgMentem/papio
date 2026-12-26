@@ -169,7 +169,8 @@ for the full pre-split extension history.
   **Auto-fetch new Zotero items**. It turns the watch's `--on-change` option on
   or off, and it never creates a watch. The option needs zotio 0.36.0 or later.
 - **The history page lists the papers *papio* could not get.** **Couldn't get**
-  shows the newest 25, each with the reason and what you can still do. Choose
+  shows them newest first, 25 at a time, each with the reason and what you can
+  still do. **Show more** adds the next 25. Choose
   **I have the PDF** to give *papio* a file for that paper; it checks that the
   file is the right paper. The browser saves a temporary copy under
   `papio/supplied/` in your download folder and removes it after the check. Works

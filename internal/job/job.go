@@ -2104,6 +2104,18 @@ func retryRemedy(state string) string {
 	return ""
 }
 
+// CheckRetry answers whether Retry would accept the job, changing nothing.
+func (js *Store) CheckRetry(ctx context.Context, jobID string) error {
+	row, err := js.Get(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	if err := CheckRetryable(row); err != nil {
+		return err
+	}
+	return liveJobSharingRequest(ctx, js.S.DB(), jobID)
+}
+
 // Retry explicitly reopens a retry-wait, failed, or unavailable job at the
 // durable resolving boundary. Ready, cancelled, active, and human-parked jobs
 // require their dedicated command instead of silently changing meaning.
@@ -2120,6 +2132,9 @@ func (js *Store) Retry(ctx context.Context, jobID string) error {
 		return err
 	}
 	if err := CheckRetryable(&current); err != nil {
+		return err
+	}
+	if err := liveJobSharingRequest(ctx, tx, jobID); err != nil {
 		return err
 	}
 	from := current.State
@@ -2140,7 +2155,8 @@ func (js *Store) Retry(ctx context.Context, jobID string) error {
 	// its trace survives on a job that stayed unavailable. The allowed table gives
 	// unavailable no outbound edge; Retry is one of the operator edges out of it
 	// (ReopenUnavailableTx is another), and it is the user acting on exactly the
-	// advice the advisory gives - switch access mode and retry. Left open it outlives its own remedy and keeps
+	// advice the advisory gives - switch access mode and retry. Left open it
+	// outlives its own remedy and keeps
 	// telling the user to do the thing they just did, even once the job reaches
 	// ready. Re-exhausting in conservative mode opens it again.
 	cancelled, err := tx.ExecContext(ctx,
@@ -3682,7 +3698,18 @@ func (js *Store) resolveReview(ctx context.Context, input ResolveReviewInput, le
 
 	to, reason := StateCancelled, "review_rejected"
 	terminalReason := TerminalReasonReviewRejected
-	if action.Kind == "unsafe_pdf" && input.Verdict == "reject" {
+	// Rejecting a file supplied to an unavailable job rejects the file, not
+	// the paper: the job goes back to unavailable and can take another.
+	var reopening *unavailableReopening
+	if input.Verdict == "reject" {
+		if reopening, err = openReopeningTx(ctx, tx, action.JobID); err != nil {
+			return ReviewResolution{}, normalizeReviewBusy(err)
+		}
+	}
+	if reopening != nil {
+		to, reason = StateUnavailable, "supplied_pdf_rejected"
+		terminalReason = TerminalReason(reopening.TerminalReason)
+	} else if action.Kind == "unsafe_pdf" && input.Verdict == "reject" {
 		to, reason = StateAwaitingHuman, "unsafe_pdf_rejected_manual_download"
 		terminalReason = TerminalReason("")
 	} else if input.Verdict == "accept" {
@@ -3739,7 +3766,7 @@ func (js *Store) resolveReview(ctx context.Context, input ResolveReviewInput, le
 	} else if changed != 1 {
 		return ReviewResolution{Outcome: ReviewConflict, JobID: action.JobID}, nil
 	}
-	if action.Kind == "unsafe_pdf" && input.Verdict == "reject" {
+	if action.Kind == "unsafe_pdf" && input.Verdict == "reject" && reopening == nil {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO human_actions
 				(job_id, kind, status, detail, requires_auth, blocked_by, diagnosis, revision, created_at)
@@ -3750,6 +3777,14 @@ func (js *Store) resolveReview(ctx context.Context, input ResolveReviewInput, le
 	}
 	if Terminal(to) {
 		if err := closeTerminalHumanActions(ctx, tx, action.JobID, to, now); err != nil {
+			return ReviewResolution{}, normalizeReviewBusy(err)
+		}
+	}
+	if reopening != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE jobs SET updated_at = ? WHERE id = ?`, reopening.SettledAt, action.JobID); err != nil {
+			return ReviewResolution{}, normalizeReviewBusy(err)
+		}
+		if err := reopenAdvisoryTx(ctx, tx, reopening); err != nil {
 			return ReviewResolution{}, normalizeReviewBusy(err)
 		}
 	}

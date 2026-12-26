@@ -34,9 +34,11 @@ const (
 // frame can never carry a path.
 var pdfSupplyFilenameRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}( \([0-9]{1,4}\))?\.pdf$`)
 
-// UnavailableListRequestPayload asks for the papers papio could not get.
+// UnavailableListRequestPayload asks for the papers papio could not get,
+// newest first, after the first Offset of them.
 type UnavailableListRequestPayload struct {
 	RequestID string `json:"request_id"`
+	Offset    int64  `json:"offset,omitempty"`
 }
 
 // UnavailableNextStep mirrors errcat.NextStep on the wire. Kind is open: a
@@ -59,7 +61,7 @@ type UnavailableItem struct {
 	NextSteps  []UnavailableNextStep `json:"next_steps"`
 }
 
-// UnavailableListResponsePayload is the newest MaxUnavailableItems papers.
+// UnavailableListResponsePayload is one page of MaxUnavailableItems papers.
 // Total counts all of them, so a page can say the list is not complete.
 type UnavailableListResponsePayload struct {
 	RequestID   string            `json:"request_id"`
@@ -110,6 +112,9 @@ func decodeUnavailableRecovery(msgType string, data []byte, fields map[string]js
 }
 
 func (p *UnavailableListRequestPayload) validate() error {
+	if p.Offset < 0 || p.Offset > MaxBrowserInteger {
+		return fmt.Errorf("unavailable_list_request.offset must be in range 0..%d", MaxBrowserInteger)
+	}
 	return validateCorrelationID("unavailable_list_request.request_id", p.RequestID)
 }
 

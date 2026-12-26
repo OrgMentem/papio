@@ -999,9 +999,11 @@ reads the file. If it then fails before validation starts, it puts a
 the error says that the job is parked awaiting a PDF. Supply the PDF again.
 
 An `unavailable` job takes a PDF directly; you do not submit the work again.
-If the PDF is rejected, or the command fails before validation starts, the job
-goes back to `unavailable` with the reason it had, and you can supply another
-file.
+If *papio* rejects the PDF, if you reject it in its identity review, or if the
+command or the daemon stops before the job has a result, the job goes back to
+`unavailable` with the reason it had. The date of its automatic re-check does
+not change, and you can supply another file. The command refuses when another
+job already has this paper, and names that job.
 
 A `ready`, `imported`, `failed`, or `cancelled` job cannot take a PDF. Submit the work again, for example with
 `papio acquire --doi <doi>`, and then supply the PDF to the new job id. The
@@ -1018,12 +1020,14 @@ An `unavailable` job is not a dead end. `papio jobs get <job-id>` and
 2. Retry the job so that your library's document delivery can request the paper.
    This step appears only when document delivery is configured for the job's
    institution, the access mode uses it, and the work has an identifier.
-3. Do nothing. *papio* checks the paper again by itself, once, after the date it
-   shows (`[zotio] unavailable_recheck_days`). If it already did, the step names
-   the new job.
+3. Do nothing. From the date it shows (`[zotio] unavailable_recheck_days`), the
+   job is due for an automatic re-check. *papio* re-checks each job once, under a
+   new job; a new job that also ends `unavailable` becomes due again. If the
+   job was already re-checked, the step names the new job.
 
-If the browser dropped the paper without a reason, the first step is
-`papio jobs redrive <job-id> --revision 0`, which opens it again. With `--json`,
+If the browser dropped the paper without a reason and your library resolver can
+still open it, the first step is `papio jobs redrive <job-id> --revision 0`,
+which opens it again. With `--json`,
 both commands return the steps as `next_steps`, each with `kind`, `text`, and
 where they apply `command` and `at`. The extension's history page shows the same
 steps; see [See your acquisition history and impact](#see-your-acquisition-history-and-impact).
@@ -1381,8 +1385,8 @@ job history — nothing is sent anywhere to produce it. Against an older
 daemon that doesn't support the feature, the popup hides the summary and the
 history page shows a muted "stats unavailable" note instead of an error.
 
-Below the figures, **Couldn't get** lists the newest 25 papers that *papio*
-could not reach, with the reason and the next steps from
+Below the figures, **Couldn't get** lists the papers that *papio* could not
+reach, newest first and 25 at a time, with the reason and the next steps from
 [When papio could not get a paper](#when-papio-could-not-get-a-paper). A paper
 that another job is getting, or already got, is not in the list. Choose **I
 have the PDF** to give *papio* a file for that paper. It runs the same checks as

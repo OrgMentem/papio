@@ -86,6 +86,11 @@ func TestUnavailableListIsBounded(t *testing.T) {
 		settleUnavailable(t, jobs, "wr_bound_"+suffix, work.Work{DOI: "10.1002/bound." + suffix})
 	}
 	got := listUnavailable(t, b)
+	older, _ := runSync(t, b, inFrame(t, protocol.MsgUnavailableListRequest, "",
+		protocol.UnavailableListRequestPayload{RequestID: "request-list-2", Offset: protocol.MaxUnavailableItems}))
+	if page := firstOfType(older, protocol.MsgUnavailableListResponse).Payload.(*protocol.UnavailableListResponsePayload); len(page.Items) != 2 || page.Total != got.Total {
+		t.Fatalf("second page = %d items of %d, want the 2 oldest", len(page.Items), page.Total)
+	}
 	if len(got.Items) != protocol.MaxUnavailableItems || got.Total != protocol.MaxUnavailableItems+2 {
 		t.Fatalf("items %d total %d", len(got.Items), got.Total)
 	}
@@ -164,5 +169,23 @@ func TestSweepsLeaveThePickerDirectoryAlone(t *testing.T) {
 	}
 	if row, err := jobs.Get(context.Background(), id); err != nil || row.State != job.StateUnavailable {
 		t.Fatalf("job after the sweeps = %+v, %v", row, err)
+	}
+}
+
+// A title that is only control characters cleans to nothing; an empty title
+// would fail the frame and end the session.
+func TestUnavailableListNamesAPaperWhoseTitleCleansToNothing(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	runSync(t, b, helloAs("1.2.3"))
+	identified := settleUnavailable(t, jobs, "wr_blank_doi", work.Work{DOI: "10.1002/blank", Title: "\x1b[31m\x07"})
+	anonymous := settleUnavailable(t, jobs, "wr_blank_none", work.Work{Title: "\x1b[31m"})
+
+	got := listUnavailable(t, b)
+	titles := map[string]string{}
+	for _, item := range got.Items {
+		titles[item.JobID] = item.Title
+	}
+	if titles[identified] != "doi:10.1002/blank" || titles[anonymous] != anonymous {
+		t.Fatalf("titles = %v", titles)
 	}
 }

@@ -12227,8 +12227,8 @@ export class Bridge {
     return { ok: true, stats };
   }
   /** The history page's "Couldn't get" list. */
-  async requestUnavailableList(): Promise<BrokerReply<{ items: unknown; total: unknown }>> {
-    const result = await this.requestCorrelated("unavailable_list_request", {});
+  async requestUnavailableList(offset = 0): Promise<BrokerReply<{ items: unknown; total: unknown }>> {
+    const result = await this.requestCorrelated("unavailable_list_request", offset > 0 ? { offset } : {});
     if (result.kind !== "response" || result.payload === undefined) return this.nativeFailure(result);
     if (result.code !== undefined) return failure(result.code, result.message ?? "The request is unavailable");
     return { ok: true, items: result.payload["items"], total: result.payload["total"] };
@@ -26653,6 +26653,14 @@ function isCountsRuntimeRequest(
   return isObjectRecord(value) && Object.keys(value).length === 0;
 }
 
+function isUnavailableListRuntimeRequest(value: unknown): value is { offset?: number } {
+  return (
+    isObjectRecord(value) &&
+    hasOnlyKeys(value, ["offset"]) &&
+    (value["offset"] === undefined || isPositiveSafeInteger(value["offset"]))
+  );
+}
+
 function isActivityRuntimeRequest(
   value: unknown,
 ): value is { limit?: number; before_seq?: string; seen_through_seq?: string } {
@@ -27224,8 +27232,9 @@ export async function handleInboxRuntimeMessage(
   if (type === "papio.unavailable.list") {
     if (!isHistorySender(sender, urls))
       return failure("unauthorized", "This sender cannot list the papers papio could not get");
-    return hasOnlyKeys(message, ["type", "request"]) && isCountsRuntimeRequest(message["request"])
-      ? bridge.requestUnavailableList()
+    const request = message["request"];
+    return hasOnlyKeys(message, ["type", "request"]) && isUnavailableListRuntimeRequest(request)
+      ? bridge.requestUnavailableList(request.offset)
       : failure("invalid_request", "Invalid unavailable list request");
   }
   if (type === "papio.unavailable.supply") {

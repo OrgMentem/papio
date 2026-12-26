@@ -9,6 +9,8 @@ import { renderPapio } from "./dom";
 
 const LIST_MESSAGE = "papio.unavailable.list";
 const SUPPLY_MESSAGE = "papio.unavailable.supply";
+/** The daemon's page size (MaxUnavailableItems). */
+const PAGE = 25;
 
 type Reply = { ok?: unknown; error?: { message?: unknown } } & Record<string, unknown>;
 
@@ -55,12 +57,16 @@ export function mountCouldNotGet(): () => Promise<void> {
   const panel = document.getElementById("could-not-get");
   const list = document.getElementById("could-not-get-list");
   const more = document.getElementById("could-not-get-more");
+  const showMore = document.getElementById("could-not-get-show-more") as HTMLButtonElement | null;
   const status = document.getElementById("could-not-get-status");
   const picker = document.getElementById("could-not-get-file") as HTMLInputElement | null;
-  if (panel === null || list === null || more === null || status === null || picker === null) return async () => {};
+  if (panel === null || list === null || more === null || showMore === null || status === null || picker === null) {
+    return async () => {};
+  }
 
-  let items: UnavailableItem[] = [];
   let shown = "";
+  /** How many papers the person asked to see. */
+  let wanted = PAGE;
   /** The paper the open file dialog is for. */
   let picking: UnavailableItem | undefined;
   let supplying = false;
@@ -102,19 +108,33 @@ export function mountCouldNotGet(): () => Promise<void> {
   };
 
   const refresh = async (): Promise<void> => {
-    const reply = await send(LIST_MESSAGE, {});
-    // An older daemon has no list, and a disconnect is already on the page.
-    if (reply.ok !== true || !Array.isArray(reply["items"])) return;
-    const next = JSON.stringify([reply["items"], reply["total"]]);
+    const items: UnavailableItem[] = [];
+    let total = 0;
+    do {
+      const reply = await send(LIST_MESSAGE, items.length === 0 ? {} : { offset: items.length });
+      // An older daemon has no list, and a disconnect is already on the page.
+      if (reply.ok !== true || !Array.isArray(reply["items"])) return;
+      total = Number(reply["total"]);
+      const page = reply["items"] as UnavailableItem[];
+      if (page.length === 0) break;
+      items.push(...page);
+    } while (items.length < Math.min(wanted, total));
+    const next = JSON.stringify([items, total]);
     if (next === shown) return; // keep focus where it is
     shown = next;
-    items = reply["items"] as UnavailableItem[];
-    const total = Number(reply["total"]);
     list.replaceChildren(...items.map(row));
     more.hidden = total <= items.length;
-    more.textContent = `The newest ${items.length} of ${total}. Run papio jobs list --state unavailable for the rest.`;
+    more.textContent = `The newest ${items.length} of ${total}. papio jobs list --state unavailable --limit 500 lists more.`;
+    showMore.hidden = more.hidden;
     panel.hidden = items.length === 0 && status.textContent === "";
   };
+  showMore.addEventListener("click", () => {
+    wanted += PAGE;
+    showMore.disabled = true;
+    void refresh().finally(() => {
+      showMore.disabled = false;
+    });
+  });
 
   const supply = async (item: UnavailableItem, file: File): Promise<void> => {
     setBusy(true);

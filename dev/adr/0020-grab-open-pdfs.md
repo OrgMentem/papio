@@ -377,3 +377,10 @@ the copy stays; it is a duplicate of a file the person still has.
 
 This path is not a grab. A grab finds out which paper a PDF is; here the person
 names the job, and validation decides whether the file is that paper.
+
+A supplied file never costs the job its settled outcome. The reopen records the
+reason, the settle time and the advisory in the same transaction that claims the
+job. A rejected file, a rejected identity review, a failed attempt and a daemon
+stop all restore them, unless the job has a durable result: a journaled
+publication, an accepted review, or a terminal state. The reopen is refused
+when another job already delivered the same paper.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -78,6 +79,11 @@ func newDaemonCommand(opt *options) *cobra.Command {
 			// exits, a command waits for this daemon instead of starting one.
 			stopping := context.AfterFunc(runCtx, func() { instance.SetPhase(daemon.PhaseStopping) })
 			defer stopping()
+			// Before the socket opens: no supply attempt can be live yet. A
+			// failure costs only this repair, which the next start repeats.
+			if err := system.Jobs.RestoreInterruptedSupplies(runCtx); err != nil {
+				log.Printf("papio: restoring jobs whose supplied PDF was interrupted: %v", err)
+			}
 			server := &ipc.Server{SocketPath: socket, Handler: api.RouterWithShutdown(system, cancel)}
 			serverDone := make(chan error, 1)
 			go func() { serverDone <- server.Serve(runCtx) }()

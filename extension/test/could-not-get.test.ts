@@ -74,6 +74,24 @@ test("each paper shows why it is missing and what can still recover it", async (
   expect(p.document.getElementById("could-not-get-more")?.textContent).toContain("newest 1 of 30");
 });
 
+test("Show more adds the next page of older papers", async () => {
+  const many = Array.from({ length: 30 }, (_, i) => ({ ...ITEM, job_id: `job_missing_${i}` }));
+  const p = page(() => ({ ok: true, items: [], total: 0 }));
+  Object.assign((globalThis as unknown as { chrome: { runtime: object } }).chrome.runtime, {
+    sendMessage: async (message: { request: { offset?: number } }) => {
+      const offset = message.request.offset ?? 0;
+      return { ok: true, items: many.slice(offset, offset + 25), total: many.length };
+    },
+  });
+  await p.refresh();
+  expect(p.document.querySelectorAll(".could-not-get-row")).toHaveLength(25);
+  const button = p.document.getElementById("could-not-get-show-more") as HTMLButtonElement;
+  button.click();
+  await Bun.sleep(5);
+  expect(p.document.querySelectorAll(".could-not-get-row")).toHaveLength(30);
+  expect(button.hidden).toBe(true);
+});
+
 test("the list stays hidden when nothing is missing or the daemon has no list", async () => {
   for (const reply of [{ ok: true, items: [], total: 0 }, { ok: false, error: { code: "feature_unavailable", message: "old" } }]) {
     const p = page(() => reply);

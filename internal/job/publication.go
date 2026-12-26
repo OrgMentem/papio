@@ -261,8 +261,8 @@ func (js *Store) LeaseAwaitingHuman(ctx context.Context, jobID, owner string, le
 	expires := store.FormatTime(now.Add(lease))
 	res, err := js.S.DB().ExecContext(ctx, `
 		UPDATE jobs SET lease_owner = ?, lease_expires_at = ?
-		 WHERE id = ? AND state = ? AND (lease_owner IS NULL OR lease_expires_at < ?)`,
-		owner, expires, jobID, StateAwaitingHuman, store.FormatTime(now))
+		 WHERE id = ? AND state = ? AND (lease_owner IS NULL OR lease_owner = ? OR lease_expires_at < ?)`,
+		owner, expires, jobID, StateAwaitingHuman, owner, store.FormatTime(now))
 	if err != nil {
 		return false, err
 	}

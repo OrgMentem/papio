@@ -245,6 +245,9 @@ func (s *Service) prepareMainAdoption(ctx context.Context, jobID string, park fu
 // Everything else — the lease, quarantine, the candidate keyed by content,
 // validation, the review gate and the outcomes — is one path.
 type mainPDFOrigin struct {
+	// owner is the lease owner the park already claimed the job with; empty
+	// takes a fresh claim.
+	owner string
 	// source, url and keyPrefix shape the synthetic candidate; the content
 	// hash follows keyPrefix in its url_key.
 	source    string
@@ -288,7 +291,10 @@ type adoptedMainPDF struct {
 func (s *Service) adoptMainPDF(ctx context.Context, row *job.Row, origin mainPDFOrigin) (adoptedMainPDF, error) {
 	jobID := row.ID
 	var adopted adoptedMainPDF
-	owner := job.NewID("adopt")
+	owner := origin.owner
+	if owner == "" {
+		owner = job.NewID("adopt")
+	}
 	held, err := s.Jobs.LeaseAwaitingHuman(ctx, jobID, owner, 5*time.Minute)
 	if err != nil {
 		return adopted, err

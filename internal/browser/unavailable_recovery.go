@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"papio/internal/app"
@@ -22,14 +23,14 @@ import (
 // its file picker.
 const unavailableRecoveryFeature = protocol.UnavailableRecoveryFeature
 
-// unavailableList answers with the newest papers papio could not get, each
-// with the explanation and next steps the CLI shows.
+// unavailableList answers with one page of the papers papio could not get,
+// newest first, each with the explanation and next steps the CLI shows.
 func (b *Bridge) unavailableList(ctx context.Context, request *protocol.UnavailableListRequestPayload) ([]json.RawMessage, error) {
 	const code, message, surface = "unavailable_list_unavailable", "the list of papers papio could not get is temporarily unavailable", "unavailable list"
 	if b.jobs == nil || b.jobs.S == nil {
 		return b.unavailable(request.RequestID, code, message, surface, nil)
 	}
-	rows, total, err := b.jobs.ListUnrecovered(ctx, protocol.MaxUnavailableItems)
+	rows, total, err := b.jobs.ListUnrecovered(ctx, int(request.Offset), protocol.MaxUnavailableItems)
 	if err != nil {
 		return b.unavailable(request.RequestID, code, message, surface, err)
 	}
@@ -53,13 +54,18 @@ func (b *Bridge) unavailableList(ctx context.Context, request *protocol.Unavaila
 
 func (b *Bridge) unavailableItem(row *job.Row, events []map[string]any) protocol.UnavailableItem {
 	why := errcat.Explain(row.State, row.TerminalReason, row.Policy.Resolver, row.Policy.AccessMode, b.cfg)
+	// Clean before choosing a fallback: a title of control characters is no
+	// title, and an empty one would fail the frame and drop the session.
 	identifier := row.Work.Describe()
-	title := row.Work.Title
-	if title == "" {
-		title = identifier
-	}
-	if row.Work.Title != "" && identifier == "title:"+row.Work.Title {
+	if strings.HasPrefix(identifier, "title:") || identifier == "<empty work>" {
 		identifier = ""
+	}
+	title := boundedText(row.Work.Title, 500)
+	if strings.TrimSpace(title) == "" {
+		title = boundedText(identifier, 500)
+	}
+	if strings.TrimSpace(title) == "" {
+		title = row.ID
 	}
 	settled := b.now()
 	if at, err := time.Parse(time.RFC3339Nano, row.UpdatedAt); err == nil {
@@ -72,7 +78,7 @@ func (b *Bridge) unavailableItem(row *job.Row, events []map[string]any) protocol
 		})
 	}
 	return protocol.UnavailableItem{
-		JobID: row.ID, Title: boundedText(title, 500), Identifier: boundedText(identifier, 300),
+		JobID: row.ID, Title: title, Identifier: boundedText(identifier, 300),
 		SettledAt: settled.UTC().Format(time.RFC3339), Category: boundedText(why.Category, 100),
 		Guidance: boundedText(why.Guidance, 1000), NextSteps: steps,
 	}

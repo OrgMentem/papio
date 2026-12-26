@@ -745,3 +745,107 @@ func TestSupplyPDFFromBrowserReadsOnlyItsReservedDirectory(t *testing.T) {
 		t.Fatalf("picker directory after supply: %v; want it removed", err)
 	}
 }
+
+// The reopening is recorded with the job, so whatever ends the attempt later
+// can put the settled outcome back.
+func TestSupplyPDFRestoresAnUnavailableJobAfterTheAttemptOutlivesIt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(t *testing.T, svc *Service, jobs *job.Store, id string)
+	}{
+		{"its identity review is rejected", func(t *testing.T, svc *Service, jobs *job.Store, id string) {
+			svc.Validate = excerptValidation("DOI: 10.9999/other-paper\nSome unrelated title and content\n")
+			name := stageSupplied(t, svc, id, "supplied.pdf", pdfBytes("another paper"))
+			if got, err := svc.SupplyPDF(context.Background(), id, name); err != nil || got.Outcome != AdoptionNeedsReview {
+				t.Fatalf("supply = %+v, %v; want needs_review", got, err)
+			}
+			actions, err := jobs.ListOpenHumanActionsForJobs(context.Background(), []string{id})
+			if err != nil || len(actions) != 1 {
+				t.Fatalf("actions = %+v, %v", actions, err)
+			}
+			if _, state, err := jobs.ResolveReview(context.Background(), actions[0].ID, "reject"); err != nil || state != job.StateUnavailable {
+				t.Fatalf("reject = %s, %v; want unavailable", state, err)
+			}
+		}},
+		{"the daemon stops after the reopen", func(t *testing.T, svc *Service, jobs *job.Store, id string) {
+			if _, err := svc.parkSuppliedPDFJob(context.Background(), id, "adopt_dead"); err != nil {
+				t.Fatal(err)
+			}
+			if err := jobs.RestoreInterruptedSupplies(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a second supply takes over a reopened job", func(t *testing.T, svc *Service, jobs *job.Store, id string) {
+			if _, err := svc.parkSuppliedPDFJob(context.Background(), id, "adopt_first"); err != nil {
+				t.Fatal(err)
+			}
+			// While the first attempt holds the job, a second one must leave it.
+			svc.Validate = passValidation()
+			held := stageSupplied(t, svc, id, "held.pdf", pdfBytes("second"))
+			if _, err := svc.SupplyPDF(context.Background(), id, held); err == nil {
+				t.Fatal("a second supply took a job another attempt holds")
+			}
+			row, err := jobs.Get(context.Background(), id)
+			if err != nil || row.State != job.StateAwaitingHuman {
+				t.Fatalf("job = %+v, %v; the holder must keep it", row, err)
+			}
+			if _, err := jobs.S.DB().Exec(`UPDATE jobs SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ?`, id); err != nil {
+				t.Fatal(err)
+			}
+			failCandidateInsert(t, jobs)
+			name := stageSupplied(t, svc, id, "supplied.pdf", pdfBytes("third"))
+			if _, err := svc.SupplyPDF(context.Background(), id, name); err == nil {
+				t.Fatal("want the injected failure")
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			svc, jobs := newTestService(t)
+			id := unavailableJob(t, jobs, "wr_supply_outlived", job.TerminalReasonNoEntitlement)
+			before, err := jobs.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.end(t, svc, jobs, id)
+			row, err := jobs.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.State != job.StateUnavailable || row.TerminalReason != before.TerminalReason ||
+				row.UpdatedAt != before.UpdatedAt || row.LeaseOwner != "" {
+				t.Fatalf("job = %+v; want it as settled: %+v", row, before)
+			}
+			if kinds := openActionKinds(t, jobs, id); len(kinds) != 0 {
+				t.Fatalf("open actions = %v, want none", kinds)
+			}
+		})
+	}
+}
+
+func TestSupplyPDFRefusesWhenAnotherJobHasThePaper(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := newTestService(t)
+	svc.Validate = passValidation()
+	id := unavailableJob(t, jobs, "wr_supply_old", job.TerminalReasonNoEntitlement)
+	old, err := jobs.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	successor, err := jobs.CreateRequestForWork(ctx, old.WorkRequestID, old.Work, "", "", old.Policy, nil, job.Attribution{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jobs.S.DB().Exec(`UPDATE jobs SET state = ? WHERE id = ?`, job.StateReady, successor.JobID); err != nil {
+		t.Fatal(err)
+	}
+	name := stageSupplied(t, svc, id, "supplied.pdf", pdfBytes("a second copy"))
+	_, err = svc.SupplyPDF(ctx, id, name)
+	if !errors.Is(err, ErrSuppliedPDFState) || !strings.Contains(err.Error(), successor.JobID) {
+		t.Fatalf("supply = %v; want a refusal naming %s", err, successor.JobID)
+	}
+	row, err := jobs.Get(ctx, id)
+	if err != nil || row.State != job.StateUnavailable {
+		t.Fatalf("job = %+v, %v", row, err)
+	}
+}

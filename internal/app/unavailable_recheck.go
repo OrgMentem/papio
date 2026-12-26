@@ -98,12 +98,12 @@ func (r *UnavailableRecheck) runDue(ctx context.Context) error {
 		if !updatedAt.Before(now().UTC().Add(-time.Duration(days) * 24 * time.Hour)) {
 			continue
 		}
-		blocked, err := r.sameWorkAlreadyActiveOrDelivered(ctx, row)
+		holder, err := r.svc.Jobs.WorkHolder(ctx, row.ID)
 		if err != nil {
 			log.Printf("papio: unavailable recheck: same-work probe for job %s: %v", id, err)
 			continue
 		}
-		if blocked {
+		if holder != nil {
 			continue
 		}
 		already, err := r.alreadyRechecked(ctx, row.ID)
@@ -199,31 +199,6 @@ func (r *UnavailableRecheck) selectDue(ctx context.Context, cutoff string, after
 		return nil, unavailableRecheckCursor{}, err
 	}
 	return ids, cursor, nil
-}
-
-// sameWorkAlreadyActiveOrDelivered uses the same strongest canonical identity
-// as job.Store's submit-time live-job lookup. Submit repeats the live check in
-// its own transaction. This probe adds ready and imported, which are terminal
-// for submission dedupe but must suppress a maintenance re-check.
-func (r *UnavailableRecheck) sameWorkAlreadyActiveOrDelivered(ctx context.Context, row *job.Row) (bool, error) {
-	kind, value, ok := strings.Cut(row.Work.Describe(), ":")
-	if !ok {
-		return false, nil
-	}
-	switch kind {
-	case "doi", "pmid", "pmcid", "arxiv", "isbn", "openalex":
-	default:
-		return false, nil
-	}
-	var exists bool
-	err := r.svc.Jobs.S.DB().QueryRowContext(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM jobs j
-			JOIN identifiers i ON i.work_request_id = j.work_request_id
-			WHERE i.kind = ? AND i.value = ? AND j.id != ? AND `+job.IdentifierNamesWork+`
-			  AND j.state NOT IN (?, ?, ?)
-		)`, kind, value, row.ID, job.StateUnavailable, job.StateFailed, job.StateCancelled).Scan(&exists)
-	return exists, err
 }
 
 func (r *UnavailableRecheck) alreadyRechecked(ctx context.Context, jobID string) (bool, error) {

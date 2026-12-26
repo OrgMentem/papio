@@ -1126,6 +1126,8 @@ export const UNAVAILABLE_RECOVERY_FEATURE = "unavailable_recovery_v1";
 
 export interface UnavailableListRequestPayload {
   request_id: string;
+  /** How many of the newest papers to skip. */
+  offset?: number;
 }
 
 /** `kind` is open: show the text of a kind this build does not know. */
@@ -5630,8 +5632,9 @@ function validatePayload(
       break;
     }
     case "unavailable_list_request": {
-      requireFields<UnavailableListRequestPayload>(p, type, { request_id: "required" });
+      requireFields<UnavailableListRequestPayload>(p, type, { request_id: "required", offset: "optional" });
       correlationID(p, "request_id", type);
+      if ("offset" in p) int(p, "offset", type, 0);
       break;
     }
     case "unavailable_list_response":

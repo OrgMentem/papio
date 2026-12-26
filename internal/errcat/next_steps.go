@@ -40,7 +40,7 @@ func NextSteps(row *job.Row, events []map[string]any, cfg config.Config) []NextS
 		return nil
 	}
 	var steps []NextStep
-	if row.TerminalReason == string(job.TerminalReasonBrowserRejected) {
+	if row.TerminalReason == string(job.TerminalReasonBrowserRejected) && resolverRoute(row, cfg) {
 		steps = append(steps, NextStep{
 			Kind:    StepReopenHandoff,
 			Text:    "Open the paper in the browser again; the browser dropped it without a reason.",
@@ -61,6 +61,13 @@ func NextSteps(row *job.Row, events []map[string]any, cfg config.Config) []NextS
 	return steps
 }
 
+// resolverRoute reports whether a redrive can still build a resolver link for
+// the job: its resolver is configured and the work has an identifier one takes.
+func resolverRoute(row *job.Row, cfg config.Config) bool {
+	base, configured := cfg.OpenURLBaseFor(row.Policy.Resolver)
+	return configured && base != "" && (row.Work.DOI != "" || row.Work.PMID != "" || row.Work.ISBN != "")
+}
+
 // deliveryStep offers document delivery only where a retry can reach it: the
 // job's institution configures it, the effective access mode uses it, and the
 // work has an identifier a request can carry.
@@ -73,7 +80,7 @@ func deliveryStep(row *job.Row, events []map[string]any, cfg config.Config) (Nex
 	case job.TerminalReasonNoIdentifier, job.TerminalReasonDOINotRegistered:
 		return NextStep{}, false
 	}
-	text := "Your library's document delivery is configured. Retry the job: papio checks its sources again, then uses document delivery if nothing else has the paper."
+	text := "Your library's document delivery is configured. Retry the job: papio checks its sources again, and can fall back to document delivery if nothing else has the paper."
 	if detail := latestEvent(events, "delivery.gate_evaluated"); detail != nil {
 		switch decision, _ := detail["decision"].(string); decision {
 		case "submit":
@@ -91,7 +98,7 @@ func deliveryStep(row *job.Row, events []map[string]any, cfg config.Config) (Nex
 }
 
 // recheckStep names the maintenance re-check (app.UnavailableRecheck) that
-// submits an unavailable work again by itself, once.
+// submits an unavailable job's work again by itself, once per job.
 func recheckStep(row *job.Row, events []map[string]any, cfg config.Config) (NextStep, bool) {
 	if detail := latestEvent(events, "unavailable.recheck"); detail != nil {
 		replacement, _ := detail["new_job_id"].(string)
@@ -112,7 +119,7 @@ func recheckStep(row *job.Row, events []map[string]any, cfg config.Config) (Next
 	at := settled.UTC().Add(time.Duration(days) * 24 * time.Hour)
 	return NextStep{
 		Kind: StepWaitForRecheck,
-		Text: "Or do nothing: papio checks this paper again by itself after " + at.Format("2006-01-02") + ".",
+		Text: "Or do nothing: from " + at.Format("2006-01-02") + " this paper is due for papio's automatic re-check.",
 		At:   at.Format(time.RFC3339),
 	}, true
 }
