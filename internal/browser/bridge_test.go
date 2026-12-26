@@ -2495,7 +2495,7 @@ func TestPageAcquireExistingDOIMismatchReturnsStructuredError(t *testing.T) {
 		t.Fatalf("page_acquire_ack missing: %v", msgs)
 	}
 	payload := ack.Payload.(*protocol.PageAcquireAckPayload)
-	if payload.Error == "" || !strings.Contains(payload.Error, "canonical DOI mismatch") ||
+	if payload.Error == "" || !strings.Contains(payload.Error, "already names a different work") ||
 		payload.JobID != "" || payload.Duplicate || payload.Outcome != "" {
 		t.Fatalf("mismatched existing acknowledgement = %+v, want structured error for %s", payload, conflictingID)
 	}

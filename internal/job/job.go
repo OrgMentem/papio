@@ -286,6 +286,10 @@ var allowed = map[string]map[string]bool{
 // transition is not allowed).
 var ErrConflict = errors.New("job state conflict")
 
+// ErrRequestIDReused refuses a submission whose request_id already names a
+// different work.
+var ErrRequestIDReused = fmt.Errorf("%w: request_id already names a different work", ErrConflict)
+
 // ErrInvalidReviewInput marks a review resolution the caller's own input
 // refused, as opposed to a storage failure.
 var ErrInvalidReviewInput = errors.New("invalid review input")
@@ -595,6 +599,10 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 		}
 	}
 
+	if err := checkRequestIdentity(ctx, tx, requestID, w); err != nil {
+		return CreateResult{}, err
+	}
+
 	if recheckOf != "" {
 		var state string
 		if err := tx.QueryRowContext(ctx, `SELECT state FROM jobs WHERE id = ?`, recheckOf).Scan(&state); err != nil {
@@ -793,6 +801,77 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 		return CreateResult{}, err
 	}
 	return CreateResult{JobID: jobID}, nil
+}
+
+// checkRequestIdentity refuses w under a request_id that already names other
+// work. The work_request row and its identifiers are shared by every job under
+// that id, so writing another work into them changes what finished jobs say they
+// acquired, and reusing them gives the new job the old paper.
+func checkRequestIdentity(ctx context.Context, tx *sql.Tx, requestID string, w work.Work) error {
+	var stored work.Work
+	var title sql.NullString
+	var year sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT title, year FROM work_requests WHERE id = ?`, requestID).Scan(&title, &year)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	stored.Title, stored.Year = title.String, int(year.Int64)
+	rows, err := tx.QueryContext(ctx, `SELECT kind, value FROM identifiers WHERE work_request_id = ?`, requestID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var kind, value string
+		if err := rows.Scan(&kind, &value); err != nil {
+			return err
+		}
+		switch kind {
+		case "doi":
+			stored.DOI = value
+		case "arxiv":
+			stored.ArXiv = value
+		case "pmid":
+			stored.PMID = value
+		case "pmcid":
+			stored.PMCID = value
+		case "isbn":
+			stored.ISBN = value
+		case "openalex":
+			stored.OpenAlex = value
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !sameRequestedWork(stored, w) {
+		return fmt.Errorf("%w: %q is %s; submit this work under a new request_id", ErrRequestIDReused, requestID, stored.Describe())
+	}
+	return nil
+}
+
+// sameRequestedWork reports whether next can be the work stored describes. The
+// strongest identifier both carry decides, in the order batch request ids are
+// derived from them. Without one, only an equal title shows that it is the same
+// work: a submission that adds or drops metadata keeps matching.
+func sameRequestedWork(stored, next work.Work) bool {
+	for _, pair := range [...][2]string{
+		{stored.DOI, next.DOI}, {stored.ArXiv, next.ArXiv}, {stored.PMID, next.PMID},
+		{stored.ISBN, next.ISBN}, {stored.OpenAlex, next.OpenAlex}, {stored.PMCID, next.PMCID},
+	} {
+		if pair[0] != "" && pair[1] != "" {
+			return pair[0] == pair[1]
+		}
+	}
+	if stored.DOI+stored.ArXiv+stored.PMID+stored.ISBN+stored.OpenAlex+stored.PMCID+stored.Title == "" {
+		return true // nothing is recorded that next could contradict
+	}
+	return stored.Title != "" &&
+		strings.EqualFold(strings.Join(strings.Fields(stored.Title), " "), strings.Join(strings.Fields(next.Title), " ")) &&
+		(stored.Year == 0 || next.Year == 0 || stored.Year == next.Year)
 }
 
 // joinLiveJob answers a submission with the live job that already covers it. The

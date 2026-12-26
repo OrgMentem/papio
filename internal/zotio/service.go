@@ -3,11 +3,13 @@ package zotio
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -529,7 +531,14 @@ func (s *Service) submitQueued(ctx context.Context, request protocol.WorkRequest
 		}
 		defer release()
 	}
-	return s.Submitter.SubmitWithAutoImport(ctx, request, options.AutoImport)
+	jobID, err := s.Submitter.SubmitWithAutoImport(ctx, request, options.AutoImport)
+	if errors.Is(err, job.ErrRequestIDReused) {
+		// The item was corrected in Zotero after an earlier attempt, so it
+		// now names another work and needs its own request id.
+		request.RequestID = correctedItemRequestID(request)
+		return s.Submitter.SubmitWithAutoImport(ctx, request, options.AutoImport)
+	}
+	return jobID, err
 }
 
 // observePersonalItems records provenance only after a personal-library Zotio
@@ -630,6 +639,18 @@ func formatCooldown(d time.Duration) string {
 		return fmt.Sprintf("%dh", int((d+time.Hour-1)/time.Hour))
 	}
 	return "under an hour"
+}
+
+// correctedItemRequestID is the request id of a Zotero item whose identity no
+// longer matches the one its first request id recorded. It is derived from the
+// identity, so queueing the corrected item again converges.
+func correctedItemRequestID(request protocol.WorkRequest) string {
+	doi, isbn := "", ""
+	if ids := request.Identifiers; ids != nil {
+		doi, isbn = ids.DOI, ids.ISBN
+	}
+	sum := sha256.Sum256([]byte(doi + "\x00" + isbn + "\x00" + request.Title + "\x00" + strconv.Itoa(request.Year)))
+	return fmt.Sprintf("%s_%x", request.RequestID, sum[:8])
 }
 
 func (s *Service) requestForQueueItem(ctx context.Context, row MissingPDFItem, options QueueOptions) (protocol.WorkRequest, string) {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"papio/internal/job"
 	"papio/internal/protocol"
 	"papio/internal/store"
 	"papio/internal/store/storetest"
@@ -89,6 +90,34 @@ type existingJobSubmitter struct {
 func (s *existingJobSubmitter) SubmitWithAutoImport(context.Context, protocol.WorkRequest, *bool) (string, error) {
 	s.calls++
 	return "job_existing_live", nil
+}
+
+// takenSubmitter refuses the item's first request id as naming other work.
+type takenSubmitter struct{ fakeSubmitter }
+
+func (s *takenSubmitter) Submit(ctx context.Context, request protocol.WorkRequest) (string, error) {
+	if request.RequestID == "request_zotio_"+request.ZotioItemKey {
+		return "", fmt.Errorf("%w: taken", job.ErrRequestIDReused)
+	}
+	return s.fakeSubmitter.Submit(ctx, request)
+}
+
+// An item whose DOI was corrected in Zotero must still queue.
+func TestQueueMissingPDFGivesACorrectedItemItsOwnRequestID(t *testing.T) {
+	cli := &fakeCLI{items: []MissingPDFItem{{Key: "AB12CD34", Title: "Corrected", DOI: "10.1000/corrected"}}}
+	submitter := &takenSubmitter{}
+	service := &Service{CLI: cli, Submitter: submitter}
+	var ids []string
+	for range 2 {
+		result, err := service.QueueMissingPDF(context.Background(), QueueOptions{})
+		if err != nil || len(result.Queued) != 1 {
+			t.Fatalf("queue = %+v, %v", result, err)
+		}
+		ids = append(ids, result.Queued[0].RequestID)
+	}
+	if ids[0] == "request_zotio_AB12CD34" || ids[0] != ids[1] || submitter.requests[0].Validate() != nil {
+		t.Fatalf("request ids = %v, want one stable valid id of the corrected identity", ids)
+	}
 }
 
 func TestQueueMissingPDFSubmitsDeterministicRequestsAndSkipsUnidentified(t *testing.T) {

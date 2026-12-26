@@ -301,10 +301,11 @@ v1 decoding is retained indefinitely.
   creates durable state. Its params are pinned as tightly as its result.
 - `request_id` remains a **live-job convergence key, not an idempotency key**,
   and it converges along two independent paths that a consumer must not
-  conflate. `liveJobForRequest` (`internal/job/job.go:445-448`) matches on the
-  request id alone and runs *first*, so reusing a live job's `request_id` while
-  submitting a different work returns that prior job — `existing: true` does not
-  assert that the live job owns the work just submitted. `liveJobForCanonicalWork`
+  conflate. A `request_id` names one work: a submission that reuses it for a
+  different work is refused as a conflict (`checkRequestIdentity` in
+  `internal/job/job.go`), because the stored work request is shared by every job
+  under the id. `liveJobForRequest` (`internal/job/job.go:445-448`) then matches
+  on the request id alone and runs *first*. `liveJobForCanonicalWork`
   (`internal/job/job.go:450-465`) then matches on normalised DOI/PMID/arXiv/
   ISBN/OpenAlex regardless of `request_id`, so two request ids for one DOI
   collapse to one job. Only when neither matches is a job created, and both

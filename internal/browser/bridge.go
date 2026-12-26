@@ -6052,16 +6052,6 @@ func (b *Bridge) pageAcquire(ctx context.Context, payload *protocol.PageAcquireP
 		return b.pageAcquireError(err)
 	}
 	if result.Existing {
-		existing, err := b.jobs.Get(ctx, result.JobID)
-		if err != nil {
-			return b.pageAcquireError(err)
-		}
-		if existing.Work.DOI != request.Identifiers.DOI {
-			return b.pageAcquireError(fmt.Errorf(
-				"page acquire existing job canonical DOI mismatch: got %q, want %q",
-				existing.Work.DOI, request.Identifiers.DOI,
-			))
-		}
 		ack, err := b.frame(protocol.MsgPageAcquireAck, "", protocol.PageAcquireAckPayload{
 			JobID: result.JobID, Duplicate: true, Outcome: "already_queued",
 		})
