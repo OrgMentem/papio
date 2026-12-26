@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-const editFixture = `# a comment
+var editFixture = `# a comment
 access_mode = "assisted"
 email = "reader@example.test"
 data_dir = "~/papio-data"
@@ -39,7 +39,7 @@ patron_ref = "SECRET-patron"
 name = "tool"
 kind = "command"
 claim = "pdf_present"
-argv = ["/bin/export", "SECRET-argv"]
+argv = ["` + filepath.ToSlash(filepath.Join(os.TempDir(), "export")) + `", "SECRET-argv"]
 
 [sources.openalex]
 api_key = "SECRET-openalex"

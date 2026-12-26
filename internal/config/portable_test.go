@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -69,7 +70,7 @@ func TestPortableRemovesCommands(t *testing.T) {
 	cfg.Agent = &Agent{Backend: AgentBackendCommand, Command: []string{"/bin/agent"}}
 	cfg.Library.Sources = []LibrarySource{
 		{Name: "cmd", Kind: LibraryKindCommand, Argv: []string{"/bin/list"}, Claim: LibraryClaimRecordPresent},
-		{Name: "file", Kind: LibraryKindFile, Path: "/refs.bib", Claim: LibraryClaimRecordPresent},
+		{Name: "file", Kind: LibraryKindFile, Path: filepath.Join(t.TempDir(), "refs.bib"), Claim: LibraryClaimRecordPresent},
 	}
 	out, removed := cfg.Portable(false)
 	if out.Hooks.OnReady != "" || out.Agent != nil || len(out.Library.Sources) != 1 || out.Library.Sources[0].Name != "file" || len(removed) != 3 {

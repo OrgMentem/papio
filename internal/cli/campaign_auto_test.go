@@ -69,10 +69,11 @@ func TestStartedCampaignCompletesWithOneApproval(t *testing.T) {
 
 	// A job finishes only while the gate is open. A closed gate leaves it
 	// claimed again and again, still unfinished.
-	var gate atomic.Int64
+	var gate atomic.Bool
 	system.Scheduler.Processor = daemon.ProcessorFunc(func(ctx context.Context, row *job.Row) error {
-		if gate.Add(-1) < 0 {
-			gate.Add(1)
+		// The campaign window already bounds the chunk. Do not consume
+		// permits on retries of an interrupted transition.
+		if !gate.Load() {
 			select {
 			case <-ctx.Done():
 			case <-time.After(50 * time.Millisecond):
@@ -147,14 +148,13 @@ func TestStartedCampaignCompletesWithOneApproval(t *testing.T) {
 	var paused campaignManifest
 	command(&paused, "pause", id)
 	stop = runScheduler()
-	gate.Store(50)
+	gate.Store(true)
 	waitFor("the first chunk to finish", func(s campaign.Status) bool { return s.Acquisition.Finished == 50 })
 	time.Sleep(300 * time.Millisecond)
 	if got := status(); got.State != campaign.StatePaused || got.Acquisition.Jobs != 50 {
 		t.Fatalf("a paused campaign advanced: %+v", got)
 	}
 	command(&paused, "resume", id)
-	gate.Store(1000)
 	waitFor("the campaign to complete", func(s campaign.Status) bool { return s.Acquisition.Complete })
 	stop()
 
