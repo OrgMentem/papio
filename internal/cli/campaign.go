@@ -180,11 +180,16 @@ func newCampaignCommand(opt *options) *cobra.Command {
 	command.AddCommand(create, list)
 	for _, verb := range []string{"preview", "run", "pause", "resume", "report"} {
 		verb := verb
+		var format string
 		annotations := map[string]string{}
 		if verb == "preview" || verb == "report" {
 			annotations["mcp:read-only"] = "true"
 		}
 		sub := &cobra.Command{Use: verb + " <id>", Short: map[string]string{"preview": "Classify all campaign works without submitting", "run": "Submit at most one chunk within the 50-active-work window", "pause": "Prevent further staged submission", "resume": "Allow staged submission; only a started campaign then continues without another run", "report": "Return one outcome for every original source record"}[verb], Args: cobra.ExactArgs(1), Annotations: annotations, RunE: func(cmd *cobra.Command, args []string) error {
+			asCSV, err := wantsCSVReport(opt, format)
+			if err != nil {
+				return err
+			}
 			cfg, err := opt.loadConfig()
 			if err != nil {
 				return err
@@ -229,7 +234,14 @@ func newCampaignCommand(opt *options) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return opt.printResult(report, "Campaign %s report covers %d source record(s). Use --json for per-record outcomes.", manifest.ID, len(manifest.Records))
+				if asCSV {
+					if !report.provenance {
+						return errProvenanceNeedsCurrentDaemon
+					}
+					return writeReportCSV(opt.out, campaignCSVRows(report.Records))
+				}
+				prose := fmt.Sprintf("Campaign %s report covers %d source record(s). Use --json for per-record outcomes.", manifest.ID, len(manifest.Records))
+				return opt.printResult(report, "%s", strings.Join(append([]string{prose}, report.Lines()...), "\n"))
 			case "run":
 				step, err := campaign.SubmitNext(cmd.Context(), optionCaller{opt}, cfg, manifest)
 				if err != nil {
@@ -257,6 +269,9 @@ func newCampaignCommand(opt *options) *cobra.Command {
 			}
 			return nil
 		}}
+		if verb == "report" {
+			sub.Flags().StringVar(&format, "format", "", "report format: text (default) or csv, one row per original record")
+		}
 		command.AddCommand(sub)
 	}
 	command.AddCommand(newCampaignStartCommand(opt), newCampaignStopCommand(opt), newCampaignStatusCommand(opt))
@@ -350,9 +365,36 @@ type campaignOutcome struct {
 	JobID          string          `json:"job_id,omitempty"`
 	ArtifactSHA256 string          `json:"artifact_sha256,omitempty"`
 	Reason         string          `json:"reason,omitempty"`
+	batch.Provenance
 }
 
-func campaignReport(ctx context.Context, opt *options, cfg config.Config, manifest *campaignManifest) (any, error) {
+// reasonToken splits Reason into the token the summary counts and free text.
+// An unreadable record or a refused submission carries an error message, which
+// differs per record and would make a useless breakdown.
+func (o campaignOutcome) reasonToken() (token, detail string) {
+	switch o.Outcome {
+	case "invalid":
+		return "invalid_record", o.Reason
+	case "submission_failed":
+		return "submission", o.Reason
+	}
+	return o.Reason, ""
+}
+
+type campaignReportResult struct {
+	CampaignID string            `json:"campaign_id"`
+	Paused     bool              `json:"paused"`
+	Records    []campaignOutcome `json:"records"`
+	Summary    map[string]int    `json:"summary"`
+	batch.Counts
+	Truncated bool `json:"truncated"`
+	// provenance is false when an older daemon could not say where a PDF
+	// came from; the source and access breakdowns are then left out.
+	provenance bool
+}
+
+func campaignReport(ctx context.Context, opt *options, cfg config.Config, manifest *campaignManifest) (*campaignReportResult, error) {
+	report := &campaignReportResult{CampaignID: manifest.ID, Paused: manifest.Paused, provenance: true}
 	byIndex := make(map[int]campaignOutcome, len(manifest.Works))
 	for _, chunk := range manifest.Chunks {
 		if chunk.State == "pending" {
@@ -395,6 +437,14 @@ func campaignReport(ctx context.Context, opt *options, cfg config.Config, manife
 				if disposition.Disposition == job.DispositionArchived {
 					outcome.Outcome = "archived"
 				}
+				if report.provenance && (detail.Job.State == job.StateReady || detail.Job.State == job.StateImported) {
+					err := opt.call(ctx, "jobs.provenance_v1", api.JobProvenanceParams{JobID: item.JobID}, &outcome.Provenance)
+					if isUnknownMethod(err) {
+						report.provenance = false
+					} else if err != nil {
+						return nil, err
+					}
+				}
 			}
 			byIndex[chunk.Start+i] = outcome
 		}
@@ -415,12 +465,12 @@ func campaignReport(ctx context.Context, opt *options, cfg config.Config, manife
 		outcome.Format = manifest.Format
 		rows = append(rows, outcome)
 		counts[outcome.Outcome]++
+		reason, _ := outcome.reasonToken()
+		report.Add(outcome.Provenance, reason)
 	}
-	return struct {
-		CampaignID string            `json:"campaign_id"`
-		Paused     bool              `json:"paused"`
-		Records    []campaignOutcome `json:"records"`
-		Summary    map[string]int    `json:"summary"`
-		Truncated  bool              `json:"truncated"`
-	}{manifest.ID, manifest.Paused, rows, counts, false}, nil
+	if !report.provenance {
+		report.BySource, report.ByAccessBasis = nil, nil
+	}
+	report.Records, report.Summary = rows, counts
+	return report, nil
 }

@@ -18,9 +18,10 @@ import (
 )
 
 type fakeJobs struct {
-	rows    map[string]*job.Row
-	events  map[string][]map[string]any
-	actions []job.HumanAction
+	rows       map[string]*job.Row
+	events     map[string][]map[string]any
+	actions    []job.HumanAction
+	candidates map[string]*job.Candidate
 }
 
 func (f fakeJobs) Get(_ context.Context, id string) (*job.Row, error) { return f.rows[id], nil }
@@ -29,6 +30,10 @@ func (f fakeJobs) Events(_ context.Context, id string) ([]map[string]any, error)
 }
 func (f fakeJobs) ListHumanActions(_ context.Context, _ bool) ([]job.HumanAction, error) {
 	return f.actions, nil
+}
+
+func (f fakeJobs) CandidateForArtifact(_ context.Context, id, _ string) (*job.Candidate, error) {
+	return f.candidates[id], nil
 }
 
 func TestManifestWriteAndLoadPreservesBatchShape(t *testing.T) {

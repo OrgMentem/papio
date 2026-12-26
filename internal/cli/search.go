@@ -18,7 +18,8 @@ import (
 func newSearchCommand(opt *options) *cobra.Command {
 	var limit, yearFrom, yearTo int
 	var oaOnly, newOnly bool
-	var cites, citedBy, relatedTo, source, continuation string
+	var seeds discovery.SearchParams
+	var source, continuation string
 	command := &cobra.Command{
 		Use:         "search [query]",
 		Short:       "Search configured discovery backends for scholarly works",
@@ -28,8 +29,7 @@ func newSearchCommand(opt *options) *cobra.Command {
 				return err
 			}
 			if (len(args) == 0 || strings.TrimSpace(args[0]) == "") &&
-				strings.TrimSpace(cites) == "" &&
-				strings.TrimSpace(citedBy) == "" && strings.TrimSpace(relatedTo) == "" {
+				!seeds.HasCitationSnowball() {
 				return &usageError{err: fmt.Errorf("query is required unless a citation snowball DOI is supplied")}
 			}
 			return nil
@@ -42,7 +42,7 @@ func newSearchCommand(opt *options) *cobra.Command {
 			effective := effectiveLimitFloored(limit, discovery.MaxLimit, discovery.DefaultLimit)
 			params := discovery.SearchParams{
 				Query: query, Limit: effective, YearFrom: yearFrom, YearTo: yearTo, OAOnly: oaOnly,
-				Cites: cites, CitedBy: citedBy, RelatedTo: relatedTo, Source: source,
+				Cites: seeds.Cites, CitedBy: seeds.CitedBy, RelatedTo: seeds.RelatedTo, Source: source,
 			}
 			var works []discovery.DiscoveredWork
 			if continuation != "" && !newOnly {
@@ -142,9 +142,7 @@ func newSearchCommand(opt *options) *cobra.Command {
 	flags.StringVar(&source, "source", "", "discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured)")
 	flags.BoolVar(&newOnly, "new-only", false, "page until the requested unowned count or a disclosed scan budget")
 	flags.StringVar(&continuation, "continuation", "", "resume a new-only search with its exact query and filters")
-	flags.StringVar(&cites, "cites", "", "DOI to find papers citing it (forward citations; OpenAlex cites: filter)")
-	flags.StringVar(&citedBy, "cited-by", "", "DOI to find papers it cites (backward references; OpenAlex cited_by: filter)")
-	flags.StringVar(&relatedTo, "related-to", "", "DOI to find OpenAlex-related papers (related_to: filter)")
+	addCitationSeedFlags(command, &seeds)
 	command.AddCommand(newSearchAcquireCommand(opt), newSearchSaveCommand(opt))
 	return command
 }

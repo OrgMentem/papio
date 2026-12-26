@@ -282,14 +282,25 @@ func newSearchAcquireCommand(opt *options) *cobra.Command {
 	return command
 }
 
+// addCitationSeedFlags registers the citation-snowball seeds on search and
+// search save, so both take the same options.
+func addCitationSeedFlags(command *cobra.Command, params *discovery.SearchParams) {
+	flags := command.Flags()
+	flags.StringVar(&params.Cites, "cites", "", "DOI to find papers citing it (forward citations; OpenAlex cites: filter)")
+	flags.StringVar(&params.CitedBy, "cited-by", "", "DOI to find papers it cites (backward references; OpenAlex cited_by: filter)")
+	flags.StringVar(&params.RelatedTo, "related-to", "", "DOI to find OpenAlex-related papers (related_to: filter)")
+}
+
 func newSearchSaveCommand(opt *options) *cobra.Command {
 	var params discovery.SearchParams
 	var newOnly bool
-	command := &cobra.Command{Use: "save <snapshot> <query>", Short: "Save a bounded search result set for explicit selection", Args: cobra.ExactArgs(2),
+	command := &cobra.Command{Use: "save <snapshot> [query]", Short: "Save a bounded search result set for explicit selection", Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			params.Query = strings.TrimSpace(args[1])
-			if params.Query == "" {
-				return &usageError{err: fmt.Errorf("query is required")}
+			if len(args) == 2 {
+				params.Query = strings.TrimSpace(args[1])
+			}
+			if params.Query == "" && !params.HasCitationSnowball() {
+				return usagef("query is required unless a citation snowball DOI is supplied")
 			}
 			// Fail before the (possibly paid) discovery call: writeSearchSnapshot
 			// refuses an existing path with O_EXCL, but only after the search.
@@ -329,5 +340,6 @@ func newSearchSaveCommand(opt *options) *cobra.Command {
 	command.Flags().IntVar(&params.YearFrom, "year-from", 0, "minimum publication year")
 	command.Flags().IntVar(&params.YearTo, "year-to", 0, "maximum publication year")
 	command.Flags().BoolVar(&newOnly, "new-only", false, "fill the bounded snapshot with unowned results")
+	addCitationSeedFlags(command, &params)
 	return command
 }

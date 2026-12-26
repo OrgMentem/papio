@@ -77,6 +77,7 @@ type Report struct {
 type ReportSummary struct {
 	Total    int            `json:"total"`
 	Outcomes map[string]int `json:"outcomes"`
+	Counts
 }
 
 // ReportWork carries a machine-readable outcome and only the durable detail
@@ -95,6 +96,7 @@ type ReportWork struct {
 	Collection    string               `json:"collection,omitempty"`
 	FilingStatus  string               `json:"filing_status,omitempty"`
 	FilingError   string               `json:"filing_error,omitempty"`
+	Provenance
 }
 
 // Outcome tokens are the only values buildWorkReport assigns to ReportWork.
@@ -143,6 +145,7 @@ type Jobs interface {
 	Get(context.Context, string) (*job.Row, error)
 	Events(context.Context, string) ([]map[string]any, error)
 	ListHumanActions(context.Context, bool) ([]job.HumanAction, error)
+	Candidates
 }
 
 // NewManifest returns a stable batch identity for the date and sorted work
@@ -353,6 +356,7 @@ func BuildReport(ctx context.Context, manifest *Manifest, jobs Jobs) (*Report, e
 		}
 		report.Works = append(report.Works, item)
 		report.Summary.Outcomes[item.Outcome]++
+		report.Summary.Add(item.Provenance, item.PrimaryReason())
 	}
 	return report, nil
 }
@@ -388,6 +392,9 @@ func buildWorkReport(ctx context.Context, manifestWork ManifestWork, jobs Jobs, 
 	}
 	if row.Policy.Collection != "" {
 		item.Collection = row.Policy.Collection
+	}
+	if item.Provenance, err = JobProvenance(ctx, jobs, row); err != nil {
+		return item, err
 	}
 	events, err := jobs.Events(ctx, row.ID)
 	if err != nil {
@@ -599,6 +606,9 @@ func Markdown(report *Report) string {
 		fmt.Fprintf(&out, "Label: %s\n\n", report.Label)
 	}
 	fmt.Fprintf(&out, "%d works: %s.\n", report.Summary.Total, summaryLine(report.Summary.Outcomes))
+	if lines := report.Summary.Lines(); len(lines) != 0 {
+		fmt.Fprintf(&out, "\n- %s\n", strings.Join(lines, "\n- "))
+	}
 	groups := make(map[string][]ReportWork)
 	for _, item := range report.Works {
 		groups[item.Outcome] = append(groups[item.Outcome], item)
@@ -643,7 +653,7 @@ func markdownHeading(outcome string) string {
 }
 
 func markdownDetail(item ReportWork) string {
-	parts := make([]string, 0, 6)
+	parts := make([]string, 0, 9)
 	if item.Reason != "" {
 		parts = append(parts, item.Reason)
 	}
@@ -671,6 +681,9 @@ func markdownDetail(item ReportWork) string {
 			note += " (" + item.FilingError + ")"
 		}
 		parts = append(parts, note)
+	}
+	if item.Source != "" {
+		parts = append(parts, "source `"+item.Source+"`", "access `"+item.AccessBasis+"`", "provider `"+item.Provider+"`")
 	}
 	return strings.Join(parts, "; ")
 }

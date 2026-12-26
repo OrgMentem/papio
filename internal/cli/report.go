@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -17,6 +18,7 @@ import (
 func newBatchCommand(opt *options) *cobra.Command {
 	command := &cobra.Command{Use: "batch", Short: "Inspect persisted acquisition batches"}
 	var markdown bool
+	var format string
 	report := &cobra.Command{
 		Use:         "report <batch-id|latest>",
 		Short:       "Join a batch manifest with live acquisition outcomes",
@@ -26,9 +28,22 @@ func newBatchCommand(opt *options) *cobra.Command {
 			if markdown && opt.jsonOutput {
 				return usagef("--markdown cannot be combined with --json")
 			}
-			var result batch.Report
-			if err := opt.call(cmd.Context(), "acquire.report", api.AcquireReportParams{BatchID: args[0]}, &result); err != nil {
+			if markdown && format != "" {
+				return usagef("--markdown cannot be combined with --format")
+			}
+			asCSV, err := wantsCSVReport(opt, format)
+			if err != nil {
 				return err
+			}
+			result, provenance, err := batchReport(cmd.Context(), opt, args[0])
+			if err != nil {
+				return err
+			}
+			if asCSV {
+				if !provenance {
+					return errProvenanceNeedsCurrentDaemon
+				}
+				return writeReportCSV(opt.out, batchCSVRows(&result))
 			}
 			if opt.jsonOutput {
 				return opt.printJSON(result)
@@ -41,8 +56,26 @@ func newBatchCommand(opt *options) *cobra.Command {
 		},
 	}
 	report.Flags().BoolVar(&markdown, "markdown", false, "emit an agent-ready Markdown digest")
+	report.Flags().StringVar(&format, "format", "", "report format: text (default) or csv, one row per original record")
 	command.AddCommand(report)
 	return command
+}
+
+// batchReport prefers acquire.report_v2, which says where each PDF came from,
+// and falls back to acquire.report against an older daemon. provenance reports
+// whether the daemon answered that question.
+func batchReport(ctx context.Context, opt *options, id string) (report batch.Report, provenance bool, err error) {
+	params := api.AcquireReportParams{BatchID: id}
+	err = opt.call(ctx, "acquire.report_v2", params, &report)
+	if err == nil {
+		return report, true, nil
+	}
+	if !isUnknownMethod(err) {
+		return batch.Report{}, false, err
+	}
+	report = batch.Report{}
+	err = opt.call(ctx, "acquire.report", params, &report)
+	return report, false, err
 }
 
 func printBatchReport(opt *options, report *batch.Report) error {
@@ -90,7 +123,18 @@ func printBatchReport(opt *options, report *batch.Report) error {
 				detail += "=" + item.FilingError
 			}
 		}
+		if item.Source != "" {
+			if detail != "" {
+				detail += " "
+			}
+			detail += fmt.Sprintf("source=%s access=%s provider=%s", item.Source, item.AccessBasis, item.Provider)
+		}
 		if _, err := fmt.Fprintf(opt.out, "%s\t%s\t%s\t%s\n", item.Outcome, item.JobID, reportWorkDescription(item.Work), detail); err != nil {
+			return err
+		}
+	}
+	for _, line := range report.Summary.Lines() {
+		if _, err := fmt.Fprintln(opt.out, line); err != nil {
 			return err
 		}
 	}

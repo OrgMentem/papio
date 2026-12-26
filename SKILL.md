@@ -237,10 +237,13 @@ retryable and a removed watch takes its schedule with it. Confirm before either.
   (RIS or BibTeX); records without one are listed with a reason in the receipt's `files.missing`.
   Over MCP, pass `output` (a new file), `format` and `with-files` (a directory, or `true` to link the
   managed folder copies).
-- **`batch report <batch-id|latest> [--markdown]`** — Manifest joined with live outcomes:
+  `search save` also takes `--cites`, `--cited-by` and `--related-to`.
+- **`batch report <batch-id|latest> [--markdown | --format csv]`** — Manifest joined with live outcomes:
   imported, browser-fetched-then-imported, existing-item-attached, acquired (ready, not
   imported), import-failed, awaiting-human, needs-review, failed, skipped-owned,
-  in-progress.
+  in-progress. Each work with a PDF names its source, access basis and provider, and the summary
+  counts works by source, access basis and reason. `campaign report <campaign-id>` does the same
+  per source record. `--format csv` prints one row per record and cannot be combined with `--json`.
 
 ## Canonical acquisition loop
 

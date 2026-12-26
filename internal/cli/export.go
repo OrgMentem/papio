@@ -83,7 +83,7 @@ func newExportCommand(opt *options) *cobra.Command {
 	}
 	command.PersistentFlags().StringVar(&format, "format", "", "citation format: csl-json, ris, or bibtex (default csl-json, inferred from -o's extension); gaps also takes csv, its default")
 	command.PersistentFlags().StringVarP(&output, "output", "o", "", "write citations to this file instead of stdout (required with --json)")
-	command.PersistentFlags().BoolVar(&includeDuplicates, "include-duplicates", false, "keep records whose canonical identity repeats instead of collapsing them")
+	command.PersistentFlags().BoolVar(&includeDuplicates, "include-duplicates", false, "keep records whose canonical identity repeats instead of collapsing them (export search keeps them unless this is false)")
 	command.PersistentFlags().BoolVar(&force, "force", false, "replace the -o file when it already exists (without it, an existing file is refused)")
 
 	write := func(resolved string, payload []byte, records, collapsed int, files *exportFilesResult) error {
@@ -116,7 +116,8 @@ func newExportCommand(opt *options) *cobra.Command {
 	emit := func(cmd *cobra.Command, records []cite.Record, jobIDs ...string) error {
 		collapsed := 0
 		scope := records
-		if !includeDuplicates {
+		keepAll := includeDuplicates || (cmd.Name() == "search" && !cmd.Flags().Changed("include-duplicates"))
+		if !keepAll {
 			records, collapsed = cite.Dedupe(records)
 		}
 		var files *exportFilesResult
@@ -284,10 +285,9 @@ func newExportCommand(opt *options) *cobra.Command {
 
 	var keys []string
 	searchCommand := &cobra.Command{
-		Use:         "search <snapshot-file> [--keys k1,k2]",
-		Short:       "Export the rows of a saved search snapshot (read-only: no daemon call)",
-		Args:        cobra.ExactArgs(1),
-		Annotations: map[string]string{"mcp:read-only": "true"},
+		Use:   "search <snapshot-file> [--keys k1,k2]",
+		Short: "Export the rows of a saved search snapshot, one record per row (no daemon call)",
+		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			snapshot, err := readSearchSnapshot(args[0])
 			if err != nil {
@@ -324,10 +324,9 @@ func newExportCommand(opt *options) *cobra.Command {
 	searchCommand.Flags().StringSliceVar(&keys, "keys", nil, "export only these snapshot row keys (comma-separated; an unknown key is an error)")
 
 	campaignCommand := &cobra.Command{
-		Use:         "campaign <campaign-id>",
-		Short:       "Export every distinct work staged in a campaign (read-only: no daemon call); unparseable source records are skipped and counted",
-		Args:        cobra.ExactArgs(1),
-		Annotations: map[string]string{"mcp:read-only": "true"},
+		Use:   "campaign <campaign-id>",
+		Short: "Export every distinct work staged in a campaign (no daemon call); unparseable source records are skipped and counted",
+		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := opt.loadConfig()
 			if err != nil {

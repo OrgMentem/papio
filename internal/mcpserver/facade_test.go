@@ -232,6 +232,16 @@ func TestFacadeSearchHidesLifecycleAndMarksReadOnly(t *testing.T) {
 	if !readOnly["status"] || !readOnly["search"] || !readOnly["version"] {
 		t.Errorf("read-only commands mismarked: %v", readOnly)
 	}
+	if !readOnly["batch report"] || !readOnly["campaign report"] {
+		t.Errorf("report commands must be read-only: %v", readOnly)
+	}
+	// These write a file the caller names, so an agent host must not treat
+	// them as safe to run unasked.
+	for _, name := range []string{"search save", "export search", "export campaign", "export batch"} {
+		if !present[name] || readOnly[name] {
+			t.Errorf("%q must be exposed and not marked read-only", name)
+		}
+	}
 	if readOnly["acquire"] || readOnly["zotio apply"] {
 		t.Errorf("mutating commands mismarked read-only: %v", readOnly)
 	}

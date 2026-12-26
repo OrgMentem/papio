@@ -132,6 +132,13 @@ arXiv and PubMed have no citation search in *papio*. When one of them is
 configured, it is reported as failed for that search and the other backends still
 answer.
 
+`papio search save` takes the same three options, so you can keep a citation
+search as a snapshot and export it or select from it later:
+
+```sh
+papio search save citing.json --cites 10.1000/example --limit 50
+```
+
 ## 3. Acquire the selected works as a batch
 
 Give `acquire --batch` a JSONL file of work records, or a RIS (`.ris`), BibTeX
@@ -386,15 +393,24 @@ scan cannot recover.
 
 `papio export search <snapshot-file>` writes the rows of a snapshot saved by
 `papio search save` as CSL-JSON, RIS, or BibTeX. Add `--keys k1,k2` to export
-only the named snapshot rows; an unknown key is an error.
+only the named snapshot rows; an unknown key is an error. The export has one
+record for each selected row, with its DOI when *papio* knows it, even when two
+rows describe the same work: screening tools count the duplicates they remove.
+Pass `--include-duplicates=false` to collapse them here instead.
+
+```sh
+papio export search citing.json --format ris -o citing.ris
+```
+
 `papio export campaign <campaign-id>` writes every distinct work staged in a
 campaign. Source records that failed to parse have no work, so the command
 skips them and reports how many (on stderr, and as `skipped_source_records`
 in the `--json` receipt).
 
 Both commands read local files only: no daemon call, no job, and no file is
-written except the one named by `-o`. `--format`, `-o`, `--force`, `--json` and
-`--include-duplicates` work as for `papio export ledger`.
+written except the one named by `-o`. `--format`, `-o`, `--force` and `--json`
+work as for `papio export ledger`, and so does `--include-duplicates` for a
+campaign.
 
 ### Export citations with their PDFs
 
@@ -1220,6 +1236,65 @@ structured report. Outcomes include imported, browser-fetched-then-imported,
 existing-item-attached, acquired (validated but not imported, the normal outcome
 without `--auto-import`), import-failed, awaiting-human, needs-review, failed,
 skipped-owned, and in-progress.
+
+### Report the numbers for a systematic review
+
+Batch and campaign reports say where each validated PDF came from:
+
+- `source`: what found the PDF, such as `unpaywall`, `europepmc`, `browser`, or
+  `operator` for a file you supplied.
+- `access_basis`: `open_access`, `institutional`, `licensed_api`, or `manual`.
+- `provider`: the host that served the PDF. For a browser download, it is the
+  host of the page the PDF came from.
+
+A value is `unknown` when *papio* has the PDF but did not record that fact. A
+record without a validated PDF has no value.
+
+Each report also counts its records by source, by access basis and by reason.
+Every record is counted once in each breakdown, so each one adds up to the
+number of records. `none` counts the records that have no value: no PDF, or no
+reason to give. In `--json` output the counts are `by_source`,
+`by_access_basis` and `by_reason`, under `summary` for a batch and at the top
+level for a campaign.
+
+For a spreadsheet or a statistics package, ask for CSV:
+
+```sh
+papio batch report latest --format csv > batch.csv
+papio campaign report <campaign-id> --format csv > campaign.csv
+```
+
+The CSV has one row per original record, in input order. That includes failed
+works, works you already own, and campaign records that *papio* could not read
+or has not submitted yet. A batch refuses input with a duplicate or unreadable
+record, so its works are its records; a campaign keeps every source record and
+is the better choice when you must account for all of them.
+
+Both reports have the same columns, in this order. A later version can add
+columns at the end but does not move or rename these:
+
+| Column | Content |
+| --- | --- |
+| `record` | Position of the record in the input, from 1 |
+| `citation_key` | Campaign only: the BibTeX key, RIS ID, or CSL id |
+| `title`, `authors`, `year` | As given; authors are separated by `; ` |
+| `doi`, `pmid`, `arxiv` | Identifiers, when known |
+| `isbn`, `openalex` | Batch only: identifiers, when known |
+| `outcome` | The outcome the report gives for the record |
+| `reason` | The token that `by_reason` counts; empty for `none` |
+| `detail` | More explanation, such as the message for a refused record |
+| `source`, `access_basis`, `provider` | As above; empty when there is no PDF |
+| `job_id` | The job, when one exists; duplicate campaign records share one |
+| `pmcid` | PubMed Central identifier, including the PMC prefix |
+
+A cell that a spreadsheet would run as a formula (it starts with `=`, `+`, `-`
+or `@`) gets a leading apostrophe. A title can contain a line break inside its
+quoted cell, so read the file with a CSV parser, not line by line.
+
+After an upgrade, a daemon from the earlier version can still be running. It
+cannot say where a PDF came from: the text and JSON reports then leave the new
+fields out, and CSV stops with an error. Run `papio daemon stop` and repeat the
+command.
 
 ### Archive an acquisition you do not intend to file
 

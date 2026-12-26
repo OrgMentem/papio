@@ -322,7 +322,7 @@ func TestExportSearchKeysSelectRowsAndRejectUnknown(t *testing.T) {
 	}
 }
 
-func TestExportSearchCollapsesDuplicatesUnlessIncluded(t *testing.T) {
+func TestExportSearchKeepsEveryRowUnlessAskedToCollapse(t *testing.T) {
 	// Two distinct snapshot rows (different titles) share one DOI.
 	hits := []discovery.DiscoveredWork{
 		{Work: work.Work{Title: "First copy", Authors: []string{"Joshua Holzer"}, Year: 2022, DOI: "10.1000/dup"}},
@@ -333,12 +333,12 @@ func TestExportSearchCollapsesDuplicatesUnlessIncluded(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, _, err := runExport(t, config.Config{}, "export", "search", path, "--format", "ris")
-	if err != nil || strings.Count(out, "TY  - ") != 1 {
-		t.Fatalf("collapsed export = %q, %v; want one record", out, err)
-	}
-	out, _, err = runExport(t, config.Config{}, "export", "search", path, "--format", "ris", "--include-duplicates")
 	if err != nil || strings.Count(out, "TY  - ") != 2 {
-		t.Fatalf("--include-duplicates export = %q, %v; want two records", out, err)
+		t.Fatalf("export = %q, %v; want one record per row", out, err)
+	}
+	out, _, err = runExport(t, config.Config{}, "export", "search", path, "--format", "ris", "--include-duplicates=false")
+	if err != nil || strings.Count(out, "TY  - ") != 1 {
+		t.Fatalf("--include-duplicates=false export = %q, %v; want one record", out, err)
 	}
 }
 

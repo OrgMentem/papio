@@ -312,7 +312,13 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return campaignCall(ctx, raw, system, (*campaign.Service).Status)
 		},
 		"acquire.report": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return acquireReport(ctx, raw, system)
+			return acquireReport(ctx, raw, system, false)
+		},
+		"acquire.report_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return acquireReport(ctx, raw, system, true)
+		},
+		"jobs.provenance_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return jobProvenance(ctx, raw, system)
 		},
 		"discovery.search": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return searchDiscovery(ctx, raw, system, false)
@@ -890,7 +896,10 @@ func BatchReport(ctx context.Context, system *bootstrap.System, batchID string) 
 	return batch.BuildReport(ctx, manifest, system.Jobs)
 }
 
-func acquireReport(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+// acquireReport serves acquire.report and acquire.report_v2. Only v2 carries
+// provenance and the breakdowns built from it: results decode strictly, so an
+// older CLI would reject acquire.report with added fields.
+func acquireReport(ctx context.Context, raw json.RawMessage, system *bootstrap.System, provenance bool) ([]byte, *ipc.RPCError) {
 	var params AcquireReportParams
 	if err := ipc.DecodeParams(raw, &params); err != nil {
 		return badParams(err)
@@ -908,6 +917,9 @@ func acquireReport(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 		default:
 			return nil, &ipc.RPCError{Code: "internal", Message: safeMessage(err, "batch report failed")}
 		}
+	}
+	if !provenance {
+		report = report.WithoutProvenance()
 	}
 	return marshalReport(report)
 }
@@ -931,6 +943,32 @@ func marshalReport(report *batch.Report) ([]byte, *ipc.RPCError) {
 		}
 	}
 	return marshal(report)
+}
+
+// JobProvenanceParams names the job jobs.provenance_v1 reads.
+type JobProvenanceParams struct {
+	JobID string `json:"job_id"`
+}
+
+// jobProvenance serves jobs.provenance_v1: where one job's validated PDF came
+// from. The result is empty for a job without one.
+func jobProvenance(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	var params JobProvenanceParams
+	if err := ipc.DecodeParams(raw, &params); err != nil {
+		return badParams(err)
+	}
+	if strings.TrimSpace(params.JobID) == "" {
+		return badParams(errors.New("job_id is required"))
+	}
+	row, err := system.Jobs.Get(ctx, params.JobID)
+	if err != nil {
+		return jobFailure(err, params.JobID)
+	}
+	provenance, err := batch.JobProvenance(ctx, system.Jobs, row)
+	if err != nil {
+		return jobFailure(err, params.JobID)
+	}
+	return marshal(provenance)
 }
 
 func zotioPreflight(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
