@@ -10,6 +10,8 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- `papio jobs forget` and optional history retention remove acquisition history and temporary files. They keep published PDFs and library attachments.
+
 ### Changed
 - **`papio mcp` now works through the running daemon.** It used to run a second copy of *papio* inside the MCP host, with no browser connection, so `actions open` over MCP could not reach the extension. MCP tools now use the same daemon as the CLI, start it when none runs, and share its browser session, scheduler and spending limits. A config file other than the running daemon's, over the same data folder, is refused with the command that stops that daemon, so its access policy is never applied to you unasked. After you upgrade, restart your MCP host, run `papio native-host install`, then run `papio daemon stop` once: a daemon from before this version cannot serve MCP, and each call says so. An MCP page can now end early at the daemon's 1 MiB answer size, with `truncated` set; append `/offset/<n>` to a resource URI to read the older rows. `actions open` over MCP now returns valid JSON.
 - **An author-heavy batch report no longer fails.** A report over the daemon's 1 MiB answer size keeps every work, with long author lists cut to the first 10 and `others`.

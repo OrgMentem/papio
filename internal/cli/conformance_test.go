@@ -159,6 +159,7 @@ var commandClassification = map[string]commandClass{
 	"papio export search":              {kind: kindStructured, args: []string{"snapshot.json", "-o", "/tmp/papio-conformance-export.json"}},
 	"papio export campaign":            {kind: kindStructured, args: []string{"campaign_01", "-o", "/tmp/papio-conformance-export.json"}},
 	"papio jobs":                       {kind: kindNone},
+	"papio jobs forget":                {kind: kindStructured, args: []string{"job-id", "--confirm"}, rpcMethods: []string{"jobs.forget_v1"}},
 	"papio jobs archive":               {kind: kindStructured, rpcMethods: []string{"jobs.archive"}},
 	"papio jobs restore":               {kind: kindStructured, rpcMethods: []string{"jobs.restore"}},
 	"papio jobs disposition":           {kind: kindStructured, rpcMethods: []string{"jobs.disposition"}},

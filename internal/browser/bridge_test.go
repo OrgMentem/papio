@@ -1191,6 +1191,7 @@ func TestHelloAckAnnouncesDaemonVersion(t *testing.T) {
 		protocol.TriageDecideBatchFeature,
 		protocol.WatchManageFeature,
 		protocol.AcquisitionPauseFeature,
+		protocol.ReviewForgetFeature,
 	}) {
 		t.Fatalf("features = %v", payload.Features)
 	}

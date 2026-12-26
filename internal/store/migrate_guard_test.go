@@ -52,16 +52,16 @@ func TestOpenRefusesSchemaNewerThanBinary(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	dataDir := t.TempDir()
-	setSchemaVersion(t, ctx, dataDir, 73)
+	setSchemaVersion(t, ctx, dataDir, 74)
 	opened, err := Open(ctx, dataDir)
 	if opened != nil {
 		_ = opened.Close()
 		t.Fatal("Open returned a store for a future schema")
 	}
 	if err == nil {
-		t.Fatal("Open accepted schema version 73 with latest embedded migration 72")
+		t.Fatal("Open accepted schema version 74 with latest embedded migration 73")
 	}
-	if got, want := err.Error(), "database schema version 73 is newer than this binary supports (72); refusing to open"; !strings.Contains(got, want) {
+	if got, want := err.Error(), "database schema version 74 is newer than this binary supports (73); refusing to open"; !strings.Contains(got, want) {
 		t.Fatalf("Open error = %q, want containing %q", got, want)
 	}
 }

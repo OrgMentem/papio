@@ -76,6 +76,8 @@ export type BrowserMessageType =
   | "human_action_resolve_result"
   | "delivery_reconcile_request"
   | "delivery_reconcile_result"
+  | "review_forget_request"
+  | "review_forget_result"
   | "handoff_link_request"
   | "handoff_link_result"
   | "review_preview_request"
@@ -1163,6 +1165,25 @@ export interface DeliveryReconcileResultPayload {
   outcome: "applied" | "already_applied" | "conflict" | "error";
   detail?: string;
 }
+
+/** The daemon feature behind the inbox's Remove button. */
+export const REVIEW_FORGET_FEATURE = "review_forget_v1";
+
+/** Asks the daemon to forget the job behind one open wrong-paper review: its
+ * paper, its history and papio's files for it. expected_revision refuses a
+ * review that changed since the snapshot. */
+export interface ReviewForgetRequestPayload {
+  request_id: string;
+  action_id: number;
+  expected_revision: number;
+}
+
+export interface ReviewForgetResultPayload {
+  request_id: string;
+  outcome: "applied" | "already_applied" | "conflict" | "error";
+  detail?: string;
+}
+
 export interface HandoffLinkRequestPayload {
   request_id?: string;
   job_id: string;
@@ -2075,6 +2096,8 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   human_action_resolve_result: true,
   delivery_reconcile_request: true,
   delivery_reconcile_result: true,
+  review_forget_request: true,
+  review_forget_result: true,
   handoff_link_request: true,
   handoff_link_result: true,
   review_preview_request: true,
@@ -6147,6 +6170,20 @@ function validatePayload(
     }
     case "delivery_reconcile_result":
       triageResult(p, "delivery_reconcile_result");
+      break;
+    case "review_forget_request": {
+      requireFields<ReviewForgetRequestPayload>(p, "review_forget_request", {
+        request_id: "required",
+        action_id: "required",
+        expected_revision: "required",
+      });
+      correlationID(p, "request_id", "review_forget_request");
+      int(p, "action_id", "review_forget_request", 1);
+      int(p, "expected_revision", "review_forget_request", 1);
+      break;
+    }
+    case "review_forget_result":
+      triageResult(p, "review_forget_result");
       break;
     case "handoff_link_request": {
       requireFields<HandoffLinkRequestPayload>(p, "handoff_link_request", {

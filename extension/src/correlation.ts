@@ -6,6 +6,7 @@ import {
   AGENT_NAVIGATION_FEATURE,
   NATIVE_CLICK_ADOPTION_FEATURE,
   INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE,
+  REVIEW_FORGET_FEATURE,
   SURFACE_CLOSE_FEATURE,
   ZOTERO_AUTO_FETCH_FEATURE,
   UNAVAILABLE_RECOVERY_FEATURE,
@@ -262,6 +263,12 @@ const REQUEST_POLICIES = {
   delivery_reconcile_request: {
     responseType: "delivery_reconcile_result",
     feature: "triage_snapshot_schema_v3",
+    operation: "mutation",
+    transport: "single_attempt",
+  },
+  review_forget_request: {
+    responseType: "review_forget_result",
+    feature: REVIEW_FORGET_FEATURE,
     operation: "mutation",
     transport: "single_attempt",
   },

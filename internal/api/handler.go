@@ -338,6 +338,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"watch.edit_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return editWatchV2(ctx, raw, system)
 		},
+		"jobs.forget_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return forgetJob(ctx, raw, system)
+		},
 		"jobs.archive": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return acquisitionDisposition(ctx, raw, system, "archive")
 		},

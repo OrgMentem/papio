@@ -76,6 +76,7 @@ func Classify(state string, terminal job.TerminalReason, humanEpisodes int) (Rep
 			job.TerminalReasonCancelledByUser,
 			job.TerminalReasonBrowserCancelled,
 			job.TerminalReasonUserDismissed,
+			job.TerminalReasonForgotten,
 			// InsufficientIdentityEvidence is an honest "cannot verify from
 			// candidate-derived facts alone" outcome — it reports that a
 			// title-only anchor lacks independent authority, not a human

@@ -757,6 +757,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		protocol.TriageDecideBatchFeature,
 		protocol.WatchManageFeature,
 		protocol.AcquisitionPauseFeature,
+		protocol.ReviewForgetFeature,
 	}
 	var grabs *grab.Service
 	var cohorts *batch.Cohorts
@@ -3680,7 +3681,7 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 			protocol.MsgStatsRequest, protocol.MsgZoteroAutoFetchRequest, protocol.MsgActivityRequest, protocol.MsgTriageDecide,
 			protocol.MsgUnavailableListRequest, protocol.MsgPdfSupplyRequest,
 			protocol.MsgTriageDecideBatch,
-			protocol.MsgHumanActionResolve, protocol.MsgDeliveryReconcileRequest,
+			protocol.MsgHumanActionResolve, protocol.MsgDeliveryReconcileRequest, protocol.MsgReviewForgetRequest,
 			protocol.MsgReviewPreviewRequest,
 			protocol.MsgWatchListRequest, protocol.MsgWatchManageRequest,
 			protocol.MsgAdapterControlRequest, protocol.MsgAdapterControlApplyResult:
@@ -3763,6 +3764,8 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 	case protocol.MsgHumanActionResolve:
 		return b.humanActionResolve(ctx, msg.Payload.(*protocol.HumanActionResolvePayload))
 
+	case protocol.MsgReviewForgetRequest:
+		return b.reviewForget(ctx, msg.Payload.(*protocol.ReviewForgetRequestPayload))
 	case protocol.MsgDeliveryReconcileRequest:
 		return b.deliveryReconcile(ctx, msg.Payload.(*protocol.DeliveryReconcilePayload))
 	case protocol.MsgProviderDriveEpochStartRequest:

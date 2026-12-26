@@ -1932,3 +1932,7 @@ alone, so a different edition of the same title is parked.
 A title or authors you supplied are never replaced: a title you gave is
 the title the file must carry, and authors you gave keep the normal review rules
 in force.
+
+## Forget acquisition history
+
+Run `papio jobs forget JOB_ID --confirm` to cancel an active job and clear its acquisition history and private temporary files. The inbox also offers **Remove** for wrong-paper reviews. The job ID remains to prevent duplicate submissions. Published PDFs, exported copies, library attachments, batch manifests and watch entries stay in place. Set `retention.history_days` to clean up old history automatically.

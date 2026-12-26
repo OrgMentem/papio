@@ -76,6 +76,8 @@
         "human_action_resolve_result",
         "delivery_reconcile_request",
         "delivery_reconcile_result",
+        "review_forget_request",
+        "review_forget_result",
         "review_preview_request",
         "review_preview_result",
         "stats_request",
@@ -4767,13 +4769,36 @@
             "enum": [
               "triage_decide_result",
               "human_action_resolve_result",
-              "delivery_reconcile_result"
+              "delivery_reconcile_result",
+              "review_forget_result"
             ]
           }
         }
       },
       "then": {
         "properties": { "payload": { "$ref": "#/$defs/mutation_result" } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "review_forget_request" } }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id", "action_id", "expected_revision"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "action_id": { "type": "integer", "minimum": 1 },
+              "expected_revision": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
       }
     },
     {

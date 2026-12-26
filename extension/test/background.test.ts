@@ -16207,6 +16207,7 @@ test("papio.activity and counts accept popup senders while snapshot and mutation
     "papio.triage.decide",
     "papio.action.resolve",
     "papio.delivery.reconcile",
+    "papio.review.forget",
   ]) {
     await expect(
       handleInboxRuntimeMessage(
@@ -18769,6 +18770,47 @@ test("the inbox lists and changes watches through the two native watch requests"
   }
 });
 
+test("an inbox removal relays through the native review_forget frame", async () => {
+  const h = makeHarness();
+  const urls = {
+    runtimeID: "papio-test-id",
+    inboxURL: "chrome-extension://papio-test-id/inbox.html",
+    popupURL: "chrome-extension://papio-test-id/popup.html",
+    historyURL: "chrome-extension://papio-test-id/history.html",
+    optionsURL: "chrome-extension://papio-test-id/options.html",
+    pageBulkURL: "chrome-extension://papio-test-id/page-bulk.html",
+    toastURL: "chrome-extension://papio-test-id/toast.html",
+  };
+  await h.bridge.start();
+  await h.port.inbound(
+    helloAck({
+      daemon_version: CURRENT_DAEMON,
+      features: ["review_forget_v1"],
+    }),
+  );
+  const send = (request: unknown) =>
+    handleInboxRuntimeMessage(
+      h.bridge,
+      { type: "papio.review.forget", request },
+      { id: urls.runtimeID, url: urls.inboxURL },
+      urls,
+    );
+
+  await expect(send({ action_id: 7 })).resolves.toMatchObject({
+    ok: false,
+    error: { code: "invalid_request" },
+  });
+  const pending = send({ action_id: 7, expected_revision: 2 });
+  const frame = await h.port.waitForFrame("review_forget_request");
+  expect(frame.payload).toMatchObject({ action_id: 7, expected_revision: 2 });
+  await h.port.inbound(
+    nativeResult("review_forget_result", {
+      request_id: frame.payload["request_id"],
+      outcome: "applied",
+    }),
+  );
+  await expect(pending).resolves.toEqual({ ok: true, outcome: "applied" });
+});
 test("an inbox delivery reconciliation relays confirm_request_exists/absent through the native delivery_reconcile frame", async () => {
   const h = makeHarness();
   const urls = {

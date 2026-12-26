@@ -33,6 +33,7 @@ var terminalReasonWriters = []TerminalReason{
 	TerminalReasonUserDismissed,
 	TerminalReasonReviewRejected,
 	TerminalReasonInsufficientIdentityEvidence,
+	TerminalReasonForgotten,
 }
 
 // TestTerminalReasonVocabularyIsExhaustive guards the guard. A hand-maintained

@@ -8,6 +8,7 @@ import { bulkEntry, bulkOps, decideInBatches, type BulkOp, type BulkOutcome } fr
 import { TRIAGE_DECIDE_BATCH_FEATURE, WATCH_MANAGE_FEATURE } from "./protocol";
 import { watchCitationFollow } from "./citation-follow";
 import { createWatchManager, type WatchManager } from "./watch-manage";
+import { REVIEW_FORGET_FEATURE } from "./protocol";
 import type { ActivityEntryPayload, TriageCounts, TriageDelivery, TriageSnapshotItem, TriageSnapshotResponsePayload } from "./protocol";
 
 type Snapshot = Omit<TriageSnapshotResponsePayload, "request_id">;
@@ -84,7 +85,7 @@ let elements: PageElements | null = null;
 
 interface Confirmation {
   itemID: string;
-  verdict: Verdict;
+  verdict: Verdict | "remove";
   returnFocus: HTMLElement | null;
   /** The whole selection, when one dialog confirms a bulk reject. */
   bulk?: TriageSnapshotItem[];
@@ -371,6 +372,29 @@ function grabPickerAvailable(): boolean {
 
 function batchDecisionsAvailable(): boolean {
   return state.connected && state.daemonFeatures.includes(TRIAGE_DECIDE_BATCH_FEATURE);
+}
+
+// Remove is for a review that shows the wrong paper. The daemon does not list
+// it in `ops`, because an older inbox rejects a snapshot with an unknown
+// operation, so the button follows from the item and the advertised feature.
+function canRemove(item: TriageSnapshotItem): boolean {
+  if (!state.daemonFeatures.includes(REVIEW_FORGET_FEATURE)) return false;
+  if (item.kind !== "human_action" || item.action_id === undefined || item.revision === undefined) return false;
+  return item.action_kind === "verify_identity" || item.guidance_variant === "manual_download_wrong_work";
+}
+
+function removeButton(item: TriageSnapshotItem): HTMLButtonElement {
+  const button = element("button", "Remove");
+  button.type = "button";
+  button.dataset.operation = "remove";
+  button.dataset.label = "Remove";
+  button.title = "Forget this job's history and temporary files. Keep delivered files.";
+  button.setAttribute("aria-label", `Remove ${displayTitle(item).text}`);
+  button.disabled = state.pending.has(item.id) || !state.connected;
+  button.addEventListener("click", () => {
+    requestConfirmation(item, "remove");
+  });
+  return button;
 }
 
 // A disconnect is usually the daemon's own port healing (extension reload,
@@ -2099,6 +2123,7 @@ function renderItem(item: TriageSnapshotItem, family: FamilyRender | null = null
     const button = operationButton(item, operation);
     if (button !== null) controls.append(button);
   }
+  if (!working && !waiting && canRemove(item)) controls.append(removeButton(item));
   if (controls.childElementCount > 0) {
     // Rule 13: the hoisted instruction, the block's platform route, and the
     // row's own reason are all part of what each control does, so each control
@@ -2311,10 +2336,14 @@ function renderDialog(): void {
     } else {
       elements.dialogMessage.textContent = `Reject ${item.title}? It cancels the job.`;
     }
+  } else if (confirmation.verdict === "remove") {
+    elements.dialogMessage.textContent =
+      `Remove ${item.title}? papio deletes its history and temporary files but keeps delivered files. This cannot be undone.`;
   } else {
     elements.dialogMessage.textContent = `Accept ${item.title}?`;
   }
-  elements.dialogConfirm.textContent = confirmation.verdict === "accept" ? "Accept" : "Reject";
+  elements.dialogConfirm.textContent =
+    confirmation.verdict === "remove" ? "Remove" : confirmation.verdict === "accept" ? "Accept" : "Reject";
   elements.dialogConfirm.disabled = state.pending.has(item.id);
   elements.dialogCancel.disabled = state.pending.has(item.id);
   elements.dialog.hidden = false;
@@ -3449,7 +3478,7 @@ function closeDialog(restoreFocus: boolean): void {
   if (restoreFocus) confirmation?.returnFocus?.focus();
 }
 
-function requestConfirmation(item: TriageSnapshotItem, verdict: Verdict): void {
+function requestConfirmation(item: TriageSnapshotItem, verdict: Confirmation["verdict"]): void {
   if (item.kind !== "human_action" || typeof item.action_id !== "number" || typeof item.revision !== "number") {
     operationMessage(item.id, "This action is missing its revision and cannot be changed.", "error");
     render();
@@ -3502,12 +3531,17 @@ async function resolveConfirmation(): Promise<void> {
   if (!beginMutation(item)) return;
   renderDialog();
   try {
-    const response = await runtimeMessage("papio.action.resolve", {
-      action_id: item.action_id,
-      verdict: confirmation.verdict,
-      expected_revision: item.revision,
-      ...(confirmation.verdict === "accept" ? { expected_sha256: item.sha256 } : {}),
-    });
+    const response = confirmation.verdict === "remove"
+      ? await runtimeMessage("papio.review.forget", {
+          action_id: item.action_id,
+          expected_revision: item.revision,
+        })
+      : await runtimeMessage("papio.action.resolve", {
+          action_id: item.action_id,
+          verdict: confirmation.verdict,
+          expected_revision: item.revision,
+          ...(confirmation.verdict === "accept" ? { expected_sha256: item.sha256 } : {}),
+        });
     closeDialog(false);
     await finishMutation(item, response);
   } catch (error) {

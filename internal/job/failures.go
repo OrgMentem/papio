@@ -148,6 +148,7 @@ func (js *Store) IncidentFailures(ctx context.Context, since time.Time, limit in
 		SELECT id, state, updated_at
 		FROM jobs
 		WHERE state IN ('failed', 'unavailable', 'needs_review', 'awaiting_human', 'retry_wait', 'cancelled')
+		  AND forgotten_at IS NULL
 		  AND (? = '' OR julianday(updated_at) >= julianday(?))`,
 		func() string {
 			if since.IsZero() {

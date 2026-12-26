@@ -606,6 +606,11 @@ type Captures struct {
 	MaxAgeDays int `toml:"max_age_days"`
 }
 
+// Retention limits acquisition history only. Zero keeps all history.
+type Retention struct {
+	HistoryDays int `toml:"history_days"`
+}
+
 // NotifyCategory overrides one category's independent desktop and webhook
 // routing. Map keys are validated against the closed notification vocabulary.
 type NotifyCategory struct {
@@ -1128,6 +1133,7 @@ type Config struct {
 	PDF             PDF               `toml:"pdf"`
 	Browser         Browser           `toml:"browser"`
 	Captures        Captures          `toml:"captures"`
+	Retention       Retention         `toml:"retention"`
 	Zotio           Zotio             `toml:"zotio"`
 	Notify          Notify            `toml:"notify"`
 	Hooks           Hooks             `toml:"hooks"`
@@ -1649,6 +1655,9 @@ func (c *Config) validate() error {
 	}
 	if c.Captures.MaxAgeDays < 1 || c.Captures.MaxAgeDays > 365 {
 		return fmt.Errorf("captures.max_age_days must be in 1..365")
+	}
+	if c.Retention.HistoryDays < 0 || c.Retention.HistoryDays > 36500 {
+		return fmt.Errorf("retention.history_days must be in 0..36500")
 	}
 	switch c.Retraction.Scope {
 	case RetractionScopeAcquired, RetractionScopeLibrary:

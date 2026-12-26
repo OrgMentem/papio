@@ -226,6 +226,10 @@ for the full pre-split extension history.
   still shows the requested DOI. The paper's tab may stay open up to two
   seconds longer. With the setting off, which is the default, no page is read
   for supplements. Needs the matching daemon.
+- **Remove a wrong paper from the inbox.** An identity review and a job that
+  reached the wrong paper now show **Remove**. After you confirm, *papio* deletes
+  its history and temporary files, not delivered files. Needs the matching daemon; with an
+  older one the button does not appear.
 - **A handoff at the OpenAthens redirector is a redirect, not a sign-in
   page.** For an institution whose daemon config sets `openathens_domain`,
   *papio* opens the paper's DOI through

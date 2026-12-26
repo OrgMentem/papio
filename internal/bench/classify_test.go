@@ -33,6 +33,7 @@ var knownTerminalReasons = []job.TerminalReason{
 	job.TerminalReasonCancelledByUser,
 	job.TerminalReasonBrowserCancelled,
 	job.TerminalReasonUserDismissed,
+	job.TerminalReasonForgotten,
 	job.TerminalReasonReviewRejected,
 	job.TerminalReasonInsufficientIdentityEvidence,
 }

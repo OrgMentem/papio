@@ -971,6 +971,8 @@ const (
 	MsgPageBulkSubmitResult            = "page_bulk_submit_result"
 	MsgDeliveryReconcileRequest        = "delivery_reconcile_request"
 	MsgDeliveryReconcileResult         = "delivery_reconcile_result"
+	MsgReviewForgetRequest             = "review_forget_request"
+	MsgReviewForgetResult              = "review_forget_result"
 	MsgHandoffLinkRequest              = "handoff_link_request"
 	MsgHandoffLinkResult               = "handoff_link_result"
 	MsgProviderDirectGetRequest        = "provider_direct_get_request"
@@ -1485,6 +1487,7 @@ var HostRelayedFeatures = []string{
 	WatchManageFeature,
 	AcquisitionPauseFeature,
 	SupplementFeature,
+	ReviewForgetFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
@@ -2429,6 +2432,27 @@ type DeliveryReconcilePayload struct {
 
 // DeliveryReconcileResultPayload has the same contract as a triage decision.
 type DeliveryReconcileResultPayload struct {
+	RequestID string `json:"request_id"`
+	Outcome   string `json:"outcome"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// ReviewForgetFeature gates review_forget_request/review_forget_result. The
+// inbox shows Remove only when the daemon advertises it.
+const ReviewForgetFeature = "review_forget_v1"
+
+// ReviewForgetRequestPayload asks the daemon to forget the job behind one open
+// wrong-paper review. It is not a human_action_resolve verdict: that
+// vocabulary is closed, and an older peer rejects a new value. The revision is
+// a compare-and-swap, so a review that changed since the snapshot is refused.
+type ReviewForgetRequestPayload struct {
+	RequestID        string `json:"request_id"`
+	ActionID         int64  `json:"action_id"`
+	ExpectedRevision int64  `json:"expected_revision"`
+}
+
+// ReviewForgetResultPayload has the same contract as a triage decision.
+type ReviewForgetResultPayload struct {
 	RequestID string `json:"request_id"`
 	Outcome   string `json:"outcome"`
 	Detail    string `json:"detail,omitempty"`
@@ -3900,6 +3924,21 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 	case MsgDeliveryReconcileResult:
 		p := &DeliveryReconcileResultPayload{}
 		err = decodeTriagePayload(env.Payload, payloadFields, "delivery_reconcile_result", []string{"request_id", "outcome"}, p)
+		if err == nil {
+			err = p.validate()
+		}
+		msg.Payload = p
+	case MsgReviewForgetRequest:
+		p := &ReviewForgetRequestPayload{}
+		err = decodeTriagePayload(env.Payload, payloadFields, "review_forget_request",
+			[]string{"request_id", "action_id", "expected_revision"}, p)
+		if err == nil {
+			err = p.validate()
+		}
+		msg.Payload = p
+	case MsgReviewForgetResult:
+		p := &ReviewForgetResultPayload{}
+		err = decodeTriagePayload(env.Payload, payloadFields, "review_forget_result", []string{"request_id", "outcome"}, p)
 		if err == nil {
 			err = p.validate()
 		}
@@ -7627,6 +7666,20 @@ func (p *DeliveryReconcilePayload) validate() error {
 		return fmt.Errorf("delivery_reconcile_request.provider_reference is only valid for confirm_request_exists")
 	}
 	return nil
+}
+
+func (p *ReviewForgetRequestPayload) validate() error {
+	if err := validateCorrelationID("review_forget_request.request_id", p.RequestID); err != nil {
+		return err
+	}
+	if p.ActionID <= 0 || p.ExpectedRevision <= 0 {
+		return fmt.Errorf("review_forget_request.action_id and expected_revision must be positive")
+	}
+	return nil
+}
+
+func (p *ReviewForgetResultPayload) validate() error {
+	return (&TriageDecideResultPayload{RequestID: p.RequestID, Outcome: p.Outcome, Detail: p.Detail}).validate("review_forget_result")
 }
 
 func (p *DeliveryReconcileResultPayload) validate() error {

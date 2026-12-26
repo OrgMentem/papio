@@ -2817,3 +2817,37 @@ test("without the batch feature a bulk acquire falls back to single requests", a
     .toEqual(["hit:1:0", "hit:1:1"]);
   expect(rows(page.document)).toBe(0);
 });
+
+test("Remove appears only for a wrong-paper review, only when the daemon offers it, and asks first", async () => {
+  const wrong = manualAction("action:wrong", 2, "Wrong Work");
+  wrong.guidance_variant = "manual_download_wrong_work";
+  const fixture = snapshot([verifyIdentity(), wrong, manualAction("action:plain", 3, "Plain Download")], {
+    schema: 5,
+    counts: counts({ pending_total: 3, actions: 3, watch_hits: 0, retractions: 0 }),
+  });
+  const reply = (message: RuntimeRequest) =>
+    message.type === "papio.review.forget" ? { ok: true, outcome: "applied" } : snapshotReply(fixture, message);
+  const removeIn = (page: { document: Document }, id: string) =>
+    page.document.querySelector<HTMLButtonElement>(`[data-triage-item-id='${id}'] [data-operation='remove']`);
+
+  const old = await inboxDocument(reply);
+  expect(removeIn(old, "action:1")).toBeNull();
+
+  const page = await inboxDocument(reply, { daemonFeatures: ["review_forget_v1"] });
+  expect(removeIn(page, "action:wrong")?.textContent).toBe("Remove");
+  expect(removeIn(page, "action:plain")).toBeNull();
+  removeIn(page, "action:1")?.click();
+  await settle();
+  expect(page.document.body.textContent).toContain("This cannot be undone.");
+  expect(page.requests.some((request) => request.type === "papio.review.forget")).toBe(false);
+
+  const confirm = Array.from(page.document.querySelectorAll<HTMLButtonElement>("[role='dialog'] button, [role='alertdialog'] button"))
+    .find((button) => button.textContent === "Remove");
+  confirm?.click();
+  await settle();
+  expect(page.requests.find((request) => request.type === "papio.review.forget")?.request).toEqual({
+    action_id: verifyIdentity().action_id,
+    expected_revision: verifyIdentity().revision,
+  });
+  expect(page.document.querySelector("[data-triage-item-id='action:1']")).toBeNull();
+});

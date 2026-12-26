@@ -1066,6 +1066,8 @@ func TestTriageFixturePayloadRoundTrips(t *testing.T) {
 		"browser-triage-decide-batch-result.json":                MsgTriageDecideBatchResult,
 		"browser-human-action-resolve.json":                      MsgHumanActionResolve,
 		"browser-human-action-resolve-result.json":               MsgHumanActionResolveResult,
+		"browser-review-forget-request.json":                     MsgReviewForgetRequest,
+		"browser-review-forget-result.json":                      MsgReviewForgetResult,
 		"browser-review-preview-request.json":                    MsgReviewPreviewRequest,
 		"browser-review-preview-result.json":                     MsgReviewPreviewResult,
 		"browser-zotero-auto-fetch-request.json":                 MsgZoteroAutoFetchRequest,

@@ -125,6 +125,9 @@ const (
 	TerminalReasonUserDismissed                         TerminalReason = "user_dismissed"
 	TerminalReasonReviewRejected                        TerminalReason = "review_rejected"
 	TerminalReasonInsufficientIdentityEvidence          TerminalReason = "insufficient_identity_evidence"
+	// TerminalReasonForgotten marks a tombstone: the operator (or the
+	// retention policy) removed the job's acquisition history.
+	TerminalReasonForgotten TerminalReason = "forgotten"
 )
 
 // NormalizeTerminalReason converts a stored terminal reason to the durable
@@ -145,7 +148,8 @@ func NormalizeTerminalReason(reason string) TerminalReason {
 		TerminalReasonBrowserCancelled,
 		TerminalReasonUserDismissed,
 		TerminalReasonReviewRejected,
-		TerminalReasonInsufficientIdentityEvidence:
+		TerminalReasonInsufficientIdentityEvidence,
+		TerminalReasonForgotten:
 		return TerminalReason(reason)
 	default:
 		return TerminalReasonUnknown
@@ -168,7 +172,8 @@ func RecheckExempt(reason string) bool {
 		// 2026-09-23; `papio jobs redrive` reopens those rows.
 		TerminalReasonBrowserRejected,
 		TerminalReasonUserDismissed,
-		TerminalReasonReviewRejected:
+		TerminalReasonReviewRejected,
+		TerminalReasonForgotten:
 		return true
 	default:
 		return false
@@ -678,6 +683,9 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 		}
 	}
 
+	if err := detachForgottenRequestTx(ctx, tx, requestID); err != nil {
+		return CreateResult{}, err
+	}
 	polJSON, err := encodePolicy(pol)
 	if err != nil {
 		return CreateResult{}, err
@@ -2537,7 +2545,7 @@ func (js *Store) listJobs(ctx context.Context, state, consumer string, limit int
 	}
 	q := `SELECT id FROM jobs`
 	args := []any{}
-	var where []string
+	where := []string{`forgotten_at IS NULL`}
 	if state != "" {
 		where = append(where, `state = ?`)
 		args = append(args, state)
@@ -2549,9 +2557,7 @@ func (js *Store) listJobs(ctx context.Context, state, consumer string, limit int
 		where = append(where, `consumer = ?`)
 		args = append(args, consumer)
 	}
-	if len(where) != 0 {
-		q += ` WHERE ` + strings.Join(where, ` AND `)
-	}
+	q += ` WHERE ` + strings.Join(where, ` AND `)
 	q += ` ORDER BY created_at DESC LIMIT ?`
 	args = append(args, fetch)
 	rows, err := js.S.DB().QueryContext(ctx, q, args...)

@@ -899,6 +899,7 @@ func newJobsCommand(opt *options) *cobra.Command {
 
 	command.AddCommand(list, get, show, diagnose, cancel, retry, redrive, unfiled, refile, failures, incidents, receiptCommand, repairAwaitingHuman, addComponent, newJobsSupplyPDFCommand(opt))
 	addArchiveCommands(command, opt)
+	command.AddCommand(newJobsForgetCommand(opt))
 	command.AddCommand(newManagedFilingCommand(opt))
 	return command
 }

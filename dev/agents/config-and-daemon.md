@@ -237,7 +237,7 @@ Read this reference before work in this area. Paths in code spans and commands a
   `watch.Store.triggerMu`, taken after `submissionMu`, and writes `seen_through`
   only while the trigger still holds the value the run started from.
 - **Migration `0070_job_queue_class.sql`** (columns `queue_class` and
-  `enqueued_at` on `jobs`, ADR-0032); 0071 adds watch import tags, 0072 adds access-gap venues; the next is 0073, and it
+  `enqueued_at` on `jobs`, ADR-0032); 0071 adds watch import tags, 0072 adds access-gap venues; 0073 adds job history retention; the next is 0074, and it
   owes the four `user_version` bumps above. The claim-release work added no
   migration, but two job event kinds that operations can count:
   `browser.authentication_claim_reserved` and `browser.authentication_claim_released`

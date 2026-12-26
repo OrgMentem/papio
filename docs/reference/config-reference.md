@@ -897,3 +897,7 @@ file with mode `0600` and its config directory with mode `0700`; doctor reports
 a configuration permission failure when group or other read bits are present.
 Use `papio doctor` rather than weakening these permissions to diagnose a setup
 problem.
+
+## `[retention]`
+
+`history_days` (0–36500, default `0`) sets the age in days for automatic history cleanup. Zero disables it. Only imported, failed, cancelled or unavailable jobs qualify. Open reviews, active publication watches and pending deliveries prevent cleanup. Restart the daemon after changing this setting.

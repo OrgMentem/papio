@@ -2163,6 +2163,7 @@ export const INBOX_RUNTIME_MESSAGE_TYPES = [
   "papio.watches.manage",
   "papio.action.resolve",
   "papio.delivery.reconcile",
+  "papio.review.forget",
   "papio.preview",
   "papio.grab.suggest",
   "papio.grab.confirm",
@@ -14012,6 +14013,27 @@ export class Bridge {
     expected_sha256?: string;
   }): Promise<BrokerReply<{ outcome: string; detail?: string }>> {
     const result = await this.requestCorrelated("human_action_resolve", request);
+    if (result.kind !== "response" || result.payload === undefined)
+      return this.nativeFailure(result);
+    if (result.code !== undefined)
+      return failure(
+        result.code,
+        result.message ?? "The request is unavailable",
+      );
+    return {
+      ok: true,
+      outcome: result.payload["outcome"] as string,
+      ...(typeof result.payload["detail"] === "string"
+        ? { detail: result.payload["detail"] }
+        : {}),
+    };
+  }
+
+  async requestReviewForget(request: {
+    action_id: number;
+    expected_revision: number;
+  }): Promise<BrokerReply<{ outcome: string; detail?: string }>> {
+    const result = await this.requestCorrelated("review_forget_request", request);
     if (result.kind !== "response" || result.payload === undefined)
       return this.nativeFailure(result);
     if (result.code !== undefined)
@@ -27067,6 +27089,17 @@ function isPreviewRuntimeRequest(
   );
 }
 
+function isReviewForgetRuntimeRequest(
+  value: unknown,
+): value is { action_id: number; expected_revision: number } {
+  return (
+    isObjectRecord(value) &&
+    hasOnlyKeys(value, ["action_id", "expected_revision"]) &&
+    isPositiveSafeInteger(value["action_id"]) &&
+    isPositiveSafeInteger(value["expected_revision"])
+  );
+}
+
 function isDeliveryReconcileRuntimeRequest(value: unknown): value is {
   job_id: string;
   operation: "confirm_request_exists" | "confirm_request_absent";
@@ -27881,6 +27914,7 @@ export async function handleInboxRuntimeMessage(
     type !== "papio.watches.manage" &&
     type !== "papio.action.resolve" &&
     type !== "papio.delivery.reconcile" &&
+    type !== "papio.review.forget" &&
     type !== "papio.preview" &&
     type !== "papio.grab.suggest" &&
     type !== "papio.grab.confirm"
@@ -27944,6 +27978,10 @@ export async function handleInboxRuntimeMessage(
       return isResolveRuntimeRequest(request)
         ? bridge.requestActionResolve(request)
         : failure("invalid_request", "Invalid action resolution request");
+    case "papio.review.forget":
+      return isReviewForgetRuntimeRequest(request)
+        ? bridge.requestReviewForget(request)
+        : failure("invalid_request", "Invalid removal request");
     case "papio.delivery.reconcile":
       return isDeliveryReconcileRuntimeRequest(request)
         ? bridge.requestDeliveryReconcile(request)

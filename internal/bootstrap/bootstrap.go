@@ -641,7 +641,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		return daemon.UnlessPaused(r, pause.Paused)
 	}
 	maintenance := daemon.MaintenanceRunners{freeze(watchRunner), freeze(service.ImportRetrier()), freeze(service.UnavailableRechecker()), freeze(service.HandoffRepairer()), freeze(service.OfferedDeliveryRecovery()), service.ActionReminder(), pacer, freeze(retractions), router}
-	maintenance = append(maintenance, service.ManagedFilingRetrier(), service.PreparedPublicationRecovery(), freeze(publicationWatches))
+	maintenance = append(maintenance, service.ManagedFilingRetrier(), service.PreparedPublicationRecovery(), freeze(publicationWatches), service.RetentionSweeper())
 	controlService, controlRunner, err := openAdapterControl(cfg)
 	if err != nil {
 		return nil, err

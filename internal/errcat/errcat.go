@@ -53,6 +53,8 @@ func Explain(state, reason, resolver, accessMode string, cfg config.Config) Expl
 		return Explanation{Category: "document_delivery_pending", Guidance: "A document-delivery request is lodged; papio is polling the provider. No action needed."}
 	case string(job.TerminalReasonBrowserRejected):
 		return Explanation{Category: "browser_rejected", Guidance: "The browser dropped this handoff without a provider reason. Run 'papio jobs redrive <job-id> --revision 0' to reopen it."}
+	case string(job.TerminalReasonForgotten):
+		return Explanation{Category: "forgotten", Guidance: "This job was forgotten: its history and temporary files were removed. Submit the work again if you want it."}
 	case "no_identifier":
 		// The single most expensive wrong answer papio can give is "sign in" for
 		// a work no login can deliver. Name what is missing and the one remedy
