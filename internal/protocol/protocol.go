@@ -1472,6 +1472,7 @@ var HostRelayedFeatures = []string{
 	WorkAcquireFeature,
 	TriageDecideBatchFeature,
 	SessionSignOutFeature,
+	WatchManageFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and

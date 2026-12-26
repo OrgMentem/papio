@@ -15,7 +15,7 @@ func TestTryRemoveNeverWaitsForASubmittingRun(t *testing.T) {
 	created := createWatch(t, watches, testWatchInput("busy removal"))
 
 	watches.submissionMu.Lock()
-	err := watches.TryRemoveIfNoPendingDigest(ctx, created.ID, true)
+	err := watches.TryRemoveIfNoPendingDigest(ctx, created.ID, "")
 	watches.submissionMu.Unlock()
 	if !errors.Is(err, ErrWatchBusy) {
 		t.Fatalf("remove during a submission = %v, want ErrWatchBusy", err)
@@ -36,17 +36,30 @@ func TestTryRemoveKeepsThePendingDigestGuard(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	counts, err := watches.PendingDigestCounts(ctx)
-	if err != nil || counts[created.ID] != 2 || counts[other.ID] != 0 {
-		t.Fatalf("PendingDigestCounts() = %v, %v", counts, err)
+	counts, err := watches.PendingDigests(ctx)
+	if err != nil || counts[created.ID].Count != 2 || counts[other.ID].Count != 0 {
+		t.Fatalf("PendingDigests() = %v, %v", counts, err)
 	}
-	if err := watches.TryRemoveIfNoPendingDigest(ctx, created.ID, false); !errors.Is(err, ErrWatchDigestPending) {
+	if err := watches.TryRemoveIfNoPendingDigest(ctx, created.ID, ""); !errors.Is(err, ErrWatchDigestPending) {
 		t.Fatalf("remove with pending hits = %v, want ErrWatchDigestPending", err)
 	}
-	if err := watches.TryRemoveIfNoPendingDigest(ctx, created.ID, true); err != nil {
+	if _, err := watches.ConsumeDigest(ctx, created.ID, []string{"10.1000/a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := watches.RecordDigest(ctx, created.ID, time.Now(), []DigestEntry{{WorkKey: "10.1000/c", DOI: "10.1000/c", Title: "C"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := watches.TryRemoveIfNoPendingDigest(ctx, created.ID, counts[created.ID].Revision); !errors.Is(err, ErrWatchDigestPending) {
+		t.Fatalf("removed a different pair of hits: %v", err)
+	}
+	counts, err = watches.PendingDigests(ctx)
+	if err != nil || counts[created.ID].Count != 2 {
+		t.Fatalf("pending hits after stale confirmation = %v, %v", counts, err)
+	}
+	if err := watches.TryRemoveIfNoPendingDigest(ctx, created.ID, counts[created.ID].Revision); err != nil {
 		t.Fatalf("confirmed remove = %v", err)
 	}
-	if err := watches.TryRemoveIfNoPendingDigest(ctx, other.ID, false); err != nil {
+	if err := watches.TryRemoveIfNoPendingDigest(ctx, other.ID, ""); err != nil {
 		t.Fatalf("remove without hits = %v", err)
 	}
 }

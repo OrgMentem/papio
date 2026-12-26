@@ -252,7 +252,10 @@ the terminal. `watch_manage_v1` adds `watch_list_request/response` and
 - **Finite operations.** `create`, `edit`, `run`, `resume` and `remove`, each
   with its own strict fields. They call the watch services that the CLI calls,
   so the recovery-run and pending-digest guards have one implementation.
-- **No revision compare-and-set.** An edit names only the settings the user
+- **Confirm the exact digest.** A removal that discards hits names the revision
+  of the pending rows. The delete transaction checks it again. A different
+  revision leaves the watch intact and the page shows the new count.
+- **Partial edits.** An edit names only the settings the user
   changed, and the guards run in the store's own transaction. A lost reply is
   resolved by reading the list again; the page never resends.
 - **A run is not awaited.** `Sync` holds the bridge lock, and a run waits on

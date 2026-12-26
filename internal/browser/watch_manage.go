@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -24,52 +23,36 @@ import (
 // "started" and the watch list reports the run until it ends.
 type browserWatchRuns struct {
 	mu     sync.Mutex
-	active map[int64]bool
 	closed bool
 	cancel context.CancelFunc
 	ctx    context.Context
 	done   sync.WaitGroup
 }
 
-// start runs fn for one watch in the background. It reports false when a run
+// start reserves one watch for a background run. It reports false when a run
 // of that watch is in progress already or the daemon is closing.
-func (r *browserWatchRuns) start(id int64, fn func(context.Context)) (started, closed bool) {
+func (r *browserWatchRuns) start(runner *watch.Runner, id int64) (started, closed bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
 		return false, true
 	}
-	if r.active[id] {
+	run, ok := runner.ReserveRun(id)
+	if !ok {
 		return false, false
 	}
-	if r.active == nil {
-		r.active = map[int64]bool{}
+	if r.ctx == nil {
 		r.ctx, r.cancel = context.WithCancel(context.Background())
 	}
-	r.active[id] = true
 	r.done.Add(1)
 	ctx := r.ctx
 	go func() {
 		defer r.done.Done()
-		defer func() {
-			r.mu.Lock()
-			delete(r.active, id)
-			r.mu.Unlock()
-		}()
-		fn(ctx)
+		if _, err := run(ctx); err != nil {
+			log.Printf("papio: watch %d run started from the browser: %v", id, err)
+		}
 	}()
 	return true, false
-}
-
-func (r *browserWatchRuns) running(id int64) bool {
-	return r.snapshot()[id]
-}
-
-// snapshot copies the set of running watches.
-func (r *browserWatchRuns) snapshot() map[int64]bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return maps.Clone(r.active)
 }
 
 // CloseWatchRuns refuses new runs, cancels current ones, and waits a bounded
@@ -110,12 +93,12 @@ func (b *Bridge) watchList(ctx context.Context, request *protocol.WatchListReque
 	// Read the running set before the rows. A run that ends in between then
 	// still shows as running, and the page asks again; the other order would
 	// show it as ended with the rows from before its result.
-	running := b.watchRuns.snapshot()
+	running := b.watchRunner.Running()
 	rows, err := watches.List(ctx)
 	if err != nil {
 		return b.unavailable(request.RequestID, code, message, surface, err)
 	}
-	pending, err := watches.PendingDigestCounts(ctx)
+	pending, err := watches.PendingDigests(ctx)
 	if err != nil {
 		return b.unavailable(request.RequestID, code, message, surface, err)
 	}
@@ -134,6 +117,17 @@ func (b *Bridge) watchList(ctx context.Context, request *protocol.WatchListReque
 		}
 		payload.Watches = append(payload.Watches, watchListItem(row, now, pending[row.ID], running[row.ID]))
 	}
+	for {
+		size, fits := b.frameSize(protocol.MsgWatchListResponse, payload)
+		if fits {
+			break
+		}
+		if len(payload.Watches) <= 1 {
+			return b.unavailable(request.RequestID, code, message, surface, errors.New("watch exceeds frame cap"))
+		}
+		payload.Watches = payload.Watches[:nextSnapshotLimit(len(payload.Watches), size)]
+		payload.HasMore = true
+	}
 	frame, err := b.frame(protocol.MsgWatchListResponse, "", payload)
 	if err != nil {
 		return nil, err
@@ -141,7 +135,7 @@ func (b *Bridge) watchList(ctx context.Context, request *protocol.WatchListReque
 	return []json.RawMessage{frame}, nil
 }
 
-func watchListItem(row watch.Watch, now time.Time, pending int64, running bool) protocol.WatchListItem {
+func watchListItem(row watch.Watch, now time.Time, pending watch.PendingDigest, running bool) protocol.WatchListItem {
 	item := protocol.WatchListItem{
 		ID: row.ID, Kind: row.Kind, Mode: row.Mode,
 		Label:      watchText(row.Label, protocol.MaxWatchLabelRunes),
@@ -153,10 +147,14 @@ func watchListItem(row watch.Watch, now time.Time, pending int64, running bool) 
 		YearFrom:   int64(row.Filters.YearFrom), YearTo: int64(row.Filters.YearTo), OAOnly: row.Filters.OAOnly,
 		CadenceHours: int64(row.CadenceHours), PerRunCap: int64(row.PerRunCap),
 		Enabled: row.Enabled, Recovered: row.Recovered(), Running: running,
-		ConsecutiveFailures: int64(row.ConsecutiveFailures), PendingHits: pending,
+		ConsecutiveFailures: int64(row.ConsecutiveFailures), PendingHits: pending.Count, DigestRevision: pending.Revision,
+		Tags: row.Tags, Source: row.Filters.Source, AuthorID: row.Filters.AuthorID, SourceISSN: row.Filters.SourceISSN,
+		CitesLibrary: watchText(row.Filters.CitesLibrary, protocol.MaxWatchLabelRunes), CitesCollection: row.Filters.CitesCollection,
 	}
+	item.LabelShortened = item.Label != row.Label
+	item.CollectionShortened = item.Collection != row.Collection
 	if last, err := time.Parse(time.RFC3339Nano, row.LastRunAt); err == nil {
-		item.LastRunAt = last.UTC().Format(time.RFC3339)
+		item.LastRunAt = last.UTC().Format(time.RFC3339Nano)
 	}
 	if next, ok := row.NextRun(now); ok {
 		item.NextRunAt = next.UTC().Format(time.RFC3339)
@@ -196,16 +194,16 @@ func (b *Bridge) applyWatchOperation(ctx context.Context, request *protocol.Watc
 	var err error
 	switch request.Op {
 	case protocol.WatchOpCreate:
-		_, err = watches.Create(ctx, watchCreateInput(request.Create))
+		_, err = b.watchRunner.Add(ctx, watchCreateInput(request.Create))
 	case protocol.WatchOpEdit:
 		_, err = watches.Edit(ctx, watchEditInput(request.WatchID, request.Edit))
 	case protocol.WatchOpResume:
 		_, err = watches.Resume(ctx, request.WatchID)
 	case protocol.WatchOpRemove:
-		if b.watchRuns.running(request.WatchID) {
+		if b.watchRunner.Running()[request.WatchID] {
 			return protocol.WatchOutcomeBusy, "This watch is running. Remove it when the run ends."
 		}
-		err = watches.TryRemoveIfNoPendingDigest(ctx, request.WatchID, request.DiscardPending)
+		err = watches.TryRemoveIfNoPendingDigest(ctx, request.WatchID, request.DigestRevision)
 	case protocol.WatchOpRun:
 		return b.startWatchRun(ctx, watches, request.WatchID)
 	default:
@@ -218,14 +216,7 @@ func (b *Bridge) startWatchRun(ctx context.Context, watches *watch.Store, id int
 	if _, err := watches.Get(ctx, id); err != nil {
 		return watchOutcome(protocol.WatchOpRun, err)
 	}
-	runner := b.watchRunner
-	started, closed := b.watchRuns.start(id, func(runCtx context.Context) {
-		// The run records its own result on the watch: last run, failure
-		// count and last error. The list is how the browser reads it.
-		if _, err := runner.Run(runCtx, id); err != nil {
-			log.Printf("papio: watch %d run started from the browser: %v", id, err)
-		}
-	})
+	started, closed := b.watchRuns.start(b.watchRunner, id)
 	switch {
 	case closed:
 		return protocol.WatchOutcomeError, "The papio daemon is shutting down."
@@ -251,7 +242,7 @@ func watchOutcome(op string, err error) (outcome, detail string) {
 	case errors.Is(err, sql.ErrNoRows):
 		return protocol.WatchOutcomeNotFound, "This watch no longer exists."
 	case errors.Is(err, watch.ErrWatchDigestPending):
-		return protocol.WatchOutcomeDigestPending, "This watch still has hits that you have not reviewed."
+		return protocol.WatchOutcomeDigestPending, "The pending hits changed. Check the new count before removing this watch."
 	case errors.Is(err, watch.ErrWatchRecoveryRunRequired):
 		return protocol.WatchOutcomeRecoveryRequired, "Run this watch successfully before you resume it."
 	case errors.Is(err, watch.ErrWatchNotDisabled):
@@ -270,7 +261,7 @@ func watchOutcome(op string, err error) (outcome, detail string) {
 func watchCreateInput(fields *protocol.WatchCreateFields) watch.CreateInput {
 	return watch.CreateInput{
 		Label: fields.Label, Kind: watch.KindDiscovery, Mode: fields.Mode, Query: fields.Query,
-		Collection: fields.Collection,
+		Collection: fields.Collection, Tags: fields.Tags,
 		Filters: watch.Filters{
 			YearFrom: int(fields.YearFrom), YearTo: int(fields.YearTo), OAOnly: fields.OAOnly,
 			Cites: fields.Cites, CitedBy: fields.CitedBy,
@@ -288,7 +279,7 @@ func watchEditInput(id int64, fields *protocol.WatchEditFields) watch.EditInput 
 		return &converted
 	}
 	return watch.EditInput{
-		ID: id, Label: fields.Label, Collection: fields.Collection, OAOnly: fields.OAOnly,
+		ID: id, Label: fields.Label, Collection: fields.Collection, OAOnly: fields.OAOnly, Tags: fields.Tags,
 		CadenceHours: toInt(fields.CadenceHours), PerRunCap: toInt(fields.PerRunCap),
 		YearFrom: toInt(fields.YearFrom), YearTo: toInt(fields.YearTo),
 	}

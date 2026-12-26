@@ -76,7 +76,7 @@ func TestAnOlderHostGetsNoRecoveryFeature(t *testing.T) {
 	b.hostRelayed = protocol.HostRelayedFeatures
 	msgs, _ := runSync(t, b, hello())
 	got := firstOfType(msgs, protocol.MsgHelloAck).Payload.(*protocol.HelloAckPayload).Features
-	if slices.Contains(got, unavailableRecoveryFeature) || slices.Contains(got, triageRetryFeature) || !slices.Contains(got, statsFeature) {
+	if slices.Contains(got, protocol.WatchManageFeature) || slices.Contains(got, unavailableRecoveryFeature) || slices.Contains(got, triageRetryFeature) || !slices.Contains(got, statsFeature) {
 		t.Fatalf("old host features = %v", got)
 	}
 }

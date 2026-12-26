@@ -18760,7 +18760,7 @@ test("the inbox lists and changes watches through the two native watch requests"
   for (const [type, request] of [
     ["papio.watches.list", { limit: 5 }],
     ["papio.watches.manage", { op: "run" }],
-    ["papio.watches.manage", { op: "run", watch_id: 3, discard_pending: true }],
+    ["papio.watches.manage", { op: "run", watch_id: 3, digest_revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }],
     ["papio.watches.manage", { op: "remove", watch_id: 3, request_id: "chosen-by-page" }],
     ["papio.watches.manage", { op: "create", create: { query: "x", cadence_hours: 24, per_run_cap: 10 } }],
   ] as const) {

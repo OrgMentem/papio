@@ -168,10 +168,7 @@ func validISSNCheckDigit(digits string) bool {
 }
 
 func checkCharacter(value int) byte {
-	if value == 10 {
-		return 'X'
-	}
-	return byte('0' + value)
+	return "0123456789X"[value]
 }
 
 // followFilters renders the author and venue targets as OpenAlex filters.

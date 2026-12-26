@@ -85,7 +85,7 @@ type QueueOptions struct {
 	// Fence, when set, guards each submission: it returns the release to call
 	// after it, or an error that ends the run.
 	Fence func(context.Context) (release func(), err error) `json:"-"`
-	Tags               []string `json:"tags,omitempty"`
+	Tags  []string                                          `json:"tags,omitempty"`
 }
 
 // QueuedJob links one Zotero parent item to its idempotent papio request/job.

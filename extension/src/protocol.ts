@@ -1197,6 +1197,15 @@ export interface WatchListRequestPayload {
  * editor sends back only the fields the user changed. `next_run_at` is absent
  * when the scheduler will not run the watch. */
 export interface WatchListItem {
+  source?: string;
+  author_id?: string;
+  source_issn?: string;
+  cites_library?: string;
+  cites_collection?: string;
+  label_shortened?: boolean;
+  collection_shortened?: boolean;
+  digest_revision?: string;
+  tags?: string[];
   id: number;
   label: string;
   kind: "discovery" | "backfill";
@@ -1230,6 +1239,7 @@ export interface WatchListResponsePayload {
 
 /** Exactly one of query, cites and cited_by is set. */
 export interface WatchCreateFields {
+  tags?: string[];
   mode: WatchMode;
   query?: string;
   cites?: string;
@@ -1245,6 +1255,7 @@ export interface WatchCreateFields {
 
 /** Only the settings to change. A year of 0 clears that limit. */
 export interface WatchEditFields {
+  tags?: string[];
   label?: string;
   collection?: string;
   year_from?: number;
@@ -1260,7 +1271,7 @@ export interface WatchManageRequestPayload {
   watch_id?: number;
   create?: WatchCreateFields;
   edit?: WatchEditFields;
-  discard_pending?: boolean;
+  digest_revision?: string;
 }
 
 export const WATCH_MANAGE_OUTCOMES = [
@@ -3460,7 +3471,22 @@ function watchEnum(
     fail(`${what}.${key} is invalid`);
 }
 
+function watchTags(p: Record<string, unknown>, what: string): void {
+  if (!("tags" in p)) return;
+  const tags = p["tags"];
+  if (!Array.isArray(tags) || tags.length > 50) fail(`${what}.tags must be an array of up to 50 names`);
+  for (const tag of tags) {
+    if (typeof tag !== "string" || !tag || tag.includes("\0") || [...tag].length > 255) fail(`${what}.tags contains an invalid name`);
+  }
+}
+
+function watchRevision(p: Record<string, unknown>, what: string): void {
+  if ("digest_revision" in p && !/^[0-9a-f]{32}$/.test(triageText(p, "digest_revision", what, 32)))
+    fail(`${what}.digest_revision is invalid`);
+}
+
 function watchSettings(p: Record<string, unknown>, what: string): void {
+  watchTags(p, what);
   watchText(p, what, { label: 200, collection: 200 });
   watchInt(p, "year_from", what, 0, 9999);
   watchInt(p, "year_to", what, 0, 9999);
@@ -3515,10 +3541,24 @@ function watchListResponse(p: Record<string, unknown>): void {
       running: "required",
       consecutive_failures: "required",
       pending_hits: "required",
+      source: "optional",
+      author_id: "optional",
+      source_issn: "optional",
+      cites_library: "optional",
+      cites_collection: "optional",
+      label_shortened: "optional",
+      collection_shortened: "optional",
+      digest_revision: "optional",
+      tags: "optional",
       last_run_at: "optional",
       next_run_at: "optional",
       last_error: "optional",
     });
+    watchTags(item, what);
+    watchRevision(item, what);
+    watchBool(item, "label_shortened", what);
+    watchBool(item, "collection_shortened", what);
+    watchText(item, what, { source: 200, author_id: 200, source_issn: 200, cites_library: 200, cites_collection: 200 });
     watchEnum(item, "kind", what, ["discovery", "backfill"]);
     watchEnum(item, "mode", what, ["acquire", "alert"]);
     watchText(item, what, {
@@ -3545,7 +3585,7 @@ function watchManageRequest(p: Record<string, unknown>): void {
     watch_id: "optional",
     create: "optional",
     edit: "optional",
-    discard_pending: "optional",
+    digest_revision: "optional",
   });
   correlationID(p, "request_id", what);
   watchEnum(p, "op", what, ["create", "edit", "run", "resume", "remove"]);
@@ -3557,17 +3597,18 @@ function watchManageRequest(p: Record<string, unknown>): void {
     resume: ["watch_id"],
     remove: ["watch_id"],
   }[op];
-  for (const key of ["watch_id", "create", "edit", "discard_pending"]) {
+  for (const key of ["watch_id", "create", "edit", "digest_revision"]) {
     const needed = required.includes(key);
     if (needed && !(key in p)) fail(`${what}.${key} is required for ${op}`);
-    if (!needed && key in p && !(op === "remove" && key === "discard_pending"))
+    if (!needed && key in p && !(op === "remove" && key === "digest_revision"))
       fail(`${what}.${key} is not valid for ${op}`);
   }
   if ("watch_id" in p) int(p, "watch_id", what, 1);
-  watchBool(p, "discard_pending", what);
+  watchRevision(p, what);
   if (op === "create") {
     const create = asRecord(p["create"], `${what}.create`);
     requireFields<WatchCreateFields>(create, `${what}.create`, {
+      tags: "optional",
       mode: "required",
       query: "optional",
       cites: "optional",
@@ -3591,6 +3632,7 @@ function watchManageRequest(p: Record<string, unknown>): void {
   if (op === "edit") {
     const edit = asRecord(p["edit"], `${what}.edit`);
     requireFields<WatchEditFields>(edit, `${what}.edit`, {
+      tags: "optional",
       label: "optional",
       collection: "optional",
       year_from: "optional",

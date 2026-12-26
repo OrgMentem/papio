@@ -1746,23 +1746,27 @@ func (s *Store) RemoveIfNoPendingDigest(ctx context.Context, id int64, discard b
 	}
 	s.submissionMu.Lock()
 	defer s.submissionMu.Unlock()
-	return s.removeIfNoPendingDigestLocked(ctx, id, discard)
+	return s.removeIfNoPendingDigestLocked(ctx, id, discard, "")
 }
 
 // removeIfNoPendingDigestLocked is the shared body; the caller holds
 // submissionMu.
-func (s *Store) removeIfNoPendingDigestLocked(ctx context.Context, id int64, discard bool) error {
+func (s *Store) removeIfNoPendingDigestLocked(ctx context.Context, id int64, discard bool, revision string) error {
 	tx, err := s.S.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("starting watch remove transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var pending int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM watch_digest_entries WHERE watch_id = ? AND consumed = 0`, id).Scan(&pending); err != nil {
-		return fmt.Errorf("counting pending watch digest: %w", err)
-	}
-	if pending > 0 && !discard {
-		return fmt.Errorf("%w: %d pending digest work(s)", ErrWatchDigestPending, pending)
+	if !discard {
+		var watchID, pending int64
+		var ids string
+		err := tx.QueryRowContext(ctx, pendingDigestSQL+" AND watch_id = ? GROUP BY watch_id", id).Scan(&watchID, &pending, &ids)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("reading pending watch digest: %w", err)
+		}
+		if (pending == 0 && revision != "") || (pending != 0 && revision != digestRevision(ids)) {
+			return fmt.Errorf("%w: %d pending digest work(s)", ErrWatchDigestPending, pending)
+		}
 	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM watches WHERE id = ?`, id)
 	if err != nil {

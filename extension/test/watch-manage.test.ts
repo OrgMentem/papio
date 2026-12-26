@@ -51,6 +51,7 @@ let importSerial = 0;
 
 async function inbox(options: {
   watches?: WatchListItem[];
+  withHit?: boolean;
   features?: string[];
   follow?: { doi: string; at: number };
   manage?: (command: Command, watches: WatchListItem[]) => unknown;
@@ -67,14 +68,19 @@ async function inbox(options: {
   const storageListeners: ((changes: Record<string, unknown>, area: string) => void)[] = [];
   const pageSize = options.pageSize ?? 20;
   let handshakeDone = options.coldStart !== true;
+  const items = options.withHit ? [{
+    id: "hit:1:10.1000/test", kind: "watch_hit", rank: 1, title: "A new hit", facts: [], links: [],
+    ops: ["acquire", "dismiss"], watches: [{ id: 1, label: "Reliance" }],
+    first_seen_at: "2026-01-01T00:00:00Z", work: { title: "A new hit", doi: "10.1000/test" },
+  }] : [];
   const counts = {
-    pending_total: 0, watch_hits: 0, actions: 0, retractions: 0,
+    pending_total: items.length, watch_hits: items.length, actions: 0, retractions: 0,
     jobs_working: 0, jobs_needs_review: 0, failure_groups_7d: 0,
   };
   const reply = ({ type, request }: RuntimeRequest): unknown => {
     switch (type) {
       case "papio.triage.snapshot":
-        return { ok: true, snapshot: { schema: 1, generated_at: "2026-01-01T00:00:00Z", counts, items: [], has_more: false, unsupported_items_count: 0 } };
+        return { ok: true, snapshot: { schema: 1, generated_at: "2026-01-01T00:00:00Z", counts, items, has_more: false, unsupported_items_count: 0 } };
       case "papio.triage.counts":
         return { ok: true, counts, generated_at: "2026-01-01T00:00:00Z" };
       case "papio.watches.list": {
@@ -150,6 +156,10 @@ async function inbox(options: {
     button: byText,
     click: async (text: string) => {
       byText(text).click();
+      await settle();
+    },
+    returnToInbox: async () => {
+      window.dispatchEvent(new window.Event("focus"));
       await settle();
     },
     refresh: async () => {
@@ -256,6 +266,18 @@ test("an edit sends only what changed and keeps query and mode fixed", async () 
   expect(page.commands()).toEqual([{ op: "edit", watch_id: 1, edit: { cadence_hours: 168, year_from: 0 } }]);
 });
 
+test("a tag edit leaves shortened fields and follow targets intact", async () => {
+  const page = await inbox({ watches: [watchItem({
+    label_shortened: true, collection_shortened: true, tags: ["earlier"], source: "openalex", author_id: "A12345",
+  })] });
+  await page.click("Manage watches");
+  expect(page.text(".watch-row")).toContain("A12345");
+  await page.click("Edit");
+  page.type("tags", "new, tag\nnext");
+  await page.submit();
+  expect(page.commands()).toEqual([{ op: "edit", watch_id: 1, edit: { tags: ["new, tag", "next"] } }]);
+});
+
 test("a watch that is off can resume only after a run that worked", async () => {
   const page = await inbox({
     watches: [watchItem({ enabled: false, consecutive_failures: 5, last_error: "<b>feed</b> is down", next_run_at: undefined as never })],
@@ -273,6 +295,7 @@ test("a watch that is off can resume only after a run that worked", async () => 
   expect(page.button("Resume").disabled).toBe(true);
   await page.click("Run now");
   expect(page.button("Resume").disabled).toBe(false);
+  expect(page.text(".watch-row")).toContain("Run finished.");
   await page.click("Resume");
   expect(page.text(".watch-state")).toContain("Next run");
   expect(page.commands()).toEqual([{ op: "run", watch_id: 1 }, { op: "resume", watch_id: 1 }]);
@@ -283,8 +306,9 @@ test("removal deletes unreviewed hits only after a confirmation that names them"
     // The hits arrive after the page read the list.
     watches: [watchItem()],
     manage: (command, watches) => {
-      if (command.discard_pending !== true) {
+      if (!command.digest_revision) {
         watches[0]!.pending_hits = 2;
+        watches[0]!.digest_revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         return { ok: true, outcome: "digest_pending", detail: "This watch still has hits that you have not reviewed." };
       }
       watches.splice(0, 1);
@@ -301,7 +325,7 @@ test("removal deletes unreviewed hits only after a confirmation that names them"
   expect(page.commands()).toHaveLength(1);
   await page.click("Remove");
   await page.click("Remove watch and hits");
-  expect(page.commands()[1]).toEqual({ op: "remove", watch_id: 1, discard_pending: true });
+  expect(page.commands()[1]).toEqual({ op: "remove", watch_id: 1, digest_revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" });
   expect(page.document.querySelector(".watch-row")).toBeNull();
 });
 
@@ -324,6 +348,25 @@ test("an inbox refresh keeps the form the user is filling in", async () => {
   page.type("seed", "half typed");
   await page.refresh();
   expect(page.document.querySelector<HTMLInputElement>('.watch-form [name="seed"]')!.value).toBe("half typed");
+});
+
+test("hidden hits do not block refresh or expose bulk actions while editing a watch", async () => {
+  const page = await inbox({ withHit: true, watches: [watchItem()] });
+  page.document.getElementById("watch-tab")!.click();
+  page.document.querySelector<HTMLInputElement>("#watch-list .item-check input")!.click();
+  const bar = page.document.getElementById("bulk-bar")!;
+  expect(bar.hidden).toBe(false);
+  await page.click("Manage watches");
+  expect(bar.hidden).toBe(true);
+  await page.click("Edit");
+  page.type("tags", "draft");
+  const before = page.lists();
+  await page.returnToInbox();
+  expect(page.lists()).toBeGreaterThan(before);
+  expect(page.document.querySelector<HTMLTextAreaElement>('.watch-form [name="tags"]')!.value).toBe("draft");
+  await page.click("Cancel");
+  await page.click("Back to watch hits");
+  expect(bar.hidden).toBe(false);
 });
 
 test("the list follows every page", async () => {

@@ -659,7 +659,8 @@ function rowForItem(itemID: string): HTMLElement | null {
   return null;
 }
 function itemsForTab(tab: InboxTab): TriageSnapshotItem[] {
-  if (tab === "activity") return [];
+  // A hidden selection must not offer bulk actions or pause automatic refresh.
+  if (tab === "activity" || (tab === "watch" && watchManager?.isOpen())) return [];
   const items = orderedItems();
   if (tab === "watch") return items.filter((item) => item.kind === "watch_hit");
   return items.filter((item) => item.kind === "retraction" || item.kind === "human_action" || item.kind === "pdf_grab");
@@ -2840,6 +2841,7 @@ async function pollCounts(): Promise<void> {
   } else {
     const focused = captureFocusTarget();
     state.counts = result.value;
+    if (state.activeTab === "watch" && watchManager?.isOpen()) void watchManager.refresh();
     await refreshActivity();
     render();
     restoreFocusTarget(focused);
@@ -3878,8 +3880,6 @@ function isTypingTarget(target: EventTarget | null): boolean {
 function handleKeyboard(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
   if (state.confirmation !== null || isTypingTarget(event.target)) return;
-  // The hits are hidden behind Manage watches; a shortcut must not act on them.
-  if (state.activeTab === "watch" && watchManager?.isOpen() === true) return;
   const items = itemsForTab(state.activeTab);
   const current = state.selectedID === null ? -1 : items.findIndex((item) => item.id === state.selectedID);
   switch (event.key) {

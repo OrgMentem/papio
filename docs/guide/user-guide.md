@@ -1254,6 +1254,9 @@ papio watch add --cites-collection ABCD2345 --mode alert --cadence weekly
   and takes the collection's 8-character key, not its name. Papers in
   subcollections are not included.
 
+*papio* reads the selected collection directly. It reuses OpenAlex IDs for
+papers it has already found until you restart the daemon.
+
 `papio search "<topic>" --json` shows the IDs to use: `author_ids` and `venue`
 on each OpenAlex result.
 
@@ -1293,20 +1296,20 @@ changes. Editing an alert does not turn it into automatic acquisition.
 ### Manage watches in the browser
 
 Open the inbox, choose **Watch hits**, then **Manage watches**. The view lists
-every watch with its search or DOI, its mode, how often it runs, the most papers
-per run, the next run, and the last failure.
+each watch with its target, source, tags, mode, schedule, limit and last failure.
 
 - **New watch** follows a search, the papers that cite a DOI, or the papers that
   a DOI cites. Alert mode is preselected: a run only lists new papers. Acquire
   mode queues papers without asking you and asks Zotero to import each finished
   PDF; the form states this before you save.
-- **Edit** changes the same settings as `papio watch edit` and keeps the hits and
-  the run history.
+- **Edit** keeps the target, mode, hits and run history. Enter one Zotero tag
+  per line. Clear the tags to stop adding them to new imports.
 - **Run now** starts one run in the background. It is also the repair step for a
   watch that failed runs switched off: when a run succeeds, **Resume** puts the
   watch back on its schedule.
 - **Remove** asks first. If the watch has hits that you have not reviewed, the
-  question names how many it deletes.
+  question names how many it deletes. If the hits change before you confirm,
+  *papio* keeps the watch and shows the new count.
 
 To follow the citations of the paper in the current tab, open the *papio* popup,
 choose the arrow beside **+**, and choose **Follow papers that cite this one**.
@@ -1314,8 +1317,8 @@ The inbox opens with the form filled in; nothing is saved until you save it.
 
 When there are no hits, the Watch hits tab says whether you have no watches, no
 new hits, or a watch that is off. These controls need a daemon that supports
-them; with an older daemon the page does not show them. Create a backfill watch
-in the terminal, as described next.
+them and a matching native host. Use the terminal to create backfill watches
+or to follow an author, venue, library or collection.
 
 ### Backfill a non-Zotero citation source
 

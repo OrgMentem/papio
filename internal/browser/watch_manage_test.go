@@ -21,12 +21,16 @@ import (
 // when set, holds a run open until the test releases it or the run is
 // cancelled.
 type watchFeed struct {
-	works []discovery.DiscoveredWork
-	err   error
-	gate  chan struct{}
+	works   []discovery.DiscoveredWork
+	err     error
+	gate    chan struct{}
+	entered chan struct{}
 }
 
 func (f *watchFeed) Search(ctx context.Context, _ discovery.SearchParams) ([]discovery.DiscoveredWork, error) {
+	if f.entered != nil {
+		close(f.entered)
+	}
 	if f.gate != nil {
 		select {
 		case <-f.gate:
@@ -183,7 +187,17 @@ func TestBrowserManagesAWatchThroughItsWholeLife(t *testing.T) {
 	if item = onlyWatch(t, b); item.PendingHits != 1 {
 		t.Fatalf("refused removal changed the hits: %+v", item)
 	}
-	wantOutcome(t, manageWatch(t, b, protocol.WatchManageRequestPayload{Op: "remove", WatchID: id, DiscardPending: true}), protocol.WatchOutcomeApplied)
+	confirmed := protocol.WatchManageRequestPayload{Op: "remove", WatchID: id, DigestRevision: item.DigestRevision}
+	if _, err := b.watchRunner.Store.RecordDigest(t.Context(), id, time.Now(), []watch.DigestEntry{{WorkKey: "10.1000/later", DOI: "10.1000/later", Title: "Later"}}); err != nil {
+		t.Fatal(err)
+	}
+	wantOutcome(t, manageWatch(t, b, confirmed), protocol.WatchOutcomeDigestPending)
+	current := onlyWatch(t, b)
+	if current.PendingHits != 2 || current.DigestRevision == confirmed.DigestRevision {
+		t.Fatalf("stale confirmation lost a hit: %+v", current)
+	}
+	confirmed.DigestRevision = current.DigestRevision
+	wantOutcome(t, manageWatch(t, b, confirmed), protocol.WatchOutcomeApplied)
 	wantOutcome(t, manageWatch(t, b, protocol.WatchManageRequestPayload{Op: "remove", WatchID: id}), protocol.WatchOutcomeNotFound)
 }
 
@@ -204,6 +218,32 @@ func TestBrowserWatchRunDoesNotBlockTheBridge(t *testing.T) {
 	close(feed.gate)
 	if item := waitForWatchRun(t, b); item.LastRunAt == "" {
 		t.Fatalf("finished run left no record: %+v", item)
+	}
+}
+
+func TestScheduledWatchRejectsOverlappingRunNow(t *testing.T) {
+	feed := &watchFeed{gate: make(chan struct{}), entered: make(chan struct{})}
+	b := watchBridge(t, feed)
+	wantOutcome(t, manageWatch(t, b, alertWatch()), protocol.WatchOutcomeApplied)
+	id := onlyWatch(t, b).ID
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- b.watchRunner.RunDue(ctx) }()
+	select {
+	case <-feed.entered:
+	case err := <-finished:
+		t.Fatalf("scheduled run never started: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduled run did not reach the source")
+	}
+	if !onlyWatch(t, b).Running {
+		t.Fatal("scheduled run missing from watch list")
+	}
+	wantOutcome(t, manageWatch(t, b, protocol.WatchManageRequestPayload{Op: "run", WatchID: id}), protocol.WatchOutcomeAlreadyRunning)
+	close(feed.gate)
+	if err := <-finished; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -248,10 +288,15 @@ func TestWatchListPagesStayUnderTheFrameCap(t *testing.T) {
 	b := watchBridge(t, &watchFeed{})
 	ctx := context.Background()
 	const total = protocol.MaxWatchListItems + 3
+	tags := make([]string, protocol.MaxTags)
+	for i := range tags {
+		tags[i] = fmt.Sprintf("%02d", i) + strings.Repeat("<", protocol.MaxTagRunes-2)
+	}
 	for i := range total {
 		created, err := b.watchRunner.Store.Create(ctx, watch.CreateInput{
 			Mode: "alert", Query: fmt.Sprintf("%d", i) + strings.Repeat("<", 900), Label: strings.Repeat("&", 400),
 			Collection: strings.Repeat(">", 400), CadenceHours: 24, PerRunCap: 1,
+			Tags: tags,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -275,10 +320,13 @@ func TestWatchListPagesStayUnderTheFrameCap(t *testing.T) {
 				}
 			}
 		}
-		if list == nil || list.Total != total || page > 2 {
+		if list == nil || list.Total != total || len(list.Watches) == 0 || page >= total {
 			t.Fatalf("page %d = %+v", page, list)
 		}
 		for _, item := range list.Watches {
+			if len(item.Tags) != len(tags) || !item.LabelShortened || !item.CollectionShortened {
+				t.Fatalf("lost tags or shortened-field warning on watch %d", item.ID)
+			}
 			seen[item.ID] = true
 			after = item.ID
 			if strings.ContainsRune(item.LastError, '\x1b') {

@@ -75,8 +75,12 @@ func TestWatchTagsReachQueuedJobs(t *testing.T) {
 				}
 			}
 			var tags string
-			if err := watches.S.DB().QueryRowContext(ctx, `SELECT json_extract(policy_json, '$.import_tags') FROM jobs`).Scan(&tags); err != nil || tags != `["papio","from-watch"]` {
+			var class job.QueueClass
+			if err := watches.S.DB().QueryRowContext(ctx, `SELECT queue_class, json_extract(policy_json, '$.import_tags') FROM jobs`).Scan(&class, &tags); err != nil || tags != `["papio","from-watch"]` {
 				t.Fatalf("job import tags = %s, %v; want the configured and the watch tags", tags, err)
+			}
+			if class != job.QueueBackground {
+				t.Fatalf("watch job class = %q; want background", class)
 			}
 		})
 	}

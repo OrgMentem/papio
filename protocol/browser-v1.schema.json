@@ -5153,6 +5153,7 @@
                       "maxLength": 200,
                       "pattern": "^[^\u0000]*$"
                     },
+                    "tags": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^\u0000]*$"}},
                     "year_from": {
                       "type": "integer",
                       "minimum": 0,
@@ -5190,6 +5191,14 @@
                       "minimum": 0,
                       "maximum": 9007199254740991
                     },
+                    "digest_revision": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                    "source": {"type": "string", "maxLength": 200, "pattern": "^[^\u0000]*$"},
+                    "author_id": {"type": "string", "maxLength": 200, "pattern": "^[^\u0000]*$"},
+                    "source_issn": {"type": "string", "maxLength": 200, "pattern": "^[^\u0000]*$"},
+                    "cites_library": {"type": "string", "maxLength": 200, "pattern": "^[^\u0000]*$"},
+                    "cites_collection": {"type": "string", "maxLength": 200, "pattern": "^[^\u0000]*$"},
+                    "label_shortened": {"type": "boolean"},
+                    "collection_shortened": {"type": "boolean"},
                     "pending_hits": {
                       "type": "integer",
                       "minimum": 0,
@@ -5293,6 +5302,7 @@
                     "maxLength": 200,
                     "pattern": "^[^\u0000]*$"
                   },
+                  "tags": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^\u0000]*$"}},
                   "year_from": {
                     "type": "integer",
                     "minimum": 0,
@@ -5333,6 +5343,7 @@
                     "maxLength": 200,
                     "pattern": "^[^\u0000]*$"
                   },
+                  "tags": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^\u0000]*$"}},
                   "year_from": {
                     "type": "integer",
                     "minimum": 0,
@@ -5358,9 +5369,7 @@
                   }
                 }
               },
-              "discard_pending": {
-                "type": "boolean"
-              }
+              "digest_revision": {"type": "string", "pattern": "^[0-9a-f]{32}$"}
             },
             "allOf": [
               {
@@ -5383,7 +5392,7 @@
                         "required": ["edit"]
                       },
                       {
-                        "required": ["discard_pending"]
+                        "required": ["digest_revision"]
                       }
                     ]
                   }
@@ -5406,7 +5415,7 @@
                         "required": ["create"]
                       },
                       {
-                        "required": ["discard_pending"]
+                        "required": ["digest_revision"]
                       }
                     ]
                   }
@@ -5432,7 +5441,7 @@
                         "required": ["edit"]
                       },
                       {
-                        "required": ["discard_pending"]
+                        "required": ["digest_revision"]
                       }
                     ]
                   }
@@ -5458,7 +5467,7 @@
                         "required": ["edit"]
                       },
                       {
-                        "required": ["discard_pending"]
+                        "required": ["digest_revision"]
                       }
                     ]
                   }

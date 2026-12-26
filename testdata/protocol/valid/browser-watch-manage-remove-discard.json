@@ -1,1 +1,1 @@
-{"protocol":"papio-browser/1","type":"watch_manage_request","msg_id":"watch-fixture-11","seq":11,"payload":{"request_id":"request-0001","op":"remove","watch_id":3,"discard_pending":true}}
+{"protocol":"papio-browser/1","type":"watch_manage_request","msg_id":"watch-fixture-11","seq":11,"payload":{"request_id":"request-0001","op":"remove","watch_id":3,"digest_revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}

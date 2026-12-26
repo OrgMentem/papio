@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -188,6 +189,8 @@ type Runner struct {
 
 	mu      sync.Mutex
 	seedIDs map[string]string // successful OpenAlex mappings, protected by mu
+	runMu   sync.Mutex        // independent of mu: a browser poll must not wait for discovery
+	active  map[int64]bool
 }
 
 // Run force-runs one watch now, including a disabled watch. It is the explicit
@@ -196,13 +199,58 @@ func (r *Runner) Run(ctx context.Context, id int64) (*RunResult, error) {
 	if r == nil || r.Store == nil {
 		return nil, errors.New("watch runner is not configured")
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	watch, err := r.Store.Get(ctx, id)
-	if err != nil {
-		return nil, err
+	run, ok := r.ReserveRun(id)
+	if !ok {
+		return nil, ErrWatchBusy
 	}
-	return r.runWatch(ctx, *watch, TriggerManual)
+	return run(ctx)
+}
+
+// ReserveRun admits a forced scan before the caller starts a goroutine or
+// waits for the runner lock. The caller must invoke the returned run once.
+func (r *Runner) ReserveRun(id int64) (func(context.Context) (*RunResult, error), bool) {
+	if !r.admit(id) {
+		return nil, false
+	}
+	return func(ctx context.Context) (*RunResult, error) {
+		defer r.releaseRun(id)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		watched, err := r.Store.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return r.runWatch(ctx, *watched, TriggerManual)
+	}, true
+}
+
+func (r *Runner) admit(id int64) bool {
+	r.runMu.Lock()
+	defer r.runMu.Unlock()
+	if r.active[id] {
+		return false
+	}
+	if r.active == nil {
+		r.active = make(map[int64]bool)
+	}
+	r.active[id] = true
+	return true
+}
+
+func (r *Runner) releaseRun(id int64) {
+	r.runMu.Lock()
+	delete(r.active, id)
+	r.runMu.Unlock()
+}
+
+// Running includes scheduled, change-triggered, and forced runs.
+func (r *Runner) Running() map[int64]bool {
+	r.runMu.Lock()
+	defer r.runMu.Unlock()
+	return maps.Clone(r.active)
 }
 
 func (r *Runner) AcquireDigest(ctx context.Context, watchID int64, keys []string) (queued int, err error) {
@@ -511,7 +559,12 @@ func (r *Runner) RunDue(ctx context.Context) error {
 			failures = append(failures, err)
 			break
 		}
-		if _, err := r.runWatch(ctx, watch, TriggerCadence); err != nil {
+		if !r.admit(watch.ID) {
+			continue
+		}
+		_, err := r.runWatch(ctx, watch, TriggerCadence)
+		r.releaseRun(watch.ID)
+		if err != nil {
 			failures = append(failures, fmt.Errorf("watch %d: %w", watch.ID, err))
 		}
 	}
@@ -1276,7 +1329,7 @@ type discoveredRequest struct {
 
 // appendDiscoveredRequests turns discovered works into work requests,
 // dropping works without a usable identity and any work whose DOI, arXiv ID,
-// OpenAlex ID, or PMID is already in seen, which it updates. Passing one seen set
+// OpenAlex ID, PMID, or PMCID is already in seen. Passing one seen set
 // across pages drops a work an earlier page returned.
 func appendDiscoveredRequests(requests []discoveredRequest, seen map[string]struct{}, works []discovery.DiscoveredWork) []discoveredRequest {
 	for _, discovered := range works {

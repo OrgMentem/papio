@@ -205,9 +205,9 @@ for the full pre-split extension history.
   apply. Accepting a PDF stays one at a time. An older daemon still works; it
   gets one request per item.
 - **Create and manage watches in the inbox.** **Manage watches** in the Watch
-  hits tab lists each watch with its search or DOI, mode, schedule, limit, next
-  run and last failure. You can create, edit, run, resume and remove watches
-  there. The form states what acquire mode queues and files before you save.
+  hits tab lists targets, tags, schedules and the last failure. Create, edit,
+  run, resume and remove watches there. Enter one Zotero tag per line. If the
+  hits change before you remove a watch, the inbox shows the new count first.
   With no hits, the tab now says whether you have no watches, no new hits, or
   a watch that is off. Needs the matching daemon; with an older daemon the
   page is unchanged.

@@ -5,14 +5,14 @@ package protocol
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 )
 
 // WatchManageFeature gates the watch-management message family. The daemon
 // advertises it; an extension that does not see it shows no watch controls.
 const WatchManageFeature = "watch_manage_v1"
 
-// Bounds of the watch-management wire. MaxWatchListItems keeps a page of
-// worst-case text below MaxBrowserMessageBytes.
+// Watch pages are bounded by both item count and encoded frame size.
 const (
 	MaxWatchListItems    = 20
 	MaxWatchQueryRunes   = 500
@@ -56,27 +56,36 @@ type WatchListRequestPayload struct {
 // daemon, so an editor sends back only fields the user changed. NextRunAt is
 // absent when the scheduler will not run the watch.
 type WatchListItem struct {
-	ID                  int64  `json:"id"`
-	Label               string `json:"label"`
-	Kind                string `json:"kind"`
-	Mode                string `json:"mode"`
-	Query               string `json:"query,omitempty"`
-	Cites               string `json:"cites,omitempty"`
-	CitedBy             string `json:"cited_by,omitempty"`
-	Collection          string `json:"collection,omitempty"`
-	YearFrom            int64  `json:"year_from,omitempty"`
-	YearTo              int64  `json:"year_to,omitempty"`
-	OAOnly              bool   `json:"oa_only"`
-	CadenceHours        int64  `json:"cadence_hours"`
-	PerRunCap           int64  `json:"per_run_cap"`
-	Enabled             bool   `json:"enabled"`
-	Recovered           bool   `json:"recovered"`
-	Running             bool   `json:"running"`
-	ConsecutiveFailures int64  `json:"consecutive_failures"`
-	PendingHits         int64  `json:"pending_hits"`
-	LastRunAt           string `json:"last_run_at,omitempty"`
-	NextRunAt           string `json:"next_run_at,omitempty"`
-	LastError           string `json:"last_error,omitempty"`
+	DigestRevision      string   `json:"digest_revision,omitempty"`
+	Tags                []string `json:"tags,omitempty"`
+	Source              string   `json:"source,omitempty"`
+	AuthorID            string   `json:"author_id,omitempty"`
+	SourceISSN          string   `json:"source_issn,omitempty"`
+	CitesLibrary        string   `json:"cites_library,omitempty"`
+	CitesCollection     string   `json:"cites_collection,omitempty"`
+	LabelShortened      bool     `json:"label_shortened,omitempty"`
+	CollectionShortened bool     `json:"collection_shortened,omitempty"`
+	ID                  int64    `json:"id"`
+	Label               string   `json:"label"`
+	Kind                string   `json:"kind"`
+	Mode                string   `json:"mode"`
+	Query               string   `json:"query,omitempty"`
+	Cites               string   `json:"cites,omitempty"`
+	CitedBy             string   `json:"cited_by,omitempty"`
+	Collection          string   `json:"collection,omitempty"`
+	YearFrom            int64    `json:"year_from,omitempty"`
+	YearTo              int64    `json:"year_to,omitempty"`
+	OAOnly              bool     `json:"oa_only"`
+	CadenceHours        int64    `json:"cadence_hours"`
+	PerRunCap           int64    `json:"per_run_cap"`
+	Enabled             bool     `json:"enabled"`
+	Recovered           bool     `json:"recovered"`
+	Running             bool     `json:"running"`
+	ConsecutiveFailures int64    `json:"consecutive_failures"`
+	PendingHits         int64    `json:"pending_hits"`
+	LastRunAt           string   `json:"last_run_at,omitempty"`
+	NextRunAt           string   `json:"next_run_at,omitempty"`
+	LastError           string   `json:"last_error,omitempty"`
 }
 
 // WatchListResponsePayload is one page of watches. Total counts every watch,
@@ -93,40 +102,41 @@ type WatchListResponsePayload struct {
 // Cites and CitedBy is set. Mode has no default on the wire: the user picks
 // between reporting and acquiring.
 type WatchCreateFields struct {
-	Mode         string `json:"mode"`
-	Query        string `json:"query,omitempty"`
-	Cites        string `json:"cites,omitempty"`
-	CitedBy      string `json:"cited_by,omitempty"`
-	Label        string `json:"label,omitempty"`
-	Collection   string `json:"collection,omitempty"`
-	YearFrom     int64  `json:"year_from,omitempty"`
-	YearTo       int64  `json:"year_to,omitempty"`
-	OAOnly       bool   `json:"oa_only,omitempty"`
-	CadenceHours int64  `json:"cadence_hours"`
-	PerRunCap    int64  `json:"per_run_cap"`
+	Tags         []string `json:"tags,omitempty"`
+	Mode         string   `json:"mode"`
+	Query        string   `json:"query,omitempty"`
+	Cites        string   `json:"cites,omitempty"`
+	CitedBy      string   `json:"cited_by,omitempty"`
+	Label        string   `json:"label,omitempty"`
+	Collection   string   `json:"collection,omitempty"`
+	YearFrom     int64    `json:"year_from,omitempty"`
+	YearTo       int64    `json:"year_to,omitempty"`
+	OAOnly       bool     `json:"oa_only,omitempty"`
+	CadenceHours int64    `json:"cadence_hours"`
+	PerRunCap    int64    `json:"per_run_cap"`
 }
 
 // WatchEditFields names only the settings to change. A year of zero clears
 // that limit. Query, seed and mode cannot change through an edit.
 type WatchEditFields struct {
-	Label        *string `json:"label,omitempty"`
-	Collection   *string `json:"collection,omitempty"`
-	YearFrom     *int64  `json:"year_from,omitempty"`
-	YearTo       *int64  `json:"year_to,omitempty"`
-	OAOnly       *bool   `json:"oa_only,omitempty"`
-	CadenceHours *int64  `json:"cadence_hours,omitempty"`
-	PerRunCap    *int64  `json:"per_run_cap,omitempty"`
+	Tags         *[]string `json:"tags,omitempty"`
+	Label        *string   `json:"label,omitempty"`
+	Collection   *string   `json:"collection,omitempty"`
+	YearFrom     *int64    `json:"year_from,omitempty"`
+	YearTo       *int64    `json:"year_to,omitempty"`
+	OAOnly       *bool     `json:"oa_only,omitempty"`
+	CadenceHours *int64    `json:"cadence_hours,omitempty"`
+	PerRunCap    *int64    `json:"per_run_cap,omitempty"`
 }
 
-// WatchManageRequestPayload is one operation on a watch. DiscardPending is
-// valid only for remove, and confirms that unreviewed hits are deleted too.
+// A remove with DigestRevision confirms exactly that set of pending hits.
 type WatchManageRequestPayload struct {
 	RequestID      string             `json:"request_id"`
 	Op             string             `json:"op"`
 	WatchID        int64              `json:"watch_id,omitempty"`
 	Create         *WatchCreateFields `json:"create,omitempty"`
 	Edit           *WatchEditFields   `json:"edit,omitempty"`
-	DiscardPending bool               `json:"discard_pending,omitempty"`
+	DigestRevision string             `json:"digest_revision,omitempty"`
 }
 
 // WatchManageResultPayload reports the outcome. A run answers "started" at
@@ -227,7 +237,30 @@ func (p *WatchListResponsePayload) validate() error {
 	return nil
 }
 
+var digestRevisionPattern = regexp.MustCompile("^[0-9a-f]{32}$")
+
+func validateWatchTags(what string, tags []string) error {
+	if len(tags) > MaxTags {
+		return fmt.Errorf("%s.tags capped at %d", what, MaxTags)
+	}
+	for _, tag := range tags {
+		if tag == "" {
+			return fmt.Errorf("%s.tags must not contain empty names", what)
+		}
+		if err := validateTriageText(what+".tags", tag, MaxTagRunes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *WatchListItem) validate(what string) error {
+	if w.DigestRevision != "" && !digestRevisionPattern.MatchString(w.DigestRevision) {
+		return fmt.Errorf("%s.digest_revision is invalid", what)
+	}
+	if err := validateWatchTags(what, w.Tags); err != nil {
+		return err
+	}
 	if err := enumRequired(what+".kind", w.Kind, "discovery", "backfill"); err != nil {
 		return err
 	}
@@ -242,6 +275,8 @@ func (w *WatchListItem) validate(what string) error {
 		{"label", w.Label, MaxWatchLabelRunes}, {"query", w.Query, MaxWatchQueryRunes},
 		{"cites", w.Cites, MaxWatchSeedRunes}, {"cited_by", w.CitedBy, MaxWatchSeedRunes},
 		{"collection", w.Collection, MaxWatchLabelRunes}, {"last_error", w.LastError, MaxWatchErrorRunes},
+		{"source", w.Source, 200}, {"author_id", w.AuthorID, 200}, {"source_issn", w.SourceISSN, 200},
+		{"cites_library", w.CitesLibrary, 200}, {"cites_collection", w.CitesCollection, 200},
 	} {
 		if err := validateTriageText(what+"."+field.name, field.value, field.max); err != nil {
 			return err
@@ -281,16 +316,19 @@ func (p *WatchManageRequestPayload) validate(fields map[string]json.RawMessage) 
 	}
 	allowed := map[string]bool{
 		"watch_id": p.Op != WatchOpCreate, "create": p.Op == WatchOpCreate,
-		"edit": p.Op == WatchOpEdit, "discard_pending": p.Op == WatchOpRemove,
+		"edit": p.Op == WatchOpEdit, "digest_revision": p.Op == WatchOpRemove,
 	}
-	for _, name := range []string{"watch_id", "create", "edit", "discard_pending"} {
+	for _, name := range []string{"watch_id", "create", "edit", "digest_revision"} {
 		_, present := fields[name]
 		if present && !allowed[name] {
 			return fmt.Errorf("%s.%s is not valid for %s", what, name, p.Op)
 		}
-		if !present && allowed[name] && name != "discard_pending" {
+		if !present && allowed[name] && name != "digest_revision" {
 			return fmt.Errorf("%s.%s is required for %s", what, name, p.Op)
 		}
+	}
+	if _, present := fields["digest_revision"]; present && !digestRevisionPattern.MatchString(p.DigestRevision) {
+		return fmt.Errorf("%s.digest_revision is invalid", what)
 	}
 	switch p.Op {
 	case WatchOpCreate:
@@ -344,11 +382,17 @@ func (c *WatchCreateFields) validate(what string, raw map[string]json.RawMessage
 	}
 	return (&WatchEditFields{
 		Label: &c.Label, Collection: &c.Collection, YearFrom: &c.YearFrom, YearTo: &c.YearTo,
+		Tags:         &c.Tags,
 		CadenceHours: &c.CadenceHours, PerRunCap: &c.PerRunCap,
 	}).validate(what)
 }
 
 func (e *WatchEditFields) validate(what string) error {
+	if e.Tags != nil {
+		if err := validateWatchTags(what, *e.Tags); err != nil {
+			return err
+		}
+	}
 	for name, value := range map[string]*string{"label": e.Label, "collection": e.Collection} {
 		if value != nil {
 			if err := validateTriageText(what+"."+name, *value, MaxWatchLabelRunes); err != nil {

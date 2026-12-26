@@ -4,6 +4,8 @@ package watch
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -17,7 +19,7 @@ var ErrWatchBusy = errors.New("a watch run is submitting papers; try again in a 
 // not block. A backfill run holds the submission fence for its whole queue
 // call, and the browser bridge handles every session under one lock, so
 // waiting there would stall the browser. It returns ErrWatchBusy instead.
-func (s *Store) TryRemoveIfNoPendingDigest(ctx context.Context, id int64, discard bool) error {
+func (s *Store) TryRemoveIfNoPendingDigest(ctx context.Context, id int64, revision string) error {
 	if s == nil || s.S == nil {
 		return errors.New("watch store is not configured")
 	}
@@ -28,29 +30,41 @@ func (s *Store) TryRemoveIfNoPendingDigest(ctx context.Context, id int64, discar
 		return ErrWatchBusy
 	}
 	defer s.submissionMu.Unlock()
-	return s.removeIfNoPendingDigestLocked(ctx, id, discard)
+	return s.removeIfNoPendingDigestLocked(ctx, id, false, revision)
 }
 
-// PendingDigestCounts returns the number of unreviewed digest works of each
-// watch that has any.
-func (s *Store) PendingDigestCounts(ctx context.Context) (map[int64]int64, error) {
-	if s == nil || s.S == nil {
-		return nil, errors.New("watch store is not configured")
-	}
-	rows, err := s.S.DB().QueryContext(ctx, `SELECT watch_id, COUNT(*) FROM watch_digest_entries WHERE consumed = 0 GROUP BY watch_id`)
+// PendingDigest identifies the exact set shown in the removal prompt.
+type PendingDigest struct {
+	Count    int64
+	Revision string
+}
+
+// Stable row IDs survive a title-to-DOI upgrade. A count or high-water
+// mark alone misses replacements while the prompt is open.
+const pendingDigestSQL = "SELECT watch_id, COUNT(*), group_concat(id ORDER BY id) FROM watch_digest_entries WHERE consumed = 0"
+
+func digestRevision(ids string) string {
+	sum := sha256.Sum256([]byte(ids))
+	return hex.EncodeToString(sum[:16])
+}
+
+// PendingDigests takes counts and revisions from the same read snapshot.
+func (s *Store) PendingDigests(ctx context.Context) (map[int64]PendingDigest, error) {
+	rows, err := s.S.DB().QueryContext(ctx, pendingDigestSQL+" GROUP BY watch_id")
 	if err != nil {
-		return nil, fmt.Errorf("counting pending watch digests: %w", err)
+		return nil, fmt.Errorf("reading pending watch digests: %w", err)
 	}
 	defer rows.Close()
-	counts := map[int64]int64{}
+	pending := map[int64]PendingDigest{}
 	for rows.Next() {
 		var id, count int64
-		if err := rows.Scan(&id, &count); err != nil {
+		var ids string
+		if err := rows.Scan(&id, &count, &ids); err != nil {
 			return nil, err
 		}
-		counts[id] = count
+		pending[id] = PendingDigest{Count: count, Revision: digestRevision(ids)}
 	}
-	return counts, rows.Err()
+	return pending, rows.Err()
 }
 
 // NextRun reports when the scheduler next selects this watch, by the same

@@ -16,8 +16,6 @@ type WatchCommand = Omit<WatchManageRequestPayload, "request_id">;
 type SeedKind = "query" | "cites" | "cited_by";
 
 const RUN_POLL_MS = 3_000;
-/** 20 watches a page: more pages than any real list needs. */
-const MAX_PAGES = 50;
 const DEFAULT_CADENCE_HOURS = 24;
 const DEFAULT_PER_RUN_CAP = 10;
 
@@ -81,6 +79,12 @@ function seedText(watch: WatchListItem): string {
 
 function filterText(watch: WatchListItem): string[] {
   const facts: string[] = [];
+  if (watch.source) facts.push(watch.source);
+  if (watch.author_id) facts.push(`author ${watch.author_id}`);
+  if (watch.source_issn) facts.push(`venue ${watch.source_issn}`);
+  if (watch.cites_library) facts.push(`citations of library ${watch.cites_library}`);
+  if (watch.cites_collection) facts.push(`citations of collection ${watch.cites_collection}`);
+  if (watch.tags?.length) facts.push(`tags: ${watch.tags.join(", ")}`);
   if (watch.year_from && watch.year_to) facts.push(`${watch.year_from}–${watch.year_to}`);
   else if (watch.year_from) facts.push(`from ${watch.year_from}`);
   else if (watch.year_to) facts.push(`up to ${watch.year_to}`);
@@ -223,7 +227,7 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
     row.dataset.watchId = String(watch.id);
     const locked = busy.has(watch.id);
     row.append(node("h3", watch.label));
-    if (watch.kind === "backfill" || watch.query !== watch.label) row.append(node("p", seedText(watch)));
+    if (watch.kind === "backfill" || watch.cites || watch.cited_by || (watch.query && watch.query !== watch.label)) row.append(node("p", seedText(watch)));
     const facts = [
       watch.mode === "alert"
         ? `Alert: reports up to ${plural(watch.per_run_cap, "paper")} a run`
@@ -320,7 +324,7 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
     const next: WatchListItem[] = [];
     let generatedAt = "";
     let failed: string | undefined;
-    for (let page = 0; page < MAX_PAGES; page += 1) {
+    for (;;) {
       const last = next[next.length - 1];
       let reply: unknown;
       try {
@@ -334,6 +338,10 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
         failed = failureText(reply);
         break;
       }
+      if ((list.watches.length === 0 && list.has_more) || (last && list.watches.length > 0 && list.watches[0]!.id <= last.id)) {
+        failed = "The watch list did not advance.";
+        break;
+      }
       generatedAt = list.generated_at;
       next.push(...list.watches);
       if (!list.has_more || list.watches.length === 0) break;
@@ -343,9 +351,14 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
       schedulePoll();
       return;
     }
-    const wasRunning = new Set(watches.filter((watch) => watch.running).map((watch) => watch.id));
-    const ended = next.some((watch) => wasRunning.has(watch.id) && !watch.running);
-    for (const watch of next) if (wasRunning.has(watch.id) && !watch.running) notes.set(watch.id, watch.last_error === undefined ? "Run finished." : "Run failed.");
+    const previous = new Map(watches.map((watch) => [watch.id, watch]));
+    let ended = false;
+    for (const watch of next) {
+      const before = previous.get(watch.id);
+      if (watch.running || !before || (!before.running && watch.last_run_at === before.last_run_at)) continue;
+      ended = true;
+      notes.set(watch.id, watch.last_error === undefined ? "Run finished." : "Run failed.");
+    }
     watches = next;
     listedAt = generatedAt;
     loaded = true;
@@ -398,6 +411,12 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
       already_running: "This watch is already running.",
       applied: command.op === "resume" ? "Back on schedule." : "Done.",
     };
+    // A run can finish before the first list response. Remember admission
+    // even if we never observe running=true on the wire.
+    if (outcome === "started" || outcome === "already_running") {
+      const current = watches.find((row) => row.id === watch.id);
+      if (current) current.running = true;
+    }
     const note = done[outcome] ?? (detail === "" ? "The daemon refused this change." : detail);
     if (!(outcome === "applied" && command.op === "remove")) notes.set(watch.id, note);
     announce(note);
@@ -412,7 +431,7 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
     const outcome = await act(watch, {
       op: "remove",
       watch_id: watch.id,
-      ...(watch.pending_hits > 0 ? { discard_pending: true } : {}),
+      ...(watch.digest_revision ? { digest_revision: watch.digest_revision } : {}),
     });
     if (outcome === "digest_pending") {
       renderRows(`cancel:${watch.id}`);
@@ -516,6 +535,16 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
     const collection = field(watch === undefined ? "Zotero collection (optional)" : "Zotero collection", input("collection", watch?.collection ?? ""), true);
     label.maxLength = 200;
     collection.maxLength = 200;
+    for (const [control, shortened] of [[label, watch?.label_shortened], [collection, watch?.collection_shortened]] as const) {
+      if (!shortened) continue;
+      control.placeholder = control.value;
+      control.value = "";
+      control.parentElement?.append(node("small", "Shortened for display. Leave blank to keep the full value."));
+    }
+    const tags = field("Zotero tags (one per line)", node("textarea"), true);
+    tags.name = "tags";
+    tags.rows = 2;
+    tags.value = watch?.tags?.join("\n") ?? "";
     let openAccess: HTMLInputElement | undefined;
     if (discovery) {
       openAccess = input("oa-only", "1", "checkbox");
@@ -576,6 +605,7 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
       oa_only: boolean;
       label: string;
       collection: string;
+      tags: string[];
     }
     const readSettings = (): Settings | undefined => {
       const count = whole(every, 1, 87_600);
@@ -583,6 +613,8 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
       if (count === undefined || cadence > 87_600) return refuse("Enter how often the watch runs: 1 hour to 3650 days.", every);
       const limit = whole(cap, 1, 50);
       if (limit === undefined) return refuse("Enter 1 to 50 papers per run.", cap);
+      const names = tags.value.split("\n").map((name) => name.replace(/^ +| +$/g, "")).filter(Boolean);
+      if (names.length > 50 || names.some((name) => [...name].length > 255)) return refuse("Enter up to 50 tags of 255 characters each.", tags);
       const years: number[] = [];
       for (const control of [yearFrom, yearTo]) {
         const blank = control === undefined || (control.value.trim() === "" && control.validity?.badInput !== true);
@@ -600,6 +632,7 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
         oa_only: openAccess?.checked ?? false,
         label: label.value.trim(),
         collection: collection.value.trim(),
+        tags: names,
       };
     };
     const createCommand = (settings: Settings): WatchCommand | undefined => {
@@ -616,6 +649,7 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
         per_run_cap: settings.per_run_cap,
         ...(settings.label === "" ? {} : { label: settings.label }),
         ...(settings.collection === "" ? {} : { collection: settings.collection }),
+        ...(settings.tags.length ? { tags: settings.tags } : {}),
         ...(settings.year_from === 0 ? {} : { year_from: settings.year_from }),
         ...(settings.year_to === 0 ? {} : { year_to: settings.year_to }),
         ...(settings.oa_only ? { oa_only: true } : {}),
@@ -625,12 +659,13 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
     // Only changed settings: the list shortens long text, so sending every
     // field back could cut a long name or collection.
     const editCommand = (before: WatchListItem, settings: Settings): WatchCommand | undefined => {
-      if (settings.label === "") return refuse("Enter a name.", label);
+      if (!before.label_shortened && settings.label === "") return refuse("Enter a name.", label);
       const edit: WatchEditFields = {
         ...(settings.cadence_hours === before.cadence_hours ? {} : { cadence_hours: settings.cadence_hours }),
         ...(settings.per_run_cap === before.per_run_cap ? {} : { per_run_cap: settings.per_run_cap }),
-        ...(settings.label === before.label.trim() ? {} : { label: settings.label }),
-        ...(settings.collection === (before.collection ?? "").trim() ? {} : { collection: settings.collection }),
+        ...(settings.label === (before.label_shortened ? "" : before.label.trim()) ? {} : { label: settings.label }),
+        ...(settings.collection === (before.collection_shortened ? "" : (before.collection ?? "").trim()) ? {} : { collection: settings.collection }),
+        ...(settings.tags.join("\n") === (before.tags ?? []).join("\n") ? {} : { tags: settings.tags }),
         ...(!discovery || settings.year_from === (before.year_from ?? 0) ? {} : { year_from: settings.year_from }),
         ...(!discovery || settings.year_to === (before.year_to ?? 0) ? {} : { year_to: settings.year_to }),
         ...(!discovery || settings.oa_only === before.oa_only ? {} : { oa_only: settings.oa_only }),

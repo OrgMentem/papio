@@ -260,6 +260,19 @@ func (r *Runner) RunChanges(ctx context.Context, through time.Time) (more bool, 
 	if err != nil || len(watches) == 0 {
 		return false, err
 	}
+	admitted := watches[:0]
+	for _, watched := range watches {
+		if !r.admit(watched.ID) {
+			// The listener must retry the window the forced scan does not cover.
+			more = true
+			continue
+		}
+		admitted = append(admitted, watched)
+	}
+	watches = admitted
+	if len(watches) == 0 {
+		return more, nil
+	}
 	at := r.now().UTC()
 	var refreshErr error
 	if r.Refresh != nil {
@@ -273,6 +286,7 @@ func (r *Runner) RunChanges(ctx context.Context, through time.Time) (more bool, 
 			left, runErr = r.runChange(ctx, watched, at, through)
 			more = more || left
 		}
+		r.releaseRun(watched.ID)
 		if runErr == nil {
 			continue
 		}
