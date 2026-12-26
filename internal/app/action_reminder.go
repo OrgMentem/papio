@@ -79,7 +79,7 @@ func (r *ActionReminder) RunDue(ctx context.Context) error {
 	due := [actionReminderClassCount]bool{}
 	var pending []pendingActionReminder
 	window := 4 * time.Hour
-	if policy, policyErr := notify.ResolvePolicy(s.Config.Notify); policyErr == nil {
+	if policy, policyErr := notify.ResolvePolicy(s.notifyConfig()); policyErr == nil {
 		if configured := policy.For(notify.CategoryDecisionPending).Window; configured > 0 {
 			window = configured
 		}

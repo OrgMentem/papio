@@ -12,6 +12,13 @@ Read this reference before work in this area. Paths in code spans and commands a
   Without a service, the next command autostarts the new daemon.
   There is no `daemon restart`; `daemon status`/`stop` don't
   autostart, other commands do.
+- **A new config key is restart-only until it is wired live (ADR-0033).** Reads of
+  `System.Config`, `Service.Config` and the bridge's copy are the startup values. To
+  make a field live: classify it in `internal/config/schema.go:appliesTo`, copy it in
+  `WithReloadable`, build any service it needs in
+  `internal/bootstrap/config_transaction.go:prepareConfig`, and move every reader to
+  the live config. A literal credential also needs a `secretFields` row, or
+  `config.snapshot_v1` would return it.
 - **`DisallowUnknownFields` covers struct fields, NOT map keys — but `[sources.*]` names
   are now whitelisted separately.** `Config.Sources` is a `map[string]Source`, so strict
   decoding never rejected an unknown source name; `[sources.unpaywal]` used to parse cleanly

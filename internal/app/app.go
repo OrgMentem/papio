@@ -129,6 +129,9 @@ type ResolverEntry struct {
 // Service is the command-independent acquisition service.
 type Service struct {
 	Config config.Config
+	// Live, when set, carries the settings a running daemon can adopt without
+	// a restart. Config keeps the values the process started with.
+	Live *config.Live
 	// Credentials supplies resolved runtime policy without modifying Config.
 	Credentials interface {
 		SourcePolicy(string) config.Source
@@ -2807,7 +2810,7 @@ func (s *Service) notifyParked(ctx context.Context, jobID, to string) {
 		happened = created.UTC()
 	}
 	window := 5 * time.Minute
-	if policy, policyErr := notify.ResolvePolicy(s.Config.Notify); policyErr == nil {
+	if policy, policyErr := notify.ResolvePolicy(s.notifyConfig()); policyErr == nil {
 		if configured := policy.For(notify.CategoryDecisionOpened).Window; configured > 0 {
 			window = configured
 		}

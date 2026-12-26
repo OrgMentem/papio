@@ -112,6 +112,7 @@ var settleKinds = map[string]bool{
 type Pacer struct {
 	Jobs     *job.Store
 	Config   config.Config
+	Live     *config.Live // when set, replaces Config for [drive] and [notify]
 	Browser  Focuser
 	Notifier notify.Sink
 	// SystemPause is the daemon-wide acquisition pause (papio pause). It
@@ -231,9 +232,16 @@ func (p *Pacer) Resume(ctx context.Context) (Status, error) {
 	return eval.Status, err
 }
 
+func (p *Pacer) config() config.Config {
+	if p.Live != nil {
+		return p.Live.Config()
+	}
+	return p.Config
+}
+
 // RunDue is one pacer pass: at most one paced open.
 func (p *Pacer) RunDue(ctx context.Context) error {
-	if p == nil || p.Jobs == nil || !p.Config.Drive.Enabled {
+	if p == nil || p.Jobs == nil || !p.config().Drive.Enabled {
 		return nil
 	}
 	p.mu.Lock()
@@ -339,7 +347,7 @@ func (p *Pacer) recordStall(ctx context.Context, now time.Time, open job.EventRe
 	}
 	detail := map[string]any{
 		"paced_open_seq": open.Seq,
-		"until":          now.Add(p.Config.Drive.EffectiveJobBackoff()).UTC().Format(time.RFC3339Nano),
+		"until":          now.Add(p.config().Drive.EffectiveJobBackoff()).UTC().Format(time.RFC3339Nano),
 	}
 	for _, event := range events {
 		if host, _ := event.Detail["host"].(string); host != "" {
@@ -375,7 +383,7 @@ func (p *Pacer) signInStalled(ctx context.Context, now time.Time, open job.Event
 			firstPending = time.Time{}
 		}
 	}
-	if firstPending.IsZero() || returned || now.Sub(firstPending) < p.Config.Drive.EffectiveSignInWait() {
+	if firstPending.IsZero() || returned || now.Sub(firstPending) < p.config().Drive.EffectiveSignInWait() {
 		return false, nil
 	}
 	row, err := p.Jobs.Get(ctx, open.JobID)
@@ -557,7 +565,7 @@ func (p *Pacer) ensurePauseNotified(ctx context.Context) error {
 // pause notice: retries of one episode must share it to coalesce.
 func (p *Pacer) pauseNoticeWindow() time.Duration {
 	window := 5 * time.Minute
-	if policy, err := notify.ResolvePolicy(p.Config.Notify); err == nil {
+	if policy, err := notify.ResolvePolicy(p.config().Notify); err == nil {
 		if configured := policy.For(notify.CategoryDecisionOpened).Window; configured > 0 {
 			window = configured
 		}
@@ -613,7 +621,7 @@ func Paused(ctx context.Context, jobs *job.Store) (bool, error) {
 }
 
 func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error) {
-	cfg := p.Config.Drive
+	cfg := p.config().Drive
 	eval := evaluation{Status: Status{
 		Enabled: cfg.Enabled, MaxOpensPerHour: cfg.EffectiveMaxOpensPerHour(),
 		Blockers: []string{}, Skipped: map[string]int{},
@@ -678,7 +686,7 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 		}
 	}
 
-	if quiet, err := notify.ParseQuietHours(p.Config.Notify.QuietHours, time.Local); err == nil && quiet.Contains(now) {
+	if quiet, err := notify.ParseQuietHours(p.config().Notify.QuietHours, time.Local); err == nil && quiet.Contains(now) {
 		block(BlockQuietHours)
 	}
 
@@ -746,7 +754,7 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 // parked on the action that was opened, and the settle bound has not passed.
 func (p *Pacer) inFlight(ctx context.Context, now time.Time, open job.EventRecord) (*InFlight, error) {
 	openedAt := eventTime(open, "opened_at")
-	if now.Sub(openedAt) >= p.Config.Drive.EffectiveSettle() {
+	if now.Sub(openedAt) >= p.config().Drive.EffectiveSettle() {
 		return nil, nil
 	}
 	after, err := p.Jobs.JobEventsAfter(ctx, open.JobID, open.Seq)

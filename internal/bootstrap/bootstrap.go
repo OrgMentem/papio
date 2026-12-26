@@ -66,13 +66,18 @@ import (
 	"papio/internal/zotio"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 // System owns the process-wide concrete services used by the daemon and RPC
 // handlers. Closing it closes the single SQLite connection.
 type System struct {
+	// Config is what the process started with. Live adds the settings adopted
+	// since; read those through RunningConfig.
 	Config             config.Config
+	Live               *config.Live
+	configMu           sync.Mutex // serializes ApplyConfigPatch and ReloadConfig
 	Credentials        *runtimecredential.Runtime
 	Store              *store.Store
 	Jobs               *job.Store
@@ -372,19 +377,11 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	// layer already decided to fetch (an OA candidate's own Landing URL), so
 	// it shares metadataClient's SSRF guard, redirect cap and body bound
 	service.LandingReader = landingmeta.NewReader(metadataClient, metadataPolicy.MaxBytes)
-	policy, err := notify.ResolvePolicy(cfg.Notify)
+	live := config.NewLive(cfg)
+	service.Live = live
+	routing, err := notifyRouting(cfg.Notify, credentials)
 	if err != nil {
 		return nil, err
-	}
-	var desktop notify.Sender
-	if cfg.Notify.Enabled {
-		desktop, _ = notify.NewPlatformSender()
-	}
-	var webhook notify.Sender
-	if endpoint, bearer := credentials.Webhook(); endpoint != "" {
-		sender := notify.NewWebhook(endpoint, bearer)
-		sender.Format = cfg.Notify.EffectiveWebhookFormat()
-		webhook = sender
 	}
 	revalidate := func(ctx context.Context, row notify.Record) (bool, error) {
 		dbh := db.DB()
@@ -453,8 +450,8 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		return true, nil
 	}
 	router := notify.NewRouter(notify.RouterOptions{
-		Ledger: notify.NewStoreLedger(db), Desktop: desktop, Webhook: webhook,
-		Policy: policy, Activity: db, Revalidate: revalidate,
+		Ledger: notify.NewStoreLedger(db), Desktop: routing.Desktop, Webhook: routing.Webhook,
+		Policy: routing.Policy, Activity: db, Revalidate: revalidate,
 	})
 	service.Notifier = router
 	service.Resolvers = entries
@@ -636,7 +633,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	}
 	// The paced drive (ADR-0009, amended 2026-09-23). It opens nothing unless
 	// [drive] enabled = true; Browser is attached once the bridge exists below.
-	pacer := &drive.Pacer{Jobs: jobs, Config: cfg, Notifier: router, SystemPause: pause}
+	pacer := &drive.Pacer{Jobs: jobs, Config: cfg, Live: live, Notifier: router, SystemPause: pause}
 	// Runners that send requests or start work stop with papio pause. The rest
 	// only remind, notify, or finish papers papio already has, and the signed
 	// adapter control must keep arriving because it can suspend an adapter.
@@ -704,7 +701,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	bridge.SetPulseService(pulseService)
 	bridge.SetPauseGate(pause)
 	system := &System{
-		Config: cfg, Credentials: credentials, Store: db, Jobs: jobs, Artifacts: artifacts, Captures: captureStore, Budgets: budgets,
+		Config: cfg, Live: live, Credentials: credentials, Store: db, Jobs: jobs, Artifacts: artifacts, Captures: captureStore, Budgets: budgets,
 		App: service, Notify: router, Pulse: pulseService, Scheduler: scheduler, Watches: watches, WatchRunner: watchRunner, ZoteroChanges: zoteroChanges,
 		PublicationWatches: publicationWatches,
 		Bundle:             bundleExporter,
@@ -785,9 +782,9 @@ func (s *System) Close() error {
 func (s *System) DoctorReport(ctx context.Context) doctor.Report {
 	var report doctor.Report
 	if s.Credentials == nil {
-		report = doctor.Run(ctx, s.Config, s.Store, s.PDFCapability, s.WorkerBinary, s.Discovery)
+		report = doctor.Run(ctx, s.RunningConfig(), s.Store, s.PDFCapability, s.WorkerBinary, s.Discovery)
 	} else {
-		report = doctor.Run(ctx, s.Config, s.Store, s.PDFCapability, s.WorkerBinary, s.Discovery, s.Credentials)
+		report = doctor.Run(ctx, s.RunningConfig(), s.Store, s.PDFCapability, s.WorkerBinary, s.Discovery, s.Credentials)
 	}
 	if s.AdapterControl != nil {
 		input := doctor.AdapterControlInput{

@@ -428,6 +428,18 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"stats.get": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return triageStats(ctx, raw, system)
 		},
+		"config.snapshot_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return configSnapshot(ctx, raw, system)
+		},
+		"config.validate_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return configPatch(ctx, raw, system, false)
+		},
+		"config.apply_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return configPatch(ctx, raw, system, true)
+		},
+		"config.reload_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return configReload(ctx, raw, system)
+		},
 		"notify.show_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return notifyShow(ctx, raw, system)
 		},

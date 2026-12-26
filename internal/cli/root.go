@@ -621,6 +621,6 @@ func newConfigCommand(opt *options) *cobra.Command {
 				"access_mode is now %s in %s%s. Run 'papio daemon stop'; the next papio command starts the daemon with this mode.", args[0], path, backupNotice(path, backup, "; "))
 		},
 	}
-	command.AddCommand(initCommand, setAccessMode, newAgentConfigCommand(opt), newCredentialConfigCommand(opt), newAcknowledgeClosureCommand(opt))
+	command.AddCommand(initCommand, setAccessMode, newConfigShowCommand(opt), newConfigApplyCommand(opt), newConfigReloadCommand(opt), newAgentConfigCommand(opt), newCredentialConfigCommand(opt), newAcknowledgeClosureCommand(opt))
 	return command
 }

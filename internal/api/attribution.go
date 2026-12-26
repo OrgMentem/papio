@@ -139,7 +139,7 @@ func listActionsV3(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 	if err != nil {
 		return failure(err)
 	}
-	staleAfter := system.Config.Actions.EffectiveActionStaleAfter()
+	staleAfter := system.RunningConfig().Actions.EffectiveActionStaleAfter()
 	now := time.Now().UTC()
 	out := make([]ActionRow, 0, len(rows))
 	for _, row := range rows {
@@ -169,7 +169,7 @@ func jobDetailParts(ctx context.Context, system *bootstrap.System, jobID string)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	staleAfter := system.Config.Actions.EffectiveActionStaleAfter()
+	staleAfter := system.RunningConfig().Actions.EffectiveActionStaleAfter()
 	now := time.Now().UTC()
 	actions := make([]ActionRow, 0, len(attributed))
 	for _, action := range attributed {

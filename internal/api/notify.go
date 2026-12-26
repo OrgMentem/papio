@@ -88,7 +88,7 @@ func notifyShow(ctx context.Context, raw json.RawMessage, system *bootstrap.Syst
 	if system == nil || system.Notify == nil {
 		return notifyUnavailable()
 	}
-	policy, err := notify.ResolvePolicy(system.Config.Notify)
+	policy, err := notify.ResolvePolicy(system.RunningConfig().Notify)
 	if err != nil {
 		return failure(err)
 	}

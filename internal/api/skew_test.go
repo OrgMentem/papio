@@ -277,7 +277,7 @@ func TestAttributionDoesNotWidenTheRatifiedListings(t *testing.T) {
 // against a real socket.
 func TestNewMethodResultsDecodeStrictlyIntoTheirCLITypes(t *testing.T) {
 	system := testSystem(t)
-	system.Config.Actions = config.Actions{StaleAfterSeconds: 1}
+	setStaleAfter(system, 1)
 	router := Router(system)
 	jobID := attributedJob(t, router, "wr_skew_new", "10.1000/skew-new", "inscribi")
 	ctx := context.Background()

@@ -1361,6 +1361,18 @@ func Load(path string) (Config, error) {
 		}
 		return cfg, fmt.Errorf("reading config %s: %w", path, err)
 	}
+	cfg, err = decodeConfig(data, path)
+	if err != nil {
+		return cfg, err
+	}
+	return cfg.withExpandedPaths(), nil
+}
+
+// decodeConfig strictly decodes and validates config file bytes over
+// Default(). Paths keep the "~/" spelling the file uses; Load expands them.
+func decodeConfig(data []byte, path string) (Config, error) {
+	cfg := Default()
+	cfg.Path = path
 	dec := toml.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
@@ -1400,10 +1412,14 @@ func Load(path string) (Config, error) {
 	for name := range removedSourceNames {
 		delete(cfg.Sources, name)
 	}
-	cfg.DataDir = expandHome(cfg.DataDir)
-	cfg.Browser.AdoptionRoot = expandHome(cfg.Browser.AdoptionRoot)
-	cfg.Zotio.Executable = expandHome(cfg.Zotio.Executable)
 	return cfg, nil
+}
+
+func (c Config) withExpandedPaths() Config {
+	c.DataDir = expandHome(c.DataDir)
+	c.Browser.AdoptionRoot = expandHome(c.Browser.AdoptionRoot)
+	c.Zotio.Executable = expandHome(c.Zotio.Executable)
+	return c
 }
 
 func expandHome(p string) string {

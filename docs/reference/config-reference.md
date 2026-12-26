@@ -93,6 +93,47 @@ Missing keys disable required-key integrations; services with a supported
 keyless mode continue at that mode's quota. `papio doctor` explains the selected
 credential's state. Unrelated acquisition remains available.
 
+## Show, change and reload settings
+
+`papio config show` prints every setting and the file's revision. It never
+prints a literal credential, a command line or a patron reference; `[redacted]`
+marks one that is set. `--json` adds each setting's type, its allowed values
+where the list is closed, and whether it is live.
+
+`papio config apply` changes settings from a JSON patch:
+
+```sh
+papio config show        # note the revision
+echo '{"notify":{"preset":"quiet"}}' |
+  papio config apply - --revision sha256:REVISION
+```
+
+- The members are the TOML tables and keys. `null` resets a key to its default
+  or removes a named table such as `browser.resolvers.<name>`. A list is
+  replaced as a whole.
+- The patch is checked with the same rules as the file. An unknown key, an
+  invalid value or a revision that is no longer current changes nothing.
+  `--dry-run` only checks.
+- Saving rewrites `config.toml` without its comments and keeps the previous
+  file as `config.toml.bak` (mode 0600), which can hold plaintext secrets.
+- A patch can clear a literal credential but not set one, and it cannot change
+  `data_dir`. It also refuses a rewrite that would lose an explicit zero, such
+  as `rate_per_sec = 0`; edit the file for that.
+
+You can still edit `config.toml` directly. `papio config reload` then loads the
+live settings without a restart and keeps the current ones if the file is not
+valid.
+
+| Setting | Takes effect |
+| --- | --- |
+| `[notify]`, except `webhook_url`, `webhook_secret` and `webhook_credential_ref` | Live, on `config apply` or `config reload` |
+| `[drive]` | Live, from the drive's next pass |
+| `[actions]` | Live |
+| Everything else, including sources, institutions, access mode and credentials | After `papio daemon stop` and the next *papio* command |
+
+A notification that was already queued follows the new routing when it falls
+due, but keeps its due time.
+
 ## Agent acquisition
 
 Run `papio config agent set` to enable decisions for delegated browser

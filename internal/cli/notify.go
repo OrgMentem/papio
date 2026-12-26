@@ -76,8 +76,8 @@ type notifyPreviewOutput struct {
 // localWebhookFormat reads the webhook format from the configuration this CLI
 // loads, not from the daemon: daemon results are strict-decoded by older CLI
 // binaries and cannot grow a field. It is empty when no webhook is configured
-// or the configuration cannot be read. A running daemon keeps the format it
-// started with until it restarts.
+// or the configuration cannot be read. A running daemon keeps its format until
+// `papio config reload` or a restart.
 func localWebhookFormat(opt *options) string {
 	cfg, err := opt.loadConfig()
 	if err != nil || (cfg.Notify.WebhookURL == "" && cfg.Notify.WebhookCredentialRef == "") {

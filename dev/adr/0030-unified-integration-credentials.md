@@ -73,7 +73,8 @@ supported keyless mode can continue at keyless quotas with degraded status.
 Unrelated acquisition remains available, and no different secret is selected.
 Detaching a profile does not delete a shared record. Deleting a stored record is
 a separate explicit operation; Papio cannot discover every copied config that
-might reference it. Changing configuration requires a daemon restart initially.
+might reference it. Changing credentials requires a daemon restart; ADR-0033 lets
+some other settings change live.
 
 Environment values are consumed before launching workers and excluded from
 their environment. OS credentials are read in the daemon's user/logon context.

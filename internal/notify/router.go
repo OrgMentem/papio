@@ -83,6 +83,8 @@ type Router struct {
 	now        func() time.Time
 	revalidate func(context.Context, Record) (bool, error)
 	presenceMu sync.RWMutex
+	// routingMu guards desktop, webhook and policy, which SetRouting replaces.
+	routingMu sync.RWMutex
 }
 
 func NewRouter(options RouterOptions) *Router {
@@ -119,6 +121,7 @@ func (r *Router) currentTime() time.Time {
 }
 
 func (r *Router) Route(ctx context.Context, intent Intent) error {
+	r = r.pinned()
 	if r == nil || r.ledger == nil {
 		return fmt.Errorf("notification router ledger is unavailable")
 	}
@@ -343,6 +346,7 @@ func (r *Router) RunDue(ctx context.Context) error {
 }
 
 func (r *Router) RunDueAt(ctx context.Context, now time.Time) error {
+	r = r.pinned()
 	if r == nil || r.ledger == nil {
 		return fmt.Errorf("notification router ledger is unavailable")
 	}
@@ -901,6 +905,7 @@ func aggregateAlternative(category Category) string {
 // intent. It is reserved for the operator's notify test command and does not
 // apply quiet hours, focus suppression, or the normal desktop budget.
 func (r *Router) Test(ctx context.Context, category Category) (string, error) {
+	r = r.pinned()
 	if r == nil || r.desktop == nil {
 		return "", fmt.Errorf("desktop notifications are unavailable on this platform or not configured")
 	}
@@ -917,6 +922,7 @@ func (r *Router) Test(ctx context.Context, category Category) (string, error) {
 // when no webhook is configured. Operator surfaces use it to show which shape
 // the receiver gets.
 func (r *Router) WebhookFormat() string {
+	r = r.pinned()
 	if r == nil {
 		return ""
 	}
@@ -934,6 +940,7 @@ var ErrWebhookNotConfigured = errors.New("no notification webhook is configured"
 // real notification has. Unlike the desktop test it learns the outcome: a
 // transport error or non-2xx answer is returned.
 func (r *Router) TestWebhook(ctx context.Context, category Category) (string, error) {
+	r = r.pinned()
 	if r == nil || r.webhook == nil {
 		return "", ErrWebhookNotConfigured
 	}
@@ -949,6 +956,7 @@ func (r *Router) TestWebhook(ctx context.Context, category Category) (string, er
 
 // Table returns the router's effective category policy for read-only surfaces.
 func (r *Router) Table() []RouteRow {
+	r = r.pinned()
 	if r == nil {
 		return nil
 	}

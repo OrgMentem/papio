@@ -218,7 +218,7 @@ func TestActionsListV3HonoursConsumerFilter(t *testing.T) {
 
 func TestActionsListV3ReportsOpenStalenessAndNeverStalesResolvedActions(t *testing.T) {
 	system := testSystem(t)
-	system.Config.Actions.StaleAfterSeconds = 60
+	setStaleAfter(system, 60)
 	ctx := context.Background()
 
 	oldJobID := createAPIAttributionTestJob(t, system.Jobs, "api-actions-v3-old", "10.1000/api-actions-v3-old", "inscribi")
@@ -306,7 +306,7 @@ func TestActionsListV3ReportsOpenStalenessAndNeverStalesResolvedActions(t *testi
 
 func TestJobsGetV2CarriesAttributionAndActionStaleness(t *testing.T) {
 	system := testSystem(t)
-	system.Config.Actions.StaleAfterSeconds = 60
+	setStaleAfter(system, 60)
 	ctx := context.Background()
 	jobID := createAPIAttributionTestJob(t, system.Jobs, "api-job-get-v2", "10.1000/api-job-get-v2", "inscribi")
 	actionID, err := system.Jobs.OpenHumanAction(ctx, jobID, "old_action", "old", job.Access(false, ""))

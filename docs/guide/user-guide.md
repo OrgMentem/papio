@@ -929,8 +929,8 @@ it from the inbox. The *paced drive* does that step for you. Use it when many
 papers are parked and you want *papio* to work through them slowly, while your
 browser stays open and you do other work. It is off by default.
 
-To turn it on, add this section to your configuration file, then restart the
-background service:
+To turn it on, add this section to your configuration file, then load it into
+the background service:
 
 ```toml
 [drive]
@@ -938,7 +938,7 @@ enabled = true
 ```
 
 ```sh
-papio daemon stop   # the next papio command starts it with the new setting
+papio config reload
 ```
 
 The drive then works like this:
@@ -997,7 +997,7 @@ that uses *papio*'s MCP tools can pause the drive but cannot resume it.
 
 Each paced open is recorded on its job as `drive.paced_open`, so
 `papio jobs get <job-id>` shows it. To turn the drive off, set
-`enabled = false` (or remove the section) and restart the background service.
+`enabled = false` (or remove the section) and run `papio config reload`.
 The limits above are defaults you can change; see
 [`[drive]` in the configuration reference](../reference/config-reference.md#drive).
 

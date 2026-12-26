@@ -621,3 +621,18 @@ served it, and the store could not tell a challenge from a plain 403. Replayed
 over the operator's own history, the shipped defaults skip 54 of 677 attempts
 and none that would have succeeded; the reviewed rule without the one-day span
 and the probe pass would have skipped two that did.
+
+## Revisioned configuration changes and live reload
+
+**Decision:** ADR-0033 keeps `config.toml` as the only settings store and lets
+the daemon read, check, change and reload it. A change is a JSON merge patch
+bound to the revision of the file it was made for, checked by the same
+validator that loads the file. Snapshots never carry literal credentials,
+command lines or patron references. Notification routing, the paced drive and
+the stale-action threshold change in the running daemon; every other setting is
+saved and reported as waiting for a restart.
+
+**Why:** Every setting outside the browser needed a file edit and a daemon
+restart, and a settings page would have needed a second store that could drift
+from the file. Sources, institutions and access mode stay restart-only because
+running work reads them without a safe point to swap them.
