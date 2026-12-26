@@ -280,6 +280,9 @@ func (m *Manager) read() (Spec, bool, error) {
 	if m.GOOS == "windows" {
 		text = decodeUTF16(data)
 	}
+	// Byte equality keeps a definition the user edited out of papio's hands. A
+	// change to a template must therefore also accept what the released template
+	// rendered, or every installed service reads as foreign after an update.
 	spec, ok := parseRecord(text)
 	expected, err := m.Render(spec)
 	if !ok || err != nil || !bytes.Equal(expected, data) {
