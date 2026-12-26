@@ -514,7 +514,7 @@ papio campaign
 
 ### `papio campaign import`
 
-Preview and persist up to 200 source records without submitting jobs
+Preview and persist up to 5,000 source records; --auto also starts the campaign
 
 ```
 papio campaign import <file> [flags]
@@ -522,6 +522,7 @@ papio campaign import <file> [flags]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--auto` | `bool` | `false` | start the campaign too: the daemon submits every chunk with no further command |
 | `--collection` | `string` |  | destination collection; automatic Zotero import stays off |
 | `--resolver` | `string` |  | institution resolver profile |
 

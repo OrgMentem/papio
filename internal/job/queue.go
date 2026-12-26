@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"papio/internal/store"
@@ -367,4 +368,38 @@ func (js *Store) QueueSummary(ctx context.Context) ([]QueueClassSummary, error) 
 		}
 	}
 	return summary, rows.Err()
+}
+
+// StatesLimit is the most jobs one States call reads.
+const StatesLimit = 500
+
+// States returns the state of each named job, at most StatesLimit of them. A job
+// that does not exist is absent from the result.
+func (js *Store) States(ctx context.Context, jobIDs []string) (map[string]string, error) {
+	if len(jobIDs) > StatesLimit {
+		return nil, fmt.Errorf("at most %d jobs per state read", StatesLimit)
+	}
+	states := make(map[string]string, len(jobIDs))
+	if len(jobIDs) == 0 {
+		return states, nil
+	}
+	args := make([]any, len(jobIDs))
+	for i, id := range jobIDs {
+		args[i] = id
+	}
+	// #nosec G202 -- only generated "?" placeholders enter the query text.
+	rows, err := js.S.DB().QueryContext(ctx,
+		`SELECT id, state FROM jobs WHERE id IN (?`+strings.Repeat(",?", len(jobIDs)-1)+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id, state string
+		if err := rows.Scan(&id, &state); err != nil {
+			return nil, err
+		}
+		states[id] = state
+	}
+	return states, rows.Err()
 }

@@ -493,6 +493,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"jobs.diagnose_v3": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return diagnoseJobV3(ctx, raw, system)
 		},
+		"jobs.states_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return jobStates(ctx, raw, system)
+		},
 		"jobs.queue_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return queueSummary(ctx, raw, system)
 		},

@@ -58,7 +58,8 @@ func campaignIdentifierRecords(data []byte) ([]bibparse.Record, error) {
 func newCampaignCommand(opt *options) *cobra.Command {
 	command := &cobra.Command{Use: "campaign", Short: "Stage a selected citation export in bounded acquisition chunks"}
 	var collection, resolver string
-	create := &cobra.Command{Use: "import <file>", Short: "Preview and persist up to 200 source records without submitting jobs", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	var auto bool
+	create := &cobra.Command{Use: "import <file>", Short: "Preview and persist up to 5,000 source records; --auto also starts the campaign", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		file, err := os.Open(args[0])
 		if err != nil {
 			return err
@@ -123,10 +124,20 @@ func newCampaignCommand(opt *options) *cobra.Command {
 		if err := campaign.Write(cfg.DataDir, &manifest); err != nil {
 			return err
 		}
+		if auto {
+			// The same approval as `campaign start`, so there is one path to it.
+			status, err := startCampaign(cmd.Context(), opt, manifest.ID)
+			if err != nil {
+				return fmt.Errorf("campaign %s is staged but not started; run `papio campaign start %s`: %w", manifest.ID, manifest.ID, err)
+			}
+			preview.Started = status
+			return opt.printResult(preview, "Staged and started campaign %s: %d source record(s), %d work(s), %d chunk(s). The daemon submits them; follow it with `papio campaign status %s`.", manifest.ID, len(manifest.Records), len(manifest.Works), len(manifest.Chunks), manifest.ID)
+		}
 		return opt.printResult(preview, "Staged campaign %s: %d source record(s), %d work(s), %d chunk(s). Submit all of it with `papio campaign start %s`, or one chunk at a time with `papio campaign run %s`.", manifest.ID, len(manifest.Records), len(manifest.Works), len(manifest.Chunks), manifest.ID, manifest.ID)
 	}}
 	create.Flags().StringVar(&collection, "collection", "", "destination collection; automatic Zotero import stays off")
 	create.Flags().StringVar(&resolver, "resolver", "", "institution resolver profile")
+	create.Flags().BoolVar(&auto, "auto", false, "start the campaign too: the daemon submits every chunk with no further command")
 	list := &cobra.Command{Use: "list", Short: "List staged campaigns: id, creation time, works, acknowledged chunks and paused state", Args: cobra.NoArgs, Annotations: map[string]string{"mcp:read-only": "true"}, RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := opt.loadConfig()
 		if err != nil {
@@ -216,7 +227,7 @@ func newCampaignCommand(opt *options) *cobra.Command {
 			case "run":
 				step, err := campaign.SubmitNext(cmd.Context(), optionCaller{opt}, cfg, manifest)
 				if err != nil {
-					return err
+					return outdatedDaemon(err)
 				}
 				if step != nil {
 					result := struct {
@@ -246,7 +257,19 @@ func newCampaignCommand(opt *options) *cobra.Command {
 	return command
 }
 
-func campaignPreview(ctx context.Context, opt *options, cfg config.Config, manifest *campaignManifest) (any, error) {
+// campaignStagePreview is what import and preview report. Started is set when
+// import --auto also started the campaign.
+type campaignStagePreview struct {
+	Manifest   *campaignManifest `json:"manifest"`
+	Ownership  []string          `json:"ownership"`
+	Ceiling    int               `json:"record_ceiling"`
+	Window     int               `json:"active_window"`
+	AutoImport bool              `json:"auto_import"`
+	CostPolicy string            `json:"cost_policy"`
+	Started    *campaign.Status  `json:"started,omitempty"`
+}
+
+func campaignPreview(ctx context.Context, opt *options, cfg config.Config, manifest *campaignManifest) (*campaignStagePreview, error) {
 	if err := campaign.PolicyMatches(cfg, manifest); err != nil {
 		return nil, err
 	}
@@ -260,14 +283,7 @@ func campaignPreview(ctx context.Context, opt *options, cfg config.Config, manif
 			classifications[chunk.Start+i] = item.Status
 		}
 	}
-	return struct {
-		Manifest   *campaignManifest `json:"manifest"`
-		Ownership  []string          `json:"ownership"`
-		Ceiling    int               `json:"record_ceiling"`
-		Window     int               `json:"active_window"`
-		AutoImport bool              `json:"auto_import"`
-		CostPolicy string            `json:"cost_policy"`
-	}{manifest, classifications, campaignCeiling, campaignWindow, false, "configured daemon budgets and default per-job cost policy; no override"}, nil
+	return &campaignStagePreview{Manifest: manifest, Ownership: classifications, Ceiling: campaignCeiling, Window: campaignWindow, CostPolicy: "configured daemon budgets and default per-job cost policy; no override"}, nil
 }
 func campaignPath(dataDir, id string) (string, error) {
 	path, err := campaign.Path(dataDir, id)

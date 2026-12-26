@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"papio/internal/batch"
 	"papio/internal/bibparse"
 	"papio/internal/config"
+	"papio/internal/job"
 	"papio/internal/protocol"
 )
 
@@ -29,6 +31,7 @@ type fakeDaemon struct {
 	submits   int
 	failAfter int // refuse submissions past this many; 0 means never
 	lookupErr error
+	statesErr error
 	peak      int
 }
 
@@ -95,12 +98,25 @@ func (d *fakeDaemon) Call(ctx context.Context, method string, params, result any
 		d.jobs[id], d.byRequest[req.Request.RequestID] = "queued", id
 		d.peak = max(d.peak, d.active())
 		reply = map[string]any{"job_id": id}
-	case "jobs.get":
+	case "jobs.get": // batch.Submit reads the job it was given
 		var req struct {
 			JobID string `json:"job_id"`
 		}
 		_ = json.Unmarshal(raw, &req)
 		reply = map[string]any{"job": map[string]any{"state": d.jobs[req.JobID]}}
+	case "jobs.states_v1":
+		if d.statesErr != nil {
+			return d.statesErr
+		}
+		var req struct {
+			JobIDs []string `json:"job_ids"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		states := map[string]string{}
+		for _, id := range req.JobIDs {
+			states[id] = d.jobs[id]
+		}
+		reply = map[string]any{"states": states}
 	default:
 		return fmt.Errorf("unexpected method %q", method)
 	}
@@ -431,5 +447,91 @@ func TestStartAndStatusNameUnknownCampaigns(t *testing.T) {
 	}
 	if _, err := h.Status(context.Background(), "../x"); !errors.Is(err, ErrInvalidID) {
 		t.Fatalf("status = %v", err)
+	}
+}
+
+func TestParkedWorkReleasesTheWindowButARetryDoesNot(t *testing.T) {
+	h := newHarness(t)
+	id := stage(t, h.cfg, "campaign_parked", 60)
+	h.start(id)
+	h.pass()
+	set := func(state string) {
+		for jobID := range h.daemon.jobs {
+			h.daemon.jobs[jobID] = state
+		}
+	}
+	// A retry is unfinished work papio is still doing.
+	set(job.StateRetryWait)
+	h.pass()
+	h.want(id, StateWaiting, 50)
+	set(job.StateAwaitingHuman)
+	h.daemon.jobs["job_1"] = job.StateNeedsReview
+	h.pass()
+	status := h.want(id, StateAllSubmitted, 60)
+	// The 50 parked works stay unfinished and visible.
+	if status.Acquisition.Waiting != 50 || status.Acquisition.Active != 10 || status.Acquisition.Finished != 0 || status.Acquisition.Complete {
+		t.Fatalf("acquisition = %+v, want 50 waiting and 10 active", status.Acquisition)
+	}
+}
+
+// The daemon submits under the access mode it started with, so a mode the user
+// narrowed on disk holds the next chunk until the daemon has loaded it.
+func TestNarrowedAccessModeHoldsSubmissionUntilTheDaemonLoadsIt(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.AccessMode, h.disk.AccessMode = config.ModeDelegated, config.ModeDelegated
+	h.restart()
+	id := stage(t, h.cfg, "campaign_mode", 3)
+	h.disk.AccessMode = config.ModeConservative
+	h.start(id) // the approval is recorded once; no second question later
+	h.pass()
+	h.want(id, StatePolicyChanged, 0)
+	h.cfg = h.disk
+	h.restart()
+	h.pass()
+	h.want(id, StateAllSubmitted, 3)
+}
+
+func TestStartThatCannotReportLeavesNoApproval(t *testing.T) {
+	h := newHarness(t)
+	id := stage(t, h.cfg, "campaign_unreadable", 60)
+	h.start(id)
+	h.pass()
+	h.edit(id, func(m *Manifest) { m.AutoAdvance = nil })
+	h.daemon.statesErr = errors.New("store is closed")
+	if _, err := h.Start(context.Background(), id); err == nil {
+		t.Fatal("start succeeded without a status")
+	}
+	h.edit(id, func(m *Manifest) {
+		if m.AutoAdvance != nil {
+			t.Fatalf("a failed start recorded approval %+v", m.AutoAdvance)
+		}
+	})
+}
+
+// A chunk whose acknowledgement was not stored is still inflight: the daemon's
+// retry state is saved over it, and must not acknowledge it by the way.
+func TestUnstoredAcknowledgementKeepsTheChunkInflight(t *testing.T) {
+	h := newHarness(t)
+	id := stage(t, h.cfg, "campaign_ack", 2)
+	path, _ := Path(h.cfg.DataDir, id)
+	manifest, err := Load(path, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(path)
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	step, err := SubmitNext(context.Background(), callerFunc(func(ctx context.Context, method string, params, result any) error {
+		if method == "acquire.submit_once_v1" {
+			if err := os.Chmod(dir, 0o500); err != nil {
+				return err
+			}
+		}
+		return h.daemon.Call(ctx, method, params, result)
+	}), h.cfg, manifest)
+	if err != nil || step.PersistErr == nil {
+		t.Skipf("cannot make the manifest directory read-only here: %v", err)
+	}
+	if manifest.Chunks[0].State != ChunkInflight {
+		t.Fatalf("chunk state = %s, want %s", manifest.Chunks[0].State, ChunkInflight)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,8 +21,15 @@ import (
 	"papio/internal/protocol"
 )
 
-// Ceiling is the most source records one campaign holds.
-const Ceiling = 200
+// Ceiling is the most source records one campaign holds. The load on the daemon
+// is bounded by Window, not by this number.
+const Ceiling = 5000
+
+// manifestByteLimit holds a full import. A manifest stores each citation twice,
+// indented, so it is larger than the 8 MiB input it came from.
+const manifestByteLimit = 64 << 20
+
+var errManifestTooLarge = fmt.Errorf("campaign manifest exceeds %d MiB", manifestByteLimit>>20)
 
 // Window is the most unfinished works one campaign may have.
 const Window = 50
@@ -168,6 +176,10 @@ func Write(dataDir string, manifest *Manifest) error {
 	if err != nil {
 		return err
 	}
+	// Load applies the same limit, so a written manifest can always be read.
+	if len(data) > manifestByteLimit {
+		return errManifestTooLarge
+	}
 	file, err := os.CreateTemp(filepath.Dir(path), "campaign-*")
 	if err != nil {
 		return err
@@ -195,12 +207,12 @@ func Load(path, id string) (*Manifest, error) {
 		return nil, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, (16<<20)+1))
+	data, err := io.ReadAll(io.LimitReader(file, manifestByteLimit+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > 16<<20 {
-		return nil, errors.New("campaign manifest exceeds 16 MiB")
+	if len(data) > manifestByteLimit {
+		return nil, errManifestTooLarge
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()

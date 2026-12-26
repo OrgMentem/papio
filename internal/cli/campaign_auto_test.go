@@ -43,7 +43,7 @@ func TestStartedCampaignCompletesWithOneApproval(t *testing.T) {
 	command := func(result any, args ...string) {
 		t.Helper()
 		var out, errOut bytes.Buffer
-		root := NewInProcessRoot(&out, &errOut, cfg, api.InProcessCaller(system))
+		root := NewInProcessRoot(&out, &errOut, cfg, routerCall(api.Router(system)))
 		root.SetArgs(append([]string{"--json", "campaign"}, args...))
 		if err := root.ExecuteContext(ctx); err != nil {
 			t.Fatalf("campaign %v: %v (%s)", args, err, errOut.String())
@@ -213,5 +213,98 @@ func TestCampaignStopWithdrawsApprovalWithoutADaemon(t *testing.T) {
 	}
 	if _, err := run("start", "campaign_missing"); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("start of an unknown campaign = %v", err)
+	}
+}
+
+// A 5,000-record export is imported and started by one command, and the daemon
+// pass submits its first chunk with no further command.
+func TestImportAutoStartsAFullSizeCampaign(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.AccessMode = config.ModeConservative
+	cfg.DataDir = storetest.DataDir(t)
+	cfg.Browser.AdoptionRoot = filepath.Join(cfg.DataDir, "adoptions")
+	cfg.Zotio.Executable = ""
+	system, err := bootstrap.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = system.Close() })
+	run := func(args ...string) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		root := NewInProcessRoot(&out, &errOut, cfg, routerCall(api.Router(system)))
+		root.SetArgs(append([]string{"--json", "campaign"}, args...))
+		if err := root.ExecuteContext(ctx); err != nil {
+			t.Fatalf("campaign %v: %v (%s)", args, err, errOut.String())
+		}
+		return out.String()
+	}
+	var list strings.Builder
+	for i := range campaign.Ceiling {
+		fmt.Fprintf(&list, "10.1000/synthetic-%04d\n", i)
+	}
+	file := filepath.Join(t.TempDir(), "ids.txt")
+	if err := os.WriteFile(file, []byte(list.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var imported campaignStagePreview
+	if err := json.Unmarshal([]byte(run("import", file, "--auto")), &imported); err != nil {
+		t.Fatal(err)
+	}
+	if imported.Started == nil || !imported.Started.AutoAdvance || imported.Started.Submission.Works != campaign.Ceiling {
+		t.Fatalf("import --auto = %+v, want a started campaign of %d works", imported.Started, campaign.Ceiling)
+	}
+	system.Scheduler.Config.Maintenance = nil
+	api.AttachCampaignAdvancer(system)
+	if err := system.Scheduler.Config.Maintenance.(daemon.MaintenanceRunners).RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var status campaign.Status
+	if err := json.Unmarshal([]byte(run("status", imported.Manifest.ID)), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Submission.ChunksAcknowledged != 1 || status.Acquisition.Active != campaign.Window {
+		t.Fatalf("status = %+v, want the first chunk submitted", status)
+	}
+}
+
+// A start through `papio mcp` must reach the daemon that runs the scheduler:
+// the pass that follows it submits the campaign.
+func TestStartThroughMCPSubmitsInTheDaemon(t *testing.T) {
+	ctx := context.Background()
+	cfg := mcpTestConfig(t)
+	system, err := bootstrap.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = system.Close() })
+	system.Scheduler.Config.Maintenance = nil
+	api.AttachCampaignAdvancer(system)
+	c, _ := serveMCPDaemon(t, cfg, api.Router(system))
+	file := filepath.Join(t.TempDir(), "ids.txt")
+	if err := os.WriteFile(file, []byte("10.1000/mcp-one\n10.1000/mcp-two\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(name, args string) string {
+		t.Helper()
+		text, isError := callMCP(t, c, "papio_command_run", map[string]any{"name": name, "args": args})
+		if isError {
+			t.Fatalf("%s: %s", name, text)
+		}
+		return text
+	}
+	// The args string is split like a shell line, which eats Windows backslashes.
+	run("campaign import", filepath.ToSlash(file))
+	rows, err := listCampaigns(cfg.DataDir)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("campaigns = %+v, %v", rows, err)
+	}
+	run("campaign start", rows[0].ID)
+	if err := system.Scheduler.Config.Maintenance.(daemon.MaintenanceRunners).RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err = listCampaigns(cfg.DataDir); err != nil || rows[0].ChunksAcknowledged != 1 {
+		t.Fatalf("campaigns = %+v, %v; want the daemon to have submitted the chunk", rows, err)
 	}
 }

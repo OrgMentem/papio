@@ -4,9 +4,9 @@ package campaign
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +21,9 @@ import (
 var (
 	ErrPaused        = errors.New("campaign is paused; resume it before running")
 	ErrPolicyChanged = errors.New("campaign ownership configuration changed; restore the original source configuration before submission")
+	// ErrModeNarrowed holds unattended submission while the configuration on
+	// disk permits less than the one the daemon runs with.
+	ErrModeNarrowed = errors.New("the configuration on disk has a narrower access_mode than the running daemon; run `papio daemon stop` and the campaign continues under the new mode")
 )
 
 // WindowFullError means unfinished works leave no room for the next chunk.
@@ -46,43 +49,20 @@ func SubmitOptions(cfg config.Config, manifest *Manifest) batch.SubmitOptions {
 	return batch.SubmitOptions{IdentityScope: manifest.ID, AutoImport: &autoImport, Collection: manifest.Collection, Resolver: manifest.Resolver, Label: manifest.ID, Holdings: strings.TrimSpace(cfg.Zotio.Executable) == "" && len(cfg.Library.Sources) > 0, LibraryFingerprint: manifest.LibraryFingerprint, Now: created}
 }
 
-// jobDetail reads one field of jobs.get. Results decode strictly, so the
-// siblings are declared raw and the job row is read leniently in jobState.
-type jobDetail struct {
-	Job     json.RawMessage `json:"job"`
-	Events  json.RawMessage `json:"events"`
-	Actions json.RawMessage `json:"actions"`
-}
-
-func jobState(ctx context.Context, caller batch.Caller, jobID string) (string, error) {
-	var detail jobDetail
-	if err := caller.Call(ctx, "jobs.get", map[string]any{"job_id": jobID}, &detail); err != nil {
-		return "", err
-	}
-	var row *struct {
-		State string `json:"state"`
-	}
-	if len(detail.Job) != 0 {
-		if err := json.Unmarshal(detail.Job, &row); err != nil {
-			return "", err
-		}
-	}
-	if row == nil {
-		return "", errors.New("campaign job is missing; refusing to advance")
-	}
-	return row.State, nil
-}
-
-// Progress counts the distinct jobs the submitted chunks hold.
+// Progress counts the distinct jobs the submitted chunks hold. Active jobs fill
+// the window. Waiting jobs are parked on a person: they release their place in
+// the window, so one sign-in or review does not stop a campaign, and they are
+// not finished.
 type Progress struct {
-	Jobs   int
-	Active int
+	Jobs    int
+	Active  int
+	Waiting int
 }
 
 // CountJobs reads the current state of every job the campaign submitted. It
 // fails rather than guess when a job cannot be read.
 func CountJobs(ctx context.Context, caller batch.Caller, dataDir string, manifest *Manifest) (Progress, error) {
-	var progress Progress
+	var ids []string
 	seen := map[string]bool{}
 	for _, chunk := range manifest.Chunks {
 		if chunk.State == ChunkPending {
@@ -96,16 +76,27 @@ func CountJobs(ctx context.Context, caller batch.Caller, dataDir string, manifes
 			return Progress{}, err
 		}
 		for _, item := range stored.Works {
-			if item.JobID == "" || seen[item.JobID] {
-				continue
+			if item.JobID != "" && !seen[item.JobID] {
+				seen[item.JobID] = true
+				ids = append(ids, item.JobID)
 			}
-			seen[item.JobID] = true
-			state, err := jobState(ctx, caller, item.JobID)
-			if err != nil {
-				return Progress{}, err
-			}
-			progress.Jobs++
-			if !job.Terminal(state) {
+		}
+	}
+	progress := Progress{Jobs: len(ids)}
+	for page := range slices.Chunk(ids, job.StatesLimit) {
+		var reply struct {
+			States map[string]string `json:"states"`
+		}
+		if err := caller.Call(ctx, "jobs.states_v1", map[string]any{"job_ids": page}, &reply); err != nil {
+			return Progress{}, err
+		}
+		for _, id := range page {
+			switch state, ok := reply.States[id]; {
+			case !ok:
+				return Progress{}, errors.New("campaign job is missing; refusing to advance")
+			case state == job.StateAwaitingHuman || state == job.StateNeedsReview:
+				progress.Waiting++
+			case !job.Terminal(state):
 				progress.Active++
 			}
 		}
@@ -144,7 +135,7 @@ func SubmitNext(ctx context.Context, caller batch.Caller, cfg config.Config, man
 	if err != nil {
 		return nil, err
 	}
-	index := manifest.nextChunk()
+	index := manifest.NextChunk()
 	if index < 0 {
 		return nil, nil
 	}
@@ -165,13 +156,16 @@ func SubmitNext(ctx context.Context, caller batch.Caller, cfg config.Config, man
 		manifest.AutoAdvance.ClearFailure()
 	}
 	if err := Write(cfg.DataDir, manifest); err != nil {
+		// What is stored is what a later write must keep: a retry state saved
+		// over an acknowledgement that never landed would hide the retry.
+		chunk.State = ChunkInflight
 		step.PersistErr = fmt.Errorf("campaign %s chunk %d: jobs may already be accepted, but the manifest could not be saved and the chunk stays persisted as inflight; run `papio campaign report %s` to reconcile before retrying: %w", manifest.ID, index, manifest.ID, err)
 	}
 	return step, nil
 }
 
-// nextChunk is the first chunk not yet acknowledged, or -1.
-func (m *Manifest) nextChunk() int {
+// NextChunk is the first chunk not yet acknowledged, or -1.
+func (m *Manifest) NextChunk() int {
 	for i := range m.Chunks {
 		if m.Chunks[i].State != ChunkAcknowledged {
 			return i

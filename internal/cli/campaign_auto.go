@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -33,27 +34,57 @@ func campaignCommandPath(opt *options, id string) (string, error) {
 	return path, nil
 }
 
-// campaignDaemonStatus asks the daemon, which is the one that would submit. An
+// campaignDaemonCall asks the daemon, which is the one that would submit. An
 // older daemon never advances a campaign, so there is no fallback.
-func campaignDaemonStatus(cmd *cobra.Command, opt *options, method, id string) error {
-	if _, err := campaignCommandPath(opt, id); err != nil {
-		return err
-	}
+func campaignDaemonCall(ctx context.Context, opt *options, method, id string) (*campaign.Status, error) {
 	var status campaign.Status
-	if err := opt.call(cmd.Context(), method, api.CampaignParams{CampaignID: id}, &status); err != nil {
-		var remote *ipc.RemoteError
-		if errors.As(err, &remote) && remote.Code == "unknown_method" {
-			return errors.New("the running daemon cannot advance campaigns; run 'papio daemon stop', then repeat this command")
-		}
-		return err
+	if err := opt.call(ctx, method, api.CampaignParams{CampaignID: id}, &status); err != nil {
+		return nil, outdatedDaemon(err)
 	}
+	return &status, nil
+}
+
+// outdatedDaemon says what to do when the running daemon predates a method.
+func outdatedDaemon(err error) error {
+	var remote *ipc.RemoteError
+	if errors.As(err, &remote) && remote.Code == "unknown_method" {
+		return errors.New("the running daemon cannot advance campaigns; run 'papio daemon stop', then repeat this command")
+	}
+	return err
+}
+
+// startCampaign records the approval that lets the daemon submit campaign id. A
+// command reading another library's configuration must not approve it, even
+// when its daemon's socket is shared.
+func startCampaign(ctx context.Context, opt *options, id string) (*campaign.Status, error) {
+	path, err := campaignCommandPath(opt, id)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := opt.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := campaign.Load(path, id)
+	if err != nil {
+		return nil, err
+	}
+	if manifest.NextChunk() >= 0 {
+		if err := campaign.PolicyMatches(cfg, manifest); err != nil {
+			return nil, err
+		}
+	}
+	return campaignDaemonCall(ctx, opt, "campaigns.start_v1", id)
+}
+
+func printCampaignStatus(opt *options, status *campaign.Status) error {
 	mode := "manual"
 	if status.AutoAdvance {
 		mode = "started"
 	}
-	prose := fmt.Sprintf("Campaign %s (%s): %s. %d/%d chunks submitted; %d of %d jobs finished, %d active.\n%s.",
+	prose := fmt.Sprintf("Campaign %s (%s): %s. %d/%d chunks submitted; %d of %d jobs finished, %d active, %d waiting for you.\n%s.",
 		status.CampaignID, mode, status.State, status.Submission.ChunksAcknowledged, status.Submission.Chunks,
-		status.Acquisition.Finished, status.Acquisition.Jobs, status.Acquisition.Active, status.Detail)
+		status.Acquisition.Finished, status.Acquisition.Jobs, status.Acquisition.Active, status.Acquisition.Waiting, status.Detail)
 	if status.LastError != "" {
 		prose += fmt.Sprintf("\nLast error: %s (next attempt %s)", store.StripTerminalControls(status.LastError), status.NextAttemptAt)
 	}
@@ -66,7 +97,11 @@ func newCampaignStartCommand(opt *options) *cobra.Command {
 		Short: "Approve the campaign once: the daemon submits its remaining chunks as the 50-active-work window frees",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return campaignDaemonStatus(cmd, opt, "campaigns.start_v1", args[0])
+			status, err := startCampaign(cmd.Context(), opt, args[0])
+			if err != nil {
+				return err
+			}
+			return printCampaignStatus(opt, status)
 		},
 	}
 }
@@ -78,7 +113,14 @@ func newCampaignStatusCommand(opt *options) *cobra.Command {
 		Args:        cobra.ExactArgs(1),
 		Annotations: map[string]string{"mcp:read-only": "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return campaignDaemonStatus(cmd, opt, "campaigns.status_v1", args[0])
+			if _, err := campaignCommandPath(opt, args[0]); err != nil {
+				return err
+			}
+			status, err := campaignDaemonCall(cmd.Context(), opt, "campaigns.status_v1", args[0])
+			if err != nil {
+				return err
+			}
+			return printCampaignStatus(opt, status)
 		},
 	}
 }

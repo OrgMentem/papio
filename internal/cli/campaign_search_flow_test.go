@@ -64,6 +64,17 @@ func (d *flowDaemon) call(_ context.Context, method string, params, result any) 
 		reply = map[string]any{"job_id": fmt.Sprintf("job_%d", seq)}
 	case "jobs.get":
 		reply = map[string]any{"job": map[string]any{"id": "job_x", "state": "queued"}}
+	case "jobs.states_v1":
+		raw, _ := json.Marshal(params)
+		var req struct {
+			JobIDs []string `json:"job_ids"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		states := map[string]string{}
+		for _, id := range req.JobIDs {
+			states[id] = "queued"
+		}
+		reply = map[string]any{"states": states}
 	case "jobs.disposition":
 		reply = map[string]any{"job_id": "job_x", "state": "queued", "disposition": "active", "changed": false}
 	case "discovery.search":

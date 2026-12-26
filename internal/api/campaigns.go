@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"papio/internal/bootstrap"
 	"papio/internal/campaign"
 	"papio/internal/config"
 	"papio/internal/daemon"
 	"papio/internal/ipc"
+	"papio/internal/job"
 )
 
 // CampaignParams names one staged campaign.
@@ -20,15 +22,23 @@ type CampaignParams struct {
 }
 
 // campaignCaller sends a campaign's own calls through the same handlers a
-// manual run reaches over the socket.
-type campaignCaller func(context.Context, string, any, any) error
+// manual run reaches over the socket, under the same default principal.
+type campaignCaller struct{ router ipc.Router }
 
 func (c campaignCaller) Call(ctx context.Context, method string, params, result any) error {
-	return c(ctx, method, params, result)
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	response, rpcErr := c.router.Handle(ctx, ipc.Request{Method: method, Params: raw})
+	if rpcErr != nil {
+		return rpcErr
+	}
+	return json.Unmarshal(response, result)
 }
 
 func newCampaignService(system *bootstrap.System) *campaign.Service {
-	service := &campaign.Service{Caller: campaignCaller(InProcessCaller(system)), Config: system.Config}
+	service := &campaign.Service{Caller: campaignCaller{Router(system)}, Config: system.Config}
 	if path := system.Config.Path; path != "" {
 		service.LoadConfig = func() (config.Config, error) { return config.Load(path) }
 	}
@@ -37,7 +47,7 @@ func newCampaignService(system *bootstrap.System) *campaign.Service {
 
 // AttachCampaignAdvancer makes the system's scheduler submit the remaining
 // chunks of started campaigns. The daemon command calls it before the
-// scheduler runs; an embedded system (the MCP server, init) runs no scheduler
+// scheduler runs; a system embedded in another command (init) runs no scheduler
 // and so never advances one. It lives here, not in bootstrap, because a chunk
 // is submitted through this package's handlers.
 func AttachCampaignAdvancer(system *bootstrap.System) {
@@ -46,6 +56,27 @@ func AttachCampaignAdvancer(system *bootstrap.System) {
 		runners = daemon.MaintenanceRunners{system.Scheduler.Config.Maintenance}
 	}
 	system.Scheduler.Config.Maintenance = append(runners, newCampaignService(system))
+}
+
+// jobStates reads the states of one bounded page of jobs, for a campaign whose
+// works are too many to fetch one by one.
+func jobStates(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	var params struct {
+		JobIDs []string `json:"job_ids"`
+	}
+	if err := ipc.DecodeParams(raw, &params); err != nil {
+		return badParams(err)
+	}
+	if len(params.JobIDs) > job.StatesLimit {
+		return badParams(fmt.Errorf("job_ids holds at most %d ids", job.StatesLimit))
+	}
+	states, err := system.Jobs.States(ctx, params.JobIDs)
+	if err != nil {
+		return failure(err)
+	}
+	return marshal(struct {
+		States map[string]string `json:"states"`
+	}{states})
 }
 
 func campaignCall(ctx context.Context, raw json.RawMessage, system *bootstrap.System, call func(*campaign.Service, context.Context, string) (*campaign.Status, error)) ([]byte, *ipc.RPCError) {

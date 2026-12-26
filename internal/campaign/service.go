@@ -49,11 +49,13 @@ type Submission struct {
 	Complete           bool `json:"complete"`
 }
 
-// Acquisition is what became of the submitted jobs. Complete means that every
-// chunk was submitted and every job finished, not that every paper was found.
+// Acquisition is what became of the submitted jobs. Waiting jobs are parked on
+// a person. Complete means that every chunk was submitted and every job
+// finished, not that every paper was found.
 type Acquisition struct {
 	Jobs     int  `json:"jobs"`
 	Active   int  `json:"active"`
+	Waiting  int  `json:"waiting"`
 	Finished int  `json:"finished"`
 	Complete bool `json:"complete"`
 }
@@ -98,8 +100,8 @@ func (s *Service) now() time.Time {
 	return time.Now()
 }
 
-// checkPolicy returns ErrPolicyChanged, or the reason the configuration could
-// not be read.
+// checkPolicy returns ErrPolicyChanged, ErrModeNarrowed, or the reason the
+// configuration could not be read.
 func (s *Service) checkPolicy(manifest *Manifest) error {
 	if err := PolicyMatches(s.Config, manifest); err != nil {
 		return err
@@ -111,7 +113,15 @@ func (s *Service) checkPolicy(manifest *Manifest) error {
 	if err != nil {
 		return fmt.Errorf("reading the current configuration: %w", err)
 	}
-	return PolicyMatches(current, manifest)
+	if err := PolicyMatches(current, manifest); err != nil {
+		return err
+	}
+	// The daemon submits under the mode it started with. A mode the user has
+	// since narrowed on disk must not be outrun.
+	if mode := s.Config.AccessMode; mode != "" && current.NarrowAccessMode(current.AccessMode, mode) != mode {
+		return ErrModeNarrowed
+	}
+	return nil
 }
 
 // RunDue submits at most one chunk of each started campaign that has room.
@@ -181,7 +191,7 @@ func (s *Service) advance(ctx context.Context, id string) (bool, error) {
 	if err != nil || !manifest.due() {
 		return false, err
 	}
-	if err := s.checkPolicy(manifest); errors.Is(err, ErrPolicyChanged) {
+	if err := s.checkPolicy(manifest); errors.Is(err, ErrPolicyChanged) || errors.Is(err, ErrModeNarrowed) {
 		return true, nil
 	} else if err != nil {
 		return true, err
@@ -218,7 +228,7 @@ func (s *Service) advance(ctx context.Context, id string) (bool, error) {
 
 // due reports whether the daemon has authority and work left to submit.
 func (m *Manifest) due() bool {
-	return m.AutoAdvance != nil && !m.Paused && m.nextChunk() >= 0
+	return m.AutoAdvance != nil && !m.Paused && m.NextChunk() >= 0
 }
 
 func retryDelay(failures int) time.Duration {
@@ -252,19 +262,28 @@ func (s *Service) Start(ctx context.Context, id string) (*Status, error) {
 	if err != nil {
 		return nil, err
 	}
-	if manifest.nextChunk() >= 0 {
-		if err := s.checkPolicy(manifest); err != nil {
-			return nil, err
-		}
-		if manifest.AutoAdvance == nil {
-			manifest.AutoAdvance = &AutoAdvance{StartedAt: store.FormatTime(s.now())}
-		}
-		manifest.AutoAdvance.ClearFailure()
-		if err := Write(s.Config.DataDir, manifest); err != nil {
-			return nil, err
-		}
+	if manifest.NextChunk() < 0 {
+		return s.status(ctx, manifest)
 	}
-	return s.status(ctx, manifest)
+	// A narrowed mode only holds submission: the approval is recorded, and the
+	// restarted daemon acts on it without being asked again.
+	if err := s.checkPolicy(manifest); err != nil && !errors.Is(err, ErrModeNarrowed) {
+		return nil, err
+	}
+	if manifest.AutoAdvance == nil {
+		manifest.AutoAdvance = &AutoAdvance{StartedAt: store.FormatTime(s.now())}
+	}
+	manifest.AutoAdvance.ClearFailure()
+	// Build the reply first: a start that reports an error must not leave an
+	// approval behind for the daemon to act on.
+	status, err := s.status(ctx, manifest)
+	if err != nil {
+		return nil, err
+	}
+	if err := Write(s.Config.DataDir, manifest); err != nil {
+		return nil, err
+	}
+	return status, nil
 }
 
 // Status describes one campaign without changing it.
@@ -298,13 +317,14 @@ func (s *Service) status(ctx context.Context, manifest *Manifest) (*Status, erro
 	if err != nil {
 		return nil, err
 	}
-	next := manifest.nextChunk()
+	next := manifest.NextChunk()
 	status := &Status{
 		CampaignID: manifest.ID, Paused: manifest.Paused, ActiveWindow: Window,
 		Submission: Submission{Works: len(manifest.Works), Chunks: len(manifest.Chunks), Complete: next < 0},
 		Acquisition: Acquisition{
-			Jobs: progress.Jobs, Active: progress.Active, Finished: progress.Jobs - progress.Active,
-			Complete: next < 0 && progress.Active == 0,
+			Jobs: progress.Jobs, Active: progress.Active, Waiting: progress.Waiting,
+			Finished: progress.Jobs - progress.Active - progress.Waiting,
+			Complete: next < 0 && progress.Active == 0 && progress.Waiting == 0,
 		},
 	}
 	for _, chunk := range manifest.Chunks {
@@ -331,13 +351,15 @@ func (s *Service) status(ctx context.Context, manifest *Manifest) (*Status, erro
 	case errors.Is(policyErr, ErrPolicyChanged):
 		status.State = StatePolicyChanged
 		status.Detail = "the library configuration differs from the one the campaign was staged with, on disk or in the running daemon; restore it (and restart the daemon if it started with another one) to continue"
+	case errors.Is(policyErr, ErrModeNarrowed):
+		status.State, status.Detail = StatePolicyChanged, policyErr.Error()
 	case policyErr != nil:
 		return nil, policyErr
 	case status.LastError != "":
 		status.State, status.Detail = StateRetrying, "the last submission did not finish; the daemon tries again at next_attempt_at"
 	case chunk.State == ChunkPending && progress.Active+status.Submission.NextChunkWorks > Window:
 		status.State = StateWaiting
-		status.Detail = fmt.Sprintf("the next chunk of %d needs %d of the %d unfinished works to finish; works waiting for you count as unfinished", status.Submission.NextChunkWorks, progress.Active+status.Submission.NextChunkWorks-Window, progress.Active)
+		status.Detail = fmt.Sprintf("the next chunk of %d needs %d of the %d unfinished works to finish; works waiting for you do not count", status.Submission.NextChunkWorks, progress.Active+status.Submission.NextChunkWorks-Window, progress.Active)
 	case auto != nil:
 		status.State, status.Detail = StateReady, "the daemon submits the next chunk within about a minute"
 	default:

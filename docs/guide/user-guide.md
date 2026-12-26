@@ -183,17 +183,21 @@ papio campaign report <campaign-id> --json
 `screening.json` is a CSL-JSON array. Campaign import also accepts RIS,
 BibTeX, and MEDLINE/NBIB citation exports; it does not accept native JSONL.
 
-Import accepts 1–200 source records and stores the selected set and ownership
-configuration before submission. Each `run` submits at most one chunk of 50
+To stage and start in one step, use `papio campaign import screening.json --auto`.
+
+Import accepts 1–5,000 source records in a file of up to 8 MiB and stores the
+selected set and ownership configuration before submission. Each `run` submits at most one chunk of 50
 canonical works. A 50-active-work window prevents advancing while prior
 nonterminal work fills the window. Pause prevents new staged submission;
 it does not cancel existing jobs. Resume enables submission; a campaign you
 have not started does not submit until the next `run`.
 
 `start` approves the whole campaign once. The daemon then submits the next
-chunk, within about a minute, whenever the unfinished works leave room for all
-of it in the 50-active-work window. A paper that waits for you, for example at
-a CAPTCHA or a review, is unfinished and keeps its place in the window. The
+chunk, within about a minute, whenever the active works leave room for all of
+it in the 50-active-work window. A paper that waits for you, for example at a
+CAPTCHA or a review (`awaiting_human` or `needs_review`), releases its place in
+the window, for `run` too. It stays unfinished: `status` counts it as waiting,
+and nothing cancels it. A paper that waits to retry keeps its place. The
 approval, a pause and the receipts survive a daemon restart, and `start` and
 `run` cannot submit the same work twice. A pause stays in force until you
 resume, and one requested during a submission takes effect after that chunk.
@@ -204,9 +208,9 @@ resume, and one requested during a submission takes effect after that chunk.
 | State | Meaning |
 | --- | --- |
 | `ready` | The next chunk can be submitted: by the daemon if the campaign is started, otherwise by `run`. |
-| `waiting_for_capacity` | Unfinished works leave no room for the next chunk. |
+| `waiting_for_capacity` | Active works leave no room for the next chunk. |
 | `paused` | Nothing is submitted until you resume. |
-| `policy_changed` | The Zotero or library source configuration is not the one you staged the campaign with. Restore it to continue. |
+| `policy_changed` | The Zotero or library source configuration is not the one you staged the campaign with: restore it to continue. Or you narrowed `access_mode` and the daemon has not loaded it: run `papio daemon stop`, and the campaign continues under the new mode. |
 | `retrying` | The last submission did not finish. The daemon tries again after a delay that grows from one minute to one hour; `start` or `resume` tries again at once. |
 | `all_submitted` | Every chunk is submitted. The jobs may still be running. |
 
