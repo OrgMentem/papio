@@ -252,7 +252,8 @@ for the full pre-split extension history.
 - **The *papio* tab group folds again after a sign-in.** It stayed expanded
   when the signed-in tab closed within five seconds.
 - **Closing several papers at once shows one notice.** Two tabs closed
-  together left two notice windows open, and *papio* could close only one.
+  together left two notice windows open, and *papio* could close only one. A
+  page that never finishes loading holds up a notice for five seconds at most.
 - **A tab you drag out of the *papio* group stays open.** In tab-group mode,
   after the browser had restarted the extension's background worker, *papio*
   took your whole window for its own and closed such a tab with its paper.

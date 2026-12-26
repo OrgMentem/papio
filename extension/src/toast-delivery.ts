@@ -31,6 +31,8 @@ import {
 const FILED_TOAST_SETTLE_MS = 1_500;
 /** How many filed jobs a worker remembers for the reopen toast. */
 const FILED_JOB_MEMORY = 64;
+/** How long one in-page raise may take before the window route takes over. */
+const TOAST_INJECT_TIMEOUT_MS = 5_000;
 /** Prefix of a reopen toast's batch id. It lets Reopen fall back to the
  * history page after the worker slept and forgot the batch itself. */
 const FILED_TOAST_PREFIX = "filed:";
@@ -336,7 +338,9 @@ export class ToastDelivery {
     const copy = toastCopy(payload);
     const token = this.deps.randomUUID();
     try {
-      const [injected] = await this.deps.scripting.executeScript({
+      // A page that never finishes loading never answers, and every later
+      // toast waits behind this one.
+      const injection = this.deps.scripting.executeScript({
         target: { tabId: tabID },
         func: renderPageToast,
         args: [
@@ -356,6 +360,10 @@ export class ToastDelivery {
           } satisfies ToastInjection,
         ],
       });
+      const deadline = new Promise<[]>((resolve) =>
+        this.deps.setTimeout(() => resolve([]), TOAST_INJECT_TIMEOUT_MS),
+      );
+      const [injected] = await Promise.race([injection, deadline]);
       if (injected?.result !== true) return false;
     } catch {
       // Withdrawn grant, a page type that refuses scripting, or a tab that

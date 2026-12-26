@@ -32757,3 +32757,18 @@ test("a recorded tab the operator moved to their own papio group in another wind
   await answerCloseRequests(h, from, 1, "unclaimed");
   expect(h.tabs.removed).not.toContain(tab);
 });
+
+test("a page that never answers the toast injection does not block the toast", async () => {
+  const { h } = await inPageHarness();
+  await readerTab(h);
+  (h.bridge as unknown as { deps: { scripting: { executeScript(): Promise<never> } } })
+    .deps.scripting.executeScript = () => new Promise<never>(() => undefined);
+  const internals = h.bridge as unknown as {
+    toasts: { raiseToast(payload: { kind: string; job_id: string }): Promise<boolean> };
+  };
+  const before = h.timers.length;
+  const raised = internals.toasts.raiseToast({ kind: "route_lost", job_id: "job-stuck" });
+  for (let i = 0; i < 100 && h.timers.length === before; i += 1) await Promise.resolve();
+  for (const timer of h.timers.slice(before)) await timer.fn();
+  expect(await raised).toBe(true);
+});
