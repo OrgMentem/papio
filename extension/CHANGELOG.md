@@ -17,6 +17,10 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Open papers through your library’s EZproxy.** *papio* waits when the
+  proxy asks you to sign in. It tries the next route if the proxy refuses
+  the destination. On supported publisher pages, *papio* follows the PDF
+  link through the proxy.
 - **Acquire a paper with a right-click.** Right-click a link to a DOI, a
   publisher article, arXiv, PubMed or PubMed Central, or a selected DOI, `arXiv:`
   ID, `PMID:` number or `PMC` ID, and choose **Acquire with papio**. A supplement link, a bare number or

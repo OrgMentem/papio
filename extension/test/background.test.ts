@@ -5770,6 +5770,37 @@ const CLAIM_SURFACE_FEATURES = [
   "surface_close_v1",
 ];
 
+test("EZproxy: an issued route binds only the proxy origin and a rewritten landing ends the claim's sign-in", async () => {
+  const ids = {
+    jobID: "job_proxy_candidate", candidateID: "cand_proxy",
+    claimID: "claim_proxy", bindingID: "bind_proxy",
+  };
+  const host = "login.proxy.example.edu";
+  const resolver = "https://resolver.example.edu";
+  const route = `https://${host}/login?auth=campus&URL=https://doi.org/10.1234/example`;
+  const hosts = [host, "resolver.example.edu"];
+  const h = makeHarness();
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  await h.port.inbound(helloAck({
+    features: CLAIM_SURFACE_FEATURES, resolver_origins: [resolver], browser_holder_generation: 1,
+  }));
+  const tabID = await navigatedClaimSurface(h, ids, route, hosts);
+  expect(h.tabs.snapshot(tabID)?.url).toBe(route);
+  await h.port.inbound(claimSurfaceOffer(ids, hosts, "2030-01-02T00:00:00Z"));
+  const stored = migrateManagedState(h.backend.store).activeJobs.find(job => job.job_id === ids.jobID);
+  expect(stored?.ezproxy_origin).toBe(`https://${host}`);
+  expect(JSON.stringify(stored)).not.toContain("auth=campus");
+
+  const acked = new Set<string>();
+  await h.tabs.completeNavigation(tabID, "https://idp.example.edu/sso");
+  expect(await ackClaimObservations(h, acked)).toContain("wall_observed");
+  await h.tabs.completeNavigation(tabID, `https://www-publisher-org.${host}/article/10.1234/example`);
+  expect(await ackClaimObservations(h, acked)).toContain("auth_returned");
+  expect(h.backend.store.authEvidenceByOrigin?.[resolver]).toBeDefined();
+  expect(h.backend.store.authEvidenceByOrigin?.[`https://${host}`]).toBeUndefined();
+});
+
 /** An institutional sign-in surface standing on the institution's sign-in
  * page: the route navigated, the wall was seen and reported. A
  * `resolver.example.edu` landing after it counts as the institution session. */

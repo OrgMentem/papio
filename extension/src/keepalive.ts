@@ -300,6 +300,47 @@ export function isOpenAthensRedirectorURL(rawURL: string): boolean {
   }
 }
 
+/** An EZproxy starting-point address: `https://<proxy>/login?url=<destination>`
+ * or `?qurl=`. The daemon opens its DOI handoffs there for an institution with
+ * an `ezproxy_prefix`. One address has three meanings. With a proxy session it
+ * redirects at once; without one the page asks for credentials, or EZproxy
+ * refuses a destination it does not proxy. Only the page tells the last two
+ * apart, so this is never a sign-in wall by its address (a refusal would hold
+ * the lane as a sign-in wait), and never evidence of a session. The proxy host
+ * is the institution's own, so the shape decides, not the name. */
+export function isEZproxyLoginURL(rawURL: string): boolean {
+  try {
+    const url = new URL(rawURL);
+    return url.protocol === "https:" && url.username === "" && url.password === "" &&
+      url.pathname === "/login" &&
+      /^\?(?:auth=[a-z0-9._~-]+&)?(?:url=https?:\/\/|qurl=https?%3a%2f%2f)[^/?#&]+/i.test(url.search);
+  } catch {
+    return false;
+  }
+}
+
+/** Only a daemon-issued DOI route establishes a proxy namespace. */
+export function ezproxyOrigin(route: string, hosts: string[]): string | undefined {
+  if (!isEZproxyLoginURL(route)) return undefined;
+  const url = new URL(route);
+  if (!hosts.includes(url.hostname)) return undefined;
+  for (const [key, target] of url.searchParams) {
+    if (/^q?url$/i.test(key)) return /^https:\/\/doi\.org\/10\.\d+\//i.test(target) ? url.origin : undefined;
+  }
+  return undefined;
+}
+
+/** Return the publisher part only under this offer's exact proxy suffix. */
+export function proxyPublisher(url: URL, origin: string | undefined): string | undefined {
+  if (!origin || url.protocol !== "https:" || url.username || url.password) return undefined;
+  const proxy = new URL(origin);
+  const suffix = `.${proxy.hostname}`;
+  if (!url.hostname.endsWith(suffix) || (url.port !== "" && url.port !== proxy.port)) return undefined;
+  const prefix = url.hostname.slice(0, -suffix.length);
+  const publisher = prefix.includes(".") ? prefix : prefix.replaceAll("-", ".");
+  return /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(publisher) ? publisher : undefined;
+}
+
 /** A page of an identity provider, by its URL alone: a Duo tenant prompt, a
  * dedicated identity-provider host (an exact `idp`/`sso`/`login`/... label, or
  * a hosted single-sign-on domain such as OpenAthens), or an identity-provider
@@ -308,10 +349,10 @@ export function isOpenAthensRedirectorURL(rawURL: string): boolean {
  * organisation was not recognised held the lane for 30 minutes as a sign-in
  * wait); that page is a sign-in only if it shows a credential field, which
  * the caller asks the page (isSignInPathURL). */
-export function isAuthenticationURL(rawURL: string): boolean {
+export function isAuthenticationURL(rawURL: string, proxyOrigin?: string): boolean {
   try {
     const url = new URL(rawURL);
-    const host = url.hostname.toLowerCase();
+    const host = proxyPublisher(url, proxyOrigin) ?? url.hostname.toLowerCase();
     // Duo's tenant-hosted push prompt has no login/auth path segment. It
     // remains a sign-in step, never a provider landing or capture target.
     if (/^api-[a-z0-9]+\.duosecurity\.com$/.test(host)) return true;
@@ -319,6 +360,8 @@ export function isAuthenticationURL(rawURL: string): boolean {
     // a domain such as "associates.example" would otherwise match a login word.
     if (isOpenAthensRedirectorURL(rawURL)) return false;
     if (isEbookCentralSignInRefusalURL(rawURL)) return false;
+    // A rejected password posts back to the bare path, without the target.
+    if (url.origin === proxyOrigin && url.pathname === "/login") return false;
     if (host.split(".").some((segment) => AUTH_HOST_SEGMENTS[segment] === true)) return true;
     if (IDENTITY_PROVIDER_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`))) return true;
     return IDENTITY_PROVIDER_PATH.test(url.pathname);
@@ -331,10 +374,10 @@ export function isAuthenticationURL(rawURL: string): boolean {
  * on a host that is not an identity provider. It starts a sign-in wait only
  * when the page shows a visible credential field; otherwise it is a provider
  * page (a refusal, an organisation chooser) that the article agent reads. */
-export function isSignInPathURL(rawURL: string): boolean {
+export function isSignInPathURL(rawURL: string, proxyOrigin?: string): boolean {
   try {
     const url = new URL(rawURL);
-    return !isAuthenticationURL(rawURL) && !isOpenAthensRedirectorURL(rawURL) &&
+    return !isAuthenticationURL(rawURL, proxyOrigin) && !isOpenAthensRedirectorURL(rawURL) &&
       !isEbookCentralSignInRefusalURL(rawURL) && LOGIN_ROUTE.test(url.pathname);
   } catch {
     return false;
@@ -347,8 +390,8 @@ export function isSignInPathURL(rawURL: string): boolean {
  * end, and the redirector must never count as session evidence, a capture
  * target or a page the agent may read. Every check that takes "not an
  * authentication page" as proof of arrival uses this instead. */
-export function isNonLandingURL(rawURL: string): boolean {
-  return isAuthenticationURL(rawURL) || isOpenAthensRedirectorURL(rawURL);
+export function isNonLandingURL(rawURL: string, proxyOrigin?: string): boolean {
+  return isAuthenticationURL(rawURL, proxyOrigin) || isOpenAthensRedirectorURL(rawURL);
 }
 
 const EBOOK_CENTRAL_HOST = "ebookcentral.proquest.com";
@@ -1496,7 +1539,7 @@ export class KeepaliveManager {
    * only — it never contributes to configured-origin membership once
    * hello_ack has landed; see originCandidates(). */
   learnResolver(openURL: string): void {
-    if (isNonLandingURL(openURL)) return;
+    if (isNonLandingURL(openURL) || isEZproxyLoginURL(openURL)) return;
     try {
       const resolver = new URL(openURL);
       if (resolver.protocol !== "https:") return;
@@ -2365,7 +2408,7 @@ export class KeepaliveManager {
 
   private resolverFromLatestOffer(): URL | undefined {
     const openurl = this.options.latestOpenURL();
-    if (openurl === undefined || isNonLandingURL(openurl)) return undefined;
+    if (openurl === undefined || isNonLandingURL(openurl) || isEZproxyLoginURL(openurl)) return undefined;
     try {
       const url = new URL(openurl);
       if (url.protocol !== "https:") return undefined;

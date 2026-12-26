@@ -195,9 +195,16 @@ export async function harness(options: HarnessOptions = {}) {
         plans++;
         if (options.plan) return [{ result: options.plan() }];
         const [, spec, expected, policy] = injection.args as Parameters<typeof planExecution>;
-        return [{ result: planExecution(win.document as unknown as Document, spec, expected, policy) }];
+        return [{ result: planExecution(pages.get(tab)!.document as unknown as Document, spec, expected, policy) }];
       }
-      if (injection.func === executePlannedPageEffect) { effects++; return [{ result: options.effect }]; }
+      if (injection.func === executePlannedPageEffect) {
+        effects++;
+        if (options.effect !== executePlannedPageEffect) return [{ result: options.effect }];
+        const current = pages.get(tab)!;
+        setGlobal("document", current.document);
+        setGlobal("location", current.location);
+        return [{ result: await executePlannedPageEffect(...injection.args as Parameters<typeof executePlannedPageEffect>) }];
+      }
       if (injection.func === agentPageReadiness) return [];
       return [];
     } },

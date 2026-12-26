@@ -108,9 +108,11 @@ var publisherFirstTable = []struct {
 
 // openAthensFirstTable names the packaged adapters for DOI prefixes that
 // qualify for a publisher-first offer when the institution has an OpenAthens
-// domain. Since 2026-12-10, delegated jobs with that domain get the offer for
-// every valid DOI: generic extraction and the decision model can drive pages
-// without a packaged adapter. Assisted jobs keep the two prefix lists.
+// domain or an EZproxy prefix. The measurements below are the redirector's; no
+// EZproxy has been measured. Since 2026-12-10, delegated jobs with that route
+// get the offer for every valid DOI: generic extraction and the decision model
+// can drive pages without a packaged adapter. Assisted jobs keep the two
+// prefix lists.
 //
 // On 2026-10-14, the redirector started publisher single sign-on for the
 // listed prefixes, with 10.1111 sharing Wiley's host with 10.1002. Without
@@ -137,21 +139,22 @@ var openAthensFirstTable = []struct {
 const GenericPublisherFirstAdapter = "generic"
 
 // PublisherFirstAdapter reports the adapter ID for a DOI to offer before the
-// institutional resolver. openAthens says the institution has a valid domain.
-// Since 2026-12-10, with that domain and delegated access, every valid DOI
+// institutional resolver. institutionalLogin says the DOI link goes through the
+// institution's own sign-in: a valid OpenAthens domain or EZproxy prefix.
+// Since 2026-12-10, with that route and delegated access, every valid DOI
 // without a dot segment qualifies. Listed prefixes keep their packaged IDs;
 // the rest use generic extraction and the decision model. Without redirector
 // single sign-on setup (measured 2026-10-14 for 10.1007 and 10.1287), the
 // offer lands on the plain publisher page and falls back to the resolver
 // after one failed drive. Other jobs still use only the listed prefixes.
-func PublisherFirstAdapter(doi string, openAthens, delegated bool) (string, bool) {
-	genericEligible := openAthens && delegated
+func PublisherFirstAdapter(doi string, institutionalLogin, delegated bool) (string, bool) {
+	genericEligible := institutionalLogin && delegated
 	canonical, err := work.NormalizeDOI(doi)
 	if err != nil || work.HasDotSegment(canonical) {
 		return "", false
 	}
-	// Keep the legacy prefix rules outside delegated OpenAthens. The
-	// redirector builds an escaped URL path, not a direct route template.
+	// Keep the legacy prefix rules outside delegated sign-in routes. The
+	// redirector or proxy builds an escaped URL path, not a direct route template.
 	if !genericEligible && (!safeIdentifier(doi) || !safeIdentifier(canonical)) {
 		return "", false
 	}
@@ -161,7 +164,7 @@ func PublisherFirstAdapter(doi string, openAthens, delegated bool) (string, bool
 			return route.adapterID, true
 		}
 	}
-	if openAthens {
+	if institutionalLogin {
 		for _, route := range openAthensFirstTable {
 			if prefix == route.doiPrefix {
 				return route.adapterID, true

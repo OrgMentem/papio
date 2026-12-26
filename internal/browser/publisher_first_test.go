@@ -153,6 +153,7 @@ func TestPublisherRouteOfferKeepsItsJobsResolverHostLast(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		openAthens string
+		ezproxy    string
 		profile    string
 		publisher  bool
 		wantFirst  string
@@ -160,12 +161,14 @@ func TestPublisherRouteOfferKeepsItsJobsResolverHostLast(t *testing.T) {
 	}{
 		{name: "plain DOI route", publisher: true, wantFirst: "doi.org", wantLast: "openurl.example.edu"},
 		{name: "OpenAthens redirector route", openAthens: "example.edu", publisher: true, wantFirst: "go.openathens.net", wantLast: "openurl.example.edu"},
+		{name: "EZproxy route", ezproxy: "https://ezproxy.example.edu:2443/login?url=", publisher: true, wantFirst: "ezproxy.example.edu", wantLast: "openurl.example.edu"},
 		{name: "named resolver profile", profile: "other", publisher: true, wantFirst: "doi.org", wantLast: otherResolverHost},
 		{name: "resolver route", publisher: false, wantFirst: "openurl.example.edu", wantLast: "openurl.example.edu"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, jobs, _, _ := newBridgeWithHoldingsAndZotio(t, nil, nil, func(c *config.Config) {
 				c.Browser.OpenAthensDomain = tc.openAthens
+				c.Browser.EZproxyPrefix = tc.ezproxy
 				c.Browser.Resolvers = map[string]config.Institution{
 					"other": {OpenURLBase: "https://" + otherResolverHost + "/resolve"},
 				}

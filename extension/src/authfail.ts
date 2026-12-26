@@ -6,6 +6,12 @@
 
 export type AuthFailureOutcome = "stale_sso" | "auth_error";
 
+/** EZproxy's configuration refusal, not a password retry or a generic
+ * publisher error. Only called on the issued proxy's own login document. */
+export function ezproxyRefused(text: readonly string[]): boolean {
+  return /(?:administrator must first authorize the hostname|(?:host|database) (?:is )?not configured (?:for|in) ezproxy|not (?:authorized|permitted) to access (?:this|the requested) (?:database|resource))/i.test(text.join(" "));
+}
+
 const STALE_MARKERS = ["stale", "expired", "assertion"];
 const ERROR_MARKERS = ["error", "unauthorized", "denied"];
 

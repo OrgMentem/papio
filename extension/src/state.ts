@@ -194,6 +194,8 @@ export interface ActiveJob {
    * pattern. Persisted so an auth-pending job keeps its institution binding
    * across an MV3 worker restart that clears the offer URL map. */
   institution_origin?: string;
+  /** Bare origin from the daemon's EZproxy route. Never infer it from a tab. */
+  ezproxy_origin?: string | undefined;
   /** Access policy retained from the offer for local authority checks.
    * Only the exact `"delegated"` value authorizes autonomous effects.
    * Legacy jobs without this field remain parked until explicit operator
@@ -1282,6 +1284,10 @@ function migratedJob(value: ActiveJob): ActiveJob {
   delete migrated.native_download;
   const nativeDownload = migrateNativeDownloadRecovery(raw.native_download);
   if (nativeDownload !== undefined) migrated.native_download = nativeDownload;
+  const proxy = safeOrigin(raw.ezproxy_origin);
+  delete migrated.ezproxy_origin;
+  if (proxy?.startsWith("https://") && migrated.provider_hosts.includes(new URL(proxy).hostname))
+    migrated.ezproxy_origin = proxy;
   const institutionOrigin = safeOrigin(raw.institution_origin);
   delete (migrated as unknown as UnknownRecord).institution_origin;
   if (

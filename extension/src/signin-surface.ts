@@ -200,6 +200,7 @@ export interface SignInLifecycleDeps {
 export interface SignInLifecycleContext {
   /** The job still exists in the browser's managed state. */
   jobExists(jobID: string): boolean;
+  proxyOrigin?(jobID: string): string | undefined;
   /** Re-issue the route in this surface's own tab. Fire and forget: the
    * implementation awaits a correlated daemon reply, which can only arrive
    * through the inbound chain, so the lifecycle must never wait on it. */
@@ -328,10 +329,17 @@ export class SignInLifecycle {
         // e.g. an interstitial on the provider's own host.
         if (record.daemon_held === true) return true;
         const tab = await this.deps.tabs.get(tabID);
+        // The proxy's own login form, once it started a sign-in wait. The
+        // same address without a wait is a refusal and holds nothing.
+        const proxy = this.ctx.proxyOrigin?.(record.job_id);
+        if (record.yielded && proxy && tab.url) {
+          const url = new URL(tab.url);
+          if (url.origin === proxy && url.pathname === "/login") return true;
+        }
         if (
           typeof tab.url === "string" &&
           /^https?:\/\//u.test(tab.url) &&
-          !isNonLandingURL(tab.url)
+          !isNonLandingURL(tab.url, proxy)
         ) {
           delete records[record.job_id];
           return false;
@@ -529,7 +537,7 @@ export class SignInLifecycle {
       return false;
     }
     this.noteLastAccessed(record, tab, awayAt);
-    if (typeof tab.url !== "string" || !isAuthenticationURL(tab.url))
+    if (typeof tab.url !== "string" || !isAuthenticationURL(tab.url, this.ctx.proxyOrigin?.(record.job_id)))
       return false;
     if (record.last_navigation_at > awayAt) return false;
     return now - awayAt >= SIGNIN_STALE_AFTER_MS;
