@@ -84,6 +84,8 @@ import {
   type PageCaptureRequestResultPayload,
   type SurfacePresencePayload,
   type SystemPauseStatusResponsePayload,
+  SUPPLEMENT_FEATURE,
+  type SupplementGrantPayload,
   type WorkPulseResponsePayload,
   type SurfaceCloseRequestPayload,
   type SurfaceCloseResponsePayload,
@@ -191,6 +193,7 @@ import {
   type CapturedViewerPDF,
   type ViewerCaptureWebRequest,
 } from "./viewer-stream-capture";
+import { SupplementCapture } from "./supplements";
 import {
   adapters,
   adapterSupportsHost,
@@ -3421,6 +3424,7 @@ export class Bridge {
   private readonly viewerRules: ViewerRuleSync;
   /** Firefox's capture of a signed viewer response in an armed tab. */
   private readonly viewerCapture: ViewerStreamCapture;
+  private readonly supplements: SupplementCapture;
   /** Download id -> object URL of a captured PDF, revoked once the download
    * completes or is interrupted. */
   private readonly viewerCaptureURLs = new Map<number, string>();
@@ -3820,6 +3824,17 @@ export class Bridge {
       save: (capture) => void this.saveViewerCapture(capture),
       miss: (jobID, url, tabID, detail) =>
         void this.reportNativeViewerDownloadRequired(jobID, url, tabID, { detail }),
+    });
+    this.supplements = new SupplementCapture(deps, {
+      enabled: () =>
+        this.daemonNegotiated() &&
+        (this.store.daemonFeatures ?? []).includes(SUPPLEMENT_FEATURE) &&
+        !this.control.blocksPositiveEffects(),
+      adapterFor: (host) => {
+        const suspended = this.control.suspendedAdapters(this.deps.adapterSpecs);
+        return this.deps.adapterSpecs.find((spec) => adapterSupportsHost(host, spec) && !suspended.includes(spec));
+      },
+      send: (type, payload, jobID) => this.send(type, payload, jobID),
     });
     this.toasts = new ToastDelivery(deps, {
       store: () => this.store,
@@ -14507,6 +14522,8 @@ export class Bridge {
   ): { filename: string; conflictAction: "uniquify" } | undefined {
     const picked = this.pickedPDFs.filenameFor(item);
     if (picked !== undefined) return { filename: picked, conflictAction: "uniquify" };
+    const supplement = this.supplements.filenameFor(item);
+    if (supplement !== undefined) return { filename: supplement, conflictAction: "uniquify" };
     // An EXACT job binding means this extension started this download for that
     // job, so nothing may hijack it. `correlate()` is different in kind: an
     // inference from the tab, DOI or host.
@@ -15084,6 +15101,7 @@ export class Bridge {
             // needs filename steering (spec section 1). Firefox keeps v1.
             ...(this.isFirefox() ? [] : [AGENT_ACTIONS_V2_FEATURE]),
             SESSION_SIGN_OUT_FEATURE,
+            SUPPLEMENT_FEATURE,
           ],
         },
         undefined,
@@ -18391,6 +18409,11 @@ export class Bridge {
         }
         return;
       }
+      case "supplement_grant":
+        // Runs for as long as its downloads do, so never on the inbound chain.
+        if (msg.job_id !== undefined)
+          void this.supplements.onGrant(msg.job_id, msg.payload as unknown as SupplementGrantPayload);
+        return;
       case "ack":
         await this.closeAfterAdoption(msg.job_id);
         return;
@@ -19371,6 +19394,7 @@ export class Bridge {
       return;
     }
     this.toasts.noteFiledJob(jobID);
+    await this.supplements.mainAcknowledged(jobID);
     const materialization = this.materializationCorrelation(jobID);
     const settledTabID =
       materialization?.phase === "navigated" ? materialization.tab_id : undefined;
@@ -25831,6 +25855,8 @@ export class Bridge {
 
   private async onDownloadCreated(item: DownloadItemLike): Promise<void> {
     if (this.pickedPDFs.owns(item)) return;
+    // A supplement is not any job's paper, so no correlation below may see it.
+    if (this.supplements.filenameFor(item) !== undefined) return;
     if (this.isFirefox() && await this.onNativeDownloadCreated(item)) return;
     const agentJob = !this.isFirefox() ? this.correlate(item) : undefined;
     const agentTrack = agentJob && this.downloads.get(agentJob.job_id);
@@ -26069,6 +26095,7 @@ export class Bridge {
       this.pickedPDFs.noteChanged(delta);
       return;
     }
+    if (this.supplements.onChanged(delta)) return;
     await this.ready;
     // A saved PDF's blob and offscreen document live until its download ends.
     if (delta.state?.current === "complete" || delta.state?.current === "interrupted") {
@@ -26502,6 +26529,10 @@ export class Bridge {
       { download_id: delta.id, filename },
       owner.job_id,
     );
+    // Started before the report, whose answer closes the paper's tab. A Send
+    // PDF delivery is the researcher's own page, not one papio drove.
+    if (track.delivery !== true)
+      this.supplements.collect(owner.job_id, owner.tab_id, owner.expected?.doi);
     const producer = this.artifactProducer(track);
     this.send(
       "download_complete",

@@ -38,6 +38,11 @@ func TestActivityTextCoversWrittenEventKinds(t *testing.T) {
 		{"system.paused", map[string]any{"reason": "exam week"}, "Acquisition paused (exam week)"},
 		{"system.resumed", nil, "Acquisition resumed"},
 		{"acquisition.component_added", map[string]any{"role": "supplement"}, "Added supplement component"},
+		{"browser.supplement_grant", map[string]any{"found": 2}, "Fetching supplementary files"},
+		{"browser.supplement_result", map[string]any{"outcome": "filed"}, "Supplementary file added"},
+		{"browser.supplement_result", map[string]any{"outcome": "over_limit"}, "Supplementary file not added (over limit)"},
+		{"browser.supplements_settled", map[string]any{"filed": 2, "not_filed": 0}, "Supplements: 2 added"},
+		{"browser.supplements_settled", map[string]any{"filed": 2, "not_filed": 1}, "Supplements: 2 added, 1 not added"},
 		{"zotio.auto_import", map[string]any{"status": "applied"}, "Imported into Zotero"},
 		// A closed Zotero is a wait, not an attempt: "Zotero import attempted"
 		// read as a failure while nothing had been tried.

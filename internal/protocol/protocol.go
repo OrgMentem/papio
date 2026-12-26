@@ -983,9 +983,14 @@ const (
 	MsgAgentDecideResultV1             = "agent_decide_result_v1"
 	// agent_actions_v2 (spec agent-actions-v2 section 3): the observation
 	// carries page text and form fields, and the answer is an action.
-	MsgAgentDecideRequestV2          = "agent_decide_request_v2"
-	MsgAgentDecideResultV2           = "agent_decide_result_v2"
-	MsgAgentGateV2                   = "agent_gate_v2"
+	MsgAgentDecideRequestV2 = "agent_decide_request_v2"
+	MsgAgentDecideResultV2  = "agent_decide_result_v2"
+	MsgAgentGateV2          = "agent_gate_v2"
+	// Supplement capture (supplement.go): job-scoped, and none carries a
+	// provider URL. The extension keeps the addresses it read from the page.
+	MsgSupplementRequest             = "supplement_request"
+	MsgSupplementGrant               = "supplement_grant"
+	MsgSupplementComplete            = "supplement_complete"
 	MsgNativeDownloadRebindRequestV1 = "native_download_rebind_request_v1"
 	MsgNativeDownloadRebindResultV1  = "native_download_rebind_result_v1"
 	MsgNativeDownloadArmRequestV1    = "native_download_arm_request_v1"
@@ -1420,6 +1425,7 @@ var jobScoped = map[string]bool{
 	MsgProviderDriveEpochResultRequest: true, MsgProviderDriveEpochResult: true,
 	MsgAgentDecideRequestV1: true, MsgAgentDecideResultV1: true,
 	MsgAgentDecideRequestV2: true, MsgAgentDecideResultV2: true, MsgAgentGateV2: true,
+	MsgSupplementRequest: true, MsgSupplementGrant: true, MsgSupplementComplete: true,
 	MsgNativeDownloadRebindRequestV1: true, MsgNativeDownloadRebindResultV1: true,
 	MsgNativeDownloadArmRequestV1: true, MsgNativeDownloadArmResultV1: true,
 	MsgNativeDownloadImportRequestV1: true, MsgNativeDownloadImportResultV1: true,
@@ -1477,6 +1483,8 @@ var HostRelayedFeatures = []string{
 	TriageDecideBatchFeature,
 	SessionSignOutFeature,
 	WatchManageFeature,
+	AcquisitionPauseFeature,
+	SupplementFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
@@ -3318,6 +3326,8 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 			err = p.validate()
 		}
 		msg.Payload = p
+	case MsgSupplementRequest, MsgSupplementGrant, MsgSupplementComplete:
+		msg.Payload, err = decodeSupplementPayload(env.Type, env.Payload, payloadFields)
 	case MsgViewerCapture:
 		p := &ViewerCapturePayload{}
 		if err = browserRequireFields(payloadFields, "mechanism"); err == nil {

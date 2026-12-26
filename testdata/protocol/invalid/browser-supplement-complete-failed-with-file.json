@@ -1,0 +1,14 @@
+{
+  "protocol": "papio-browser/1",
+  "type": "supplement_complete",
+  "msg_id": "m_suppl_0001",
+  "job_id": "job_0002_tyler",
+  "seq": 6,
+  "payload": {
+    "status": "failed",
+    "download_id": 12,
+    "filename": "s.pdf",
+    "size_bytes": 1,
+    "final": true
+  }
+}

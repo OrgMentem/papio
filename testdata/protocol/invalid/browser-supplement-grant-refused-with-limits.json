@@ -1,0 +1,12 @@
+{
+  "protocol": "papio-browser/1",
+  "type": "supplement_grant",
+  "msg_id": "m_suppl_0001",
+  "job_id": "job_0002_tyler",
+  "seq": 6,
+  "payload": {
+    "outcome": "refused",
+    "max_count": 1,
+    "max_bytes": 1
+  }
+}

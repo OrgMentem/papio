@@ -24,6 +24,11 @@ deliberate selector-drift failure. States that cannot be reached safely or do
 not exist for that provider remain assisted rather than being fabricated as
 automatable.
 
+One more scenario, `supplements`, is owed by every adapter with a `supplement`
+rule. It is a synthetic page that copies the supplement markup of the captured
+`success` page and adds the links the rule must refuse: the paper itself, a
+figure, an archive and a file on another origin.
+
 ## File format
 
 A fixture is one HTML file: line 1 is a `papio-fixture` header comment, then a

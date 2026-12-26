@@ -159,6 +159,19 @@ export interface DownloadRule {
   metaName?: string;
 }
 
+/** Names the supplementary PDFs an article page links. Read only with the
+ * daemon's `[acquisition] supplements` on, after the paper itself is filed,
+ * and only on an adapter whose workEvidence reads a DOI attribute: the page
+ * must still show the requested work. Owes a `supplements.html` fixture. */
+export interface SupplementRule {
+  /** The supplement anchors, scoped as tightly as the page allows. */
+  selector: string;
+  /** Regex over the decoded pathname of a same-origin https link. It must
+   * exclude the paper's own PDF, figures and non-PDF files. When it has a
+   * group 1, that group is the article DOI and must equal the page's. */
+  pathPattern: string;
+}
+
 export interface AdapterSpec {
   id: string;
   version: string;
@@ -183,6 +196,8 @@ export interface AdapterSpec {
    * to 5 seconds; the worker caps provider overrides at 60 seconds. */
   unknownGraceMs?: number;
   download?: DownloadRule;
+  /** Opt-in capture of this provider's supplementary PDFs. */
+  supplement?: SupplementRule;
   /** Minimized work windows under-render some provider SPAs; keep this adapter's
    * handoff window visible without focusing it. */
   requiresVisible?: boolean;
@@ -856,6 +871,11 @@ export const adapters: AdapterSpec[] = [
       workTarget: { kind: "doi", attribute: "data-doi" },
       allowedDestinations: [{ origin: "https://pubs.acs.org", pathPrefix: "/" }],
     },
+    // The path names the file type, so `/pdf/` leaves out archives and media.
+    supplement: {
+      selector: ".dataSuppLink a[data-doctype='dataSupplementDoc'][href], a.supplementary-material-link[href]",
+      pathPattern: "^/[a-z0-9]+/article-supplement/[0-9]+/pdf/[^/]+/?$",
+    },
   },
   {
     // Verified live 2026-07-17 against an institutionally authenticated Wiley Online Library
@@ -1433,6 +1453,10 @@ export const adapters: AdapterSpec[] = [
       requireKind: "article",
       workTarget: { kind: "doi", attribute: "href", pattern: "^/doi/pdf/(10\\.[^?#]+)(?:[?#]|$)" },
       method: "href",
+    },
+    supplement: {
+      selector: "a[download][href*='/suppl_file/']",
+      pathPattern: "^/doi/suppl/(10\\..+)/suppl_file/[^/]+\\.pdf$",
     },
   },
   {

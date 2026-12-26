@@ -1140,6 +1140,7 @@ type Config struct {
 	Actions         Actions           `toml:"actions"`
 	Drive           Drive             `toml:"drive"`
 	Agent           *Agent            `toml:"agent,omitempty"`
+	Acquisition     Acquisition       `toml:"acquisition,omitempty"`
 	Sources         map[string]Source `toml:"sources"`
 
 	// Path this config was loaded from ("" for defaults).
@@ -1484,6 +1485,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := c.Agent.validate(); err != nil {
+		return err
+	}
+	if err := c.Acquisition.validate(); err != nil {
 		return err
 	}
 	switch c.AccessMode {

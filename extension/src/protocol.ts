@@ -40,6 +40,9 @@ export type BrowserMessageType =
   | "delivery_context"
   | "provider_outcome"
   | "viewer_capture"
+  | "supplement_request"
+  | "supplement_grant"
+  | "supplement_complete"
   | "provider_direct_get_request"
   | "provider_direct_get_result"
   | "provider_drive_epoch_start_request"
@@ -387,6 +390,37 @@ export interface ProviderOutcomePayload {
  * Firefox's stream capture or Chrome's session download rule. Sent before the
  * file can land in the job's adoption directory, and only to a daemon that
  * advertised native_viewer_download_v2. Carries no URL. */
+/** supplements_v1: capture of a paper's supplementary PDFs, on only while the
+ * daemon's `[acquisition] supplements` is. Shapes and rules mirror
+ * internal/protocol/supplement.go; none of the three carries a URL. */
+export const SUPPLEMENT_FEATURE = "supplements_v1";
+/** The most links one supplement_request may report. */
+export const MAX_SUPPLEMENT_LINKS = 50;
+/** Subdirectory of a job's download directory that supplements land in. */
+export const SUPPLEMENT_COMPONENTS_DIR = "components";
+
+export interface SupplementRequestPayload {
+  adapter_id: string;
+  adapter_version: string;
+  count: number;
+}
+
+/** The limits cover the whole job and are positive exactly when granted. */
+export interface SupplementGrantPayload {
+  outcome: "granted" | "main_pending" | "refused";
+  max_count: number;
+  max_bytes: number;
+}
+
+/** The file fields are present exactly when status is saved. */
+export interface SupplementCompletePayload {
+  status: "saved" | "failed";
+  download_id?: number;
+  filename?: string;
+  size_bytes?: number;
+  final: boolean;
+}
+
 export interface ViewerCapturePayload {
   mechanism: "stream_capture" | "download_rule";
   adapter_id?: string;
@@ -2005,6 +2039,9 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   delivery_context: true,
   provider_outcome: true,
   viewer_capture: true,
+  supplement_request: true,
+  supplement_grant: true,
+  supplement_complete: true,
   provider_direct_get_request: true,
   provider_direct_get_result: true,
   provider_drive_epoch_start_request: true,
@@ -2122,6 +2159,9 @@ const JOB_SCOPED: Record<string, true> = {
   delivery_context: true,
   provider_outcome: true,
   viewer_capture: true,
+  supplement_request: true,
+  supplement_grant: true,
+  supplement_complete: true,
   provider_direct_get_request: true,
   provider_direct_get_result: true,
   provider_drive_epoch_start_request: true,
@@ -5249,6 +5289,62 @@ function validatePayload(
             "provider_outcome.host must be a bounded lowercase registrable hostname",
           );
         }
+      }
+      break;
+    }
+    case "supplement_request": {
+      requireFields<SupplementRequestPayload>(p, "supplement_request", {
+        adapter_id: "required",
+        adapter_version: "required",
+        count: "required",
+      });
+      if (!WIRE_ID_RE.test(str(p, "adapter_id", "supplement_request", 64)))
+        fail("supplement_request.adapter_id must use the id charset");
+      if (str(p, "adapter_version", "supplement_request", 50) === "")
+        fail("supplement_request.adapter_version must not be empty");
+      if (int(p, "count", "supplement_request", 1) > MAX_SUPPLEMENT_LINKS)
+        fail(`supplement_request.count exceeds ${MAX_SUPPLEMENT_LINKS}`);
+      break;
+    }
+    case "supplement_grant": {
+      requireFields<SupplementGrantPayload>(p, "supplement_grant", {
+        outcome: "required",
+        max_count: "required",
+        max_bytes: "required",
+      });
+      const outcome = str(p, "outcome", "supplement_grant", 20);
+      if (outcome !== "granted" && outcome !== "main_pending" && outcome !== "refused")
+        fail(`supplement_grant.outcome is invalid: ${JSON.stringify(outcome)}`);
+      const floor = outcome === "granted" ? 1 : 0;
+      const maxCount = int(p, "max_count", "supplement_grant", floor);
+      const maxBytes = int(p, "max_bytes", "supplement_grant", floor);
+      if (maxCount > MAX_SUPPLEMENT_LINKS)
+        fail(`supplement_grant.max_count exceeds ${MAX_SUPPLEMENT_LINKS}`);
+      if (outcome !== "granted" && (maxCount !== 0 || maxBytes !== 0))
+        fail("supplement_grant limits must be 0 unless granted");
+      break;
+    }
+    case "supplement_complete": {
+      requireFields<SupplementCompletePayload>(p, "supplement_complete", {
+        status: "required",
+        download_id: "optional",
+        filename: "optional",
+        size_bytes: "optional",
+        final: "required",
+      });
+      const status = str(p, "status", "supplement_complete", 20);
+      if (status !== "saved" && status !== "failed")
+        fail(`supplement_complete.status is invalid: ${JSON.stringify(status)}`);
+      if (typeof p["final"] !== "boolean")
+        fail("supplement_complete.final must be a boolean");
+      for (const key of ["download_id", "filename", "size_bytes"])
+        if (key in p !== (status === "saved"))
+          fail(`supplement_complete.${key} is required exactly when status is saved`);
+      if (status === "saved") {
+        int(p, "download_id", "supplement_complete", 1);
+        if (!FILENAME_RE.test(str(p, "filename", "supplement_complete", 255)))
+          fail("supplement_complete.filename must be a bare name without path separators");
+        int(p, "size_bytes", "supplement_complete", 1);
       }
       break;
     }

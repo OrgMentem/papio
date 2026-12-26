@@ -105,6 +105,7 @@ test("every registered adapter is fixture-backed, versioned, and host-scoped", (
     // has no success capture because that terminal result never downloads here.
     expectFixtureBackedRules([spec]);
     if (spec.download) expect(spec.download.requireKind).toBe("article");
+    if (spec.supplement) expect(fixtureExists(spec.id, "supplements")).toBe(true);
   }
   expect(adapters.map((a) => a.id)).toContain("proquest");
 });

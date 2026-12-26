@@ -205,6 +205,14 @@ Option C.
   supplement is usually not the article and carries neither its title nor its DOI,
   so requiring a match would reject every real supplement and asserting one would
   be a lie.
+  **Amendment (2026-12-25):** the browser is now a second source of `supplement`
+  components. With `[acquisition] supplements = "same_page"` (off by default), the
+  extension downloads the supplementary PDFs that a delivered paper's article page
+  links on its own origin, and the daemon files each through the same gates
+  (`internal/app/supplement_adopt.go:AdoptBrowserSupplement`). Points *(i)* and
+  *(ii)* stand: no resolver emits a component, `ready` waits for none, and HTML is
+  still refused. The bundle still describes the main component only; the receipt
+  is where components are listed.
   Component roles remain facts; completeness is a judgement and stays with the
   consumer, which accepts `unknown` where papio cannot enumerate.
 

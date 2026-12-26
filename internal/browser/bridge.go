@@ -1708,6 +1708,9 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && b.agentBackend != nil && !b.agentClosed && slices.Contains(peerFeatures, protocol.AgentActionsV2Feature) {
 		features = append(features, protocol.AgentActionsV2Feature)
 	}
+	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && b.supplementsNegotiated(peerFeatures) {
+		features = append(features, protocol.SupplementFeature)
+	}
 	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && slices.Contains(peerFeatures, sessionSignOutFeature) {
 		features = append(features, sessionSignOutFeature)
 	}
@@ -4048,6 +4051,15 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		}
 		if err := b.outcome(ctx, msg.JobID, msg.MsgID, msg.Payload.(*protocol.ProviderOutcomePayload)); err != nil {
 			log.Printf("papio: recording browser provider outcome: %v", err)
+		}
+		return nil, nil
+
+	case protocol.MsgSupplementRequest:
+		return b.supplementRequest(ctx, msg.JobID, msg.Payload.(*protocol.SupplementRequestPayload))
+
+	case protocol.MsgSupplementComplete:
+		if err := b.supplementComplete(ctx, msg.JobID, msg.Payload.(*protocol.SupplementCompletePayload)); err != nil {
+			log.Printf("papio: recording a supplement download: %v", err)
 		}
 		return nil, nil
 
@@ -10241,6 +10253,9 @@ func (b *Bridge) sweepTerminalAdoptionsIn(ctx context.Context, root string, coll
 			if b.adoptionDirMayHoldBytes(filepath.Join(root, "rejected", e.Name())) {
 				continue
 			}
+		}
+		if b.supplementLandingHeld(ctx, e.Name()) {
+			continue
 		}
 		_ = os.RemoveAll(filepath.Join(root, e.Name()))
 	}

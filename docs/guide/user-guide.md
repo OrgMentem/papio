@@ -1219,7 +1219,9 @@ Use `papio jobs add-component <job-id> <path> --role supplement` (or `appendix`)
 for supplements and appendices. The job must be ready or imported. The file can
 be anywhere on this computer: papio copies it into its data directory and leaves
 your original in place. The MCP command tools do not offer `supply-pdf` or
-`add-component`, because they read a file on this computer.
+`add-component`, because they read a file on this computer. To have *papio* add
+the supplementary PDFs of ACS and Science papers itself, see
+[`[acquisition]`](../reference/config-reference.md#acquisition).
 
 ## 6. Read the batch outcome
 

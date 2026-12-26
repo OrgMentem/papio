@@ -127,6 +127,20 @@ func ActivityText(kind string, detail map[string]any) string {
 			return clampActivityText(fmt.Sprintf("Added %s component", strings.ReplaceAll(role, "_", " ")))
 		}
 		return "Component added"
+	case "browser.supplement_grant":
+		return "Fetching supplementary files"
+	case "browser.supplement_result":
+		if outcome := activityDetailString(detail, "outcome"); outcome != "" && outcome != "filed" {
+			return clampActivityText(fmt.Sprintf("Supplementary file not added (%s)", strings.ReplaceAll(outcome, "_", " ")))
+		}
+		return "Supplementary file added"
+	case "browser.supplements_settled":
+		filed, _ := activityDetailInt64(detail, "filed")
+		notFiled, _ := activityDetailInt64(detail, "not_filed")
+		if notFiled > 0 {
+			return clampActivityText(fmt.Sprintf("Supplements: %d added, %d not added", filed, notFiled))
+		}
+		return clampActivityText(fmt.Sprintf("Supplements: %d added", filed))
 	case "zotio.auto_import":
 		switch activityDetailString(detail, "status") {
 		case "applied":

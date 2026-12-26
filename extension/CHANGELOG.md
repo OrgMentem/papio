@@ -218,6 +218,14 @@ for the full pre-split extension history.
   when, the reason if you gave one, and how to continue. The extension stays
   connected, and papers you open yourself still open. Needs the matching
   daemon.
+- **Supplementary PDFs can come with the paper.** When the daemon's
+  `[acquisition] supplements` setting is `"same_page"`, the extension reads the
+  supplementary PDF links from an ACS or Science article page after the paper
+  has downloaded, and downloads them one at a time into the paper's folder.
+  Only links on the publisher's own site are taken, and only while the page
+  still shows the requested DOI. The paper's tab may stay open up to two
+  seconds longer. With the setting off, which is the default, no page is read
+  for supplements. Needs the matching daemon.
 - **A handoff at the OpenAthens redirector is a redirect, not a sign-in
   page.** For an institution whose daemon config sets `openathens_domain`,
   *papio* opens the paper's DOI through

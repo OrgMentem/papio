@@ -1771,6 +1771,7 @@ test("hello is the first outgoing frame with a valid msg_id and seq 0", async ()
     "agent_navigation_v1",
     "agent_actions_v2",
     "session_sign_out_v1",
+    "supplements_v1",
   ]);
 });
 
@@ -33363,4 +33364,93 @@ test("a page that never answers the toast injection does not block the toast", a
   for (let i = 0; i < 100 && h.timers.length === before; i += 1) await Promise.resolve();
   for (const timer of h.timers.slice(before)) await timer.fn();
   expect(await raised).toBe(true);
+});
+
+// Supplement capture end to end in the worker: the paper is delivered, its
+// tab's links are read, and the daemon's grant starts steered downloads that
+// no paper correlation may claim.
+async function supplementHarness(opts: { firefox?: boolean; features?: string[]; expectedDOI?: string } = {}) {
+  const jobID = "job_supplements";
+  const h = makeHarness(undefined, opts.firefox === true ? { firefox: true } : undefined);
+  const { download: _download, ...spec } = PROVIDER_ADAPTER;
+  h.deps.adapterSpecs.push({ ...spec, supplement: { selector: "a.supplement", pathPattern: "\\.pdf$" } });
+  const links = [`https://${PROVIDER_HOST}/s1.pdf`, `https://${PROVIDER_HOST}/s2.pdf`];
+  const reads: unknown[][] = [];
+  h.deps.scripting.executeScript = async (injection) => {
+    if ((injection.func as { name?: string }).name !== "collectSupplementLinks") return [];
+    reads.push(injection.args ?? []);
+    return [{ result: links }];
+  };
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: opts.features ?? ["supplements_v1"] }));
+  const offer = jobOffer(jobID) as { payload: Record<string, unknown> };
+  offer.payload["expected"] = { doi: opts.expectedDOI ?? "10.1000/synthetic.1" };
+  await h.port.inbound(offer);
+  const tabID = h.backend.store.activeJobs[0]?.tab_id ?? -1;
+  await h.tabs.completeNavigation(tabID, `https://${PROVIDER_HOST}/reader/paper.pdf`);
+  const paper = 900 + h.downloads.started.length;
+  h.downloads.items.set(paper, {
+    id: paper, tabId: tabID, filename: "/Downloads/papio/job_supplements/paper.pdf", fileSize: 128, state: "complete",
+  });
+  await h.downloads.onChanged.emit({ id: paper, state: { current: "complete" } });
+  const inbound = async (type: string, payload: object) => {
+    await h.port.inbound({ protocol: "papio-browser/1", type, msg_id: `${type}_0001`, job_id: jobID, seq: 9, payload });
+    await settle();
+  };
+  const frames = (type: string) => h.frames().filter((frame) => frame.type === type);
+  return { h, jobID, links, reads, inbound, frames };
+}
+
+for (const firefox of [false, true]) {
+  test(`supplements download into the job's components directory after the paper: ${firefox ? "Firefox" : "Chrome"}`, async () => {
+    const { h, jobID, links, reads, inbound, frames } = await supplementHarness({ firefox });
+    expect(frames("download_complete")).toHaveLength(1);
+    expect(reads).toHaveLength(1);
+    // Nothing is asked for until the daemon has answered for the paper.
+    expect(frames("supplement_request")).toHaveLength(0);
+    await inbound("ack", {});
+    expect(frames("supplement_request").map((frame) => [frame.job_id, frame.payload])).toEqual([
+      [jobID, { adapter_id: PROVIDER_ADAPTER.id, adapter_version: PROVIDER_ADAPTER.version, count: 2 }],
+    ]);
+
+    const before = h.downloads.started.length;
+    const reported = h.frames().filter((frame) => /^download_/.test(frame.type)).length;
+    await inbound("supplement_grant", { outcome: "granted", max_count: 10, max_bytes: 1_000 });
+    for (const ordinal of [1, 2]) {
+      expect(h.downloads.started).toHaveLength(before + ordinal); // one at a time
+      const id = 900 + h.downloads.started.length;
+      const item: DownloadItemLike = {
+        id, url: links[ordinal - 1]!, mime: "application/pdf", fileSize: 100, state: "complete",
+        filename: `/Downloads/papio/${jobID}/components/supplement-0${ordinal}.pdf`,
+      };
+      h.downloads.items.set(id, { ...item, state: "in_progress" });
+      await h.downloads.onCreated.emit(item);
+      if (!firefox) {
+        const names: string[] = [];
+        await h.downloads.onDeterminingFilename.emit(item, (s) => names.push(s.filename));
+        expect(names).toEqual([`papio/${jobID}/components/supplement-0${ordinal}.pdf`]);
+      }
+      h.downloads.items.set(id, item);
+      await h.downloads.onChanged.emit({ id, state: { current: "complete" } });
+      await settle();
+    }
+    expect(h.downloads.started.slice(before).map((d) => [d.url, d.filename])).toEqual([
+      [links[0]!, `papio/${jobID}/components/supplement-01.pdf`],
+      [links[1]!, `papio/${jobID}/components/supplement-02.pdf`],
+    ]);
+    expect(frames("supplement_complete").map((frame) => frame.payload)).toEqual([
+      { status: "saved", download_id: 900 + before + 1, filename: "supplement-01.pdf", size_bytes: 100, final: false },
+      { status: "saved", download_id: 900 + before + 2, filename: "supplement-02.pdf", size_bytes: 100, final: true },
+    ]);
+    // No supplement was ever reported as the paper.
+    expect(h.frames().filter((frame) => /^download_/.test(frame.type))).toHaveLength(reported);
+  });
+}
+
+test("without the negotiated feature no page is read for supplements", async () => {
+  const { reads, inbound, frames } = await supplementHarness({ features: [] });
+  await inbound("ack", {});
+  expect(frames("download_complete")).toHaveLength(1);
+  expect(reads).toHaveLength(0);
+  expect(frames("supplement_request")).toHaveLength(0);
 });

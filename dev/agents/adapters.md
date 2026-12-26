@@ -79,4 +79,14 @@ Read this reference before work in this area. Paths in code spans and commands a
   fit, which is why each parameter is its own `urlFilter` rule. Chrome's DownloadItem has
   no tab id, so the download binds to its tab through the recorded `onBeforeNavigate`
   URL, not host correlation, which cannot separate two ScienceDirect jobs.
-
+- **A `supplement` rule names same-origin supplementary PDFs, and nothing else.** It
+  is read only with `[acquisition] supplements = "same_page"`, after the paper's
+  download completes (`extension/src/supplements.ts:collectSupplementLinks`). The
+  adapter must have a `workEvidence` rule of kind `doi`, because the page must still show the
+  requested work. `pathPattern` runs over the decoded pathname and must exclude the
+  paper, figures and non-PDF files by itself; put the article DOI in group 1 when the
+  path carries it. A publisher that serves supplements from another origin (Springer
+  Nature's `static-content` host, Elsevier's file host) cannot have a rule under the
+  same-origin limit. The rule owes a synthetic `supplements.html` and a case in
+  `extension/test/supplements.test.ts`. Adding one does not need a version bump: it
+  changes no download of the paper, and a bump makes the daemon retry parked jobs.

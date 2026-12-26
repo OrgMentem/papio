@@ -246,6 +246,37 @@ private, link-local or unspecified IP address) is also unusable.
 | `timeout_seconds` | integer seconds | `120` | Fetch deadline. It must be in 5..3600 seconds. |
 | `allow_http_loopback` | boolean | `false` | Development and test override that permits HTTP loopback. Doctor warns while it is enabled; production policy is HTTPS-only. |
 
+## `[acquisition]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `supplements` | `"off"` | `"same_page"` also files the supplementary PDFs that a paper's article page links. |
+
+With `supplements = "same_page"`, *papio* looks at the article page after the
+browser has downloaded a paper from it. It downloads the supplementary PDFs that
+page links and adds each one to the job as a `supplement` component. This never
+happens when the job's access mode is `conservative`.
+
+- It works on ACS and Science article pages, for papers that arrive through the
+  browser. Papers fetched without the browser get no supplements.
+- Only PDFs on the publisher's own site are taken. Archives, media, figures and
+  files on another host are left alone, which leaves out publishers that keep
+  supplements on a separate file host.
+- The page must still show the DOI of the paper you asked for.
+- One job takes at most 10 supplements and 100 MiB of them in total. Each file
+  is also limited by `fetch.max_bytes`.
+- Each file must be a valid, unencrypted PDF without active content. It is not
+  checked against the paper's title or DOI.
+
+The paper never waits for its supplements, and a supplement that fails never
+changes the job. `papio jobs receipt` lists what was added, and the job's
+activity says how many were added and how many were not. Restarting the browser
+during the downloads loses the ones still to come. Use `papio jobs add-component`
+to add a file by hand.
+
+Both the daemon and the extension must support this. The key is strict-mode:
+deploy the binary before you add it to your config.
+
 ## `[host_suppression]`
 
 | Key | Type | Default | Effect and constraints |

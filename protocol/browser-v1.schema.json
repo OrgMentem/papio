@@ -34,6 +34,9 @@
         "delivery_context",
         "provider_outcome",
         "viewer_capture",
+        "supplement_request",
+        "supplement_grant",
+        "supplement_complete",
         "provider_direct_get_request",
         "provider_direct_get_result",
         "provider_drive_epoch_start_request",
@@ -2400,6 +2403,9 @@
               "delivery_context",
               "provider_outcome",
               "viewer_capture",
+              "supplement_request",
+              "supplement_grant",
+              "supplement_complete",
               "provider_direct_get_request",
               "provider_direct_get_result",
               "provider_drive_epoch_start_request",
@@ -3405,6 +3411,106 @@
                 "pattern": "^[a-z0-9.-]{3,128}$",
                 "not": { "pattern": "(^\\.)|(\\.$)|(\\.\\.)" },
                 "description": "The sanitized hostname the observation was made on — a bare hostname, never a URL. A drift reported without it cannot be attributed to a provider, because the daemon's only other source is a prior page capture and an unmatched adapter produces none. Same three rejections as delivery_context.page_host, encoded in the 'not' clause and performed explicitly by both validators."
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "supplement_request" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["adapter_id", "adapter_version", "count"],
+            "description": "How many supplement PDFs the matched adapter's rule named on the article page. Sent only to a daemon that advertised supplements_v1. Carries no URL.",
+            "properties": {
+              "adapter_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}$"
+              },
+              "adapter_version": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 50
+              },
+              "count": { "type": "integer", "minimum": 1, "maximum": 50 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "supplement_grant" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["outcome", "max_count", "max_bytes"],
+            "description": "The daemon's answer to supplement_request. The limits cover the whole job and are positive exactly when the outcome is granted.",
+            "properties": {
+              "outcome": { "enum": ["granted", "main_pending", "refused"] },
+              "max_count": { "type": "integer", "minimum": 0, "maximum": 50 },
+              "max_bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "if": { "properties": { "outcome": { "const": "granted" } } },
+            "then": {
+              "properties": {
+                "max_count": { "minimum": 1 },
+                "max_bytes": { "minimum": 1 }
+              }
+            },
+            "else": {
+              "properties": {
+                "max_count": { "const": 0 },
+                "max_bytes": { "const": 0 }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "supplement_complete" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "final"],
+            "description": "The end of one supplement download. The file fields are present exactly when status is saved; final closes the job's grant.",
+            "properties": {
+              "status": { "enum": ["saved", "failed"] },
+              "download_id": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "filename": {
+                "type": "string",
+                "pattern": "^[^/\\\\]{1,255}$"
+              },
+              "size_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "final": { "type": "boolean" }
+            },
+            "if": { "properties": { "status": { "const": "saved" } } },
+            "then": { "required": ["download_id", "filename", "size_bytes"] },
+            "else": {
+              "properties": {
+                "download_id": false,
+                "filename": false,
+                "size_bytes": false
               }
             }
           }

@@ -361,8 +361,17 @@ func newJobsCommand(opt *options) *cobra.Command {
 			if _, err := fmt.Fprintf(opt.out, "attempted tiers\t%s\n", tiers); err != nil {
 				return err
 			}
+			supplements := 0
 			for _, component := range receipt.Components {
+				if component.Role == job.ComponentSupplement {
+					supplements++
+				}
 				if _, err := fmt.Fprintf(opt.out, "%s\t%s\n", component.Role, component.SHA256); err != nil {
+					return err
+				}
+			}
+			if supplements != 0 {
+				if _, err := fmt.Fprintf(opt.out, "supplements\t%d\n", supplements); err != nil {
 					return err
 				}
 			}

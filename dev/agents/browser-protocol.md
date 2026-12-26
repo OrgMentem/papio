@@ -177,6 +177,17 @@ Read this reference before work in this area. Paths in code spans and commands a
   `page_acquire`, so both report duplicates the same way. The extension sends every
   request for one paper as `work_acquire`; `page_acquire` is its fallback for a daemon
   without the feature, and `page_bulk_submit` is for a selection made in the workspace.
+- **Supplement capture is three job-scoped messages under `supplements_v1`.**
+  `supplement_request` (extension to daemon, after the paper's `ack`),
+  `supplement_grant` and `supplement_complete` (one for each file, `final` on the
+  last). The daemon appends the feature only when the peer named it and
+  `[acquisition] supplements` is on
+  (`internal/browser/supplements.go:supplementsNegotiated`). No message carries a
+  URL. `supplement_complete` gets no reply: `ack` means the paper and closes its tab.
+  An open grant keeps a finished job's landing directory out of
+  `SweepTerminalAdoptions` for at most 15 minutes. The extension must claim its
+  supplement downloads before any paper correlation sees them, in
+  `onDownloadCreated`, `onDownloadChanged` and `downloadFilenameSuggestion`.
 - **Never `await` a correlated request from inside an inbound-frame handler.**
   `background.ts` serializes inbound native frames through one chain
   (`enqueueInbound`/`onInbound`); a correlated reply can only arrive *through that same
