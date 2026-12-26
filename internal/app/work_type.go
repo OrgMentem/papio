@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"errors"
+	"time"
 
 	"papio/internal/config"
 	"papio/internal/job"
@@ -20,73 +21,74 @@ type WorkTypeLookup interface {
 // enrichWorkType learns whether a DOI names a book or a chapter, so the
 // OpenURL and the identity check can treat it as one. It asks Crossref at most
 // once per work, and only for a DOI that has an ISBN built into it: an article
-// DOI costs no request. The type is optional, so a failure never fails the job;
-// persistence failures abort like every other enrichment.
-func (s *Service) enrichWorkType(ctx context.Context, row *job.Row) (retryPlan, error) {
-	var plan retryPlan
+// DOI costs no request. The type is optional: a refused budget or a failed
+// request leaves the question open and never delays a route the job already
+// has. Persistence failures abort like every other enrichment.
+func (s *Service) enrichWorkType(ctx context.Context, row *job.Row) error {
 	lookup, ok := s.Enricher.(WorkTypeLookup)
 	if !ok || row.Work.Book.Type != "" || work.DOIBookISBN(row.Work.DOI) == "" {
-		return plan, nil
+		return nil
 	}
 	name := config.SourceCrossrefMetadata
 	policy := s.sourcePolicy(name)
 	if !policy.Enabled || !row.Policy.SourceAllowed(name) {
-		return plan, nil
+		return nil
 	}
 	doi, err := s.Jobs.PendingWorkTypeDOI(ctx, row.ID)
 	if err != nil || doi == "" || doi != row.Work.DOI {
-		return plan, err
+		return err
 	}
 	attempt, err := s.Jobs.StartAttempt(ctx, row.ID, 0, "resolve", name)
 	if err != nil {
-		return plan, err
+		return err
 	}
+	// The lookup is optional, so the pass parks on nothing it observes.
+	var ignored retryPlan
 	chosen := policy
 	if s.Budgets != nil {
 		var acquireErr error
 		chosen, acquireErr = s.Budgets.AcquireAny(ctx, name, acquirePolicies(name, policy), 0)
 		if acquireErr != nil {
 			if err := s.Jobs.FinishAttempt(ctx, attempt, "budget_blocked", 0, safeType(acquireErr)); err != nil {
-				return plan, err
+				return err
 			}
-			if plan.observeBudgetRefusal(acquireErr) {
-				return plan, nil
+			if ignored.observeBudgetRefusal(acquireErr) {
+				return nil
 			}
-			return plan, acquireErr
+			return acquireErr
 		}
 	}
 	book, err := lookup.LookupWorkType(ctx, doi)
 	if errors.Is(err, resolver.ErrNotApplicable) {
-		return plan, s.Jobs.FinishAttempt(ctx, attempt, "success", 0, "not_applicable")
+		return s.Jobs.FinishAttempt(ctx, attempt, "success", 0, "not_applicable")
 	}
-	plan.observeSourceCalled()
 	if err != nil {
 		if ctx.Err() != nil {
 			s.settleCancelledAttempt(ctx, attempt, "cancelled", "context_cancelled")
-			return plan, ctx.Err()
+			return ctx.Err()
 		}
-		if plan.observeWireRefusal(err) {
-			return plan, s.Jobs.FinishAttempt(ctx, attempt, "budget_blocked", 0, safeType(err))
+		if ignored.observeWireRefusal(err) {
+			return s.Jobs.FinishAttempt(ctx, attempt, "budget_blocked", 0, safeType(err))
 		}
 		delay, temporary := resolver.Temporary(err)
 		if !temporary {
-			return plan, s.Jobs.FinishAttempt(ctx, attempt, "failed", 0, safeType(err))
+			return s.Jobs.FinishAttempt(ctx, attempt, "failed", 0, safeType(err))
 		}
-		sourceRetry := plan.observeResolverTemporary(s.Now(), delay, s.RetryDelay)
 		if err := s.Jobs.FinishAttempt(ctx, attempt, "retryable", 0, safeType(err)); err != nil {
-			return plan, err
+			return err
 		}
 		if s.Budgets != nil {
-			return plan, s.Budgets.Defer(ctx, name, chosen, sourceRetry)
+			// The source's own refusal still paces every other request to it.
+			return s.Budgets.Defer(ctx, name, chosen, earlierRetry(time.Time{}, s.Now(), delay, s.RetryDelay))
 		}
-		return plan, nil
+		return nil
 	}
 	if err := s.Jobs.FinishAttempt(ctx, attempt, "success", 0, "work_type="+book.Type); err != nil {
-		return plan, err
+		return err
 	}
 	if err := s.Jobs.RecordWorkType(ctx, row.ID, doi, book); err != nil {
-		return plan, err
+		return err
 	}
 	row.Work.Book = book
-	return plan, nil
+	return nil
 }

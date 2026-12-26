@@ -2,6 +2,7 @@
 package pdf
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -69,13 +70,15 @@ func CheckConclusiveIdentity(excerpt string, bound []string) ConclusiveIdentity 
 // CheckConclusiveIdentityOf is CheckConclusiveIdentity for a work whose
 // Crossref type is known. A publisher prints a chapter's own DOI beside the DOI
 // of the book it sits in, which read as two competing works and parked every
-// such file. When the work is an attested chapter and the document prints that
-// chapter's own bound DOI, the book's DOI (work.IsContainerDOI) is expected and
+// such file. When the work is an attested chapter, the document prints that
+// chapter's own bound DOI and the document names itself the chapter
+// (identifiesAsChapter), the book's DOI (work.IsContainerDOI) is expected and
 // leaves the comparison.
 //
-// The book's DOI alone proves nothing: it is also what the whole book and every
-// other chapter print, so without the chapter's own DOI the verdict is
-// unchanged. A sibling chapter's DOI or any other DOI still blocks.
+// Neither DOI proves which of the two the file is: the whole book prints its
+// own DOI and may list the chapter's in its contents, so without the chapter's
+// title on the first page the verdict is unchanged. A sibling chapter's DOI or
+// any other DOI still blocks.
 func CheckConclusiveIdentityOf(excerpt string, w work.Work, bound []string) ConclusiveIdentity {
 	printed := FrontMatterDOIs(excerpt)
 	chapter := normalizeDOI(w.DOI)
@@ -84,7 +87,7 @@ func CheckConclusiveIdentityOf(excerpt string, w work.Work, bound []string) Conc
 	}
 	_, printedSet := normalizedDOISet(printed)
 	_, boundSet := normalizedDOISet(bound)
-	if !printedSet[chapter] || !boundSet[chapter] {
+	if !printedSet[chapter] || !boundSet[chapter] || !identifiesAsChapter(excerpt, w.Title) {
 		return conclusiveIdentity(printed, bound)
 	}
 	var kept, containers []string
@@ -100,6 +103,45 @@ func CheckConclusiveIdentityOf(excerpt string, w work.Work, bound []string) Conc
 		verdict.Evidence = append(verdict.Evidence, "containing book DOI: "+strings.Join(containers, ", "))
 	}
 	return verdict
+}
+
+// contentsHeadings are the lines that open a book's table of contents.
+var contentsHeadings = map[string]bool{
+	"contents": true, "table of contents": true, "brief contents": true,
+	"detailed contents": true, "contents at a glance": true,
+}
+
+// identifiesAsChapter reports a document that names itself the chapter: the
+// complete chapter title stands as its own lines on the first page, with no
+// contents heading above it. A whole book's first page is its cover or title
+// page, or a contents list that names every chapter.
+func identifiesAsChapter(text, title string) bool {
+	page := firstPageOf(text)
+	offset := 0
+	for _, line := range strings.SplitAfter(page, "\n") {
+		if contentsHeadings[strings.Join(normalizedTokens(line), " ")] {
+			page = page[:offset]
+			break
+		}
+		offset += len(line)
+	}
+	return standaloneTitlePrinted(page, title)
+}
+
+// maxChapterPages bounds the length of a file that can be one chapter.
+const maxChapterPages = 100
+
+// ReviewLongChapter withholds the identity pass of a chapter request whose file
+// is too long to be one chapter. A whole book prints the chapter's title, and
+// often its DOI, so the text rules alone can pass it as the chapter.
+func ReviewLongChapter(report ValidationReport, w work.Work) ValidationReport {
+	pages := report.Structural.Pages
+	if !w.Book.IsChapter() || pages <= maxChapterPages || report.Identity.Result != IdentityPass {
+		return report
+	}
+	report.Identity = review(append(append([]string(nil), report.Identity.Evidence...),
+		fmt.Sprintf("the file has %d pages, more than one chapter: it may be the whole book", pages))...)
+	return report
 }
 
 func conclusiveIdentity(printed, bound []string) ConclusiveIdentity {

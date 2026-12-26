@@ -129,7 +129,7 @@ func TestWorkTypeLookupIsBoundedAndOptional(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := svc.enrichWorkType(ctx, row); err != nil {
+				if err := svc.enrichWorkType(ctx, row); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -155,7 +155,7 @@ func TestWorkTypeIgnoresAnUnstoredDOI(t *testing.T) {
 	}
 	row, _ := jobs.Get(ctx, id)
 	row.Work.DOI = testChapterDOI
-	if _, err := svc.enrichWorkType(ctx, row); err != nil {
+	if err := svc.enrichWorkType(ctx, row); err != nil {
 		t.Fatal(err)
 	}
 	if row.Work.Book.Type != "" || *calls != 0 {
@@ -247,5 +247,23 @@ func TestChapterHandoffOpensABookItemRequest(t *testing.T) {
 	})
 	if !ok || !strings.Contains(target, "rft.genre=bookitem") || !strings.Contains(target, "rft.btitle=An+Example+Book") {
 		t.Fatalf("handoff URL = %q, %v", target, ok)
+	}
+}
+
+// A chapter link carries two titles, and both count against the longest URL a
+// browser offer holds.
+func TestOpenURLFitsBothChapterTitles(t *testing.T) {
+	base := "https://openurl.example.edu/resolve?pad=" + strings.Repeat("x", 3300)
+	link := OpenURL(base, work.Work{
+		DOI: testChapterDOI, Title: strings.Repeat("\u8ad6", 200),
+		Book: work.BookContext{Type: "book-chapter", Title: strings.Repeat("\u66f8", 100), ISBN: "9780306406157"},
+	})
+	if !validActionURL(link) {
+		t.Fatalf("len = %d, want a link a browser offer carries", len(link))
+	}
+	for _, part := range []string{"rft_id=info%3Adoi", "rft.genre=bookitem", "rft.isbn=9780306406157", "rft.atitle=%E8%AB%96", "rft.btitle=%E6%9B%B8"} {
+		if !strings.Contains(link, part) {
+			t.Errorf("link lacks %s", part)
+		}
 	}
 }

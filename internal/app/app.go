@@ -934,11 +934,9 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 		row.Work = updated.Work
 	}
 	// After promotion, so a DOI this pass adopted is covered too.
-	workTypePlan, err := s.enrichWorkType(ctx, row)
-	if err != nil {
+	if err := s.enrichWorkType(ctx, row); err != nil {
 		return nil, plan, err
 	}
-	plan.merge(workTypePlan)
 
 	if anchor.InsufficientIdentityAuthority() && len(ranked) > 0 {
 		if err := s.settleInsufficientIdentity(ctx, row, job.StateResolving); err != nil {
@@ -4843,7 +4841,7 @@ func (s *Service) validateCandidateWithConclusiveReview(
 	}
 	// A repository-bound candidate (open_books) is judged against its record's
 	// title and printed ISBN; the generic report above could only park it.
-	report = s.applyISBNBinding(report, anchor, row, binding)
+	report = pdf.ReviewLongChapter(s.applyISBNBinding(report, anchor, row, binding), row.Work)
 	// An embedded file is the only active-content marker on most quarantined
 	// papers, because publisher PDFs routinely bundle one supplementary
 	// attachment. Strip it and re-validate the rewrite: that removes the risk
@@ -4858,7 +4856,7 @@ func (s *Service) validateCandidateWithConclusiveReview(
 	if sanitizedOK {
 		// The rewrite is what will be adopted, so the repository binding is
 		// applied to ITS text, not carried over from the original's.
-		result, report = sanitized, s.applyISBNBinding(sanitizedReport, anchor, row, binding)
+		result, report = sanitized, pdf.ReviewLongChapter(s.applyISBNBinding(sanitizedReport, anchor, row, binding), row.Work)
 		// A review bound the sanitized rewrite when the first pass made one.
 		operatorAccepted = operatorAccepted || (acceptedSHA256 != "" && strings.EqualFold(acceptedSHA256, result.SHA256))
 	}

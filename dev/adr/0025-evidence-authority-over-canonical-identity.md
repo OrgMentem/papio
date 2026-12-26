@@ -153,12 +153,19 @@ The conclusive-identity veto read the pair as two competing works and parked it.
 `CheckConclusiveIdentityOf` (`internal/pdf/candidate_binding.go`) drops the book's
 DOI from that comparison only when all of these hold:
 
+- the document names itself the chapter: the job's complete title stands as its
+  own lines on the first page, with no contents heading above it
+  (`identifiesAsChapter`). A whole book prints both DOIs too;
 - the Crossref record that echoes the job's stored DOI types it as a part of a
   book (`work_requests.work_type`, written by `RecordWorkType`);
 - the front matter prints the chapter's own DOI, and the job is bound to it;
 - the other DOI is the book's by name: identical to the chapter's through the
   embedded, check-digit-valid ISBN, then nothing or Oxford's `.001.0001`
   (`work.IsContainerDOI`).
+
+A file of more than 100 pages never passes a chapter request on its own, with or
+without the book's DOI (`ReviewLongChapter`). The text rules can otherwise pass
+a whole book that prints the chapter's title or DOI.
 
 The book's DOI alone still blocks, because the whole book and every other chapter
 print it too. A sibling chapter's DOI still blocks. The type is stored only for a

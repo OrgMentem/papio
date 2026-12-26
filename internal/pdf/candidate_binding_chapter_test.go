@@ -13,14 +13,23 @@ func TestChapterExpectsItsBookDOI(t *testing.T) {
 		sibling = "10.1093/oso/9780306406157.003.0006"
 		book    = "10.1093/oso/9780306406157.001.0001"
 	)
-	typed := func(kind string) work.Work { return work.Work{DOI: chapter, Book: work.BookContext{Type: kind}} }
+	const title = "An Example Chapter About Rivers"
+	typed := func(kind string) work.Work {
+		return work.Work{DOI: chapter, Title: title, Book: work.BookContext{Type: kind}}
+	}
+	// The pages that print both DOIs in a chapter file and in the whole book.
+	own := title + "\nAda Example\n" + book + "\n" + chapter + "\n"
 	for _, test := range []struct {
 		name, excerpt string
 		w             work.Work
 		bound         []string
 		want          string
 	}{
-		{"book and chapter", "Book DOI: " + book + "\nChapter DOI: " + chapter + "\n", typed("book-chapter"), []string{chapter}, VetoCompatible},
+		{"book and chapter", title + "\nBook DOI: " + book + "\nChapter DOI: " + chapter + "\n", typed("book-chapter"), []string{chapter}, VetoCompatible},
+		{"chapter with its own section list", title + "\n" + book + "\n" + chapter + "\nContents\n1 Introduction\n", typed("book-chapter"), []string{chapter}, VetoCompatible},
+		{"whole book, cover page first", "An Example Book\nAda Example\n" + book + "\n" + chapter + "\n\f" + own, typed("book-chapter"), []string{chapter}, VetoAmbiguous},
+		{"whole book, contents on the first page", "An Example Book\n" + book + "\nContents\n" + title + "\n" + chapter + "\n", typed("book-chapter"), []string{chapter}, VetoAmbiguous},
+		{"whole book citing the chapter in a sentence", "An Example Book\n" + book + "\nIncludes " + title + " (" + chapter + ")\n", typed("book-chapter"), []string{chapter}, VetoAmbiguous},
 		{"book alone", "Book DOI: " + book + "\n", typed("book-chapter"), []string{chapter}, VetoForeign},
 		{"book and a sibling", "Book DOI: " + book + "\nChapter DOI: " + sibling + "\n", typed("book-chapter"), []string{chapter}, VetoAmbiguous},
 		{"chapter and a sibling", chapter + "\n" + sibling + "\n", typed("book-chapter"), []string{chapter}, VetoAmbiguous},
@@ -33,6 +42,27 @@ func TestChapterExpectsItsBookDOI(t *testing.T) {
 	} {
 		if got := CheckConclusiveIdentityOf(test.excerpt, test.w, test.bound); got.Verdict != test.want {
 			t.Errorf("%s: verdict = %s (%v), want %s", test.name, got.Verdict, got.Evidence, test.want)
+		}
+	}
+}
+
+func TestLongFileNeverPassesAChapterRequest(t *testing.T) {
+	chapter := work.Work{Book: work.BookContext{Type: "book-chapter"}}
+	for _, test := range []struct {
+		name  string
+		w     work.Work
+		pages int
+		want  string
+	}{
+		{"a chapter", chapter, 100, IdentityPass},
+		{"the whole book", chapter, 101, IdentityReview},
+		{"a long article", work.Work{}, 300, IdentityPass},
+	} {
+		report := ReviewLongChapter(ValidationReport{
+			Structural: StructuralReport{Valid: true, Pages: test.pages}, Identity: pass("exact normalized DOI match"),
+		}, test.w)
+		if report.Identity.Result != test.want {
+			t.Errorf("%s: identity = %s (%v), want %s", test.name, report.Identity.Result, report.Identity.Evidence, test.want)
 		}
 	}
 }

@@ -1364,10 +1364,12 @@ book title and the book's ISBN. For a whole book with a DOI it asks for the book
 A LibKey link carries the DOI alone, so it does not change.
 
 Chapter PDFs often print two DOIs, the chapter's and the book's. *papio* accepts
-that pair when Crossref lists the work as a chapter and the chapter's own DOI is
-on the page. If the page prints only the book's DOI, or the DOI of another
-chapter, the file waits in `needs_review`. A chapter whose DOI does not contain
-the ISBN is handled as an article, as before.
+that pair when Crossref lists the work as a chapter, the chapter's own DOI is on
+the page and the chapter title is printed on the first page. If the page prints
+only the book's DOI, or the DOI of another chapter, the file waits in
+`needs_review`. A file of more than 100 pages also waits there, because it may
+be the whole book. A chapter whose DOI does not contain the ISBN is handled as
+an article, as before.
 
 ### ISBN-only requests
 

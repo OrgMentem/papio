@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"papio/internal/config"
 	"papio/internal/job"
@@ -61,15 +62,24 @@ func OpenURL(base string, w work.Work) string {
 		sep = "&"
 	}
 	link := base + sep + v.Encode()
-	// Percent-encoding makes one character up to twelve, so a valid title can
-	// outgrow the longest URL a browser offer carries. The start of the title
-	// is enough for a resolver; a link nothing can open is not.
-	for title := []rune(w.Title); len(link) > maxActionURLLen && len(title) > 0; {
+	// Percent-encoding makes one character up to twelve, so valid titles can
+	// outgrow the longest URL a browser offer carries. The start of a title is
+	// enough for a resolver; a link nothing can open is not. A chapter carries
+	// two titles, so the longer one gives way first.
+	for len(link) > maxActionURLLen {
+		key := titleKey
+		if utf8.RuneCountInString(v.Get("rft.btitle")) > utf8.RuneCountInString(v.Get(key)) {
+			key = "rft.btitle"
+		}
+		title := []rune(v.Get(key))
+		if len(title) == 0 {
+			break
+		}
 		title = title[:len(title)-min(len(title), (len(link)-maxActionURLLen+11)/12)]
 		if len(title) == 0 {
-			v.Del(titleKey)
+			v.Del(key)
 		} else {
-			v.Set(titleKey, string(title))
+			v.Set(key, string(title))
 		}
 		link = base + sep + v.Encode()
 	}
