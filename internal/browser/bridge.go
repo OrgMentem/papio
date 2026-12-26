@@ -402,6 +402,9 @@ type Bridge struct {
 	nativeIOGate         chan struct{}
 	providerDriveEpochMu sync.Mutex
 	seq                  int64
+	// Only one permit can be held. Keep its exact target in memory so a
+	// lost reply can be repeated without persisting ephemeral library URLs.
+	issuedRoute protocol.InstitutionalRouteResponsePayload
 	// arbitration owns holder identity, pending sessions, generation fences,
 	// demotion notices, counters, and development reload reservations.
 	arbitration sessionArbitration
@@ -2534,17 +2537,26 @@ func (b *Bridge) institutionalRoute(ctx context.Context, jobID string, p *protoc
 		result.Outcome, result.Detail = "not_eligible", "the handoff is no longer open"
 		return b.frameInstitutionalRoute(jobID, result)
 	}
-	// Resolve the route before acquiring, but never return it unless the
-	// daemon-durable permit transaction commits.
-	routeURL, ok, routeErr := b.offerRoute(ctx, *row, action)
-	if routeErr != nil {
-		result.Outcome, result.Detail = "error", "handoff state is unavailable"
+	// Stage the selection for sign-in and host checks. Only a successful
+	// first authorization may change the action, in the permit transaction.
+	original := *action
+	routeURL := b.issuedRoute.URL
+	if claim.Phase == "bound" {
+		target, available, err := b.selectRoute(ctx, *row, action, app.RouteStage)
+		if err != nil {
+			result.Outcome, result.Detail = "error", "handoff state is unavailable"
+			return b.frameInstitutionalRoute(jobID, result)
+		}
+		if !available || target == "" {
+			result.Outcome, result.Detail = "not_eligible", "no current institutional route is available"
+			return b.frameInstitutionalRoute(jobID, result)
+		}
+		routeURL = target
+	} else if b.issuedRoute.ClaimID != claim.ID || b.issuedRoute.InstitutionalRequestID != p.InstitutionalRequestID {
+		result.Outcome, result.Detail = "stale", "the issued route is no longer available"
 		return b.frameInstitutionalRoute(jobID, result)
 	}
-	if !ok || routeURL == "" {
-		result.Outcome, result.Detail = "not_eligible", "no current institutional route is available"
-		return b.frameInstitutionalRoute(jobID, result)
-	}
+	var ok bool
 	// Checked before the permit: a reply that fails validation ends the session
 	// after the effect is already committed.
 	if routeURL, ok = protocol.WireURL(routeURL); !ok {
@@ -2599,6 +2611,7 @@ func (b *Bridge) institutionalRoute(ctx context.Context, jobID string, p *protoc
 		return b.frameInstitutionalRoute(jobID, result)
 	}
 	permit, acquireOutcome, acquireErr := b.jobs.AcquireInstitutionalEffectPermit(ctx, job.InstitutionalEffectPermitAcquireInput{
+		Handoff: &original, RouteDetail: action.Detail,
 		JobID: jobID, ClaimID: claim.ID, BindingID: p.BindingID,
 		SafetyDomainID:          candidate.SafetyDomainID,
 		InstitutionalRequestID:  p.InstitutionalRequestID,
@@ -2643,6 +2656,7 @@ func (b *Bridge) institutionalRoute(ctx context.Context, jobID string, p *protoc
 		"issued", ordinal, *permit.EffectOrdinal, routeURL
 	result.ClaimID, result.BindingID = claim.ID, p.BindingID
 	result.InstitutionalRequestID = p.InstitutionalRequestID
+	b.issuedRoute = result
 	return b.frameInstitutionalRoute(jobID, result)
 }
 
@@ -9110,6 +9124,7 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 		}
 		requiresAuth := true
 		publisherRoute, publisherFirst := false, false
+		var libraryRoute string
 		actions, err := b.jobs.ListOpenHumanActionsForJobs(ctx, []string{jobID})
 		if err != nil {
 			return err
@@ -9120,6 +9135,9 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 				requiresAuth = action.RequiresAuth
 				publisherRoute = job.IsPublisherHandoff(action)
 				publisherFirst = action.Detail == job.PublisherFirstHandoffDetail
+				if job.IsLibKeyHandoff(action.Detail) || action.Detail == job.OpenURLFallbackDetail {
+					libraryRoute = action.Detail
+				}
 				break
 			}
 		}
@@ -9168,6 +9186,8 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 		}
 		if publisherRoute {
 			detail = job.PublisherHandoffDetail + "\n" + detail
+		} else if libraryRoute != "" {
+			detail = libraryRoute + "\n" + detail
 		}
 		// The page, rather than the original paywall, now blocks papio; whether
 		// that page needs a sign-in remains the resolved handoff's classification.

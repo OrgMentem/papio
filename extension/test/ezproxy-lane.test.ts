@@ -94,6 +94,66 @@ for (const proxy of ["ezproxy.example.edu", "login.ezproxy.example.edu"]) {
     expect(observationOf(await h.decision(1)).page.host).toBe(new URL(article).hostname);
   });
 
+  for (const [kind, html] of [
+    ["error", "<main>Sign-in failed. Please try again.</main>"],
+    ["second factor", "<main><button>Approve on your phone</button></main>"],
+  ] as const) {
+    test(`${proxy}: a proxy ${kind} after the IdP keeps the wait through load and settle`, async () => {
+      const h = await open(html);
+      await h.arrive(tabID, "https://idp.example.edu/sso");
+      await until(() => h.job()?.status === "auth_pending" && !h.drives().has(jobID));
+      await h.arrive(tabID, start);
+      await h.fire(3_000);
+      expect(h.job()?.status).toBe("auth_pending");
+      expect(h.of("auth_returned")).toHaveLength(0);
+      expect(h.of("provider_outcome")).toHaveLength(0);
+      expect(h.drives().has(jobID)).toBe(false);
+      expect(h.backend.store.authEvidenceByOrigin ?? {}).toEqual({});
+
+      await h.arrive(tabID, article);
+      await until(() => h.of("auth_returned").length === 1);
+      expect(h.job()?.status).toBe("awaiting_download");
+    });
+  }
+
+  for (const afterIdP of [false, true]) {
+    test(`${proxy}: granting access without reloading detects a refusal ${afterIdP ? "after the IdP" : "on entry"}`, async () => {
+      const denied = [proxy];
+      const h = await open(refusalHTML, denied);
+      if (afterIdP) {
+        await h.arrive(tabID, "https://idp.example.edu/sso");
+        await until(() => h.job()?.status === "auth_pending");
+      }
+      h.setBeforePage(() => { throw new Error("Cannot access contents of the page"); });
+      await h.arrive(tabID, start);
+      await until(() => h.job()?.blocked_provider_host === proxy);
+      expect(h.of("provider_outcome")).toHaveLength(0);
+
+      denied.pop();
+      h.setBeforePage(() => {});
+      await h.bridge.onPermissionsChanged();
+      expect(h.of("provider_outcome").map(frame => frame.payload["outcome"])).toEqual(["no_entitlement"]);
+      expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+      expect(h.of("auth_returned")).toHaveLength(0);
+      expect(h.backend.store.authEvidenceByOrigin ?? {}).toEqual({});
+    });
+  }
+
+  test(`${proxy}: granting access without reloading recognizes a sign-in form`, async () => {
+    const denied = [proxy];
+    const h = await open(loginHTML, denied);
+    h.setBeforePage(() => { throw new Error("Cannot access contents of the page"); });
+    await h.arrive(tabID, start);
+    await until(() => h.job()?.blocked_provider_host === proxy);
+    denied.pop();
+    h.setBeforePage(() => {});
+    await h.bridge.onPermissionsChanged();
+    expect(h.job()?.status).toBe("auth_pending");
+    expect(h.of("auth_pending")).toHaveLength(1);
+    expect(h.of("provider_outcome")).toHaveLength(0);
+    expect(h.backend.store.authEvidenceByOrigin ?? {}).toEqual({});
+  });
+
   test(`${proxy}: an unreadable return from the IdP keeps the wait through load and settle`, async () => {
     const h = await open(loginHTML, [proxy]);
     await h.arrive(tabID, "https://idp.example.edu/sso");

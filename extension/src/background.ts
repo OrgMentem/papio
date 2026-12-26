@@ -5743,15 +5743,21 @@ export class Bridge {
     return !!page && (page.has_password || page.username_only_form || (loginPath && page.has_username));
   }
 
-  /** Both the load event and the settle timer can end a wait. On the
-   * proxy's own /login, a failed read cannot distinguish a form from a
-   * refusal. Neither is evidence that the person finished signing in. */
+  /** The proxy can post an error or a second-factor prompt back to /login
+   * without any credential field. Neither load nor settle may end an active
+   * wait there. Before a wait, leave unknown pages to normal classification. */
   private async handleProxyLogin(
     job: ActiveJob, tabID: number, url: string, page: AgentPageObservation | undefined,
   ): Promise<boolean> {
-    // Without a wait, keep the normal host-permission request available.
-    if (!page) return job.status === "auth_pending";
-    if (!ezproxyRefused(page.text)) return false;
+    if (!page) {
+      const host = new URL(url).hostname;
+      if (await this.hasEffectiveProviderAccess(host) === false) {
+        await this.reportBlockedProviderHost(job.job_id, host);
+        return true;
+      }
+      return job.status === "auth_pending";
+    }
+    if (!ezproxyRefused(page.text)) return job.status === "auth_pending";
     if ((await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url ||
       (findByJob(this.store, job.job_id)?.tab_id !== tabID && this.jobWaitingInPageTab(tabID)?.job_id !== job.job_id)) return true;
     if (!this.resolverNoEntitlementSent.has(job.job_id) &&
@@ -10248,9 +10254,13 @@ export class Bridge {
       } catch {
         continue;
       }
-      if (url === undefined || !(isAuthenticationURL(url, job.ezproxy_origin) ||
-        (!isNonLandingURL(url, job.ezproxy_origin) && this.pageShowsCredentialField(await this.signInPage(pageTab), isSignInPathURL(url, job.ezproxy_origin)))))
-        continue;
+      if (url === undefined) continue;
+      if (!isAuthenticationURL(url, job.ezproxy_origin)) {
+        if (isNonLandingURL(url, job.ezproxy_origin)) continue;
+        const page = await this.signInPage(pageTab);
+        if (!this.pageShowsCredentialField(page, isSignInPathURL(url, job.ezproxy_origin)) &&
+          !(page && isProxyLogin(job, url) && !ezproxyRefused(page.text))) continue;
+      }
       // The wait may have ended while the page was read.
       if (findByJob(this.store, job.job_id)?.status !== "auth_pending") continue;
       let ordinal = Math.max(grant?.nextOrdinal ?? 0, this.wallRenewalOrdinals.get(occurrence) ?? 0);
@@ -19837,8 +19847,7 @@ export class Bridge {
     const credentialSignIn = this.pageShowsCredentialField(page, loginPath);
     if (proxyLogin && change.status === "complete" && !credentialSignIn &&
       await this.handleProxyLogin(job, tabID, url, page)) return;
-    const successfulLanding = change.status === "complete" && !nonLanding && !credentialSignIn &&
-      (!proxyLogin || page !== undefined);
+    const successfulLanding = change.status === "complete" && !nonLanding && !credentialSignIn && !proxyLogin;
     // Navigation-error precedence (dev/adr/0028-surface-lifecycle-ownership.md
     // Slice 1): a
     // failed top-frame load lands here as an unsuccessful document, same as
@@ -21989,13 +21998,21 @@ export class Bridge {
     // will: normal tab-removal recovery stays authoritative. Callers include a
     // bare classify-retry timer, so a throw here would escape unhandled.
     if (!job || job.tab_id < 0) return;
+    const tabID = this.signInPageTabs.get(jobID) ?? job.tab_id;
     let tab: TabInfo;
     try {
-      tab = await this.deps.tabs.get(job.tab_id);
+      tab = await this.deps.tabs.get(tabID);
     } catch {
       return;
     }
     if (tab.url === undefined || isNonLandingURL(tab.url, job.ezproxy_origin)) return;
+    // A grant does not reload the tab. Replay the login check before the
+    // generic classifier can mistake a refusal or a form for an unknown page.
+    if (isProxyLogin(job, tab.url)) {
+      if (tab.status !== "loading") await this.onTabUpdated(tabID, { status: "complete" }, tab);
+      return;
+    }
+    if (tabID !== job.tab_id) return;
     let host: string;
     try {
       host = new URL(tab.url).hostname;

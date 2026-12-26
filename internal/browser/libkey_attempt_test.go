@@ -108,9 +108,76 @@ func TestLibKeyCacheExpiresBetweenCandidateAndRoute(t *testing.T) {
 		t.Fatalf("bind = %+v", paper.bind)
 	}
 	routes.ok = false
+	// The new target is OpenURL, but a refused authorization must not
+	// commit the change from the candidate's LibKey route.
+	before := openHandoffAction(t, b.jobs, row.ID)
+	stale := func() {
+		t.Helper()
+		msgs := s.send(t, protocol.MsgInstitutionalRouteRequest, row.ID, protocol.InstitutionalRouteRequestPayload{
+			RequestID: "stale-route", ClaimID: paper.claim.ClaimID, BindingID: paper.claim.BindingID,
+			InstitutionalRequestID: "effect-" + row.ID, ExpectedEffectOrdinal: 1,
+		})
+		got := firstOfType(msgs, protocol.MsgInstitutionalRouteResponse).Payload.(*protocol.InstitutionalRouteResponsePayload)
+		if got.Outcome != "stale" || got.URL != "" {
+			t.Fatalf("stale route = %+v", got)
+		}
+	}
+	stale()
+	if got := openHandoffAction(t, b.jobs, row.ID); got != before {
+		t.Fatalf("stale authorization changed action: %+v -> %+v", before, got)
+	}
 	route := s.route(t, paper)
 	action := openHandoffAction(t, b.jobs, row.ID)
 	if route.Outcome != "issued" || !strings.HasPrefix(route.URL, "https://openurl.example.edu/resolve?") || !action.RequiresAuth || action.Detail != app.InstitutionalOpenURLHandoffDetail {
 		t.Fatalf("route=%+v action=%+v", route, action)
+	}
+	routes.ok = true
+	stale()
+	if got := openHandoffAction(t, b.jobs, row.ID); got != action {
+		t.Fatalf("stale replay changed action: %+v -> %+v", action, got)
+	}
+	replay := s.route(t, paper)
+	if replay.Outcome != "issued" || replay.URL != route.URL || replay.EffectOrdinal != route.EffectOrdinal || replay.RouteIssuanceOrdinal != route.RouteIssuanceOrdinal {
+		t.Fatalf("replay changed issued route: %+v -> %+v", route, replay)
+	}
+	if got := openHandoffAction(t, b.jobs, row.ID); got != action {
+		t.Fatalf("held replay changed action: %+v -> %+v", action, got)
+	}
+}
+
+func TestLibKeyManualDownloadKeepsRoute(t *testing.T) {
+	for _, tc := range []struct{ name, detail, target string }{
+		{"landing", job.LibKeyLandingDetail, attemptLanding},
+		{"resolver", job.LibKeyResolverDetail, "https://openurl.example.edu/catalogue"},
+		{"final OpenURL", job.OpenURLFallbackDetail, "https://openurl.example.edu/resolve?"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, routes, row := parkLibKeyAttempt(t, tc.detail)
+			routes.ok = true
+			routes.lookup.Resolution.FullTextRoute = &libkey.BrowserRoute{URL: "https://libkey.io/libraries/42/articles/1/full-text-file"}
+			runSync(t, b, hello())
+			if err := b.outcome(t.Context(), row.ID, "native-viewer", &protocol.ProviderOutcomePayload{Outcome: "native_viewer_download_required"}); err != nil {
+				t.Fatal(err)
+			}
+			manual, err := b.openHandoffForJob(t.Context(), row.ID)
+			if err != nil || manual == nil || manual.Kind != manualDownloadActionKind {
+				t.Fatalf("manual action = %+v, err=%v", manual, err)
+			}
+			target, ok, err := b.svc.ResolveActionURL(t.Context(), manual, *row, app.RouteRefresh)
+			if err != nil || !ok || !strings.HasPrefix(target, tc.target) {
+				t.Fatalf("explicit open = %q, err=%v", target, err)
+			}
+			raw, err := b.offer(*row, *manual, config.ModeDelegated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, err := protocol.DecodeBrowserMessage(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if offer := msg.Payload.(*protocol.JobOfferPayload); offer.OpenURL != target || offer.AccessMode != config.ModeAssisted {
+				t.Fatalf("manual offer = %+v", offer)
+			}
+		})
 	}
 }

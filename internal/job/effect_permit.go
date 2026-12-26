@@ -1253,6 +1253,10 @@ func (js *Store) DomainEffectPermit(ctx context.Context, domain string) (*Effect
 
 // InstitutionalEffectPermitAcquireInput carries the complete CAS fence for an institutional effect.
 type InstitutionalEffectPermitAcquireInput struct {
+	// Only a new permit can bind a newly selected route. Replays never do.
+	Handoff     *HumanAction
+	RouteDetail string
+
 	JobID, ClaimID, BindingID, SafetyDomainID, InstitutionalRequestID  string
 	JobAttemptRevision, BrowserHolderGeneration, ExpectedEffectOrdinal int64
 	LeaseUntil                                                         time.Time
@@ -1412,6 +1416,18 @@ func (js *Store) AcquireInstitutionalEffectPermit(ctx context.Context, in Instit
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return nil, EffectPermitStaleOutcome, ErrEffectPermitStale
+	}
+	if in.Handoff != nil {
+		action := *in.Handoff
+		if action.JobID != in.JobID {
+			return nil, EffectPermitStaleOutcome, ErrEffectPermitStale
+		}
+		if e = bindLibraryRoute(ctx, tx, &action, in.RouteDetail); e != nil {
+			if errors.Is(e, ErrConflict) {
+				return nil, EffectPermitStaleOutcome, ErrEffectPermitStale
+			}
+			return nil, EffectPermitStaleOutcome, e
+		}
 	}
 	id := NewID("permit")
 	_, e = tx.ExecContext(ctx, `INSERT INTO effect_permits(id,job_id,job_attempt_revision,browser_holder_generation,safety_domain_id,effect_kind,slot_index,claim_id,binding_id,effect_ordinal,institutional_request_id,status,lease_until,created_at,updated_at) VALUES(?,?,?,?,?,?,0,?,?,?,?,'held',?,?,?)`, id, in.JobID, in.JobAttemptRevision, in.BrowserHolderGeneration, in.SafetyDomainID, string(Institutional), in.ClaimID, in.BindingID, newOrd, in.InstitutionalRequestID, store.FormatTime(in.LeaseUntil), now, now)

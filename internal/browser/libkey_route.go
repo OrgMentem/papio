@@ -6,16 +6,12 @@ import (
 	"context"
 
 	"papio/internal/app"
-	"papio/internal/config"
 	"papio/internal/job"
 )
 
 func (b *Bridge) resolveHumanActionURL(action job.HumanAction, row job.Row) (string, bool) {
-	if b.svc != nil && b.svc.LibKey != nil {
-		target, ok, _ := b.svc.ResolveActionURL(context.Background(), &action, row, app.RoutePreview)
-		return target, ok
-	}
-	return app.ResolveHumanActionURL(action, row, b.cfg.InstitutionFor)
+	target, ok, _ := b.selectRoute(context.Background(), row, &action, app.RoutePreview)
+	return target, ok
 }
 
 // offerRoute binds only a real offer. Host checks, previews and a later
@@ -25,16 +21,15 @@ func (b *Bridge) offerRoute(ctx context.Context, row job.Row, action *job.HumanA
 		target, ok := b.resolveHumanActionURL(*action, row)
 		return target, ok, nil
 	}
+	return b.selectRoute(ctx, row, action, app.RouteOffer)
+}
+
+func (b *Bridge) selectRoute(ctx context.Context, row job.Row, action *job.HumanAction, mode app.ActionRouteMode) (string, bool, error) {
 	if b.svc != nil && b.svc.LibKey != nil {
-		return b.svc.ResolveActionURL(ctx, action, row, app.RouteOffer)
-	}
-	inst, _ := b.cfg.InstitutionFor(row.Policy.Resolver)
-	if !job.IsLibKeyHandoff(action.Detail) && inst.LibKeyMode != config.LibKeyModeLink {
-		target, ok := app.ResolveHumanActionURL(*action, row, b.cfg.InstitutionFor)
-		return target, ok, nil
+		return b.svc.ResolveActionURL(ctx, action, row, mode)
 	}
 	svc := app.Service{Config: b.cfg, Jobs: b.jobs}
-	return svc.ResolveActionURL(ctx, action, row, app.RouteOffer)
+	return svc.ResolveActionURL(ctx, action, row, mode)
 }
 
 func (b *Bridge) libraryDetail(row job.Row) string {

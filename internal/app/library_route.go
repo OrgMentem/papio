@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"strings"
 
 	"papio/internal/config"
 	"papio/internal/job"
@@ -78,12 +79,20 @@ const (
 	RoutePreview ActionRouteMode = iota
 	RouteOffer
 	RouteRefresh
+	RouteStage // Select on a local copy; the permit transaction binds the route.
 )
 
 // ResolveActionURL selects the target and its route class from one cache read.
 // Only explicit opens may refresh. Previews (including reads inside a store
 // transaction) never write, and a cache change alone cannot relabel a live tab.
 func (s *Service) ResolveActionURL(ctx context.Context, action *job.HumanAction, row job.Row, mode ActionRouteMode) (string, bool, error) {
+	if action.Kind == "manual_download" {
+		if route, _, found := strings.Cut(action.Detail, "\n"); found && (job.IsLibKeyHandoff(route) || route == job.OpenURLFallbackDetail) {
+			manual := *action
+			manual.Detail = route
+			action = &manual
+		}
+	}
 	target, ok := ResolveHumanActionURL(*action, row, s.Config.InstitutionFor)
 	if !ok || action.Detail == job.OpenURLFallbackDetail || action.Detail == InstitutionalBookOpenURLHandoffDetail || job.IsPublisherHandoff(*action) {
 		return target, ok, nil
@@ -117,6 +126,9 @@ func (s *Service) ResolveActionURL(ctx context.Context, action *job.HumanAction,
 		detail = InstitutionalOpenURLHandoffDetail
 	default:
 		return target, ok, nil
+	}
+	if mode == RouteStage && detail != action.Detail {
+		action.SelectLibraryRoute(detail)
 	}
 	if action.Kind == "openurl_handoff" && (mode == RouteRefresh || mode == RouteOffer && detail != action.Detail) {
 		if err := s.Jobs.BindLibraryRoute(ctx, action, detail); err != nil {

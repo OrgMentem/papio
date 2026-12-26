@@ -31,9 +31,19 @@ func HandoffAccess(detail string) AccessClassification {
 // BindLibraryRoute records what this attempt will open, not what an earlier
 // lookup suggested. A refresh can outlive the action that requested it.
 func (js *Store) BindLibraryRoute(ctx context.Context, action *HumanAction, detail string) error {
+	return bindLibraryRoute(ctx, js.S.DB(), action, detail)
+}
+
+// SelectLibraryRoute stages the classification for admission without writing it.
+func (action *HumanAction) SelectLibraryRoute(detail string) {
+	access := HandoffAccess(detail)
+	action.Detail, action.RequiresAuth, action.BlockedBy = detail, access.requiresAuth, access.blockedBy
+}
+
+func bindLibraryRoute(ctx context.Context, db dbtx, action *HumanAction, detail string) error {
 	if action.Detail == detail {
 		var current bool
-		err := js.S.DB().QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM human_actions
+		err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM human_actions
 			WHERE id=? AND revision=? AND job_id=? AND kind='openurl_handoff' AND status='open')`,
 			action.ID, action.Revision, action.JobID).Scan(&current)
 		if err != nil {
@@ -44,11 +54,12 @@ func (js *Store) BindLibraryRoute(ctx context.Context, action *HumanAction, deta
 		}
 		return nil
 	}
-	access := HandoffAccess(detail)
-	result, err := js.S.DB().ExecContext(ctx, `UPDATE human_actions
+	next := *action
+	next.SelectLibraryRoute(detail)
+	result, err := db.ExecContext(ctx, `UPDATE human_actions
 		SET detail=?, requires_auth=?, blocked_by=?, revision=revision+1
 		WHERE id=? AND revision=? AND job_id=? AND kind='openurl_handoff' AND status='open' AND detail=?`,
-		detail, access.requiresAuth, access.blockedBy, action.ID, action.Revision, action.JobID, action.Detail)
+		detail, next.RequiresAuth, next.BlockedBy, action.ID, action.Revision, action.JobID, action.Detail)
 	if err != nil {
 		return err
 	}
@@ -57,7 +68,7 @@ func (js *Store) BindLibraryRoute(ctx context.Context, action *HumanAction, deta
 	} else if n != 1 {
 		return ErrConflict
 	}
-	action.Detail, action.RequiresAuth, action.BlockedBy = detail, access.requiresAuth, access.blockedBy
+	*action = next
 	action.Revision++
 	return nil
 }
