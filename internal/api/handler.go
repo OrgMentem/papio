@@ -635,6 +635,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"bundle.export_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return exportBundleV2(ctx, raw, system)
 		},
+		"profile.snapshot_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return profileSnapshot(ctx, raw, system)
+		},
 		"doctor.run": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return runDoctor(ctx, raw, system)
 		},

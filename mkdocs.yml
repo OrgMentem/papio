@@ -94,6 +94,7 @@ nav:
       - Getting started: guide/getting-started.md
       - User guide: guide/user-guide.md
       - "Filing: Zotero, papis & more": guide/hooks.md
+      - Back up or move a profile: guide/backup-and-move.md
       - Use in a coding agent: guide/agent-skill.md
       - Troubleshooting: guide/troubleshooting.md
   - Concepts:

@@ -636,3 +636,19 @@ saved and reported as waiting for a restart.
 restart, and a settings page would have needed a second store that could drift
 from the file. Sources, institutions and access mode stay restart-only because
 running work reads them without a safe point to swap them.
+
+## Profile snapshot and restore
+
+**Decision:** ADR-0034 adds one file format, `papio-profile-snapshot/1`, for a
+whole profile. The running daemon copies the database in one read transaction,
+then adds each validated PDF that copy names, the campaign and batch manifests,
+and the config, all listed with SHA-256 digests. Credentials never travel; the
+config keeps references only. Command lines, files awaiting review, captures
+and logs are left out unless asked for. Restore verifies everything before it
+creates a new data directory and config, and it never fills or replaces an
+existing one.
+
+**Why:** A bundle carries one paper. The profile was spread over a live
+database, a PDF tree and separate files, with no supported way to copy it. A
+snapshot gives a backup that can be checked, a way to move computers, and a
+copy to experiment on, without taking secrets or page captures along.

@@ -125,6 +125,7 @@ func newRoot(opt *options) *cobra.Command {
 		newBundleCommand(opt),
 		newDoctorCommand(opt),
 		newZotioCommand(opt),
+		newSnapshotCommand(opt),
 		newDaemonCommand(opt),
 		newNativeHostCommand(opt),
 		newMCPCommand(opt),

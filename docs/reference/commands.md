@@ -26,6 +26,28 @@ These flags are available on every command. `--version` is not one of them: it i
 | `--config` | `string` |  | config TOML path |
 | `--json` | `bool` | `false` | emit structured JSON |
 
+## `papio access-gaps`
+
+Show which journals and years your access did not cover
+
+Group the papers papio could not get for lack of access by journal, ISSN and decade.
+
+library_refused counts papers your library's route was asked for and did not provide.
+library_not_asked counts papers with no open copy for which no library route was tried
+(conservative mode, or no resolver configured); it says nothing about your library.
+Temporary failures, identity problems and jobs still waiting for you are not counted.
+The report is computed from the local store and is never sent anywhere. Use
+"papio export gaps" to write a file for your library.
+
+```
+papio access-gaps [flags]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--limit` | `int` | `20` | maximum journals (1-200) |
+| `--refused-only` | `bool` | `false` | only papers your library's route was asked for and did not provide |
+
 ## `papio acquire`
 
 Submit one paper-acquisition request
@@ -407,6 +429,7 @@ papio batch report <batch-id|latest> [flags]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--format` | `string` |  | report format: text (default) or csv, one row per original record |
 | `--markdown` | `bool` | `false` | emit an agent-ready Markdown digest |
 
 ## `papio bench`
@@ -567,8 +590,12 @@ papio campaign preview <id>
 Return one outcome for every original source record
 
 ```
-papio campaign report <id>
+papio campaign report <id> [flags]
 ```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--format` | `string` |  | report format: text (default) or csv, one row per original record |
 
 ### `papio campaign resume`
 
@@ -682,6 +709,23 @@ Show agent configuration without revealing credentials
 papio config agent status
 ```
 
+### `papio config apply`
+
+Change settings from a JSON patch, live where the daemon can
+
+Read a JSON merge patch from PATCH-FILE ('-' for standard input), check the result with the same rules as config.toml, save it, and load the live settings into the running daemon. The members are the TOML tables and keys, for example {"notify":{"preset":"quiet"}}; null resets a key to its default or removes a named table; a list is replaced as a whole.
+
+--revision is the revision 'papio config show' printed. If the file changed since then, nothing is saved. Saving rewrites config.toml, so its comments and layout are lost; the previous file is kept as config.toml.bak (mode 0600), which can hold plaintext secrets. A patch cannot set a literal credential (use 'papio config credentials') or data_dir.
+
+```
+papio config apply PATCH-FILE [flags]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--dry-run` | `bool` | `false` | check the patch and report its effect without saving |
+| `--revision` | `string` |  | required: the revision from 'papio config show' that the patch was made for |
+
 ### `papio config credentials`
 
 Manage integration credentials in the OS store or environment
@@ -769,6 +813,16 @@ papio config init [flags]
 | `--email` | `string` |  | contact email for polite APIs |
 | `--force` | `bool` | `false` | replace an existing config and reset every other setting |
 
+### `papio config reload`
+
+Load live settings from an edited config.toml into the running daemon
+
+Read the configuration file again and load its live settings ([notify] except the webhook credential, [drive] and [actions]) into the daemon without a restart. The file is not changed. Every other changed setting is listed as waiting for a restart. If the file is not valid, the daemon keeps its current settings.
+
+```
+papio config reload
+```
+
 ### `papio config set-access-mode`
 
 Change access_mode in the existing config and keep every other setting
@@ -777,6 +831,16 @@ Set access_mode to conservative, assisted, or delegated in the existing configur
 
 ```
 papio config set-access-mode MODE
+```
+
+### `papio config show`
+
+Show the configuration file's settings and revision, without secrets
+
+Show every setting in the configuration file, layered over the defaults, and the revision that 'papio config apply' needs. Literal credentials, command lines and patron references are never printed; [redacted] marks one that is set. A setting marked 'restart' takes effect only when the daemon next starts. The daemon reads the file, so this command starts it when needed.
+
+```
+papio config show
 ```
 
 ## `papio daemon`
@@ -967,8 +1031,8 @@ papio export
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--force` | `bool` | `false` | replace the -o file when it already exists (without it, an existing file is refused) |
-| `--format` | `string` |  | citation format: csl-json, ris, or bibtex (default csl-json, inferred from -o's extension) |
-| `--include-duplicates` | `bool` | `false` | keep records whose canonical identity repeats instead of collapsing them |
+| `--format` | `string` |  | citation format: csl-json, ris, or bibtex (default csl-json, inferred from -o's extension); gaps also takes csv, its default |
+| `--include-duplicates` | `bool` | `false` | keep records whose canonical identity repeats instead of collapsing them (export search keeps them unless this is false) |
 | `-o, --output` | `string` |  | write citations to this file instead of stdout (required with --json) |
 
 ### `papio export batch`
@@ -985,11 +1049,30 @@ papio export batch <batch-id> [flags]
 
 ### `papio export campaign`
 
-Export every distinct work staged in a campaign (read-only: no daemon call); unparseable source records are skipped and counted
+Export every distinct work staged in a campaign (no daemon call); unparseable source records are skipped and counted
 
 ```
 papio export campaign <campaign-id>
 ```
+
+### `papio export gaps`
+
+Export access gaps for your library: journals as CSV, or the papers as CSL-JSON, RIS or BibTeX
+
+Write the papers your access did not cover to a file you can hand to your library.
+
+CSV (the default here) has one row per journal and decade. The citation formats list
+the papers, for example to batch interlibrary-loan requests. Neither carries URLs,
+job ids or session data, and papio sends the file nowhere. Pass --refused-only to
+leave out papers your library was never asked for.
+
+```
+papio export gaps [flags]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--refused-only` | `bool` | `false` | only papers your library's route was asked for and did not provide |
 
 ### `papio export job`
 
@@ -1020,7 +1103,7 @@ papio export ledger [flags]
 
 ### `papio export search`
 
-Export the rows of a saved search snapshot (read-only: no daemon call)
+Export the rows of a saved search snapshot, one record per row (no daemon call)
 
 ```
 papio export search <snapshot-file> [--keys k1,k2] [flags]
@@ -1381,6 +1464,20 @@ papio jobs filing retry <job-id> [flags]
 | --- | --- | --- | --- |
 | `--destination` | `string` |  | journaled folder destination; default is the configured folder |
 
+### `papio jobs forget`
+
+Forget acquisition history and temporary files without deleting delivered files
+
+Cancel an active job and forget its acquisition history and temporary files. Published PDFs, exported files and library attachments stay in place. This cannot be undone.
+
+```
+papio jobs forget <job-id> [flags]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--confirm` | `bool` | `false` | confirm the removal; it cannot be undone |
+
 ### `papio jobs get`
 
 Show one job with events and actions
@@ -1703,12 +1800,40 @@ papio notify test <category> [flags]
 | --- | --- | --- | --- |
 | `--webhook` | `bool` | `false` | send the test through the configured webhook instead of the desktop |
 
+## `papio pause`
+
+Stop all acquisition until 'papio resume'
+
+Pause stops everything papio starts by itself: resolving, open-access
+downloads, document-delivery requests and checks, browser offers, the paced
+drive, watches and Zotero import retries. A step that is already running finishes.
+
+New requests are accepted and stay queued. The browser stays connected, a
+paper you open yourself still opens, and a PDF it downloads is still filed.
+The pause survives a daemon restart.
+
+```
+papio pause [flags]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--reason` | `string` |  | note shown wherever the pause is reported (at most 200 characters) |
+
 ## `papio pulse`
 
 Show the daemon's current work pulse
 
 ```
 papio pulse
+```
+
+## `papio resume`
+
+Continue acquisition after 'papio pause'
+
+```
+papio resume
 ```
 
 ## `papio search`
@@ -1753,17 +1878,71 @@ papio search acquire <snapshot> [flags]
 Save a bounded search result set for explicit selection
 
 ```
-papio search save <snapshot> <query> [flags]
+papio search save <snapshot> [query] [flags]
 ```
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--cited-by` | `string` |  | DOI to find papers it cites (backward references; OpenAlex cited_by: filter) |
+| `--cites` | `string` |  | DOI to find papers citing it (forward citations; OpenAlex cites: filter) |
 | `--limit` | `int` | `20` | maximum selected search candidates (1-50) |
 | `--new-only` | `bool` | `false` | fill the bounded snapshot with unowned results |
 | `--oa-only` | `bool` | `false` | open-access results only |
+| `--related-to` | `string` |  | DOI to find OpenAlex-related papers (related_to: filter) |
 | `--source` | `string` |  | configured discovery backend |
 | `--year-from` | `int` | `0` | minimum publication year |
 | `--year-to` | `int` | `0` | maximum publication year |
+
+## `papio snapshot`
+
+Save and restore papio state, not your library
+
+```
+papio snapshot
+```
+
+### `papio snapshot create`
+
+Write a verified snapshot of this profile while the daemon runs
+
+Write a verified snapshot of this profile while the daemon runs.
+
+The file holds the database, papio’s stored PDFs, campaign and batch manifests, and the config. It does not back up your library. It never holds credentials: the config keeps only references to them. The file is not encrypted, and it shows what you have been reading.
+
+```
+papio snapshot create <file> [flags]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--include-commands` | `bool` | `false` | keep command lines in the config (hooks.on_ready, agent.command, library commands), which can contain secrets |
+| `--include-diagnostics` | `bool` | `false` | also copy page captures and logs, which can hold page text and URLs |
+| `--include-quarantine` | `bool` | `false` | also copy files that still wait for validation or your review |
+| `--skip-damaged` | `bool` | `false` | leave out stored PDFs that are missing or damaged instead of failing |
+
+### `papio snapshot restore`
+
+Create a new profile from a snapshot
+
+Create a new profile from a snapshot.
+
+The data directory must be new or empty and the config file must not exist; restore never replaces a profile. Everything is verified before either is created. Use --config and --data-dir to restore beside an existing profile.
+
+```
+papio snapshot restore <file> [flags]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--data-dir` | `string` |  | new or empty data directory for the profile (default: papio's standard data directory) |
+
+### `papio snapshot verify`
+
+Check that a snapshot is complete and that this papio can restore it
+
+```
+papio snapshot verify <file>
+```
 
 ## `papio stats`
 

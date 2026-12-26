@@ -159,6 +159,15 @@ files awaiting adoption now live in the adoption root itself
 these. Review and minimize them before sharing a bug report; they describe
 what you have been reading.
 
+**Profile snapshots.** `papio snapshot create` writes a file that you choose. It
+holds the database, your validated PDFs, campaign and batch manifests, and the
+config, including the email address and any patron reference in it. It never
+holds an API key, a token or a webhook URL; credential references stay, and
+they contain no secret. Page captures and logs, files that wait for validation
+or review, and command lines in the config are left out unless you ask for them.
+The file is not encrypted, and *papio* does not upload it. See
+[Back up or move a profile](guide/backup-and-move.md).
+
 **Adapter evidence.** Reaching a provider with no adapter can create a sanitized
 diagnostic capture, but *papio* never uploads it, opens a public issue, or sends
 telemetry. Review and minimize a capture before sharing it yourself. Sanitized HTML
