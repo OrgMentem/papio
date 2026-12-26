@@ -32582,25 +32582,32 @@ function daemonCancel(jobID: string, seq: number): unknown {
 }
 const trackedTab = (h: Harness, id: string) => h.backend.store.activeJobs.find((j) => j.job_id === id)?.tab_id ?? -1;
 
-test("the operator's own group titled papio is not merged into papio's group and closed", async () => {
-  const { h } = await tabGroupHarness();
-  const mine = await h.tabs.create({ url: "https://github.com/me/papio", active: false, windowId: 1 });
-  h.tabs.patch(mine.id!, { groupId: 900, lastAccessed: h.clock.now });
-  h.tabGroups!.live.set(900, { id: 900, collapsed: false, title: "papio", windowId: 1 });
-  await h.port.inbound(jobOffer("job_group_first"));
-  const papioGroup = h.backend.store.handoffGroupID;
-  expect(papioGroup).not.toBe(900);
-  expect(h.tabs.snapshot(mine.id!)?.groupId).toBe(900);
-  // A second fold (next paper, keepalive).
-  const ka = await h.tabs.create({ url: "https://resolver.example.edu/", active: false });
-  await h.bridge.foldKeepaliveTab(ka.id!);
-  const groupAfter = h.tabs.snapshot(mine.id!)?.groupId;
-  h.clock.now += 31 * 60_000;
-  void h.bridge.reconcileOwnedTabs();
-  for (let i = 0; i < 300; i += 1) await Promise.resolve();
-  expect(h.tabs.removed).not.toContain(mine.id!);
-  expect(groupAfter).toBe(900);
-});
+for (const ceded of [false, true])
+  test(`a group titled papio ${ceded ? "that holds a ceded tab stays the operator's" : "from before a browser restart is merged and swept"}`, async () => {
+    const { h } = await tabGroupHarness();
+    const old = await h.tabs.create({ url: "https://github.com/me/papio", active: false, windowId: 1 });
+    h.tabs.patch(old.id!, { groupId: 900, lastAccessed: h.clock.now });
+    h.tabGroups!.live.set(900, { id: 900, collapsed: false, title: "papio", windowId: 1 });
+    await h.port.inbound(jobOffer("job_group_first"));
+    const papioGroup = h.backend.store.handoffGroupID;
+    expect(papioGroup).not.toBe(900);
+    if (ceded) {
+      // The operator moved a paper's tab into the group, and papio ceded it.
+      const moved = trackedTab(h, "job_group_first");
+      h.tabs.patch(moved, { groupId: 900 });
+      await (h.bridge as unknown as { surfaces: { cedeOwnedTab(id: number, binding: undefined, reason: string): Promise<void> } })
+        .surfaces.cedeOwnedTab(moved, undefined, "pinned_or_moved_out");
+      h.tabs.patch(old.id!, { groupId: 900 });
+    }
+    const ka = await h.tabs.create({ url: "https://resolver.example.edu/", active: false });
+    await h.bridge.foldKeepaliveTab(ka.id!);
+    const groupAfter = h.tabs.snapshot(old.id!)?.groupId;
+    h.clock.now += 31 * 60_000;
+    void h.bridge.reconcileOwnedTabs();
+    for (let i = 0; i < 300; i += 1) await Promise.resolve();
+    expect(groupAfter).toBe(ceded ? 900 : h.backend.store.handoffGroupID!);
+    expect(h.tabs.removed.includes(old.id!)).toBe(!ceded);
+  });
 
 test("a paper's tab in the first window's papio group closes after a second window got its own group", async () => {
   const { h } = await tabGroupHarness({ ...emptyStore(), authEvidenceByOrigin: { "https://resolver.example.edu": 1_700_000_000_000 } });
@@ -32737,4 +32744,16 @@ test("a permission grant that wakes the worker clears the stored provider blocke
   release();
   await Promise.all([starting, granted]);
   expect(h.backend.store.blockedProviderHosts ?? []).toEqual([]);
+});
+
+test("a recorded tab the operator moved to their own papio group in another window stays open", async () => {
+  const { h } = await tabGroupHarness();
+  await h.port.inbound(jobOffer("job_group_moved"));
+  const tab = trackedTab(h, "job_group_moved");
+  h.tabGroups!.live.set(900, { id: 900, collapsed: false, title: "papio", windowId: 2 });
+  h.tabs.patch(tab, { windowId: 2, groupId: 900 });
+  const from = h.port.posted.length;
+  await h.port.inbound(daemonCancel("job_group_moved", 9) as never);
+  await answerCloseRequests(h, from, 1, "unclaimed");
+  expect(h.tabs.removed).not.toContain(tab);
 });

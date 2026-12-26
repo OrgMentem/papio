@@ -3793,6 +3793,10 @@ export class Bridge {
       filedJobs: this.toasts.filedJobs,
       noteFiledPaperClosed: (jobID, url) =>
         this.toasts.noteFiledPaperClosed(jobID, url),
+      isWindowHandoffGroup: async (groupID, windowID) =>
+        windowID !== undefined &&
+        this.handoffGroupIDsByWindow.get(windowID) === groupID &&
+        (await this.knownHandoffGroup(groupID, windowID)) !== undefined,
       knownHandoffGroup: (groupID, windowID) =>
         this.knownHandoffGroup(groupID, windowID),
       focusManagedTab: (tabID) => this.focusManagedTab(tabID),
@@ -6299,9 +6303,9 @@ export class Bridge {
   }
 
   /** Merge legacy duplicates before another tab is added, so adoption repairs
-   * old reload races instead of merely avoiding the next one. A group with no
-   * owned member is the operator's own, whatever its title: merging it would
-   * put their tabs where papio closes cold ones. */
+   * old reload races instead of merely avoiding the next one. Every "papio"
+   * group counts, a group a browser restart restored included. Only a group
+   * that holds a tab papio ceded to the operator stays where it is. */
   private async foldDuplicateHandoffGroups(
     primary: TabGroupInfo,
     candidates: TabGroupInfo[],
@@ -6312,7 +6316,7 @@ export class Bridge {
     if (tabs.group === undefined || tabs.query === undefined) return;
     for (const duplicate of candidates) {
       if (duplicate.id === primary.id) continue;
-      if (!(await this.surfaces.groupHasOwnedMember(duplicate, ledger))) continue;
+      if (await this.surfaces.groupHasCededMember(duplicate, ledger)) continue;
       try {
         const tabIDs = (await tabs.query({ groupId: duplicate.id }))
           .filter(

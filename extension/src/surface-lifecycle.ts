@@ -230,6 +230,8 @@ export interface SurfaceLifecycleContext {
   readonly filedJobs: ReadonlySet<string>;
   /** Offer a filed paper back after papio closed a tab that showed it. */
   noteFiledPaperClosed(jobID: string, url: string): void;
+  /** Whether this is the papio group papio made or adopted in that window. */
+  isWindowHandoffGroup(groupID: number, windowID: number | undefined): Promise<boolean>;
   knownHandoffGroup(
     groupID: number,
     windowID: number | undefined,
@@ -379,23 +381,17 @@ export class SurfaceLifecycle {
     }
     const inWorkWindow =
       tab.windowId !== undefined && tab.windowId === this.ctx.store().workWindowID;
-    // Each window has its own papio group and the store remembers one of them,
-    // so any other is recognized by title. A title proves nothing about a tab
-    // papio never recorded: there the group must also hold one papio owns.
-    let inPapioGroup =
-      tab.groupId !== undefined && tab.groupId === this.ctx.store().handoffGroupID;
-    if (!inPapioGroup && tab.groupId !== undefined && tab.groupId >= 0) {
-      const group = await this.ctx.knownHandoffGroup(tab.groupId, tab.windowId);
-      inPapioGroup =
-        group !== undefined &&
-        (!unledgeredContainer ||
-          (await this.groupHasOwnedMember(group, await this.snapshotTabLedger())));
-    }
+    // Each window has its own papio group and the store remembers one of them.
+    // The others count only when papio made or adopted them: a title alone
+    // does not put a tab in papio's group.
+    const inPapioGroup =
+      tab.groupId !== undefined &&
+      tab.groupId >= 0 &&
+      (tab.groupId === this.ctx.store().handoffGroupID ||
+        (await this.ctx.isWindowHandoffGroup(tab.groupId, tab.windowId)));
     // An unrecorded tab is papio's only by GROUP membership. The work window
-    // is adopted from wherever papio's tabs live, which is the operator's own
-    // window whenever the group sits there, so window membership alone would
-    // hand the operator's tabs to this sweep. Measured live 2026-09-23: it
-    // closed the operator's own reading tab.
+    // is not evidence: the operator's own tabs can be in it. Measured live
+    // 2026-09-23: window membership closed the operator's own reading tab.
     if (
       !rollbackPrivate &&
       !materializationCleanup &&
@@ -1296,9 +1292,27 @@ export class SurfaceLifecycle {
     }
   }
 
+  /** Whether the group holds a tab papio still owns. A ceded tab is the
+   * operator's, so it is no evidence that its group is papio's. */
   async groupHasOwnedMember(
     group: TabGroupInfo,
     ledger: Record<string, SurfaceBirthRecord>,
+  ): Promise<boolean> {
+    return this.groupHasRecordedMember(group, ledger, false);
+  }
+
+  /** Whether the operator has a tab in this group that papio ceded to them. */
+  async groupHasCededMember(
+    group: TabGroupInfo,
+    ledger: Record<string, SurfaceBirthRecord>,
+  ): Promise<boolean> {
+    return this.groupHasRecordedMember(group, ledger, true);
+  }
+
+  private async groupHasRecordedMember(
+    group: TabGroupInfo,
+    ledger: Record<string, SurfaceBirthRecord>,
+    ceded: boolean,
   ): Promise<boolean> {
     const tabs = this.deps.tabs;
     if (tabs.query === undefined) return false;
@@ -1310,6 +1324,8 @@ export class SurfaceLifecycle {
     }
     for (const tab of members) {
       if (tab.id === undefined) continue;
+      const record = ledger[String(tab.id)];
+      if (record === undefined || surfaceIsCeded(record) !== ceded) continue;
       if ((await this.ownedMemberTab(tab.id, ledger)) !== undefined)
         return true;
     }

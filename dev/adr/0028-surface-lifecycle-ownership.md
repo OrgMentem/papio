@@ -252,6 +252,11 @@ opener's group and papio never recorded.
   a URL. A newborn child is warm by both measures, so the moment before it is
   recorded can never close it. No `provider_outcome` is sent and no toast is
   raised.
+- **Which "papio" groups are papio's.** Every group with that title is merged
+  into the window's papio group, so groups that a browser restart restored are
+  swept too. One exception: a group that holds a tab papio ceded to the
+  operator is neither merged nor adopted. A close outside the stored group
+  needs a group papio made or adopted in that window.
 
 This collides with two bans in Decision 4: it is a universal backstop over a
 container, and it uses age (last access) as liveness. The operator's decision

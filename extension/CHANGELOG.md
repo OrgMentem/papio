@@ -259,10 +259,10 @@ for the full pre-split extension history.
 - **A finished paper's tab closes in every window.** With papers in the tab
   groups of two windows, *papio* could close only those in the group it used
   last; the others stayed open for good.
-- **Your own tab group named "papio" stays yours.** *papio* merged any group
-  with that name into its own group in the same window, and later closed the
-  tabs that had been in it. It now merges only groups that hold a tab it
-  opened.
+- **A tab group that holds a tab you took over is left alone.** When *papio*
+  has handed a tab to you, it no longer merges the "papio" group around that
+  tab into its own group. Every other group named "papio" is still *papio*'s,
+  so groups restored by a browser restart are merged and cleaned up.
 - **Scanning a Cochrane review no longer lists its own sections as papers.**
   Language, section and PDF links were read as DOIs such as
   `…CD013850.pub2/full/en`, which no registry knows. They now name the review
