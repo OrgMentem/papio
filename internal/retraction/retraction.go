@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
@@ -140,8 +141,9 @@ type Sentinel struct {
 	libraryDOIs LibraryDOILister
 	now         func() time.Time
 
-	mu      sync.Mutex
-	sweepMu sync.Mutex
+	reportedOnly bool
+	mu           sync.Mutex
+	sweepMu      sync.Mutex
 }
 
 // New constructs a sentinel with production defaults.
@@ -536,39 +538,54 @@ func (s *Sentinel) SnapshotItems(ctx context.Context, tx *sql.Tx) ([]triage.Item
 	if s == nil {
 		return nil, nil
 	}
-	s.mu.Lock()
-	cached, ok, cacheErr := s.readCacheDetailed()
-	s.mu.Unlock()
-	if !ok {
-		if cacheErr != nil {
-			// An existing cache that cannot be read may hide published
-			// notices; report it as unavailable instead of an empty inbox.
-			return nil, cacheErr
-		}
+	// The caller may already hold the database connection. Do not wait
+	// for a writer holding s.mu and waiting for that connection. Both
+	// snapshots publish by atomic rename.
+	dataset, cacheErr := s.inboxDataset()
+	reported, reportedErr := s.readReported()
+	if cacheErr != nil {
+		// An existing cache that cannot be read may hide published
+		// notices; report it as unavailable instead of an empty inbox.
+		return nil, cacheErr
+	}
+	if reportedErr != nil {
+		return nil, reportedErr
+	}
+	if len(dataset) == 0 && len(reported) == 0 {
 		return nil, nil
 	}
 	acked, err := s.acknowledged(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	findings := make([]Finding, 0, len(cached.Notices))
-	for _, finding := range cached.Notices {
-		if acked[findingKey(finding)] {
-			continue
-		}
+	notices := pendingNotices(dataset, reported, acked)
+	findings := make([]Finding, 0, len(notices))
+	for _, finding := range notices {
 		findings = append(findings, finding)
 	}
 	sort.Slice(findings, func(i, j int) bool { return findings[i].DOI < findings[j].DOI })
 	items := make([]triage.Item, 0, len(findings))
-	seenNotices := make(map[string]bool, len(findings))
 	for _, finding := range findings {
-		if seenNotices[noticeKey(finding)] {
-			continue
-		}
-		seenNotices[noticeKey(finding)] = true
 		title := strings.TrimSpace(finding.Title)
 		if title == "" {
 			title = "Library update notice"
+		}
+		nature := finding.Nature
+		label := string(nature)
+		if nature == problematicJournal {
+			// Keep the negotiated concern carrier, but identify the journal,
+			// not the article, as the subject of the warning.
+			nature = NatureConcern
+			label = "Problematic journal"
+			title = "LibKey flagged the journal: " + title
+		}
+		facts := []triage.Fact{{Label: "Nature", Text: label}}
+		if _, exists := reported[reportKey(finding)]; exists {
+			source := "LibKey"
+			if _, matched := dataset[findingKey(finding)]; matched {
+				source = "Retraction Watch and LibKey"
+			}
+			facts = append(facts, triage.Fact{Label: "Source", Text: source})
 		}
 		links := []triage.Link{}
 		ops := []string{"dismiss"}
@@ -580,11 +597,11 @@ func (s *Sentinel) SnapshotItems(ctx context.Context, tx *sql.Tx) ([]triage.Item
 			Kind:  triage.KindRetraction,
 			ID:    triage.RetractionIDPrefix + finding.DOI,
 			Title: title,
-			Facts: []triage.Fact{{Label: "Nature", Text: string(finding.Nature)}},
+			Facts: facts,
 			Links: links,
 			Ops:   ops,
 			Retraction: &triage.Retraction{
-				DOI: finding.DOI, Nature: string(finding.Nature), NoticedAt: finding.NoticedAt,
+				DOI: finding.DOI, Nature: string(nature), NoticedAt: finding.NoticedAt,
 				NoticeDOI: finding.NoticeDOI,
 			},
 		})
@@ -607,39 +624,59 @@ func (s *Sentinel) AcknowledgeRetraction(ctx context.Context, itemID string) (bo
 		return false, sql.ErrNoRows
 	}
 	s.mu.Lock()
-	cached, cacheOK, cacheErr := s.readCacheDetailed()
-	s.mu.Unlock()
-	if !cacheOK {
-		if cacheErr != nil {
-			return false, cacheErr
-		}
-		return false, sql.ErrNoRows
+	defer s.mu.Unlock()
+	dataset, cacheErr := s.inboxDataset()
+	reported, reportedErr := s.readReported()
+	if cacheErr != nil {
+		return false, cacheErr
 	}
-	var target Finding
-	found := false
-	for _, finding := range cached.Notices {
-		if finding.DOI != doi {
-			continue
-		}
-		if !found || prefer(finding, target) {
-			target, found = finding, true
-		}
+	if reportedErr != nil {
+		return false, reportedErr
 	}
+	acked, err := s.acknowledged(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	target, found := pendingNotices(dataset, reported, acked)[doi]
 	if !found {
+		for _, f := range dataset {
+			if f.DOI == doi {
+				return false, nil
+			}
+		}
+		for _, r := range reported {
+			if r.DOI == doi {
+				return false, nil
+			}
+		}
 		return false, sql.ErrNoRows
 	}
-	result, err := s.store.DB().ExecContext(ctx, `
+	if _, exists := dataset[findingKey(target)]; exists {
+		if err := s.ackDataset(ctx, target); err != nil {
+			return false, err
+		}
+	}
+	id := reportKey(target)
+	if r, exists := reported[id]; exists {
+		r.Dismissed = true
+		r.MatchedDOI = target.NoticeDOI
+		reported[id] = r
+		if err := s.writeReported(reported); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (s *Sentinel) ackDataset(ctx context.Context, target Finding) error {
+	_, err := s.store.DB().ExecContext(ctx, `
 		INSERT OR IGNORE INTO retraction_acks (doi, nature, notice_doi, acked_at)
 		VALUES (?, ?, ?, ?)`,
 		target.DOI, string(target.Nature), target.NoticeDOI, store.FormatTime(s.now()))
 	if err != nil {
-		return false, fmt.Errorf("retraction: acknowledge notice: %w", err)
+		return fmt.Errorf("retraction: acknowledge notice: %w", err)
 	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("retraction: acknowledge notice: %w", err)
-	}
-	return affected > 0, nil
+	return nil
 }
 
 // acknowledged reads the acknowledged notice keys. The snapshot transaction is
@@ -678,8 +715,23 @@ func (s *Sentinel) acknowledged(ctx context.Context, tx *sql.Tx) (map[string]boo
 
 // pruneAcks drops acknowledgements whose notice is no longer current, so the
 // table stays bounded by the live notice set and a reissued notice is shown
-// again rather than staying silently acknowledged forever.
+// again rather than staying silently acknowledged forever. Callers hold s.mu.
 func (s *Sentinel) pruneAcks(ctx context.Context, current map[string]Finding) error {
+	reported, err := s.readReported()
+	if err != nil {
+		return err
+	}
+	if len(reported) != 0 {
+		next := maps.Clone(reported)
+		if err := s.syncDismissals(ctx, current, next); err != nil {
+			return err
+		}
+		if !maps.Equal(next, reported) {
+			if err := s.writeReported(next); err != nil {
+				return err
+			}
+		}
+	}
 	acked, err := s.acknowledged(ctx, nil)
 	if err != nil {
 		return err
@@ -1278,7 +1330,7 @@ func (s *Sentinel) readCache() (cache, bool) {
 // readCacheDetailed reports why a cache is unusable. A missing file means no
 // sweep has published yet and carries no error; any other failure means an
 // existing cache cannot be read, which callers surface instead of an empty
-// result. Callers must hold s.mu.
+// result. Writers hold s.mu across read-modify-write operations.
 func (s *Sentinel) readCacheDetailed() (cache, bool, error) {
 	data, err := os.ReadFile(s.cachePath())
 	if err != nil {
@@ -1387,37 +1439,7 @@ func (s *Sentinel) writeCache(cached cache) error {
 	if len(cached.Notices) > maxNotices {
 		return fmt.Errorf("retraction: notice cache would hold %d notices, limit %d", len(cached.Notices), maxNotices)
 	}
-	if err := os.MkdirAll(s.dataDir, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(s.dataDir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(s.dataDir, ".retraction-cache-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(name, s.cachePath()); err != nil {
-		return err
-	}
-	return config.SyncDir(s.dataDir)
+	return s.replaceFile(s.cachePath(), data)
 }
 
 func decodeBoundedJSON(body io.Reader, maximum int64, destination any) error {

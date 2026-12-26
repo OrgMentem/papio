@@ -68,6 +68,15 @@ type Report struct {
 // The optional credential view supplies the daemon's resolved snapshot. Without
 // it, references remain unchecked and no OS credential store is accessed.
 func Run(ctx context.Context, cfg config.Config, db *store.Store, capability pdf.Capability, workerBinary string, discoverySource discovery.Source, credentials ...CredentialView) Report {
+	var budgets *budget.Manager
+	if db != nil {
+		budgets = budget.New(db)
+	}
+	return RunWithBudgets(ctx, cfg, db, capability, workerBinary, discoverySource, budgets, credentials...)
+}
+
+// RunWithBudgets shares the running daemon's provider pacing and durable gates.
+func RunWithBudgets(ctx context.Context, cfg config.Config, db *store.Store, capability pdf.Capability, workerBinary string, discoverySource discovery.Source, budgets *budget.Manager, credentials ...CredentialView) Report {
 	var checks []Check
 	add := func(name, status, detail, remediation string) {
 		checks = append(checks, Check{Name: name, Status: status, Detail: detail, Remediation: remediation})
@@ -437,6 +446,7 @@ func Run(ctx context.Context, cfg config.Config, db *store.Store, capability pdf
 	checkSourceCredentials(cfg, add, credentials...)
 	checkResolverBases(cfg, add)
 	checkEZproxy(cfg, add)
+	checkLibKey(ctx, cfg, budgets, add, credentials...)
 	checkDocumentDelivery(ctx, cfg, db, add, credentials...)
 	checkDiscoveryHealth(cfg, discoverySource, add)
 	sort.SliceStable(checks, func(i, j int) bool { return checks[i].Name < checks[j].Name })

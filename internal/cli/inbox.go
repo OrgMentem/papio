@@ -61,7 +61,7 @@ func newInboxCommand(opt *options) *cobra.Command {
 			if opt.jsonOutput {
 				return opt.printJSON(result)
 			}
-			_, err := fmt.Fprintf(opt.out, "pending: %d (watch hits: %d, actions: %d, retractions: %d)\n", result.PendingTotal, result.WatchHits, result.Actions, result.Retractions)
+			_, err := fmt.Fprintf(opt.out, "pending: %d (watch hits: %d, actions: %d, integrity notices: %d)\n", result.PendingTotal, result.WatchHits, result.Actions, result.Retractions)
 			return err
 		},
 	}
@@ -230,7 +230,14 @@ func printInboxItem(opt *options, item triage.Item) error {
 		// intact. Route it through StripTerminalControls like the watch-hit
 		// row above, or a poisoned retraction notice DOI injects ANSI/OSC
 		// escapes into `papio inbox`.
-		_, err := fmt.Fprintf(opt.out, "%s\t%s\t%s\n", store.StripTerminalControls(item.ID), item.Retraction.Nature, store.StripTerminalControls(item.Retraction.DOI))
+		nature := item.Retraction.Nature
+		for _, fact := range item.Facts {
+			if fact.Label == "Nature" {
+				nature = fact.Text
+				break
+			}
+		}
+		_, err := fmt.Fprintf(opt.out, "%s\t%s\t%s\n", store.StripTerminalControls(item.ID), store.StripTerminalControls(nature), store.StripTerminalControls(item.Retraction.DOI))
 		return err
 	case triage.KindPdfGrab:
 		// item.Title is the grab's label, which is derived from the captured

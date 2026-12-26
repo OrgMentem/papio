@@ -1201,13 +1201,19 @@ function previewButton(item: TriageSnapshotItem): HTMLButtonElement | null {
   return button;
 }
 
+function handoffSignInRequired(item: TriageSnapshotItem): boolean {
+  return item.auth_requirement === undefined
+    ? item.requires_auth === true
+    : item.auth_requirement === "true";
+}
+
 function operationOpenLabel(item: TriageSnapshotItem): string {
   if (item.kind === "watch_hit") return "Open result";
   // Manual download opens the item's first safe link; "Open tab" is reserved
   // for focusing an existing papio handoff tab.
   if (item.kind === "human_action" && item.action_kind === "manual_download") return "Open link";
   if (item.kind === "human_action" && item.action_kind === "openurl_handoff") {
-    return item.requires_auth === true ? "Sign in" : "Open page";
+    return handoffSignInRequired(item) ? "Sign in" : "Open page";
   }
   return "Open";
 }
@@ -1319,7 +1325,7 @@ const STATUS_META: Record<string, { glyph: string; label: string }> = {
   document_delivery: { glyph: "⇄", label: "Document delivery reconciliation" },
   downloads_access_required: { glyph: "⚠", label: "Downloads folder access needed" },
   watch_hit: { glyph: "✶", label: "New watch hit" },
-  retraction: { glyph: "!", label: "Retraction notice" },
+  retraction: { glyph: "!", label: "Integrity notice" },
 };
 
 const DELIVERY_STATE_LABELS: Record<TriageDelivery["state"], string> = {
@@ -1460,7 +1466,7 @@ function guidanceText(item: TriageSnapshotItem, blockedByChallenge: boolean): st
     case "manual_download":
       return missingAdapter(item) ? "No adapter yet - download this PDF manually" : "Download the PDF yourself - papio adopts it";
     case "openurl_handoff":
-      return item.requires_auth === true ? "Sign in to your institution" : "Open the page";
+      return handoffSignInRequired(item) ? "Sign in to your institution" : "Open the page";
     case "verify_identity":
       return "Review the PDF, then accept or reject";
     case "unsafe_pdf":
@@ -2399,7 +2405,7 @@ function render(): void {
 
   elements.list.replaceChildren();
   const actionGroups = [
-    renderGroup("retraction", "Retractions", actionItems.filter((item) => item.kind === "retraction")),
+    renderGroup("retraction", "Integrity notices", actionItems.filter((item) => item.kind === "retraction")),
     renderGroup("human_action", null, actionItems.filter((item) => item.kind === "human_action")),
     renderGroup("pdf_grab", "PDF grabs", actionItems.filter((item) => item.kind === "pdf_grab")),
   ];

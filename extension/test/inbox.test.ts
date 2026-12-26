@@ -407,7 +407,7 @@ test("renders rank-ordered bands, label:text facts, and only safe HTTPS links", 
   const page = await inboxDocument((message) => snapshotReply(fixture, message));
 
   expect(Array.from(page.document.querySelectorAll(".triage-group > h2"), (heading) => heading.textContent)).toEqual([
-    "Retractions (1)",
+    "Integrity notices (1)",
   ]);
   expect(Array.from(page.document.querySelectorAll(".triage-item h3"), (heading) => heading.firstChild?.textContent)).toEqual([
     "Retraction notice",
