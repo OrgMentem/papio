@@ -745,6 +745,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		pageBulkPMCIDFeature,
 		protocol.ZoteroAutoFetchFeature,
 		unavailableRecoveryFeature,
+		triageRetryFeature,
 	}
 	var grabs *grab.Service
 	var cohorts *batch.Cohorts

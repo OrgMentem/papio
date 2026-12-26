@@ -1125,6 +1125,7 @@ export interface ActivityResponsePayload {
 
 /** Gates the history page's "Couldn't get" list and its file picker. */
 export const UNAVAILABLE_RECOVERY_FEATURE = "unavailable_recovery_v1";
+export const TRIAGE_RETRY_FEATURE = "triage_retry_v1";
 
 export interface UnavailableListRequestPayload {
   request_id: string;

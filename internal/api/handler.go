@@ -276,6 +276,7 @@ func Router(system *bootstrap.System) ipc.Router {
 // The delayed callback lets the successful response flush before cancellation.
 func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) ipc.Router {
 	var updateRefreshInFlight atomic.Bool
+	approvals := &bulkApprovals{}
 	methods := map[string]ipc.MethodHandler{
 		"ping": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return ping(ctx, raw, system, &updateRefreshInFlight)
@@ -503,7 +504,7 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return cancelJob(ctx, raw, system)
 		},
 		"jobs.bulk_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return bulkJobs(ctx, raw, system)
+			return bulkJobs(ctx, raw, system, approvals)
 		},
 		"jobs.retry": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return retryJob(ctx, raw, system)

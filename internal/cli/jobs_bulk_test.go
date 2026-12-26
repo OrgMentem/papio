@@ -49,8 +49,7 @@ func TestBulkJobCommandsSendTheirFilter(t *testing.T) {
 		t.Fatalf("params = %+v, want %+v", *sent, want)
 	}
 	for _, args := range [][]string{
-		{"jobs", "cancel", "--provider", "a.example", "--confirm"},
-		{"jobs", "cancel", "--provider", "a.example", "--dry-run"},
+		{"jobs", "cancel", "--provider", "a.example"},
 		{"jobs", "redrive", "--provider", "a.example"},
 	} {
 		if _, sent, err := runBulkCommand(t, api.BulkPage{}, args...); err != nil || sent == nil || sent.Op != args[1] {
@@ -65,8 +64,8 @@ func TestBulkJobCommandsRefuseAmbiguousUse(t *testing.T) {
 		{"jobs", "retry", "--dry-run"},
 		{"jobs", "retry", "job_1", "--reason", "no_route"},
 		{"jobs", "retry", "job_1", "--dry-run"},
-		{"jobs", "cancel", "--provider", "a.example"},
-		{"jobs", "cancel", "job_1", "--confirm"},
+		{"jobs", "cancel", "--provider", "a.example", "--confirm", "approval_1"},
+		{"jobs", "cancel", "job_1", "--confirm", "approval_1"},
 		{"jobs", "redrive", "--provider", "a.example", "--revision", "1"},
 		{"jobs", "retry", "--state", "bogus"},
 		{"jobs", "retry", "--reason", "no_route", "--limit", "-1"},
@@ -76,6 +75,20 @@ func TestBulkJobCommandsRefuseAmbiguousUse(t *testing.T) {
 				t.Fatalf("err = %v, sent = %+v; want a refusal before any call", err, sent)
 			}
 		})
+	}
+}
+
+// The approval alone names the jobs: nothing else travels with it, and a
+// preview says that nothing changed and how to approve.
+func TestBulkCancelTakesOneApproval(t *testing.T) {
+	page := api.BulkPage{Approval: "approval_1", Jobs: []api.BulkRow{{JobID: "job_1", State: "queued", Outcome: "would_cancel"}}}
+	out, sent, err := runBulkCommand(t, page, "jobs", "cancel", "--state", "queued")
+	if err != nil || sent.Approval != "" || !strings.Contains(out, "nothing was cancelled") || !strings.Contains(out, "--confirm approval_1") {
+		t.Fatalf("preview: out = %q, sent = %+v, err = %v", out, sent, err)
+	}
+	_, sent, err = runBulkCommand(t, api.BulkPage{}, "jobs", "cancel", "--confirm", "approval_1")
+	if err != nil || !reflect.DeepEqual(*sent, api.BulkParams{Op: "cancel", Approval: "approval_1"}) {
+		t.Fatalf("approval: sent = %+v, err = %v", sent, err)
 	}
 }
 

@@ -1318,9 +1318,9 @@ func (js *Store) transition(ctx context.Context, jobID, from, to string, detail 
 		        selected_candidate_id = COALESCE(?, selected_candidate_id),
 		        lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END,
 		        lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
-		 WHERE id = ? AND state = ? AND acquisition_disposition = 'active'`,
+		 WHERE id = ? AND state = ? AND acquisition_disposition = 'active' AND (? = '' OR updated_at = ?)`,
 		to, now, nullable(cfg.retryAt), nullable(cfg.terminalReason), nullable(cfg.artifactSHA), cfg.candidateID,
-		releaseLease, releaseLease, jobID, from)
+		releaseLease, releaseLease, jobID, from, cfg.revision, cfg.revision)
 	if err != nil {
 		return err
 	}
@@ -1821,6 +1821,8 @@ type transitionCfg struct {
 	terminalReason string
 	artifactSHA    string
 	candidateID    any
+	// revision, when set, is the updated_at the job must still have.
+	revision string
 }
 
 // TransitionOpt customizes a transition.
@@ -2068,6 +2070,13 @@ func (js *Store) Cancel(ctx context.Context, jobID string, reason TerminalReason
 		}
 		return err
 	}
+}
+
+// CancelReviewed cancels a job only while it is still as a person saw it: in
+// state from, last updated at revision. Anything else is ErrConflict.
+func (js *Store) CancelReviewed(ctx context.Context, jobID, from, revision string, reason TerminalReason) error {
+	return js.transition(ctx, jobID, from, StateCancelled, map[string]any{"reason": string(reason)},
+		WithTerminalReason(reason), func(c *transitionCfg) { c.revision = revision })
 }
 
 // CheckRetryable reports whether a job may be retried: the same rule Retry

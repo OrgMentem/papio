@@ -3686,6 +3686,19 @@ func (s *Service) CancelJob(ctx context.Context, jobID string, reason job.Termin
 	if err := s.Jobs.Cancel(ctx, jobID, reason); err != nil {
 		return err
 	}
+	return s.orphanCancelledDelivery(ctx, jobID)
+}
+
+// CancelReviewedJob is CancelJob for a job a person approved as they saw it: it
+// cancels only while the job is in state from, last updated at revision.
+func (s *Service) CancelReviewedJob(ctx context.Context, jobID, from, revision string, reason job.TerminalReason) error {
+	if err := s.Jobs.CancelReviewed(ctx, jobID, from, revision, reason); err != nil {
+		return err
+	}
+	return s.orphanCancelledDelivery(ctx, jobID)
+}
+
+func (s *Service) orphanCancelledDelivery(ctx context.Context, jobID string) error {
 	if s.Delivery == nil {
 		return nil
 	}

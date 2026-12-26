@@ -116,7 +116,7 @@ func TestBulkRetryActsOnOneFailureGroup(t *testing.T) {
 	otherReason := bulkUnavailableJob(t, system, "wr_bulk_other_reason", "files.provider.example", job.TerminalReasonBrowserRejected)
 
 	params := BulkParams{Op: BulkRetry, DryRun: true, Filter: BulkFilter{
-		Reason: string(job.TerminalReasonCandidatesExhausted), Provider: "Provider.example",
+		Reason: string(job.TerminalReasonCandidatesExhausted), Provider: "*.Provider.example",
 	}}
 	before := eventCount(t, system)
 	page := runBulk(t, system, params)
@@ -260,17 +260,165 @@ func TestBulkCancelStopsOnlyMatchedWork(t *testing.T) {
 	system := testSystem(t)
 	parked := bulkParkedJob(t, system, "wr_cancel_parked")
 	finished := bulkUnavailableJob(t, system, "wr_cancel_done", "a.example", job.TerminalReasonNoEntitlement)
-	params := BulkParams{Op: BulkCancel, DryRun: true, Filter: BulkFilter{Since: "24h"}}
-	if got := bulkIDs(runBulk(t, system, params), "would_cancel"); !slices.Equal(got, []string{parked}) {
-		t.Fatalf("dry run = %v, want the parked job", got)
+	router := Router(system)
+	run := func(params BulkParams) (BulkPage, *ipc.RPCError) {
+		var page BulkPage
+		rpcErr := callMethod(t, router, "jobs.bulk_v1", params, &page)
+		return page, rpcErr
+	}
+	// A filtered cancel only previews, with or without dry_run.
+	preview, rpcErr := run(BulkParams{Op: BulkCancel, Filter: BulkFilter{Since: "24h"}})
+	if rpcErr != nil || !slices.Equal(bulkIDs(preview, "would_cancel"), []string{parked}) || preview.Approval == "" {
+		t.Fatalf("preview = %+v, %v; want the parked job and an approval", preview, rpcErr)
 	}
 	requireState(t, system, job.StateAwaitingHuman, parked)
-	params.DryRun = false
-	if got := bulkIDs(runBulk(t, system, params), "cancelled"); !slices.Equal(got, []string{parked}) {
-		t.Fatalf("cancel = %v, want the parked job", got)
+	// A job that matches only after the preview is not covered by it.
+	later := bulkParkedJob(t, system, "wr_cancel_later")
+
+	page, rpcErr := run(BulkParams{Op: BulkCancel, Approval: preview.Approval})
+	if rpcErr != nil || !slices.Equal(bulkIDs(page, "cancelled"), []string{parked}) || len(page.Jobs) != 1 {
+		t.Fatalf("cancel = %+v, %v; want the previewed job alone", page, rpcErr)
 	}
 	requireState(t, system, job.StateCancelled, parked)
+	requireState(t, system, job.StateAwaitingHuman, later)
 	requireState(t, system, job.StateUnavailable, finished)
+	if _, rpcErr := run(BulkParams{Op: BulkCancel, Approval: preview.Approval}); rpcErr == nil || rpcErr.Code != "invalid_argument" {
+		t.Fatalf("second use = %v, want the approval spent", rpcErr)
+	}
+}
+
+func TestBulkCancelSkipsAJobThatChangedSinceThePreview(t *testing.T) {
+	system := testSystem(t)
+	moved := bulkParkedJob(t, system, "wr_cancel_moved")
+	stays := bulkParkedJob(t, system, "wr_cancel_stays")
+	router := Router(system)
+	var preview, page BulkPage
+	if rpcErr := callMethod(t, router, "jobs.bulk_v1", BulkParams{Op: BulkCancel, Filter: BulkFilter{Since: "24h"}}, &preview); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if err := system.Jobs.Transition(context.Background(), moved, job.StateAwaitingHuman, job.StateResolving, nil); err != nil {
+		t.Fatal(err)
+	}
+	if rpcErr := callMethod(t, router, "jobs.bulk_v1", BulkParams{Op: BulkCancel, Approval: preview.Approval}, &page); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if !slices.Equal(bulkIDs(page, BulkSkipped), []string{moved}) || !slices.Equal(bulkIDs(page, "cancelled"), []string{stays}) {
+		t.Fatalf("cancel = %+v, want the moved job skipped", page)
+	}
+	requireState(t, system, job.StateResolving, moved)
+}
+
+func TestBulkProviderThatNamesNothingIsRefused(t *testing.T) {
+	system := testSystem(t)
+	parked := bulkParkedJob(t, system, "wr_dot_provider")
+	router := Router(system)
+	for _, provider := range []string{".", " . ", "*.", "*", "a.*.example"} {
+		for _, filter := range []BulkFilter{{Provider: provider}, {Provider: provider, Since: "24h"}} {
+			if rpcErr := callMethod(t, router, "jobs.bulk_v1", BulkParams{Op: BulkCancel, Filter: filter}, nil); rpcErr == nil || rpcErr.Code != "invalid_argument" {
+				t.Fatalf("filter %+v: error = %+v, want invalid_argument", filter, rpcErr)
+			}
+		}
+	}
+	requireState(t, system, job.StateAwaitingHuman, parked)
+}
+
+// The library refusing access ends a job whose failure group is named by
+// another reason, so selecting that terminal reason must be its own choice.
+func TestBulkMatchesTheReportedGroupExactly(t *testing.T) {
+	system := testSystem(t)
+	refused := bulkUnavailableJob(t, system, "wr_exact_refused", "files.provider.example", job.TerminalReasonNoEntitlement)
+	if _, err := system.Jobs.S.DB().Exec(`UPDATE events SET detail_json = json_set(detail_json, '$.reason', 'candidates_exhausted')
+		WHERE job_id = ? AND kind = 'job.transition' AND json_extract(detail_json, '$.to') = 'unavailable'`, refused); err != nil {
+		t.Fatal(err)
+	}
+	preview := func(filter BulkFilter) []string {
+		return bulkIDs(runBulk(t, system, BulkParams{Op: BulkRetry, DryRun: true, Filter: filter}), "would_retry")
+	}
+	if got := preview(BulkFilter{Reason: "no_entitlement"}); len(got) != 0 {
+		t.Fatalf("reason = %v, want the report's group key alone to match", got)
+	}
+	if got := preview(BulkFilter{Provider: "provider.example"}); len(got) != 0 {
+		t.Fatalf("provider = %v, want no subdomain without *.", got)
+	}
+	for _, filter := range []BulkFilter{
+		{Reason: "candidates_exhausted", Provider: "files.provider.example"},
+		{TerminalReason: "no_entitlement", Provider: "*.provider.example"},
+	} {
+		if got := preview(filter); !slices.Equal(got, []string{refused}) {
+			t.Fatalf("filter %+v = %v, want %s", filter, got, refused)
+		}
+	}
+}
+
+// Two failed attempts at one paper, a paper another job is already getting,
+// and a replacement under the same request id: one acquisition each.
+func TestBulkRetryPutsOnePaperBackToWorkOnce(t *testing.T) {
+	system := testSystem(t)
+	ctx := context.Background()
+	stopped := func(requestID, doi string) string {
+		id, err := system.Jobs.CreateRequest(ctx, requestID, work.Work{DOI: doi}, "", "",
+			job.Policy{AccessMode: "delegated", DesiredVersion: "any"}, nil, job.PrincipalCLI)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := system.Jobs.Transition(ctx, id, job.StateQueued, job.StateResolving, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := system.Jobs.Transition(ctx, id, job.StateResolving, job.StateUnavailable, nil,
+			job.WithTerminalReason(job.TerminalReasonNoEntitlement)); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first := stopped("wr_twice_a", "10.1000/twice")
+	second := stopped("wr_twice_b", "10.1000/twice")
+	replaced := stopped("wr_replaced", "10.1000/replaced")
+	if _, err := system.Jobs.CreateRequest(ctx, "wr_replaced", work.Work{DOI: "10.1000/replaced"}, "", "",
+		job.Policy{AccessMode: "delegated", DesiredVersion: "any"}, nil, job.PrincipalCLI); err != nil {
+		t.Fatal(err)
+	}
+	free := stopped("wr_free_one", "10.1000/free")
+
+	filter := BulkFilter{State: job.StateUnavailable}
+	for _, dryRun := range []bool{true, false} {
+		done := "retried"
+		if dryRun {
+			done = "would_retry"
+		}
+		// The blocked rows are oldest but one; they must not use up the limit.
+		page := runBulk(t, system, BulkParams{Op: BulkRetry, DryRun: dryRun, Limit: 2, Filter: filter})
+		want := []string{first, free}
+		slices.Sort(want)
+		skipped := []string{second, replaced}
+		slices.Sort(skipped)
+		if got := bulkIDs(page, done); !slices.Equal(got, want) || !slices.Equal(bulkIDs(page, BulkSkipped), skipped) {
+			t.Fatalf("dry_run=%v page = %+v", dryRun, page)
+		}
+	}
+	requireState(t, system, job.StateUnavailable, second, replaced)
+}
+
+// A second job can join a pending library request; retrying it would restart
+// acquisition while the library is still filling it.
+func TestBulkRetrySkipsAJoinedDeliveryRequest(t *testing.T) {
+	system := testSystem(t)
+	owner := bulkParkedJob(t, system, "wr_join_owner")
+	joined := bulkUnavailableJob(t, system, "wr_join_joined", "a.example", job.TerminalReasonNoEntitlement)
+	now := store.Now()
+	if _, err := system.Jobs.S.DB().Exec(`
+		INSERT INTO delivery_requests
+		  (id, job_id, institution_profile, provider, request_class, work_identity, idempotency_key, state, created_at, updated_at)
+		VALUES (77, ?, 'profile', 'ill.example', 'article', 'doi:10.1000/join', 'idem-join', 'pending', ?, ?)`, owner, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := system.Jobs.S.DB().Exec(`UPDATE jobs SET delivery_request_id = 77 WHERE id = ?`, joined); err != nil {
+		t.Fatal(err)
+	}
+	page := runBulk(t, system, BulkParams{Op: BulkRetry, Filter: BulkFilter{State: job.StateUnavailable}})
+	if got := bulkIDs(page, BulkSkipped); !slices.Equal(got, []string{joined}) {
+		t.Fatalf("page = %+v, want the joined job skipped", page)
+	}
+	requireState(t, system, job.StateUnavailable, joined)
 }
 
 func TestBulkRedriveReplacesSpentRoutes(t *testing.T) {

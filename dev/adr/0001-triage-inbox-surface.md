@@ -208,5 +208,9 @@ The reserved `retry` operation is implemented for human actions, through
 - A `document_delivery` action never offers it (ADR-0017).
 - The daemon offers it only when the same check the mutation runs would accept
   it, so the page never decides eligibility.
-- No feature flag guards it. Only a daemon that supports the operation emits
-  it, and an extension that predates it renders no button.
+- `triage_retry_v1` guards it. The operation adds `expected_revision` to
+  `triage_decide`, which an older native host rejects by closing the session.
+  The daemon advertises the feature only to a session whose host can relay it
+  (`protocol.HostRelayedFeatures`), and without it the extension drops `retry`
+  from the rows it shows and sends none.
+- A stopped job whose paper another job has or is getting offers no retry.

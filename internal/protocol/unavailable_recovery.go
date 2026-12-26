@@ -14,6 +14,10 @@ import (
 // neither frame.
 const UnavailableRecoveryFeature = "unavailable_recovery_v1"
 
+// TriageRetryFeature gates the inbox's retry: a triage_decide with op "retry"
+// and expected_revision. An extension that does not see it offers no retry.
+const TriageRetryFeature = "triage_retry_v1"
+
 // MaxUnavailableItems and MaxUnavailableNextSteps bound one list response.
 const (
 	MaxUnavailableItems     = 25

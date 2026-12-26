@@ -48,18 +48,23 @@ func workClaims(requestID string, w work.Work) (sought, held []string) {
 // rule WorkHolder applies to the stored jobs.
 type PaperClaims map[string]string
 
-// Claim takes row's paper, or names the job that took it first.
-func (claims PaperClaims) Claim(row *Row) (holder string) {
-	sought, held := workClaims(row.WorkRequestID, row.Work)
+// Holder names the job that already took row's paper, or "".
+func (claims PaperClaims) Holder(row *Row) string {
+	sought, _ := workClaims(row.WorkRequestID, row.Work)
 	for _, key := range sought {
 		if id, ok := claims[key]; ok {
 			return id
 		}
 	}
+	return ""
+}
+
+// Take records that row has taken its paper.
+func (claims PaperClaims) Take(row *Row) {
+	_, held := workClaims(row.WorkRequestID, row.Work)
 	for _, key := range held {
 		claims[key] = row.ID
 	}
-	return ""
 }
 
 // PaperHeldError names the other job that has, or is getting, a job's paper.

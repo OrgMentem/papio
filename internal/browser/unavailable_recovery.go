@@ -23,6 +23,9 @@ import (
 // its file picker.
 const unavailableRecoveryFeature = protocol.UnavailableRecoveryFeature
 
+// triageRetryFeature gates the inbox's Retry button.
+const triageRetryFeature = protocol.TriageRetryFeature
+
 // unavailableList answers with one page of the papers papio could not get,
 // newest first, each with the explanation and next steps the CLI shows.
 func (b *Bridge) unavailableList(ctx context.Context, request *protocol.UnavailableListRequestPayload) ([]json.RawMessage, error) {

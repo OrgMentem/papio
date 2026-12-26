@@ -48,18 +48,16 @@ func (js *Store) ListUnrecovered(ctx context.Context, offset, limit int) ([]Row,
 	taken := PaperClaims{}
 	for i := range all {
 		if all[i].State != StateUnavailable {
-			_, held := workClaims(all[i].WorkRequestID, all[i].Work)
-			for _, key := range held {
-				taken[key] = all[i].ID
-			}
+			taken.Take(&all[i])
 		}
 	}
 	var ids []string
 	total := 0
 	for i := range all {
-		if all[i].State != StateUnavailable || taken.Claim(&all[i]) != "" {
+		if all[i].State != StateUnavailable || taken.Holder(&all[i]) != "" {
 			continue
 		}
+		taken.Take(&all[i])
 		if total >= offset && len(ids) < limit {
 			ids = append(ids, all[i].ID)
 		}

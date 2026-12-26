@@ -24,7 +24,7 @@ type Service struct {
 	Config   *config.Config
 }
 
-// Retry reopens a retry-wait, failed, or unavailable job.
+// Retry reopens a retry-wait, failed, or unavailable job the caller named.
 //
 // It releases the capture lease BEFORE the job becomes active again: once
 // Retry commits, a new attempt can pin its own captures under the same job,
@@ -36,7 +36,7 @@ type Service struct {
 // repeated.
 func (s *Service) Retry(ctx context.Context, jobID string) error {
 	if s.Captures != nil {
-		if err := s.CheckRetry(ctx, jobID); err != nil {
+		if err := s.Jobs.CheckRetry(ctx, jobID); err != nil {
 			return err
 		}
 		if err := s.Captures.ReleaseJob(ctx, jobID); err != nil {
@@ -46,13 +46,51 @@ func (s *Service) Retry(ctx context.Context, jobID string) error {
 	return s.Jobs.Retry(ctx, jobID)
 }
 
-// CheckRetry answers whether Retry would accept the job, changing nothing.
-func (s *Service) CheckRetry(ctx context.Context, jobID string) error {
+// CheckSweptRetry answers whether a retry that did not single this job out (a
+// bulk filter, an inbox button) may reopen it. Beyond Retry's own rule, it
+// leaves a stopped job whose paper another job has or is getting, and a job
+// whose library request may still be open, where a second one could be lodged
+// (ADR-0017).
+func (s *Service) CheckSweptRetry(ctx context.Context, jobID string) error {
 	row, err := s.Jobs.Get(ctx, jobID)
 	if err != nil {
 		return err
 	}
-	return job.CheckRetryable(row)
+	open, err := s.Jobs.DeliveryMayBeOpen(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	if open {
+		return fmt.Errorf("%w: a document-delivery request may still be open at the library", job.ErrConflict)
+	}
+	if err := s.CheckPaperFree(ctx, row); err != nil {
+		return err
+	}
+	return s.Jobs.CheckRetry(ctx, jobID)
+}
+
+// SweptRetry is Retry behind CheckSweptRetry.
+func (s *Service) SweptRetry(ctx context.Context, jobID string) error {
+	if err := s.CheckSweptRetry(ctx, jobID); err != nil {
+		return err
+	}
+	return s.Retry(ctx, jobID)
+}
+
+// CheckPaperFree refuses a stopped job whose paper another job holds. A job
+// that is not stopped already holds it.
+func (s *Service) CheckPaperFree(ctx context.Context, row *job.Row) error {
+	if row.State != job.StateUnavailable && row.State != job.StateFailed {
+		return nil
+	}
+	holder, err := s.Jobs.WorkHolder(ctx, row.ID)
+	if err != nil {
+		return err
+	}
+	if holder != nil {
+		return holder
+	}
+	return nil
 }
 
 // Redrive replaces a job's spent route through the store function `papio jobs
@@ -103,7 +141,7 @@ func (s *Service) RetryAction(ctx context.Context, action triage.HumanAction) er
 	if action.JobState == job.StateAwaitingHuman {
 		return s.Redrive(ctx, action.JobID, action.Revision)
 	}
-	return s.Retry(ctx, action.JobID)
+	return s.SweptRetry(ctx, action.JobID)
 }
 
 func (s *Service) checkAction(ctx context.Context, action triage.HumanAction) error {
@@ -114,7 +152,7 @@ func (s *Service) checkAction(ctx context.Context, action triage.HumanAction) er
 	}
 	switch action.JobState {
 	case job.StateUnavailable, job.StateFailed, job.StateRetryWait:
-		return s.CheckRetry(ctx, action.JobID)
+		return s.CheckSweptRetry(ctx, action.JobID)
 	case job.StateAwaitingHuman:
 		created, err := time.Parse(time.RFC3339Nano, action.CreatedAt)
 		if err != nil || time.Since(created) < s.Config.Actions.EffectiveActionStaleAfter() {

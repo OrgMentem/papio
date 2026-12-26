@@ -452,16 +452,27 @@ job list, and `papio jobs retry <job-id>` explicitly retries a failed,
 unavailable, or retry-wait job.
 
 To act on a group of failures at once, take a reason and a provider from
-`papio jobs failures` and list the jobs first:
+`papio jobs failures`. Add `--dry-run` if you want to see the jobs first:
 
 ```sh
-papio jobs retry --reason browser_rejected --provider publisher.example --dry-run
-papio jobs retry --reason browser_rejected --provider publisher.example
+papio jobs retry --reason candidates_exhausted --provider publisher.example
+papio jobs retry --terminal-reason browser_rejected --provider '*.publisher.example' --dry-run
 ```
 
-`papio jobs redrive` and `papio jobs cancel` take the same filters. A filtered
-cancel also needs `--confirm`, because a cancelled job cannot be retried. Each
-row says what happened to that job, and a skipped row says why.
+`--reason` and `--provider` match exactly what the report prints.
+`--terminal-reason` selects by why the job ended, and `*.` adds the subdomains.
+A filtered retry puts one job per paper back to work.
+
+`papio jobs redrive` takes the same filters. So does `papio jobs cancel`, which
+asks for one approval, because a cancelled job cannot be retried:
+
+```sh
+papio jobs cancel --provider publisher.example   # lists the jobs, changes nothing
+papio jobs cancel --confirm <approval>           # cancels exactly those jobs
+```
+
+A listed job that changed in between is skipped. Each row says what happened to
+that job, and a skipped row says why.
 
 For a compact event-oriented view of the daemon's durable work, run
 [`papio activity`](../reference/commands.md). It is newest-first and bounded;

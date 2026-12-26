@@ -16076,6 +16076,34 @@ test("an inbox retry must carry a revision and nothing else", async () => {
   expect(forwarded).toEqual([valid]);
 });
 
+test("a connection that cannot carry retry offers none and sends none", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  const row = { ...manualDownloadItem("job_retry_old_host_01"), ops: ["open", "retry", "dismiss"] };
+  const snapshot = async (): Promise<unknown> => {
+    const before = h.frames().filter((frame) => frame.type === "triage_snapshot_request").length;
+    const pending = h.bridge.requestTriageSnapshot({ schema_versions: [1] });
+    await Promise.resolve();
+    await Promise.resolve();
+    const request = h.frames().filter((frame) => frame.type === "triage_snapshot_request")[before]!;
+    await h.port.inbound(nativeResult("triage_snapshot_response", {
+      request_id: request.payload["request_id"],
+      schema: 1,
+      generated_at: "2027-01-01T00:00:00Z",
+      counts: { ...triageCounts(0), pending_total: 1, actions: 1 },
+      items: [structuredClone(row)],
+      has_more: false,
+      unsupported_items_count: 0,
+    }));
+    return pending;
+  };
+  expect(await snapshot()).toMatchObject({ snapshot: { items: [{ ops: ["open", "dismiss"] }] } });
+  await expect(
+    h.bridge.requestTriageDecision({ item_id: "action:1", op: "retry", expected_revision: 1 }),
+  ).resolves.toMatchObject({ ok: false, error: { code: "feature_unavailable" } });
+  expect(h.frames().some((frame) => frame.type === "triage_decide")).toBe(false);
+});
+
 test("papio.stats from any papio page routes to the bridge stats request", async () => {
   const h = makeHarness();
   const urls = {

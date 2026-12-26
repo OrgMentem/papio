@@ -207,6 +207,9 @@ func TestHelloAckSendsLegacyPeersOnlyTheFirst32Features(t *testing.T) {
 		t.Fatalf("baseline has %d features, want at least %d", len(b.Features), protocol.LegacyHelloAckFeatures)
 	}
 	base := slices.Clone(b.Features[:protocol.LegacyHelloAckFeatures])
+	if base[len(base)-1] != institutionalAuthenticationClaimFeature {
+		t.Fatalf("32nd feature = %q, want %q: append later features after it", base[len(base)-1], institutionalAuthenticationClaimFeature)
+	}
 	b.Features = append(slices.Clone(b.Features), "test_feature_later_1_v1", "test_feature_later_2_v1")
 
 	msgs, _ := runSyncAs(t, b, sessA, helloAs("0.15.0"))

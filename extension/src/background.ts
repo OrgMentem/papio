@@ -89,6 +89,7 @@ import {
   type ViewerCapturePayload,
   ZOTERO_AUTO_FETCH_FEATURE,
   UNAVAILABLE_RECOVERY_FEATURE,
+  TRIAGE_RETRY_FEATURE,
 } from "./protocol";
 import { PickedPDFs, PickedPDFSaveError } from "./picked-pdf";
 import {
@@ -12107,6 +12108,16 @@ export class Bridge {
         result.message ?? "The request is unavailable",
       );
     const { request_id: _requestID, ...snapshot } = result.payload;
+    // Retry sends a field an older native host rejects, so the inbox must not
+    // offer it until this connection can carry it.
+    const items = snapshot["items"];
+    if (!features.includes(TRIAGE_RETRY_FEATURE) && Array.isArray(items)) {
+      for (const item of items) {
+        if (isObjectRecord(item) && Array.isArray(item["ops"])) {
+          item["ops"] = item["ops"].filter((op) => op !== "retry");
+        }
+      }
+    }
     const counts = snapshot["counts"];
     if (
       typeof counts === "object" &&
@@ -13767,6 +13778,8 @@ export class Bridge {
     watch_scope?: "all" | number[];
     expected_revision?: number;
   }): Promise<BrokerReply<{ outcome: string; detail?: string }>> {
+    if (request.op === "retry" && !(this.store.daemonFeatures ?? []).includes(TRIAGE_RETRY_FEATURE))
+      return failure("feature_unavailable", "Update papio to retry from here");
     const result = await this.requestCorrelated("triage_decide", request);
     if (result.kind !== "response" || result.payload === undefined)
       return this.nativeFailure(result);
