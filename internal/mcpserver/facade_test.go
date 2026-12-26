@@ -43,7 +43,9 @@ func newFacadeClient(t *testing.T) *client.Client {
 	factory := func(out, errOut io.Writer) *cobra.Command {
 		return cli.NewInProcessRoot(out, errOut, cfg, call)
 	}
-	c, err := client.NewInProcessClient(mcpserver.New(call, func() (string, error) { return cfg.DataDir, nil }, factory))
+	c, err := client.NewInProcessClient(mcpserver.New(func() (mcpserver.Connection, error) {
+		return mcpserver.Connection{Call: call, DataDir: cfg.DataDir}, nil
+	}, factory))
 	if err != nil {
 		t.Fatal(err)
 	}

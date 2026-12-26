@@ -183,3 +183,15 @@ Negative / obligations:
 - Secure quarantined-PDF preview is a hard prerequisite for `verify_identity`
   acceptance in the page — split to ADR-0002. If its endpoint ever grows JSON
   APIs, sessions, or UI assets, the daemon-web-UI alternative must be reopened.
+
+## Amendment 2026-12-26: MCP read views
+
+`papio mcp` became a client of the daemon socket, so the MCP read resources and
+`papio_changes` need RPC methods instead of a store handle. These read methods
+have no CLI command of their own: `jobs.recent_v1`, `artifacts.recent_v1`,
+`exports.recent_v1` and `events.after_v1`. Each is a view (a recent-rows page or
+a cursor) over facts the CLI already reaches, and adds no domain transition.
+`internal/cli/rpc_reachability_test.go` names each exception and its reason. Do
+not add a command only to satisfy that test. The exception is for read views: a
+new domain fact or transition still needs a CLI command.
+

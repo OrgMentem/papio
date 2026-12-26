@@ -76,6 +76,9 @@ not a theoretical compatibility concern.
   *Amended 2026-09-23:* one exception, the daemon's own paced drive, which
   opens parked handoffs only. See "Amendment 2026-09-23: the paced drive"
   below. The rule stands for every consumer, script and agent.
+  *Clarified 2026-12-26:* an agent may open a handoff that the user selected,
+  over the CLI or MCP (`actions open --job` or `--action`); it must not drain
+  the queue. Guidance, not a gate: `actions open` refuses nothing new.
 
 ## Decision 3: The acquiring-principal boundary
 

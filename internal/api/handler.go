@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -640,7 +641,7 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 	}
 	agentMethods := maps.Clone(methods)
 	delete(agentMethods, "daemon.shutdown")
-	methods[MethodMCPCall] = mcpCall(ipc.Router{Methods: agentMethods})
+	methods[MethodMCPCall] = mcpCall(ipc.Router{Methods: agentMethods}, system)
 	return ipc.Router{Methods: methods}
 }
 
@@ -842,6 +843,27 @@ func acquireReport(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 			return nil, &ipc.RPCError{Code: "invalid_argument", Message: safeMessage(err, "invalid batch id")}
 		default:
 			return nil, &ipc.RPCError{Code: "internal", Message: safeMessage(err, "batch report failed")}
+		}
+	}
+	return marshalReport(report)
+}
+
+// reportAuthorsKept is how many authors a work keeps in a report that would
+// otherwise pass the transport's result cap.
+const reportAuthorsKept = 10
+
+// marshalReport encodes a batch report. An author-heavy batch passes the result
+// cap in aggregate although each submission fits, and this report is the only
+// joined view of the batch. Such a report cuts long author lists, ending each
+// with BibTeX's "others"; every work and outcome stays.
+func marshalReport(report *batch.Report) ([]byte, *ipc.RPCError) {
+	data, rpcErr := marshal(report)
+	if rpcErr != nil || len(data) <= ipc.MaxResultBytes {
+		return data, rpcErr
+	}
+	for i := range report.Works {
+		if authors := report.Works[i].Work.Authors; len(authors) > reportAuthorsKept {
+			report.Works[i].Work.Authors = append(slices.Clip(authors[:reportAuthorsKept]), "others")
 		}
 	}
 	return marshal(report)

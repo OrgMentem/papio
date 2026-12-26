@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"papio/internal/batch"
 	"papio/internal/ipc"
 	"papio/internal/job"
 	"papio/internal/protocol"
@@ -136,5 +137,53 @@ func TestExportsRecentStaysInsideTheTransportCap(t *testing.T) {
 	}
 	if rpcErr := callMethod(t, Router(system), "exports.recent_v1", ExportsRecentParams{Kind: "bogus"}, nil); rpcErr == nil || rpcErr.Code != "invalid_argument" {
 		t.Fatalf("unknown kind = %v, want invalid_argument", rpcErr)
+	}
+}
+
+// A row that exactly fills the byte budget must not produce an empty page: the
+// cursor would never move past it.
+func TestEventsAfterAdvancesPastARowAtTheByteLimit(t *testing.T) {
+	system := testSystem(t)
+	row := EventRow{Seq: 1, At: "2026-07-15T12:00:00Z", Kind: "edge", DetailJSON: "x"}
+	data, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row.DetailJSON = strings.Repeat("x", maxReadPageBytes-len(data)+1)
+	if _, err := system.Store.DB().ExecContext(context.Background(), `INSERT INTO events(seq, at, kind, detail_json) VALUES (?, ?, ?, ?)`,
+		row.Seq, row.At, row.Kind, row.DetailJSON); err != nil {
+		t.Fatal(err)
+	}
+	var page EventsAfterPage
+	if rpcErr := callMethod(t, Router(system), "events.after_v1", EventsAfterParams{Limit: 10}, &page); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if len(page.Events) != 1 || page.Events[0].Seq != 1 {
+		t.Fatalf("page = %d events, truncated %v; want the row", len(page.Events), page.Truncated)
+	}
+}
+
+func TestAuthorHeavyBatchReportFitsTheTransportCap(t *testing.T) {
+	authors := make([]string, 3000)
+	for i := range authors {
+		authors[i] = fmt.Sprintf("Collaboration Member %04d", i)
+	}
+	report := &batch.Report{BatchID: "batch-deadbeef"}
+	for i := range 50 {
+		report.Works = append(report.Works, batch.ReportWork{JobID: fmt.Sprintf("job_%d", i), Outcome: batch.OutcomeAcquired, Work: protocol.WorkRequest{Authors: authors}})
+	}
+	data, rpcErr := marshalReport(report)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	var got batch.Report
+	if err := ipc.DecodeResult(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > ipc.MaxResultBytes || len(got.Works) != 50 || got.Works[49].JobID != "job_49" {
+		t.Fatalf("report is %d bytes with %d works", len(data), len(got.Works))
+	}
+	if kept := got.Works[0].Work.Authors; len(kept) != reportAuthorsKept+1 || kept[reportAuthorsKept] != "others" {
+		t.Fatalf("authors = %v", kept)
 	}
 }

@@ -20,6 +20,7 @@ var rpcOnlyInfrastructure = map[string]string{
 	"browser.sync":        "The native-messaging host uses this extension handshake to publish browser session state; browser sessions and browser use expose the resulting user-visible state.",
 	"mcp.call_v1":         "The envelope `papio mcp` sends every daemon call in, so the daemon records the MCP principal. It carries another router method, and this test covers that method itself.",
 	"events.after_v1":     "The oldest-first cursor feed behind the MCP papio_changes tool. It pages the same durable events `papio activity` and `papio jobs get` print; only the cursor is its own.",
+	"jobs.recent_v1":      "The papio://jobs MCP resource, a recent-rows view cut at the transport's byte cap. `papio jobs list` prints the same rows.",
 	"artifacts.recent_v1": "The papio://artifacts MCP resource, a recent-rows view. `papio artifacts get` prints each row's record.",
 	"exports.recent_v1":   "The papio://exports, papio://bundles and papio://zotio/plans MCP resources, a recent-rows view of the ledger that `papio bundle export`, `papio zotio plan` and `papio zotio apply` write and print.",
 	"jobs.add_component":  "ADR-0009 ratified this path-in-adoption-root form for an external consumer, so its params are frozen. `papio jobs add-component` files the same component through jobs.add_component_staged, which reads a copy the CLI staged under the data directory instead of a path the caller names.",

@@ -19,6 +19,7 @@ import (
 
 	"papio/internal/api"
 	"papio/internal/app"
+	"papio/internal/batch"
 	"papio/internal/bootstrap"
 	"papio/internal/config"
 	"papio/internal/daemon"
@@ -63,15 +64,10 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// serveMCPDaemon serves handler on a daemon socket and returns an MCP client
-// whose server reaches it exactly as `papio --config <file> mcp` does, and the
-// server process's stderr.
-func serveMCPDaemon(t *testing.T, cfg config.Config, handler ipc.Handler) (*client.Client, *lockedBuffer) {
+// serveDaemon serves handler on cfg's daemon socket until stop, or the test
+// ends.
+func serveDaemon(t *testing.T, cfg config.Config, handler ipc.Handler) (stop func()) {
 	t.Helper()
-	configPath := filepath.Join(t.TempDir(), "config.toml")
-	if err := config.Save(cfg, configPath); err != nil {
-		t.Fatal(err)
-	}
 	socket := filepath.Join(cfg.DataDir, "papio.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -88,21 +84,32 @@ func serveMCPDaemon(t *testing.T, cfg config.Config, handler ipc.Handler) (*clie
 	if err := ipc.WaitForSocket(waitCtx, socket, time.Millisecond); err != nil {
 		t.Fatalf("test socket did not become ready: %v", err)
 	}
+	return cancel
+}
 
+// newMCPTestClient returns an MCP client whose server reaches the daemon
+// exactly as `papio --config <cfg.Path> mcp` does, and the server process's
+// stderr. It fails the test if that server launches a daemon.
+func newMCPTestClient(t *testing.T, cfg config.Config) (*client.Client, *lockedBuffer) {
+	t.Helper()
+	if err := config.Save(cfg, cfg.Path); err != nil {
+		t.Fatal(err)
+	}
 	stderr := &lockedBuffer{}
-	connection := newMCPClient(&options{configPath: configPath, errOut: stderr, newAutostarter: func(socket string) *daemon.Autostarter {
+	connection := newMCPClient(&options{configPath: cfg.Path, errOut: stderr, newAutostarter: func(socket string) *daemon.Autostarter {
 		starter := daemon.NewAutostarter(socket)
 		starter.Executable = func() (string, error) {
-			t.Error("autostart launched a daemon although one is running")
+			t.Error("papio mcp launched a daemon")
 			return "", os.ErrNotExist
 		}
 		return starter
 	}})
-	c, err := client.NewInProcessClient(mcpserver.New(connection.call, connection.dataDir, connection.root))
+	c, err := client.NewInProcessClient(mcpserver.New(connection.connect, connection.root))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
+	ctx := context.Background()
 	if err := c.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -110,6 +117,27 @@ func serveMCPDaemon(t *testing.T, cfg config.Config, handler ipc.Handler) (*clie
 		t.Fatal(err)
 	}
 	return c, stderr
+}
+
+func serveMCPDaemon(t *testing.T, cfg config.Config, handler ipc.Handler) (*client.Client, *lockedBuffer) {
+	t.Helper()
+	serveDaemon(t, cfg, handler)
+	return newMCPTestClient(t, cfg)
+}
+
+// mcpTestConfig is a delegated profile over a fresh data directory.
+func mcpTestConfig(t *testing.T) config.Config {
+	t.Helper()
+	cfg := config.Default()
+	cfg.AccessMode = config.ModeDelegated
+	cfg.DataDir = shortDataDir(t)
+	cfg.Path = filepath.Join(t.TempDir(), "config.toml")
+	if err := os.CopyFS(cfg.DataDir, os.DirFS(storetest.DataDir(t))); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Browser.AdoptionRoot = filepath.Join(cfg.DataDir, "adoptions")
+	cfg.Zotio.Executable = ""
+	return cfg
 }
 
 func callMCP(t *testing.T, c *client.Client, name string, args map[string]any) (string, bool) {
@@ -143,14 +171,7 @@ func shortDataDir(t *testing.T) string {
 
 func TestMCPActionsOpenReachesTheDaemonsBrowserSession(t *testing.T) {
 	ctx := context.Background()
-	cfg := config.Default()
-	cfg.AccessMode = config.ModeDelegated
-	cfg.DataDir = shortDataDir(t)
-	if err := os.CopyFS(cfg.DataDir, os.DirFS(storetest.DataDir(t))); err != nil {
-		t.Fatal(err)
-	}
-	cfg.Browser.AdoptionRoot = filepath.Join(cfg.DataDir, "adoptions")
-	cfg.Zotio.Executable = ""
+	cfg := mcpTestConfig(t)
 	system, err := bootstrap.New(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -194,9 +215,19 @@ func TestMCPActionsOpenReachesTheDaemonsBrowserSession(t *testing.T) {
 	browserSync(json.RawMessage(`{"protocol":"papio-browser/1","type":"hello","msg_id":"client-focus-001","seq":0,"payload":{"extension_version":"0.8.0"}}`))
 	c, _ := serveMCPDaemon(t, cfg, router)
 
-	text, isError := callMCP(t, c, "papio_command_run", map[string]any{"name": "actions open", "flags": map[string]any{"job": id}})
-	if isError {
-		t.Fatalf("actions open: %s", text)
+	req := mcplib.CallToolRequest{}
+	req.Params.Name, req.Params.Arguments = "papio_command_run", map[string]any{"name": "actions open", "flags": map[string]any{"job": id}}
+	opened, err := c.CallTool(ctx, req)
+	if err != nil || opened.IsError {
+		t.Fatalf("actions open: %+v %v", opened, err)
+	}
+	// The --json document stands alone; "opened 1 handoffs" is a second block.
+	text := opened.Content[0].(mcplib.TextContent).Text
+	var page struct {
+		URLs []string `json:"urls"`
+	}
+	if err := json.Unmarshal([]byte(text), &page); err != nil || len(page.URLs) != 1 {
+		t.Fatalf("actions open result = %q (%v), want a JSON page with one URL", text, err)
 	}
 	focused := false
 	for _, raw := range browserSync() {
@@ -208,7 +239,7 @@ func TestMCPActionsOpenReachesTheDaemonsBrowserSession(t *testing.T) {
 		t.Fatalf("the daemon's browser session got no handoff_focus; tool result %s", text)
 	}
 
-	text, isError = callMCP(t, c, "papio_changes", map[string]any{"job_id": id})
+	text, isError := callMCP(t, c, "papio_changes", map[string]any{"job_id": id})
 	if isError || !strings.Contains(text, `"handoff.opened"`) || !strings.Contains(text, `"principal":"mcp"`) {
 		t.Fatalf("change feed = %s, want handoff.opened with principal mcp", text)
 	}
@@ -221,6 +252,7 @@ func TestMCPRefusesADaemonThatCannotRecordThePrincipal(t *testing.T) {
 	cfg := config.Default()
 	cfg.AccessMode = config.ModeConservative
 	cfg.DataDir = shortDataDir(t)
+	cfg.Path = filepath.Join(t.TempDir(), "config.toml")
 	c, _ := serveMCPDaemon(t, cfg, ipc.HandlerFunc(func(_ context.Context, req ipc.Request) ([]byte, *ipc.RPCError) {
 		if req.Method != api.MethodMCPCall {
 			t.Errorf("method %s reached the older daemon untagged", req.Method)
@@ -232,8 +264,8 @@ func TestMCPRefusesADaemonThatCannotRecordThePrincipal(t *testing.T) {
 		"papio_changes":     {},
 	} {
 		text, isError := callMCP(t, c, name, args)
-		if !isError || !strings.Contains(text, "papio daemon stop") {
-			t.Errorf("%s = %v %q, want the daemon-restart remedy", name, isError, text)
+		if !isError || !strings.Contains(text, "papio --config "+cfg.Path+" daemon stop") {
+			t.Errorf("%s = %v %q, want the daemon-restart remedy for this profile", name, isError, text)
 		}
 	}
 }
@@ -245,6 +277,7 @@ func TestMCPKeepsConnectionNoticesOutOfToolResults(t *testing.T) {
 	cfg := config.Default()
 	cfg.AccessMode = config.ModeConservative
 	cfg.DataDir = shortDataDir(t)
+	cfg.Path = filepath.Join(t.TempDir(), "config.toml")
 	methods := map[string]ipc.MethodHandler{
 		"ping": func(context.Context, json.RawMessage) ([]byte, *ipc.RPCError) {
 			return []byte(`{"status":"ok","version":"9.9.9","extension_connected":false,"update_available":true,"latest_version":"99.0.0"}`), nil
@@ -290,5 +323,108 @@ func TestMCPCommandRefusesABrokenConfigAtStart(t *testing.T) {
 	root.SetArgs([]string{"--config", path, "mcp"})
 	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("papio mcp with a missing config = %v, want a config error", err)
+	}
+}
+
+// A second profile over the same data directory reaches the first profile's
+// daemon, which applies its own access policy. The call must not run there.
+func TestMCPRefusesTheDaemonOfAnotherProfile(t *testing.T) {
+	ctx := context.Background()
+	delegated := mcpTestConfig(t)
+	system, err := bootstrap.New(ctx, delegated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = system.Close() })
+	serveDaemon(t, delegated, api.Router(system))
+	conservative := delegated
+	conservative.AccessMode = config.ModeConservative
+	conservative.Path = filepath.Join(t.TempDir(), "conservative.toml")
+	c, _ := newMCPTestClient(t, conservative)
+
+	for name, args := range map[string]map[string]any{
+		"papio_command_run":   {"name": "acquire", "flags": map[string]any{"doi": "10.1000/other-profile"}},
+		"papio_acquire_batch": {"works": []any{map[string]any{"doi": "10.1000/other-profile-batch"}}},
+	} {
+		text, isError := callMCP(t, c, name, args)
+		if !isError || !strings.Contains(text, "papio --config "+delegated.Path+" daemon stop") {
+			t.Errorf("%s = %v %q, want the stop command for the running daemon", name, isError, text)
+		}
+	}
+	rows, err := system.Jobs.List(ctx, "", 10)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("jobs under the other profile = %+v, %v; want none", rows, err)
+	}
+}
+
+// The manifest and the jobs of one batch belong to one store, even when the
+// config's data_dir changes while the batch is being submitted.
+func TestMCPBatchStaysOnOneConfigSnapshot(t *testing.T) {
+	ctx := context.Background()
+	cfg := mcpTestConfig(t)
+	system, err := bootstrap.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = system.Close() })
+	router := api.Router(system)
+	moved := cfg
+	moved.DataDir = shortDataDir(t)
+	c, _ := serveMCPDaemon(t, cfg, ipc.HandlerFunc(func(ctx context.Context, req ipc.Request) ([]byte, *ipc.RPCError) {
+		var params api.MCPCallParams
+		if err := ipc.DecodeParams(req.Params, &params); err == nil && params.Method == "zotio.lookup_works" {
+			if err := config.Save(moved, cfg.Path); err != nil {
+				t.Error(err)
+			}
+		}
+		return router.Handle(ctx, req)
+	}))
+
+	text, isError := callMCP(t, c, "papio_acquire_batch", map[string]any{"works": []any{map[string]any{"doi": "10.1000/snapshot"}}})
+	var output batch.SubmitOutput
+	if err := json.Unmarshal([]byte(text), &output); isError || err != nil || len(output.Submitted) != 1 {
+		t.Fatalf("batch = %v %q (%v), want one submission", isError, text, err)
+	}
+	report, err := api.BatchReport(ctx, system, output.BatchID)
+	if err != nil || len(report.Works) != 1 || report.Works[0].JobID != output.Submitted[0].JobID {
+		t.Fatalf("report = %+v, %v; want the submitted job in the daemon's own manifest", report, err)
+	}
+}
+
+// A wait's first poll may start the daemon. A later poll that finds it stopped
+// says so, and leaves it stopped.
+func TestMCPBatchWaitDoesNotRestartAStoppedDaemon(t *testing.T) {
+	cfg := mcpTestConfig(t)
+	polled := make(chan struct{}, 1)
+	router := ipc.Router{Methods: map[string]ipc.MethodHandler{
+		"ping": func(context.Context, json.RawMessage) ([]byte, *ipc.RPCError) {
+			return []byte(`{"status":"ok","version":"` + api.Version + `","extension_connected":false}`), nil
+		},
+		"acquire.report": func(context.Context, json.RawMessage) ([]byte, *ipc.RPCError) {
+			select {
+			case polled <- struct{}{}:
+			default:
+			}
+			return []byte(`{"batch_id":"batch-deadbeef","created_at":"","summary":{"total":1,"outcomes":{"in_progress":1}},"works":[{"request_id":"r","work":{"schema_version":"","request_id":""},"outcome":"in_progress"}]}`), nil
+		},
+	}}
+	stop := serveDaemon(t, cfg, ipc.HandlerFunc(func(ctx context.Context, req ipc.Request) ([]byte, *ipc.RPCError) {
+		var params api.MCPCallParams
+		if err := ipc.DecodeParams(req.Params, &params); err != nil {
+			return nil, &ipc.RPCError{Code: "invalid_argument", Message: err.Error()}
+		}
+		return router.Handle(ctx, ipc.Request{Method: params.Method, Params: params.Params})
+	}))
+	c, _ := newMCPTestClient(t, cfg)
+	go func() {
+		<-polled
+		// Let the first reply reach the client before the socket goes.
+		time.Sleep(200 * time.Millisecond)
+		stop()
+	}()
+
+	text, isError := callMCP(t, c, "papio_batch_wait", map[string]any{"batch_id": "batch-deadbeef", "timeout_seconds": 10, "poll_seconds": 1})
+	if !isError || !strings.Contains(text, "stopped during this call") {
+		t.Fatalf("batch wait across a daemon stop = %v %q, want the stop reported", isError, text)
 	}
 }

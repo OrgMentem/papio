@@ -252,8 +252,8 @@ func toolOptionForFlag(flag *pflag.Flag) mcplib.ToolOption {
 // fails honestly (`batch contains no works`); papio_acquire_batch is the
 // supported bulk-input route.
 func runInProcess(ctx context.Context, factory RootFactory, path []string, flags map[string]any, argsStr string) *mcplib.CallToolResult {
-	var buf bytes.Buffer
-	root := factory(&buf, &buf)
+	var out, notes bytes.Buffer
+	root := factory(&out, &notes)
 	if root == nil {
 		return mcplib.NewToolResultError("failed to build command tree")
 	}
@@ -272,12 +272,22 @@ func runInProcess(ctx context.Context, factory RootFactory, path []string, flags
 	}
 	root.SetArgs(finalArgs)
 	if err := root.ExecuteContext(ctx); err != nil {
-		if out := strings.TrimSpace(buf.String()); out != "" {
-			return mcplib.NewToolResultError(out + "\n" + err.Error())
+		printed := strings.TrimSpace(strings.TrimSpace(out.String()) + "\n" + strings.TrimSpace(notes.String()))
+		if printed != "" {
+			return mcplib.NewToolResultError(printed + "\n" + err.Error())
 		}
 		return mcplib.NewToolResultError(err.Error())
 	}
-	return mcplib.NewToolResultText(buf.String())
+	// stdout is the --json document and must parse on its own, so what the
+	// command said on stderr travels as a second text block.
+	if out.Len() == 0 {
+		return mcplib.NewToolResultText(notes.String())
+	}
+	result := mcplib.NewToolResultText(out.String())
+	if notes.Len() > 0 {
+		result.Content = append(result.Content, mcplib.NewTextContent(notes.String()))
+	}
+	return result
 }
 
 // cliArgsFromMCP converts an MCP flag object to Cobra CLI flag tokens with

@@ -43,7 +43,7 @@ type ChangesOutput struct {
 	NextSeq   int64    `json:"next_seq"`
 }
 
-func registerChangesTool(s *server.MCPServer, call callerFunc) {
+func registerChangesTool(s *server.MCPServer, connect Connector) {
 	s.AddTool(mcplib.NewTool("papio_changes",
 		mcplib.WithDescription("Read durable job events after a cursor, oldest first. Pass the previous result's next_seq as after_seq to receive each change exactly once across reconnects and daemon restarts; truncated is true when more changes are already waiting. Optionally scope to one batch or one job. Does not wait: call again later, or use papio_batch_wait to block."),
 		mcplib.WithNumber("after_seq", mcplib.Description("Return events with seq greater than this; 0 or omitted starts at the beginning.")),
@@ -51,12 +51,12 @@ func registerChangesTool(s *server.MCPServer, call callerFunc) {
 		mcplib.WithString("batch_id", mcplib.Description("Only events for jobs in this batch (an ID from papio_acquire_batch, or \"latest\").")),
 		mcplib.WithString("job_id", mcplib.Description("Only events for this job.")),
 		mcplib.WithReadOnlyHintAnnotation(true),
-	), handleChanges(call))
+	), handleChanges(connect))
 }
 
-func handleChanges(call callerFunc) server.ToolHandlerFunc {
+func handleChanges(connect Connector) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-		if call == nil {
+		if connect == nil {
 			return mcplib.NewToolResultError("the change feed is not configured"), nil
 		}
 		args := req.GetArguments()
@@ -88,7 +88,11 @@ func handleChanges(call callerFunc) server.ToolHandlerFunc {
 			return mcplib.NewToolResultError("pass batch_id or job_id, not both"), nil
 		}
 		var page api.EventsAfterPage
-		if err := call(ctx, "events.after_v1", api.EventsAfterParams{AfterSeq: afterSeq, Limit: int(limit), BatchID: batchID, JobID: jobID}, &page); err != nil {
+		conn, err := connect()
+		if err != nil {
+			return mcplib.NewToolResultError(err.Error()), nil
+		}
+		if err := conn.Call(ctx, "events.after_v1", api.EventsAfterParams{AfterSeq: afterSeq, Limit: int(limit), BatchID: batchID, JobID: jobID}, &page); err != nil {
 			var remote *ipc.RemoteError
 			if errors.As(err, &remote) {
 				return mcplib.NewToolResultError(remote.Message), nil

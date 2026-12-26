@@ -31,6 +31,11 @@ import (
 	"papio/internal/zotio"
 )
 
+// connectTo is a Connector whose every connection sends through call.
+func connectTo(call Caller) Connector {
+	return func() (Connection, error) { return Connection{Call: call}, nil }
+}
+
 // emptyFactory registers the facade tools without a real command tree, so
 // surface assertions do not need the cli package (which would import-cycle).
 func emptyFactory(_, _ io.Writer) *cobra.Command {
@@ -113,9 +118,9 @@ func TestAcquireBatchCreatesReportableCLICompatibleManifest(t *testing.T) {
 		}
 	}}
 	c := newTestClient(t, system, toolDependencies{
-		caller: callerFunc(fake.Call),
-		now:    func() time.Time { return now },
-		wait:   waitForPoll,
+		connect: connectTo(fake.Call),
+		now:     func() time.Time { return now },
+		wait:    waitForPoll,
 	}, nil)
 
 	var output batch.SubmitOutput
@@ -245,9 +250,9 @@ func TestAcquireBatchKeepsOutputWhenSubmitPartiallyFails(t *testing.T) {
 		}
 	}}
 	c := newTestClient(t, system, toolDependencies{
-		caller: callerFunc(fake.Call),
-		now:    func() time.Time { return now },
-		wait:   waitForPoll,
+		connect: connectTo(fake.Call),
+		now:     func() time.Time { return now },
+		wait:    waitForPoll,
 	}, nil)
 
 	res := callTool(t, c, "papio_acquire_batch", map[string]any{
@@ -309,8 +314,8 @@ func TestBatchWaitToolSettlesAndTimesOut(t *testing.T) {
 		}}
 		clock := now
 		c := newTestClient(t, nil, toolDependencies{
-			caller: callerFunc(fake.Call),
-			now:    func() time.Time { return clock },
+			connect: connectTo(fake.Call),
+			now:     func() time.Time { return clock },
 			wait: func(_ context.Context, duration time.Duration) error {
 				clock = clock.Add(duration)
 				return nil
@@ -338,8 +343,8 @@ func TestBatchWaitToolSettlesAndTimesOut(t *testing.T) {
 		}}
 		clock := now
 		c := newTestClient(t, nil, toolDependencies{
-			caller: callerFunc(fake.Call),
-			now:    func() time.Time { return clock },
+			connect: connectTo(fake.Call),
+			now:     func() time.Time { return clock },
 			wait: func(_ context.Context, duration time.Duration) error {
 				clock = clock.Add(duration)
 				return nil
@@ -374,7 +379,7 @@ func TestBatchWaitToolSettlesAndTimesOut(t *testing.T) {
 				t.Fatalf("invalid wait reached the daemon with %q", method)
 				return nil, nil
 			}}
-			c := newTestClient(t, nil, toolDependencies{caller: callerFunc(fake.Call), now: time.Now, wait: waitForPoll}, nil)
+			c := newTestClient(t, nil, toolDependencies{connect: connectTo(fake.Call), now: time.Now, wait: waitForPoll}, nil)
 			tc.args["batch_id"] = "batch-deadbeef"
 			res := callTool(t, c, "papio_batch_wait", tc.args)
 			if !res.IsError || !strings.Contains(resultText(res), tc.want) {
@@ -403,9 +408,9 @@ func TestBatchWaitBoundsStalledReport(t *testing.T) {
 	frozen := time.Date(2026, time.July, 15, 12, 0, 0, 0, time.UTC)
 	deps := func(caller callerFunc) toolDependencies {
 		return toolDependencies{
-			caller: caller,
-			now:    func() time.Time { return frozen },
-			wait:   func(context.Context, time.Duration) error { return nil },
+			connect: connectTo(Caller(caller)),
+			now:     func() time.Time { return frozen },
+			wait:    func(context.Context, time.Duration) error { return nil },
 		}
 	}
 	stall := func(ctx context.Context) error {
@@ -514,7 +519,7 @@ func TestResourceEnvelope(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			system := newResourceTestSystem(t)
 			tc.seed(t, system, tc.count)
-			value, err := tc.read(context.Background(), callerFunc(RouterCaller(system)))
+			value, err := tc.read(context.Background(), callerFunc(RouterCaller(system)), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -524,7 +529,7 @@ func TestResourceEnvelope(t *testing.T) {
 }
 
 func TestJobsResourceEmptyEnvelopeUsesArray(t *testing.T) {
-	value, err := jobsResource(context.Background(), callerFunc(RouterCaller(newResourceTestSystem(t))))
+	value, err := jobsResource(context.Background(), callerFunc(RouterCaller(newResourceTestSystem(t))), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -655,9 +660,18 @@ func (f *fakeRPC) Call(_ context.Context, method string, params, result any) err
 func newTestClient(t *testing.T, system *bootstrap.System, deps toolDependencies, factory func(io.Writer, io.Writer) *cobra.Command) *client.Client {
 	t.Helper()
 	if system != nil {
-		deps.dataDir = func() (string, error) { return system.Config.DataDir, nil }
-		if deps.caller == nil {
-			deps.caller = callerFunc(RouterCaller(system))
+		var call Caller
+		if deps.connect != nil {
+			conn, err := deps.connect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			call = conn.Call
+		} else {
+			call = RouterCaller(system)
+		}
+		deps.connect = func() (Connection, error) {
+			return Connection{Call: call, DataDir: system.Config.DataDir}, nil
 		}
 	}
 	s := newServer(factory, deps)
@@ -789,6 +803,12 @@ func TestServerExposesResources(t *testing.T) {
 				t.Errorf("%s truncated = %v, want %v", tc.uri, page.truncated, tc.truncated)
 			}
 		})
+	}
+
+	// The offset form reaches the row the first page cut.
+	older := readResourceEnvelope(t, c, fmt.Sprintf("papio://bundles/offset/%d", resourceRowCap), "bundles")
+	if len(older.rows) != 1 || older.truncated {
+		t.Fatalf("bundles past the cap = %d rows, truncated %v; want the 1 older row", len(older.rows), older.truncated)
 	}
 
 	// artifactsResource joins each hash back through Jobs.GetArtifact, so the

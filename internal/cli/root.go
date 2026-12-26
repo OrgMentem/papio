@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -34,6 +35,9 @@ type options struct {
 
 	daemonVersionChecked bool
 	updateHintShown      bool
+	// skewNoticed, when set, limits the version-skew warning to once per daemon
+	// version in a process that outlives one command.
+	skewNoticed *sync.Map
 
 	configLoader   func(string) (config.Config, error)
 	newAutostarter func(string) *daemon.Autostarter
@@ -332,7 +336,12 @@ func (o *options) warnDaemonVersion(ctx context.Context, socket string, cfg conf
 	if o.errOut == nil {
 		return nil
 	}
-	_, err := fmt.Fprintf(o.errOut, "papio: daemon is running %s but this CLI is %s — run 'papio daemon stop'; the next command starts the matching daemon\n", status.Version, api.Version)
+	if o.skewNoticed != nil {
+		if _, warned := o.skewNoticed.LoadOrStore(status.Version, true); warned {
+			return nil
+		}
+	}
+	_, err := fmt.Fprintf(o.errOut, "papio: daemon is running %s but this CLI is %s — run 'papio%s daemon stop'; the next command starts the matching daemon\n", status.Version, api.Version, o.configFlag())
 	return err
 }
 

@@ -49,3 +49,13 @@ Read this reference before work in this area. Paths in code spans and commands a
   the restart step. It must not retry untagged: that would record an agent's work as `cli`
   and pass the refusal in `acknowledgeClosure`. An unknown inner method still reaches the
   command as `unknown_method`, so the version fallbacks work over MCP too.
+- **One tool call is one session: one config snapshot, at most one daemon start.**
+  `mcpSession` reads the config once, so a batch cannot submit to one data directory and
+  write its manifest in another. Only the session's first call autostarts; later ones use
+  `callExisting`, so a wait never undoes `papio daemon stop`.
+- **`mcp.call_v1` carries the caller's config path, and a daemon of another config refuses
+  it.** Two profiles can share a data directory and so a socket, and the daemon applies its
+  own access policy. Compare the file, not its contents: an edit to the running profile is
+  followed the way the CLI follows it.
+- **A tool result's first text block is the command's stdout alone.** stderr is a second
+  block, because a `--json` command prints prose there.

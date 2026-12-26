@@ -19,7 +19,8 @@ import (
 const (
 	// MaxEventsAfterLimit bounds one events.after_v1 page.
 	MaxEventsAfterLimit = 500
-	// RecentRowsLimit bounds artifacts.recent_v1 and exports.recent_v1.
+	// RecentRowsLimit bounds one page of jobs.recent_v1, artifacts.recent_v1
+	// and exports.recent_v1.
 	RecentRowsLimit = 100
 
 	// maxReadPageBytes bounds the encoded rows of one page, below the
@@ -58,6 +59,18 @@ type EventsAfterPage struct {
 	Truncated bool       `json:"truncated"`
 }
 
+// RecentParams skips the newest Offset rows of a recent-rows read, to page past
+// an earlier answer.
+type RecentParams struct {
+	Offset int `json:"offset,omitempty"`
+}
+
+// RecentJobsPage lists recent jobs, newest first.
+type RecentJobsPage struct {
+	Jobs      []job.Row `json:"jobs"`
+	Truncated bool      `json:"truncated"`
+}
+
 // ArtifactsPage lists recent validated artifacts, newest first.
 type ArtifactsPage struct {
 	Artifacts []job.Artifact `json:"artifacts"`
@@ -66,7 +79,8 @@ type ArtifactsPage struct {
 
 // ExportsRecentParams filters exports.recent_v1 by kind; empty is every kind.
 type ExportsRecentParams struct {
-	Kind string `json:"kind,omitempty"`
+	Kind   string `json:"kind,omitempty"`
+	Offset int    `json:"offset,omitempty"`
 }
 
 // ExportRow is one export ledger record. ResultJSON is a string for the reason
@@ -92,6 +106,9 @@ type ExportsPage struct {
 func registerMCPReads(methods map[string]ipc.MethodHandler, system *bootstrap.System) {
 	methods["events.after_v1"] = func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 		return eventsAfter(ctx, raw, system)
+	}
+	methods["jobs.recent_v1"] = func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+		return recentJobs(ctx, raw, system)
 	}
 	methods["artifacts.recent_v1"] = func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 		return recentArtifacts(ctx, raw, system)
@@ -121,7 +138,8 @@ func (p *readPage[T]) add(row T, shrink func(*T, int)) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if len(data) > maxReadPageBytes {
+	// +1 is the separator, so a row that passes here fits an empty page.
+	if len(data)+1 > maxReadPageBytes {
 		shrink(&row, len(data))
 		if data, err = json.Marshal(row); err != nil {
 			return false, err
@@ -243,15 +261,50 @@ func readEventsAfter(ctx context.Context, system *bootstrap.System, afterSeq int
 	return EventsAfterPage{Events: page.rows, Truncated: page.truncated}, nil
 }
 
-func recentArtifacts(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
-	var params struct{}
+func recentJobs(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	var params RecentParams
 	if err := ipc.DecodeParams(raw, &params); err != nil {
 		return badParams(err)
+	}
+	if params.Offset < 0 {
+		return badParams(errors.New("offset must not be negative"))
 	}
 	if system == nil || system.Store == nil || system.Jobs == nil {
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "store is not configured"}
 	}
-	hashes, err := recentArtifactHashes(ctx, system)
+	ids, err := recentKeys(ctx, system, `SELECT id FROM jobs ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, params.Offset)
+	if err != nil {
+		return failure(err)
+	}
+	page := readPage[job.Row]{rows: []job.Row{}, limit: RecentRowsLimit}
+	for _, id := range ids {
+		row, err := system.Jobs.Get(ctx, id)
+		if err != nil {
+			return failure(err)
+		}
+		more, err := page.add(*row, func(r *job.Row, _ int) { r.Work.Authors = nil })
+		if err != nil {
+			return failure(err)
+		}
+		if !more {
+			break
+		}
+	}
+	return marshal(RecentJobsPage{Jobs: page.rows, Truncated: page.truncated})
+}
+
+func recentArtifacts(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	var params RecentParams
+	if err := ipc.DecodeParams(raw, &params); err != nil {
+		return badParams(err)
+	}
+	if params.Offset < 0 {
+		return badParams(errors.New("offset must not be negative"))
+	}
+	if system == nil || system.Store == nil || system.Jobs == nil {
+		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "store is not configured"}
+	}
+	hashes, err := recentKeys(ctx, system, `SELECT sha256 FROM artifacts ORDER BY created_at DESC, sha256 LIMIT ? OFFSET ?`, params.Offset)
 	if err != nil {
 		return failure(err)
 	}
@@ -271,22 +324,24 @@ func recentArtifacts(ctx context.Context, raw json.RawMessage, system *bootstrap
 	return marshal(page)
 }
 
-func recentArtifactHashes(ctx context.Context, system *bootstrap.System) ([]string, error) {
-	rows, err := system.Store.DB().QueryContext(ctx, `SELECT sha256 FROM artifacts ORDER BY created_at DESC LIMIT ?`, RecentRowsLimit+1)
+// recentKeys returns the keys of one page of query, and one more when rows
+// follow it.
+func recentKeys(ctx context.Context, system *bootstrap.System, query string, offset int) ([]string, error) {
+	rows, err := system.Store.DB().QueryContext(ctx, query, RecentRowsLimit+1, offset)
 	if err != nil {
 		return nil, err
 	}
 	// Closed before the caller's next query: the store has one connection.
 	defer func() { _ = rows.Close() }()
-	var hashes []string
+	var keys []string
 	for rows.Next() {
-		var sha string
-		if err := rows.Scan(&sha); err != nil {
+		var key string
+		if err := rows.Scan(&key); err != nil {
 			return nil, err
 		}
-		hashes = append(hashes, sha)
+		keys = append(keys, key)
 	}
-	return hashes, rows.Err()
+	return keys, rows.Err()
 }
 
 func recentExports(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
@@ -297,25 +352,28 @@ func recentExports(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 	if !slices.Contains([]string{"", "bundle", "zotio_plan"}, params.Kind) {
 		return badParams(errors.New("kind must be bundle or zotio_plan"))
 	}
+	if params.Offset < 0 {
+		return badParams(errors.New("offset must not be negative"))
+	}
 	if system == nil || system.Store == nil {
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "store is not configured"}
 	}
-	page, err := readRecentExports(ctx, system, params.Kind)
+	page, err := readRecentExports(ctx, system, params.Kind, params.Offset)
 	if err != nil {
 		return failure(err)
 	}
 	return marshal(page)
 }
 
-func readRecentExports(ctx context.Context, system *bootstrap.System, kind string) (ExportsPage, error) {
+func readRecentExports(ctx context.Context, system *bootstrap.System, kind string, offset int) (ExportsPage, error) {
 	query := `SELECT id, job_id, kind, COALESCE(idempotency_key,''), COALESCE(path,''), COALESCE(result_json,''), created_at FROM exports`
 	args := []any{}
 	if kind != "" {
 		query += ` WHERE kind = ?`
 		args = append(args, kind)
 	}
-	query += ` ORDER BY id DESC LIMIT ?`
-	args = append(args, RecentRowsLimit+1)
+	query += ` ORDER BY id DESC LIMIT ? OFFSET ?`
+	args = append(args, RecentRowsLimit+1, offset)
 	rows, err := system.Store.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return ExportsPage{}, err
