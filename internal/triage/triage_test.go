@@ -2060,7 +2060,7 @@ func TestWatchMutationErrorPreservesCause(t *testing.T) {
 }
 
 func TestCanonicalLinksOmitsDotSegmentDOI(t *testing.T) {
-	links := canonicalLinks("10.1234/../10.5555/x", "2301.08745", "W2741809807")
+	links := canonicalLinks("10.1234/../10.5555/x", "2301.08745", "W2741809807", "")
 	for _, link := range links {
 		if link.Rel == "doi" {
 			t.Fatalf("links = %+v, want no DOI link for a dot-segment DOI", links)

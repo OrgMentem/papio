@@ -5,9 +5,11 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -98,9 +100,9 @@ func (p *PubMed) Search(ctx context.Context, params SearchParams) ([]DiscoveredW
 // because a record without a usable summary is dropped from Works but still
 // occupies a position.
 //
-// Ordering stability: a scheduled search (Slim) is newest first, so a new
-// paper pushes older results deeper and a persisted offset re-delivers rows
-// rather than skipping them. An interactive search is ranked by relevance,
+// Ordering stability: a scheduled search (Slim) lists the most recently added
+// record first, so a new record pushes older ones deeper and a persisted
+// offset re-delivers rows rather than skipping them. An interactive search is ranked by relevance,
 // which can shift as PubMed grows. Both stop at the first 9,999 results,
 // reported as PageTruncated.
 func (p *PubMed) SearchPage(ctx context.Context, params SearchParams, token string) (Page, error) {
@@ -192,10 +194,10 @@ func (p *PubMed) findIDs(ctx context.Context, params SearchParams, term string, 
 		values.Set("retstart", strconv.Itoa(offset))
 	}
 	// A person searching wants the best match first. A watch reads its first
-	// page to find new papers, so it needs them there.
-	if params.Slim {
-		values.Set("sort", "pub_date")
-	} else {
+	// page to find new records, so it keeps ESearch's default order, most
+	// recently added first: a newly indexed record with an older publication
+	// date would sit deep in a date sort.
+	if !params.Slim {
 		values.Set("sort", "relevance")
 	}
 	if params.YearFrom > 0 || params.YearTo > 0 {
@@ -210,35 +212,40 @@ func (p *PubMed) findIDs(ctx context.Context, params SearchParams, term string, 
 		values.Set("mindate", fmt.Sprintf("%04d", from))
 		values.Set("maxdate", fmt.Sprintf("%04d", to))
 	}
-	var payload struct {
-		Error  string `json:"error"`
-		Result *struct {
-			Error  string   `json:"ERROR"`
-			Count  string   `json:"count"`
-			IDList []string `json:"idlist"`
-		} `json:"esearchresult"`
-	}
-	if err := p.fetchJSON(ctx, "esearch.fcgi", values, &payload); err != nil {
+	// ESearch answers in XML here because its JSON form leaves the unknown
+	// field tags out of its error list.
+	values.Set("retmode", "xml")
+	data, err := p.fetch(ctx, "esearch.fcgi", values)
+	if err != nil {
 		return nil, 0, err
 	}
+	var payload struct {
+		XMLName        xml.Name `xml:"eSearchResult"`
+		Error          string   `xml:"ERROR"`
+		Count          string   `xml:"Count"`
+		IDs            []string `xml:"IdList>Id"`
+		FieldsNotFound []string `xml:"ErrorList>FieldNotFound"`
+	}
+	if err := xml.Unmarshal(data, &payload); err != nil {
+		return nil, 0, fmt.Errorf("pubmed: invalid response: %w", err)
+	}
 	if message := strings.TrimSpace(payload.Error); message != "" {
-		return nil, 0, fmt.Errorf("pubmed: search refused: %s", message)
-	}
-	if payload.Result == nil {
-		return nil, 0, errors.New("pubmed: invalid response: no search result")
-	}
-	if message := strings.TrimSpace(payload.Result.Error); message != "" {
 		return nil, 0, fmt.Errorf("pubmed: search failed: %s", message)
 	}
-	total, err := strconv.Atoi(strings.TrimSpace(payload.Result.Count))
+	// PubMed drops a tag it does not know and searches the bare words, which
+	// is a broader query than the one asked for.
+	if len(payload.FieldsNotFound) != 0 {
+		return nil, 0, fmt.Errorf("pubmed: invalid query: unknown field tag [%s]", strings.Join(payload.FieldsNotFound, "], ["))
+	}
+	total, err := strconv.Atoi(strings.TrimSpace(payload.Count))
 	if err != nil || total < 0 {
-		return nil, 0, fmt.Errorf("pubmed: invalid result count %q", payload.Result.Count)
+		return nil, 0, fmt.Errorf("pubmed: invalid result count %q", payload.Count)
 	}
-	if len(payload.Result.IDList) > size {
-		return nil, 0, fmt.Errorf("pubmed: returned %d results for a page of %d", len(payload.Result.IDList), size)
+	if len(payload.IDs) > size {
+		return nil, 0, fmt.Errorf("pubmed: returned %d results for a page of %d", len(payload.IDs), size)
 	}
-	ids := make([]string, len(payload.Result.IDList))
-	for i, raw := range payload.Result.IDList {
+	ids := make([]string, len(payload.IDs))
+	for i, raw := range payload.IDs {
 		if ids[i], err = work.NormalizePMID(raw); err != nil {
 			return nil, 0, fmt.Errorf("pubmed: invalid response: %w", err)
 		}
@@ -252,12 +259,17 @@ func (p *PubMed) findIDs(ctx context.Context, params SearchParams, term string, 
 func (p *PubMed) summaries(ctx context.Context, ids []string, freeFullText bool) ([]DiscoveredWork, error) {
 	values := url.Values{}
 	values.Set("id", strings.Join(ids, ","))
+	values.Set("retmode", "json")
+	data, err := p.fetch(ctx, "esummary.fcgi", values)
+	if err != nil {
+		return nil, err
+	}
 	var payload struct {
 		Error  string                     `json:"error"`
 		Result map[string]json.RawMessage `json:"result"`
 	}
-	if err := p.fetchJSON(ctx, "esummary.fcgi", values, &payload); err != nil {
-		return nil, err
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("pubmed: invalid response: %w", err)
 	}
 	if message := strings.TrimSpace(payload.Error); message != "" {
 		return nil, fmt.Errorf("pubmed: summaries refused: %s", message)
@@ -283,14 +295,14 @@ func (p *PubMed) summaries(ctx context.Context, ids []string, freeFullText bool)
 	return works, nil
 }
 
-func (p *PubMed) fetchJSON(ctx context.Context, utility string, values url.Values, into any) error {
+// fetch requests one E-utility and returns its bounded response body.
+func (p *PubMed) fetch(ctx context.Context, utility string, values url.Values) ([]byte, error) {
 	base, err := url.Parse(p.baseURL)
 	if err != nil || base.Scheme == "" || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
-		return errors.New("pubmed: invalid endpoint configuration")
+		return nil, errors.New("pubmed: invalid endpoint configuration")
 	}
 	base.Path = strings.TrimRight(base.Path, "/") + "/" + utility
 	values.Set("db", "pubmed")
-	values.Set("retmode", "json")
 	values.Set("tool", pubmedTool)
 	if p.email != "" {
 		values.Set("email", p.email)
@@ -301,33 +313,36 @@ func (p *PubMed) fetchJSON(ctx context.Context, utility string, values url.Value
 	base.RawQuery = values.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
 	if err != nil {
-		return errors.New("pubmed: could not construct request")
+		return nil, errors.New("pubmed: could not construct request")
 	}
-	req.Header.Set("Accept", "application/json")
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("pubmed: request failed: %w", err)
+		return nil, fmt.Errorf("pubmed: request failed: %w", err)
 	}
 	if resp == nil {
-		return errors.New("pubmed: returned an empty response")
+		return nil, errors.New("pubmed: returned an empty response")
 	}
 	if resp.Body == nil {
-		return errors.New("pubmed: response body is missing")
+		return nil, errors.New("pubmed: response body is missing")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
-		return errors.New("pubmed: returned HTTP 429 (NCBI rate limit)")
+		return nil, errors.New("pubmed: returned HTTP 429 (NCBI rate limit)")
 	case resp.StatusCode == http.StatusBadRequest && p.apiKey != "":
 		// NCBI answers an unknown key with 400, not 401.
-		return errors.New("pubmed: returned HTTP 400 (check the configured NCBI API key)")
+		return nil, errors.New("pubmed: returned HTTP 400 (check the configured NCBI API key)")
 	case resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices:
-		return fmt.Errorf("pubmed: returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("pubmed: returned HTTP %d", resp.StatusCode)
 	}
-	if err := decodeBoundedJSON(resp.Body, p.maxBody, into); err != nil {
-		return fmt.Errorf("pubmed: invalid response: %w", err)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, p.maxBody+1))
+	if err != nil {
+		return nil, fmt.Errorf("pubmed: invalid response: %w", err)
 	}
-	return nil
+	if int64(len(data)) > p.maxBody {
+		return nil, errors.New("pubmed: invalid response: response exceeds configured limit")
+	}
+	return data, nil
 }
 
 type pubmedSummary struct {

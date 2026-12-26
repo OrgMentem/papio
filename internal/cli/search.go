@@ -88,7 +88,7 @@ func newSearchCommand(opt *options) *cobra.Command {
 					discovered.Work.Year,
 					firstAuthor(discovered.Work.Authors),
 					store.StripTerminalControls(discovered.Work.Title),
-					emptyMarker(discovered.Work.DOI),
+					identifierMarker(discovered.Work.DOI, discovered.Work.PMID),
 					oaMarker(discovered.IsOA),
 					matchMarker(discovered.MatchKind),
 					discovered.CitedBy,
@@ -179,6 +179,15 @@ func emptyMarker(value string) string {
 		return "—"
 	}
 	return store.StripTerminalControls(value)
+}
+
+// identifierMarker is the search row's identifier column: the DOI, or the PMID
+// of a record that has no DOI.
+func identifierMarker(doi, pmid string) string {
+	if strings.TrimSpace(doi) == "" && strings.TrimSpace(pmid) != "" {
+		return "PMID:" + store.StripTerminalControls(pmid)
+	}
+	return emptyMarker(doi)
 }
 
 func oaMarker(isOA bool) string {

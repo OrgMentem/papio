@@ -103,6 +103,7 @@ type WatchHit struct {
 
 	arXiv    string
 	openAlex string
+	pmid     string
 }
 
 // DecisionOperation names one normalized triage mutation.
@@ -1534,6 +1535,7 @@ func watchHitItems(ctx context.Context, tx *sql.Tx) ([]Item, error) {
 			group = &WatchHit{
 				Work:     Work{DOI: doi, Title: bounded(row.title, 500), Authors: bounded(row.authors, 200), Year: row.year, IsOA: row.isOA},
 				Abstract: bounded(row.abstract, 2000), FirstSeenAt: row.firstSeenAt, arXiv: arxiv, openAlex: openalex,
+				pmid: identifiers.PMID,
 			}
 			groups[identity] = group
 		}
@@ -1545,6 +1547,9 @@ func watchHitItems(ctx context.Context, tx *sql.Tx) ([]Item, error) {
 		}
 		if group.openAlex == "" {
 			group.openAlex = openalex
+		}
+		if group.pmid == "" {
+			group.pmid = identifiers.PMID
 		}
 		if group.FirstSeenAt == "" || row.firstSeenAt < group.FirstSeenAt {
 			group.FirstSeenAt = row.firstSeenAt
@@ -1563,7 +1568,7 @@ func watchHitItems(ctx context.Context, tx *sql.Tx) ([]Item, error) {
 		first := hit.Watches[0]
 		item := Item{
 			Kind: KindWatchHit, ID: fmt.Sprintf("%s%d:%s", WatchHitIDPrefix, first.ID, first.WorkKey),
-			Title: hit.Work.Title, Facts: watchFacts(hit.Work), Links: canonicalLinks(hit.Work.DOI, hit.arXiv, hit.openAlex),
+			Title: hit.Work.Title, Facts: watchFacts(hit.Work), Links: canonicalLinks(hit.Work.DOI, hit.arXiv, hit.openAlex, hit.pmid),
 			Ops: []string{"acquire", "dismiss"}, WatchHit: hit,
 		}
 		items = append(items, item)
@@ -1614,7 +1619,9 @@ func canonicalIdentifiers(rowDOI string, identifiers protocol.Identifiers) (doi,
 	return doi, arxiv, openalex
 }
 
-func canonicalLinks(doi, arxiv, openalex string) []Link {
+// canonicalLinks derives the landing links of a work. A work known only by its
+// PMID links to its PubMed record.
+func canonicalLinks(doi, arxiv, openalex, pmid string) []Link {
 	links := make([]Link, 0, 3)
 	if doiURL := canonicalDOIURL(doi); doiURL != "" {
 		links = append(links, Link{Rel: "doi", URL: doiURL})
@@ -1624,6 +1631,9 @@ func canonicalLinks(doi, arxiv, openalex string) []Link {
 	}
 	if openalex != "" {
 		links = append(links, Link{Rel: "openalex", URL: "https://openalex.org/" + openalex})
+	}
+	if normalized, err := work.NormalizePMID(pmid); err == nil && len(links) == 0 {
+		links = append(links, Link{Rel: "landing", URL: "https://pubmed.ncbi.nlm.nih.gov/" + normalized + "/"})
 	}
 	return links
 }
@@ -1738,7 +1748,7 @@ func humanActionItems(ctx context.Context, tx *sql.Tx) ([]Item, error) {
 		}
 		facts = append(facts, Fact{Label: "Job", Text: bounded(r.action.JobID, 400)})
 
-		links := canonicalLinks(ids["doi"], ids["arxiv"], ids["openalex"])
+		links := canonicalLinks(ids["doi"], ids["arxiv"], ids["openalex"], ids["pmid"])
 		ops := []string{"dismiss"}
 		if len(links) > 0 {
 			ops = append(ops, "open")
@@ -1828,7 +1838,7 @@ func normalizeRetractionItem(item *Item) error {
 		item.Title = doi
 	}
 	item.Facts = normalizeFacts(item.Facts)
-	item.Links = canonicalLinks(doi, "", "")
+	item.Links = canonicalLinks(doi, "", "", "")
 	item.Ops = normalizeOps(item.Ops)
 	return nil
 }

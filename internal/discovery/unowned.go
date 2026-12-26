@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -168,9 +169,17 @@ func SearchUnowned(ctx context.Context, source Source, request UnownedRequest, c
 				}
 				continue
 			}
+			rowKey := key
 			sum := sha256.Sum256([]byte(key))
 			key = hex.EncodeToString(sum[:16])
 			if seen[key] {
+				// A later backend can know an identifier the first one did
+				// not, and find the work in the library under it.
+				if item.Owned {
+					result.Works = slices.DeleteFunc(result.Works, func(shown DiscoveredWork) bool {
+						return unownedWorkKey(shown) == rowKey
+					})
+				}
 				continue
 			}
 			seen[key] = true

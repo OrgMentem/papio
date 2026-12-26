@@ -208,6 +208,28 @@ type WorkRequest struct {
 	SourcesDeny        []string     `json:"sources_deny,omitempty"`
 }
 
+// The author bounds of one work request.
+const (
+	maxWorkAuthors = 100
+	maxAuthorRunes = 200
+)
+
+// JobAuthors returns the authors of a discovered or imported record that a work
+// request can carry: the first 100, without any entry over the length bound. A
+// consortium paper names thousands, and the leading authors identify it.
+func JobAuthors(authors []string) []string {
+	kept := make([]string, 0, min(len(authors), maxWorkAuthors))
+	for _, author := range authors {
+		if len(kept) == maxWorkAuthors {
+			break
+		}
+		if utf8.RuneCountInString(author) <= maxAuthorRunes {
+			kept = append(kept, author)
+		}
+	}
+	return kept
+}
+
 // DecodeWorkRequest strictly parses and validates one WorkRequest document.
 func DecodeWorkRequest(data []byte) (*WorkRequest, error) {
 	var wr WorkRequest
@@ -256,11 +278,11 @@ func (wr *WorkRequest) Validate() error {
 	if err := checkTextBounds("title", wr.Title, 3, 500); wr.Title != "" && err != nil {
 		return err
 	}
-	if len(wr.Authors) > 100 {
+	if len(wr.Authors) > maxWorkAuthors {
 		return fmt.Errorf("too many authors (%d)", len(wr.Authors))
 	}
 	for _, a := range wr.Authors {
-		if err := checkTextBounds("author entry", a, 1, 200); err != nil {
+		if err := checkTextBounds("author entry", a, 1, maxAuthorRunes); err != nil {
 			return err
 		}
 	}

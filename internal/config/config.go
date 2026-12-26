@@ -1299,8 +1299,14 @@ func EffectiveSourcePolicy(name string, s Source) Source {
 		// An NCBI key does not expire, so unlike an OpenAIRE token it promotes
 		// the tier. Rate and burst share one ceiling, so they move together:
 		// raising one beside an operator's value for the other could pass it.
-		if strings.TrimSpace(s.APIKey) != "" && s.RatePerSec == PubMedKeylessRatePerSec && s.Burst == PubMedKeylessBurst {
+		keyed := strings.TrimSpace(s.APIKey) != ""
+		switch {
+		case keyed && s.RatePerSec == PubMedKeylessRatePerSec && s.Burst == PubMedKeylessBurst:
 			s.RatePerSec, s.Burst = PubMedKeyedRatePerSec, PubMedKeyedBurst
+		case !keyed && (s.RatePerSec <= 0 || s.RatePerSec+float64(max(s.Burst, 1)) > PubMedKeylessRatePerSec+PubMedKeylessBurst):
+			// A pace written for a key must not be sent anonymously when that
+			// key is missing.
+			s.RatePerSec, s.Burst = PubMedKeylessRatePerSec, PubMedKeylessBurst
 		}
 		return s
 	}

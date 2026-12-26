@@ -158,7 +158,7 @@ func readSearchSnapshot(path string) (searchSnapshot, error) {
 func searchRowProse(row searchSnapshotRow) string {
 	w := row.Hit.Work
 	return fmt.Sprintf("%s | %d | %s | %s | %s | %s", row.Key, w.Year, store.StripTerminalControls(firstAuthor(w.Authors)),
-		store.StripTerminalControls(w.Title), emptyMarker(store.StripTerminalControls(w.DOI)), oaMarker(row.Hit.IsOA))
+		store.StripTerminalControls(w.Title), identifierMarker(store.StripTerminalControls(w.DOI), w.PMID), oaMarker(row.Hit.IsOA))
 }
 
 func searchSaveProse(path string, snapshot searchSnapshot, continuation string) string {

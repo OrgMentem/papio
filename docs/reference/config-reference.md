@@ -760,6 +760,8 @@ raises the effective pacing; a short-lived personal token does not. Each named s
 **3 requests per second** without an API key and **10** with one. Inside one second a
 budget can release `burst + rate_per_sec` requests, so the keyless default is `2` and `1`.
 With a key, *papio* uses `8` and `2` instead, unless you changed either value yourself.
+Without a key, or while the configured key cannot be read, *papio* never goes above
+3 requests per second: a faster pair of values falls back to `2` and `1`.
 A page of results costs two requests. NCBI counts requests by key or, without a key, by
 IP address, so other tools on your network share the keyless allowance. *papio* also sends
 `tool=papio` and your configured `email`, which NCBI asks for. Create a key in your NCBI

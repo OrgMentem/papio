@@ -101,7 +101,8 @@ message family: `triage_snapshot_request/response`, `watch_digest_decide(+result
   today; the store's keyed `TakeDigest` primitive exists but is not exposed).
   Dismiss-one, clear-watch, and acquire-one are distinct verbs.
 - **Landing links are derived, never guessed**: canonical DOI/arXiv/OpenAlex
-  URLs from validated identifiers only.
+  URLs from validated identifiers only. A work known only by its PMID links to
+  its PubMed record.
 - **Cross-watch duplicates**: digest identity is per-`watch_id`; the inbox
   groups by work identity while consumption stays per-watch. Whether acquiring
   a work consumes matching hits on other watches, and whether durable dismissal

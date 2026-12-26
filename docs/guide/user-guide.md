@@ -97,6 +97,8 @@ papio search "asthma[mh] AND biologics[tiab]" --source pubmed --year-from 2023
 
 The query goes to PubMed as you wrote it, so field tags such as `[mh]`, `[tiab]`
 and `[au]` work with `--source pubmed`. Other backends do not understand them.
+A tag that PubMed does not know is an error, because PubMed would otherwise drop
+it and search more widely than you asked.
 `--year-from` and `--year-to` filter on PubMed's publication date. `--oa-only`
 adds PubMed's `free full text[sb]` filter: the paper is free to read somewhere,
 which is wider than an open licence. Without `--oa-only`, PubMed results are not
@@ -1103,9 +1105,9 @@ PubMed also stops at a fixed number of results, about 10,000 for one search.
 
 Result order is not fixed. OpenAlex and Semantic Scholar rank by relevance,
 and the ranking changes as their catalogues grow, so a deeper scan can repeat
-or miss a work. arXiv, and PubMed in a watch, list the newest papers first, so
-they can only repeat a work. The deeper scan is a rolling sweep, not proof that *papio* saw every
-match.
+or miss a work. arXiv lists the newest papers first, and PubMed in a watch lists
+the most recently added records first, so they can only repeat a work. The
+deeper scan is a rolling sweep, not proof that *papio* saw every match.
 
 ### Alert-only watches: report first, acquire on demand
 

@@ -1145,3 +1145,29 @@ func TestParseWorkAcceptsEveryDiscoveredWorkField(t *testing.T) {
 		t.Fatalf("request identifiers = %#v", request.Identifiers)
 	}
 }
+
+// A search row is piped to acquire --batch as it is, so every field a backend
+// emits must decode, and a consortium paper's author list must not refuse it.
+func TestParseWorkAcceptsAPubMedSearchRow(t *testing.T) {
+	authors := make([]string, 150)
+	for i := range authors {
+		authors[i] = "Example, AB" + strconv.Itoa(i)
+	}
+	row, err := json.Marshal(discovery.DiscoveredWork{
+		Work: work.Work{
+			DOI: "10.5555/synthetic.001", PMID: "90000001", Title: "A synthetic trial", Authors: authors,
+			Year: 2024, Container: "Journal of synthetic medicine",
+		},
+		ISSN: "1234-5678", Source: "pubmed", MatchKind: discovery.MatchUnscored,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := ParseWork(row)
+	if err != nil {
+		t.Fatalf("ParseWork: %v", err)
+	}
+	if request.Identifiers == nil || request.Identifiers.PMID != "90000001" || len(request.Authors) != 100 || request.Authors[0] != "Example, AB0" {
+		t.Fatalf("request = %+v", request)
+	}
+}

@@ -38,6 +38,15 @@ func (s *pubmedStub) Do(req *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
+// esearchXML is an ESearch answer for count matches with the given page of PMIDs.
+func esearchXML(count int, ids ...string) string {
+	var list strings.Builder
+	for _, id := range ids {
+		list.WriteString("<Id>" + id + "</Id>")
+	}
+	return fmt.Sprintf("<eSearchResult><Count>%d</Count><IdList>%s</IdList></eSearchResult>", count, list.String())
+}
+
 func pubmedFixtures(t *testing.T) *pubmedStub {
 	t.Helper()
 	read := func(name string) string {
@@ -48,7 +57,7 @@ func pubmedFixtures(t *testing.T) *pubmedStub {
 		return string(data)
 	}
 	return &pubmedStub{responses: map[string]string{
-		"esearch.fcgi": read("pubmed_esearch.json"), "esummary.fcgi": read("pubmed_esummary.json"),
+		"esearch.fcgi": read("pubmed_esearch.xml"), "esummary.fcgi": read("pubmed_esummary.json"),
 	}}
 }
 
@@ -65,14 +74,14 @@ func TestPubMedSearchMapsRecordsInOneSearchAndOneBatch(t *testing.T) {
 		t.Fatalf("requests = %v, want one esearch and one esummary", stub.requests)
 	}
 	common := map[string]string{
-		"db": "pubmed", "retmode": "json", "tool": "papio", "email": "reader@example.test", "api_key": "synthetic-key",
+		"db": "pubmed", "tool": "papio", "email": "reader@example.test", "api_key": "synthetic-key",
 	}
 	for i, want := range []map[string]string{
 		{
-			"term": "(asthma[mh] OR wheeze) AND free full text[sb]", "retmax": "50", "sort": "relevance",
+			"term": "(asthma[mh] OR wheeze) AND free full text[sb]", "retmax": "50", "sort": "relevance", "retmode": "xml",
 			"datetype": "pdat", "mindate": "2020", "maxdate": "2024",
 		},
-		{"id": "90000001,90000002,90000003"},
+		{"id": "90000001,90000002,90000003", "retmode": "json"},
 	} {
 		got := stub.requests[i]
 		if got.Scheme != "https" || got.Host != "eutils.ncbi.nlm.nih.gov" {
@@ -123,7 +132,7 @@ func TestPubMedAnonymousAndOpenEndedRequests(t *testing.T) {
 	}{
 		{"no years", SearchParams{Query: "asthma"}, "", "", "relevance"},
 		{"from only", SearchParams{Query: "asthma", YearFrom: 2020}, "2020", "3000", "relevance"},
-		{"to only, scheduled", SearchParams{Query: "asthma", YearTo: 2020, Slim: true}, "1000", "2020", "pub_date"},
+		{"to only, scheduled", SearchParams{Query: "asthma", YearTo: 2020, Slim: true}, "1000", "2020", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := pubmedFixtures(t)
@@ -174,7 +183,7 @@ func TestPubMedPMIDOnlyRecordIsMarkedOwned(t *testing.T) {
 }
 
 func TestPubMedEmptyResultIsNotAFailure(t *testing.T) {
-	stub := &pubmedStub{responses: map[string]string{"esearch.fcgi": `{"esearchresult":{"count":"0","idlist":[]}}`}}
+	stub := &pubmedStub{responses: map[string]string{"esearch.fcgi": esearchXML(0)}}
 	client := NewPubMedWithOptions(PubMedOptions{Client: stub})
 	works, err := client.Search(context.Background(), SearchParams{Query: "nothing"})
 	if err != nil || works == nil || len(works) != 0 {
@@ -190,7 +199,7 @@ func TestPubMedEmptyResultIsNotAFailure(t *testing.T) {
 }
 
 func TestPubMedFailuresAreNotEmptyResults(t *testing.T) {
-	const found = `{"esearchresult":{"count":"1","idlist":["90000001"]}}`
+	found := esearchXML(1, "90000001")
 	for _, tc := range []struct {
 		name            string
 		status          int
@@ -202,12 +211,14 @@ func TestPubMedFailuresAreNotEmptyResults(t *testing.T) {
 		{name: "server error", status: http.StatusBadGateway, want: "HTTP 502"},
 		{name: "rejected key", status: http.StatusBadRequest, key: "synthetic-key", search: `{"error":"API key invalid"}`, want: "check the configured NCBI API key"},
 		{name: "not JSON", search: `<html>maintenance</html>`, want: "invalid response"},
-		{name: "no result object", search: `{}`, want: "no search result"},
-		{name: "error in a 200 answer", search: `{"error":"API rate limit exceeded"}`, want: "API rate limit exceeded"},
-		{name: "search backend error", search: `{"esearchresult":{"ERROR":"Search Backend failed"}}`, want: "Search Backend failed"},
-		{name: "bad count", search: `{"esearchresult":{"count":"many","idlist":[]}}`, want: "invalid result count"},
-		{name: "bad PMID", search: `{"esearchresult":{"count":"1","idlist":["x"]}}`, want: "invalid PMID"},
-		{name: "IDs missing", search: `{"esearchresult":{"count":"5","idlist":[]}}`, want: "empty page"},
+		{name: "no result fields", search: `<eSearchResult/>`, want: "invalid result count"},
+		{name: "not an ESearch answer", search: `<html></html>`, want: "invalid response"},
+		{name: "search backend error", search: `<eSearchResult><ERROR>Search Backend failed</ERROR></eSearchResult>`, want: "Search Backend failed"},
+		// NCBI answers an unknown tag with the hits of the bare words.
+		{name: "unknown field tag", search: `<eSearchResult><Count>1</Count><IdList><Id>90000001</Id></IdList><ErrorList><FieldNotFound>auhtor</FieldNotFound></ErrorList></eSearchResult>`, want: "unknown field tag [auhtor]"},
+		{name: "bad count", search: `<eSearchResult><Count>many</Count><IdList/></eSearchResult>`, want: "invalid result count"},
+		{name: "bad PMID", search: esearchXML(1, "x"), want: "invalid PMID"},
+		{name: "IDs missing", search: esearchXML(5), want: "empty page"},
 		{name: "malformed summary", search: found, summary: `{"result":{"90000001":{"title":7}}}`, want: "invalid summary for PMID 90000001"},
 		{name: "no usable summary", search: found, summary: `{"result":{"uids":[]}}`, want: "no usable summary"},
 	} {
@@ -262,7 +273,7 @@ func TestPubMedSearchPageStates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := pubmedFixtures(t)
-			stub.responses["esearch.fcgi"] = strings.Replace(stub.responses["esearch.fcgi"], `"count": "3"`, `"count": "`+tc.count+`"`, 1)
+			stub.responses["esearch.fcgi"] = strings.Replace(stub.responses["esearch.fcgi"], "<Count>3</Count>", "<Count>"+tc.count+"</Count>", 1)
 			token := ""
 			if tc.offset > 0 {
 				token = offsetPageToken("pubmed", params, tc.offset)
@@ -311,5 +322,35 @@ func TestSanitizeErrorRedactsTheNCBIContactAndKey(t *testing.T) {
 	got := SanitizeError(errors.New("refused email=reader@example.test&api_key=synthetic-key"))
 	if strings.Contains(got, "reader@") || strings.Contains(got, "synthetic-key") {
 		t.Fatalf("sanitized = %q", got)
+	}
+}
+
+// A shared DOI keeps the preferred backend's row, which must still carry the
+// PMID: a library that holds the paper only by PMID matches on nothing else.
+func TestMultiMergeKeepsThePMIDOfTheDroppedRow(t *testing.T) {
+	row := func(doi, pmid string) DiscoveredWork {
+		discovered := DiscoveredWork{}
+		discovered.Work.DOI, discovered.Work.PMID, discovered.Work.Title = doi, pmid, "A shared record"
+		return discovered
+	}
+	openalex := &fakeSource{name: "openalex", works: []DiscoveredWork{row("10.5555/shared", ""), row("10.5555/other", "")}}
+	pubmed := &fakeSource{name: "pubmed", works: []DiscoveredWork{
+		row("10.5555/shared", "90000001"),
+		// The same PMID under another DOI is not merged into the first row.
+		row("10.5555/conflict", "90000001"),
+	}}
+	works, err := NewMulti(openalex, pubmed).Search(context.Background(), SearchParams{Query: "shared"})
+	if err != nil || len(works) != 3 {
+		t.Fatalf("works = %+v, err = %v; want 3", works, err)
+	}
+	byDOI := map[string]DiscoveredWork{}
+	for _, work := range works {
+		byDOI[work.Work.DOI] = work
+	}
+	if kept := byDOI["10.5555/shared"]; kept.Source != "openalex" || kept.Work.PMID != "90000001" {
+		t.Errorf("kept = %+v, want the OpenAlex row with PubMed's PMID", kept)
+	}
+	if byDOI["10.5555/other"].Work.PMID != "" || byDOI["10.5555/conflict"].Work.PMID != "90000001" {
+		t.Errorf("works = %+v", works)
 	}
 }

@@ -310,27 +310,71 @@ func finalize(results [][]DiscoveredWork, params SearchParams) []DiscoveredWork 
 }
 
 // mergeWorks concatenates backend results in preference order, keeping the first
-// copy of any work two backends both returned.
+// copy of any work two backends both returned. The kept copy takes the
+// identifiers it lacks from a later one, so an ownership check can still match
+// a library that holds the paper only under PubMed's PMID. A row is also the
+// same work when it shares a PMID and names no other DOI.
 func mergeWorks(results [][]DiscoveredWork) []DiscoveredWork {
 	capacity := 0
 	for _, works := range results {
 		capacity += len(works)
 	}
 	merged := make([]DiscoveredWork, 0, capacity)
-	seen := make(map[string]struct{}, capacity)
+	// seen maps a row's key, and its PMID, to the kept row's index.
+	seen := make(map[string]int, capacity)
 	for _, works := range results {
 		for _, discovered := range works {
 			key := discoveredWorkKey(discovered)
-			if key != "" {
-				if _, exists := seen[key]; exists {
-					continue
-				}
-				seen[key] = struct{}{}
+			alias := ""
+			if pmid, err := work.NormalizePMID(discovered.Work.PMID); err == nil {
+				alias = "pmid:" + pmid
 			}
-			merged = append(merged, discovered)
+			index, found := 0, false
+			if key != "" {
+				index, found = seen[key]
+			}
+			if !found && alias != "" {
+				if index, found = seen[alias]; found {
+					found = !differentDOIs(merged[index].Work.DOI, discovered.Work.DOI)
+				}
+			}
+			if !found {
+				index = len(merged)
+				merged = append(merged, discovered)
+			} else {
+				fillIdentifiers(&merged[index], discovered)
+			}
+			for _, name := range [...]string{key, alias} {
+				if _, taken := seen[name]; name != "" && !taken {
+					seen[name] = index
+				}
+			}
 		}
 	}
 	return merged
+}
+
+func differentDOIs(a, b string) bool {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	return a != "" && b != "" && !strings.EqualFold(a, b)
+}
+
+// fillIdentifiers gives kept the identifiers only other has. It never replaces
+// one kept already names.
+func fillIdentifiers(kept *DiscoveredWork, other DiscoveredWork) {
+	for _, field := range [...]struct {
+		into *string
+		from string
+	}{
+		{&kept.Work.DOI, other.Work.DOI},
+		{&kept.Work.PMID, other.Work.PMID},
+		{&kept.Work.ArXiv, other.Work.ArXiv},
+		{&kept.OpenAlexID, other.OpenAlexID},
+	} {
+		if *field.into == "" {
+			*field.into = field.from
+		}
+	}
 }
 
 func discoveredWorkKey(discovered DiscoveredWork) string {

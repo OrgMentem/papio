@@ -217,6 +217,10 @@ func TestPubMedPacingStaysWithinTheDocumentedTier(t *testing.T) {
 		{"keyless", shipped, shipped, 3},
 		{"keyed", keyed, Source{APIKey: keyed.APIKey, RatePerSec: PubMedKeyedRatePerSec, Burst: PubMedKeyedBurst}, 10},
 		{"keyed, operator's own rate", custom, custom, 10},
+		// A rate written for a key, sent while that key is unavailable.
+		{"keyless, operator's keyed rate", Source{RatePerSec: 5, Burst: 1}, shipped, 3},
+		{"keyless, unpaced", Source{}, Source{RatePerSec: PubMedKeylessRatePerSec, Burst: PubMedKeylessBurst}, 3},
+		{"keyless, operator's slower rate", Source{RatePerSec: 0.5, Burst: 1}, Source{RatePerSec: 0.5, Burst: 1}, 3},
 	} {
 		got := EffectiveSourcePolicy(SourcePubMed, tc.source)
 		if !reflect.DeepEqual(got, tc.want) {

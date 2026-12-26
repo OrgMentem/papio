@@ -93,6 +93,7 @@ type discoveredWorkEnvelope struct {
 	Owned        json.RawMessage `json:"owned"`
 	OwnedItemKey json.RawMessage `json:"owned_item_key"`
 	Source       json.RawMessage `json:"source"`
+	ISSN         json.RawMessage `json:"issn"`
 	MatchScore   json.RawMessage `json:"match_score"`
 	MatchKind    json.RawMessage `json:"match_kind"`
 }
@@ -139,7 +140,7 @@ func ParseWork(data json.RawMessage) (protocol.WorkRequest, error) {
 	if err != nil {
 		return protocol.WorkRequest{}, err
 	}
-	authors := trimNonempty(append([]string(nil), input.Authors...))
+	authors := protocol.JobAuthors(trimNonempty(append([]string(nil), input.Authors...)))
 	desired := strings.TrimSpace(input.DesiredVersion)
 	if desired == "" {
 		desired = "any"

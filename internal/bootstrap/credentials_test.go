@@ -189,7 +189,7 @@ type pubmedHTTP struct{ keys []string }
 
 func (c *pubmedHTTP) Do(req *http.Request) (*http.Response, error) {
 	c.keys = append(c.keys, req.URL.Query().Get("api_key")+"|"+req.URL.Query().Get("email"))
-	body := `{"esearchresult":{"count":"1","idlist":["90000001"]}}`
+	body := `<eSearchResult><Count>1</Count><IdList><Id>90000001</Id></IdList></eSearchResult>`
 	if strings.HasSuffix(req.URL.Path, "/esummary.fcgi") {
 		body = `{"result":{"90000001":{"title":"Synthetic"}}}`
 	}

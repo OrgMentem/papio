@@ -1277,7 +1277,7 @@ func appendDiscoveredRequests(requests []discoveredRequest, seen map[string]stru
 			pmid = ""
 		}
 		title := strings.TrimSpace(discovered.Work.Title)
-		authors := append([]string(nil), discovered.Work.Authors...)
+		authors := protocol.JobAuthors(discovered.Work.Authors)
 		if doi == "" && arXiv == "" && pmid == "" && (openAlexID == "" || title == "" || len(authors) == 0 || discovered.Work.Year == 0) {
 			continue
 		}
@@ -1376,6 +1376,7 @@ func workRequestForDigest(entry DigestEntry) (protocol.WorkRequest, error) {
 			}
 		}
 	}
+	request.Authors = protocol.JobAuthors(request.Authors)
 	if entry.Identifiers != nil {
 		request.Identifiers = entry.Identifiers
 		return request, nil
