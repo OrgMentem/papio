@@ -1775,6 +1775,125 @@ func TestProcessDefersWorkerOnUnknownPublicationPresence(t *testing.T) {
 	}
 }
 
+// TestDeferredWorkerPublicationSettlesAfterFilesystemHeals follows a worker
+// publication through its deferral: the park moves the job out of the state the
+// journal row names, and the accepted PDF must still be published once the
+// filesystem answers again, by a restart, by the next worker claim, or after the
+// operator retried the waiting job.
+func TestDeferredWorkerPublicationSettlesAfterFilesystemHeals(t *testing.T) {
+	for _, route := range []string{"restart", "worker", "retry"} {
+		t.Run(route, func(t *testing.T) {
+			ctx := context.Background()
+			svc, jobs := newTestService(t)
+			svc.Fetch = fakeDownload(new(int))
+			svc.Validate = passValidation()
+			id, err := jobs.CreateRequest(ctx, "wr_deferred_heals_"+route, work.Work{DOI: "10.1002/example"}, "", "", job.Policy{
+				AccessMode: config.ModeConservative, DesiredVersion: "any",
+			}, nil, job.PrincipalUnknown)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, edge := range [][2]string{
+				{job.StateQueued, job.StateResolving},
+				{job.StateResolving, job.StateFetching},
+				{job.StateFetching, job.StateValidating},
+			} {
+				if err := jobs.Transition(ctx, id, edge[0], edge[1], nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			body := pdfBytes("deferred heals " + route)
+			sum := sha256.Sum256(body)
+			sha := hex.EncodeToString(sum[:])
+			qdir, err := svc.Artifacts.QuarantineDir(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tempPath := filepath.Join(qdir, "candidate.tmp")
+			if err := os.WriteFile(tempPath, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dest, err := svc.Artifacts.ArtifactPath(sha)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := jobs.PreparePublication(ctx, job.PublicationInput{
+				ID: "publication_deferred_heals_" + route, JobID: id, Role: job.PublicationRoleMain, SHA256: sha,
+				QuarantinePath: tempPath,
+				Artifact: job.Artifact{
+					SHA256: sha, SizeBytes: int64(len(body)), MIME: "application/pdf", PageCount: 1, Path: dest, IdentityResult: "pass",
+				},
+				FromState: job.StateValidating, ToState: job.StateReady,
+				TransitionDetail: map[string]any{"source": "fixture"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// A directory at the destination makes its presence unknown.
+			if err := os.MkdirAll(dest, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.RecoverPreparedPublications(ctx); err != nil {
+				t.Fatalf("recovery must defer the unknown row: %v", err)
+			}
+			if parked, err := jobs.Get(ctx, id); err != nil || parked.State != job.StateRetryWait {
+				t.Fatalf("deferred job = %+v, %v; want retry_wait", parked, err)
+			}
+			if err := os.Remove(dest); err != nil {
+				t.Fatal(err)
+			}
+			switch route {
+			case "retry":
+				if err := jobs.Retry(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+				fallthrough
+			case "restart":
+				if err := svc.RecoverPreparedPublications(ctx); err != nil {
+					t.Fatalf("recovery after heal: %v", err)
+				}
+			case "worker":
+				if _, err := jobs.S.DB().ExecContext(ctx,
+					`UPDATE jobs SET retry_at = '2020-01-01T00:00:00Z' WHERE id = ?`, id); err != nil {
+					t.Fatal(err)
+				}
+				row, err := jobs.ClaimNext(ctx, "healed-worker", time.Minute)
+				if err != nil || row == nil {
+					t.Fatalf("claim after backoff = %+v, %v", row, err)
+				}
+				if err := svc.Process(ctx, row); err != nil {
+					t.Fatalf("worker after heal: %v", err)
+				}
+			}
+			ready, err := jobs.Get(ctx, id)
+			if err != nil || ready.State != job.StateReady || ready.ArtifactSHA256 != sha {
+				t.Fatalf("job after heal = %+v, %v; want ready with the published artifact", ready, err)
+			}
+			if err := svc.Artifacts.Verify(sha); err != nil {
+				t.Fatalf("published artifact: %v", err)
+			}
+			if prepared, err := jobs.PreparedPublications(ctx, id); err != nil || len(prepared) != 0 {
+				t.Fatalf("journal after heal = %+v, %v; want none", prepared, err)
+			}
+			events, err := jobs.Events(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			from := ""
+			for _, event := range events {
+				detail, _ := event["detail"].(map[string]any)
+				if event["kind"] == "job.transition" && detail["to"] == job.StateReady {
+					from, _ = detail["from"].(string)
+				}
+			}
+			// The recorded acceptance is the journal's own: readers such as the
+			// adapter repair link match validating -> ready.
+			if from != job.StateValidating {
+				t.Fatalf("ready transition from = %q, want %s", from, job.StateValidating)
+			}
+		})
+	}
+}
+
 // TestPreparedPublicationRecoveryMaintenanceSettlesAfterFilesystemHeals pins
 // the maintenance pass: a deferred row on a non-runnable job is retried by
 // RunDue without waiting for the next daemon start, and settles once the
