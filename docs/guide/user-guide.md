@@ -1171,8 +1171,8 @@ papio watch edit <watch-id> --on-change=false   # turn it off
 While Zotero desktop is open, the daemon looks at the size and time of Zotero's
 database files every 10 seconds. It never opens them. When the library has been
 quiet for one minute, *papio* syncs the items in zotio's local mirror and queues
-the new ones. Two such runs are at least five minutes apart. Zotero that never
-goes quiet gets a run every ten minutes.
+the new ones. Two such runs are at least five minutes apart. A library that
+never goes quiet gets a run every ten minutes.
 
 A change run differs from a timed run in what it takes:
 
