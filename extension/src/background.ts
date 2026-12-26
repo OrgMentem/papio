@@ -876,6 +876,12 @@ export function isBotChallenge(doc: Document | null): boolean {
         '[id*="cf-chl-"], [class*="cf-chl-"], ' +
         '#captcha-box .main-wrapper[role="main"]',
     ) !== null;
+  const captchaWidget =
+    turnstileStructural ||
+    root.querySelector(
+      ".g-recaptcha, .h-captcha, " +
+        'iframe[src*="/recaptcha/api2/"], iframe[src*="hcaptcha.com/captcha/"]',
+    ) !== null;
   const challengePhrase =
     /verif(?:y|ying)\s+you\s+are\s+human|checking\s+your\s+browser|needs\s+to\s+review\s+the\s+security\s+of\s+your\s+connection/i;
   // An interstitial replaces the article and publishes no citation metadata.
@@ -889,7 +895,7 @@ export function isBotChallenge(doc: Document | null): boolean {
     /^just a moment/i.test(title) ||
     /are\s+you\s+a\s+robot\??/i.test(title) ||
     (!namesArticle && challengePhrase.test(title)) ||
-    ((!namesArticle || turnstileStructural) && challengePhrase.test(text));
+    ((!namesArticle || captchaWidget) && challengePhrase.test(text));
   return hardStructural || challengeWords || (turnstileStructural && challengeWords);
 }
 
@@ -957,6 +963,12 @@ export function assessDrivenPage(
         '[id*="cf-chl-"], [class*="cf-chl-"], ' +
         '#captcha-box .main-wrapper[role="main"]',
     ) !== null;
+  const captchaWidget =
+    turnstileStructural ||
+    root.querySelector(
+      ".g-recaptcha, .h-captcha, " +
+        'iframe[src*="/recaptcha/api2/"], iframe[src*="hcaptcha.com/captcha/"]',
+    ) !== null;
   const challengePhrase =
     /verif(?:y|ying)\s+you\s+are\s+human|checking\s+your\s+browser|needs\s+to\s+review\s+the\s+security\s+of\s+your\s+connection/i;
   // An interstitial replaces the article and publishes no citation metadata.
@@ -970,7 +982,7 @@ export function assessDrivenPage(
     /^just a moment/i.test(title) ||
     /are\s+you\s+a\s+robot\??/i.test(title) ||
     (!namesArticle && challengePhrase.test(title)) ||
-    ((!namesArticle || turnstileStructural) && challengePhrase.test(text));
+    ((!namesArticle || captchaWidget) && challengePhrase.test(text));
   if (hardStructural || challengeWords || (turnstileStructural && challengeWords)) {
     return { kind: "challenge" };
   }

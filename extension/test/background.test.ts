@@ -9688,6 +9688,8 @@ test("an article about redirects or CAPTCHAs is not a redirect loop or a challen
   for (const body of [
     '<form id="challenge-form"></form>',
     '<p>Verify you are human to continue</p><div class="cf-turnstile"></div>',
+    '<p>Verify you are human to continue</p><div class="g-recaptcha"></div>',
+    '<p>Verify you are human to continue</p><div class="h-captcha"></div>',
   ]) {
     expect(assessDrivenPage(page(cited, body)).kind).toBe("challenge");
     expect(isBotChallenge(page(cited, body))).toBe(true);
