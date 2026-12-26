@@ -80,3 +80,22 @@ func TestCSLJSONCarriesNoAttachment(t *testing.T) {
 		t.Fatalf("CSL-JSON = %s, want it unchanged by an attachment", got)
 	}
 }
+
+func TestIdentifiesWork(t *testing.T) {
+	for _, tc := range []struct {
+		record Record
+		want   bool
+	}{
+		{Record{DOI: "10.5555/a"}, true},
+		{Record{PMID: "1"}, true},
+		{Record{ArXiv: "2401.00001"}, true},
+		{Record{PMCID: "PMC1"}, true},
+		{Record{OpenAlex: "W1"}, true},
+		{Record{ISBN: "9780306406157", Title: "A chapter"}, false},
+		{Record{Title: "T", Authors: []string{"A"}, Year: 2020}, false},
+	} {
+		if got := tc.record.IdentifiesWork(); got != tc.want {
+			t.Errorf("%+v: IdentifiesWork = %v, want %v", tc.record, got, tc.want)
+		}
+	}
+}

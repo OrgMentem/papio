@@ -113,11 +113,11 @@ func (r Record) Identity() string {
 }
 
 // IdentifiesWork reports whether Identity rests on an identifier of this one
-// work: DOI, PMID, arXiv or OpenAlex. An ISBN names a volume and title, first
-// author and year can match two papers, so records that collapse on either may
-// be different works.
+// work: DOI, PMID, arXiv, PMCID or OpenAlex. An ISBN names a volume and title,
+// first author and year can match two papers, so records that collapse on either
+// may be different works.
 func (r Record) IdentifiesWork() bool {
-	return r.DOI != "" || r.PMID != "" || r.ArXiv != "" || r.OpenAlex != ""
+	return r.DOI != "" || r.PMID != "" || r.ArXiv != "" || r.PMCID != "" || r.OpenAlex != ""
 }
 
 // Key is the stable citation key: firstauthor-year-titleword-hash6. The
