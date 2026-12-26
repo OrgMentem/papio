@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -22,12 +23,17 @@ import (
 
 const libKeyEnvironmentKey = "PAPIO_LIBKEY_API_KEY"
 
+func usesLibKeyEnvironment(ref string, windows bool) bool {
+	name, ok := credential.EnvironmentName(ref)
+	return ok && (name == libKeyEnvironmentKey || windows && strings.EqualFold(name, libKeyEnvironmentKey))
+}
+
 // Remove the setup key before init starts helpers. Never put it in argv.
 func takeLibKeyEnvironmentKey(cfg config.Config) string {
 	key := os.Getenv(libKeyEnvironmentKey)
 	if key != "" {
 		for _, binding := range cfg.CredentialBindings() {
-			if binding.Reference == "env:"+libKeyEnvironmentKey {
+			if usesLibKeyEnvironment(binding.Reference, runtime.GOOS == "windows") {
 				// This is a runtime credential, not a setup input.
 				return ""
 			}

@@ -251,7 +251,7 @@ func TestZotioPageBoundMarksCacheTruncated(t *testing.T) {
 		Scope: config.RetractionScopeLibrary, LibraryDOIs: catalog, Notifier: notifier,
 	})
 	const doi = "10.1234/z-0001"
-	if err := sentinel.RecordReportedNotices(ctx, doi, "", []string{"concern"}); err != nil {
+	if err := sentinel.RecordReportedNotices(ctx, doi, "", "", []string{"concern"}); err != nil {
 		t.Fatal(err)
 	}
 	if applied, err := sentinel.AcknowledgeRetraction(ctx, "retraction:"+doi); err != nil || !applied {

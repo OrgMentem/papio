@@ -40,7 +40,7 @@ func TestReportedNoticeReachesTheInboxAndDismissesOnce(t *testing.T) {
 	now := time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC)
 	notifier := &recordingNotifier{}
 	s := New(Options{Store: testStore(t), DataDir: t.TempDir(), Notifier: notifier, Now: func() time.Time { return now }})
-	if err := s.RecordReportedNotices(ctx, "10.1234/Reported", "A synthetic article", []string{"retraction"}); err != nil {
+	if err := s.RecordReportedNotices(ctx, "10.1234/Reported", "", "A synthetic article", []string{"retraction"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := reportedNatures(t, s); len(got) != 1 || got[0] != "10.1234/reported retraction" {
@@ -53,7 +53,7 @@ func TestReportedNoticeReachesTheInboxAndDismissesOnce(t *testing.T) {
 	// A repeat report keeps the first-seen time and rewrites nothing.
 	before, _ := os.ReadFile(s.reportedPath())
 	now = now.Add(time.Hour)
-	if err := s.RecordReportedNotices(ctx, "10.1234/reported", "Other", []string{"retraction"}); err != nil {
+	if err := s.RecordReportedNotices(ctx, "10.1234/reported", "", "Other", []string{"retraction"}); err != nil {
 		t.Fatal(err)
 	}
 	if after, _ := os.ReadFile(s.reportedPath()); string(after) != string(before) {
@@ -76,13 +76,13 @@ func TestReportedNoticeReachesTheInboxAndDismissesOnce(t *testing.T) {
 		t.Fatalf("a dataset sweep revived a dismissed report: %v", got)
 	}
 	// Withdrawal.
-	if err := s.RecordReportedNotices(ctx, "10.1234/reported", "", nil); err != nil {
+	if err := s.RecordReportedNotices(ctx, "10.1234/reported", "", "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if notices, err := s.readReported(); err != nil || len(notices) != 0 {
 		t.Fatalf("withdrawn notices = %v, %v", notices, err)
 	}
-	if err := s.RecordReportedNotices(ctx, "10.1234/reported", "", []string{"gossip"}); err == nil {
+	if err := s.RecordReportedNotices(ctx, "10.1234/reported", "", "", []string{"gossip"}); err == nil {
 		t.Fatal("an unknown nature was accepted")
 	}
 	if len(notifier.events) != 0 {
@@ -95,12 +95,12 @@ func TestReportedPMIDNoticeInTriage(t *testing.T) {
 	db := testStore(t)
 	dir := t.TempDir()
 	s := NewReportedOnly(db, dir)
-	for _, invalid := range []string{"1234", "pmid:0", "pmid:abc"} {
-		if err := s.RecordReportedNotices(ctx, invalid, "", []string{"retraction"}); err == nil {
+	for _, invalid := range []string{"", "pmid:0", "pmid:abc"} {
+		if err := s.RecordReportedNotices(ctx, "", invalid, "", []string{"retraction"}); err == nil {
 			t.Fatalf("accepted invalid key %q", invalid)
 		}
 	}
-	if err := s.RecordReportedNotices(ctx, "pmid:1234", "Article", []string{"retraction", "problematic_journal"}); err != nil {
+	if err := s.RecordReportedNotices(ctx, "", "1234", "Article", []string{"retraction", "problematic_journal"}); err != nil {
 		t.Fatal(err)
 	}
 	service := triage.New(db, watch.NewStore(db), &job.Store{S: db})
@@ -120,6 +120,92 @@ func TestReportedPMIDNoticeInTriage(t *testing.T) {
 			if err != nil || got.Outcome != want {
 				t.Fatalf("dismiss %s: %+v, %v; want %s", label, got, err, want)
 			}
+		}
+	}
+}
+
+func TestReportedPMIDAndDOIShareOneNotice(t *testing.T) {
+	ctx := context.Background()
+	const doi, pmid = "10.1234/linked", "1234"
+	for _, tc := range []struct {
+		name, firstDOI, secondDOI string
+	}{
+		{"PMID first", "", doi},
+		{"DOI first", doi, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, dir := testStore(t), t.TempDir()
+			s := NewReportedOnly(db, dir)
+			record := func(d, p string, natures ...string) {
+				t.Helper()
+				if err := s.RecordReportedNotices(ctx, d, p, "Article", natures); err != nil {
+					t.Fatal(err)
+				}
+				s = NewReportedOnly(db, dir)
+			}
+			record(tc.firstDOI, pmid, "retraction")
+			record(tc.secondDOI, pmid)
+			if got := reportedNatures(t, s); len(got) != 0 {
+				t.Fatalf("withdrawal left %v", got)
+			}
+
+			record(tc.firstDOI, pmid, "retraction")
+			record(tc.secondDOI, pmid, "retraction")
+			if got := reportedNatures(t, s); len(got) != 1 || got[0] != doi+" retraction" {
+				t.Fatalf("repeat = %v, want only the DOI", got)
+			}
+			record(doi, "", "concern")
+			record("", pmid)
+			if got := reportedNatures(t, s); len(got) != 0 {
+				t.Fatalf("PMID withdrawal after DOI update left %v", got)
+			}
+
+			record(tc.firstDOI, pmid, "retraction")
+			items, err := s.SnapshotItems(ctx, nil)
+			if err != nil || len(items) != 1 {
+				t.Fatalf("before dismissal: %+v, %v", items, err)
+			}
+			if ok, err := s.AcknowledgeRetraction(ctx, items[0].ID); err != nil || !ok {
+				t.Fatalf("dismiss %s: %v, %v", items[0].ID, ok, err)
+			}
+			record(tc.secondDOI, pmid, "retraction", "concern")
+			if got := reportedNatures(t, s); len(got) != 1 || got[0] != doi+" concern" {
+				t.Fatalf("after dismissal = %v, want only the new concern", got)
+			}
+			record("", pmid)
+			if reports, err := s.readReported(); err != nil || len(reports) != 0 {
+				t.Fatalf("withdrawal left %v, %v", reports, err)
+			}
+		})
+	}
+}
+
+func TestReportedPMIDMergeKeepsEarlierDismissal(t *testing.T) {
+	ctx := context.Background()
+	const doi = "10.1234/linked"
+	now := time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC)
+	s := New(Options{Store: testStore(t), DataDir: t.TempDir(), Now: func() time.Time { return now }})
+	if err := s.RecordReportedNotices(ctx, "", "1234", "Article", []string{"retraction"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.AcknowledgeRetraction(ctx, triage.RetractionItemID("pmid:1234", "retraction", "")); err != nil || !ok {
+		t.Fatalf("dismiss: %v, %v", ok, err)
+	}
+	first := now
+	now = now.Add(time.Hour)
+	// Two independent lookups can leave both keys before a response links them.
+	for _, pmid := range []string{"", "1234"} {
+		if err := s.RecordReportedNotices(ctx, doi, pmid, "Article", []string{"retraction"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reports, err := s.readReported()
+	if err != nil || len(reports) != 1 {
+		t.Fatalf("merged reports: %v, %v", reports, err)
+	}
+	for _, r := range reports {
+		if r.DOI != doi || !r.Dismissed || !r.NoticedAt.Equal(first) {
+			t.Fatalf("lost the first report or its dismissal: %+v", r)
 		}
 	}
 }
@@ -144,7 +230,7 @@ func TestJournalAndArticleConcernsSurviveRestartIndependently(t *testing.T) {
 	var dismissedID string
 	natures := []string{"problematic_journal", "concern", "problematic_journal"}
 	for _, want := range []string{"concern", "Problematic journal", ""} {
-		if err := s.RecordReportedNotices(ctx, doi, "Article", natures); err != nil {
+		if err := s.RecordReportedNotices(ctx, doi, "", "Article", natures); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.store.Close(); err != nil {
@@ -178,10 +264,10 @@ func TestJournalAndArticleConcernsSurviveRestartIndependently(t *testing.T) {
 		}
 	}
 	defer s.store.Close()
-	if err := s.RecordReportedNotices(ctx, doi, "", nil); err != nil {
+	if err := s.RecordReportedNotices(ctx, doi, "", "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordReportedNotices(ctx, doi, "", []string{"problematic_journal"}); err != nil {
+	if err := s.RecordReportedNotices(ctx, doi, "", "", []string{"problematic_journal"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := reportedNatures(t, s); len(got) != 1 {
@@ -196,7 +282,7 @@ func TestDismissedReportMatchesLaterDatasetButNotNewNoticeDOI(t *testing.T) {
 	addReadyDOI(t, db, doi, 1)
 	dir := t.TempDir()
 	s := NewReportedOnly(db, dir)
-	if err := s.RecordReportedNotices(ctx, doi, "", []string{"retraction"}); err != nil {
+	if err := s.RecordReportedNotices(ctx, doi, "", "", []string{"retraction"}); err != nil {
 		t.Fatal(err)
 	}
 	if applied, err := s.AcknowledgeRetraction(ctx, triage.RetractionIDPrefix+doi); err != nil || !applied {
@@ -241,7 +327,7 @@ func TestReportArrivesWhileAcknowledgedDatasetIsDisabled(t *testing.T) {
 	if applied, err := s.AcknowledgeRetraction(ctx, triage.RetractionIDPrefix+doi); err != nil || !applied {
 		t.Fatalf("dismiss: %v, %v", applied, err)
 	}
-	if err := NewReportedOnly(db, dir).RecordReportedNotices(ctx, doi, "", []string{"concern", "problematic_journal"}); err != nil {
+	if err := NewReportedOnly(db, dir).RecordReportedNotices(ctx, doi, "", "", []string{"concern", "problematic_journal"}); err != nil {
 		t.Fatal(err)
 	}
 	items, err := s.SnapshotItems(ctx, nil)
@@ -262,7 +348,7 @@ func TestReportedNoticeDoesNotDuplicateTheDataset(t *testing.T) {
 	if err := s.RunDue(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordReportedNotices(ctx, "10.1234/original", "", []string{"concern"}); err != nil {
+	if err := s.RecordReportedNotices(ctx, "10.1234/original", "", "", []string{"concern"}); err != nil {
 		t.Fatal(err)
 	}
 	items, err := s.SnapshotItems(ctx, nil)
@@ -271,7 +357,7 @@ func TestReportedNoticeDoesNotDuplicateTheDataset(t *testing.T) {
 	}
 	// A more severe report replaces it in the inbox, and dismissing that shows
 	// the dataset's notice again rather than hiding it.
-	if err := s.RecordReportedNotices(ctx, "10.1234/original", "", []string{"retraction", "concern"}); err != nil {
+	if err := s.RecordReportedNotices(ctx, "10.1234/original", "", "", []string{"retraction", "concern"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := reportedNatures(t, s); len(got) != 1 || got[0] != "10.1234/original retraction" {

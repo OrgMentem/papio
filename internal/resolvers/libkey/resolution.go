@@ -159,9 +159,7 @@ func decode(body io.Reader, maxBody int64, requested work.Work, inst config.Inst
 	if record.OpenAccess {
 		// An open copy takes the same fetch and validation path as any other
 		// source's, and may sit on any https host that path accepts.
-		anywhere := func(u *url.URL) bool {
-			return !IsHost(u.Hostname()) || policy.libraryPage(u)
-		}
+		anywhere := func(*url.URL) bool { return true }
 		if file := accept(record.FullTextFile, anywhere); file != "" {
 			res.OpenCandidate = openCandidate(file, requested, true)
 		} else if page := accept(record.ContentLocation, anywhere); page != "" {
@@ -271,6 +269,10 @@ func (p routePolicy) accept(raw string, allowed func(*url.URL) bool) (string, bo
 	if port := u.Port(); port != "" && port != "443" {
 		return "", false
 	}
+	// A configured host or allowlist cannot extend the library's scope.
+	if IsHost(u.Hostname()) && !p.libraryPage(u) {
+		return "", false
+	}
 	if work.HasDotSegment(u.Path) || strings.Contains(u.Path, `\`) || p.carriesToken(raw) || !allowed(u) {
 		return "", false
 	}
@@ -334,5 +336,6 @@ func (p routePolicy) deliveryPage(u *url.URL) bool {
 
 func sameHost(u *url.URL, base string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(base))
-	return err == nil && parsed.Hostname() != "" && strings.EqualFold(parsed.Hostname(), u.Hostname())
+	return err == nil && parsed.Scheme == "https" && (parsed.Port() == "" || parsed.Port() == "443") &&
+		strings.EqualFold(parsed.Hostname(), u.Hostname())
 }

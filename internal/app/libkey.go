@@ -21,10 +21,10 @@ type InstitutionRouter interface {
 	Cached(profile string, w work.Work) (libkey.Lookup, bool)
 }
 
-// IntegrityNotices records the notices one source reports for a DOI or pmid:<digits>.
+// IntegrityNotices records the identifiers one source matched for a work.
 // An empty list withdraws that source's earlier notices for it.
 type IntegrityNotices interface {
-	RecordReportedNotices(ctx context.Context, identifier, title string, natures []string) error
+	RecordReportedNotices(ctx context.Context, doi, pmid, title string, natures []string) error
 }
 
 // libKeyLookupEventKind records one answered lookup. The detail holds only the
@@ -68,21 +68,18 @@ func (s *Service) recordLibKeyLookup(ctx context.Context, row *job.Row, lookup l
 	if lookup.Outcome != libkey.OutcomeResolved || s.IntegrityNotices == nil {
 		return
 	}
-	identifier := res.DOI
-	if identifier == "" {
-		// A resolved answer without a DOI matched the requested PMID.
-		pmid, err := work.NormalizePMID(row.Work.PMID)
-		if err != nil {
-			return
-		}
-		identifier = "pmid:" + pmid
+	// A PMID lookup requires a matching PMID in the response. A DOI
+	// lookup does not, so never link a PMID merely supplied with a DOI.
+	var pmid string
+	if _, err := work.NormalizeDOI(row.Work.DOI); err != nil {
+		pmid = row.Work.PMID
 	}
 	// A notice informs; it never holds the job (ADR-0016 Decision 3).
 	title := row.Work.Title
 	if title == "" {
 		title = res.Title
 	}
-	if err := s.IntegrityNotices.RecordReportedNotices(ctx, identifier, title, res.IntegrityNotices); err != nil {
+	if err := s.IntegrityNotices.RecordReportedNotices(ctx, res.DOI, pmid, title, res.IntegrityNotices); err != nil {
 		log.Printf("papio: recording LibKey integrity notices for %s: %v", row.ID, err)
 	}
 }

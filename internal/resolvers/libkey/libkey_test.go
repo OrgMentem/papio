@@ -192,6 +192,20 @@ func TestRoutePolicyRejects(t *testing.T) {
 	}
 }
 
+func TestLibKeyConfiguredHostsCannotSelectAnotherLibrary(t *testing.T) {
+	inst := apiInstitution()
+	inst.OpenURLBase = "https://libkey.io/libraries/1234/openurl"
+	inst.DocumentDelivery = &config.DocumentDelivery{Kind: "libkey", BaseURL: "https://libkey.io/libraries/1234/request"}
+	for _, allowed := range [][]string{nil, {"libkey.io"}} {
+		inst.DocumentDelivery.AllowedHosts = allowed
+		body := record(`,"documentDeliveryFulfillmentUrl":"https://libkey.io/libraries/9999/request","linkResolverOpenUrl":"https://libkey.io/libraries/9999/openurl"`)
+		res, err := decode(strings.NewReader(body), 1<<20, doiWork(), inst, testToken)
+		if err != nil || res.ResolverRoute != nil || res.DeliveryRoute != nil || res.RejectedRoutes != 2 {
+			t.Fatalf("cross-library routes with allowed hosts %v: %+v, %v", allowed, res, err)
+		}
+	}
+}
+
 func TestDeliveryRouteHonorsExplicitPortAndHosts(t *testing.T) {
 	inst := apiInstitution()
 	inst.DocumentDelivery = &config.DocumentDelivery{Kind: "libkey", BaseURL: "https://forms.example.edu:8443/", AllowedHosts: []string{"forms.example.edu:8443"}}

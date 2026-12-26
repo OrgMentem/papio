@@ -16,6 +16,7 @@ import (
 	"papio/internal/config"
 	"papio/internal/store"
 	"papio/internal/triage"
+	"papio/internal/work"
 )
 
 // Reported notices come from a source other than the Retraction Watch dataset:
@@ -35,6 +36,7 @@ type report struct {
 	Finding
 	Dismissed  bool   `json:"dismissed,omitempty"`
 	MatchedDOI string `json:"matched_doi,omitempty"`
+	PMID       string `json:"pmid,omitempty"` // PubMed alias of a DOI-keyed notice
 }
 
 type reportedFile struct {
@@ -58,15 +60,25 @@ func (s *Sentinel) inboxDataset() (map[string]Finding, error) {
 	return cached.Notices, err
 }
 
-// RecordReportedNotices replaces the notices for one DOI or tagged PMID.
+// RecordReportedNotices replaces the notices for one work by DOI, PMID or both.
 // An empty list withdraws them. A repeat keeps the time a notice was first
 // seen, and an unchanged report writes nothing.
-func (s *Sentinel) RecordReportedNotices(ctx context.Context, identifier, title string, natures []string) error {
+func (s *Sentinel) RecordReportedNotices(ctx context.Context, doi, pmid, title string, natures []string) error {
 	if s == nil {
 		return nil
 	}
-	doi, err := triage.RetractionWorkKey(identifier)
-	if err != nil {
+	var err error
+	if doi != "" {
+		if doi, err = work.NormalizeDOI(doi); err != nil {
+			return err
+		}
+	}
+	if pmid != "" {
+		if pmid, err = work.NormalizePMID(pmid); err != nil {
+			return err
+		}
+	}
+	if doi == "" && pmid == "" {
 		return errors.New("retraction: reported notice has no valid DOI or PMID")
 	}
 	s.mu.Lock()
@@ -75,18 +87,36 @@ func (s *Sentinel) RecordReportedNotices(ctx context.Context, identifier, title 
 	if err != nil {
 		return err
 	}
+	// A later response can omit either identifier. Keep the link for as
+	// long as the source reports any notice, including a dismissed one.
+	if doi == "" || pmid == "" {
+		for _, r := range notices {
+			if r.PMID != "" && (r.PMID == pmid || r.DOI == doi) {
+				doi, pmid = r.DOI, r.PMID
+				break
+			}
+		}
+	}
+	var pmidKey string
+	if pmid != "" {
+		pmidKey = "pmid:" + pmid
+		if doi == "" {
+			doi, pmid = pmidKey, ""
+		}
+	}
+	matches := func(_ string, r report) bool { return r.DOI == doi || r.DOI == pmidKey }
 	// Most successful lookups have no notices. Avoid copying the inbox
 	// unless this work actually has a previous report to withdraw.
 	if len(natures) == 0 {
 		before := len(notices)
-		maps.DeleteFunc(notices, func(_ string, r report) bool { return r.DOI == doi })
+		maps.DeleteFunc(notices, matches)
 		if len(notices) == before {
 			return nil
 		}
 		return s.writeReported(notices)
 	}
 	next := maps.Clone(notices)
-	maps.DeleteFunc(next, func(_ string, finding report) bool { return finding.DOI == doi })
+	maps.DeleteFunc(next, matches)
 	for _, value := range natures {
 		nature, ok := parseNature(value)
 		if value == string(problematicJournal) {
@@ -97,11 +127,24 @@ func (s *Sentinel) RecordReportedNotices(ctx context.Context, identifier, title 
 		}
 		finding := Finding{DOI: doi, Nature: nature, NoticedAt: s.now().UTC(), Title: boundedTitle(title)}
 		key := findingKey(finding)
-		if old, exists := notices[key]; exists {
-			next[key] = old
-		} else {
-			next[key] = report{Finding: finding}
+		r, exists := notices[key]
+		if !exists {
+			r = report{Finding: finding}
 		}
+		if pmid != "" {
+			// Older files can contain both keys. Keep the first report
+			// and either dismissal, including the DOI's dataset match.
+			finding.DOI = pmidKey
+			if old, ok := notices[findingKey(finding)]; ok {
+				if !exists || old.NoticedAt.Before(r.NoticedAt) {
+					r.Finding = old.Finding
+					r.DOI = doi
+				}
+				r.Dismissed = r.Dismissed || old.Dismissed
+			}
+			r.PMID = pmid
+		}
+		next[key] = r
 	}
 	if maps.Equal(notices, next) {
 		return nil
@@ -149,6 +192,11 @@ func (s *Sentinel) readReported() (map[string]report, error) {
 		f := r.Finding
 		if key != findingKey(f) || f.NoticeDOI != "" {
 			return nil, errors.New("retraction: invalid reported notice key")
+		}
+		if r.PMID != "" {
+			if pmid, err := work.NormalizePMID(r.PMID); err != nil || pmid != r.PMID || strings.HasPrefix(f.DOI, "pmid:") {
+				return nil, errors.New("retraction: invalid reported notice PMID alias")
+			}
 		}
 		workKey, err := triage.RetractionWorkKey(f.DOI)
 		if err != nil || workKey != f.DOI || f.NoticedAt.IsZero() || (f.Nature != problematicJournal && !validNature(f.Nature)) {

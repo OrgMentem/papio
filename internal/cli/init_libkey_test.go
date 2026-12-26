@@ -149,6 +149,10 @@ func TestInitLibKeyDiscoveryDoesNotOverwriteConcurrentEdit(t *testing.T) {
 }
 
 func TestInitLibKeyPreservesProfileEnvironmentReference(t *testing.T) {
+	const lower = "env:papio_libkey_api_key"
+	if !usesLibKeyEnvironment(lower, true) || usesLibKeyEnvironment(lower, false) {
+		t.Fatal("environment key matching must follow platform case rules")
+	}
 	t.Setenv(libKeyEnvironmentKey, "profile-only")
 	cfg := config.Config{Browser: config.Browser{Resolvers: map[string]config.Institution{
 		"other": {LibKeyMode: "api", LibKeyLibraryID: 12, LibKeyCredentialRef: "env:" + libKeyEnvironmentKey},
