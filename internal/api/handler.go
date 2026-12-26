@@ -455,6 +455,12 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"failures.list_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return listFailureSummaries(ctx, raw, system)
 		},
+		"access_gaps.list_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return listAccessGaps(ctx, raw, system)
+		},
+		"access_gaps.works_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return listAccessGapWorks(ctx, raw, system)
+		},
 		"jobs.list": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return listJobs(ctx, raw, system)
 		},

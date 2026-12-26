@@ -61,8 +61,11 @@ func newExportCommand(opt *options) *cobra.Command {
 		Use:   "export",
 		Short: "Export normalized citation records (CSL-JSON, RIS, BibTeX)",
 		// Flag errors are refused before any subcommand contacts the daemon.
-		PersistentPreRunE: func(*cobra.Command, []string) error {
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			resolved, err := resolveExportFormat(format, output)
+			if cmd.Name() == "gaps" && strings.EqualFold(strings.TrimSpace(format), "csv") {
+				resolved, err = "csv", nil
+			}
 			if err != nil {
 				return err
 			}
@@ -78,11 +81,36 @@ func newExportCommand(opt *options) *cobra.Command {
 			return withFiles.preflight(resolved, output, force)
 		},
 	}
-	command.PersistentFlags().StringVar(&format, "format", "", "citation format: csl-json, ris, or bibtex (default csl-json, inferred from -o's extension)")
+	command.PersistentFlags().StringVar(&format, "format", "", "citation format: csl-json, ris, or bibtex (default csl-json, inferred from -o's extension); gaps also takes csv, its default")
 	command.PersistentFlags().StringVarP(&output, "output", "o", "", "write citations to this file instead of stdout (required with --json)")
 	command.PersistentFlags().BoolVar(&includeDuplicates, "include-duplicates", false, "keep records whose canonical identity repeats instead of collapsing them")
 	command.PersistentFlags().BoolVar(&force, "force", false, "replace the -o file when it already exists (without it, an existing file is refused)")
 
+	write := func(resolved string, payload []byte, records, collapsed int, files *exportFilesResult) error {
+		if output == "" {
+			_, err := opt.out.Write(payload)
+			return err
+		}
+		replaced, err := writeExportFile(output, payload, force)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(payload)
+		result := exportResult{
+			Format:              resolved,
+			Records:             records,
+			DuplicatesCollapsed: collapsed,
+			SHA256:              hex.EncodeToString(sum[:]),
+			Output:              output,
+			Replaced:            replaced,
+			SkippedSources:      skippedSources,
+			Files:               files,
+		}
+		if replaced {
+			return opt.printResult(result, "Exported %d record(s) to %s, replacing the existing file", records, output)
+		}
+		return opt.printResult(result, "Exported %d record(s) to %s", records, output)
+	}
 	// jobIDs, when given, names the job behind each record ("" for none);
 	// only the commands that offer --with-files pass it.
 	emit := func(cmd *cobra.Command, records []cite.Record, jobIDs ...string) error {
@@ -111,29 +139,7 @@ func newExportCommand(opt *options) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		if output == "" {
-			_, err := opt.out.Write(payload)
-			return err
-		}
-		replaced, err := writeExportFile(output, payload, force)
-		if err != nil {
-			return err
-		}
-		sum := sha256.Sum256(payload)
-		result := exportResult{
-			Format:              resolved,
-			Records:             len(records),
-			DuplicatesCollapsed: collapsed,
-			SHA256:              hex.EncodeToString(sum[:]),
-			Output:              output,
-			Replaced:            replaced,
-			SkippedSources:      skippedSources,
-			Files:               files,
-		}
-		if replaced {
-			return opt.printResult(result, "Exported %d record(s) to %s, replacing the existing file", len(records), output)
-		}
-		return opt.printResult(result, "Exported %d record(s) to %s", len(records), output)
+		return write(resolved, payload, len(records), collapsed, files)
 	}
 
 	jobCommand := &cobra.Command{
@@ -358,7 +364,8 @@ func newExportCommand(opt *options) *cobra.Command {
 	for _, linked := range []*cobra.Command{jobCommand, batchCommand, ledgerCommand} {
 		withFiles.register(linked)
 	}
-	command.AddCommand(jobCommand, batchCommand, watchCommand, ledgerCommand, searchCommand, campaignCommand)
+	command.AddCommand(jobCommand, batchCommand, watchCommand, ledgerCommand, searchCommand, campaignCommand,
+		newExportGapsCommand(opt, &format, &output, emit, write))
 	return command
 }
 

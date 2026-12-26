@@ -1636,6 +1636,35 @@ hosts and identifiers and is keyed per installation, so it resists stable
 cross-install correlation; those bounded labels are intentionally visible in
 local `jobs failures` and `jobs incidents` output.
 
+### Show your library what it does not cover
+
+`papio access-gaps` groups the papers you could not get for lack of access by
+journal, ISSN and decade:
+
+```sh
+papio access-gaps
+papio export gaps --refused-only -o gaps.csv
+papio export gaps --refused-only -o gaps.ris
+```
+
+Two counts stay apart. `library refused` means *papio* asked your library's
+route and it provided no full text. `library not asked` means no open copy was
+found and no library route was tried (conservative mode, or no resolver
+configured), so it says nothing about your library. Pass `--refused-only` for a
+file you hand to a librarian. Temporary failures, identity problems, handoffs
+the browser dropped without a reason, and jobs still waiting for you are not
+counted. Each paper counts once per resolver profile, and leaves the report when
+*papio* obtains it later, unless it came through document delivery.
+
+The CSV has one row per journal and decade. RIS, BibTeX and CSL-JSON list the
+papers, for example to batch interlibrary-loan requests. The files carry no
+URLs, job ids or session data, but they do name papers you looked for and your
+resolver profile's name: read a file before you share it. *papio* never sends it.
+
+*papio* learns a journal from the Unpaywall and OpenAlex answers it already
+fetches for a DOI. Papers that failed before you upgraded show as
+`journal unknown` with their DOI prefix until *papio* resolves them again.
+
 ## 8. Resolve identity reviews deliberately
 
 A PDF can be well-formed yet still land in `needs_review` when *papio* isn't sure

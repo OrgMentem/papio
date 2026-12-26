@@ -32,7 +32,7 @@ const (
 	// actually reads. OpenAlex supports select on the singleton endpoint as
 	// well as on searches, and a full work record is an order of magnitude
 	// larger than the parts used here.
-	workSelectFields = "id,doi,ids,title,publication_year,authorships,open_access,best_oa_location,locations"
+	workSelectFields = "id,doi,ids,title,publication_year,authorships,open_access,best_oa_location,locations,primary_location"
 )
 
 // HTTPClient is the injected HTTP dependency used to call OpenAlex.
@@ -199,6 +199,9 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 	// without that, a misrouted or duplicated upstream answer is published with
 	// IdentityConfidence 1.0, acquiring a different paper under this citation.
 	// Verified above, before the memo write.
+	if !search {
+		reportVenue(ctx, record)
+	}
 	if !record.isOpenAccess() {
 		return nil, nil
 	}
@@ -709,6 +712,9 @@ type workRecord struct {
 	OpenAccess      *openAccess  `json:"open_access"`
 	BestOALocation  *location    `json:"best_oa_location"`
 	Locations       []location   `json:"locations"`
+	PrimaryLocation *struct {
+		Source *venueSource `json:"source"`
+	} `json:"primary_location"`
 }
 
 type identifiers struct {

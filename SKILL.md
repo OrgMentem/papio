@@ -210,6 +210,9 @@ retryable and a removed watch takes its schedule with it. Confirm before either.
 - **`doctor`** — Config, daemon, connector, extension, zotio, adoption root. Run it first
   when anything is unexpectedly broken.
 - **`jobs failures --since 30d` / `failures [--by-provider]`** — Where acquisitions cluster.
+- **`access-gaps [--refused-only]`** — Journals and years the user's access did not cover.
+  `library_refused` is evidence about the library; `library_not_asked` is not.
+  `export gaps -o gaps.csv` writes the file for a librarian.
 - **`artifacts validation <job-id>`** — Per-candidate evidence: payload gate, structural
   parse, text extraction, identity decision, kept *and* rejected candidates.
 - **`artifacts get <job-id>` / `artifacts locate <job-id>`** — The validated artifact row,

@@ -108,6 +108,7 @@ func newRoot(opt *options) *cobra.Command {
 		newDeliveryCommand(opt),
 		newActivityCommand(opt),
 		newFailuresCommand(opt),
+		newAccessGapsCommand(opt),
 		newExportCommand(opt),
 		newAdapterCommand(opt),
 		newPulseCommand(opt),

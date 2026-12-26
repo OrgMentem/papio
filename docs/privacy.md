@@ -169,6 +169,12 @@ acquired, success rate, weekly acquisition trend, access-route breakdown, and
 human-handoff rate — are calculated locally from job records. They are displayed
 only to you and are never transmitted anywhere.
 
+**Access-gap report.** `papio access-gaps` and `papio export gaps` list the
+journals and papers your access did not cover, from local job records. The
+journal title and ISSN come from the Unpaywall and OpenAlex answers *papio*
+already requests for a DOI. An export is written only to the file or terminal you
+choose and is never transmitted.
+
 ## Agent acquisition
 
 Choosing an agent backend with `papio config agent set`, or supplying

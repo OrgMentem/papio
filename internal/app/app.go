@@ -886,7 +886,10 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 			}
 		}
 		plan.observeSourceCalled()
-		cands, err := entry.Adapter.Resolve(anonymousIfFallback(ctx, entry.Policy, chosen), row.Work)
+		var venue work.Venue
+		cands, err := entry.Adapter.Resolve(
+			resolver.WithVenueSink(anonymousIfFallback(ctx, entry.Policy, chosen), &venue), row.Work)
+		s.recordVenue(ctx, row, name, venue)
 		if err != nil {
 			if ctx.Err() != nil {
 				s.settleCancelledAttempt(ctx, attempt, "cancelled", "context_cancelled")

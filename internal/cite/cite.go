@@ -35,6 +35,7 @@ type Record struct {
 	PMCID     string
 	ArXiv     string
 	ISBN      string
+	ISSN      string // of the container; only access-gap records set it
 	OpenAlex  string // identity only; no projection emits it
 	Abstract  string
 	// File is the slash-separated path of the record's PDF, absolute or
@@ -193,6 +194,9 @@ func CSLJSON(records []Record) ([]byte, error) {
 		if r.ISBN != "" {
 			item["ISBN"] = r.ISBN
 		}
+		if r.ISSN != "" {
+			item["ISSN"] = r.ISSN
+		}
 		if r.Abstract != "" {
 			item["abstract"] = r.Abstract
 		}
@@ -238,6 +242,8 @@ func RIS(records []Record) []byte {
 		}
 		if r.ISBN != "" {
 			writeRIS(&b, "SN", r.ISBN)
+		} else if r.ISSN != "" {
+			writeRIS(&b, "SN", r.ISSN)
 		}
 		if r.PMID != "" {
 			writeRIS(&b, "AN", "PMID:"+r.PMID)
@@ -290,6 +296,7 @@ func BibTeX(records []Record) []byte {
 			add("isbn", r.ISBN)
 		} else {
 			add("journal", r.Container)
+			add("issn", r.ISSN)
 			add("isbn", r.ISBN)
 		}
 		// doi and eprint are verbatim fields in biblatex/biber: escaping

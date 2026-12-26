@@ -136,6 +136,9 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 	if !matchesDOI(record, doi) {
 		return nil, nil
 	}
+	// Before the open-access check: a paywalled record still names its journal.
+	resolver.ReportVenue(ctx, work.NewVenue(record.JournalName,
+		append([]string{record.JournalISSNL}, strings.Split(record.JournalISSNs, ",")...)...))
 	if !record.IsOA {
 		return nil, nil
 	}
@@ -195,6 +198,9 @@ type response struct {
 	Year            int        `json:"year"`
 	PublicationYear int        `json:"publication_year"`
 	ZAuthors        []author   `json:"z_authors"`
+	JournalName     string     `json:"journal_name"`
+	JournalISSNL    string     `json:"journal_issn_l"`
+	JournalISSNs    string     `json:"journal_issns"` // comma-separated
 }
 
 type author struct {
