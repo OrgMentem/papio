@@ -31,6 +31,11 @@ interface OptionsPageOptions {
   manifestHosts?: readonly string[];
   origins?: readonly string[];
   removeTakesEffect?: boolean;
+  /** Firefox removes exactly the patterns named and lets a manifest host go.
+   * The default is Chrome's rule. */
+  firefox?: boolean;
+  /** `permissions.request` fails, as without a user gesture. */
+  requestFails?: boolean;
   pageCaptureConsent?: boolean;
   storageSetFails?: Set<string>;
   storageGetFails?: Set<string>;
@@ -40,7 +45,7 @@ interface OptionsPageOptions {
 }
 
 async function settle(): Promise<void> {
-  for (let iteration = 0; iteration < 12; iteration += 1) await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 function containsRequestedOrigins(origins: readonly string[], grantedOrigins: ReadonlySet<string>): boolean {
@@ -58,6 +63,13 @@ function sourceRow(document: Document, listID: string, origin: string): HTMLLIEl
   );
 }
 
+function patternContains(outer: string, inner: string): boolean {
+  if (outer === "https://*/*" || outer === inner) return true;
+  const wildcard = /^https:\/\/\*\.([^/]+)\/\*$/.exec(outer)?.[1];
+  const host = /^https:\/\/(?:\*\.)?([^/*]+)\/\*$/.exec(inner)?.[1];
+  return wildcard !== undefined && host !== undefined && (host === wildcard || host.endsWith(`.${wildcard}`));
+}
+
 async function optionsDocument(options: OptionsPageOptions = {}): Promise<OptionsPage> {
   const window = new Window();
   window.document.write(readFileSync(new URL("../src/options.html", import.meta.url), "utf8"));
@@ -65,7 +77,7 @@ async function optionsDocument(options: OptionsPageOptions = {}): Promise<Option
   const permissionRemovals: string[][] = [];
   const storageValues: Record<string, unknown> = {
     ...(options.pageCaptureConsent === undefined ? {} : { [PAGE_CAPTURE_CONSENT_KEY]: options.pageCaptureConsent }),
-    ...(options.resolverOrigins === undefined ? {} : { papio_state_v1: { resolverOrigins: options.resolverOrigins, version: 5 } }),
+    ...(options.resolverOrigins === undefined ? {} : { papio_state_v1: { activeJobs: [], resolverOrigins: options.resolverOrigins, version: 5 } }),
     ...(options.storageSeed ?? {}),
   };
   const containsCalls: string[][] = [];
@@ -95,13 +107,19 @@ async function optionsDocument(options: OptionsPageOptions = {}): Promise<Option
         getAll: async () => ({ origins: [...grantedOrigins] }),
         request: async ({ origins }: { origins: string[] }) => {
           permissionRequests.push([...origins]);
+          if (options.requestFails) throw new Error("This function must be called during a user gesture");
           for (const origin of origins) grantedOrigins.add(origin);
           return true;
         },
         remove: async ({ origins }: { origins: string[] }) => {
           permissionRemovals.push([...origins]);
+          if (!options.firefox && origins.some((named) => (options.manifestHosts ?? []).some((held) => patternContains(held, named))))
+            throw new Error("You cannot remove required permissions.");
           if (removeTakesEffect) {
-            for (const origin of origins) grantedOrigins.delete(origin);
+            // Chrome removes every granted pattern that a named one contains.
+            for (const named of origins)
+              for (const held of [...grantedOrigins])
+                if (options.firefox ? held === named : patternContains(named, held)) grantedOrigins.delete(held);
           }
           return true;
         },
@@ -583,43 +601,58 @@ test("revoking all-sites access clears the stored opt-in", async () => {
   expect(page.storageValues["papio_in_page_toast_v1"]).toBe(false);
 });
 
-test("revoke all works in Chrome, which never removes the manifest's own host permissions", async () => {
-  const required: string[] = JSON.parse(
-    readFileSync(new URL("../manifest.json", import.meta.url), "utf8"),
-  ).host_permissions;
+const requiredHosts = (): string[] =>
+  JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8")).host_permissions;
+
+for (const allSites of [false, true])
+  test(`revoke all in Chrome keeps the required hosts and the library, all-sites ${allSites ? "on" : "off"}`, async () => {
+    const required = requiredHosts();
+    const kept = [
+      ...required,
+      "https://resolver.library.example.edu/*",
+      "https://university.primo.exlibrisgroup.com/*",
+    ];
+    const page = await optionsDocument({
+      manifestHosts: required,
+      resolverOrigins: ["https://resolver.library.example.edu", "https://university.primo.exlibrisgroup.com"],
+      origins: [...kept, "https://*.jstor.org/*", ...(allSites ? [ALL_SITES_ORIGIN] : [])],
+    });
+
+    (page.document.getElementById("revoke-all") as HTMLButtonElement).click();
+    await settle();
+    expect([...page.grantedOrigins].sort()).toEqual([...kept].sort());
+    expect((page.document.getElementById("provider-permission-message") as HTMLElement).hidden).toBe(true);
+  });
+
+test("revoke all says when Chrome does not give library access back", async () => {
+  const required = requiredHosts();
   const page = await optionsDocument({
     manifestHosts: required,
-    origins: [...required, "https://*.jstor.org/*", "https://*.nature.com/*"],
+    origins: [...required, ALL_SITES_ORIGIN],
+    requestFails: true,
   });
-  // Chrome refuses the whole call, removing nothing, if any origin is required.
-  const permissions = (globalThis as unknown as { chrome: { permissions: { remove(p: { origins: string[] }): Promise<boolean> } } })
-    .chrome.permissions;
-  const remove = permissions.remove;
-  permissions.remove = async (request) => {
-    if (request.origins.some((origin) => required.includes(origin)))
-      throw new Error("You cannot remove required permissions.");
-    return remove(request);
-  };
 
   (page.document.getElementById("revoke-all") as HTMLButtonElement).click();
   await settle();
-  await settle();
-  expect([...page.grantedOrigins].sort()).toEqual([...required].sort());
+  const message = page.document.getElementById("provider-permission-message") as HTMLElement;
+  expect(message.hidden).toBe(false);
+  expect(message.textContent).toContain("Library access also ended");
 });
 
 for (const control of ["the row's switch", "revoke all"] as const)
-  test(`${control} also revokes the single-host grant the popup made`, async () => {
-    // Firefox removes only the exact patterns named; the popup's Allow button
-    // grants the page's own host, not the row's wildcard.
-    const resolver = "https://onesearch.library.example.edu/*";
+  test(`in Firefox ${control} also revokes the single-host grant the popup made, not a library's`, async () => {
+    const libraries = ["https://onesearch.library.example.edu/*", "https://university.primo.exlibrisgroup.com/*"];
     const page = await optionsDocument({
-      origins: ["https://www.jstor.org/*", resolver, ...(control === "revoke all" ? [] : ["https://*.jstor.org/*"])],
+      firefox: true,
+      manifestHosts: requiredHosts(),
+      resolverOrigins: libraries.map((pattern) => pattern.slice(0, -2)),
+      origins: ["https://www.jstor.org/*", ...libraries, ...(control === "revoke all" ? [] : ["https://*.jstor.org/*"])],
     });
     const button = control === "revoke all"
       ? page.document.getElementById("revoke-all")
       : sourceRow(page.document, "sources", "https://*.jstor.org/*")?.querySelector("button[role='switch']");
     (button as HTMLButtonElement).click();
     await settle();
-    // A configured library's grant is not a provider's.
-    expect([...page.grantedOrigins]).toEqual([resolver]);
+    expect([...page.grantedOrigins].sort()).toEqual([...libraries].sort());
+    expect(page.permissionRequests).toEqual([]);
   });

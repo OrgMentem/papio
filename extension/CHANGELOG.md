@@ -232,10 +232,13 @@ for the full pre-split extension history.
 ### Fixed
 - **Revoking a provider in Firefox also revokes access allowed from the
   popup.** Access given with the popup's Allow button survived both the
-  provider's switch and "Revoke all provider access".
+  provider's switch and "Revoke all provider access". Access to your own
+  library's address stays.
 - **"Revoke all provider access" works in Chrome.** The button did nothing:
   Chrome refused the whole request because it named the Ex Libris hosts that
-  every install includes. Those two stay on in Chrome; the rest are revoked.
+  every install includes. The button now revokes provider and all-sites access
+  and keeps library access in Chrome: those two hosts and your library's
+  address. If Chrome does not give that access back, the page says so.
 - **Allowing access to a provider always resumes its papers.** If the
   extension's background worker was asleep when you allowed it, *papio* went
   on asking for access it already had.

@@ -182,33 +182,76 @@ function render(
   }
 }
 
-/** Chrome never removes a host permission the manifest requires, and refuses
+async function grantedPermissionOrigins(): Promise<readonly string[]> {
+  return chrome.permissions.getAll().then(
+    (permissions) => permissions.origins ?? [],
+    () => [],
+  );
+}
+
+/** The permission patterns of the libraries the daemon configured. */
+async function configuredLibraryPatterns(): Promise<readonly string[]> {
+  return chromeBackend(chrome.storage).load().then(
+    (store) => (store.resolverOrigins ?? []).map((origin) => `${origin}/*`),
+    () => [],
+  );
+}
+
+/** Revoke `patterns` and report the origins the browser accepted.
+ *
+ * Chrome never removes a host permission the manifest requires, and refuses
  * the whole call when one is named. Firefox treats the same ones as optional,
  * so they are left out only after the browser refused.
  *
  * Firefox removes only the patterns named, so a grant for one host that a
  * source's wildcard covers (the popup's Allow button makes these) is named
- * too. The all-sites pattern covers every grant and stands for itself only. */
-async function revokeOrigins(patterns: readonly string[]): Promise<void> {
-  const granted = await chrome.permissions.getAll().then(
-    (permissions) => permissions.origins ?? [],
-    () => [],
-  );
-  const wildcards = patterns.filter((pattern) => pattern !== ALL_SITES_ORIGIN);
+ * too, except a configured library's.
+ *
+ * Chrome removes every grant a named pattern contains, so the all-sites
+ * pattern is named only when it is granted. */
+async function revokeOrigins(patterns: readonly string[]): Promise<readonly string[]> {
+  const [granted, libraries] = await Promise.all([grantedPermissionOrigins(), configuredLibraryPatterns()]);
+  const named = patterns.filter((pattern) => pattern !== ALL_SITES_ORIGIN || granted.includes(pattern));
+  const wildcards = named.filter((pattern) => pattern !== ALL_SITES_ORIGIN);
   const origins = [
-    ...patterns,
+    ...named,
     ...granted.filter(
       (origin) =>
-        origin !== ALL_SITES_ORIGIN && !patterns.includes(origin) && coveredByPatterns(origin, wildcards),
+        origin !== ALL_SITES_ORIGIN &&
+        !named.includes(origin) &&
+        !libraries.includes(origin) &&
+        coveredByPatterns(origin, wildcards),
     ),
   ];
   try {
     await chrome.permissions.remove({ origins });
+    return origins;
   } catch (error) {
     const optional = origins.filter((origin) => !coveredByManifest(origin));
     if (optional.length === 0 || optional.length === origins.length) throw error;
     await chrome.permissions.remove({ origins: optional });
+    return optional;
   }
+}
+
+/** Revoke every provider grant and keep the library's: the hosts the manifest
+ * requires and the configured resolvers. In Chrome, removing all-sites access
+ * (or a provider wildcard) also removes the grants it contains, so those are
+ * requested again. Returns false when the browser did not give them back. */
+async function revokeProviderAccess(providers: readonly string[]): Promise<boolean> {
+  const [before, libraries] = await Promise.all([grantedPermissionOrigins(), configuredLibraryPatterns()]);
+  const revoked = await revokeOrigins(
+    [...providers, ALL_SITES_ORIGIN].filter((origin) => !libraries.includes(origin)),
+  );
+  const after = await grantedPermissionOrigins();
+  const lost = before.filter(
+    (origin) =>
+      (coveredByManifest(origin) || libraries.includes(origin)) &&
+      !revoked.includes(origin) &&
+      !after.includes(origin),
+  );
+  if (lost.length === 0) return true;
+  return chrome.permissions.request({ origins: lost }).catch(() => false);
 }
 
 // Bulk grants keep Firefox's one-click prompt. Revocation includes the broad
@@ -229,8 +272,8 @@ function wireProviderBulk(sources: readonly Source[]): void {
   }
   if (revokeAll instanceof HTMLButtonElement) {
     revokeAll.addEventListener("click", () => {
-      void revokeOrigins([...origins, ALL_SITES_ORIGIN]).then(
-        () => void renderPermissionLists(true),
+      void revokeProviderAccess(origins).then(
+        (libraryKept) => void renderPermissionLists(true, libraryKept),
         () => void renderPermissionLists(true),
       );
     });
@@ -785,7 +828,10 @@ const allSitesList = document.getElementById("all-sites-access");
 const sourceList = document.getElementById("sources");
 const libraryResolverList = document.getElementById("library-resolvers");
 
-async function renderPermissionLists(reportAllSitesStillActive = false): Promise<void> {
+async function renderPermissionLists(
+  reportAllSitesStillActive = false,
+  libraryKept = true,
+): Promise<void> {
   let origins: readonly string[];
   try {
     const permissions = await chrome.permissions.getAll();
@@ -819,7 +865,9 @@ async function renderPermissionLists(reportAllSitesStillActive = false): Promise
   setProviderPermissionNotice(
     reportAllSitesStillActive && permissionSnapshot.allSitesGranted
       ? "All-sites access is still active. Turn it off with the All-sites access control above to manage providers separately."
-      : null,
+      : libraryKept
+        ? null
+        : "Library access also ended. Allow your library resolver again, or reload the extension.",
   );
 }
 
