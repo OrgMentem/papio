@@ -99,7 +99,7 @@ func (f *exportFilesFixture) artifactPath(sha string) string {
 func (f *exportFilesFixture) run(args ...string) (stdout, stderr string, err error) {
 	f.t.Helper()
 	var out, errOut bytes.Buffer
-	inner := api.InProcessCaller(f.system)
+	inner := routerCall(api.Router(f.system))
 	root := NewInProcessRoot(&out, &errOut, config.Config{}, func(ctx context.Context, method string, params, result any) error {
 		if method == "acquire.report" && f.report != nil {
 			*result.(*batch.Report) = *f.report

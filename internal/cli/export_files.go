@@ -263,11 +263,9 @@ func exportFile(ctx context.Context, opt *options, flag *withFilesFlag, output, 
 			return "", "", daemonUpgradeRequired("artifacts.locate")
 		}
 		// The daemon answered: this job's bytes are missing or corrupt, or
-		// its state just moved. The other records are unaffected. The MCP
-		// server's in-process caller answers with RPCError, not RemoteError.
+		// its state just moved. The other records are unaffected.
 		var remote *ipc.RemoteError
-		var local *ipc.RPCError
-		if errors.As(err, &remote) || errors.As(err, &local) {
+		if errors.As(err, &remote) {
 			return "", fileArtifactUnavailable, nil
 		}
 		return "", "", err
