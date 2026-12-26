@@ -206,6 +206,12 @@ func (r *Runtime) SourcePolicy(name string) config.Source {
 
 func (r *Runtime) InstitutionFor(name string) (config.Institution, bool) {
 	inst, ok := r.cfg.InstitutionFor(name)
+	if inst.LibKeyCredentialRef != "" {
+		inst.LibKeyAPIKey = ""
+		if record, found := r.resolved.Record(config.LibKeyCredentialTarget(name)); found {
+			inst.LibKeyAPIKey = record.APIKey
+		}
+	}
 	if inst.DocumentDelivery == nil || inst.DocumentDelivery.CredentialRef == "" {
 		return inst, ok
 	}

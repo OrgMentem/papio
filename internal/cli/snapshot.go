@@ -161,6 +161,8 @@ func writeRemovedSettings(b *strings.Builder, removed []config.RemovedSetting) {
 		switch r.Reason {
 		case config.PortableRemovedSecret:
 			fmt.Fprintf(b, "  not included: the secret in %s\n", r.Setting)
+		case config.PortableLibKeyLink:
+			fmt.Fprintf(b, "  the snapshot uses link instead of api for %s because it omits the key\n", r.Setting)
 		default:
 			fmt.Fprintf(b, "  not included: the command in %s (--include-commands keeps it)\n", r.Setting)
 		}
@@ -181,9 +183,12 @@ func printSnapshotRestore(opt *options, r snapshotRestoreResult) error {
 		}
 	}
 	for _, removed := range r.RemovedSettings {
-		if removed.Reason == config.PortableRemovedSecret {
+		switch removed.Reason {
+		case config.PortableRemovedSecret:
 			fmt.Fprintf(&b, "  the secret in %s was not in the snapshot: run 'papio%s config credentials set %s'\n", removed.Setting, flag, removed.Setting)
-		} else {
+		case config.PortableLibKeyLink:
+			fmt.Fprintf(&b, "  %s now uses link. To resume API lookups, restore the key first. Then set this mode to api.\n", removed.Setting)
+		default:
 			fmt.Fprintf(&b, "  the command in %s was not in the snapshot: add it to the config again\n", removed.Setting)
 		}
 	}

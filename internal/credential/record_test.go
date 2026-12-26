@@ -19,6 +19,7 @@ func validRecords() []Record {
 		{Kind: KindCrossrefTDM, APIKey: "synthetic-crossref"},
 		{Kind: KindOpenAIREToken, APIKey: "synthetic-openaire-token"},
 		{Kind: KindILLiad, APIKey: "synthetic-illiad"},
+		{Kind: KindLibKey, APIKey: "synthetic-libkey"},
 		{Kind: KindOpenAIREClient, ClientID: "synthetic-id", ClientSecret: "synthetic-client-secret"},
 		{Kind: KindWebhook, URL: "https://example.com/secret-path?token=secret-query", Bearer: "synthetic-bearer"},
 		{Kind: KindWebhook, URL: "http://localhost:8042/hook"},

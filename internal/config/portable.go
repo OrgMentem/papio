@@ -14,6 +14,8 @@ import (
 const (
 	// PortableRemovedSecret marks a literal credential.
 	PortableRemovedSecret = "secret"
+	// PortableLibKeyLink marks an API profile that lost its key in the export.
+	PortableLibKeyLink = "libkey_link"
 	// PortableRemovedCommand marks a command line, which can carry a token in
 	// its arguments and which another computer would execute.
 	PortableRemovedCommand = "command"
@@ -55,8 +57,22 @@ func (c Config) Portable(keepCommands bool) (Config, []RemovedSetting) {
 	if dd := out.Browser.DocumentDelivery; dd != nil {
 		drop("browser.document_delivery", &dd.APIKey)
 	}
-	for _, name := range slices.Sorted(maps.Keys(out.Browser.Resolvers)) {
-		if dd := out.Browser.Resolvers[name].DocumentDelivery; dd != nil {
+	// A removed override must never switch an institution to the shared
+	// identity. Keep API mode only when its original reference survives.
+	shared := out.Sources[SourceLibKey]
+	stripLibKey := func(profile string, mode, key *string, ref string) {
+		target := LibKeyCredentialTarget(profile)
+		if *mode == LibKeyModeAPI && ref == "" && (*key != "" || shared.CredentialRef == "") {
+			*mode = LibKeyModeLink
+			removed = append(removed, RemovedSetting{target + "_mode", PortableLibKeyLink})
+		}
+		drop(target, key)
+	}
+	stripLibKey("", &out.Browser.LibKeyMode, &out.Browser.LibKeyAPIKey, out.Browser.LibKeyCredentialRef)
+	for name, inst := range out.Browser.Resolvers {
+		stripLibKey(name, &inst.LibKeyMode, &inst.LibKeyAPIKey, inst.LibKeyCredentialRef)
+		out.Browser.Resolvers[name] = inst
+		if dd := inst.DocumentDelivery; dd != nil {
 			drop("browser.resolvers."+name+".document_delivery", &dd.APIKey)
 		}
 	}

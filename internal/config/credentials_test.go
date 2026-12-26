@@ -27,6 +27,11 @@ func credentialConfig() Config {
 func TestCredentialReferencesRoundTripWithoutSecrets(t *testing.T) {
 	cfg := credentialConfig()
 	cfg.Sources[SourceOpenAlex] = Source{Enabled: true, APIKey: "openalex-test-secret"}
+	cfg.Sources[SourceLibKey] = Source{Enabled: true, APIKey: "shared-libkey-test-secret"}
+	cfg.Browser.LibKeyMode, cfg.Browser.LibKeyLibraryID, cfg.Browser.LibKeyAPIKey = LibKeyModeAPI, 123, "profile-libkey-test-secret"
+	second := cfg.Browser.Resolvers["second"]
+	second.LibKeyMode, second.LibKeyLibraryID, second.LibKeyAPIKey = LibKeyModeAPI, 321, "second-libkey-test-secret"
+	cfg.Browser.Resolvers["second"] = second
 	cfg.Sources[SourceOpenAIRE] = Source{Enabled: true, ClientID: "client-test-id", ClientSecret: "client-test-secret", RatePerSec: OpenAIREKeylessRatePerSec, Burst: 1}
 	cfg.Notify.WebhookURL = "https://hooks.example.test/private-test-token"
 	cfg.Notify.WebhookSecret = "bearer-test-secret"
@@ -49,7 +54,7 @@ func TestCredentialReferencesRoundTripWithoutSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"openalex-test-secret", "client-test-id", "client-test-secret", "default-test-secret", "second-test-secret", "private-test-token", "bearer-test-secret"} {
+	for _, secret := range []string{"openalex-test-secret", "client-test-id", "client-test-secret", "default-test-secret", "second-test-secret", "private-test-token", "bearer-test-secret", "libkey-test-secret"} {
 		if strings.Contains(string(data), secret) {
 			t.Fatal("migrated config contains a legacy secret")
 		}

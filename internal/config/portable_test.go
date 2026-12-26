@@ -47,19 +47,48 @@ func TestPortableRemovesEveryLiteralCredential(t *testing.T) {
 	fill(reflect.ValueOf(&cfg).Elem())
 	cfg.Sources[SourceOpenAIRE] = source
 	cfg.Browser.DocumentDelivery = &delivery
-	cfg.Browser.Resolvers = map[string]Institution{"second": {DocumentDelivery: &nested}}
-	if filled != 7 {
-		t.Fatalf("filled %d credential fields, want 7; teach Portable the new one", filled)
+	second := Institution{DocumentDelivery: &nested}
+	fill(reflect.ValueOf(&second).Elem())
+	cfg.Browser.Resolvers = map[string]Institution{"second": second}
+	if filled != 9 {
+		t.Fatalf("filled %d credential fields, want 9; teach Portable the new one", filled)
 	}
 	out, removed := cfg.Portable(true)
 	if text := fmt.Sprintf("%+v %+v %+v", out, *out.Browser.DocumentDelivery, *out.Browser.Resolvers["second"].DocumentDelivery); strings.Contains(text, secret) {
 		t.Fatalf("portable config holds a secret: %s", text)
 	}
-	if len(removed) != 4 {
+	if len(removed) != 6 {
 		t.Fatalf("removed = %v", removed)
 	}
 	if cfg.Notify.WebhookSecret != secret || cfg.Browser.DocumentDelivery.APIKey != secret {
 		t.Fatal("Portable changed its receiver")
+	}
+}
+
+func TestPortableLibKeyPreservesOnlyOriginalIdentities(t *testing.T) {
+	cfg := Default()
+	cfg.AccessMode = ModeAssisted
+	cfg.Browser.OpenURLBase = "https://primary.example.test/openurl"
+	cfg.Browser.LibKeyMode, cfg.Browser.LibKeyLibraryID = LibKeyModeAPI, 11
+	cfg.Browser.Resolvers = map[string]Institution{
+		"literal": {OpenURLBase: "https://a.example.test/", LibKeyMode: LibKeyModeAPI, LibKeyLibraryID: 22, LibKeyAPIKey: "SECRET-local"},
+		"reference": {OpenURLBase: "https://b.example.test/", LibKeyMode: LibKeyModeAPI, LibKeyLibraryID: 33, LibKeyCredentialRef: "env:LOCAL_LIBKEY"},
+	}
+	for _, shared := range []Source{{Enabled: true, CredentialRef: "env:SHARED_LIBKEY"}, {Enabled: true, APIKey: "SECRET-global"}} {
+		cfg.Sources[SourceLibKey] = shared
+		out, removed := cfg.Portable(false)
+		data, err := out.Encode()
+		if err != nil || strings.Contains(string(data), "SECRET") {
+			t.Fatalf("invalid portable config or exposed secret: %v", err)
+		}
+		if (out.Browser.LibKeyMode == LibKeyModeAPI) != (shared.CredentialRef != "") ||
+			out.Browser.Resolvers["literal"].LibKeyMode != LibKeyModeLink ||
+			out.Browser.Resolvers["reference"] != cfg.Browser.Resolvers["reference"] {
+			t.Fatalf("export changed the credential identity: %v", removed)
+		}
+		if _, again := out.Portable(true); len(again) != 0 {
+			t.Fatalf("snapshot verifier would refuse removed settings: %v", again)
+		}
 	}
 }
 

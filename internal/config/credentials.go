@@ -25,6 +25,8 @@ func sourceCredentialKinds(name string) []credential.Kind {
 		return []credential.Kind{credential.KindOpenAIREClient, credential.KindOpenAIREToken}
 	case SourcePubMed:
 		return []credential.Kind{credential.KindPubMed}
+	case SourceLibKey:
+		return []credential.Kind{credential.KindLibKey}
 	default:
 		return nil
 	}
@@ -73,11 +75,35 @@ func (c Config) CredentialBindings() []credential.Binding {
 		}
 		bindings = append(bindings, b)
 	}
+	// A profile takes its own LibKey key only once it names a library, so an
+	// institution without LibKey is not listed as missing a credential.
+	addLibKey := func(target string, inst Institution) {
+		if inst.LibKeyLibraryID <= 0 && inst.LibKeyAPIKey == "" && inst.LibKeyCredentialRef == "" {
+			return
+		}
+		b := credential.Binding{Target: target, Reference: inst.LibKeyCredentialRef, Kinds: []credential.Kind{credential.KindLibKey}}
+		if inst.LibKeyAPIKey != "" {
+			b.Legacy = credential.Record{Kind: credential.KindLibKey, APIKey: inst.LibKeyAPIKey}
+		}
+		bindings = append(bindings, b)
+	}
 	addDelivery("browser.document_delivery", c.Browser.DocumentDelivery)
+	defaultInstitution, _ := c.InstitutionFor("")
+	addLibKey(LibKeyCredentialTarget(""), defaultInstitution)
 	for _, name := range slices.Sorted(maps.Keys(c.Browser.Resolvers)) {
+		addLibKey(LibKeyCredentialTarget(name), c.Browser.Resolvers[name])
 		addDelivery("browser.resolvers."+name+".document_delivery", c.Browser.Resolvers[name].DocumentDelivery)
 	}
 	return bindings
+}
+
+// LibKeyCredentialTarget names the credential target of one institution
+// profile's own LibKey key; "" and "default" are the top-level institution.
+func LibKeyCredentialTarget(profile string) string {
+	if profile == "" || profile == "default" {
+		return "browser.libkey"
+	}
+	return "browser.resolvers." + profile + ".libkey"
 }
 
 // ValidateCredentialMigration rejects credentials whose conversion would lose
@@ -127,6 +153,12 @@ func (c Config) validateCredentialReferences() error {
 		if err := validate("sources."+name, s.CredentialRef, s.APIKey != "" || s.ClientID != "" || s.ClientSecret != ""); err != nil {
 			return err
 		}
+		if name == SourceLibKey && (s.APIKey != "" || s.ClientID != "" || s.ClientSecret != "") {
+			record := credential.Record{Kind: credential.KindLibKey, APIKey: s.APIKey, ClientID: s.ClientID, ClientSecret: s.ClientSecret}
+			if record.Validate() != nil {
+				return errors.New("sources.libkey requires a valid api_key or credential_ref, not client credentials")
+			}
+		}
 	}
 	if c.Agent != nil {
 		if err := validate("agent", c.Agent.CredentialRef, false); err != nil {
@@ -153,7 +185,14 @@ func (c Config) validateCredentialReferences() error {
 	if err := validateDelivery("browser.document_delivery", c.Browser.DocumentDelivery); err != nil {
 		return err
 	}
+	if err := validate(LibKeyCredentialTarget(""), c.Browser.LibKeyCredentialRef, c.Browser.LibKeyAPIKey != ""); err != nil {
+		return err
+	}
 	for _, name := range slices.Sorted(maps.Keys(c.Browser.Resolvers)) {
+		inst := c.Browser.Resolvers[name]
+		if err := validate(LibKeyCredentialTarget(name), inst.LibKeyCredentialRef, inst.LibKeyAPIKey != ""); err != nil {
+			return err
+		}
 		if err := validateDelivery("browser.resolvers."+name+".document_delivery", c.Browser.Resolvers[name].DocumentDelivery); err != nil {
 			return err
 		}
@@ -215,6 +254,13 @@ func (c Config) WithCredentialReference(target, ref string) (Config, error) {
 		out.Notify.WebhookURL, out.Notify.WebhookSecret = "", ""
 	case target == "browser.document_delivery":
 		out.Browser.DocumentDelivery.CredentialRef, out.Browser.DocumentDelivery.APIKey = ref, ""
+	case target == LibKeyCredentialTarget(""):
+		out.Browser.LibKeyCredentialRef, out.Browser.LibKeyAPIKey = ref, ""
+	case strings.HasSuffix(target, ".libkey"):
+		name := strings.TrimSuffix(strings.TrimPrefix(target, "browser.resolvers."), ".libkey")
+		inst := out.Browser.Resolvers[name]
+		inst.LibKeyCredentialRef, inst.LibKeyAPIKey = ref, ""
+		out.Browser.Resolvers[name] = inst
 	default:
 		name := strings.TrimSuffix(strings.TrimPrefix(target, "browser.resolvers."), ".document_delivery")
 		dd := out.Browser.Resolvers[name].DocumentDelivery

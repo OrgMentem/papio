@@ -41,11 +41,13 @@ type Field struct {
 // secretFields hold literal credentials. TestSecretLookingFieldsAreMarked
 // fails when a new credential-like key is missing here.
 var secretFields = deliveryKeys(map[string]bool{
-	"sources.*.api_key":       true,
-	"sources.*.client_id":     true,
-	"sources.*.client_secret": true,
-	"notify.webhook_url":      true, // its path or query can be the token
-	"notify.webhook_secret":   true,
+	"browser.libkey_api_key":             true,
+	"browser.resolvers.*.libkey_api_key": true,
+	"sources.*.api_key":                  true,
+	"sources.*.client_id":                true,
+	"sources.*.client_secret":            true,
+	"notify.webhook_url":                 true, // its path or query can be the token
+	"notify.webhook_secret":              true,
 }, "api_key", true)
 
 // privateFields are settable but never echoed: a command line can embed a
@@ -73,8 +75,8 @@ var enumFields = func() map[string][]string {
 		"retraction.scope":                {RetractionScopeAcquired, RetractionScopeLibrary},
 		"zotio.attachment_mode":           {"stored", "linked-file"},
 		"agent.backend":                   {"", AgentBackendTypeSafe, AgentBackendOpenAI, AgentBackendCommand},
-		"browser.libkey_mode":             {"", "off", "link"},
-		"browser.resolvers.*.libkey_mode": {"", "off", "link"},
+		"browser.libkey_mode":             {"", LibKeyModeOff, LibKeyModeLink, LibKeyModeAPI},
+		"browser.resolvers.*.libkey_mode": {"", LibKeyModeOff, LibKeyModeLink, LibKeyModeAPI},
 	}
 	deliveryKeys(fields, "kind", slices.Sorted(maps.Keys(documentDeliveryKinds)))
 	deliveryKeys(fields, "submit_policy", []string{"", "never", "prefill_only", "auto_if_unconditional"})

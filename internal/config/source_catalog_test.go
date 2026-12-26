@@ -28,6 +28,7 @@ var shippedSourceDefaults = map[string]Source{
 	SourceRetractionWatch:  {Enabled: true, RatePerSec: 1, Burst: 1},
 	SourceOpenAIRE:         {Enabled: true, RatePerSec: OpenAIREKeylessRatePerSec, Burst: 1},
 	SourceOpenBooks:        {Enabled: true, RatePerSec: 0.5, Burst: 1},
+	SourceLibKey:           {Enabled: true, RatePerSec: 2, Burst: 2},
 	SourcePubMed:           {Enabled: false, RatePerSec: 2, Burst: 1},
 }
 
@@ -48,6 +49,7 @@ var shippedSourceRoles = map[string]SourceRole{
 	SourceRetractionWatch:  RoleRetractionSource,
 	SourceOpenAIRE:         RoleAcquisitionResolver,
 	SourceOpenBooks:        RoleAcquisitionResolver,
+	SourceLibKey:           RoleInstitutionRouter,
 	SourcePubMed:           RoleDiscoveryBackend,
 }
 

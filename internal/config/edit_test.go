@@ -67,6 +67,44 @@ func openFixture(t *testing.T, path string) *Edit {
 	return edit
 }
 
+func TestInstitutionEditsKeepLibKeyPrivateUntilRestart(t *testing.T) {
+	edit := openFixture(t, writeEditFixture(t, `access_mode = "assisted"
+[browser]
+openurl_base_url = "https://default.example.test/"
+libkey_mode = "link"
+libkey_library_id = 1
+libkey_api_key = "SECRET-default"
+[browser.resolvers.first]
+openurl_base_url = "https://first.example.test/"
+libkey_mode = "link"
+libkey_library_id = 2
+libkey_api_key = "SECRET-local"
+`))
+	proposal, err := edit.Propose(json.RawMessage(`{"browser":{"libkey_mode":"api","resolvers":{"first":{"libkey_mode":"api","ezproxy_prefix":"https://proxy.example.test/login?auth=a&qurl="}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := edit.config.WithReloadable(proposal.next)
+	if len(ChangedFields(running, edit.config)) != 0 {
+		t.Fatal("a restart-only setting changed during reload")
+	}
+	fields, err := json.Marshal(proposal.next.Fields())
+	if err != nil || strings.Contains(string(fields), "SECRET") {
+		t.Fatalf("snapshot failed or exposed credentials: %v", err)
+	}
+	if _, _, err := proposal.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	after := openFixture(t, edit.config.Path)
+	for _, name := range []string{"default", "first"} {
+		inst, _ := after.config.InstitutionFor(name)
+		before, _ := edit.config.InstitutionFor(name)
+		if inst.LibKeyMode != LibKeyModeAPI || inst.LibKeyAPIKey != before.LibKeyAPIKey || (name == "first") != (inst.EZproxyPrefix != "") {
+			t.Errorf("profile %q lost its key, mode or prefix after publication", name)
+		}
+	}
+}
+
 func TestFieldsNeverCarrySecrets(t *testing.T) {
 	edit := openFixture(t, writeEditFixture(t, editFixture))
 	encoded, err := json.Marshal(edit.Config().Fields())
@@ -152,7 +190,7 @@ func TestEnumsMatchValidator(t *testing.T) {
 		return ""
 	}
 	// These values are known but need a companion key.
-	needsCompanion := map[string]bool{"link": true, AgentBackendOpenAI: true, AgentBackendCommand: true}
+	needsCompanion := map[string]bool{LibKeyModeLink: true, LibKeyModeAPI: true, AgentBackendOpenAI: true, AgentBackendCommand: true}
 	for pattern, values := range enumFields {
 		for _, value := range values {
 			if message := refused(pattern, value); message != "" && !needsCompanion[value] {
@@ -288,6 +326,8 @@ func TestProposeRefusals(t *testing.T) {
 		"null list entry":     {`{"discovery":{"sources":[null]}}`, "discovery.sources[0]"},
 		"validator":           {`{"notify":{"preset":"loud"}}`, "notify.preset must be"},
 		"literal credential":  {`{"sources":{"core":{"api_key":"SECRET-new"}}}`, "credentials set"},
+		"default LibKey":      {`{"browser":{"libkey_api_key":"SECRET-new"}}`, "credentials set"},
+		"named LibKey":        {`{"browser":{"resolvers":{"first":{"libkey_api_key":"SECRET-new"}}}}`, "credentials set"},
 		"data directory":      {`{"data_dir":"/elsewhere"}`, "data_dir"},
 		"no access mode":      {`{"access_mode":""}`, "access_mode"},
 		"credential conflict": {`{"sources":{"openalex":{"credential_ref":"keyring:0123456789abcdef0123456789abcdef"}}}`, "cannot combine"},

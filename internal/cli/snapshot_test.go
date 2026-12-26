@@ -48,6 +48,9 @@ func TestSnapshotCreateVerifyRestore(t *testing.T) {
 		s.CredentialRef = ref
 		cfg.Sources[name] = s
 	}
+	cfg.Browser.OpenURLBase = "https://resolver.example.test/openurl"
+	cfg.Browser.EZproxyPrefix = "https://proxy.example.test/login?auth=local&QURL="
+	cfg.Browser.LibKeyMode, cfg.Browser.LibKeyLibraryID, cfg.Browser.LibKeyAPIKey = config.LibKeyModeAPI, 123, secret
 	if err := config.Save(cfg, cfg.Path); err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +97,7 @@ func TestSnapshotCreateVerifyRestore(t *testing.T) {
 	}
 
 	file := filepath.Join(home, "profile.papio-snapshot")
-	if out, err := run(cfg.Path, "create", file); err != nil || !strings.Contains(out, "Wrote ") {
+	if out, err := run(cfg.Path, "create", file); err != nil || !strings.Contains(out, "Wrote ") || !strings.Contains(out, "link instead of api for browser.libkey_mode") {
 		t.Fatalf("create: %v\n%s", err, out)
 	}
 	if _, err := run(cfg.Path, "create", file); err == nil || !strings.Contains(err.Error(), "already exists") {
@@ -111,6 +114,9 @@ func TestSnapshotCreateVerifyRestore(t *testing.T) {
 	}
 	if !strings.Contains(out, "sources.semanticscholar is missing here") || strings.Contains(out, "sources.openalex") {
 		t.Fatalf("restore did not name exactly the unresolved credential:\n%s", out)
+	}
+	if !strings.Contains(out, "browser.libkey_mode now uses link") || !strings.Contains(out, "credentials set browser.libkey") || strings.Contains(out, secret) {
+		t.Fatalf("missing LibKey recovery instructions or secret disclosed: %s", out)
 	}
 	jsonOut, err := run(filepath.Join(home, "second.toml"), "--json", "restore", file, "--data-dir", filepath.Join(home, "second"))
 	if err != nil {
@@ -129,6 +135,9 @@ func TestSnapshotCreateVerifyRestore(t *testing.T) {
 	restored, err := config.Load(restoredConfig)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if restored.Browser.LibKeyMode != config.LibKeyModeLink || restored.Browser.LibKeyAPIKey != "" || restored.Browser.EZproxyPrefix != cfg.Browser.EZproxyPrefix {
+		t.Fatal("restored profile lost its proxy or retained LibKey API access")
 	}
 	restored.Sources = config.Default().Sources
 	second, err := bootstrap.New(ctx, restored)
