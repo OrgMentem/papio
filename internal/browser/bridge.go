@@ -2656,6 +2656,16 @@ func (b *Bridge) institutionalRoute(ctx context.Context, jobID string, p *protoc
 		"issued", ordinal, *permit.EffectOrdinal, routeURL
 	result.ClaimID, result.BindingID = claim.ID, p.BindingID
 	result.InstitutionalRequestID = p.InstitutionalRequestID
+	// The lookup can expire between candidate and authorization. Only
+	// peers advertising the route field can parse the revised sign-in state.
+	if holder := b.arbitration.holderSession(); holder != nil && slices.Contains(holder.Features, protocol.InstitutionalRouteAuthFeature) {
+		if acquireOutcome == job.EffectPermitDuplicate {
+			result.RequiresAuth = b.issuedRoute.RequiresAuth
+		} else {
+			required := handoffNeedsSignIn(*action)
+			result.RequiresAuth = &required
+		}
+	}
 	b.issuedRoute = result
 	return b.frameInstitutionalRoute(jobID, result)
 }

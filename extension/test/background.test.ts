@@ -5629,6 +5629,7 @@ function claimSurfaceOffer(
   ids: ClaimSurfaceIDs,
   providerHosts: string[],
   expiresAt = "2030-01-01T00:00:00Z",
+  requiresAuth = true,
 ): unknown {
   const offer = candidateOffer(ids.jobID, ids.candidateID, expiresAt) as {
     msg_id: string;
@@ -5636,6 +5637,7 @@ function claimSurfaceOffer(
   };
   offer.msg_id = `candidate_offer_${crypto.randomUUID().replace(/-/g, "")}`;
   offer.payload["provider_hosts"] = providerHosts;
+  offer.payload["requires_auth"] = requiresAuth;
   return offer;
 }
 
@@ -5647,10 +5649,11 @@ async function navigatedClaimSurface(
   ids: ClaimSurfaceIDs,
   routeURL: string,
   providerHosts: string[] = [PROVIDER_HOST],
+  auth?: { candidate: boolean; issued: boolean },
 ): Promise<number> {
   const { jobID, candidateID, claimID, bindingID } = ids;
   const framesBefore = h.port.posted.length;
-  await h.port.inbound(claimSurfaceOffer(ids, providerHosts));
+  await h.port.inbound(claimSurfaceOffer(ids, providerHosts, undefined, auth?.candidate));
   const claim = await h.port.waitForFrame("institutional_claim_request", framesBefore);
   const claimReply = institutionalClaimResponse(
     jobID, candidateID, claimID, bindingID,
@@ -5680,6 +5683,7 @@ async function navigatedClaimSurface(
       route_issuance_ordinal: 1,
       effect_ordinal: (route.payload["expected_effect_ordinal"] as number) + 1,
       institutional_request_id: route.payload["institutional_request_id"],
+      ...(auth ? { requires_auth: auth.issued } : {}),
       url: routeURL,
     },
   });
@@ -5769,6 +5773,31 @@ const CLAIM_SURFACE_FEATURES = [
   AUTH_CLAIM,
   "surface_close_v1",
 ];
+
+test("LibKey expiry: the issued resolver route owns sign-in across a candidate refresh", async () => {
+  const ids = {
+    jobID: "job_expired_libkey", candidateID: "cand_expired",
+    claimID: "claim_expired", bindingID: "bind_expired",
+  };
+  const resolver = "https://resolver.example.edu";
+  const hosts = ["libkey.io", "resolver.example.edu"];
+  const h = makeHarness();
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  expect(h.frames().find(frame => frame.type === "hello")?.payload["features"]).toContain("institutional_route_auth_v1");
+  await h.port.inbound(helloAck({
+    features: CLAIM_SURFACE_FEATURES, resolver_origins: [resolver], browser_holder_generation: 1,
+  }));
+  const tabID = await navigatedClaimSurface(h, ids, `${resolver}/openurl`, hosts, { candidate: false, issued: true });
+  await h.port.inbound(claimSurfaceOffer(ids, hosts, "2030-01-02T00:00:00Z", false));
+  expect(h.backend.store.activeJobs.find(job => job.job_id === ids.jobID)?.requires_auth).toBe(true);
+  const acked = new Set<string>();
+  await h.tabs.completeNavigation(tabID, "https://idp.example.edu/sso");
+  expect(await ackClaimObservations(h, acked)).toContain("wall_observed");
+  await h.tabs.completeNavigation(tabID, `${resolver}/article`);
+  expect(await ackClaimObservations(h, acked)).toContain("auth_returned");
+  expect(h.backend.store.authEvidenceByOrigin?.[resolver]).toBeDefined();
+});
 
 test("EZproxy: an issued route binds only the proxy origin and a rewritten landing ends the claim's sign-in", async () => {
   const ids = {

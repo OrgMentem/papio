@@ -28,7 +28,7 @@ for (const proxy of ["ezproxy.example.edu", "login.ezproxy.example.edu"]) {
     providerHosts: [proxy, "resolver.example.edu"], resolverOrigins: [resolver], denied,
     features: [...v2Features, INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE],
     job: { requires_auth: true, institution_origin: resolver, ezproxy_origin: ezproxyOrigin(start, [proxy]) },
-    sites: { [start]: html, [`https://${proxy}/login`]: loginHTML, [article]: articleHTML },
+    sites: { [start]: html, [`https://${proxy}/error`]: html, [`https://${proxy}/login`]: loginHTML, [article]: articleHTML },
   });
 
   test(`${proxy}: the proxy's login form is a sign-in wait that ends on the article`, async () => {
@@ -102,12 +102,16 @@ for (const proxy of ["ezproxy.example.edu", "login.ezproxy.example.edu"]) {
       const h = await open(html);
       await h.arrive(tabID, "https://idp.example.edu/sso");
       await until(() => h.job()?.status === "auth_pending" && !h.drives().has(jobID));
-      await h.arrive(tabID, start);
-      await h.fire(3_000);
-      expect(h.job()?.status).toBe("auth_pending");
-      expect(h.of("auth_returned")).toHaveLength(0);
-      expect(h.of("provider_outcome")).toHaveLength(0);
-      expect(h.drives().has(jobID)).toBe(false);
+      for (const url of [start, `https://${proxy}/error`]) {
+        await h.arrive(tabID, url);
+        // The login.* host already identifies a wall. Only ambiguous
+        // pages schedule a settle check.
+        if (!isNonLandingURL(url, `https://${proxy}`)) await h.fire(3_000);
+        expect(h.job()?.status).toBe("auth_pending");
+        expect(h.of("auth_returned")).toHaveLength(0);
+        expect(h.of("provider_outcome")).toHaveLength(0);
+        expect(h.drives().has(jobID)).toBe(false);
+      }
       expect(h.backend.store.authEvidenceByOrigin ?? {}).toEqual({});
 
       await h.arrive(tabID, article);

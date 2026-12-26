@@ -2218,6 +2218,7 @@ func TestInstitutionalMaterializationPayloadsRoundTripAndDisposition(t *testing.
 	for _, bad := range []map[string]any{
 		{"outcome": "issued", "claim_id": "claim_001", "binding_id": "bind_001"},
 		{"outcome": "feature_disabled", "url": "https://resolver.example/route"},
+		{"request_id": "req_inst_003", "outcome": "stale", "requires_auth": false},
 	} {
 		raw, _ := json.Marshal(map[string]any{"protocol": BrowserProtocolVersion, "type": MsgInstitutionalRouteResponse, "msg_id": "msg_inst_003", "seq": 3, "job_id": "job_inst_001", "payload": bad})
 		if _, err := DecodeBrowserMessage(raw); err == nil {

@@ -1156,6 +1156,7 @@ type TermsEffectResultPayload struct {
 }
 
 const InstitutionalMaterializationFeature = "institutional_materialization_v1"
+const InstitutionalRouteAuthFeature = "institutional_route_auth_v1"
 
 // Institutional materialization payloads intentionally carry only opaque
 // identifiers and bounded ordinals. Job-scoped requests use the envelope's
@@ -1239,6 +1240,7 @@ type InstitutionalRouteResponsePayload struct {
 	EffectOrdinal          int64  `json:"effect_ordinal,omitempty"`
 	InstitutionalRequestID string `json:"institutional_request_id,omitempty"`
 	URL                    string `json:"url,omitempty"`
+	RequiresAuth           *bool  `json:"requires_auth,omitempty"`
 	Detail                 string `json:"detail,omitempty"`
 }
 type InstitutionalNavigatedRequestPayload struct {
@@ -6439,7 +6441,7 @@ func (p *InstitutionalRouteResponsePayload) validate() error {
 		return nil
 	}
 	if p.ClaimID != "" || p.BindingID != "" || p.RouteIssuanceOrdinal != 0 ||
-		p.EffectOrdinal != 0 || p.InstitutionalRequestID != "" || p.URL != "" {
+		p.EffectOrdinal != 0 || p.InstitutionalRequestID != "" || p.URL != "" || p.RequiresAuth != nil {
 		return fmt.Errorf("institutional_route_response.%s forbids route fields", p.Outcome)
 	}
 	return nil

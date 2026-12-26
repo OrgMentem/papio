@@ -95,7 +95,10 @@ func TestLibKeyCacheExpiresBetweenCandidateAndRoute(t *testing.T) {
 	b, routes, row := parkLibKeyAttempt(t, app.InstitutionalOpenURLHandoffDetail)
 	routes.ok = true
 	s := &sharedSignInScene{b: b, jobs: b.jobs, offers: map[string]string{}}
-	s.collect(runSync(t, b, materializationHello(t)))
+	s.collect(runSync(t, b, inFrame(t, protocol.MsgHello, "", map[string]any{
+		"extension_version": "0.16.0",
+		"features":          []string{institutionalMaterializationFeature, effectPermitFeature, protocol.InstitutionalRouteAuthFeature},
+	})))
 	if queued, live, err := b.FocusHandoffs(t.Context(), []string{row.ID}); err != nil || !live || queued != 1 {
 		t.Fatalf("focus: queued=%d live=%v err=%v", queued, live, err)
 	}
@@ -128,7 +131,7 @@ func TestLibKeyCacheExpiresBetweenCandidateAndRoute(t *testing.T) {
 	}
 	route := s.route(t, paper)
 	action := openHandoffAction(t, b.jobs, row.ID)
-	if route.Outcome != "issued" || !strings.HasPrefix(route.URL, "https://openurl.example.edu/resolve?") || !action.RequiresAuth || action.Detail != app.InstitutionalOpenURLHandoffDetail {
+	if route.Outcome != "issued" || !strings.HasPrefix(route.URL, "https://openurl.example.edu/resolve?") || route.RequiresAuth == nil || !*route.RequiresAuth || !action.RequiresAuth || action.Detail != app.InstitutionalOpenURLHandoffDetail {
 		t.Fatalf("route=%+v action=%+v", route, action)
 	}
 	routes.ok = true
@@ -137,7 +140,7 @@ func TestLibKeyCacheExpiresBetweenCandidateAndRoute(t *testing.T) {
 		t.Fatalf("stale replay changed action: %+v -> %+v", action, got)
 	}
 	replay := s.route(t, paper)
-	if replay.Outcome != "issued" || replay.URL != route.URL || replay.EffectOrdinal != route.EffectOrdinal || replay.RouteIssuanceOrdinal != route.RouteIssuanceOrdinal {
+	if replay.Outcome != "issued" || replay.URL != route.URL || replay.RequiresAuth == nil || !*replay.RequiresAuth || replay.EffectOrdinal != route.EffectOrdinal || replay.RouteIssuanceOrdinal != route.RouteIssuanceOrdinal {
 		t.Fatalf("replay changed issued route: %+v -> %+v", route, replay)
 	}
 	if got := openHandoffAction(t, b.jobs, row.ID); got != action {

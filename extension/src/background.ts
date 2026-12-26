@@ -2252,12 +2252,12 @@ function hostMatches(host: string, providerHosts: string[]): boolean {
   return providerHosts.some((h) => host === h || host.endsWith("." + h));
 }
 
-// Includes a password post back to the bare path, without the DOI target.
+// Error, menu and MFA pages anywhere on the proxy itself are not publisher landings.
 function isProxyLogin(job: ActiveJob, location: URL | string): boolean {
   if (!job.ezproxy_origin) return false;
   try {
     const url = typeof location === "string" ? new URL(location) : location;
-    return url.origin === job.ezproxy_origin && url.pathname === "/login";
+    return url.origin === job.ezproxy_origin;
   } catch {
     return false;
   }
@@ -11523,8 +11523,13 @@ export class Bridge {
     const active = findByJob(this.store, jobID);
     if (active) {
       const origin = ezproxyOrigin(freshURL, active.provider_hosts);
-      if (origin !== active.ezproxy_origin)
-        await this.update(s => patchJob(s, jobID, { ezproxy_origin: origin }));
+      const requiresAuth = typeof routePayload["requires_auth"] === "boolean"
+        ? routePayload["requires_auth"] : active.requires_auth;
+      if (origin !== active.ezproxy_origin || requiresAuth !== active.requires_auth)
+        await this.update(s => patchJob(s, jobID, {
+          ezproxy_origin: origin,
+          ...(requiresAuth !== undefined ? { requires_auth: requiresAuth } : {}),
+        }));
     }
     await this.applyMaterialization(jobID, { type: "navigating" });
     const currentTabID = correlation.tab_id;
@@ -12156,6 +12161,9 @@ export class Bridge {
     if (boundSurfaceTabID < 0) delete candidateJob.ezproxy_origin;
     if (expected === undefined) delete candidateJob.expected;
     if (requiresAuth === undefined) delete candidateJob.requires_auth;
+    // A lease refresh must not overwrite the sign-in state of an issued route.
+    if (boundSurfaceTabID >= 0 && existing?.route_issuance_ordinal !== undefined && existingJob?.requires_auth !== undefined)
+      candidateJob.requires_auth = existingJob.requires_auth;
     await this.upsertJobWithoutOffer(candidateJob);
     if (loginEntityID !== undefined && loginEntityID.length > 0)
       this.loginEntityIDs.set(jobID, loginEntityID);
@@ -15177,6 +15185,7 @@ export class Bridge {
             NATIVE_VIEWER_DOWNLOAD_FEATURE,
             NATIVE_VIEWER_DOWNLOAD_V2_FEATURE,
             INSTITUTIONAL_MATERIALIZATION_FEATURE,
+            "institutional_route_auth_v1",
             SURFACE_PRESENCE_FEATURE,
             WORK_PULSE_FEATURE,
             "agent_fallback_v1",
@@ -19842,7 +19851,7 @@ export class Bridge {
     // provider page, such as a refusal or an organisation chooser, and
     // classification (the article agent) reads it.
     const loginPath = isSignInPathURL(url, job.ezproxy_origin);
-    const page = change.status === "complete" && !nonLanding && (loginPath || job.status === "auth_pending")
+    const page = change.status === "complete" && !nonLanding && (proxyLogin || loginPath || job.status === "auth_pending")
       ? await this.signInPage(tabID) : undefined;
     const credentialSignIn = this.pageShowsCredentialField(page, loginPath);
     if (proxyLogin && change.status === "complete" && !credentialSignIn &&

@@ -1674,6 +1674,7 @@ export interface InstitutionalRouteResponsePayload {
   effect_ordinal?: number;
   institutional_request_id?: string;
   url?: string;
+  requires_auth?: boolean;
 }
 export interface InstitutionalNavigatedRequestPayload {
   claim_id: string;
@@ -7253,6 +7254,7 @@ function validatePayload(
         effect_ordinal: "optional",
         institutional_request_id: "optional",
         url: "optional",
+        requires_auth: "optional",
       });
       const outcome = institutionalOutcome(p, type);
       institutionalOutcomeOneOf(outcome, type, [
@@ -7270,6 +7272,8 @@ function validatePayload(
         int(p, "route_issuance_ordinal", type, 1);
         int(p, "effect_ordinal", type, 1);
         institutionalID(p, "institutional_request_id", type);
+        if ("requires_auth" in p && typeof p["requires_auth"] !== "boolean")
+          fail(`${type}.requires_auth must be a boolean`);
         triageURL(str(p, "url", type, 4000), `${type}.url`, "https:");
         if ("detail" in p) fail(`${type}.issued must not carry detail`);
       } else {
@@ -7280,6 +7284,7 @@ function validatePayload(
           "effect_ordinal",
           "institutional_request_id",
           "url",
+          "requires_auth",
         ]) {
           if (key in p) fail(`${type}.${outcome} must not carry ${key}`);
         }

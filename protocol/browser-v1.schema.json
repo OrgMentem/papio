@@ -6822,6 +6822,7 @@
             "additionalProperties": false,
             "required": ["request_id", "outcome"],
             "properties": {
+              "requires_auth": { "type": "boolean" },
               "request_id": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{8,128}$"
@@ -6911,6 +6912,7 @@
                       { "required": ["route_issuance_ordinal"] },
                       { "required": ["effect_ordinal"] },
                       { "required": ["institutional_request_id"] },
+                      { "required": ["requires_auth"] },
                       { "required": ["url"] }
                     ]
                   }
