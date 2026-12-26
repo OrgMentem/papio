@@ -1304,13 +1304,19 @@ papio init [flags]
 | `--check-updates` | `bool` | `true` | check for papio and zotio updates once a day via GitHub releases (sends nothing else) |
 | `--email` | `string` |  | contact email for polite API pools |
 | `--extension-id` | `string` |  | Chrome extension ID allowed to reach the native host, or an unpacked extension folder path (papio computes its ID) |
+| `--ezproxy-prefix` | `string` |  | EZproxy login prefix or a library link that starts with it (blank disables) |
 | `--firefox-extension-id` | `string` |  | Firefox add-on ID allowed to reach the native host |
 | `--install-service` | `bool` | `false` | run the daemon as a background service that starts when you sign in (see papio daemon install) |
+| `--institution-name` | `string` |  | institution name for sign-in and LibKey library matching |
 | `--institution-url` | `string` |  | library discovery or resolver URL; papio derives the OpenURL base |
-| `--libkey-library-id` | `string` |  | numeric Third Iron library id, or a BrowZine/LibKey.io URL containing /libraries/<id>; enables LibKey link routing (blank disables) |
+| `--libkey-key-scope` | `string` | `shared` | where to save a new Third Iron key from the terminal or PAPIO_LIBKEY_API_KEY: shared or profile |
+| `--libkey-library-id` | `string` |  | numeric Third Iron library id or BrowZine/LibKey.io URL containing /libraries/<id> (blank disables) |
+| `--libkey-mode` | `string` |  | LibKey routing: off, link (keyless), or api (requires a Third Iron key) |
 | `--non-interactive` | `bool` | `false` | do not prompt; retain existing values unless a flag overrides them |
+| `--openathens-domain` | `string` |  | OpenAthens sign-in domain (takes precedence over EZproxy; blank disables) |
 | `--openurl-base` | `string` |  | institution OpenURL resolver base URL |
 | `--proquest-account-id` | `string` |  | ProQuest account id, or a ProQuest URL containing accountid= |
+| `--resolver` | `string` | `default` | create or update this institutional resolver profile |
 | `--shibboleth-entity-id` | `string` |  | Shibboleth IdP entityID for federated login-routing |
 | `--skip-browser` | `bool` | `false` | skip Chrome extension and native-host setup |
 | `--zotio-path` | `string` |  | zotio executable path |

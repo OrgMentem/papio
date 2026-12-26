@@ -28,6 +28,7 @@ import (
 	"papio/internal/delivery"
 	"papio/internal/doctor"
 	"papio/internal/institution"
+	"papio/internal/resolvers/libkey"
 )
 
 const zotioVersionTimeout = 5 * time.Second
@@ -39,6 +40,8 @@ type initDoctorRunner func(context.Context, *options) (doctor.Report, error)
 
 type initDependencies struct {
 	LoadConfig     func(string) (config.Config, bool, error)
+	Libraries      func(context.Context, config.Config, config.Source) ([]libkey.Library, error)
+	ReadLibKey     func(io.Reader, io.Writer, string) (string, error)
 	Bootstrap      initBootstrapper
 	CheckZotio     initZotioChecker
 	InstallNative  initNativeInstaller
@@ -48,6 +51,8 @@ type initDependencies struct {
 
 func defaultInitDependencies() initDependencies {
 	return initDependencies{
+		Libraries:  libkey.Libraries,
+		ReadLibKey: readInitLibKey,
 		Bootstrap: func(ctx context.Context, cfg config.Config) (io.Closer, error) {
 			return bootstrap.New(ctx, cfg)
 		},
@@ -85,6 +90,7 @@ func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.
 	var email, zotioPath, attachmentMode string
 	var institutionURL, openurlBase, shibbolethEntityID, proquestAccountID, libkeyLibraryID string
 	var extensionID, firefoxExtensionID string
+	var resolver, institutionName, openAthensDomain, ezproxyPrefix, libkeyMode, keyScope string
 
 	command := &cobra.Command{
 		Use:         "init",
@@ -106,6 +112,12 @@ func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.
 				shibbolethEntityID: shibbolethEntityID,
 				proquestAccountID:  proquestAccountID,
 				libkeyLibraryID:    libkeyLibraryID,
+				resolver:           resolver,
+				institutionName:    institutionName,
+				openAthensDomain:   openAthensDomain,
+				ezproxyPrefix:      ezproxyPrefix,
+				libkeyMode:         libkeyMode,
+				keyScope:           keyScope,
 				extensionID:        extensionID,
 				firefoxExtensionID: firefoxExtensionID,
 				checkUpdates:       checkUpdates,
@@ -132,7 +144,13 @@ func newInitCommandWithDependencies(opt *options, deps initDependencies) *cobra.
 	command.Flags().StringVar(&openurlBase, "openurl-base", "", "institution OpenURL resolver base URL")
 	command.Flags().StringVar(&shibbolethEntityID, "shibboleth-entity-id", "", "Shibboleth IdP entityID for federated login-routing")
 	command.Flags().StringVar(&proquestAccountID, "proquest-account-id", "", "ProQuest account id, or a ProQuest URL containing accountid=")
-	command.Flags().StringVar(&libkeyLibraryID, "libkey-library-id", "", "numeric Third Iron library id, or a BrowZine/LibKey.io URL containing /libraries/<id>; enables LibKey link routing (blank disables)")
+	command.Flags().StringVar(&resolver, "resolver", "default", "create or update this institutional resolver profile")
+	command.Flags().StringVar(&institutionName, "institution-name", "", "institution name for sign-in and LibKey library matching")
+	command.Flags().StringVar(&openAthensDomain, "openathens-domain", "", "OpenAthens sign-in domain (takes precedence over EZproxy; blank disables)")
+	command.Flags().StringVar(&ezproxyPrefix, "ezproxy-prefix", "", "EZproxy login prefix or a library link that starts with it (blank disables)")
+	command.Flags().StringVar(&libkeyLibraryID, "libkey-library-id", "", "numeric Third Iron library id or BrowZine/LibKey.io URL containing /libraries/<id> (blank disables)")
+	command.Flags().StringVar(&libkeyMode, "libkey-mode", "", "LibKey routing: off, link (keyless), or api (requires a Third Iron key)")
+	command.Flags().StringVar(&keyScope, "libkey-key-scope", "shared", "where to save a new Third Iron key from the terminal or PAPIO_LIBKEY_API_KEY: shared or profile")
 	command.Flags().StringVar(&extensionID, "extension-id", "", "Chrome extension ID allowed to reach the native host, or an unpacked extension folder path (papio computes its ID)")
 	command.Flags().StringVar(&firefoxExtensionID, "firefox-extension-id", "", "Firefox add-on ID allowed to reach the native host")
 	command.Flags().BoolVar(&skipBrowser, "skip-browser", false, "skip Chrome extension and native-host setup")
@@ -152,6 +170,13 @@ type initOptions struct {
 	shibbolethEntityID string
 	proquestAccountID  string
 	libkeyLibraryID    string
+	resolver           string
+	institutionName    string
+	openAthensDomain   string
+	ezproxyPrefix      string
+	libkeyMode         string
+	keyScope           string
+	libkeyNote         string
 	extensionID        string
 	firefoxExtensionID string
 	checkUpdates       bool
@@ -175,6 +200,19 @@ func runInit(cmd *cobra.Command, opt *options, deps initDependencies, input init
 	if input.attachmentSet && input.attachmentMode != "stored" && input.attachmentMode != "linked-file" {
 		return usagef("--attachment-mode must be stored or linked-file")
 	}
+	if input.resolver == "" {
+		return usagef("--resolver requires a profile name")
+	}
+	if input.keyScope != "shared" && input.keyScope != "profile" {
+		return usagef("--libkey-key-scope must be shared or profile")
+	}
+	if cmd.Flags().Changed("libkey-mode") {
+		switch input.libkeyMode {
+		case config.LibKeyModeOff, config.LibKeyModeLink, config.LibKeyModeAPI:
+		default:
+			return usagef("--libkey-mode must be off, link or api")
+		}
+	}
 	if input.institutionURLSet && input.openurlBaseSet {
 		return usagef("--institution-url and --openurl-base cannot be used together")
 	}
@@ -194,7 +232,8 @@ func runInit(cmd *cobra.Command, opt *options, deps initDependencies, input init
 	if err != nil {
 		return initRequiredFailure(opt.out, "Configuration", err)
 	}
-	if err := applyInitConfig(cmd, opt.out, &cfg, exists, &input); err != nil {
+	key := takeLibKeyEnvironmentKey()
+	if err := applyInitConfig(cmd, opt.out, &cfg, exists, &input, deps, key); err != nil {
 		return initRequiredFailure(opt.out, "Configuration", err)
 	}
 	writeDeliveryGateVerdicts(opt.out, cfg)
@@ -210,6 +249,9 @@ func runInit(cmd *cobra.Command, opt *options, deps initDependencies, input init
 		fmt.Fprintln(opt.out)
 	}
 	initLine(opt.out, true, "Configuration", "wrote "+cfg.Path+backupNotice(path, backup, "; "))
+	if input.libkeyNote != "" {
+		initLine(opt.out, true, "LibKey", input.libkeyNote)
+	}
 
 	system, err := deps.Bootstrap(cmd.Context(), cfg)
 	if err != nil {
@@ -545,7 +587,7 @@ func deliveryBlockerText(b delivery.Blocker) string {
 	}
 }
 
-func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exists bool, input *initOptions) error {
+func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exists bool, input *initOptions, deps initDependencies, key string) error {
 	reader := bufio.NewReader(cmd.InOrStdin())
 	sections := newInitSections(out, input.skipBrowser)
 	if !input.nonInteractive {
@@ -674,6 +716,10 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 
 	// Institution: derive a library's OpenURL resolver and optional ProQuest
 	// account id from either an explicit discovery URL or guided input.
+	inst, _ := cfg.InstitutionFor(input.resolver)
+	if input.openurlBaseSet {
+		inst.OpenURLBase = strings.TrimSpace(input.openurlBase)
+	}
 	if input.institutionURLSet {
 		discovery, err := institution.Discover(input.institutionURL)
 		if err != nil {
@@ -682,9 +728,9 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 		if discovery.OpenURLBase == "" {
 			return fmt.Errorf("%s", discovery.Note)
 		}
-		cfg.Browser.OpenURLBase = discovery.OpenURLBase
-		if !input.proquestSet && cfg.Browser.ProquestAccountID == "" && discovery.ProquestAccountID != "" {
-			cfg.Browser.ProquestAccountID = discovery.ProquestAccountID
+		inst.OpenURLBase = discovery.OpenURLBase
+		if !input.proquestSet && inst.ProquestAccountID == "" {
+			inst.ProquestAccountID = discovery.ProquestAccountID
 		}
 		initLine(out, true, "Institution", discovery.Note)
 	}
@@ -692,7 +738,7 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 	if !input.nonInteractive && !input.skipBrowser {
 		sections.header("Institution", "Paste your library's discovery/search URL — papio derives the resolver. Blank to skip.")
 		if !input.openurlBaseSet && !input.institutionURLSet {
-			defaultValue, defaultSource := cfg.Browser.OpenURLBase, ""
+			defaultValue, defaultSource := inst.OpenURLBase, ""
 			if defaultValue != "" {
 				defaultSource = "keep current"
 			} else if resolver, ok := institution.ZoteroResolver(); ok {
@@ -708,9 +754,9 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 					if discovery.OpenURLBase != value {
 						initLine(out, true, "Institution", discovery.Note)
 					}
-					cfg.Browser.OpenURLBase = discovery.OpenURLBase
-					if !input.proquestSet && cfg.Browser.ProquestAccountID == "" && discovery.ProquestAccountID != "" {
-						cfg.Browser.ProquestAccountID = discovery.ProquestAccountID
+					inst.OpenURLBase = discovery.OpenURLBase
+					if !input.proquestSet && inst.ProquestAccountID == "" {
+						inst.ProquestAccountID = discovery.ProquestAccountID
 					}
 				} else {
 					guidance := discovery.Note
@@ -722,25 +768,25 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 						return err
 					}
 					if retry == "" {
-						cfg.Browser.OpenURLBase = ""
+						inst.OpenURLBase = ""
 					} else if !isHTTPSURL(retry) {
 						return fmt.Errorf("%s", guidance)
 					} else {
-						cfg.Browser.OpenURLBase = retry
+						inst.OpenURLBase = retry
 					}
 				}
 			}
 		}
-		if cfg.Browser.OpenURLBase != "" {
+		if inst.OpenURLBase != "" {
 			if !input.entityIDSet {
-				value, err := initPrompt(reader, out, "Shibboleth IdP entityID (blank to skip)", cfg.Browser.ShibbolethEntityID)
+				value, err := initPrompt(reader, out, "Shibboleth IdP entityID (blank to skip)", inst.ShibbolethEntityID)
 				if err != nil {
 					return err
 				}
-				cfg.Browser.ShibbolethEntityID = value
+				inst.ShibbolethEntityID = value
 			}
 			if !input.proquestSet {
-				raw, err := initPrompt(reader, out, "ProQuest account id or URL with accountid= (blank to skip)", cfg.Browser.ProquestAccountID)
+				raw, err := initPrompt(reader, out, "ProQuest account id or URL with accountid= (blank to skip)", inst.ProquestAccountID)
 				if err != nil {
 					return err
 				}
@@ -748,40 +794,22 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 				if err != nil {
 					return err
 				}
-				cfg.Browser.ProquestAccountID = id
-			}
-			if !input.libkeySet {
-				raw, err := initPrompt(reader, out, "LibKey library id or BrowZine/LibKey.io URL (blank to skip)", libKeyPromptDefault(cfg.Browser.LibKeyLibraryID))
-				if err != nil {
-					return err
-				}
-				id, err := libKeyLibraryIDFromInput(raw)
-				if err != nil {
-					return err
-				}
-				applyLibKey(&cfg.Browser, id)
+				inst.ProquestAccountID = id
 			}
 		}
 	}
-	if input.openurlBaseSet {
-		cfg.Browser.OpenURLBase = strings.TrimSpace(input.openurlBase)
-	}
 	if input.entityIDSet {
-		cfg.Browser.ShibbolethEntityID = strings.TrimSpace(input.shibbolethEntityID)
+		inst.ShibbolethEntityID = strings.TrimSpace(input.shibbolethEntityID)
 	}
 	if input.proquestSet {
 		id, err := proquestAccountIDFromInput(input.proquestAccountID)
 		if err != nil {
 			return err
 		}
-		cfg.Browser.ProquestAccountID = id
+		inst.ProquestAccountID = id
 	}
-	if input.libkeySet {
-		id, err := libKeyLibraryIDFromInput(input.libkeyLibraryID)
-		if err != nil {
-			return err
-		}
-		applyLibKey(&cfg.Browser, id)
+	if err := input.configureAccess(cmd, reader, out, deps, cfg, &inst, key); err != nil {
+		return err
 	}
 	if input.extensionIDSet {
 		id, computedFrom, err := resolveChromeExtensionID(input.extensionID)
@@ -1084,31 +1112,18 @@ func libKeyLibraryIDFromInput(input string) (int64, error) {
 	if proquestAccountDigitsRE.MatchString(s) {
 		id, err := strconv.ParseInt(s, 10, 64)
 		if err != nil || id <= 0 {
-			return 0, fmt.Errorf("LibKey library id %q is out of range", s)
+			return 0, fmt.Errorf("LibKey library id is out of range")
 		}
 		return id, nil
 	}
 	if m := libKeyLibrariesPathRE.FindStringSubmatch(s); m != nil {
 		id, err := strconv.ParseInt(m[1], 10, 64)
 		if err != nil || id <= 0 {
-			return 0, fmt.Errorf("LibKey library id in %q is out of range", s)
+			return 0, fmt.Errorf("LibKey library id in the URL is out of range")
 		}
 		return id, nil
 	}
-	return 0, fmt.Errorf("no LibKey library id found in %q: paste a BrowZine/LibKey.io URL containing /libraries/<id> or the numeric id", s)
-}
-
-// applyLibKey records a library id as keyless link-mode routing, or clears
-// LibKey routing entirely for id 0 — never a half-set pair, which strict
-// config validation would reject on the next load.
-func applyLibKey(b *config.Browser, id int64) {
-	if id > 0 {
-		b.LibKeyMode = "link"
-		b.LibKeyLibraryID = id
-		return
-	}
-	b.LibKeyMode = ""
-	b.LibKeyLibraryID = 0
+	return 0, fmt.Errorf("no LibKey library id found: paste a BrowZine/LibKey.io URL containing /libraries/<id> or the numeric id")
 }
 
 // libKeyPromptDefault renders the current library id as the prompt default.

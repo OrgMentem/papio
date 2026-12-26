@@ -76,6 +76,7 @@ func initTestDependencies(t *testing.T, home string) initDependencies {
 // initMigratingTestDependencies bootstraps a fresh data dir, so real migrations run.
 func initMigratingTestDependencies(t *testing.T, home string) initDependencies {
 	t.Helper()
+	t.Setenv(libKeyEnvironmentKey, "")
 	return initDependencies{
 		LoadConfig: isolatedInitConfigLoader(t, home),
 		Bootstrap: func(ctx context.Context, cfg config.Config) (io.Closer, error) {
@@ -548,7 +549,8 @@ func TestInitInteractiveInstitutionURLDerivesPrimoVEBase(t *testing.T) {
 		"",
 		"",
 		discoveryURL,
-		"",
+		"", "", // Shibboleth, ProQuest
+		"", "", "", // Institution name, OpenAthens, EZproxy
 		"", // LibKey library id: skip
 		"",
 		"",
@@ -588,9 +590,9 @@ func TestInitInteractiveInstitutionPromptUsesExistingBaseDefault(t *testing.T) {
 		"",
 		"",
 		"",
+		"", "", // Shibboleth, ProQuest
+		"", "", "", // Institution name, OpenAthens, EZproxy
 		"", // LibKey library id: skip
-		"",
-		"",
 		"",
 	}, "\n") + "\n"
 	out, err := runInitStdin(t, path, deps, answers)
@@ -788,6 +790,35 @@ func TestInitConfiguresAndClearsLibKeyLinkRouting(t *testing.T) {
 	}
 	if cfg.Browser.LibKeyMode != "" || cfg.Browser.LibKeyLibraryID != 0 {
 		t.Fatalf("cleared libkey config = %q/%d, want empty/0", cfg.Browser.LibKeyMode, cfg.Browser.LibKeyLibraryID)
+	}
+}
+
+func TestInitConfiguresAndClearsEZproxyPrefix(t *testing.T) {
+	home := initHome(t)
+	path := filepath.Join(home, ".config", "papio", "config.toml")
+	deps := initTestDependencies(t, home)
+	for _, step := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--email", "reader@example.test", "--openurl-base", "https://resolver.example.edu/openurl",
+			"--ezproxy-prefix", "https://ezproxy.example.edu/login?url=https://www.example.com/"}, "https://ezproxy.example.edu/login?url="},
+		{nil, "https://ezproxy.example.edu/login?url="},
+		{[]string{"--ezproxy-prefix", ""}, ""},
+	} {
+		if out, err := runInitForTest(t, path, deps, append([]string{"--non-interactive", "--skip-browser"}, step.args...)...); err != nil {
+			t.Fatalf("init %v: %v\n%s", step.args, err, out)
+		}
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Browser.EZproxyPrefix != step.want {
+			t.Fatalf("init %v: ezproxy_prefix = %q, want %q", step.args, cfg.Browser.EZproxyPrefix, step.want)
+		}
+	}
+	if _, err := runInitForTest(t, path, deps, "--non-interactive", "--skip-browser", "--ezproxy-prefix", "https://library.example.edu/"); err == nil {
+		t.Fatal("init accepted a URL that is no EZproxy prefix")
 	}
 }
 

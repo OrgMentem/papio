@@ -207,15 +207,39 @@ These flags set the corresponding setup values:
 | `--attachment-mode` | `stored` or `linked-file`. |
 | `--institution-url` | Library discovery or search URL (Primo, SFX, WorldCat, EBSCO) or an OpenURL base directly; papio derives the resolver base and, when present, the ProQuest account ID. |
 | `--openurl-base` | Institution OpenURL resolver base URL. |
+| `--resolver` | Create or update one named institution profile. Omit this flag to edit the default profile. |
+| `--institution-name` | Name for institutional sign-in and LibKey library matching. |
+| `--openathens-domain` | OpenAthens sign-in domain. OpenAthens takes precedence over EZproxy. Pass `--openathens-domain=""` to clear it. |
+| `--ezproxy-prefix` | EZproxy login prefix or a full library link, such as `https://proxy.example.edu/login?url=https://doi.org/`. *papio* discards the destination. Pass an empty value to disable EZproxy. |
 | `--shibboleth-entity-id` | Shibboleth IdP entityID for federated login-routing. |
 | `--proquest-account-id` | A ProQuest account ID or URL containing `accountid=`. |
-| `--libkey-library-id` | Numeric Third Iron library ID, or a BrowZine/LibKey.io URL containing `/libraries/<id>`; enables [LibKey link routing](../reference/config-reference.md#browser), blank disables it. |
+| `--libkey-library-id` | Numeric Third Iron library ID or a BrowZine/LibKey.io URL containing `/libraries/<id>`. An empty value disables LibKey and removes this profile's key or reference. |
+| `--libkey-mode` | Use `link` for [keyless links](../reference/config-reference.md#browser), `api` for article lookup, or `off` to clear the ID and profile key. |
+| `--libkey-key-scope` | Save a new key for one library (`profile`) or a partner key for multiple libraries (`shared`, the default). A profile key takes precedence. |
 | `--extension-id` | Chrome extension ID permitted to reach the connector. |
 | `--firefox-extension-id` | Firefox add-on ID permitted to reach the connector. |
 | `--check-updates` | Allow a once-daily GitHub releases check for new *papio* and zotio versions (default `true`). |
 | `--install-service` | Run the daemon as a background service that starts when you sign in, like `papio daemon install` (default `false`). |
 | `--non-interactive` | Do not prompt; retain existing values unless a flag overrides them. |
 | `--skip-browser` | Skip Chrome extension and connector setup. |
+
+To add another library, run `papio init --resolver second` and enter its resolver URL.
+Use the same profile name when you request a paper. For example, to set up
+keyless links after the first run:
+
+```sh
+papio init --non-interactive --resolver second --openurl-base https://resolver.example.edu/openurl --libkey-library-id 1234 --libkey-mode link
+```
+
+For article lookup, enter the Third Iron key at the hidden terminal prompt.
+For scripts, supply `PAPIO_LIBKEY_API_KEY` through the environment. Never put a key on the command line.
+*papio* writes the key to `config.toml` (mode `0600`). Use `papio config credentials migrate` to move it into the OS credential store.
+
+With a shared key and no ID, guided setup looks for your institution by name or resolver domain.
+It selects a single match and asks you to choose among multiple matches.
+For scripts, use `--libkey-mode api` to request discovery. Supply `--libkey-library-id` if the search cannot identify one library.
+A new ID selects `api` when a key exists and `link` otherwise. An explicit mode overrides this choice.
+If a daemon already runs, use `papio daemon stop` so the next start reads the new settings.
 
 ## 3. Check readiness
 
