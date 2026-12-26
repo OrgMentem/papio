@@ -68,6 +68,12 @@ func newExportCommand(opt *options) *cobra.Command {
 			if opt.jsonOutput && output == "" {
 				return usagef("--json requires -o/--output: stdout carries the operation result, not citation bytes")
 			}
+			// A PDF is a paper, never a citation file. --force would replace it
+			// with text, and every PDF that --with-files links or writes is
+			// named *.pdf, under any spelling of its directory.
+			if strings.EqualFold(filepath.Ext(output), ".pdf") {
+				return usagef("-o %q names a PDF and an export writes citation text; choose another name, such as a .ris or .bib file", output)
+			}
 			return withFiles.preflight(resolved, output, force)
 		},
 	}

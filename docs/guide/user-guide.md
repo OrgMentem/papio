@@ -311,8 +311,9 @@ attachment field, so the command refuses that format.
 Copies follow the managed folder rules: the filename derives from the job, the
 directory and the PDF's hash, a second export reuses the same copy, and a
 different file with that name is never overwritten, even with `--force`
-(`--force` replaces only the `-o` file). *papio* links only the PDF of a
-`ready` or `imported` job that passed the identity check.
+(`--force` replaces only the `-o` file, and `-o` cannot name a `.pdf` file).
+*papio* links only the PDF of a `ready` or `imported` job that passed the
+identity check.
 
 A record without a PDF stays in the export without a link. The command counts
 those records on stderr. With `--json`, the receipt has a `files` object with

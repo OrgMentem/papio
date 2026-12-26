@@ -278,10 +278,17 @@ func TestExportWithFilesRefusesUnusableCombinationsBeforeAnyWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	pdfs := filepath.Join(dir, "pdfs")
+	paper := filepath.Join(dir, "paper.PDF")
+	if err := os.WriteFile(paper, []byte("%PDF-1.4 paper"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for name, tc := range map[string]struct {
 		args []string
 		want string
 	}{
+		"output is a PDF":           {[]string{"ledger", "--format", "ris", "-o", paper, "--force"}, "names a PDF"},
+		"output is a linked PDF":    {[]string{"ledger", "--with-files", "--format", "ris", "-o", paper, "--force"}, "names a PDF"},
+		"output is where copies go": {[]string{"ledger", "--with-files=" + pdfs, "--format", "ris", "-o", filepath.Join(pdfs, "copy.pdf"), "--force"}, "names a PDF"},
 		"csl-json":         {[]string{"ledger", "--with-files"}, "no attachment field"},
 		"stdout":           {[]string{"ledger", "--with-files=" + pdfs, "--format", "ris"}, "requires -o"},
 		"existing output":  {[]string{"ledger", "--with-files=" + pdfs, "-o", existing}, "--force"},
@@ -306,8 +313,8 @@ func TestExportWithFilesRefusesUnusableCombinationsBeforeAnyWork(t *testing.T) {
 	if _, err := os.Stat(pdfs); !os.IsNotExist(err) {
 		t.Fatalf("directory stat = %v, want nothing created", err)
 	}
-	if mustRead(t, existing) != "curated" {
-		t.Fatal("existing export was changed")
+	if mustRead(t, existing) != "curated" || mustRead(t, paper) != "%PDF-1.4 paper" {
+		t.Fatal("an existing file was changed")
 	}
 }
 
