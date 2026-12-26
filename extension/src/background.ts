@@ -16595,10 +16595,20 @@ export class Bridge {
     return true;
   }
 
+  // An untested library route does not pre-emptively require a sign-in. That
+  // does not make its download open access. Both offer variants retain the
+  // route host even when the worker loses the one-use URL.
+  private libraryRoute(job: ActiveJob): boolean {
+    const host = job.provider_hosts[0];
+    if (!host) return false;
+    if (/(?:^|\.)(?:libkey\.io|browzine\.com)\.?$/i.test(host)) return true;
+    return this.knownResolverOrigins().some(origin => new URL(origin).hostname === host);
+  }
+
   /** OA completions retain the ordinary queue flow without becoming evidence
    * that it is safe to reload or open an institutional sign-in. */
   private async recordOpenAccessLanding(job: ActiveJob): Promise<void> {
-    if (job.requires_auth === true) return;
+    if (job.requires_auth === true || this.libraryRoute(job)) return;
     const firstOpenAccessLanding = !this.openAccessLandingObserved;
     this.openAccessLandingObserved = true;
     await this.releaseQueuedHandoffs();
@@ -16627,7 +16637,7 @@ export class Bridge {
   ): DeliveryRoute {
     if (track.delivery === true) return "direct";
     if (track.route !== undefined) return track.route;
-    if (this.resolverRoutes.has(job.job_id)) return "resolver";
+    if (this.resolverRoutes.has(job.job_id) || (job.requires_auth === false && this.libraryRoute(job))) return "resolver";
     return job.requires_auth === false ? "oa" : "direct";
   }
 
@@ -16637,7 +16647,9 @@ export class Bridge {
   private currentSessionEvidence(job: ActiveJob): DeliverySessionEvidence {
     const perJob = this.deliverySessionEvidence.get(job.job_id);
     if (perJob !== undefined) return perJob;
-    const origin = this.resolverOriginHint(this.offerURLs.get(job.job_id));
+    const origin = job.ezproxy_origin || this.libraryRoute(job)
+      ? this.jobInstitutionOrigin(job)
+      : this.resolverOriginHint(this.offerURLs.get(job.job_id));
     if (origin === undefined) return "none";
     // Tiered off the one persisted source: inside the TTL the session is
     // freshly evidenced, an expired-but-present entry is merely warm, and a

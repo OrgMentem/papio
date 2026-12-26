@@ -1110,17 +1110,20 @@ func newActionsCommand(opt *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			targets, droppedForMissingJob, droppedForNoURL := actionHandoffTargets(actions, rows, cfg.InstitutionFor, limit)
-			rediscover, err := manualDownloadsToRediscover(cmd.Context(), opt, targets)
+			// actions.list already started the daemon. Keep every route and
+			// focus on that socket without rereading the file for each row.
+			socket := filepath.Join(cfg.DataDir, "papio.sock")
+			resolve := actionRouteResolver(cmd.Context(), opt, socket, cfg.InstitutionFor, !dryRun)
+			targets, droppedForMissingJob, droppedForNoURL, err := actionHandoffTargets(actions, rows, resolve, limit)
 			if err != nil {
 				return err
 			}
 			urls := make([]string, 0, len(targets))
 			untrackedURLs := make([]string, 0, len(targets))
 			jobIDs := make([]string, 0, len(targets))
-			rediscoverIDs := make([]string, 0, len(rediscover))
+			var rediscoverIDs []string
 			for _, target := range targets {
-				if rediscover[target.JobID] {
+				if target.Rediscover {
 					// Its library link cannot serve it: the daemon sends
 					// the job back to resolving instead, so no URL opens.
 					rediscoverIDs = append(rediscoverIDs, target.JobID)
@@ -1160,7 +1163,7 @@ func newActionsCommand(opt *options) *cobra.Command {
 			}
 			if !dryRun && len(rediscoverIDs) > 0 {
 				var result api.ActionsOpenResult
-				if err := opt.call(cmd.Context(), "actions.open", map[string]any{"job_ids": rediscoverIDs}, &result); err != nil {
+				if err := opt.socketCall(cmd.Context(), socket, "actions.open", map[string]any{"job_ids": rediscoverIDs}, &result); err != nil {
 					return err
 				}
 				if err := printRediscovery(planOut, rediscoverIDs, false); err != nil {
@@ -1172,7 +1175,7 @@ func newActionsCommand(opt *options) *cobra.Command {
 			// and must not precede the --json page on stdout.
 			if err := focusOrOpenActionURLs(cmd.Context(), urls, untrackedURLs, jobIDs, dryRun, planOut, func(ctx context.Context, ids []string) (api.ActionsOpenResult, error) {
 				var result api.ActionsOpenResult
-				if err := opt.call(ctx, "actions.open", map[string]any{"job_ids": ids}, &result); err != nil {
+				if err := opt.socketCall(ctx, socket, "actions.open", map[string]any{"job_ids": ids}, &result); err != nil {
 					return api.ActionsOpenResult{}, err
 				}
 				return result, nil
@@ -1297,9 +1300,8 @@ func actionJobs(ctx context.Context, opt *options, actions []job.HumanAction, se
 
 type actionHandoffTarget struct {
 	JobID   string
-	Kind    string
-	URL     string
 	Tracked bool
+	api.ActionRouteResult
 }
 
 // browserFocusableActionKind reports whether the daemon can surface this action
@@ -1323,7 +1325,7 @@ func browserFocusableActionKind(kind string) bool {
 // papio refused because the job's DOI names a dot segment is different: the
 // route exists but would open another work, so it is counted as skipped and
 // reported rather than silently dropped from the queue.
-func actionHandoffTargets(actions []job.HumanAction, rows []job.Row, instFor func(string) (config.Institution, bool), limit int) (targets []actionHandoffTarget, droppedForMissingJob, droppedForNoURL int) {
+func actionHandoffTargets(actions []job.HumanAction, rows []job.Row, resolve resolveActionRoute, limit int) (targets []actionHandoffTarget, droppedForMissingJob, droppedForNoURL int, err error) {
 	jobs := make(map[string]job.Row, len(rows))
 	for _, row := range rows {
 		jobs[row.ID] = row
@@ -1342,50 +1344,64 @@ func actionHandoffTargets(actions []job.HumanAction, rows []job.Row, instFor fun
 		if !openable {
 			continue
 		}
-		target, ok := actionURL(action, row, instFor)
-		if !ok {
+		target, err := resolve(action, row)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if target.URL == "" && !target.Rediscover {
 			if work.HasDotSegment(row.Work.DOI) {
 				droppedForNoURL++
 			}
 			continue
 		}
-		targets = append(targets, actionHandoffTarget{JobID: action.JobID, Kind: action.Kind, URL: target, Tracked: browserFocusableActionKind(action.Kind)})
+		targets = append(targets, actionHandoffTarget{JobID: action.JobID, ActionRouteResult: target, Tracked: browserFocusableActionKind(action.Kind)})
 		if limit > 0 && len(targets) >= limit {
 			break
 		}
 	}
-	return targets, droppedForMissingJob, droppedForNoURL
+	return targets, droppedForMissingJob, droppedForNoURL, nil
 }
 
-// manualDownloadsToRediscover asks the daemon which manual-download targets
-// actions.open would send back to resolving instead of focusing: those whose
-// library link cannot serve them, because an open-access route left the
-// download or the library already reported no entitlement. Their URL is that
-// library link, so it is never printed or handed to the OS launcher. A daemon
-// that predates actions.open_plan also predates that routing and still
-// focuses them, so the answer there is none.
-func manualDownloadsToRediscover(ctx context.Context, opt *options, targets []actionHandoffTarget) (map[string]bool, error) {
-	ids := make([]string, 0, len(targets))
-	for _, target := range targets {
-		if target.Kind == "manual_download" {
-			ids = append(ids, target.JobID)
+type resolveActionRoute func(job.HumanAction, job.Row) (api.ActionRouteResult, error)
+
+// Resolve only as far as --limit, so a real open never refreshes other jobs.
+// The daemon owns both the running profile and the in-memory LibKey answer.
+// Only old daemons need the local profile and a separate rediscovery plan.
+func actionRouteResolver(ctx context.Context, opt *options, socket string, instFor func(string) (config.Institution, bool), refresh bool) resolveActionRoute {
+	legacy := false
+	return func(action job.HumanAction, row job.Row) (api.ActionRouteResult, error) {
+		if action.Kind == "openurl_available" {
+			target, _ := actionURL(action, row, nil)
+			return api.ActionRouteResult{URL: target}, nil
 		}
-	}
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	var plan api.ActionsOpenPlanResult
-	if err := opt.call(ctx, "actions.open_plan", map[string]any{"job_ids": ids}, &plan); err != nil {
-		if isUnknownMethod(err) {
-			return nil, nil
+		if action.Kind == "openurl_handoff" {
+			if direct, ok := app.OABrowserHandoffURL(action.Detail); ok {
+				return api.ActionRouteResult{URL: direct}, nil
+			}
 		}
-		return nil, err
+		if !legacy {
+			var route api.ActionRouteResult
+			err := opt.socketCall(ctx, socket, "actions.route_v1", map[string]any{
+				"job_id": row.ID, "action_id": action.ID, "revision": action.Revision, "refresh": refresh,
+			}, &route)
+			if !isUnknownMethod(err) {
+				return route, err
+			}
+			legacy = true
+		}
+		if action.Kind == "manual_download" {
+			var plan api.ActionsOpenPlanResult
+			err := opt.socketCall(ctx, socket, "actions.open_plan", map[string]any{"job_ids": []string{row.ID}}, &plan)
+			if err != nil && !isUnknownMethod(err) {
+				return api.ActionRouteResult{}, err
+			}
+			if len(plan.Rediscover) != 0 {
+				return api.ActionRouteResult{Rediscover: true}, nil
+			}
+		}
+		target, _ := actionURL(action, row, instFor)
+		return api.ActionRouteResult{URL: target}, nil
 	}
-	rediscover := make(map[string]bool, len(plan.Rediscover))
-	for _, id := range plan.Rediscover {
-		rediscover[id] = true
-	}
-	return rediscover, nil
 }
 
 // printRediscovery names each job an open sends (or, with --dry-run, would

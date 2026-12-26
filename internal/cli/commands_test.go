@@ -113,6 +113,13 @@ func TestAccessHintClassifiesOpenAndInstitutionalAccess(t *testing.T) {
 	}
 }
 
+func localActionRoute(instFor func(string) (config.Institution, bool)) resolveActionRoute {
+	return func(action job.HumanAction, row job.Row) (api.ActionRouteResult, error) {
+		target, _ := actionURL(action, row, instFor)
+		return api.ActionRouteResult{URL: target}, nil
+	}
+}
+
 func TestActionURLsSelectAwaitingActionsMostRecentAndDryRun(t *testing.T) {
 	base := "https://openurl.example.test/resolve"
 	instituteBase := "https://institute.example.test/resolve"
@@ -154,7 +161,10 @@ func TestActionURLsSelectAwaitingActionsMostRecentAndDryRun(t *testing.T) {
 		app.OpenURL(instituteBase, rows[4].Work), oaURL, app.OpenURL(base, rows[1].Work),
 		app.OpenURL(base, rows[3].Work),
 	}
-	targets, dropped, droppedNoURL := actionHandoffTargets(actions, rows, instFor, 0)
+	targets, dropped, droppedNoURL, err := actionHandoffTargets(actions, rows, localActionRoute(instFor), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	got := make([]string, 0, len(targets))
 	for _, target := range targets {
 		got = append(got, target.URL)
@@ -165,7 +175,10 @@ func TestActionURLsSelectAwaitingActionsMostRecentAndDryRun(t *testing.T) {
 	if dropped != 0 || droppedNoURL != 0 {
 		t.Fatalf("dropped = %d, noURL = %d, want 0, 0 — every action's job id is present in rows with a buildable URL", dropped, droppedNoURL)
 	}
-	limitedTargets, limitedDropped, limitedNoURL := actionHandoffTargets(actions, rows, instFor, 1)
+	limitedTargets, limitedDropped, limitedNoURL, err := actionHandoffTargets(actions, rows, localActionRoute(instFor), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	limited := make([]string, 0, len(limitedTargets))
 	for _, target := range limitedTargets {
 		limited = append(limited, target.URL)
@@ -368,6 +381,8 @@ func TestActionsOpenFocusesAManualDownloadThroughTheBrowser(t *testing.T) {
 			*result.(*[]job.HumanAction) = []job.HumanAction{action}
 		case "jobs.list_v2":
 			*result.(*api.JobsPage) = api.JobsPage{Jobs: []job.Row{row}}
+		case "actions.route_v1":
+			return &ipc.RemoteError{Code: "unknown_method"}
 		case "actions.open_plan":
 			// A manual download with no open-access route behind it keeps
 			// its library route.
@@ -423,6 +438,8 @@ func TestActionsOpenRediscoversAnOpenAccessManualDownloadInsteadOfTheLibrary(t *
 					*result.(*[]job.HumanAction) = []job.HumanAction{action}
 				case "jobs.list_v2":
 					*result.(*api.JobsPage) = api.JobsPage{Jobs: []job.Row{row}}
+				case "actions.route_v1":
+					return &ipc.RemoteError{Code: "unknown_method"}
 				case "actions.open_plan":
 					planned = true
 					if got := params.(map[string]any)["job_ids"]; !reflect.DeepEqual(got, []string{action.JobID}) {
@@ -933,7 +950,10 @@ func TestActionsOpenCountsURLLessHandoffsAsSkipped(t *testing.T) {
 		{ID: "job_oa", State: job.StateAwaitingHuman, Work: work.Work{DOI: "10.1000/oa"}},
 	}
 	stubInstFor := func(string) (config.Institution, bool) { return config.Institution{}, false }
-	targets, dropped, droppedNoURL := actionHandoffTargets(actions, rows, stubInstFor, 0)
+	targets, dropped, droppedNoURL, err := actionHandoffTargets(actions, rows, localActionRoute(stubInstFor), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(targets) != 1 || dropped != 0 || droppedNoURL != 1 {
 		t.Fatalf("targets = %d, dropped = %d, noURL = %d; want 1, 0, 1", len(targets), dropped, droppedNoURL)
 	}
@@ -944,6 +964,8 @@ func TestActionsOpenCountsURLLessHandoffsAsSkipped(t *testing.T) {
 		switch method {
 		case "actions.list":
 			*result.(*[]job.HumanAction) = actions
+		case "actions.route_v1":
+			return &ipc.RemoteError{Code: "unknown_method"}
 		case "jobs.list_v2":
 			*result.(*api.JobsPage) = api.JobsPage{Jobs: rows}
 		default:
@@ -975,7 +997,7 @@ func TestActionsOpenCountsURLLessHandoffsAsSkipped(t *testing.T) {
 		return serve(ctx, method, params, result)
 	})
 	root.SetArgs([]string{"actions", "open", "--dry-run"})
-	err := root.ExecuteContext(context.Background())
+	err = root.ExecuteContext(context.Background())
 	if !errors.Is(err, errHandoffsSkipped) {
 		t.Fatalf("err = %v, want errHandoffsSkipped for the URL-less handoff", err)
 	}
@@ -997,6 +1019,8 @@ func TestActionsOpenSingleURLLessHandoffExitsSkipped(t *testing.T) {
 			*result.(*[]job.HumanAction) = []job.HumanAction{action}
 		case "jobs.get":
 			*result.(*api.JobDetail) = api.JobDetail{Job: &row}
+		case "actions.route_v1":
+			return &ipc.RemoteError{Code: "unknown_method"}
 		default:
 			t.Fatalf("unexpected method %q: a URL-less handoff must reach no daemon mutation", method)
 		}

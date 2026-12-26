@@ -205,6 +205,9 @@ func ResolveHumanActionURL(action job.HumanAction, row job.Row, instFor func(str
 	if !ok || inst.OpenURLBase == "" {
 		return "", false
 	}
+	if action.Detail == job.OpenURLFallbackDetail || !row.Policy.SourceAllowed(config.SourceLibKey) {
+		inst.LibKeyMode = config.LibKeyModeOff
+	}
 	target := RouteURL(inst, row.Work)
 	return target, validActionURL(target)
 }

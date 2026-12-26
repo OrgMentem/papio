@@ -377,6 +377,13 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	// layer already decided to fetch (an OA candidate's own Landing URL), so
 	// it shares metadataClient's SSRF guard, redirect cap and body bound
 	service.LandingReader = landingmeta.NewReader(metadataClient, metadataPolicy.MaxBytes)
+	institutionRouter, err := libKeyRouter(cfg, budgets, metadataPolicy, credentials)
+	if err != nil {
+		return nil, err
+	}
+	if institutionRouter != nil {
+		service.LibKey = institutionRouter
+	}
 	live := config.NewLive(cfg)
 	service.Live = live
 	routing, err := notifyRouting(cfg.Notify, credentials)
@@ -625,9 +632,12 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		})
 	}
 	triageService := triage.New(db, watches, jobs)
-	if retractions != nil {
-		triageService.RegisterSource(retractions)
+	notices := retractions
+	if notices == nil {
+		notices = retraction.NewReportedOnly(db, cfg.DataDir)
 	}
+	triageService.RegisterSource(notices)
+	service.IntegrityNotices = notices
 	if retractions != nil {
 		zotioService.Retractions = retractions
 	}
@@ -784,7 +794,7 @@ func (s *System) DoctorReport(ctx context.Context) doctor.Report {
 	if s.Credentials == nil {
 		report = doctor.Run(ctx, s.RunningConfig(), s.Store, s.PDFCapability, s.WorkerBinary, s.Discovery)
 	} else {
-		report = doctor.Run(ctx, s.RunningConfig(), s.Store, s.PDFCapability, s.WorkerBinary, s.Discovery, s.Credentials)
+		report = doctor.RunWithBudgets(ctx, s.RunningConfig(), s.Store, s.PDFCapability, s.WorkerBinary, s.Discovery, s.Budgets, s.Credentials)
 	}
 	if s.AdapterControl != nil {
 		input := doctor.AdapterControlInput{

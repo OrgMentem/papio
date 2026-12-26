@@ -1201,6 +1201,19 @@ func TestRouterActionsOpenRediscoversAnOpenAccessManualDownload(t *testing.T) {
 	if !slices.Equal(plan.Rediscover, []string{oa}) {
 		t.Fatalf("plan = %+v, want only the open-access manual download rediscovered", plan)
 	}
+	var route ActionRouteResult
+	params := map[string]any{"job_id": oa, "action_id": oaManual, "revision": 1, "refresh": true}
+	if rpcErr := callMethod(t, router, "actions.route_v1", params, &route); rpcErr != nil || !route.Rediscover || route.URL != "" {
+		t.Fatalf("manual route = %+v, %v, want rediscovery without a library URL", route, rpcErr)
+	}
+	params["revision"] = 2
+	if rpcErr := callMethod(t, router, "actions.route_v1", params, nil); rpcErr == nil || rpcErr.Code != "conflict" {
+		t.Fatalf("stale manual route error = %v, want conflict", rpcErr)
+	}
+	params["url"] = "https://example.test/"
+	if rpcErr := callMethod(t, router, "actions.route_v1", params, nil); rpcErr == nil || rpcErr.Code != "invalid_argument" {
+		t.Fatalf("unknown route parameter error = %v, want invalid_argument", rpcErr)
+	}
 	if row, err := system.Jobs.Get(ctx, oa); err != nil || row.State != job.StateAwaitingHuman {
 		t.Fatalf("the plan changed the job: %+v, %v", row, err)
 	}

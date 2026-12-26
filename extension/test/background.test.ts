@@ -20252,6 +20252,29 @@ test("a DOI-route offer for a job bound to an evidenced institution opens a tab,
   expect(h.frames().find((f) => f.type === "job_accept")?.payload).toEqual({});
 });
 
+test("an untested LibKey handoff never claims open-access delivery after worker restart", async () => {
+  const jobID = "job_libkey_delivery";
+  const h = makeHarness({
+    ...emptyStore(),
+    activeJobs: [{
+      job_id: jobID, tab_id: 100, offered_at: 1_700_000_000_000,
+      expires_at: 1_700_000_600_000, status: "accepted", requires_auth: false,
+      provider_hosts: ["libkey.io", "resolver.example.edu"],
+      institution_origin: EVIDENCED_ORIGIN,
+    }],
+  });
+  h.tabs.seed({ id: 100, url: "https://provider.example.edu/article/a.pdf" });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["delivery_context_v1"], resolver_origins: [EVIDENCED_ORIGIN] }));
+  await h.downloads.onCreated.emit({ id: 1, tabId: 100, state: "in_progress" });
+  h.downloads.items.set(1, {
+    id: 1, tabId: 100, filename: "/tmp/a.pdf", mime: "application/pdf", fileSize: 10, state: "complete",
+  });
+  await h.downloads.onChanged.emit({ id: 1, state: { current: "complete" } });
+  expect(h.frames().find(frame => frame.type === "delivery_context")?.payload)
+    .toMatchObject({ route: "resolver", session_evidence: "none" });
+});
+
 test("a LibKey-style offer whose provider hosts name the evidenced institution opens a tab", async () => {
   const jobID = "job_libkey_route";
   const url = "https://libkey.io/libraries/1234/10.1234/example";

@@ -66,7 +66,7 @@ func (js *Store) FallBackFromPublisherFirstHandoff(ctx context.Context, jobID, i
 		WHERE job_id=? AND kind='openurl_handoff' AND status='open'`, now, jobID); err != nil {
 		return false, err
 	}
-	if _, err := js.OpenHumanActionTx(ctx, tx, jobID, "openurl_handoff", institutionalDetail, now, Access(true, "paywall")); err != nil {
+	if _, err := js.OpenHumanActionTx(ctx, tx, jobID, "openurl_handoff", institutionalDetail, now, HandoffAccess(institutionalDetail)); err != nil {
 		return false, err
 	}
 	if err := settleRouteWitnessAfterPublisherFirstTx(ctx, tx, jobID, failure, now); err != nil {

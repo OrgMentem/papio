@@ -572,6 +572,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"actions.open_plan": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return planOpenActions(ctx, raw, system)
 		},
+		"actions.route_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return actionRoute(ctx, raw, system)
+		},
 		"drive.status": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return driveStatus(ctx, raw, system)
 		},
@@ -1941,6 +1944,62 @@ func listActionsV2(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 		return failure(err)
 	}
 	return marshal(agentjson.Envelope("actions", actions, truncated))
+}
+
+// ActionRouteResult keeps the route out of the strictly decoded actions.open
+// and actions.open_plan replies. A rediscovery never has a URL to launch.
+type ActionRouteResult struct {
+	URL        string `json:"url"`
+	Rediscover bool   `json:"rediscover"`
+}
+
+func actionRoute(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	var params struct {
+		JobID    string `json:"job_id"`
+		ActionID int64  `json:"action_id"`
+		Revision int64  `json:"revision"`
+		Refresh  bool   `json:"refresh"`
+	}
+	if err := ipc.DecodeParams(raw, &params); err != nil {
+		return badParams(err)
+	}
+	if params.JobID == "" || params.ActionID <= 0 || params.Revision <= 0 {
+		return badParams(errors.New("job_id, action_id and revision are required"))
+	}
+	ids := []string{params.JobID}
+	actions, err := system.Jobs.ListOpenHumanActionsForJobs(ctx, ids)
+	if err != nil {
+		return failure(err)
+	}
+	for _, action := range actions {
+		if action.ID != params.ActionID || action.Revision != params.Revision || action.Kind == "openurl_available" {
+			continue
+		}
+		row, err := system.Jobs.Get(ctx, params.JobID)
+		if err != nil {
+			return failure(err)
+		}
+		if row.State != job.StateAwaitingHuman {
+			break
+		}
+		if action.Kind == "manual_download" {
+			rediscover, err := drive.ManualDownloadsToRediscover(ctx, system.Jobs, ids)
+			if err != nil {
+				return failure(err)
+			}
+			if len(rediscover) != 0 {
+				return marshal(ActionRouteResult{Rediscover: true})
+			}
+		}
+		// The store reads have finished. A real open may now warm the
+		// daemon's route cache before the bridge takes its focus lock.
+		target, ok := system.App.ResolveActionURL(ctx, action, *row, params.Refresh)
+		if !ok {
+			return marshal(ActionRouteResult{})
+		}
+		return marshal(ActionRouteResult{URL: target})
+	}
+	return failure(job.ErrConflict)
 }
 
 func openActions(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {

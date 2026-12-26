@@ -108,6 +108,8 @@ func TestActionsOpenJoinsBeyondJobPageLimit(t *testing.T) {
 				switch method {
 				case "actions.list":
 					*result.(*[]job.HumanAction) = actions
+				case "actions.route_v1":
+					return &ipc.RemoteError{Code: "unknown_method"}
 				case "jobs.list_v2":
 					bulkCalls++
 					if len(selector) > 0 && selector[0] != "--limit" {
@@ -224,7 +226,10 @@ func TestActionsOpenAdvisoryCannotMintAuthority(t *testing.T) {
 						action.Status = "resolved"
 					}
 					row := job.Row{ID: action.JobID, State: state, Work: work.Work{DOI: "10.48612//monograph-2025-2"}, Policy: job.Policy{AccessMode: config.ModeConservative}}
-					targets, dropped, droppedNoURL := actionHandoffTargets([]job.HumanAction{action}, []job.Row{row}, nil, 0)
+					targets, dropped, droppedNoURL, err := actionHandoffTargets([]job.HumanAction{action}, []job.Row{row}, localActionRoute(nil), 0)
+					if err != nil {
+						t.Fatal(err)
+					}
 					if dropped != 0 || droppedNoURL != 0 {
 						t.Fatal("known terminal job marked missing or URL-less")
 					}
@@ -239,7 +244,7 @@ func TestActionsOpenAdvisoryCannotMintAuthority(t *testing.T) {
 						t.Fatalf("manual target=%v", targets)
 					}
 					opened := 0
-					err := focusOrOpenActionURLs(context.Background(), []string{targets[0].URL}, []string{targets[0].URL}, nil, false, &bytes.Buffer{},
+					err = focusOrOpenActionURLs(context.Background(), []string{targets[0].URL}, []string{targets[0].URL}, nil, false, &bytes.Buffer{},
 						func(context.Context, []string) (api.ActionsOpenResult, error) {
 							t.Fatal("advisory requested browser authority")
 							return api.ActionsOpenResult{}, nil

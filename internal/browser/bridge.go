@@ -53,6 +53,7 @@ import (
 	"papio/internal/preview"
 	"papio/internal/protocol"
 	"papio/internal/pulse"
+	"papio/internal/resolvers/libkey"
 	"papio/internal/routes"
 	"papio/internal/store"
 	"papio/internal/syspause"
@@ -2535,7 +2536,7 @@ func (b *Bridge) institutionalRoute(ctx context.Context, jobID string, p *protoc
 	}
 	// Resolve the route before acquiring, but never return it unless the
 	// daemon-durable permit transaction commits.
-	routeURL, ok := app.ResolveHumanActionURL(*action, *row, b.cfg.InstitutionFor)
+	routeURL, ok := b.resolveHumanActionURL(*action, *row)
 	if !ok || routeURL == "" {
 		result.Outcome, result.Detail = "not_eligible", "no current institutional route is available"
 		return b.frameInstitutionalRoute(jobID, result)
@@ -4834,7 +4835,7 @@ func (b *Bridge) handoffLink(ctx context.Context, request *protocol.HandoffLinkR
 			authorized, frameErr = result(outcome, detail, target)
 			return frameErr
 		}
-		target, ok := app.ResolveHumanActionURL(open.Action, open.Row, b.cfg.InstitutionFor)
+		target, ok := b.resolveHumanActionURL(open.Action, open.Row)
 		if !ok {
 			return setResult("not_openurl", "no usable handoff URL is configured for this job", "")
 		}
@@ -7267,6 +7268,22 @@ func browserDeliveryContext(payload *protocol.DeliveryContextPayload) *app.Brows
 // deliveryContext records the job/download-scoped route and, when the
 // completion frame has already arrived, applies it to the browser candidate.
 func (b *Bridge) deliveryContext(ctx context.Context, jobID string, payload *protocol.DeliveryContextPayload) error {
+	// Older extensions equate requires_auth=false with open access. A
+	// LibKey link with unknown session state confers no such licence. The
+	// completion may already have closed its action when this frame arrives.
+	if payload.Route == "oa" {
+		var detail string
+		err := b.jobs.S.DB().QueryRowContext(ctx, `SELECT detail FROM human_actions
+			WHERE job_id=? AND kind='openurl_handoff' ORDER BY id DESC LIMIT 1`, jobID).Scan(&detail)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if job.IsLibKeyHandoff(detail) {
+			corrected := *payload
+			corrected.Route = "resolver"
+			payload = &corrected
+		}
+	}
 	b.pruneDeliveryMetadata(b.now())
 	key := browserDownloadKey{JobID: jobID, DownloadID: payload.DownloadID}
 	detail := map[string]any{
@@ -9213,6 +9230,16 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 			job.Access(true, "paywall")); err != nil {
 			return err
 		}
+		if p.Outcome == "human_auth_required" {
+			// The browser now has evidence for a previously unknown gate.
+			if _, err := b.jobs.S.DB().ExecContext(ctx, `UPDATE human_actions
+				SET requires_auth=1, blocked_by='paywall', revision=revision+1
+				WHERE job_id=? AND status='open' AND kind='openurl_handoff'
+				AND requires_auth=0 AND detail IN (?,?,?)`, jobID,
+				job.LibKeyHandoffDetail, job.LibKeyLandingDetail, job.LibKeyResolverDetail); err != nil {
+				return err
+			}
+		}
 		if p.Outcome == "terms_acceptance_required" {
 			// Opened first: the open action is what keeps this job from being
 			// offered again once its claim stops holding the candidate.
@@ -9329,6 +9356,9 @@ func (b *Bridge) handoffURL(row job.Row, action job.HumanAction) string {
 	if target, ok := app.DocumentDeliveryRetrievalHandoffURL(action.Detail); ok {
 		return target
 	}
+	if target, ok := b.resolveHumanActionURL(action, row); ok {
+		return target
+	}
 	return RouteURL(inst, row.Work)
 }
 
@@ -9354,6 +9384,9 @@ func actionSafetyDomain(cfg config.Config, row job.Row, action job.HumanAction) 
 	inst, ok := cfg.InstitutionFor(row.Policy.Resolver)
 	if !ok {
 		return ""
+	}
+	if action.Detail == job.OpenURLFallbackDetail || !row.Policy.SourceAllowed(config.SourceLibKey) {
+		inst.LibKeyMode = config.LibKeyModeOff
 	}
 	return hostSafetyDomain("institution", RouteURL(inst, row.Work))
 }
@@ -13850,7 +13883,7 @@ func (b *Bridge) offerLatched(
 		if event["kind"] == "job.retry_requested" {
 			detail, _ := event["detail"].(map[string]any)
 			switch stringDetail(detail, "reason") {
-			case "adapter_upgraded", "operator_redrive":
+			case "adapter_upgraded", "operator_redrive", job.LibKeyFallbackReason:
 				start = i + 1
 			}
 		}
@@ -13933,8 +13966,7 @@ func (b *Bridge) browserOfferHosts(row job.Row, action job.HumanAction, events [
 		hosts = append(hosts, host)
 	}
 	appendHost(offerHost)
-	libKeyURL := LibKeyURL(inst, row.Work)
-	if libKeyURL != "" && offerURL == libKeyURL {
+	if libkey.IsHost(offerHost) {
 		if host := resolverHost(inst.OpenURLBase); offerHostGrammar.MatchString(strings.ToLower(strings.TrimSuffix(host, "."))) && host != libKeyHost {
 			appendHost(host)
 		}
@@ -14304,7 +14336,7 @@ func (b *Bridge) providerDriveEpochForOffer(row job.Row, action job.HumanAction,
 			if event["kind"] == "job.retry_requested" {
 				detail, _ := event["detail"].(map[string]any)
 				switch stringDetail(detail, "reason") {
-				case "adapter_upgraded", "operator_redrive", job.PublisherFirstFallbackReason:
+				case "adapter_upgraded", "operator_redrive", job.PublisherFirstFallbackReason, job.LibKeyFallbackReason:
 					institutionalRetryPending = true
 				}
 			}
@@ -14563,7 +14595,24 @@ func routeEndingOutcome(outcome string) bool {
 // publisher-first event it records makes providerDriveEpochForOffer
 // supersede the library epoch and offer a fresh generic one.
 func (b *Bridge) fallbackLibraryFirstHandoff(ctx context.Context, jobID, failure string) (bool, error) {
-	fellBack, err := b.jobs.FallBackToPublisherAfterLibraryFirst(ctx, jobID, app.InstitutionalOpenURLHandoffDetail, failure)
+	detail := app.InstitutionalOpenURLHandoffDetail
+	action, err := b.openHandoffForJob(ctx, jobID)
+	if err != nil {
+		return false, err
+	}
+	if action != nil {
+		if job.IsLibKeyHandoff(action.Detail) {
+			row, err := b.jobs.Get(ctx, jobID)
+			if err != nil {
+				return false, err
+			}
+			return b.advanceLibKey(ctx, *row, *action, failure)
+		}
+		if action.Detail == job.OpenURLFallbackDetail {
+			detail = action.Detail
+		}
+	}
+	fellBack, err := b.jobs.FallBackToPublisherAfterLibraryFirst(ctx, jobID, detail, failure)
 	if err != nil || !fellBack {
 		return false, err
 	}
@@ -14598,7 +14647,7 @@ func (b *Bridge) fallbackOAHandoff(ctx context.Context, jobID, failure string) (
 			// attempt: the resolver route gets its own candidate, safety
 			// domain and drive epoch rather than the finished DOI attempt's.
 			b.retireFinishedProviderBinding(ctx, jobID, failure)
-			fellBack, err := b.jobs.FallBackFromPublisherFirstHandoff(ctx, jobID, app.InstitutionalOpenURLHandoffDetail, failure)
+			fellBack, err := b.jobs.FallBackFromPublisherFirstHandoff(ctx, jobID, b.libraryDetail(*row), failure)
 			if err != nil || !fellBack {
 				return false, err
 			}
@@ -14629,7 +14678,10 @@ func (b *Bridge) fallbackOAHandoff(ctx context.Context, jobID, failure string) (
 				return false, err
 			}
 		}
-		if _, err := b.jobs.OpenHumanAction(ctx, jobID, handoffActionKind, detail, job.Access(true, "paywall")); err != nil {
+		if detail == app.InstitutionalOpenURLHandoffDetail {
+			detail = b.libraryDetail(*row)
+		}
+		if _, err := b.jobs.OpenHumanAction(ctx, jobID, handoffActionKind, detail, job.HandoffAccess(detail)); err != nil {
 			return false, err
 		}
 		if err := b.jobs.RecordEvent(ctx, jobID, "browser.oa_handoff_fallback", map[string]any{"reason": failure}); err != nil {
