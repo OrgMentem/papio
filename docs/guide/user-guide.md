@@ -317,9 +317,14 @@ identity check. When duplicate records collapse, the kept record takes the PDF
 of another job only if a DOI, PMID, arXiv id or OpenAlex id shows that both
 are the same work.
 
+The MCP tools for these three commands take `format`, `output`,
+`include-duplicates` and `with-files` (`true` for the bare flag, or a
+directory). They do not take `--force`, so they never replace an export file.
+
 A record without a PDF stays in the export without a link. The command counts
 those records on stderr. With `--json`, the receipt has a `files` object with
-`attached`, `directory`, and a `missing` list of `key`, `job_id` and `reason`:
+`attached`, `directory`, and a `missing` list of `key`, `job_id` and `reason`,
+and stderr stays quiet:
 
 | Reason | Meaning |
 | --- | --- |

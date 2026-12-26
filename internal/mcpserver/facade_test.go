@@ -7,8 +7,13 @@ package mcpserver_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/client"
@@ -18,8 +23,10 @@ import (
 	"papio/internal/bootstrap"
 	"papio/internal/cli"
 	"papio/internal/config"
+	"papio/internal/job"
 	"papio/internal/mcpserver"
 	"papio/internal/store/storetest"
+	"papio/internal/work"
 )
 
 func newFacadeClient(t *testing.T) *client.Client {
@@ -40,11 +47,107 @@ func newFacadeClient(t *testing.T) *client.Client {
 	}
 	t.Cleanup(func() { _ = system.Close() })
 	call := mcpserver.RouterCaller(system)
-	factory := func(out, errOut io.Writer) *cobra.Command {
+	return startClient(t, call, cfg.DataDir, func(out, errOut io.Writer) *cobra.Command {
 		return cli.NewInProcessRoot(out, errOut, cfg, call)
+	})
+}
+
+// Both --with-files modes must run through MCP, which hands flags to Cobra and
+// reads the whole captured output as one JSON receipt.
+func TestFacadeExportWithFilesLinksPDFs(t *testing.T) {
+	cfg := config.Default()
+	cfg.AccessMode = config.ModeConservative
+	cfg.DataDir = storetest.DataDir(t)
+	cfg.Zotio.Executable = ""
+	ctx := context.Background()
+	system, err := bootstrap.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = system.Close() })
+	system.App.ManagedFilingFolder = filepath.Join(t.TempDir(), "library")
+
+	const body = "%PDF-1.4 mcp"
+	sum := sha256.Sum256([]byte(body))
+	sha := hex.EncodeToString(sum[:])
+	path, err := system.Artifacts.ArtifactPath(sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jobs := system.Jobs
+	id, err := jobs.CreateRequest(ctx, "mcp", work.Work{Title: "Synthetic mcp", DOI: "10.5555/mcp"}, "", "",
+		job.Policy{AccessMode: config.ModeConservative, DesiredVersion: "any", FetchMaxBytes: 1 << 20}, nil, job.PrincipalCLI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.UpsertArtifact(ctx, job.Artifact{SHA256: sha, SizeBytes: int64(len(body)), MIME: "application/pdf", Path: path, IdentityResult: "pass"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.Transition(ctx, id, job.StateQueued, job.StateResolving, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.Transition(ctx, id, job.StateResolving, job.StateReady, nil, job.WithArtifact(sha)); err != nil {
+		t.Fatal(err)
+	}
+	filed, err := system.App.RetryManagedJob(ctx, id, "")
+	if err != nil || filed.State != "filed" {
+		t.Fatalf("filing = %+v, %v", filed, err)
+	}
+
+	call := mcpserver.RouterCaller(system)
+	c := startClient(t, call, cfg.DataDir, func(out, errOut io.Writer) *cobra.Command {
+		return cli.NewInProcessRoot(out, errOut, cfg, call)
+	})
+	dir := t.TempDir()
+	for name, tc := range map[string]struct {
+		withFiles any
+		attached  int
+		link      string
+	}{
+		"copies":  {filepath.Join(dir, "pdfs"), 1, "L1  - pdfs/"},
+		"managed": {true, 1, filepath.Base(filed.ReceiptPath)},
+		"off":     {false, 0, ""},
+	} {
+		output := filepath.Join(dir, name+".out")
+		res := runTool(t, c, "papio_command_run", map[string]any{
+			"name": "export job", "args": id,
+			"flags": map[string]any{"format": "ris", "output": output, "with-files": tc.withFiles},
+		})
+		if res.IsError {
+			t.Fatalf("%s: %s", name, toolText(res))
+		}
+		var receipt struct {
+			Files *struct {
+				Attached int `json:"attached"`
+			} `json:"files"`
+		}
+		if err := json.Unmarshal([]byte(toolText(res)), &receipt); err != nil {
+			t.Fatalf("%s: receipt is not JSON: %v (%s)", name, err, toolText(res))
+		}
+		attached := 0
+		if receipt.Files != nil {
+			attached = receipt.Files.Attached
+		}
+		payload, err := os.ReadFile(output)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attached != tc.attached || strings.Contains(string(payload), "L1  - ") != (tc.link != "") || !strings.Contains(string(payload), tc.link) {
+			t.Fatalf("%s: attached %d, RIS %q", name, attached, payload)
+		}
+	}
+}
+
+func startClient(t *testing.T, call mcpserver.Caller, dataDir string, factory func(io.Writer, io.Writer) *cobra.Command) *client.Client {
+	t.Helper()
 	c, err := client.NewInProcessClient(mcpserver.New(func() (mcpserver.Connection, error) {
-		return mcpserver.Connection{Call: call, DataDir: cfg.DataDir}, nil
+		return mcpserver.Connection{Call: call, DataDir: dataDir}, nil
 	}, factory))
 	if err != nil {
 		t.Fatal(err)

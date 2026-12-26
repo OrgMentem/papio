@@ -206,6 +206,8 @@ retryable and a removed watch takes its schedule with it. Confirm before either.
   `export campaign <campaign-id>` read a saved search snapshot or a staged campaign with no daemon call.
   On `ledger`, `job` and `batch`, `--with-files=<dir>` also copies each validated PDF and links it
   (RIS or BibTeX); records without one are listed with a reason in the receipt's `files.missing`.
+  Over MCP, pass `output` (a new file), `format` and `with-files` (a directory, or `true` to link the
+  managed folder copies).
 - **`batch report <batch-id|latest> [--markdown]`** — Manifest joined with live outcomes:
   imported, browser-fetched-then-imported, existing-item-attached, acquired (ready, not
   imported), import-failed, awaiting-human, needs-review, failed, skipped-owned,

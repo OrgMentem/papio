@@ -19,7 +19,8 @@
 //
 // Commands opt out with the "mcp:hidden" annotation and declare read-only
 // intent with "mcp:read-only"; unannotated commands are visible and treated as
-// mutating.
+// mutating. "mcp:inherited-flags" names, comma-separated, the flags of a parent
+// that are part of the command's own surface.
 package cobratree
 
 import (
@@ -29,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -311,8 +313,9 @@ func cliArgsFromMCP(flags map[string]any) []string {
 		case float64:
 			out = append(out, "--"+key, strconv.FormatFloat(value, 'f', -1, 64))
 		case string:
+			// One token: a flag with an optional value reads it only after "=".
 			if value != "" {
-				out = append(out, "--"+key, value)
+				out = append(out, "--"+key+"="+value)
 			}
 		case []any:
 			for _, item := range value {
@@ -484,15 +487,23 @@ func commandTakesArgs(cmd *cobra.Command) bool {
 	return cmd.Use != "" && strings.ContainsAny(cmd.Use, " ")
 }
 
-// visitSafeFlags emits command-local (non-inherited) flags only. Inherited
-// persistent flags (--config, --json) are host/out-of-band concerns and never
-// exposed as tool parameters.
+// visitSafeFlags emits command-local (non-inherited) flags, and the inherited
+// flags the command names in "mcp:inherited-flags". Other persistent flags
+// (--config, --json) are host/out-of-band concerns and never exposed as tool
+// parameters.
 func visitSafeFlags(cmd *cobra.Command, visit func(*pflag.Flag)) {
-	cmd.NonInheritedFlags().VisitAll(func(flag *pflag.Flag) {
+	safe := func(flag *pflag.Flag) {
 		if flag.Hidden || flag.Deprecated != "" {
 			return
 		}
 		visit(flag)
+	}
+	cmd.NonInheritedFlags().VisitAll(safe)
+	inherited := strings.Split(cmd.Annotations["mcp:inherited-flags"], ",")
+	cmd.InheritedFlags().VisitAll(func(flag *pflag.Flag) {
+		if slices.Contains(inherited, flag.Name) {
+			safe(flag)
+		}
 	})
 }
 

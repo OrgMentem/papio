@@ -258,7 +258,7 @@ func TestCliArgsFromMCP(t *testing.T) {
 		"e": []any{"p", "q"},
 		"f": "",
 	})
-	want := []string{"--a", "--b=false", "--c", "x", "--d", "2", "--e", "p", "--e", "q"}
+	want := []string{"--a", "--b=false", "--c=x", "--d", "2", "--e", "p", "--e", "q"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("cliArgsFromMCP = %v, want %v", got, want)
 	}

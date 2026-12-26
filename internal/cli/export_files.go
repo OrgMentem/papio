@@ -85,6 +85,11 @@ func (f *withFilesFlag) Set(value string) error {
 		f.set, f.dir = true, ""
 		return nil
 	}
+	// An MCP caller's {"with-files": false} arrives as this.
+	if value == "false" {
+		f.set, f.dir = false, ""
+		return nil
+	}
 	if strings.TrimSpace(value) == "" {
 		return errors.New("the directory is empty; drop the = to link managed folder copies")
 	}
@@ -107,6 +112,12 @@ func (f *withFilesFlag) Set(value string) error {
 func (f *withFilesFlag) register(command *cobra.Command) {
 	command.Flags().Var(f, "with-files", "link each record to its validated PDF (RIS L1, BibTeX file): bare, to the managed folder copy; as --with-files=<dir>, to a copy written in that directory")
 	command.Flags().Lookup("with-files").NoOptDefVal = withFilesBare
+	// Over MCP the linked export needs a format and an output file. --force
+	// stays on the terminal, so an agent's export never replaces a file.
+	if command.Annotations == nil {
+		command.Annotations = map[string]string{}
+	}
+	command.Annotations["mcp:inherited-flags"] = "format,output,include-duplicates"
 }
 
 // args catches "--with-files ./out": pflag reads the optional value only after

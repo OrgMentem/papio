@@ -96,7 +96,11 @@ func newExportCommand(opt *options) *cobra.Command {
 			if files, err = attachExportFiles(cmd.Context(), opt, &withFiles, output, records, scope, jobIDs); err != nil {
 				return err
 			}
-			files.notice(cmd.ErrOrStderr(), len(records))
+			// The --json receipt carries the same facts, and over MCP stderr
+			// would corrupt it.
+			if !opt.jsonOutput {
+				files.notice(cmd.ErrOrStderr(), len(records))
+			}
 		}
 		resolved, err := resolveExportFormat(format, output)
 		if err != nil {
