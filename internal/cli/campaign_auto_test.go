@@ -301,6 +301,18 @@ func TestStartThroughMCPSubmitsInTheDaemon(t *testing.T) {
 		t.Fatalf("campaigns = %+v, %v", rows, err)
 	}
 	run("campaign start", rows[0].ID)
+	if _, err := system.Pause.Pause(ctx, "hold automatic submissions"); err != nil {
+		t.Fatal(err)
+	}
+	if err := system.Scheduler.Config.Maintenance.(daemon.MaintenanceRunners).RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := listCampaigns(cfg.DataDir); err != nil || len(held) != 1 || held[0].ChunksAcknowledged != 0 {
+		t.Fatalf("campaign advanced during system pause: %+v, %v", held, err)
+	}
+	if _, err := system.Pause.Resume(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if err := system.Scheduler.Config.Maintenance.(daemon.MaintenanceRunners).RunDue(ctx); err != nil {
 		t.Fatal(err)
 	}

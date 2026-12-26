@@ -55,7 +55,7 @@ func AttachCampaignAdvancer(system *bootstrap.System) {
 	if !ok && system.Scheduler.Config.Maintenance != nil {
 		runners = daemon.MaintenanceRunners{system.Scheduler.Config.Maintenance}
 	}
-	system.Scheduler.Config.Maintenance = append(runners, newCampaignService(system))
+	system.Scheduler.Config.Maintenance = append(runners, daemon.UnlessPaused(newCampaignService(system), system.Pause.Paused))
 }
 
 // jobStates reads the states of one bounded page of jobs, for a campaign whose
