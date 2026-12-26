@@ -148,6 +148,25 @@ func TestInitLibKeyDiscoveryDoesNotOverwriteConcurrentEdit(t *testing.T) {
 	}
 }
 
+func TestInitLibKeyPreservesProfileEnvironmentReference(t *testing.T) {
+	t.Setenv(libKeyEnvironmentKey, "profile-only")
+	cfg := config.Config{Browser: config.Browser{Resolvers: map[string]config.Institution{
+		"other": {LibKeyMode: "api", LibKeyLibraryID: 12, LibKeyCredentialRef: "env:" + libKeyEnvironmentKey},
+	}}}
+	if takeLibKeyEnvironmentKey(cfg) != "" || os.Getenv(libKeyEnvironmentKey) != "profile-only" {
+		t.Fatal("init took a profile credential as a shared key")
+	}
+}
+
+func TestInitLibKeyPreservesExplicitOff(t *testing.T) {
+	inst := config.Institution{LibKeyMode: "off", OpenURLBase: "https://resolver.example.test"}
+	cfg := config.Config{Sources: map[string]config.Source{config.SourceLibKey: {Enabled: true, APIKey: "shared"}}}
+	input := initOptions{}
+	if err := input.configureLibKey(nil, nil, io.Discard, initDependencies{}, &cfg, &inst, "", true); err != nil || inst.LibKeyMode != "off" {
+		t.Fatalf("guided init changed off mode: %q, %v", inst.LibKeyMode, err)
+	}
+}
+
 func TestInitTakesTheLibKeyKeyFromTheEnvironment(t *testing.T) {
 	home := initHome(t)
 	path := filepath.Join(home, ".config", "papio", "config.toml")
@@ -192,7 +211,7 @@ func TestInitTakesTheLibKeyKeyFromTheEnvironment(t *testing.T) {
 	if out, err := runInitForTest(t, path, deps, "--non-interactive", "--skip-browser", "--libkey-library-id", ""); err != nil {
 		t.Fatalf("clearing: %v\n%s", err, out)
 	}
-	if cfg := load(); cfg.Browser.LibKeyMode != "" || cfg.Browser.LibKeyLibraryID != 0 {
+	if cfg := load(); cfg.Browser.LibKeyMode != config.LibKeyModeOff || cfg.Browser.LibKeyLibraryID != 0 {
 		t.Fatal("a blank id did not turn LibKey off")
 	}
 }

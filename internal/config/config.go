@@ -2141,6 +2141,12 @@ func validateDocumentDeliveryDestination(prefix, field, raw string, allowed map[
 	return fmt.Errorf("%s%s host %q is not allowed by allowed_hosts", prefix, field, host)
 }
 
+// AllowsForm checks a provider-supplied form against the same host and port
+// rules used for configured delivery destinations.
+func (d *DocumentDelivery) AllowsForm(raw string) bool {
+	return validateDocumentDeliveryAllowedHosts("", &DocumentDelivery{BaseURL: raw, AllowedHosts: d.AllowedHosts}) == nil
+}
+
 // An allowlist entry without a port matches its host on any port; an entry
 // with a port must match both the destination host and its effective port.
 func validateDocumentDeliveryAllowedHosts(prefix string, d *DocumentDelivery) error {

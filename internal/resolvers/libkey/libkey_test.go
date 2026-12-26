@@ -192,6 +192,17 @@ func TestRoutePolicyRejects(t *testing.T) {
 	}
 }
 
+func TestDeliveryRouteHonorsExplicitPortAndHosts(t *testing.T) {
+	inst := apiInstitution()
+	inst.DocumentDelivery = &config.DocumentDelivery{Kind: "libkey", BaseURL: "https://forms.example.edu:8443/", AllowedHosts: []string{"forms.example.edu:8443"}}
+	for _, form := range []string{"https://forms.example.edu/request", "https://libkey.io/libraries/1234/request"} {
+		res, err := decode(strings.NewReader(record(`,"documentDeliveryFulfillmentUrl":"`+form+`"`)), 1<<20, doiWork(), inst, testToken)
+		if err != nil || res.DeliveryRoute != nil || res.RejectedRoutes != 1 {
+			t.Fatalf("form %s: %+v, %v", form, res, err)
+		}
+	}
+}
+
 func TestDeliveryRouteMayUseTheProfilesOwnHost(t *testing.T) {
 	inst := apiInstitution()
 	inst.DocumentDelivery = &config.DocumentDelivery{Kind: "libkey", AllowedHosts: []string{"forms.example.edu"}}

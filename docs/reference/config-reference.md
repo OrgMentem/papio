@@ -429,7 +429,9 @@ supply the ID or a BrowZine or LibKey.io link with `--libkey-library-id`.
 For unattended setup, supply `PAPIO_LIBKEY_API_KEY` through your secret manager.
 Never put the key in a command argument. Setup writes a key from the environment
 or hidden prompt to the private config file. Run `papio config credentials migrate`
-to move it to the credential store.
+to move it to the credential store. If a credential already references
+`env:PAPIO_LIBKEY_API_KEY`, setup keeps that reference and does not copy the key.
+Use `--libkey-mode off` to keep a profile out of guided discovery on later runs.
 
 After the open sources and other versions yield no paper, *papio* asks Third
 Iron about the DOI or PMID. It handles each part of the reply separately:

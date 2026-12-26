@@ -325,22 +325,11 @@ func (p routePolicy) deliveryPage(u *url.URL) bool {
 	if strings.Contains(strings.ToLower(u.Path), "/articles/") {
 		return false
 	}
-	if p.libraryPage(u) {
-		return true
-	}
 	dd := p.inst.DocumentDelivery
-	if dd == nil {
-		return false
+	if dd != nil && len(dd.AllowedHosts) != 0 {
+		return dd.AllowsForm(u.String())
 	}
-	if sameHost(u, dd.BaseURL) {
-		return true
-	}
-	for _, allowed := range dd.AllowedHosts {
-		if strings.EqualFold(strings.TrimSpace(allowed), u.Hostname()) || strings.EqualFold(strings.TrimSpace(allowed), u.Hostname()+":443") {
-			return true
-		}
-	}
-	return false
+	return p.libraryPage(u) || dd != nil && sameHost(u, dd.BaseURL)
 }
 
 func sameHost(u *url.URL, base string) bool {

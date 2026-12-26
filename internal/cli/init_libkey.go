@@ -23,8 +23,16 @@ import (
 const libKeyEnvironmentKey = "PAPIO_LIBKEY_API_KEY"
 
 // Remove the setup key before init starts helpers. Never put it in argv.
-func takeLibKeyEnvironmentKey() string {
+func takeLibKeyEnvironmentKey(cfg config.Config) string {
 	key := os.Getenv(libKeyEnvironmentKey)
+	if key != "" {
+		for _, binding := range cfg.CredentialBindings() {
+			if binding.Reference == "env:"+libKeyEnvironmentKey {
+				// This is a runtime credential, not a setup input.
+				return ""
+			}
+		}
+	}
 	_ = os.Unsetenv(libKeyEnvironmentKey)
 	return strings.TrimSpace(key)
 }
@@ -111,8 +119,11 @@ func (input *initOptions) configureLibKey(cmd *cobra.Command, reader *bufio.Read
 		if key != "" || (input.libkeySet && id > 0) || (mode != "" && mode != config.LibKeyModeOff) {
 			return errors.New("cannot disable LibKey and supply a key, library id or active mode together")
 		}
-		inst.LibKeyLibraryID, inst.LibKeyMode = 0, ""
+		inst.LibKeyLibraryID, inst.LibKeyMode = 0, config.LibKeyModeOff
 		inst.LibKeyAPIKey, inst.LibKeyCredentialRef = "", ""
+		return nil
+	}
+	if inst.LibKeyMode == config.LibKeyModeOff && mode == "" && !input.libkeySet && key == "" {
 		return nil
 	}
 	source := cfg.Sources[config.SourceLibKey]

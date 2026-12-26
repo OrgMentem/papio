@@ -232,7 +232,7 @@ func runInit(cmd *cobra.Command, opt *options, deps initDependencies, input init
 	if err != nil {
 		return initRequiredFailure(opt.out, "Configuration", err)
 	}
-	key := takeLibKeyEnvironmentKey()
+	key := takeLibKeyEnvironmentKey(cfg)
 	if err := applyInitConfig(cmd, opt.out, &cfg, exists, &input, deps, key); err != nil {
 		return initRequiredFailure(opt.out, "Configuration", err)
 	}

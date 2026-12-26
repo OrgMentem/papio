@@ -788,8 +788,8 @@ func TestInitConfiguresAndClearsLibKeyLinkRouting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Browser.LibKeyMode != "" || cfg.Browser.LibKeyLibraryID != 0 {
-		t.Fatalf("cleared libkey config = %q/%d, want empty/0", cfg.Browser.LibKeyMode, cfg.Browser.LibKeyLibraryID)
+	if cfg.Browser.LibKeyMode != config.LibKeyModeOff || cfg.Browser.LibKeyLibraryID != 0 {
+		t.Fatalf("cleared libkey config = %q/%d, want off/0", cfg.Browser.LibKeyMode, cfg.Browser.LibKeyLibraryID)
 	}
 }
 
