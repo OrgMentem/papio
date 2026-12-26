@@ -1112,6 +1112,11 @@
       <div id="adapter-control-status-message" class="daemon-status-message"></div>
       <div id="adapter-control-status-hint" class="daemon-status-hint"></div>
     </div>
+    <!-- The daemon-wide pause (papio pause): hidden unless papio is paused. -->
+    <div id="acquisition-pause" class="daemon-status" role="status" aria-live="polite" hidden>
+      <div id="acquisition-pause-message" class="daemon-status-message"></div>
+      <div id="acquisition-pause-hint" class="daemon-status-hint"></div>
+    </div>
     <div id="open-inbox-status" class="capture-status"></div>
     <!-- Hidden and empty until renderWorkPulse has real state: a default line
          here is painted before the first read returns, so every popup opened

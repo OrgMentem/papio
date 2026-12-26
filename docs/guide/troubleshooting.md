@@ -398,6 +398,12 @@ If a handoff becomes inactive again, the library may not hold the title, the
 provider may have changed its login, or the DOI may be wrong. Check
 `papio jobs receipt <job-id>` before reopening it.
 
+## Papers stay queued and nothing moves
+
+If `papio status` says `acquisition paused`, you or a coding agent ran
+[`papio pause`](user-guide.md#pause-everything). Run `papio resume`. Restarting
+the background service does not lift the pause.
+
 ## The paced drive opens nothing
 
 Ask the drive what blocks it:
@@ -417,6 +423,7 @@ every name. The common cases:
   providers at the same library did not come back. Sign in to your library in
   the browser; the drive continues when any sign-in returns. Or run
   `papio drive resume`.
+- `system_paused`: you paused all of *papio*. Run `papio resume`.
 - `holder_absent`: no browser is connected. Open the browser that has the
   extension; `papio browser sessions` shows which browser receives handoffs.
 - `no_eligible_job`: nothing parked can be opened now. The drive leaves a paper

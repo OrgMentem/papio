@@ -22323,6 +22323,34 @@ async function respondToKeepaliveRefresh(
   await triageDelivered;
 }
 
+test("the popup reads the daemon-wide pause, and an older daemon is never paused", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ daemon_version: CURRENT_DAEMON, features: [] }));
+  expect(await h.bridge.requestSystemPause()).toEqual({ ok: true, paused: false });
+  expect(h.frames().some((frame) => frame.type === "system_pause_status_request")).toBe(false);
+
+  await h.port.inbound(
+    helloAck({ daemon_version: CURRENT_DAEMON, features: ["acquisition_pause_v1"] }),
+  );
+  const reply = h.bridge.requestSystemPause();
+  const request = await h.port.waitForFrame("system_pause_status_request");
+  await h.port.inbound(
+    nativeResult("system_pause_status_response", {
+      request_id: request.payload["request_id"],
+      paused: true,
+      reason: "library maintenance",
+      paused_at: "2026-01-02T03:04:05Z",
+    }),
+  );
+  expect(await reply).toEqual({
+    ok: true,
+    paused: true,
+    reason: "library maintenance",
+    paused_at: "2026-01-02T03:04:05Z",
+  });
+});
+
 test("duplicate keepalive alarm delivery issues one work pulse request per interval", async () => {
   const h = makeHarness();
   await h.bridge.start();

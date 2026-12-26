@@ -37,6 +37,8 @@ func TestStatusFindsAnActiveJobBehindAFullRecentPage(t *testing.T) {
 			switch method {
 			case "zotio.missing_count":
 				return fmt.Errorf("zotio not configured")
+			case "system.status":
+				// Not paused.
 			case "jobs.list_v2":
 				state, _ := params.(map[string]any)["state"].(string)
 				page := api.JobsPage{Jobs: []job.Row{}}

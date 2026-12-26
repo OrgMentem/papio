@@ -34,6 +34,9 @@ func TestActivityTextCoversWrittenEventKinds(t *testing.T) {
 		{"drive.sign_in_stalled", map[string]any{"until": "2026-09-23T20:00:00Z"}, "Sign-in for this paper did not return — the paced drive moved on"},
 		{"drive.paused", map[string]any{"reason": "operator"}, "Paced drive paused"},
 		{"drive.resumed", nil, "Paced drive resumed"},
+		{"system.paused", nil, "Acquisition paused"},
+		{"system.paused", map[string]any{"reason": "exam week"}, "Acquisition paused (exam week)"},
+		{"system.resumed", nil, "Acquisition resumed"},
 		{"acquisition.component_added", map[string]any{"role": "supplement"}, "Added supplement component"},
 		{"zotio.auto_import", map[string]any{"status": "applied"}, "Imported into Zotero"},
 		// A closed Zotero is a wait, not an attempt: "Zotero import attempted"

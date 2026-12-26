@@ -17,6 +17,7 @@ import (
 	"papio/internal/errcat"
 	"papio/internal/job"
 	"papio/internal/store"
+	"papio/internal/syspause"
 )
 
 const statusRecentWindow = 24 * time.Hour
@@ -27,6 +28,8 @@ type statusSnapshot struct {
 	Groups             []statusGroup `json:"groups"`
 	// Queue counts the jobs the scheduler runs, by queue class.
 	Queue []job.QueueClassSummary `json:"queue,omitempty"`
+	// Pause is present only while acquisition is paused.
+	Pause *syspause.State `json:"pause,omitempty"`
 	// IncompleteStates names the active states holding more jobs than one
 	// status read returns; the board shows the newest statusListLimit of each.
 	IncompleteStates []string `json:"incomplete_states,omitempty"`
@@ -74,6 +77,7 @@ func newStatusCommand(opt *options) *cobra.Command {
 					return err
 				}
 				snapshot.LibraryMissingPDFs = libraryMissing
+				snapshot.Pause = loadPause(cmd.Context(), opt)
 				if opt.jsonOutput {
 					return opt.printJSON(snapshot)
 				}
@@ -436,6 +440,11 @@ func renderStatusRefresh(out io.Writer, snapshot statusSnapshot, terminal bool) 
 	}
 	if _, err := fmt.Fprintf(out, "papio status  %s\n", snapshot.GeneratedAt); err != nil {
 		return err
+	}
+	if snapshot.Pause != nil {
+		if _, err := fmt.Fprintln(out, pauseLine(*snapshot.Pause)); err != nil {
+			return err
+		}
 	}
 	if snapshot.LibraryMissingPDFs != nil {
 		missing := *snapshot.LibraryMissingPDFs

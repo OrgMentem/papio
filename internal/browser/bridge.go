@@ -55,6 +55,7 @@ import (
 	"papio/internal/pulse"
 	"papio/internal/routes"
 	"papio/internal/store"
+	"papio/internal/syspause"
 	"papio/internal/triage"
 	"papio/internal/watch"
 	"papio/internal/work"
@@ -371,6 +372,7 @@ type Bridge struct {
 	captureStore *captures.Store
 	cfg          config.Config
 	pulse        *pulse.Service
+	pause        *syspause.Gate
 	cohorts      *batch.Cohorts
 	// grabs owns pdf_grabs (ADR-0020); constructed internally in NewBridge
 	// from jobs.S rather than threaded through the constructor signature —
@@ -754,6 +756,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		workAcquireFeature,
 		protocol.TriageDecideBatchFeature,
 		protocol.WatchManageFeature,
+		protocol.AcquisitionPauseFeature,
 	}
 	var grabs *grab.Service
 	var cohorts *batch.Cohorts
@@ -3668,6 +3671,7 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 			protocol.MsgPdfGrabRequest, protocol.MsgPdfGrabStatusRequest, protocol.MsgPdfGrabAbandonRequest,
 			protocol.MsgPdfGrabSuggestRequest, protocol.MsgPdfGrabConfirmRequest,
 			protocol.MsgSurfacePresence, protocol.MsgWorkPulseRequest, protocol.MsgActivityPageRequest,
+			protocol.MsgSystemPauseStatusRequest,
 			protocol.MsgProviderDriveEpochResultRequest, protocol.MsgProviderDirectGetResult,
 			protocol.MsgTermsEffectResultRequest,
 			protocol.MsgStatsRequest, protocol.MsgZoteroAutoFetchRequest, protocol.MsgActivityRequest, protocol.MsgTriageDecide,
@@ -3733,6 +3737,8 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		return b.surfacePresence(ctx, msg.Payload.(*protocol.SurfacePresencePayload))
 	case protocol.MsgWorkPulseRequest:
 		return b.workPulse(ctx, msg.Payload.(*protocol.WorkPulseRequestPayload))
+	case protocol.MsgSystemPauseStatusRequest:
+		return b.systemPauseStatus(ctx, msg.Payload.(*protocol.SystemPauseStatusRequestPayload))
 	case protocol.MsgActivityPageRequest:
 		return b.activityPage(ctx, msg.Payload.(*protocol.ActivityPageRequestPayload))
 	case protocol.MsgPageAcquire:
@@ -8623,8 +8629,11 @@ func (b *Bridge) reofferInstitutionalSiblings(ctx context.Context, sourceJobID s
 		return candidates[i].row.CreatedAt < candidates[j].row.CreatedAt
 	})
 	released := 0
+	// The pinned source is kept through a pause, so a later poll releases its
+	// siblings after resume.
+	paused := b.pause.Paused(ctx)
 	for _, candidate := range candidates {
-		if released >= maxInstitutionalReoffers ||
+		if paused || released >= maxInstitutionalReoffers ||
 			b.arbitration.holderSession() == nil ||
 			b.now().Sub(b.arbitration.holderSession().LastSyncAt) > sessionStaleAfter {
 			break
@@ -12127,6 +12136,10 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 			}
 		}
 	}
+	// While acquisition is paused papio offers nothing by itself. An explicit
+	// open is still served, and the frames of papers the browser already
+	// drives are unaffected.
+	paused := b.pause.Paused(ctx)
 	automaticAdmitted := map[string]bool{}
 	automaticParked := map[string]bool{}
 	if b.claimBoundAutomaticMaterializationEnabled() {
@@ -12136,6 +12149,10 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 		}
 		if automaticCap > slots {
 			automaticCap = slots
+		}
+		if paused {
+			// Offers already in flight still refresh or expire.
+			automaticCap = 0
 		}
 		automaticCandidates := make([]job.BrowserCandidateDescriptor, 0, len(scheduled))
 		for _, candidate := range scheduled {
@@ -12163,6 +12180,9 @@ jobLoop:
 			continue
 		}
 		if hasSettledDownload(b.pendingDownloads, id) || b.offered[id] {
+			continue
+		}
+		if paused && !b.focusPending[id] {
 			continue
 		}
 		row := rows[id]

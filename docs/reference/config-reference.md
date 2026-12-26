@@ -672,6 +672,7 @@ screen, as an operator's open would.
 The drive opens nothing while any of these holds, and `papio drive status`
 names each one as a blocker:
 
+- all acquisition is paused by `papio pause`;
 - it is disabled, or paused by `papio drive pause` or because two paced papers
   in a row stalled at the sign-in;
 - the time is inside `notify.quiet_hours`;

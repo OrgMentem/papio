@@ -554,6 +554,15 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"drive.resume": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return driveResume(ctx, raw, system)
 		},
+		"system.status": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return systemStatus(ctx, raw, system)
+		},
+		"system.pause": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return systemPause(ctx, raw, system)
+		},
+		"system.resume": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return systemResume(ctx, raw, system)
+		},
 		"actions.retry_publisher": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return retryPublisher(ctx, raw, system)
 		},

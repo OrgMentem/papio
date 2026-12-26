@@ -684,6 +684,39 @@ panel then makes the download and adoption steps visible while validation runs.
 If you already have the PDF as a file, use `papio jobs supply-pdf` instead (see
 [Supply a PDF you already have](#supply-a-pdf-you-already-have)).
 
+### Pause everything
+
+To stop all automatic work at once, for example while you travel or while a
+provider asks you to slow down, run:
+
+```sh
+papio pause --reason "library maintenance"   # the reason is optional
+papio resume
+```
+
+While *papio* is paused, it does not:
+
+- look up papers or download open-access files;
+- send document-delivery requests or check on them;
+- offer papers to your browser, or run the
+  [paced drive](#let-papio-open-parked-handoffs-for-you);
+- run watches or retraction checks, or retry Zotero imports and tags.
+
+A step that is already running finishes first. This avoids, for example, a
+delivery request with an unknown result. A watch check that has started also
+finishes.
+
+You can still use *papio*. New requests are accepted and stay queued, and
+`papio acquire --wait` tells you why the paper does not move. The browser
+extension stays connected. A paper you open yourself still opens, and a PDF
+that arrives is still checked and filed. A command that contacts a service
+itself, such as `papio search` or `papio delivery submit`, still works.
+
+`papio status`, `papio doctor` and the extension popup show the pause. It stays
+in force across a restart of the background service, until you run
+`papio resume`. Papers then continue from where they were. A coding agent that
+uses *papio*'s MCP tools can pause *papio* but cannot resume it.
+
 ## 5. Complete one browser pass when required
 
 When no usable direct candidate remains, assisted and delegated access modes can
@@ -933,6 +966,7 @@ it used, the next job, and a `blocked by:` list. The blocker names are:
 | --- | --- |
 | `disabled` | `[drive] enabled` is not `true`. |
 | `paused` | You ran `papio drive pause`, or two sign-ins in a row did not come back. |
+| `system_paused` | You ran [`papio pause`](#pause-everything). |
 | `quiet_hours` | The time is inside `notify.quiet_hours`. |
 | `holder_absent` | No browser is connected to *papio* to receive handoffs. |
 | `rate_limit` | The hourly limit is used up. |

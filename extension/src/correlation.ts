@@ -12,6 +12,7 @@ import {
   WORK_ACQUIRE_FEATURE,
   TRIAGE_DECIDE_BATCH_FEATURE,
   WATCH_MANAGE_FEATURE,
+  ACQUISITION_PAUSE_FEATURE,
   type BrowserMessage,
   type BrowserMessageType,
 } from "./protocol";
@@ -160,6 +161,12 @@ const REQUEST_POLICIES = {
   work_pulse_request: {
     responseType: "work_pulse_response",
     feature: "work_pulse_v1",
+    operation: "read",
+    transport: "retry_once",
+  },
+  system_pause_status_request: {
+    responseType: "system_pause_status_response",
+    feature: ACQUISITION_PAUSE_FEATURE,
     operation: "read",
     transport: "retry_once",
   },

@@ -83,10 +83,12 @@ import {
   type PageCaptureRequestPayload,
   type PageCaptureRequestResultPayload,
   type SurfacePresencePayload,
+  type SystemPauseStatusResponsePayload,
   type WorkPulseResponsePayload,
   type SurfaceCloseRequestPayload,
   type SurfaceCloseResponsePayload,
   SURFACE_CLOSE_FEATURE,
+  ACQUISITION_PAUSE_FEATURE,
   INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE,
   type AuthenticationClaimResponsePayload,
   type ClaimObservationPayload,
@@ -2131,6 +2133,7 @@ export const INBOX_RUNTIME_MESSAGE_TYPES = [
   "papio.unavailable.list",
   "papio.unavailable.supply",
   "papio.work.pulse",
+  "papio.system.pause",
   "papio.surface.presence",
   "papio.handoff.open",
   "papio.manual.open",
@@ -12383,6 +12386,22 @@ export class Bridge {
       if (error instanceof PickedPDFSaveError) return failure("save_failed", error.message);
       throw error;
     }
+  }
+  /** The daemon-wide pause, for the popup's notice. A daemon without the
+   * feature cannot be paused. */
+  async requestSystemPause(): Promise<
+    BrokerReply<{ paused: boolean; reason?: string; paused_at?: string }>
+  > {
+    if (!(this.store.daemonFeatures ?? []).includes(ACQUISITION_PAUSE_FEATURE))
+      return { ok: true, paused: false };
+    const result = await this.requestCorrelated("system_pause_status_request", {});
+    if (result.kind !== "response" || result.payload === undefined)
+      return this.nativeFailure(result);
+    if (result.code !== undefined)
+      return failure(result.code, result.message ?? "The pause state is unavailable");
+    const { request_id: _requestID, ...pause } =
+      result.payload as unknown as SystemPauseStatusResponsePayload;
+    return { ok: true, ...pause };
   }
   async requestWorkPulse(): Promise<
     BrokerReply<{
@@ -27442,6 +27461,13 @@ export async function handleInboxRuntimeMessage(
     if (!hasOnlyKeys(message, ["type"]))
       return failure("invalid_request", "Invalid work pulse request");
     return bridge.requestWorkPulse();
+  }
+  if (type === "papio.system.pause") {
+    if (!isInboxOrPopupSender(sender, urls))
+      return failure("unauthorized", "This sender cannot read the pause state");
+    if (!hasOnlyKeys(message, ["type"]))
+      return failure("invalid_request", "Invalid pause state request");
+    return bridge.requestSystemPause();
   }
   if (type === "papio.surface.presence") {
     if (!isInboxOrPopupSender(sender, urls))

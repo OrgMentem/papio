@@ -58,6 +58,7 @@ import (
 	"papio/internal/runtimecredential"
 	"papio/internal/sourcegate"
 	"papio/internal/store"
+	"papio/internal/syspause"
 	"papio/internal/triage"
 	"papio/internal/update"
 	"papio/internal/watch"
@@ -107,6 +108,9 @@ type System struct {
 	Drive *drive.Pacer
 	// ZoteroChanges runs on-change backfill watches; nil without zotio.
 	ZoteroChanges *watch.ChangeListener
+	// Pause is the daemon-wide acquisition pause; it serves system.status /
+	// system.pause / system.resume.
+	Pause *syspause.Gate
 }
 
 const autoImportRetryBackoff = 2 * time.Second
@@ -337,6 +341,8 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	entries := resolverEntries(cfg, budgets, metadataClient, credentials)
 	service := app.New(cfg, jobs, artifacts, budgets)
 	service.Credentials = credentials
+	pause := syspause.New(jobs)
+	service.Pause = pause
 	// ILLiad submissions use the same policy as metadata. Like OpenAIRE's
 	// token exchange, they opt into POST on a separate client so metadata
 	// and discovery remain GET-only.
@@ -596,7 +602,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	var zoteroChanges *watch.ChangeListener
 	if zotioClient != nil {
 		watchRunner.Refresh = zotioClient.SyncItems
-		zoteroChanges = &watch.ChangeListener{Runner: watchRunner, Desktop: zotioClient}
+		zoteroChanges = &watch.ChangeListener{Runner: watchRunner, Desktop: zotioClient, Paused: pause.Paused}
 	}
 	if browserZotio != nil {
 		watchRunner.Collections = browserZotio
@@ -630,9 +636,15 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	}
 	// The paced drive (ADR-0009, amended 2026-09-23). It opens nothing unless
 	// [drive] enabled = true; Browser is attached once the bridge exists below.
-	pacer := &drive.Pacer{Jobs: jobs, Config: cfg, Notifier: router}
-	maintenance := daemon.MaintenanceRunners{watchRunner, service.ImportRetrier(), service.UnavailableRechecker(), service.HandoffRepairer(), service.OfferedDeliveryRecovery(), service.ActionReminder(), pacer, retractions, router}
-	maintenance = append(maintenance, service.ManagedFilingRetrier(), service.PreparedPublicationRecovery(), publicationWatches)
+	pacer := &drive.Pacer{Jobs: jobs, Config: cfg, Notifier: router, SystemPause: pause}
+	// Runners that send requests or start work stop with papio pause. The rest
+	// only remind, notify, or finish papers papio already has, and the signed
+	// adapter control must keep arriving because it can suspend an adapter.
+	freeze := func(r daemon.MaintenanceRunner) daemon.MaintenanceRunner {
+		return daemon.UnlessPaused(r, pause.Paused)
+	}
+	maintenance := daemon.MaintenanceRunners{freeze(watchRunner), freeze(service.ImportRetrier()), freeze(service.UnavailableRechecker()), freeze(service.HandoffRepairer()), freeze(service.OfferedDeliveryRecovery()), service.ActionReminder(), pacer, freeze(retractions), router}
+	maintenance = append(maintenance, service.ManagedFilingRetrier(), service.PreparedPublicationRecovery(), freeze(publicationWatches))
 	controlService, controlRunner, err := openAdapterControl(cfg)
 	if err != nil {
 		return nil, err
@@ -641,15 +653,15 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		maintenance = append(maintenance, controlRunner)
 	}
 	if reconciler := zotioService.TagReconciler(); reconciler != nil {
-		maintenance = append(maintenance, reconciler)
+		maintenance = append(maintenance, freeze(reconciler))
 	}
 	if reconciler := zotioService.RetractionTagReconciler(); reconciler != nil {
-		maintenance = append(maintenance, reconciler)
+		maintenance = append(maintenance, freeze(reconciler))
 	}
 	// A paused config stops every automatic Zotero write, and the follow-up
 	// retries are Zotero writes papio starts on its own.
 	if retrier := zotioService.FollowUpRetrier(); retrier != nil && !cfg.Zotio.AutoImportPaused {
-		maintenance = append(maintenance, retrier)
+		maintenance = append(maintenance, freeze(retrier))
 	}
 	var background []daemon.BackgroundRunner
 	if watcher := service.ZoteroDesktopWatcher(); watcher != nil {
@@ -667,6 +679,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		Maintenance:         maintenance,
 		MaintenanceInterval: time.Minute,
 		Background:          background,
+		Paused:              pause.Paused,
 	})
 	if err != nil {
 		return nil, err
@@ -689,6 +702,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		Jobs: jobs, Cohorts: batch.New(db), EffectLimit: 1, Now: time.Now,
 	}
 	bridge.SetPulseService(pulseService)
+	bridge.SetPauseGate(pause)
 	system := &System{
 		Config: cfg, Credentials: credentials, Store: db, Jobs: jobs, Artifacts: artifacts, Captures: captureStore, Budgets: budgets,
 		App: service, Notify: router, Pulse: pulseService, Scheduler: scheduler, Watches: watches, WatchRunner: watchRunner, ZoteroChanges: zoteroChanges,
@@ -696,6 +710,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		Bundle:             bundleExporter,
 		Browser:            bridge,
 		Drive:              pacer,
+		Pause:              pause,
 		Preview:            previewServer,
 		Discovery:          discoveryClient,
 		Zotio:              zotioService,
@@ -788,6 +803,13 @@ func (s *System) DoctorReport(ctx context.Context) doctor.Report {
 				report.OK = false
 			}
 		}
+	}
+	if s.Pause.Paused(ctx) {
+		report.Checks = append(report.Checks, doctor.Check{
+			Name: "acquisition_pause", Status: doctor.Warn,
+			Detail:      "acquisition is paused; queued papers wait and papio starts nothing new",
+			Remediation: "run papio resume to continue",
+		})
 	}
 	if s.Scheduler != nil {
 		failures := s.Scheduler.MaintenanceFailures()

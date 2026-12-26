@@ -181,6 +181,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 				}
 				return opt.printResult(submitted, "Queued %s", submitted.JobID)
 			}
+			notePausedWait(cmd.Context(), opt, submitted.JobID)
 			detail, err := waitForJob(cmd.Context(), opt, submitted.JobID)
 			if err != nil {
 				return err

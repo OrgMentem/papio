@@ -116,6 +116,8 @@ func newRoot(opt *options) *cobra.Command {
 		newStatsCommand(opt),
 		newActionsCommand(opt),
 		newDriveCommand(opt),
+		newPauseCommand(opt),
+		newResumeCommand(opt),
 		newBrowserCommand(opt),
 		newInboxCommand(opt),
 		newArtifactsCommand(opt),

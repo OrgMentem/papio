@@ -1,0 +1,1 @@
+{"protocol":"papio-browser/1","type":"system_pause_status_response","msg_id":"pause-res-0004","seq":16,"payload":{"request_id":"request-0103","paused":true}}

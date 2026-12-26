@@ -2377,6 +2377,54 @@ export async function requestWorkPulse(): Promise<PopupPulseCache | undefined> {
   }
 }
 
+export interface AcquisitionPause {
+  reason?: string;
+  pausedAt?: string;
+}
+
+/** The daemon-wide pause, or undefined while papio runs or cannot say. */
+export async function requestAcquisitionPause(): Promise<AcquisitionPause | undefined> {
+  try {
+    const reply: unknown = await chrome.runtime.sendMessage({ type: "papio.system.pause" });
+    if (typeof reply !== "object" || reply === null) return undefined;
+    const value = reply as Record<string, unknown>;
+    if (value["ok"] !== true || value["paused"] !== true) return undefined;
+    return {
+      ...(typeof value["reason"] === "string" ? { reason: value["reason"] } : {}),
+      ...(typeof value["paused_at"] === "string" ? { pausedAt: value["paused_at"] } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function renderAcquisitionPause(doc: Document, pause: AcquisitionPause | undefined): void {
+  const band = doc.getElementById("acquisition-pause");
+  const message = doc.getElementById("acquisition-pause-message");
+  const hint = doc.getElementById("acquisition-pause-hint");
+  if (band === null || message === null || hint === null) return;
+  // Unchanged text is not written again: the band is a live region.
+  const set = (node: HTMLElement, text: string): void => {
+    if (node.textContent !== text) node.textContent = text;
+  };
+  if (pause === undefined) {
+    band.hidden = true;
+    set(message, "");
+    set(hint, "");
+    return;
+  }
+  const since = pause.pausedAt === undefined ? Number.NaN : Date.parse(pause.pausedAt);
+  set(
+    message,
+    `papio is paused${Number.isFinite(since) ? ` since ${new Date(since).toLocaleString()}` : ""}`,
+  );
+  set(
+    hint,
+    `${pause.reason === undefined ? "" : `${pause.reason} · `}Papers wait. To continue, run papio resume.`,
+  );
+  band.hidden = false;
+}
+
 /** Counts-v3 is the authority for effective researcher turns. The popup
  * fetches it separately from pulse, whose waiting_required bucket partitions
  * nonterminal work and may legitimately exclude terminal-job turns. */
@@ -4319,8 +4367,9 @@ export async function refresh(): Promise<void> {
   // synchronous pass. Sections revealing one by one over the next seconds
   // shift later cards mid-aim — a live mis-click hit "Focus" where the
   // leftover-tabs control had been a moment earlier.
-  const [freshActivity, _pulse, freshCounts, countMode, delivery, pageMetadata, session, orphanCount, consent, ungranted, zoteroAutoFetch] =
+  const [acquisitionPause, freshActivity, _pulse, freshCounts, countMode, delivery, pageMetadata, session, orphanCount, consent, ungranted, zoteroAutoFetch] =
     await Promise.all([
+      requestAcquisitionPause(),
       readPopupActivity(),
       requestWorkPulse(),
       requestTriageCounts(),
@@ -4366,6 +4415,7 @@ export async function refresh(): Promise<void> {
     ...(session?.origins ?? []).map((snapshot: KeepaliveOriginSnapshot) => snapshot.origin),
   ]);
   prunePopupOperations(document, (ownerKey) => liveOwners.has(ownerKey));
+  renderAcquisitionPause(document, acquisitionPause);
   // Pulse owns the liveness classification; counts-v3 owns any decision
   // number shown in the popup header. They intentionally differ for a
   // terminal-job turn that remains actionable in the inbox.

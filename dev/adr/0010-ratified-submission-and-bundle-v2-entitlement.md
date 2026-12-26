@@ -94,7 +94,10 @@ cohort-scale submitter is unchanged and worth stating plainly:
 - **Almost no operator brake.** `jobs.cancel` takes one `job_id`; there is no
   pause, drain, or cancel-all, and `daemon stop` is cancellation rather than
   drain. The one brake that does exist is the configured `access_mode`, which
-  the clamp above turns into a real ceiling.
+  the clamp above turns into a real ceiling. *(Amended 2026-12-25:
+  `papio pause` / `system.pause` now stops all acquisition the daemon starts by
+  itself until `papio resume`. It refuses no submission: jobs stay queued.
+  There is still no cancel-all.)*
 - **Three workers** claiming one row at a time
   (`internal/bootstrap/bootstrap.go:296-303`, `internal/job/job.go:1019-1045`).
 - **Per-source, not per-consumer, rate limits**, and exhaustion does not queue —

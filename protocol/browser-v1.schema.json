@@ -118,6 +118,8 @@
         "surface_presence_ack",
         "work_pulse_request",
         "work_pulse_response",
+        "system_pause_status_request",
+        "system_pause_status_response",
         "activity_page_request",
         "activity_page_response",
         "page_bulk_submit_v2_request",
@@ -7157,6 +7159,50 @@
               },
               "schema_versions": { "const": [1] }
             }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "system_pause_status_request" } } },
+      "then": {
+        "not": { "required": ["job_id"] },
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "system_pause_status_response" } } },
+      "then": {
+        "not": { "required": ["job_id"] },
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request_id", "paused"],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{8,64}$"
+              },
+              "paused": { "type": "boolean" },
+              "reason": { "type": "string", "minLength": 1, "maxLength": 400 },
+              "paused_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+            },
+            "if": { "properties": { "paused": { "const": true } }, "required": ["paused"] },
+            "then": { "required": ["paused_at"] },
+            "else": { "properties": { "reason": false, "paused_at": false } }
           }
         }
       }

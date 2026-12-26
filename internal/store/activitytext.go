@@ -95,6 +95,13 @@ func ActivityText(kind string, detail map[string]any) string {
 		return "Paced drive paused"
 	case "drive.resumed":
 		return "Paced drive resumed"
+	case "system.paused":
+		if reason := activityDetailString(detail, "reason"); reason != "" {
+			return clampActivityText(fmt.Sprintf("Acquisition paused (%s)", reason))
+		}
+		return "Acquisition paused"
+	case "system.resumed":
+		return "Acquisition resumed"
 	case "drive.sign_in_stalled":
 		return "Sign-in for this paper did not return — the paced drive moved on"
 	case "job.transition":

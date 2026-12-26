@@ -3504,6 +3504,37 @@ test("the popup's first refresh sends exactly one session probe, never a snapsho
   expect(sessionMessageTypes(h.requests)).toEqual([SESSION_PROBE_MESSAGE]);
 });
 
+test("the popup says papio is paused, and hides the notice after resume", async () => {
+  let pause: unknown = {
+    ok: true,
+    paused: true,
+    reason: "<b>library</b> maintenance",
+    paused_at: "2026-01-02T03:04:05Z",
+  };
+  const h = await popupRefreshHarness((message) =>
+    message["type"] === "papio.system.pause" ? pause : sessionReplyFixture(),
+  );
+  const band = h.document.getElementById("acquisition-pause")!;
+  expect(band.hidden).toBe(true);
+  await h.refresh();
+  expect(band.hidden).toBe(false);
+  expect(h.document.getElementById("acquisition-pause-message")?.textContent).toBe(
+    `papio is paused since ${new Date("2026-01-02T03:04:05Z").toLocaleString()}`,
+  );
+  const hint = h.document.getElementById("acquisition-pause-hint")!;
+  expect(hint.textContent).toBe(
+    "<b>library</b> maintenance · Papers wait. To continue, run papio resume.",
+  );
+  expect(hint.querySelector("b")).toBeNull();
+
+  pause = { ok: true, paused: false };
+  await h.refresh();
+  expect(band.hidden).toBe(true);
+  pause = { ok: false, error: { code: "native_unavailable", message: "no daemon" } };
+  await h.refresh();
+  expect(band.hidden).toBe(true);
+});
+
 test("every refresh after the first reads a snapshot instead of repeating the probe", async () => {
   const h = await popupRefreshHarness();
   await h.refresh();

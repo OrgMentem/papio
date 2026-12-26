@@ -69,6 +69,7 @@ var changeRetryDelays = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.
 type ChangeListener struct {
 	Runner  *Runner
 	Desktop ZoteroDesktop
+	Paused  func(context.Context) bool
 	// Now and fingerprint are replaced by tests.
 	Now         func() time.Time
 	fingerprint func(dataDir string) (string, error)
@@ -130,6 +131,9 @@ func (l *ChangeListener) Run(ctx context.Context) {
 
 // step does one pass and returns the delay before the next.
 func (l *ChangeListener) step(ctx context.Context) time.Duration {
+	if l.Paused != nil && l.Paused(ctx) {
+		return changePoll
+	}
 	watches, err := l.Runner.Store.changeWatches(ctx)
 	if err != nil {
 		return l.fail(ctx, err)

@@ -174,7 +174,7 @@ func (r *ImportRetrier) RunDue(ctx context.Context) error {
 }
 
 func (s *Service) retryPendingImports(ctx context.Context) error {
-	if s == nil || s.Config.Zotio.AutoImportPaused || s.AutoImporter == nil {
+	if s == nil || s.Config.Zotio.AutoImportPaused || s.AutoImporter == nil || s.Pause.Paused(ctx) {
 		return nil
 	}
 	s.importPassMu.Lock()
@@ -198,7 +198,7 @@ func (s *Service) retryPendingImports(ctx context.Context) error {
 		}
 	}
 	for _, row := range rows {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || s.Pause.Paused(ctx) {
 			return nil
 		}
 		if !row.Policy.AutoImport {

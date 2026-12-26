@@ -120,6 +120,8 @@ export type BrowserMessageType =
   | "surface_presence_ack"
   | "work_pulse_request"
   | "work_pulse_response"
+  | "system_pause_status_request"
+  | "system_pause_status_response"
   | "activity_page_request"
   | "activity_page_response"
   | "page_bulk_submit_v2_request"
@@ -755,6 +757,19 @@ export interface SurfacePresencePayload {
 export interface SurfacePresenceAckPayload {
   request_id: string;
   accepted: boolean;
+}
+/** Gates the daemon-wide pause status pair. Read-only: the browser can show
+ * the pause, never set or lift it. */
+export const ACQUISITION_PAUSE_FEATURE = "acquisition_pause_v1" as const;
+export interface SystemPauseStatusRequestPayload {
+  request_id: string;
+}
+/** `paused_at` is present exactly while paused, and `reason` only then. */
+export interface SystemPauseStatusResponsePayload {
+  request_id: string;
+  paused: boolean;
+  reason?: string;
+  paused_at?: string;
 }
 export interface WorkPulseRequestPayload {
   request_id: string;
@@ -2070,6 +2085,8 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   surface_presence_ack: true,
   work_pulse_request: true,
   work_pulse_response: true,
+  system_pause_status_request: true,
+  system_pause_status_response: true,
   activity_page_request: true,
   activity_page_response: true,
   page_bulk_submit_v2_request: true,
@@ -3877,6 +3894,8 @@ export function parseBrowserMessageWithLegacyInstitutionalNavigation(
     (type === "institutional_reconcile_request" ||
       type === "institutional_reconcile_response" ||
       type === "dev_reload" ||
+      type === "system_pause_status_request" ||
+      type === "system_pause_status_response" ||
       type === "adapter_control_request" ||
       type === "adapter_control_response" ||
       type === "adapter_control_apply_result") &&
@@ -4056,6 +4075,32 @@ function validatePayload(
       correlationID(p, "request_id", type);
       if (typeof p["accepted"] !== "boolean")
         fail(`${type}.accepted must be boolean`);
+      break;
+    }
+    case "system_pause_status_request": {
+      requireFields<SystemPauseStatusRequestPayload>(p, type, {
+        request_id: "required",
+      });
+      correlationID(p, "request_id", type);
+      break;
+    }
+    case "system_pause_status_response": {
+      requireFields<SystemPauseStatusResponsePayload>(p, type, {
+        request_id: "required",
+        paused: "required",
+        reason: "optional",
+        paused_at: "optional",
+      });
+      correlationID(p, "request_id", type);
+      if (typeof p["paused"] !== "boolean")
+        fail(`${type}.paused must be boolean`);
+      if (!p["paused"]) {
+        if (p["reason"] !== undefined || p["paused_at"] !== undefined)
+          fail(`${type}.reason and paused_at require paused`);
+        break;
+      }
+      if (p["reason"] !== undefined) triageText(p, "reason", type, 400);
+      triageTime(p, "paused_at", type);
       break;
     }
     case "work_pulse_request": {

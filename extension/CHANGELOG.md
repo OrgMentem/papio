@@ -214,6 +214,10 @@ for the full pre-split extension history.
 - **Follow the citations of the current paper.** The arrow beside **+** in the
   popup now offers **Follow papers that cite this one**. It opens a filled-in
   watch form in the inbox and saves nothing by itself.
+- **The popup says when *papio* is paused.** After `papio pause`, it shows since
+  when, the reason if you gave one, and how to continue. The extension stays
+  connected, and papers you open yourself still open. Needs the matching
+  daemon.
 - **A handoff at the OpenAthens redirector is a redirect, not a sign-in
   page.** For an institution whose daemon config sets `openathens_domain`,
   *papio* opens the paper's DOI through

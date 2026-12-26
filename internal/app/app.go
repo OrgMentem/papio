@@ -41,6 +41,7 @@ import (
 	"papio/internal/resolver"
 	"papio/internal/routes"
 	"papio/internal/store"
+	"papio/internal/syspause"
 	"papio/internal/work"
 	"papio/internal/zotio"
 )
@@ -150,6 +151,10 @@ type Service struct {
 	// for it instead of failing while it is closed (see zotero_desktop.go).
 	ZoteroDesktop ZoteroDesktop
 	Notifier      notify.Sink
+	// Pause is the daemon-wide acquisition pause. A pass checks it between
+	// steps and stops with syspause.ErrPaused, leaving the job where it is.
+	// Nil is never paused.
+	Pause *syspause.Gate
 	// Delivery is ADR-0017's document-delivery/ILL service (Decisions 1,
 	// 3A-3C, 4). Nil disables the feature entirely: exhaustedCandidates
 	// falls back to its pre-ADR-0017 OpenURL/no_entitlement behavior
@@ -549,6 +554,9 @@ func (s *Service) Process(ctx context.Context, row *job.Row) (err error) {
 	// job id in its signature.
 	ctx = budget.WithJobID(ctx, row.ID)
 
+	if err := s.Pause.Check(ctx); err != nil {
+		return err
+	}
 	switch row.State {
 	case job.StateQueued, job.StateRetryWait:
 		err = s.Jobs.Transition(ctx, row.ID, row.State, job.StateResolving,
@@ -831,6 +839,9 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 		return nil, plan, err
 	}
 	plan.merge(enrichPMIDPlan)
+	if err := s.Pause.Check(ctx); err != nil {
+		return nil, plan, err
+	}
 	enrichDOIPlan, err := s.enrichDOIWork(ctx, row)
 	if err != nil {
 		return nil, plan, err
@@ -852,6 +863,9 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 		name := entry.Adapter.Name()
 		if !row.Policy.SourceAllowed(name) || !entry.Policy.Enabled {
 			continue
+		}
+		if err := s.Pause.Check(ctx); err != nil {
+			return nil, plan, err
 		}
 		attempt, err := s.Jobs.StartAttempt(ctx, row.ID, 0, "resolve", name)
 		if err != nil {
@@ -1087,6 +1101,9 @@ func (s *Service) expandLandingSeeds(ctx context.Context, row *job.Row, live map
 	}
 	inserted := false
 	for _, seed := range seeds {
+		if err := s.Pause.Check(ctx); err != nil {
+			return inserted, err
+		}
 		pdfURL, err := s.LandingReader.PDFURLFor(ctx, seed.landingURL)
 		if ctx.Err() != nil {
 			return inserted, ctx.Err()
@@ -1304,6 +1321,9 @@ type VersionRelations interface {
 // Provider failures remain optional; persistence failures abort the pass.
 // A nonempty search basis must be recorded only after its candidates persist.
 func (s *Service) resolveSiblings(ctx context.Context, row *job.Row, atBoundary bool) ([]resolver.Candidate, retryPlan, string, error) {
+	if err := s.Pause.Check(ctx); err != nil {
+		return nil, retryPlan{}, "", err
+	}
 	typed, plan, err := s.typedSiblings(ctx, row)
 	if err != nil {
 		return nil, plan, "", err
@@ -1352,6 +1372,9 @@ func (s *Service) resolveSiblings(ctx context.Context, row *job.Row, atBoundary 
 		name := entry.Adapter.Name()
 		if !row.Policy.SourceAllowed(name) || !entry.Policy.Enabled {
 			continue
+		}
+		if err := s.Pause.Check(ctx); err != nil {
+			return nil, plan, "", err
 		}
 		// The attempts.stage CHECK allows only resolve/fetch/validate; the
 		// sibling pass is a resolve-stage attempt distinguished by its detail.
@@ -1903,6 +1926,9 @@ func (s *Service) enrich(ctx context.Context, row *job.Row, anchor job.Submitted
 		if entry.Enricher == nil || row.Work.HasFetchableIdentifier() {
 			break
 		}
+		if err := s.Pause.Check(ctx); err != nil {
+			return plan, err
+		}
 		name := entry.Name
 		if name == "" {
 			name = config.SourceCrossrefMetadata
@@ -2188,6 +2214,11 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			// nor discard (it would touch shared candidate rows): abandon.
 			return
 		}
+		if errors.Is(err, syspause.ErrPaused) {
+			// Untried candidates remain, so this pass has no verdict yet. The
+			// row stays fetching and the pass after resume tries it again.
+			return
+		}
 		var unpromoted *unpromotedError
 		if conflict && err == nil || errors.As(err, &unpromoted) {
 			// An unpromoted file is a validated answer: parking the job on
@@ -2285,6 +2316,9 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 		}
 	}
 	for {
+		if err := s.Pause.Check(ctx); err != nil {
+			return err
+		}
 		stored, err := s.Jobs.NextPendingCandidate(ctx, row.ID)
 		if err != nil {
 			return err
@@ -3052,6 +3086,10 @@ func (s *Service) handoffGateWithProbe(ctx context.Context, w work.Work, resolve
 // The action detail carries the live OA URL solely for the browser bridge; it
 // is never copied into job events or protocol metadata.
 func (s *Service) exhaustedCandidates(ctx context.Context, row *job.Row, from, reason string, terminal job.TerminalReason, oaBrowserURL string) error {
+	// The routes below can send a registry probe or a delivery request.
+	if err := s.Pause.Check(ctx); err != nil {
+		return err
+	}
 	mode := s.Config.EffectiveAccessMode(row.Policy.AccessMode)
 	decision := job.InstitutionCutoverDecision{
 		Blocker:                job.InstitutionCutoverBlockerNone,

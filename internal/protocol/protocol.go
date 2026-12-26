@@ -1075,6 +1075,10 @@ const (
 	MsgAdapterControlRequest     = "adapter_control_request"
 	MsgAdapterControlResponse    = "adapter_control_response"
 	MsgAdapterControlApplyResult = "adapter_control_apply_result"
+	// The daemon-wide pause (pause.go): job-free and read-only, so the
+	// browser can show the pause but never set or lift it.
+	MsgSystemPauseStatusRequest  = "system_pause_status_request"
+	MsgSystemPauseStatusResponse = "system_pause_status_response"
 )
 
 // EffectPermitFeature negotiates durable reconciliation before an irreversible
@@ -2928,6 +2932,7 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 		}
 	}
 	if (env.Type == MsgInstitutionalReconcileRequest || env.Type == MsgInstitutionalReconcileResponse || env.Type == MsgDevReload ||
+		env.Type == MsgSystemPauseStatusRequest || env.Type == MsgSystemPauseStatusResponse ||
 		env.Type == MsgAdapterControlRequest || env.Type == MsgAdapterControlResponse || env.Type == MsgAdapterControlApplyResult) && env.JobID != "" {
 		return nil, fmt.Errorf("browser message: type %q must not carry job_id", env.Type)
 	}
@@ -3012,6 +3017,22 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 		p := &WorkPulseResponsePayload{}
 		err = decodeTriagePayload(env.Payload, payloadFields, "work_pulse_response",
 			[]string{"request_id", "schema", "generated_at"}, p)
+		if err == nil {
+			err = p.validate()
+		}
+		msg.Payload = p
+	case MsgSystemPauseStatusRequest:
+		p := &SystemPauseStatusRequestPayload{}
+		err = decodeTriagePayload(env.Payload, payloadFields, "system_pause_status_request",
+			[]string{"request_id"}, p)
+		if err == nil {
+			err = p.validate()
+		}
+		msg.Payload = p
+	case MsgSystemPauseStatusResponse:
+		p := &SystemPauseStatusResponsePayload{}
+		err = decodeTriagePayload(env.Payload, payloadFields, "system_pause_status_response",
+			[]string{"request_id", "paused"}, p)
 		if err == nil {
 			err = p.validate()
 		}

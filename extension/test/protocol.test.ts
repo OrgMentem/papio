@@ -2024,6 +2024,17 @@ test("new protocol frames parse with all optional fields and round-trip", () => 
       { request_id: "request-pulse-001", schema_versions: [1] },
     ],
     ["work_pulse_response", pulsePayload()],
+    ["system_pause_status_request", { request_id: "request-pause-001" }],
+    ["system_pause_status_response", { request_id: "request-pause-001", paused: false }],
+    [
+      "system_pause_status_response",
+      {
+        request_id: "request-pause-001",
+        paused: true,
+        reason: "library maintenance",
+        paused_at: "2026-01-02T03:04:05Z",
+      },
+    ],
     [
       "activity_page_request",
       {
@@ -2087,6 +2098,26 @@ test("new protocol frames parse with all optional fields and round-trip", () => 
   }
 });
 
+test("the pause status carries its time exactly while paused, and never a job", () => {
+  const request_id = "request-pause-001";
+  for (const payload of [
+    { request_id, paused: true },
+    { request_id, paused: true, paused_at: "yesterday" },
+    { request_id, paused: false, reason: "library maintenance" },
+    { request_id, paused: false, paused_at: "2026-01-02T03:04:05Z" },
+    { request_id, paused: "yes" },
+  ])
+    expect(() =>
+      parseBrowserMessage(protocolFrame("system_pause_status_response", payload)),
+    ).toThrow();
+  expect(() =>
+    parseBrowserMessage({
+      ...protocolFrame("system_pause_status_request", { request_id }),
+      job_id: "job_0123456789",
+    }),
+  ).toThrow("must not carry job_id");
+});
+
 test("new protocol frames reject unknown and null fields", () => {
   const payloads: Array<[BrowserMessageType, Record<string, unknown>]> = [
     [
@@ -2102,6 +2133,8 @@ test("new protocol frames reject unknown and null fields", () => {
     ["surface_presence_ack", { request_id: "request-001", accepted: true }],
     ["work_pulse_request", { request_id: "request-001", schema_versions: [1] }],
     ["work_pulse_response", pulsePayload()],
+    ["system_pause_status_request", { request_id: "request-001" }],
+    ["system_pause_status_response", { request_id: "request-001", paused: false }],
     ["activity_page_request", { request_id: "request-001" }],
     [
       "activity_page_response",

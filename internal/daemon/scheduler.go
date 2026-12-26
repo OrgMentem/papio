@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"papio/internal/job"
+	"papio/internal/syspause"
 )
 
 // LeaseStore is the durable scheduler-facing portion of job.Store. job.Store
@@ -147,6 +148,9 @@ func (rs MaintenanceRunners) runnerNames() []string {
 // runnerName names one maintenance runner for diagnostics. Pointer receivers
 // report their concrete type; disambiguateRunnerNames makes repeats unique.
 func runnerName(r MaintenanceRunner) string {
+	if gated, ok := r.(pausedRunner); ok {
+		r = gated.MaintenanceRunner
+	}
 	name := fmt.Sprintf("%T", r)
 	if name == "" || name == "<nil>" {
 		return "unknown"
@@ -189,6 +193,8 @@ type SchedulerConfig struct {
 	MaintenanceInterval time.Duration
 	// Background loops start with maintenance and stop with it.
 	Background []BackgroundRunner
+	// Paused, when set, keeps workers from claiming jobs while it reports true.
+	Paused func(context.Context) bool
 }
 
 // Scheduler claims durable jobs and processes them while renewing their lease.
@@ -522,6 +528,12 @@ func (s *Scheduler) sweepTerminalQuarantine(ctx context.Context) {
 }
 func (s *Scheduler) worker(ctx context.Context, owner string) error {
 	for {
+		if s.Config.Paused != nil && s.Config.Paused(ctx) {
+			if err := waitContext(ctx, s.Config.PollInterval); err != nil {
+				return err
+			}
+			continue
+		}
 		row, err := s.Store.ClaimNext(ctx, owner, s.Config.LeaseDuration)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -606,7 +618,9 @@ func (s *Scheduler) processLease(ctx context.Context, row *job.Row, owner string
 		}
 	default:
 	}
-	if leaseLost {
+	// A paused processor stopped between two steps. The job keeps its state
+	// and, with the lease released below, is claimed again after resume.
+	if leaseLost || errors.Is(processErr, syspause.ErrPaused) {
 		processErr = nil
 	}
 	if ctx.Err() == nil {

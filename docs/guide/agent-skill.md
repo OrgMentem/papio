@@ -124,6 +124,10 @@ The one sanctioned exception is *papio*'s own paced drive (`papio drive`), and
 only the user turns it on in the config. An agent may read `papio drive status`
 and may run `papio drive pause`; resuming the drive is the user's decision.
 
+The same applies to `papio pause`, which stops all automatic work. An agent may
+pause *papio*, but only the user runs `papio resume`. A paused paper stays
+queued, so do not submit it again.
+
 ### Identity review records a human verdict
 
 Only resolve an open `verify_identity` action. The action detail names a local

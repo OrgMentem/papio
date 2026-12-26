@@ -15,6 +15,7 @@ import (
 	"papio/internal/config"
 	"papio/internal/job"
 	"papio/internal/notify"
+	"papio/internal/syspause"
 )
 
 // Principal names the pacer in the handoff.opened audit event. It is an
@@ -54,6 +55,7 @@ const (
 const (
 	BlockDisabled      = "disabled"
 	BlockPaused        = "paused"
+	BlockSystemPaused  = "system_paused"
 	BlockQuietHours    = "quiet_hours"
 	BlockHolderAbsent  = "holder_absent"
 	BlockRateLimit     = "rate_limit"
@@ -112,7 +114,10 @@ type Pacer struct {
 	Config   config.Config
 	Browser  Focuser
 	Notifier notify.Sink
-	Now      func() time.Time
+	// SystemPause is the daemon-wide acquisition pause (papio pause). It
+	// blocks opens without changing the drive's own pause.
+	SystemPause *syspause.Gate
+	Now         func() time.Time
 
 	// mu serializes a pass against pause/resume so an operator's pause can
 	// never interleave between the pass's checks and its open.
@@ -649,6 +654,9 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 	}
 	if eval.Paused || (eval.shared != nil && cfg.Enabled) {
 		block(BlockPaused)
+	}
+	if p.SystemPause.Paused(ctx) {
+		block(BlockSystemPaused)
 	}
 
 	// Sign-in gates. One sign-in slot serves every paper at an institution,
