@@ -337,14 +337,14 @@ func TestExportWithFilesRefusesUnusableCombinationsBeforeAnyWork(t *testing.T) {
 		"output is a PDF":           {[]string{"ledger", "--format", "ris", "-o", paper, "--force"}, "names a PDF"},
 		"output is a linked PDF":    {[]string{"ledger", "--with-files", "--format", "ris", "-o", paper, "--force"}, "names a PDF"},
 		"output is where copies go": {[]string{"ledger", "--with-files=" + pdfs, "--format", "ris", "-o", filepath.Join(pdfs, "copy.pdf"), "--force"}, "names a PDF"},
-		"csl-json":         {[]string{"ledger", "--with-files"}, "no attachment field"},
-		"stdout":           {[]string{"ledger", "--with-files=" + pdfs, "--format", "ris"}, "requires -o"},
-		"existing output":  {[]string{"ledger", "--with-files=" + pdfs, "-o", existing}, "--force"},
-		"space form":       {[]string{"job", "job-1", "--with-files", "./out", "--format", "ris"}, "--with-files=./out"},
-		"space form, none": {[]string{"ledger", "--with-files", "./out", "--format", "ris"}, "--with-files=./out"},
-		"empty":            {[]string{"ledger", "--with-files=", "--format", "ris"}, "directory is empty"},
-		"unlinkable":       {[]string{"ledger", "--with-files=" + pdfs + "{", "-o", filepath.Join(dir, "new.bib")}, "unbalanced braces"},
-		"other command":    {[]string{"watch", "1", "--with-files"}, "unknown flag"},
+		"csl-json":                  {[]string{"ledger", "--with-files"}, "no attachment field"},
+		"stdout":                    {[]string{"ledger", "--with-files=" + pdfs, "--format", "ris"}, "requires -o"},
+		"existing output":           {[]string{"ledger", "--with-files=" + pdfs, "-o", existing}, "--force"},
+		"space form":                {[]string{"job", "job-1", "--with-files", "./out", "--format", "ris"}, "--with-files=./out"},
+		"space form, none":          {[]string{"ledger", "--with-files", "./out", "--format", "ris"}, "--with-files=./out"},
+		"empty":                     {[]string{"ledger", "--with-files=", "--format", "ris"}, "directory is empty"},
+		"unlinkable":                {[]string{"ledger", "--with-files=" + pdfs + "{", "-o", filepath.Join(dir, "new.bib")}, "unbalanced braces"},
+		"other command":             {[]string{"watch", "1", "--with-files"}, "unknown flag"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out, errOut bytes.Buffer
