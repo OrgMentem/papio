@@ -175,7 +175,7 @@ func TestLibKeyPMIDOnlyNoticeAndWithdrawal(t *testing.T) {
 	ctx := context.Background()
 	router := &fakeLibKey{lookup: libkey.Lookup{
 		Outcome:    libkey.OutcomeResolved,
-		Resolution: libkey.InstitutionResolution{IntegrityNotices: []string{libkey.NoticeRetraction}},
+		Resolution: libkey.InstitutionResolution{PMID: "12345678", IntegrityNotices: []string{libkey.NoticeRetraction}},
 	}}
 	svc, jobs := newLibKeyService(t, config.ModeAssisted, router)
 	notices := &fakeNotices{}
@@ -193,6 +193,7 @@ func TestLibKeyPMIDOnlyNoticeAndWithdrawal(t *testing.T) {
 	svc.lookUpLibKey(ctx, row)
 	router.cached = false
 	router.lookup.Resolution.DOI = "10.1002/example"
+	row.Work.DOI = router.lookup.Resolution.DOI
 	router.lookup.Resolution.IntegrityNotices = nil
 	svc.lookUpLibKey(ctx, row)
 	if len(notices.calls) != 2 || notices.calls[0].pmid != "12345678" || notices.calls[0].doi != "" ||

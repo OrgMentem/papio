@@ -68,18 +68,12 @@ func (s *Service) recordLibKeyLookup(ctx context.Context, row *job.Row, lookup l
 	if lookup.Outcome != libkey.OutcomeResolved || s.IntegrityNotices == nil {
 		return
 	}
-	// A PMID lookup requires a matching PMID in the response. A DOI
-	// lookup does not, so never link a PMID merely supplied with a DOI.
-	var pmid string
-	if _, err := work.NormalizeDOI(row.Work.DOI); err != nil {
-		pmid = row.Work.PMID
-	}
 	// A notice informs; it never holds the job (ADR-0016 Decision 3).
 	title := row.Work.Title
 	if title == "" {
 		title = res.Title
 	}
-	if err := s.IntegrityNotices.RecordReportedNotices(ctx, res.DOI, pmid, title, res.IntegrityNotices); err != nil {
+	if err := s.IntegrityNotices.RecordReportedNotices(ctx, res.DOI, res.PMID, title, res.IntegrityNotices); err != nil {
 		log.Printf("papio: recording LibKey integrity notices for %s: %v", row.ID, err)
 	}
 }

@@ -40,8 +40,9 @@ type DeliveryRoute struct{ URL string }
 // "best" link (ADR-0016 Decision 3). Nil fields were not offered, or named an
 // address the route policy refuses.
 type InstitutionResolution struct {
-	// DOI is the identifier the response echoed, or the requested one.
+	// Only carry identifiers the matched article actually names.
 	DOI              string
+	PMID             string
 	Title            string
 	IntegrityNotices []string
 	OpenCandidate    *resolver.Candidate
@@ -130,10 +131,11 @@ func decode(body io.Reader, maxBody int64, requested work.Work, inst config.Inst
 		return InstitutionResolution{}, err
 	}
 	policy := routePolicy{inst: inst, token: token}
-	if policy.carriesToken(doi) {
+	pmid, _ := work.NormalizePMID(string(record.PMID))
+	if policy.carriesToken(doi) || policy.carriesToken(pmid) {
 		return InstitutionResolution{}, errMalformed
 	}
-	res := InstitutionResolution{DOI: doi, Title: boundedTitle(record.Title)}
+	res := InstitutionResolution{DOI: doi, PMID: pmid, Title: boundedTitle(record.Title)}
 	if policy.carriesToken(res.Title) || policy.carriesToken(record.Title) {
 		res.Title = ""
 	}

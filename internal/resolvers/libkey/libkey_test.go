@@ -329,6 +329,19 @@ func TestLookupIsOffWithoutConsentOrIdentifier(t *testing.T) {
 	}
 }
 
+func TestLibKeyDOILookupKeepsOnlyReportedPMID(t *testing.T) {
+	for _, tc := range []struct{ field, want string }{
+		{`,"pmid":"001234"`, "1234"},
+		{"", ""},
+	} {
+		req := work.Work{DOI: testDOI, PMID: "1234"}
+		res, err := decode(strings.NewReader(record(tc.field)), 1<<20, req, apiInstitution(), testToken)
+		if err != nil || res.DOI != testDOI || res.PMID != tc.want {
+			t.Fatalf("reported identifiers = %q, %q, %v; want %q, %q", res.DOI, res.PMID, err, testDOI, tc.want)
+		}
+	}
+}
+
 func TestPMIDLookupRequiresTheEchoedPMID(t *testing.T) {
 	h := newHarness(200, `{"data":{"pmid":12345,"doi":"10.1000/Synthetic.1","contentLocation":"https://libkey.io/libraries/1234/articles/5"}}`)
 	got := h.router.Resolve(context.Background(), "", work.Work{PMID: "12345"})
