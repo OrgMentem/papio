@@ -1247,8 +1247,10 @@ the cancel, papio reads the job back. It exits nonzero if the job was already in
 another terminal state, so nothing was cancelled. An already-cancelled job is a
 successful no-op: papio exits zero.
 
-With filter flags instead of a job id, cancel every matching nonterminal job.
-That form needs --confirm; list the jobs first with --dry-run.
+With filter flags instead of a job id, list every matching nonterminal job and
+print an approval. Nothing changes until you run `papio jobs cancel --confirm
+<approval>`, which cancels exactly the listed jobs and skips any that changed
+since. An approval works once, until the daemon restarts.
 
 ```
 papio jobs cancel [<job-id>] [flags]
@@ -1256,14 +1258,15 @@ papio jobs cancel [<job-id>] [flags]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--confirm` | `bool` | `false` | confirm cancelling every job a filter matches |
+| `--confirm` | `string` |  | cancel exactly the jobs a preview listed, with the approval it printed |
 | `--consumer` | `string` |  | act on jobs submitted under this consumer name |
 | `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
 | `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
-| `--provider` | `string` |  | act on jobs from this provider host (and its subdomains) or source |
-| `--reason` | `string` |  | act on jobs with this reason, as printed by 'papio jobs failures' |
+| `--provider` | `string` |  | act on jobs from this provider host or source; '*.example.com' adds the subdomains |
+| `--reason` | `string` |  | act on jobs with this reason, exactly as 'papio jobs failures' prints it |
 | `--since` | `string` |  | act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time |
 | `--state` | `string` |  | act on jobs in this state |
+| `--terminal-reason` | `string` |  | act on jobs with this terminal reason |
 
 ### `papio jobs diagnose`
 
@@ -1440,11 +1443,12 @@ papio jobs redrive [<job-id>] [flags]
 | `--consumer` | `string` |  | act on jobs submitted under this consumer name |
 | `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
 | `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
-| `--provider` | `string` |  | act on jobs from this provider host (and its subdomains) or source |
-| `--reason` | `string` |  | act on jobs with this reason, as printed by 'papio jobs failures' |
+| `--provider` | `string` |  | act on jobs from this provider host or source; '*.example.com' adds the subdomains |
+| `--reason` | `string` |  | act on jobs with this reason, exactly as 'papio jobs failures' prints it |
 | `--revision` | `int64` | `0` | revision of the open manual download, open-access handoff, or terms action; 0 if no action is open |
 | `--since` | `string` |  | act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time |
 | `--state` | `string` |  | act on jobs in this state |
+| `--terminal-reason` | `string` |  | act on jobs with this terminal reason |
 
 ### `papio jobs refile`
 
@@ -1489,14 +1493,16 @@ Explicitly retry a failed, unavailable, or retry-wait job
 Return a failed, unavailable, or retry-wait job to resolving at once. The recheck
 wait for unavailable Zotero items does not delay it.
 
-With filter flags instead of a job id, retry every matching job. Take the
-values from `papio jobs failures`, and check the list with --dry-run:
+With filter flags instead of a job id, retry every matching job. --reason and
+--provider take the values `papio jobs failures` prints; --terminal-reason
+selects by why the job ended. --dry-run shows the list without changing it:
 
-  papio jobs retry --reason no_entitlement --provider example.com --since 7d --dry-run
+  papio jobs retry --terminal-reason no_entitlement --provider example.com --since 7d --dry-run
 
 The filter form acts on failed and unavailable jobs. A retry-wait job already
-has a scheduled attempt; name --state retry_wait to start those now. It skips a
-job whose document-delivery request may still be open at the library.
+has a scheduled attempt; name --state retry_wait to start those now. It puts
+one job per paper back to work and skips a paper another job has or is getting,
+and a job whose document-delivery request may still be open at the library.
 
 ```
 papio jobs retry [<job-id>] [flags]
@@ -1507,10 +1513,11 @@ papio jobs retry [<job-id>] [flags]
 | `--consumer` | `string` |  | act on jobs submitted under this consumer name |
 | `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
 | `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
-| `--provider` | `string` |  | act on jobs from this provider host (and its subdomains) or source |
-| `--reason` | `string` |  | act on jobs with this reason, as printed by 'papio jobs failures' |
+| `--provider` | `string` |  | act on jobs from this provider host or source; '*.example.com' adds the subdomains |
+| `--reason` | `string` |  | act on jobs with this reason, exactly as 'papio jobs failures' prints it |
 | `--since` | `string` |  | act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time |
 | `--state` | `string` |  | act on jobs in this state |
+| `--terminal-reason` | `string` |  | act on jobs with this terminal reason |
 
 ### `papio jobs show`
 

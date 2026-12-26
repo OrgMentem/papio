@@ -47,3 +47,15 @@ func TestHostRelayedFeatureReachesOnlyADeclaringHost(t *testing.T) {
 		t.Fatalf("promoted new host features = %v, want %v", got, b.Features)
 	}
 }
+
+// The recovery frames are new on the wire: a host that declared nothing gets
+// neither the history list nor the inbox retry, and keeps everything else.
+func TestAnOlderHostGetsNoRecoveryFeature(t *testing.T) {
+	b, _, _, _ := newBridge(t)
+	b.hostRelayed = protocol.HostRelayedFeatures
+	msgs, _ := runSync(t, b, hello())
+	got := firstOfType(msgs, protocol.MsgHelloAck).Payload.(*protocol.HelloAckPayload).Features
+	if slices.Contains(got, unavailableRecoveryFeature) || slices.Contains(got, triageRetryFeature) || !slices.Contains(got, statsFeature) {
+		t.Fatalf("old host features = %v", got)
+	}
+}

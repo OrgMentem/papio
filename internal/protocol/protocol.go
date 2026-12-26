@@ -1450,6 +1450,8 @@ var HostRelayedFeatures = []string{
 	// One line per feature, the same name the daemon advertises.
 	PageBulkPMCIDFeature, // a "pmcid" row in page_bulk status and start frames
 	ZoteroAutoFetchFeature,
+	UnavailableRecoveryFeature,
+	TriageRetryFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
