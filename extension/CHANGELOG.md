@@ -254,9 +254,10 @@ for the full pre-split extension history.
 - **Closing several papers at once shows one notice.** Two tabs closed
   together left two notice windows open, and *papio* could close only one. A
   page that never finishes loading holds up a notice for five seconds at most.
-- **A tab you drag out of the *papio* group stays open.** In tab-group mode,
-  after the browser had restarted the extension's background worker, *papio*
-  took your whole window for its own and closed such a tab with its paper.
+- **A tab you drag out of the *papio* group stays open.** In tab-group and
+  in-window mode, after the browser had restarted the extension's background
+  worker, *papio* took your whole window for its own and could close your tab
+  with its paper.
 - **A finished paper's tab closes in every window.** With papers in the tab
   groups of two windows, *papio* could close only those in the group it used
   last; the others stayed open for good.

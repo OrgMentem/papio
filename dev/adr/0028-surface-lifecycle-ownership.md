@@ -244,9 +244,10 @@ opener's group and papio never recorded.
   pinned and not in front of the operator is closed browser-locally once it is
   cold: last active at least the parked-surface cold window ago, or, where the
   browser does not report that, seen unrecorded by two passes that far apart.
-  Group membership is the only evidence. The work window is not: papio adopts
-  whichever window holds its tabs, which is the operator's own window whenever
-  the group sits there. The first build also swept the work window, and on
+  Group membership is the only evidence. The work window is not: the
+  operator's own tabs can be in it. papio adopts a window as its work window
+  only with the work-window setting, never with the tab-group or in-window
+  setting. The first build also swept the work window, and on
   2026-09-23 it closed the operator's own reading tab and several ungrouped
   tabs. The first-seen time lives in worker memory, keyed by tab id, never with
   a URL. A newborn child is warm by both measures, so the moment before it is

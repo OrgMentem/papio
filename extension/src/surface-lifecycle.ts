@@ -1337,14 +1337,14 @@ export class SurfaceLifecycle {
    * own fallback already handles that) or, worse, collide with a window
    * Chrome reassigned the same numeric id to after a restart.
    *
-   * With `groupIsContainer` papio's tabs sit in a group inside the operator's
-   * own window. That window is never adopted: every tab the operator moved
-   * out of the group would still count as papio's to close. A stored work
-   * window that still holds an owned tab is kept, so tabs from before a
-   * settings change are still retired. */
+   * A window is adopted only with `adoptable`, the work-window setting. In the
+   * other modes papio's tabs sit in the operator's own window, and every tab
+   * in an adopted window would count as papio's to close. A stored work window
+   * that still holds an owned tab is kept, so tabs from before a settings
+   * change are still retired. */
   async adoptWorkWindowFromOwnedMembers(
     ledger: Record<string, SurfaceBirthRecord>,
-    groupIsContainer: boolean,
+    adoptable: boolean,
   ): Promise<void> {
     if (this.deps.tabs.query === undefined) return;
     const owned: TabInfo[] = [];
@@ -1357,9 +1357,9 @@ export class SurfaceLifecycle {
     const current = this.ctx.store().workWindowID;
     if (current !== undefined && owned.some((tab) => tab.windowId === current))
       return;
-    const adopted = groupIsContainer
-      ? undefined
-      : owned.find((tab) => tab.windowId !== undefined)?.windowId;
+    const adopted = adoptable
+      ? owned.find((tab) => tab.windowId !== undefined)?.windowId
+      : undefined;
     if (adopted !== current) {
       await this.ctx.update((s) => {
         const next = { ...s };

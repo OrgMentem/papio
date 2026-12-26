@@ -32758,6 +32758,19 @@ test("a recorded tab the operator moved to their own papio group in another wind
   expect(h.tabs.removed).not.toContain(tab);
 });
 
+test("in-window mode does not adopt the operator's window after a worker restart", async () => {
+  const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["handoff_link_v1"] }));
+  await h.port.inbound(jobOffer("job_in_window"));
+  expect(trackedTab(h, "job_in_window")).toBeGreaterThanOrEqual(0);
+  const r = restartWorker(h);
+  await r.bridge.start();
+  await r.port.inbound(helloAck({ features: ["handoff_link_v1"] }));
+  expect(r.backend.store.workWindowID).toBeUndefined();
+});
+
 test("a page that never answers the toast injection does not block the toast", async () => {
   const { h } = await inPageHarness();
   await readerTab(h);

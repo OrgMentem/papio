@@ -5823,7 +5823,7 @@ export class Bridge {
       await this.reconcileHandoffGroups();
       await this.surfaces.adoptWorkWindowFromOwnedMembers(
         ledger,
-        (await this.handoffSurface()) === "tab-group",
+        (await this.handoffSurface()) === "work-window",
       );
       this.rehydrateBrowserHolderGenerationFromMaterializations();
       await this.surfaces.replayPendingCloseTombstones();
