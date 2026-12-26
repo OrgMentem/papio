@@ -2891,7 +2891,7 @@ export async function executePlannedPageEffect(
     // way or an entitled ProQuest docview refuses its own plan here.
     const normalizeTitle = (raw: string): string =>
       raw.toLowerCase().normalize("NFD")
-        .replace(/<\/?(?:i|b|u|em|strong|sub|sup|sc|scp|span)(?:\s[^<>]*)?\/?>/g, "")
+        .replace(/<\/?(?:(?:jats|mml):[a-z-]+|i|b|u|em|strong|sub|sup|sc|scp|span|italic|bold|math|mi|mn|mo|mrow|msub|msup)(?:\s[^<>]*)?\/?>/g, "")
         .replace(/\p{M}/gu, "")
         .replace(/[\p{Pd}\u2212]+/gu, " ")
         .replace(/[^\p{L}\p{N}\s]/gu, "")

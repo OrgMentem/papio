@@ -1209,6 +1209,8 @@ test("inline markup in a requested title is not a different work", () => {
   expect(kind("Escherichia coli growth in H2O", "<i>Escherichia coli</i> growth in H<sub>2</sub>O")).toBe("article");
   expect(kind("Escherichia coli growth", '<span style="font-variant:small-caps;">Escherichia</span> coli growth')).toBe("article");
   expect(kind("&lt;i&gt;Escherichia coli&lt;/i&gt; growth", "Escherichia coli growth")).toBe("article");
+  expect(kind("Escherichia coli growth", "<jats:italic>Escherichia</jats:italic> <italic>coli</italic> growth")).toBe("article");
+  expect(kind("Growth of x cells", "Growth of <mml:math><mml:mi>x</mml:mi></mml:math> cells")).toBe("article");
   // Only tags go: comparison signs and every word still count.
   expect(kind("Effects where p &lt; 0.05 and n &gt; 3", "Effects where p < 0.05 and n > 3")).toBe("article");
   expect(kind("Escherichia coli growth", "<i>Escherichia coli</i> decline")).toBe("wrong_work");
