@@ -225,6 +225,13 @@ func TestLoadReadsLegacyManifestIDAndFindsLatest(t *testing.T) {
 	}
 }
 
+func TestLibKeyAwaitingReasonIsInstitutional(t *testing.T) {
+	actions := []job.HumanAction{{Kind: "openurl_handoff", Status: "open", Detail: job.LibKeyResolverDetail}}
+	if got := awaitingReason(actions); got != "institutional" {
+		t.Fatalf("library handoff classified as %q", got)
+	}
+}
+
 func TestBuildReportClassifiesSeededJobsEventsAndActions(t *testing.T) {
 	manifest := &Manifest{
 		SchemaVersion: SchemaVersion, ID: "batch-deadbeef", CreatedAt: "2026-07-15T12:00:00Z", Label: "weekly", Collection: "Reading",

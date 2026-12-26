@@ -2536,7 +2536,11 @@ func (b *Bridge) institutionalRoute(ctx context.Context, jobID string, p *protoc
 	}
 	// Resolve the route before acquiring, but never return it unless the
 	// daemon-durable permit transaction commits.
-	routeURL, ok := b.resolveHumanActionURL(*action, *row)
+	routeURL, ok, routeErr := b.offerRoute(ctx, *row, action)
+	if routeErr != nil {
+		result.Outcome, result.Detail = "error", "handoff state is unavailable"
+		return b.frameInstitutionalRoute(jobID, result)
+	}
 	if !ok || routeURL == "" {
 		result.Outcome, result.Detail = "not_eligible", "no current institutional route is available"
 		return b.frameInstitutionalRoute(jobID, result)
@@ -12421,7 +12425,10 @@ jobLoop:
 				}
 			}
 		}
-		offer, err := b.offer(row, action, accessMode)
+		offer, err := b.offerHandoff(ctx, row, &action, accessMode, false)
+		if errors.Is(err, job.ErrConflict) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -12721,14 +12728,18 @@ jobLoop:
 					}
 					continue
 				}
-				offer, offerErr := b.offerAtURL(*row, handoff[id], accessMode, "", true)
+				action := handoff[id]
+				offer, offerErr := b.offerHandoff(ctx, *row, &action, accessMode, true)
+				if errors.Is(offerErr, job.ErrConflict) {
+					continue
+				}
 				if offerErr != nil {
 					return nil, offerErr
 				}
 				if err := b.jobs.S.AppendEvent(ctx, id, "browser.handoff_offered",
 					map[string]any{
-						"requires_auth": handoffNeedsSignIn(handoff[id]),
-						"safety_domain": actionSafetyDomain(b.cfg, *row, handoff[id]),
+						"requires_auth": handoffNeedsSignIn(action),
+						"safety_domain": actionSafetyDomain(b.cfg, *row, action),
 					}); err != nil {
 					log.Printf("papio: recording focused handoff offer for %s: %v", id, err)
 					continue
@@ -13051,6 +13062,14 @@ func (b *Bridge) serviceMaterializationCandidate(
 			return nil, nil
 		}
 	}
+	// A claimed tab may already be navigating. Only an eligible scaffold
+	// needs a new classification; issuance checks it again at navigation.
+	if current.Status == "eligible" {
+		if _, _, err := b.offerRoute(ctx, *row, &action); err != nil {
+			log.Printf("papio: selecting candidate route for %s: %v", id, err)
+			return nil, nil
+		}
+	}
 	// One sign-in per institution. While another job holds this institution's
 	// entry slot, offering this candidate can only produce a scaffold tab that
 	// is refused at bind ("another sign-in for this institution is in
@@ -13102,6 +13121,7 @@ func (b *Bridge) serviceMaterializationCandidate(
 		expected = nil
 	}
 	inst, _ := b.cfg.InstitutionFor(row.Policy.Resolver)
+	hosts = withPublisherRouteInstitutionHost(hosts, action, inst)
 	offerPayload := protocol.InstitutionalCandidateOfferPayload{
 		CandidateID: candidate.CandidateID, MaterializationKind: "browser_tab",
 		ExpiresAt:     expiresAt.UTC().Format(time.RFC3339),
@@ -14219,7 +14239,19 @@ func (b *Bridge) latestHandoffSafetyDomain(jobID string) string {
 }
 
 func (b *Bridge) offer(row job.Row, action job.HumanAction, accessMode string) (json.RawMessage, error) {
-	return b.offerAtURL(row, action, accessMode, "", false)
+	return b.offerHandoff(context.Background(), row, &action, accessMode, false)
+}
+
+func (b *Bridge) offerHandoff(ctx context.Context, row job.Row, action *job.HumanAction, accessMode string, forceNewEpoch bool) (json.RawMessage, error) {
+	target := ""
+	if _, retrieval := app.DocumentDeliveryRetrievalHandoffURL(action.Detail); !retrieval {
+		var err error
+		target, _, err = b.offerRoute(ctx, row, action)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return b.offerAtURL(row, *action, accessMode, target, forceNewEpoch)
 }
 
 func (b *Bridge) offerAtURL(row job.Row, action job.HumanAction, accessMode, directURL string, forceNewEpoch bool) (json.RawMessage, error) {

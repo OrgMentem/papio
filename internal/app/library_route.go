@@ -56,7 +56,9 @@ func (s *Service) LibraryRoute(row job.Row, after string) (detail, target string
 				break
 			}
 		}
-		if !duplicate {
+		// A resolver sometimes returns the institution's own OpenURL.
+		// Leave that URL for the final OpenURL attempt, not both attempts.
+		if !duplicate && (entry.detail != job.LibKeyResolverDetail || entry.route.URL != OpenURL(inst.OpenURLBase, row.Work)) {
 			return entry.detail, entry.route.URL
 		}
 	}
@@ -70,29 +72,56 @@ func (s *Service) LibraryHandoffDetail(row job.Row) string {
 	return InstitutionalOpenURLHandoffDetail
 }
 
-// ResolveActionURL serves the bridge and explicit opens. Only an explicit
-// non-preview request can warm an expired lookup outside the bridge lock.
-func (s *Service) ResolveActionURL(ctx context.Context, action job.HumanAction, row job.Row, refresh bool) (string, bool) {
-	target, ok := ResolveHumanActionURL(action, row, s.Config.InstitutionFor)
-	if !ok || action.Detail == job.OpenURLFallbackDetail || job.IsPublisherHandoff(action) {
-		return target, ok
+type ActionRouteMode int
+
+const (
+	RoutePreview ActionRouteMode = iota
+	RouteOffer
+	RouteRefresh
+)
+
+// ResolveActionURL selects the target and its route class from one cache read.
+// Only explicit opens may refresh. Previews (including reads inside a store
+// transaction) never write, and a cache change alone cannot relabel a live tab.
+func (s *Service) ResolveActionURL(ctx context.Context, action *job.HumanAction, row job.Row, mode ActionRouteMode) (string, bool, error) {
+	target, ok := ResolveHumanActionURL(*action, row, s.Config.InstitutionFor)
+	if !ok || action.Detail == job.OpenURLFallbackDetail || action.Detail == InstitutionalBookOpenURLHandoffDetail || job.IsPublisherHandoff(*action) {
+		return target, ok, nil
 	}
 	inst, found := s.Config.InstitutionFor(row.Policy.Resolver)
-	if !found || inst.LibKeyMode != config.LibKeyModeAPI || !row.Policy.SourceAllowed(config.SourceLibKey) || target != OpenURL(inst.OpenURLBase, row.Work) {
-		return target, ok
+	if !found {
+		return target, ok, nil
 	}
-	if refresh {
-		s.refreshLibKeyRoute(ctx, &row)
+	allowed := row.Policy.SourceAllowed(config.SourceLibKey)
+	detail := action.Detail
+	switch {
+	case allowed && inst.LibKeyMode == config.LibKeyModeLink && target == LibKeyURL(inst, row.Work):
+		detail = job.LibKeyHandoffDetail
+	case allowed && inst.LibKeyMode == config.LibKeyModeAPI && target == OpenURL(inst.OpenURLBase, row.Work):
+		if mode == RouteRefresh {
+			s.refreshLibKeyRoute(ctx, &row)
+		}
+		after := ""
+		switch action.Detail {
+		case job.LibKeyLandingDetail:
+			after = job.LibKeyHandoffDetail
+		case job.LibKeyResolverDetail:
+			after = job.LibKeyLandingDetail
+		}
+		if next, route := s.LibraryRoute(row, after); route != "" {
+			detail, target = next, route
+		} else if job.IsLibKeyHandoff(detail) {
+			detail = InstitutionalOpenURLHandoffDetail
+		}
+	case job.IsLibKeyHandoff(detail):
+		detail = InstitutionalOpenURLHandoffDetail
+	default:
+		return target, ok, nil
 	}
-	after := ""
-	switch action.Detail {
-	case job.LibKeyLandingDetail:
-		after = job.LibKeyHandoffDetail
-	case job.LibKeyResolverDetail:
-		after = job.LibKeyLandingDetail
+	if action.Kind == "openurl_handoff" && (mode == RouteRefresh || mode == RouteOffer && detail != action.Detail) {
+		if err := s.Jobs.BindLibraryRoute(ctx, action, detail); err != nil {
+			return "", false, err
+		}
 	}
-	if _, route := s.LibraryRoute(row, after); route != "" {
-		return route, true
-	}
-	return target, true
+	return target, true, nil
 }

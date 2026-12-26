@@ -74,6 +74,11 @@ func TestAccessHintClassifiesOpenAndInstitutionalAccess(t *testing.T) {
 			want:   "\topen access — no login needed",
 		},
 		{
+			name:   "unknown LibKey session",
+			action: job.HumanAction{Kind: "openurl_handoff", Detail: job.LibKeyLandingDetail},
+			want:   "\trun 'papio actions open'; sign in if the library asks",
+		},
+		{
 			name:   "institutional handoff",
 			action: job.HumanAction{Kind: "openurl_handoff", RequiresAuth: true, BlockedBy: "paywall"},
 			want:   "\tsign in to your institution first, then 'papio actions open'",

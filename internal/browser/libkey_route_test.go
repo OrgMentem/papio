@@ -30,12 +30,18 @@ func (f *fakeLibKeyRoutes) Resolve(context.Context, string, work.Work) libkey.Lo
 
 func TestLibKeyObservedLoginAndLegacyDelivery(t *testing.T) {
 	ctx := context.Background()
-	b, jobs, cfg, _ := newBridge(t)
+	b, jobs, cfg, _ := newBridgeWithHoldingsAndZotio(t, nil, nil, func(cfg *config.Config) {
+		cfg.Browser.LibKeyMode, cfg.Browser.LibKeyLibraryID = config.LibKeyModeLink, 42
+	})
 	id := park(t, jobs, "wr_libkey_gate", handoffWork())
 	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, job.LibKeyHandoffDetail, job.HandoffAccess(job.LibKeyHandoffDetail)); err != nil {
 		t.Fatal(err)
 	}
-	runSync(t, b, hello())
+	msgs, _ := runSync(t, b, hello())
+	offer := firstOfType(msgs, protocol.MsgJobOffer)
+	if offer == nil || !strings.HasPrefix(offer.Payload.(*protocol.JobOfferPayload).OpenURL, "https://libkey.io/libraries/42/") {
+		t.Fatalf("expected a LibKey offer: %+v", offer)
+	}
 	if err := b.outcome(ctx, id, "login-required", &protocol.ProviderOutcomePayload{Outcome: "human_auth_required"}); err != nil {
 		t.Fatal(err)
 	}

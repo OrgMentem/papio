@@ -1235,6 +1235,8 @@ func accessHint(action job.HumanAction) string {
 		return ""
 	}
 	switch {
+	case job.IsLibKeyHandoff(action.Detail) && !action.RequiresAuth:
+		return "\trun '" + next.Command + "'; sign in if the library asks"
 	case next.Instruction != "" && next.Command != "" && next.RequiresInstitutionalLogin:
 		return "\t'" + next.Command + "', sign in to your institution, then " + next.Instruction
 	case next.Instruction != "" && next.Command != "":

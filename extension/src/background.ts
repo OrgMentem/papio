@@ -2252,6 +2252,17 @@ function hostMatches(host: string, providerHosts: string[]): boolean {
   return providerHosts.some((h) => host === h || host.endsWith("." + h));
 }
 
+// Includes a password post back to the bare path, without the DOI target.
+function isProxyLogin(job: ActiveJob, location: URL | string): boolean {
+  if (!job.ezproxy_origin) return false;
+  try {
+    const url = typeof location === "string" ? new URL(location) : location;
+    return url.origin === job.ezproxy_origin && url.pathname === "/login";
+  } catch {
+    return false;
+  }
+}
+
 // Do not treat an arbitrary hyphen prefix as a subdomain. EZproxy's dash
 // encoding is ambiguous. Only recognize the packaged name or its www alias.
 function proxyAdapter(url: URL, job: ActiveJob, specs: AdapterSpec[]): AdapterSpec | undefined {
@@ -5728,9 +5739,27 @@ export class Bridge {
     }
   }
 
-  private async pageShowsCredentialField(tabID: number, loginPath: boolean): Promise<boolean> {
-    const page = await this.signInPage(tabID);
+  private pageShowsCredentialField(page: AgentPageObservation | undefined, loginPath: boolean): boolean {
     return !!page && (page.has_password || page.username_only_form || (loginPath && page.has_username));
+  }
+
+  /** Both the load event and the settle timer can end a wait. On the
+   * proxy's own /login, a failed read cannot distinguish a form from a
+   * refusal. Neither is evidence that the person finished signing in. */
+  private async handleProxyLogin(
+    job: ActiveJob, tabID: number, url: string, page: AgentPageObservation | undefined,
+  ): Promise<boolean> {
+    // Without a wait, keep the normal host-permission request available.
+    if (!page) return job.status === "auth_pending";
+    if (!ezproxyRefused(page.text)) return false;
+    if ((await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url ||
+      (findByJob(this.store, job.job_id)?.tab_id !== tabID && this.jobWaitingInPageTab(tabID)?.job_id !== job.job_id)) return true;
+    if (!this.resolverNoEntitlementSent.has(job.job_id) &&
+      this.send("provider_outcome", { outcome: "no_entitlement", detail: "EZproxy refused the destination." }, job.job_id)) {
+      this.resolverNoEntitlementSent.add(job.job_id);
+      await this.settleHandoffAfterOutcome(job.job_id, "no_entitlement");
+    }
+    return true;
   }
 
   /** A sign-in surface waits for a human, not for papio, so it does not hold
@@ -10220,7 +10249,7 @@ export class Bridge {
         continue;
       }
       if (url === undefined || !(isAuthenticationURL(url, job.ezproxy_origin) ||
-        (!isNonLandingURL(url, job.ezproxy_origin) && (await this.pageShowsCredentialField(pageTab, isSignInPathURL(url, job.ezproxy_origin))))))
+        (!isNonLandingURL(url, job.ezproxy_origin) && this.pageShowsCredentialField(await this.signInPage(pageTab), isSignInPathURL(url, job.ezproxy_origin)))))
         continue;
       // The wait may have ended while the page was read.
       if (findByJob(this.store, job.job_id)?.status !== "auth_pending") continue;
@@ -19784,7 +19813,7 @@ export class Bridge {
     ) {
       this.scheduleOpenAthensErrorRecheck(job, staleRecoveryEpoch);
     }
-    const proxyLogin = location.origin === job.ezproxy_origin && location.pathname === "/login";
+    const proxyLogin = isProxyLogin(job, location);
     const nonLanding = isNonLandingURL(url, job.ezproxy_origin);
     const adapter = this.deps.adapterSpecs.find((candidate) =>
       adapterSupportsHost(host, candidate),
@@ -19805,18 +19834,11 @@ export class Bridge {
     const loginPath = isSignInPathURL(url, job.ezproxy_origin);
     const page = change.status === "complete" && !nonLanding && (loginPath || job.status === "auth_pending")
       ? await this.signInPage(tabID) : undefined;
-    const credentialSignIn = !!page && (page.has_password || page.username_only_form || (loginPath && page.has_username));
-    if (proxyLogin && page && !credentialSignIn && ezproxyRefused(page.text)) {
-      if ((await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url ||
-        findByJob(this.store, job.job_id)?.tab_id !== tabID) return;
-      if (!this.resolverNoEntitlementSent.has(job.job_id) &&
-        this.send("provider_outcome", { outcome: "no_entitlement", detail: "EZproxy refused the destination." }, job.job_id)) {
-        this.resolverNoEntitlementSent.add(job.job_id);
-        await this.settleHandoffAfterOutcome(job.job_id, "no_entitlement");
-      }
-      return;
-    }
-    const successfulLanding = change.status === "complete" && !nonLanding && !credentialSignIn;
+    const credentialSignIn = this.pageShowsCredentialField(page, loginPath);
+    if (proxyLogin && change.status === "complete" && !credentialSignIn &&
+      await this.handleProxyLogin(job, tabID, url, page)) return;
+    const successfulLanding = change.status === "complete" && !nonLanding && !credentialSignIn &&
+      (!proxyLogin || page !== undefined);
     // Navigation-error precedence (dev/adr/0028-surface-lifecycle-ownership.md
     // Slice 1): a
     // failed top-frame load lands here as an unsuccessful document, same as
@@ -20129,7 +20151,7 @@ export class Bridge {
     if (isNonLandingURL(url, job.ezproxy_origin)) {
       // An identity-provider page: a wait the agent could not confirm is a
       // sign-in now.
-      if (isAuthenticationURL(url)) await this.confirmSignInWait(job);
+      if (isAuthenticationURL(url, job.ezproxy_origin)) await this.confirmSignInWait(job);
       return;
     }
     this.deps.setTimeout(() => {
@@ -20155,10 +20177,12 @@ export class Bridge {
       if (isAuthenticationURL(tab.url, job.ezproxy_origin)) await this.confirmSignInWait(job);
       return;
     }
-    if (await this.pageShowsCredentialField(tabID, isSignInPathURL(tab.url, job.ezproxy_origin))) {
+    const page = await this.signInPage(tabID);
+    if (this.pageShowsCredentialField(page, isSignInPathURL(tab.url, job.ezproxy_origin))) {
       await this.confirmSignInWait(job);
       return;
     }
+    if (isProxyLogin(job, tab.url) && await this.handleProxyLogin(job, tabID, tab.url, page)) return;
     if (!(await this.endSignInWait(job.job_id, tabID))) return;
     // Replay the landing so it is classified here: a page that has not
     // loaded is replayed as the URL change it is.
@@ -22011,7 +22035,8 @@ export class Bridge {
     }
     if (
       currentTab.url === undefined ||
-      isNonLandingURL(currentTab.url)
+      isNonLandingURL(currentTab.url, job.ezproxy_origin) ||
+      isProxyLogin(job, currentTab.url)
     )
       return false;
     let captured = false;

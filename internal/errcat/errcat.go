@@ -129,6 +129,9 @@ func explainOpenAction(action job.HumanAction) Explanation {
 		if next.RequiresInstitutionalLogin {
 			return Explanation{Category: "login_required", Guidance: "Open the paper, then sign in at your institution if the page asks. Open it again if the sign-in link expires.", Command: command}
 		}
+		if job.IsLibKeyHandoff(action.Detail) {
+			return Explanation{Category: "browser_fetch_pending", Guidance: "Open the library link. Sign in if the library asks.", Command: command}
+		}
 		return Explanation{Category: "browser_fetch_pending", Guidance: "An open-access copy needs a browser fetch. No login is required.", Command: command}
 	case "manual_download":
 		if next.Instruction == "" {

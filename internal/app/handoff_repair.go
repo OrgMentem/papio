@@ -157,9 +157,9 @@ func (r *HandoffRepairer) RunDue(ctx context.Context) error {
 		case s.pmidEnrichmentDue(ctx, row):
 			repair = pmidEnrichmentRepairReason
 		default:
-			// LibKey routes live in memory only (ADR-0016 Decision 6), so a
-			// restart leaves this job on the OpenURL until its route is
-			// looked up again: one request per pass.
+			// Warm at most one lookup per pass. Do not change the action
+			// here: an existing tab still reports outcomes for the route
+			// it received. The next offer binds the new route class.
 			if open[0].Detail != job.OpenURLFallbackDetail {
 				libKeyAsked = libKeyAsked || s.refreshLibKeyRoute(ctx, row)
 			}

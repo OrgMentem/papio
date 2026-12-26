@@ -94,6 +94,24 @@ for (const proxy of ["ezproxy.example.edu", "login.ezproxy.example.edu"]) {
     expect(observationOf(await h.decision(1)).page.host).toBe(new URL(article).hostname);
   });
 
+  test(`${proxy}: an unreadable return from the IdP keeps the wait through load and settle`, async () => {
+    const h = await open(loginHTML, [proxy]);
+    await h.arrive(tabID, "https://idp.example.edu/sso");
+    await until(() => h.job()?.status === "auth_pending" && !h.drives().has(jobID));
+    h.setBeforePage(() => { throw new Error("Cannot access contents of the page"); });
+    await h.arrive(tabID, `https://${proxy}/login`);
+    await h.fire(3_000);
+    expect(h.job()?.status).toBe("auth_pending");
+    expect(h.of("auth_returned")).toHaveLength(0);
+    expect(h.drives().has(jobID)).toBe(false);
+    expect(h.backend.store.authEvidenceByOrigin ?? {}).toEqual({});
+
+    h.setBeforePage(() => {});
+    await h.arrive(tabID, article);
+    await until(() => h.of("auth_returned").length === 1);
+    expect(h.job()?.status).toBe("awaiting_download");
+  });
+
   test(`${proxy}: a login page papio may not read proves no session`, async () => {
     const h = await open(loginHTML, [proxy]);
     h.setBeforePage(() => { throw new Error("Cannot access contents of the page"); });
@@ -162,6 +180,24 @@ test("the packaged adapter downloads the captured Springer article through the p
   const h = await publisherHandoff(publisher);
   expect(h.job()?.adapter_id).toBe("springer");
   expect(h.downloads.started[0]?.url).toBe(`https://${publisher}/content/pdf/${doi}.pdf`);
+});
+
+test("a rewritten Springer page the adapter cannot classify reaches the agent after the render window", async () => {
+  const url = `https://${publisher}/article/${doi}`;
+  const h = await harness({
+    providerHosts: [proxy], adapters,
+    job: { requires_auth: true, expected: { doi }, unknown_count: 0 },
+    sites: { [url]: articleHTML },
+  });
+  await Reflect.get(h.bridge, "upsertJobWithOffer").call(h.bridge, h.job(), route);
+  await h.arrive(tabID, url);
+  await until(() => h.job()?.unknown_count === 1);
+  expect(h.job()?.adapter_id).toBe("springer");
+  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+  h.advance(5_000);
+  await h.fire(2_500);
+  await h.started();
+  expect(observationOf(await h.decision(1)).page.host).toBe(publisher);
 });
 
 test("a proxy adapter needs permission for the actual rewritten host", async () => {

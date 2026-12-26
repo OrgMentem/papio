@@ -108,6 +108,14 @@ func TestWaitGuidance(t *testing.T) {
 	}
 }
 
+func TestExplainLibKeyDoesNotPromiseOpenAccess(t *testing.T) {
+	actions := []job.HumanAction{{ID: 21, Kind: "openurl_handoff", Status: "open", Detail: job.LibKeyHandoffDetail}}
+	got := ExplainWithOpenAction("awaiting_human", "", "", config.ModeDelegated, actions, config.Config{})
+	if got.Command != "papio actions open --action 21" || !strings.Contains(got.Guidance, "Sign in if") || strings.Contains(got.Guidance, "open-access") {
+		t.Fatalf("unknown library access: %+v", got)
+	}
+}
+
 func TestExplainWithOpenActionUsesReplacementManualDownload(t *testing.T) {
 	cfg := config.Config{AccessMode: config.ModeDelegated}
 	actions := []job.HumanAction{

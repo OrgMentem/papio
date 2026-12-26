@@ -564,7 +564,7 @@ func awaitingReason(actions []job.HumanAction) string {
 		case "terms_acceptance_required":
 			return "terms"
 		case "openurl_handoff":
-			if !action.RequiresAuth {
+			if !action.RequiresAuth && !job.IsLibKeyHandoff(action.Detail) {
 				return "oa_browser"
 			}
 			return "institutional"

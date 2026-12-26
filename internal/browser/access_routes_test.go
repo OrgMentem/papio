@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"papio/internal/app"
 	"papio/internal/budget"
 	"papio/internal/config"
 	"papio/internal/fetch"
@@ -88,16 +89,16 @@ func TestEZproxyLibKeyCombinedHandoff(t *testing.T) {
 			if _, err := b.svc.Pause.Pause(ctx, "fixture"); err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := b.svc.ResolveActionURL(ctx, *action, *row, true); !ok || fixture.calls != 1 {
+			if _, ok, err := b.svc.ResolveActionURL(ctx, action, *row, app.RouteRefresh); err != nil || !ok || fixture.calls != 1 {
 				t.Fatal("paused refresh contacted provider")
 			}
 			if _, err := b.svc.Pause.Resume(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if target, _ := b.svc.ResolveActionURL(ctx, *action, *row, false); !strings.HasPrefix(target, "https://resolver.example.edu/openurl?") || fixture.calls != 1 {
+			if target, _, err := b.svc.ResolveActionURL(ctx, action, *row, app.RoutePreview); err != nil || !strings.HasPrefix(target, "https://resolver.example.edu/openurl?") || fixture.calls != 1 {
 				t.Fatal("cold preview should use OpenURL without a request")
 			}
-			if target, _ := b.svc.ResolveActionURL(ctx, *action, *row, true); target != want || fixture.calls != 2 {
+			if target, _, err := b.svc.ResolveActionURL(ctx, action, *row, app.RouteRefresh); err != nil || target != want || fixture.calls != 2 {
 				t.Fatalf("explicit refresh: %q (%d requests)", target, fixture.calls)
 			}
 			for _, schema := range []int64{2, 3, 5} {
@@ -124,8 +125,8 @@ func TestEZproxyLibKeyCombinedHandoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		offer := msg.Payload.(*protocol.JobOfferPayload)
-		target, ok := b.svc.ResolveActionURL(ctx, *action, *row, false)
-		if !ok || target != offer.OpenURL || !strings.HasPrefix(target, want) || offer.RequiresAuth != (i == 0 || i == 4) {
+		target, ok, err := b.svc.ResolveActionURL(ctx, action, *row, app.RoutePreview)
+		if err != nil || !ok || target != offer.OpenURL || !strings.HasPrefix(target, want) || offer.RequiresAuth != (i == 0 || i == 4) {
 			t.Fatalf("step %d: preview=%s offer=%+v", i, target, offer)
 		}
 		t.Logf("attempt %d: %s", i+1, target)

@@ -1993,7 +1993,14 @@ func actionRoute(ctx context.Context, raw json.RawMessage, system *bootstrap.Sys
 		}
 		// The store reads have finished. A real open may now warm the
 		// daemon's route cache before the bridge takes its focus lock.
-		target, ok := system.App.ResolveActionURL(ctx, action, *row, params.Refresh)
+		mode := app.RoutePreview
+		if params.Refresh {
+			mode = app.RouteRefresh
+		}
+		target, ok, err := system.App.ResolveActionURL(ctx, &action, *row, mode)
+		if err != nil {
+			return failure(err)
+		}
 		if !ok {
 			return marshal(ActionRouteResult{})
 		}
