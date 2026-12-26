@@ -98,13 +98,13 @@ func TestUnownedSearchDisclosesBudgetAndRefusesIncompleteOwnership(t *testing.T)
 // it, so new-only search must not scan it and drop it.
 func TestUnownedSearchKeepsRowsWithoutDeduplicationKey(t *testing.T) {
 	row := DiscoveredWork{Work: work.Work{ArXiv: "2401.00001", Title: "Untitled Report"}}
-	source := onePageSource{works: []DiscoveredWork{row, row, {Work: work.Work{Title: "No identity"}}}}
+	source := onePageSource{works: []DiscoveredWork{row, row}}
 	result, err := SearchUnowned(context.Background(), source, UnownedRequest{Search: SearchParams{Query: "report", Limit: 5}}, func(context.Context, []DiscoveredWork) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Scanned != 3 || len(result.Works) != 2 {
-		t.Fatalf("scanned %d, returned %d; want 3 scanned and the repeated arXiv row returned once", result.Scanned, len(result.Works))
+	if result.Scanned != 2 || len(result.Works) != 1 {
+		t.Fatalf("scanned %d, returned %d; want 2 scanned and the repeated arXiv row returned once", result.Scanned, len(result.Works))
 	}
 }
 

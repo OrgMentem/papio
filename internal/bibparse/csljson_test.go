@@ -174,11 +174,13 @@ func TestParseCSLJSONKeepsNameParticles(t *testing.T) {
 	records, err := parseCSLJSON([]byte(`[{"title":"T","author":[
 		{"given":"Vincent","non-dropping-particle":"van","family":"Gogh"},
 		{"given":"Alexis","dropping-particle":"de","family":"Tocqueville"},
-		{"given":"Ada","family":"Lovelace"}]}]`))
+		{"given":"Ada","family":"Lovelace"},
+		{"given":"Jean","non-dropping-particle":"d'","family":"Alembert"},
+		{"given":"Abu","non-dropping-particle":"al-","family":"Ghazali"}]}]`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := records[0].Authors, []string{"Vincent van Gogh", "Alexis de Tocqueville", "Ada Lovelace"}; !reflect.DeepEqual(got, want) {
+	if got, want := records[0].Authors, []string{"Vincent van Gogh", "Alexis de Tocqueville", "Ada Lovelace", "Jean d'Alembert", "Abu al-Ghazali"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("authors = %q, want %q", got, want)
 	}
 }

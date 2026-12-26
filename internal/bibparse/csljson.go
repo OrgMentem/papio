@@ -70,6 +70,15 @@ func parseCSLJSON(data []byte) ([]Record, error) {
 	return records, nil
 }
 
+// joinParticle puts a name particle before rest. An elided or hyphenated
+// particle ("d'", "al-") is written against the name.
+func joinParticle(particle, rest string) string {
+	if particle == "" || strings.HasSuffix(particle, "'") || strings.HasSuffix(particle, "’") || strings.HasSuffix(particle, "-") {
+		return particle + rest
+	}
+	return particle + " " + rest
+}
+
 func cslJSONAuthors(authors []cslJSONAuthor) []string {
 	result := make([]string, 0, len(authors))
 	for _, author := range authors {
@@ -77,8 +86,12 @@ func cslJSONAuthors(authors []cslJSONAuthor) []string {
 			result = append(result, author.Literal)
 			continue
 		}
+		family := strings.TrimSpace(author.Family)
+		for _, particle := range []string{author.NonDropping, author.Dropping} {
+			family = joinParticle(strings.TrimSpace(particle), family)
+		}
 		// Joining Fields drops the gaps that absent parts would leave.
-		name := strings.Join(strings.Fields(strings.Join([]string{author.Given, author.Dropping, author.NonDropping, author.Family}, " ")), " ")
+		name := strings.Join(strings.Fields(author.Given+" "+family), " ")
 		if name != "" {
 			result = append(result, name)
 		}
