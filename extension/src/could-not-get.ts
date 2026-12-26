@@ -116,8 +116,8 @@ export function mountCouldNotGet(): () => Promise<void> {
       if (reply.ok !== true || !Array.isArray(reply["items"])) return;
       total = Number(reply["total"]);
       const page = reply["items"] as UnavailableItem[];
-      if (page.length === 0) break;
       items.push(...page);
+      if (page.length < PAGE) break; // the last page
     } while (items.length < Math.min(wanted, total));
     const next = JSON.stringify([items, total]);
     if (next === shown) return; // keep focus where it is

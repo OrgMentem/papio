@@ -16079,6 +16079,7 @@ test("an inbox retry must carry a revision and nothing else", async () => {
 test("a connection that cannot carry retry offers none and sends none", async () => {
   const h = makeHarness();
   await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["triage_snapshot_v1", "triage_mutations_v1"] }));
   const row = { ...manualDownloadItem("job_retry_old_host_01"), ops: ["open", "retry", "dismiss"] };
   const snapshot = async (): Promise<unknown> => {
     const before = h.frames().filter((frame) => frame.type === "triage_snapshot_request").length;

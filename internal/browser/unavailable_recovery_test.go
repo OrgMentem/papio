@@ -177,8 +177,8 @@ func TestSweepsLeaveThePickerDirectoryAlone(t *testing.T) {
 func TestUnavailableListNamesAPaperWhoseTitleCleansToNothing(t *testing.T) {
 	b, jobs, _, _ := newBridge(t)
 	runSync(t, b, helloAs("1.2.3"))
-	identified := settleUnavailable(t, jobs, "wr_blank_doi", work.Work{DOI: "10.1002/blank", Title: "\x1b[31m\x07"})
-	anonymous := settleUnavailable(t, jobs, "wr_blank_none", work.Work{Title: "\x1b[31m"})
+	identified := settleUnavailable(t, jobs, "wr_blank_doi", work.Work{DOI: "10.1002/blank", Title: "\x1b\x07"})
+	anonymous := settleUnavailable(t, jobs, "wr_blank_none", work.Work{Title: "\x07\x1b"})
 
 	got := listUnavailable(t, b)
 	titles := map[string]string{}
