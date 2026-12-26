@@ -49,12 +49,17 @@ func (b *Bridge) forgetReviewedJob(ctx context.Context, request *protocol.Review
 	if action.Kind != "verify_identity" && action.Kind != "manual_download" {
 		return "error", "this review cannot be removed from the inbox"
 	}
-	_, err = b.svc.ForgetJob(ctx, action.JobID, job.ForgetOptions{OnlyUnfinished: true})
+	// Claim the displayed revision before cancellation. Another tab may have
+	// resolved or replaced the review since the list was read.
+	id, err := b.svc.DismissAction(ctx, action.ID, request.ExpectedRevision)
+	if err == nil {
+		_, err = b.svc.ForgetJob(ctx, id, job.ForgetOptions{OnlyUnfinished: true})
+	}
 	switch {
 	case errors.Is(err, app.ErrCompensationIncomplete):
 		log.Printf("papio: %v", err)
 		return "error", "the job was cancelled but not removed, because its document-delivery request could not be released; resolve that request, then run papio jobs forget"
-	case errors.Is(err, job.ErrConflict):
+	case errors.Is(err, job.ErrConflict), errors.Is(err, job.ErrHumanActionNotFound):
 		return "conflict", ""
 	case err != nil:
 		log.Printf("papio: removing reviewed job %s: %v", action.JobID, err)

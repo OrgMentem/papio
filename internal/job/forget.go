@@ -5,7 +5,6 @@ package job
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -88,13 +87,15 @@ func (js *Store) ForgetJob(ctx context.Context, jobID string, opts ForgetOptions
 	}
 	// The trace names no work and no digest: a digest identifies a published
 	// PDF as surely as its DOI does.
-	if err := insertEventTx(ctx, tx, jobID, now, "job.forgotten", map[string]any{"reason": reason}); err != nil {
-		return result, err
+	if result.Changed {
+		if err := insertEventTx(ctx, tx, jobID, now, "job.forgotten", map[string]any{"reason": reason}); err != nil {
+			return result, err
+		}
 	}
 	return result, tx.Commit()
 }
 
-// scrubJobTx deletes every row that says what the job acquired or how.
+// scrubJobTx removes acquisition history, not publication or import receipts.
 //
 // Batch membership and watch entries stay: they are the caller's own list of
 // works, and replaying the list converges through them. Effect permits and
@@ -102,14 +103,14 @@ func (js *Store) ForgetJob(ctx context.Context, jobID string, opts ForgetOptions
 func scrubJobTx(ctx context.Context, tx *sql.Tx, jobID, requestID string) error {
 	for _, statement := range []string{
 		`UPDATE job_artifacts SET candidate_id = NULL WHERE job_id = ?`,
-		`DELETE FROM exports WHERE job_id = ?`,
+		`DELETE FROM exports WHERE job_id = ? AND kind NOT IN ('zotio_apply', 'zotio_plan')`,
 		`DELETE FROM route_memory_witnesses WHERE job_id = ?`,
 		`DELETE FROM artifact_winners WHERE job_id = ?`,
 		`DELETE FROM validation_reports WHERE job_id = ?`,
 		`DELETE FROM attempts WHERE job_id = ?`,
 		`DELETE FROM human_actions WHERE job_id = ?`,
 		`DELETE FROM notification_intents WHERE job_id = ?`,
-		`DELETE FROM events WHERE job_id = ?`,
+		`DELETE FROM events WHERE job_id = ? AND kind <> 'job.forgotten'`,
 		// A cache hit makes another job's artifact cite this job's candidate:
 		// that row is the other job's licence and provenance (ADR-0007).
 		`DELETE FROM candidates WHERE job_id = ?1
@@ -223,8 +224,7 @@ func (js *Store) RecentlyForgotten(ctx context.Context, since time.Time) ([]stri
 
 // RescrubForgotten deletes rows that a worker or browser session wrote for a
 // tombstone after it was forgotten: a processor stopped by the cancellation
-// can still record the end of its attempt. It keeps a kept artifact, and it
-// writes only when there is something to delete.
+// can still record the end of its attempt.
 func (js *Store) RescrubForgotten(ctx context.Context, jobID string) error {
 	tx, err := js.S.DB().BeginTx(ctx, nil)
 	if err != nil {
@@ -234,12 +234,12 @@ func (js *Store) RescrubForgotten(ctx context.Context, jobID string) error {
 	var forgotten, dirty bool
 	var requestID string
 	if err := tx.QueryRowContext(ctx, `SELECT forgotten_at IS NOT NULL, work_request_id,
-		EXISTS(SELECT 1 FROM events WHERE job_id = ?1 AND kind NOT IN ('job.forgotten'))
+		EXISTS(SELECT 1 FROM events WHERE job_id = ?1 AND kind <> 'job.forgotten')
 		OR EXISTS(SELECT 1 FROM attempts WHERE job_id = ?1)
 		OR EXISTS(SELECT 1 FROM validation_reports WHERE job_id = ?1)
 		OR EXISTS(SELECT 1 FROM human_actions WHERE job_id = ?1)
 		OR EXISTS(SELECT 1 FROM notification_intents WHERE job_id = ?1)
-		OR EXISTS(SELECT 1 FROM artifact_publications WHERE job_id = ?1)
+		OR EXISTS(SELECT 1 FROM work_request_venues v JOIN jobs j ON j.work_request_id = v.work_request_id WHERE j.id = ?1)
 		OR EXISTS(SELECT 1 FROM identifiers i JOIN jobs j ON j.work_request_id = i.work_request_id WHERE j.id = ?1)
 		FROM jobs WHERE id = ?1`, jobID).Scan(&forgotten, &requestID, &dirty); err != nil {
 		return err
@@ -247,38 +247,14 @@ func (js *Store) RescrubForgotten(ctx context.Context, jobID string) error {
 	if !forgotten || !dirty {
 		return nil
 	}
-	traces, err := tx.QueryContext(ctx, `SELECT at, kind, detail_json FROM events
-		WHERE job_id = ? AND kind IN ('job.forgotten') ORDER BY seq`, jobID)
-	if err != nil {
-		return err
-	}
-	type trace struct{ at, kind, detail string }
-	var kept []trace
-	for traces.Next() {
-		var t trace
-		if err := traces.Scan(&t.at, &t.kind, &t.detail); err != nil {
-			_ = traces.Close()
-			return err
-		}
-		kept = append(kept, t)
-	}
-	if err := errors.Join(traces.Err(), traces.Close()); err != nil {
-		return err
-	}
 	if err := scrubJobTx(ctx, tx, jobID, requestID); err != nil {
 		return err
-	}
-	for _, t := range kept {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO events (job_id, at, kind, detail_json) VALUES (?, ?, ?, ?)`, jobID, t.at, t.kind, t.detail); err != nil {
-			return err
-		}
 	}
 	return tx.Commit()
 }
 
 const expiredHistorySQL = `j.forgotten_at IS NULL AND j.updated_at < ?
- AND j.state IN ('imported','unavailable','failed','cancelled')
+		   AND j.state IN ('imported','unavailable','failed','cancelled')
 		   AND NOT EXISTS (SELECT 1 FROM artifact_publications p WHERE p.job_id = j.id)
 		   AND NOT EXISTS (SELECT 1 FROM human_actions h WHERE h.job_id = j.id AND h.status = 'open')
 		   AND NOT EXISTS (SELECT 1 FROM publication_watches w WHERE w.job_id = j.id AND w.enabled = 1)
@@ -291,7 +267,7 @@ const expiredHistorySQL = `j.forgotten_at IS NULL AND j.updated_at < ?
 func (js *Store) ExpiredHistory(ctx context.Context, before time.Time, limit int) ([]string, error) {
 	return queryStrings(ctx, js.S.DB(), `
 		SELECT j.id FROM jobs j
- WHERE `+expiredHistorySQL+`
+		 WHERE `+expiredHistorySQL+`
 		 ORDER BY j.updated_at LIMIT ?`, store.FormatTime(before), limit)
 }
 

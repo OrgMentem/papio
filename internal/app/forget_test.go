@@ -161,6 +161,28 @@ func TestForgetWaitsForARunningZoteroImport(t *testing.T) {
 	}
 }
 
+func TestForgetDoesNotFollowTemporaryDirectoryIntoLinkedFiles(t *testing.T) {
+	svc, jobs := newTestService(t)
+	id := createFilingStateJob(t, jobs, "wr_linked", job.StateResolving)
+	staging := filepath.Join(svc.Config.DataDir, "zotio", "staging")
+	linked := filepath.Join(staging, id, "paper.pdf")
+	if err := os.MkdirAll(filepath.Dir(linked), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(linked, []byte(forgetBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("zotio", "staging"), filepath.Join(svc.Config.DataDir, suppliedPDFDirName)); err != nil {
+		t.Skip(err)
+	}
+	if _, err := svc.ForgetJob(context.Background(), id, job.ForgetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !fileExists(t, linked) {
+		t.Fatal("forget followed staging symlink and removed a linked file")
+	}
+}
+
 func TestRetentionOnlyCleansExpiredHistoryAndTemporaryFiles(t *testing.T) {
 	ctx := context.Background()
 	svc, jobs := newTestService(t)

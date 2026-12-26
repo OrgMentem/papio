@@ -24,6 +24,11 @@ If you configure the optional agent acquisition backend, the daemon also sends
 an observation of the publisher page to that backend (TypeSafe, an
 OpenAI-compatible endpoint, or a local command), as described below.
 
+**Acquisition history.** `papio jobs forget` and `retention.history_days` clear
+job history and private temporary files. They do not erase published PDFs,
+library attachments, import receipts, watch entries, batch manifests or previous
+snapshots. SQLite can retain deleted data in unused pages until it reuses them.
+
 ## Requests to third-party services
 
 Every destination below is contacted directly by the daemon on your computer. Most

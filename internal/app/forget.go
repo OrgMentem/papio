@@ -57,6 +57,18 @@ func (s *Service) cleanForgotten(id string) error {
 	defer root.Close()
 	var errs []error
 	for _, dir := range []string{"quarantine", suppliedPDFDirName, componentStagingDirName} {
+		info, err := root.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !info.IsDir() {
+			errs = append(errs, fmt.Errorf("not a private staging directory: %s", dir))
+			continue
+		}
 		errs = append(errs, root.RemoveAll(filepath.Join(dir, id)))
 	}
 	return errors.Join(errs...)
@@ -86,10 +98,11 @@ func (r *RetentionSweeper) RunDue(ctx context.Context) error {
 
 	now := s.Now()
 	if days := s.Config.Retention.HistoryDays; days > 0 {
-		due, err := s.Jobs.ExpiredHistory(ctx, now.AddDate(0, 0, -days), retentionBatch)
+		before := now.AddDate(0, 0, -days)
+		due, err := s.Jobs.ExpiredHistory(ctx, before, retentionBatch)
 		errs = append(errs, err)
 		for _, id := range due {
-			if _, err := s.ForgetJob(ctx, id, job.ForgetOptions{Before: now.AddDate(0, 0, -days)}); err != nil && !errors.Is(err, job.ErrConflict) {
+			if _, err := s.ForgetJob(ctx, id, job.ForgetOptions{Before: before}); err != nil && !errors.Is(err, job.ErrConflict) {
 				errs = append(errs, err)
 			}
 		}
