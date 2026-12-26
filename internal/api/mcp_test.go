@@ -61,6 +61,22 @@ func TestMCPCallRecordsThePrincipalAndKeepsAgentRefusals(t *testing.T) {
 	}
 }
 
+func TestEventsAfterCursorIgnoresMalformedHistory(t *testing.T) {
+	system := testSystem(t)
+	result, err := system.Store.DB().Exec(`INSERT INTO events(at, kind, detail_json) VALUES ('2026-07-15T12:00:00Z', 'job.created', '{')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cursor EventCursor
+	if rpcErr := callMethod(t, Router(system), "events.cursor_v1", struct{}{}, &cursor); rpcErr != nil || cursor.Seq != want {
+		t.Fatalf("cursor = %+v, %v; want seq %d", cursor, rpcErr, want)
+	}
+}
+
 // TestEventsAfterStaysInsideTheTransportCap walks events whose stored details
 // pass the 1 MiB result cap together, and one that passes it alone. Every event
 // must still arrive once: a page that failed would hold the cursor there.

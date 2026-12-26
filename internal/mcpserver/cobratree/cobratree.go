@@ -493,7 +493,7 @@ func commandTakesArgs(cmd *cobra.Command) bool {
 // parameters.
 func visitSafeFlags(cmd *cobra.Command, visit func(*pflag.Flag)) {
 	safe := func(flag *pflag.Flag) {
-		if flag.Hidden || flag.Deprecated != "" {
+		if flag.Hidden || flag.Deprecated != "" || len(flag.Annotations["mcp:hidden"]) > 0 {
 			return
 		}
 		visit(flag)

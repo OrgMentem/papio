@@ -167,7 +167,7 @@ var commandClassification = map[string]commandClass{
 	"papio grabs binds":                {kind: kindEnvelope, rowKey: "binds", rpcMethods: []string{"grabs.binds_v2", "grabs.binds"}},
 	"papio grabs suggest":              {kind: kindStructured, args: []string{"grab_01"}, rpcMethods: []string{"grabs.suggest"}},
 	"papio grabs confirm":              {kind: kindStructured, args: []string{"grab_01", "--job", "job_01"}, rpcMethods: []string{"grabs.confirm"}},
-	"papio activity":                   {kind: kindEnvelope, rowKey: "entries", rpcMethods: []string{"activity.list", "events.after_v1"}},
+	"papio activity":                   {kind: kindEnvelope, rowKey: "entries", rpcMethods: []string{"activity.list", "events.cursor_v1", "events.after_v1"}},
 	"papio failures":                   {kind: kindEnvelope, rowKey: "failures", rpcMethods: []string{"failures.list_v1"}},
 	"papio jobs list":                  {kind: kindEnvelope, rowKey: "jobs", rpcMethods: []string{"jobs.list_v3", "jobs.list_v2", "jobs.list"}},
 	"papio jobs unfiled":               {kind: kindEnvelope, rowKey: "jobs", rpcMethods: []string{"jobs.unfiled"}},

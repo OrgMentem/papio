@@ -165,6 +165,8 @@ One line each; run `papio <command> --help` for the full flag set.
   imported, failed/unavailable. `--follow` refreshes every 2s (interactive only — do not
   use it from an agent).
 - **`activity --limit N [--job <id>]`** — Newest-first daemon event feed.
+  `activity --follow --json` streams new events oldest first, one per line. Run it
+  in the background. Resume with `--after-seq <seq>` and the last sequence you handled.
 - **`campaign import <file> --auto`** — Stage and submit a bibliography of up to 5,000 records
   unattended: the daemon sends each chunk of 50 when earlier works finish or wait on the user.
   Without `--auto`, `campaign start <id>` does the same for a staged campaign. Start one only on

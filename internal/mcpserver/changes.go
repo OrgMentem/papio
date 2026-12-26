@@ -34,6 +34,15 @@ type Change struct {
 	Detail json.RawMessage `json:"detail,omitempty"`
 }
 
+// EventChange formats a daemon event for both papio_changes and CLI NDJSON.
+func EventChange(event api.EventRow) Change {
+	change := Change{Seq: event.Seq, JobID: event.JobID, At: event.At, Kind: event.Kind}
+	if event.DetailJSON != "{}" && json.Valid([]byte(event.DetailJSON)) {
+		change.Detail = json.RawMessage(event.DetailJSON)
+	}
+	return change
+}
+
 // ChangesOutput is one page of the change feed. NextSeq is the cursor for the
 // following call: the seq of the last returned change, or the caller's
 // after_seq when the page is empty.
@@ -101,11 +110,7 @@ func handleChanges(connect Connector) server.ToolHandlerFunc {
 		}
 		output := ChangesOutput{Changes: make([]Change, 0, len(page.Events)), Truncated: page.Truncated, NextSeq: afterSeq}
 		for _, event := range page.Events {
-			change := Change{Seq: event.Seq, JobID: event.JobID, At: event.At, Kind: event.Kind}
-			if event.DetailJSON != "{}" && json.Valid([]byte(event.DetailJSON)) {
-				change.Detail = json.RawMessage(event.DetailJSON)
-			}
-			output.Changes = append(output.Changes, change)
+			output.Changes = append(output.Changes, EventChange(event))
 			output.NextSeq = event.Seq
 		}
 		return jsonToolResult(output)

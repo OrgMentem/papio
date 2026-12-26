@@ -224,7 +224,10 @@ papio activity [flags]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--after-seq` | `int64` | `0` | with --follow, start after this sequence number (the seq of the last event you handled); 0 replays the whole history, omitted starts at the newest event |
+| `--batch` | `string` |  | with --follow, only events for jobs in this batch (a batch ID or "latest") |
 | `--before-seq` | `int64` | `0` | show only events older than this sequence number (the seq of the last row of the previous page); 0 starts at the newest |
+| `--follow` | `bool` | `false` | print new events oldest first until interrupted, across daemon restarts; with --json, one compact event per line (NDJSON) |
 | `--job` | `string` |  | filter activity to one job ID |
 | `--limit` | `int` | `30` | maximum activity rows (1-200) |
 

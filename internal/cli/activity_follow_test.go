@@ -15,7 +15,7 @@ import (
 	"papio/internal/api"
 	"papio/internal/config"
 	"papio/internal/ipc"
-	"papio/internal/store"
+	"papio/internal/mcpserver"
 )
 
 // followScript answers events.after_v1 from an in-memory log, failing the
@@ -23,7 +23,8 @@ import (
 // the last scripted failure.
 type followScript struct {
 	t       *testing.T
-	events  []store.LoggedEvent
+	events  []api.EventRow
+	starts  int
 	fail    map[int]error
 	calls   int
 	cursors []int64
@@ -33,8 +34,16 @@ type followScript struct {
 
 func (s *followScript) call(_ context.Context, method string, params, result any) error {
 	switch method {
-	case "activity.list":
-		*result.(*api.ActivityPage) = api.ActivityPage{Entries: []store.ActivityEntry{{Seq: 2}}}
+	case "events.cursor_v1":
+		s.starts++
+		cursor := api.EventCursor{Seq: 2}
+		if params.(map[string]bool)["latest"] {
+			cursor.BatchID = "batch-original"
+			if s.starts > 1 {
+				cursor.BatchID = "batch-new"
+			}
+		}
+		*result.(*api.EventCursor) = cursor
 		return nil
 	case "events.after_v1":
 	default:
@@ -47,22 +56,21 @@ func (s *followScript) call(_ context.Context, method string, params, result any
 	if err := s.fail[s.calls]; err != nil {
 		return err
 	}
-	page := api.EventsPage{Changes: []store.LoggedEvent{}, NextSeq: s.params.AfterSeq}
+	var page api.EventsAfterPage
 	for _, event := range s.events {
 		if event.Seq <= s.params.AfterSeq {
 			continue
 		}
-		if len(page.Changes) == 2 {
+		if len(page.Events) == 2 {
 			page.Truncated = true
 			break
 		}
-		page.Changes = append(page.Changes, event)
-		page.NextSeq = event.Seq
+		page.Events = append(page.Events, event)
 	}
-	if len(page.Changes) == 0 {
+	if len(page.Events) == 0 {
 		s.stop()
 	}
-	*result.(*api.EventsPage) = page
+	*result.(*api.EventsAfterPage) = page
 	return nil
 }
 
@@ -76,7 +84,7 @@ func runFollow(t *testing.T, script *followScript, args ...string) (string, stri
 	script.t, script.stop = t, cancel
 	if script.events == nil {
 		for seq := int64(1); seq <= 7; seq++ {
-			script.events = append(script.events, store.LoggedEvent{Seq: seq, JobID: "job_1", At: "2026-01-01T00:00:00.000000000Z", Kind: "job.transition", Detail: json.RawMessage(`{"from":"resolving","to":"ready"}`)})
+			script.events = append(script.events, api.EventRow{Seq: seq, JobID: "job_1", At: "2026-01-01T00:00:00.000000000Z", Kind: "job.transition", DetailJSON: `{"from":"resolving","to":"ready"}`})
 		}
 	}
 	var out, errOut bytes.Buffer
@@ -90,7 +98,7 @@ func followedSeqs(t *testing.T, out string) []int64 {
 	t.Helper()
 	var seqs []int64
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		var event store.LoggedEvent
+		var event mcpserver.Change
 		if err := json.Unmarshal([]byte(line), &event); err != nil {
 			t.Fatalf("line %q is not one JSON event: %v", line, err)
 		}
@@ -137,6 +145,17 @@ func TestActivityFollowStartsAtTheNewestEventByDefault(t *testing.T) {
 	}
 	if strings.Count(out, "\n") != 5 || !strings.Contains(out, "job_1  Moved to ready") {
 		t.Fatalf("output = %q", out)
+	}
+}
+
+func TestActivityFollowPinsLatestEvenWhenResuming(t *testing.T) {
+	script := &followScript{}
+	out, _, err := runFollow(t, script, "--batch", "latest", "--after-seq", "1", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seqs := followedSeqs(t, out); len(seqs) != 6 || seqs[0] != 2 || script.starts != 1 || script.params.BatchID != "batch-original" {
+		t.Fatalf("events %v after %d starts, final batch %q", seqs, script.starts, script.params.BatchID)
 	}
 }
 

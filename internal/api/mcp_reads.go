@@ -29,6 +29,12 @@ const (
 	maxReadPageBytes = ipc.MaxResultBytes - 64<<10
 )
 
+// EventCursor fixes the starting point for a follower before its first page.
+type EventCursor struct {
+	Seq     int64  `json:"seq"`
+	BatchID string `json:"batch_id,omitempty"`
+}
+
 // EventsAfterParams selects one page of durable events. BatchID (or "latest")
 // and JobID are exclusive scopes.
 type EventsAfterParams struct {
@@ -104,6 +110,29 @@ type ExportsPage struct {
 // registerMCPReads adds the store reads behind papio_changes and the MCP read
 // resources, which have no CLI command.
 func registerMCPReads(methods map[string]ipc.MethodHandler, system *bootstrap.System) {
+	methods["events.cursor_v1"] = func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+		var params struct {
+			Latest bool `json:"latest"`
+		}
+		if err := ipc.DecodeParams(raw, &params); err != nil {
+			return badParams(err)
+		}
+		if system == nil || system.Store == nil {
+			return nil, &ipc.RPCError{Code: "precondition_failed", Message: "store is not configured"}
+		}
+		var cursor EventCursor
+		if params.Latest {
+			manifest, rpcErr := eventBatch(system, "latest")
+			if rpcErr != nil {
+				return nil, rpcErr
+			}
+			cursor.BatchID = manifest.ID
+		}
+		if err := system.Store.DB().QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events`).Scan(&cursor.Seq); err != nil {
+			return failure(err)
+		}
+		return marshal(cursor)
+	}
 	methods["events.after_v1"] = func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 		return eventsAfter(ctx, raw, system)
 	}
@@ -191,8 +220,7 @@ func eventsAfter(ctx context.Context, raw json.RawMessage, system *bootstrap.Sys
 	return marshal(page)
 }
 
-// batchJobIDs returns the jobs of one batch manifest.
-func batchJobIDs(system *bootstrap.System, batchID string) ([]string, *ipc.RPCError) {
+func eventBatch(system *bootstrap.System, batchID string) (*batch.Manifest, *ipc.RPCError) {
 	manifest, err := batch.Load(system.Config.DataDir, batchID)
 	switch {
 	case errors.Is(err, batch.ErrManifestNotFound):
@@ -201,6 +229,15 @@ func batchJobIDs(system *bootstrap.System, batchID string) ([]string, *ipc.RPCEr
 		return nil, &ipc.RPCError{Code: "invalid_argument", Message: fmt.Sprintf("batch %q: %v", batchID, err)}
 	case err != nil:
 		_, rpcErr := failure(err)
+		return nil, rpcErr
+	}
+	return manifest, nil
+}
+
+// batchJobIDs returns the jobs of one batch manifest.
+func batchJobIDs(system *bootstrap.System, batchID string) ([]string, *ipc.RPCError) {
+	manifest, rpcErr := eventBatch(system, batchID)
+	if rpcErr != nil {
 		return nil, rpcErr
 	}
 	var jobIDs []string

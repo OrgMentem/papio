@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"papio/internal/api"
 	"papio/internal/ipc"
+	"papio/internal/mcpserver"
 	"papio/internal/store"
 )
 
@@ -58,7 +60,9 @@ func (f *activityFollowFlags) validate(command *cobra.Command) error {
 		return usagef("--after-seq must be non-negative")
 	case changed("batch") && changed("job"):
 		return usagef("pass --batch or --job, not both")
-	case changed("batch") && f.batchID == "":
+	case changed("job") && strings.TrimSpace(command.Flag("job").Value.String()) == "":
+		return usagef("--job needs a job ID")
+	case changed("batch") && strings.TrimSpace(f.batchID) == "":
 		return usagef("--batch needs a batch ID or \"latest\"")
 	}
 	return nil
@@ -71,20 +75,28 @@ func (f *activityFollowFlags) validate(command *cobra.Command) error {
 // Only the first call may start the daemon. Later polls wait for it instead,
 // so an open follower never undoes `papio daemon stop`.
 func followActivity(ctx context.Context, opt *options, flags activityFollowFlags, resume bool, jobID string) error {
-	params := api.EventsAfterParams{AfterSeq: flags.afterSeq, Limit: api.MaxEventsLimit, JobID: jobID, BatchID: flags.batchID}
-	if !resume {
-		var newest api.ActivityPage
-		if err := opt.call(ctx, "activity.list", map[string]any{"limit": 1}, &newest); err != nil {
+	params := api.EventsAfterParams{AfterSeq: flags.afterSeq, Limit: api.MaxEventsAfterLimit, JobID: jobID, BatchID: strings.TrimSpace(flags.batchID)}
+	call := opt.call
+	latest := params.BatchID == "latest"
+	if !resume || latest {
+		var cursor api.EventCursor
+		if err := call(ctx, "events.cursor_v1", map[string]bool{"latest": latest}, &cursor); err != nil {
+			if isUnknownMethod(err) {
+				return daemonUpgradeRequired("events.cursor_v1")
+			}
 			return err
 		}
-		if len(newest.Entries) > 0 {
-			params.AfterSeq = newest.Entries[0].Seq
+		call = opt.callExisting
+		if latest {
+			params.BatchID = cursor.BatchID
+		}
+		if !resume {
+			params.AfterSeq = cursor.Seq
 		}
 	}
-	call := opt.call
 	waiting, internalFailures := false, 0
 	for {
-		var page api.EventsPage
+		var page api.EventsAfterPage
 		err := call(ctx, "events.after_v1", params, &page)
 		switch {
 		case ctx.Err() != nil:
@@ -92,12 +104,12 @@ func followActivity(ctx context.Context, opt *options, flags activityFollowFlags
 		case err == nil:
 			call = opt.callExisting
 			waiting, internalFailures = false, 0
-			for _, event := range page.Changes {
+			for _, event := range page.Events {
 				if err := printFollowedEvent(opt, event); err != nil {
 					return err
 				}
+				params.AfterSeq = event.Seq
 			}
-			params.AfterSeq = page.NextSeq
 			if page.Truncated {
 				continue
 			}
@@ -134,9 +146,9 @@ func isInternalFailure(err error) bool {
 	return errors.As(err, &remote) && remote.Code == "internal"
 }
 
-func printFollowedEvent(opt *options, event store.LoggedEvent) error {
+func printFollowedEvent(opt *options, event api.EventRow) error {
 	if opt.jsonOutput {
-		return opt.printJSON(event)
+		return opt.printJSON(mcpserver.EventChange(event))
 	}
 	at := event.At
 	if parsed, err := time.Parse(time.RFC3339Nano, event.At); err == nil {
@@ -147,9 +159,9 @@ func printFollowedEvent(opt *options, event store.LoggedEvent) error {
 		jobID = event.JobID
 	}
 	var detail map[string]any
-	if len(event.Detail) > 0 {
+	if event.DetailJSON != "" {
 		// A detail that is not an object still leaves the kind to print.
-		_ = json.Unmarshal(event.Detail, &detail)
+		_ = json.Unmarshal([]byte(event.DetailJSON), &detail)
 	}
 	_, err := fmt.Fprintf(opt.out, "%d  %s  %s  %s\n", event.Seq, at, jobID, store.ActivityText(event.Kind, detail))
 	return err
