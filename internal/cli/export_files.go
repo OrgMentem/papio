@@ -164,6 +164,11 @@ func (f *withFilesFlag) link(output, name string) (string, error) {
 	target := filepath.Join(f.dir, name)
 	if relative, err := filepath.Rel(base, target); err == nil {
 		target = relative
+		// A directory named "C:" would read as a drive, and so as an
+		// absolute path.
+		if first, _, _ := strings.Cut(filepath.ToSlash(relative), "/"); strings.Contains(first, ":") {
+			target = "." + string(filepath.Separator) + relative
+		}
 	}
 	return filepath.ToSlash(target), nil
 }

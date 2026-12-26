@@ -290,6 +290,21 @@ func TestExportWithFilesNeverBorrowsWithoutAWorkIdentifier(t *testing.T) {
 	}
 }
 
+func TestExportWithFilesKeepsADriveShapedDirectoryRelative(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a directory cannot be named C: on Windows")
+	}
+	f := newExportFilesFixture(t)
+	id, sha := f.job("drive", "10.5555/drive", "%PDF-1.4 drive", "pass")
+	dir := t.TempDir()
+	pdfs, ris := filepath.Join(dir, "C:"), filepath.Join(dir, "refs.ris")
+	f.runJSON("job", id, "--with-files="+pdfs, "-o", ris)
+	want := "L1  - ./C:/" + filing.Key(id, pdfs, sha) + ".pdf\r\n"
+	if payload := mustRead(t, ris); !strings.Contains(payload, want) {
+		t.Fatalf("RIS = %q, want %q", payload, want)
+	}
+}
+
 func TestExportBatchWithFilesReportsWorksWithoutAJob(t *testing.T) {
 	f := newExportFilesFixture(t)
 	id, _ := f.job("batch", "10.5555/batch", "%PDF-1.4 batch", "pass")
