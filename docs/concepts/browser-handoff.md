@@ -278,7 +278,8 @@ closes a sign-in tab because you were away.
 `contextMenus` adds the two right-click items that acquire a linked or selected
 paper, with no install warning. *papio* sees the link or the selected text only
 when you choose an item, reads the identifier from it in the extension, and sends
-that identifier and the page's bare origin to the local daemon.
+that identifier to the local daemon (a daemon too old for that also gets the
+page's bare origin).
 On Chrome, `declarativeNetRequestWithHostAccess` lets *papio* set
 `Content-Disposition: attachment` on a signed PDF viewer response, such as a
 ScienceDirect `pdf.sciencedirectassets.com` link, so that response downloads

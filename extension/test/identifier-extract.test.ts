@@ -13,6 +13,9 @@ describe("identifierFromLink", () => {
     ["https://arxiv.org/pdf/2401.00001.pdf", "arxiv", "2401.00001"],
     ["https://export.arxiv.org/abs/hep-th/9901001", "arxiv", "hep-th/9901001"],
     ["https://pubmed.ncbi.nlm.nih.gov/12345678/", "pmid", "12345678"],
+    ["https://pmc.ncbi.nlm.nih.gov/articles/PMC8053968/", "pmcid", "PMC8053968"],
+    ["https://www.ncbi.nlm.nih.gov/pmc/articles/PMC8053968/", "pmcid", "PMC8053968"],
+    ["https://europepmc.org/article/PMC/8053968", "pmcid", "PMC8053968"],
   ];
   for (const [href, kind, value] of named) {
     test(`reads ${kind} from ${href}`, () => {
@@ -28,6 +31,7 @@ describe("identifierFromLink", () => {
     "https://arxiv.org/list/cs.CL/recent",
     "https://pubmed.ncbi.nlm.nih.gov/?term=12345678",
     "https://pubmed.ncbi.nlm.nih.gov/12345678901/",
+    "https://pmc.ncbi.nlm.nih.gov/articles/PMC8053968/bin/supplement.pdf",
     "mailto:10.1000/example.42",
     "javascript:void('10.1000/example.42')",
     "",
@@ -45,6 +49,9 @@ describe("identifierFromSelection", () => {
     ["arXiv:2401.00001.", "arxiv", "2401.00001"],
     ["arXiv:math.GT/0309136", "arxiv", "math.GT/0309136"],
     ["PMID: 12345678.", "pmid", "12345678"],
+    ["PMCID: PMC8053968.", "pmcid", "PMC8053968"],
+    ["(pmc8053968)", "pmcid", "PMC8053968"],
+    ["PMID: 12345678; PMCID: PMC8053968", "pmid", "12345678"],
     ["10.1000/example.42", "doi", "10.1000/example.42"],
     ["(doi: 10.1000/example.42).", "doi", "10.1000/example.42"],
     ["10.1016/S0140-6736(05)12345-6", "doi", "10.1016/S0140-6736(05)12345-6"],
@@ -69,7 +76,8 @@ describe("identifierFromSelection", () => {
     "2401.00001",
     "PMID: 12345678901",
     "PMID: 0",
-    "PMCID: PMC1234567",
+    "PMCID: 1234567",
+    "PMC1234567.2",
     "arXiv:2401.000012",
     "An ordinary sentence about papers.",
     "https://publisher.example.org/doi/suppl/10.1000/example.42/suppl_file/s1.pdf",
@@ -77,6 +85,11 @@ describe("identifierFromSelection", () => {
     // Cut DOIs: each prefix is itself a well-formed, different DOI.
     "10.1002/(SICI)1097-0258(19980815)17:15<1661::AID-SIM968>3.0.CO;2-2",
     "10.1000/example-\n42",
+    "10.1000/a=b",
+    "10.1000/a&b",
+    "10.1000/example#42",
+    "10.1000/example...",
+    "10.1000/example\u2026",
     `10.1000/example.42 ${"x".repeat(4_000)}`,
     "",
   ]) {

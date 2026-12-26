@@ -155,7 +155,9 @@ test("an open inbox shows a refusal, even from a daemon without the feature", as
   await settle();
   storage.push({ at: 1000, input: "1234567890", reply: REFUSED });
   renderWorkEntry(doc, []); // the refresh that follows focus
-  expect(form(doc).hidden).toBe(false);
+  // The refusal is readable without offering a box that cannot work.
+  expect(form(doc).hidden).toBe(true);
+  expect(result(doc).hidden).toBe(false);
   expect(result(doc).textContent).toBe("papio cannot tell");
   expect(field(doc).value).toBe("1234567890");
 });
@@ -167,6 +169,16 @@ test("a stale address-bar result is dropped", async () => {
   await settle();
   expect(result(doc).hidden).toBe(true);
   expect(storage.held()).toBeUndefined();
+});
+
+test("a kept failure is shown however old, and clears its tab's badge", async () => {
+  const doc = page("popup");
+  const storage = sessionStorage({ at: 1000, input: "doi:10.1000/example", reply: REFUSED, tabId: 7 });
+  const seen: number[] = [];
+  watchWorkReceipts(doc, storage, () => 1000 + 60 * 60_000, (tabId) => seen.push(tabId));
+  await settle();
+  expect(result(doc).textContent).toBe("papio cannot tell");
+  expect(seen).toEqual([7]);
 });
 
 test("the manifest declares the keyword without a new permission", () => {

@@ -123,7 +123,10 @@ async function buildAll(): Promise<void> {
   // manifest.json deliberately omits content_security_policy: MV3's default
   // extension_pages CSP already prohibits inline and remotely hosted scripts.
   const chromeManifest = JSON.parse(await readFile("manifest.json", "utf8")) as Record<string, unknown>;
-  const { minimum_chrome_version: _, ...firefoxManifest } = chromeManifest;
+  // No address-bar keyword on Firefox: it would send typed browser input to the
+  // native app, which needs the `searchTerms` data permission and so a new
+  // consent prompt for everyone on update. The entry boxes stay.
+  const { minimum_chrome_version: _, omnibox: _keyword, ...firefoxManifest } = chromeManifest;
   // tabGroups (Firefox 139+) enables the same collapsed "papio" tab-group
   // handoff on Firefox as on Chrome. Keep the permission; on Firefox < 139 the
   // API is absent and handoffSurface() degrades tab-group mode to the work

@@ -3,21 +3,25 @@
 // one keyboard shortcut (the current page). This module decides which paper a
 // gesture names and shows the receipt; Bridge.requestIdentifierAcquire sends
 // it. No page content is read for a right-click. The shortcut reads the page's
-// metadata once, with the same harvester as the popup.
+// metadata once, with the same harvester as the popup. A failure the page will
+// not draw is kept for the popup and the inbox.
 
 import { extractPageDOI } from "./deliver";
 import {
   identifierFromLink,
+  identifierFromPMCIDMeta,
   identifierFromSelection,
   type PaperIdentifier,
 } from "./identifier-extract";
 import {
+  ACKNOWLEDGEMENT_FAILURES,
   collectPageMetadata,
   renderInPageAcknowledgement,
   type InPageAcknowledgementKind,
   type PageProbeResult,
 } from "./page-inject";
 import type { SuccessAckMode } from "./state";
+import type { WorkReceipt } from "./work-entry";
 
 export const LINK_MENU_ID = "papio-acquire-link";
 export const SELECTION_MENU_ID = "papio-acquire-selection";
@@ -32,6 +36,9 @@ const PAPER_LINK_PATTERNS = [
   "*://arxiv.org/*",
   "*://*.arxiv.org/*",
   "*://pubmed.ncbi.nlm.nih.gov/*",
+  "*://pmc.ncbi.nlm.nih.gov/*",
+  "*://*.ncbi.nlm.nih.gov/pmc/*",
+  "*://*.europepmc.org/*",
 ];
 
 /** What happened to one identifier the researcher asked papio to acquire. */
@@ -40,6 +47,7 @@ export type IdentifierAcquireOutcome =
   | "already_queued"
   | "already_held"
   | "unavailable"
+  | "outdated"
   | "failed";
 
 export interface IdentifierAcquireRequest {
@@ -66,6 +74,8 @@ export interface DirectAcquireDeps {
     args?: unknown[];
   }): Promise<{ result?: unknown }[]>;
   successAckMode(): Promise<SuccessAckMode>;
+  /** Keep a failure where papio's own UI shows it. */
+  keepFailure(receipt: WorkReceipt): Promise<void>;
 }
 
 export interface MenuClick {
@@ -73,12 +83,6 @@ export interface MenuClick {
   linkUrl?: string | undefined;
   selectionText?: string | undefined;
 }
-
-const SUCCESS_KINDS: ReadonlySet<InPageAcknowledgementKind> = new Set([
-  "queued",
-  "already_queued",
-  "already_held",
-]);
 
 export class DirectAcquire {
   constructor(private readonly deps: DirectAcquireDeps) {}
@@ -107,10 +111,16 @@ export class DirectAcquire {
     // The harvest is a round trip. If the tab moved on, its facts belong to a
     // page the researcher did not press the shortcut on.
     if (!(await this.stillShows(tab))) return;
-    const doi = page === undefined ? undefined : extractPageDOI(page.probe);
-    const identifier = doi === undefined
-      ? identifierFromLink(tab.url)
-      : { kind: "doi" as const, value: doi };
+    // An arXiv, PubMed or PubMed Central record address names the paper itself. Elsewhere the
+    // article's metadata outranks its address. A DOI the page only links to or
+    // prints is usually a cited paper, so neither is read.
+    let identifier = identifierFromLink(tab.url);
+    if (page !== undefined && (identifier === undefined || identifier.kind === "doi")) {
+      const { anchorHrefs: _links, bodyText: _text, ...article } = page.probe;
+      const doi = extractPageDOI(article);
+      if (doi !== undefined) identifier = { kind: "doi", value: doi };
+    }
+    identifier ??= page === undefined ? undefined : identifierFromPMCIDMeta(page.probe.meta ?? []);
     const title = page?.title || tab.title;
     await this.submit(tab, identifier, "shortcut", title);
   }
@@ -131,7 +141,7 @@ export class DirectAcquire {
         source,
       })
       .catch(() => "failed" as const);
-    await this.show(tab, outcome);
+    await this.show(tab, outcome, identifier);
   }
 
   private async readPage(tabID: number): Promise<PageProbeResult | undefined> {
@@ -156,23 +166,45 @@ export class DirectAcquire {
   }
 
   /** The receipt. The preference hides successes only: a gesture outside the
-   * popup has no other place to say that it did not work. */
+   * popup has no other place to say that it did not work. A queued or held
+   * paper is in the inbox whether or not the page draws the message; a failure
+   * leaves nothing there, so it is kept when the page does not. */
   private async show(
     tab: DirectAcquireTab | undefined,
     kind: InPageAcknowledgementKind,
+    identifier?: PaperIdentifier,
   ): Promise<void> {
-    if (tab?.id === undefined || tab.id < 0) return;
-    if (SUCCESS_KINDS.has(kind) && (await this.deps.successAckMode()) !== "all") return;
-    if (!(await this.stillShows(tab))) return;
+    const failure = (ACKNOWLEDGEMENT_FAILURES as Partial<Record<InPageAcknowledgementKind, string>>)[kind];
+    if (failure === undefined && (await this.deps.successAckMode()) !== "all") return;
+    if (await this.draw(tab, failure === undefined ? [kind, true] : [kind, true, failure])) return;
+    if (failure === undefined) return;
+    const input = identifier === undefined ? "" : `${identifier.kind}:${identifier.value}`;
+    await this.deps
+      .keepFailure({
+        at: Date.now(),
+        input,
+        reply: {
+          ok: false,
+          error: { code: kind, message: input === "" ? failure : `${failure} (${input})` },
+        },
+        ...(tab?.id !== undefined && tab.id >= 0 ? { tabId: tab.id } : {}),
+      })
+      .catch((error) => console.warn("papio: could not keep an acquire failure", error));
+  }
+
+  private async draw(tab: DirectAcquireTab | undefined, args: unknown[]): Promise<boolean> {
+    if (tab?.id === undefined || tab.id < 0 || !(await this.stillShows(tab))) return false;
     try {
       await this.deps.executeScript({
         target: { tabId: tab.id },
         func: renderInPageAcknowledgement,
-        args: [kind, true],
+        args,
       });
+      return true;
     } catch {
-      // The page refuses injection. The job, if any, is in the inbox, and papio
-      // asks for no broader permission to cover this.
+      // A PDF viewer or a privileged page refuses injection. papio asks for no
+      // broader permission to cover this.
+      return false;
     }
   }
 }
@@ -200,7 +232,7 @@ export function registerAcquireMenus(menus: MenuRegistry): void {
     });
     menus.create({
       id: SELECTION_MENU_ID,
-      title: "Acquire selected DOI, arXiv ID or PMID with papio",
+      title: "Acquire selected DOI, arXiv ID, PMID or PMCID with papio",
       contexts: ["selection"],
     });
   });

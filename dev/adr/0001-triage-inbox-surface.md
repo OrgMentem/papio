@@ -120,11 +120,16 @@ the existing alarm heartbeat with a lightweight count request — never color
 alone; tooltip and inbox header carry full state.
 
 Amended 2026-12-25: papers named by identifier have an entry point too. The popup
-and the inbox carry one entry box, and the `papio` address-bar keyword sends the
-same request and then opens the inbox, which shows the result. The text goes to
-the daemon unclassified. The box is hidden until the daemon advertises
+and the inbox carry one entry box, and on Chrome the `papio` address-bar keyword
+sends the same request and then opens the inbox, which shows the result. The text
+goes to the daemon unclassified. The box is hidden until the daemon advertises
 `work_acquire_v1`. This is a submission, like "Acquire this page", so the popup
-may send it; every triage mutation stays inbox-only.
+may send it; every triage mutation stays inbox-only. Firefox has no keyword: it
+would need the `searchTerms` data permission, a new consent prompt on update.
+
+Every request for one paper is a `work_acquire`: the box, the keyword,
+"Acquire this page", the right-click items and the acquire shortcut. A daemon
+without the feature gets `page_acquire`, which carries a DOI only.
 
 ### Security posture
 

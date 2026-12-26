@@ -94,10 +94,17 @@ export type InPageAcknowledgementKind =
   | "pdf_started"
   | "pdf_received"
   | "already_held"
-  | "no_identifier"
-  | "several_identifiers"
-  | "unavailable"
-  | "failed";
+  | keyof typeof ACKNOWLEDGEMENT_FAILURES;
+
+/** The failure labels. The injected function takes one as an argument, because
+ * the same words are kept for papio's own UI when a page refuses injection. */
+export const ACKNOWLEDGEMENT_FAILURES = {
+  no_identifier: "No DOI, arXiv ID, PMID or PMCID found",
+  several_identifiers: "Select one identifier at a time",
+  unavailable: "papio is not connected",
+  outdated: "Update papio to add this paper",
+  failed: "papio could not add this paper",
+} as const;
 
 /**
  * Runs INSIDE the page via scripting.executeScript, so — like
@@ -116,7 +123,11 @@ export type InPageAcknowledgementKind =
  * not an aid. `announce` is for an action with no popup behind it: the chip is
  * then the only report, so it is a status region instead.
  */
-export function renderInPageAcknowledgement(kind: InPageAcknowledgementKind, announce = false): void {
+export function renderInPageAcknowledgement(
+  kind: InPageAcknowledgementKind,
+  announce = false,
+  failure?: string,
+): void {
   const HOST_ID = "papio-extension-action-ack-v1";
   const DWELL_MS = 3_000;
   const ENTER_MS = 180;
@@ -127,12 +138,10 @@ export function renderInPageAcknowledgement(kind: InPageAcknowledgementKind, ann
     pdf_started: { label: "papio is handling this PDF", glyph: "→", tone: "continuing" },
     pdf_received: { label: "PDF received by papio", glyph: "✓", tone: "success" },
     already_held: { label: "You already have this paper", glyph: "•", tone: "info" },
-    no_identifier: { label: "No DOI, arXiv ID or PMID found", glyph: "!", tone: "error" },
-    several_identifiers: { label: "Select one identifier at a time", glyph: "!", tone: "error" },
-    unavailable: { label: "papio is not connected", glyph: "!", tone: "error" },
-    failed: { label: "papio could not add this paper", glyph: "!", tone: "error" },
   };
-  const copy = COPY[kind];
+  const copy = failure === undefined
+    ? COPY[kind]
+    : { label: failure, glyph: "!", tone: "error" as const };
   if (copy === undefined) return;
   // Foreground / border / surface, mirroring the extension's own light and dark
   // token values exactly. Literals, not variables: the page has no access to the

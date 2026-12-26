@@ -458,22 +458,6 @@ expand and retreat thresholds against these aggregates. The rescan rate has
 no instrument in these rows, so the persistent-scanning reconsideration
 criterion cannot be met and persistent scanning stays out.
 
-## Amendment 2026-12-25: a right-click submits one key without a workspace
-
-A right-click on a selected arXiv ID or PMID, or on an arXiv or PubMed link, sends
-one `page_bulk_submit` with one canonical key and no status request
-(`extension/src/background.ts:requestIdentifierAcquire`). `page_acquire` carries
-only a DOI, and this is the existing browser request that names the other two.
-The workspace exists to choose among many detected papers; here the researcher
-has already chosen one, so Decision 5's selection model has nothing to add. The
-submit still rechecks holdings per key and the daemon still assigns `consumer`.
-Nothing is scanned: the identifier comes from the link or the selected text.
-
-`source.detector` is `context_menu/1` or `shortcut/1`, so measurement rows stay
-separate from scans. `source.origin` is the page's bare origin. A page without a
-bare HTTPS origin (a local file, an `http:` page) records the identifier's own
-site instead, `https://arxiv.org` or `https://pubmed.ncbi.nlm.nih.gov`.
-
 ## Rejected alternatives
 
 **Persistent opt-in scanner** (the superseded draft's starting mechanism).

@@ -18,12 +18,14 @@ for the full pre-split extension history.
 
 ### Added
 - **Acquire a paper with a right-click.** Right-click a link to a DOI, a
-  publisher article, arXiv or PubMed, or a selected DOI, `arXiv:` ID or `PMID:`
-  number, and choose **Acquire with papio**. A supplement link, a bare number or
+  publisher article, arXiv, PubMed or PubMed Central, or a selected DOI, `arXiv:`
+  ID, `PMID:` number or `PMC` ID, and choose **Acquire with papio**. A supplement link, a bare number or
   a selection that names two papers is refused, and nothing is sent.
 - **Acquire the current page with Alt+Shift+D.** You can change the keys in the
   browser's extension shortcut settings. A short message in the page gives the
-  result of both. This adds the `contextMenus` permission, which shows no
+  result of both. A failure that the page cannot show appears as a **!** on the
+  toolbar button, and the popup says what failed. An arXiv ID or a PMID needs a
+  current daemon. This adds the `contextMenus` permission, which shows no
   install or update warning.
 
 ### Changed
@@ -189,7 +191,7 @@ for the full pre-split extension history.
   "Retry" button when the daemon offers it: the paper's job stopped, or the
   action has waited past the daemon's staleness limit. If the daemon refuses,
   the row stays and shows the reason. Needs the matching daemon.
-- **Get a paper by typing its identifier.** The popup and the inbox have a box for a DOI, PMID, arXiv ID, ISBN, OpenAlex ID, or a doi.org, arXiv, PubMed or OpenAlex link. The paper does not have to be on the page in front of you. In the address bar, type `papio`, press Space or Tab, enter the identifier, and press Enter; the inbox opens with the result. The box appears only when the *papio* daemon supports it.
+- **Get a paper by typing its identifier.** The popup and the inbox have a box for a DOI, PMID, PMC ID, arXiv ID, ISBN, OpenAlex ID, or a doi.org, arXiv, PubMed, PubMed Central or OpenAlex link. The paper does not have to be on the page in front of you. In the address bar, type `papio`, press Space or Tab, enter the identifier, and press Enter; the inbox opens with the result. The address-bar keyword is for Chrome and Edge only. The box appears only when the *papio* daemon supports it.
 - **A handoff at the OpenAthens redirector is a redirect, not a sign-in
   page.** For an institution whose daemon config sets `openathens_domain`,
   *papio* opens the paper's DOI through

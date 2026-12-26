@@ -423,11 +423,12 @@ the terminal or the paper's page. With the extension connected:
 
 - open the popup or the inbox, enter the identifier in the box, and select
   **Get paper**; or
-- type `papio` in the address bar, press Space or Tab, enter the identifier,
-  and press Enter. The inbox opens and shows the result.
+- in Chrome or Edge, type `papio` in the address bar, press Space or Tab, enter
+  the identifier, and press Enter. The inbox opens and shows the result. Firefox
+  has no address-bar keyword.
 
-Both accept a DOI, PMID, arXiv ID, ISBN or OpenAlex ID, and a doi.org, arXiv,
-PubMed or OpenAlex link. The answer names what *papio* understood, and says if
+Both accept a DOI, PMID, PMC ID, arXiv ID, ISBN or OpenAlex ID, and a doi.org,
+arXiv, PubMed, PubMed Central, Europe PMC or OpenAlex link. The answer names what *papio* understood, and says if
 it already has the paper or is already getting it. Put `isbn:` in front of an
 ISBN. A bare ten-digit number is refused because it can be a PMID or an ISBN:
 put `pmid:` or `isbn:` in front of it. The paper gets your configured defaults;
@@ -997,21 +998,26 @@ first; **Send this PDF to papio** is for a PDF page.
 
 You do not need to open a paper's page to acquire it:
 
-- **Right-click a link** to a DOI, a publisher article, arXiv or PubMed and choose
-  **Acquire with papio**. The item appears only on links that can name a paper.
+- **Right-click a link** to a DOI, a publisher article, arXiv, PubMed or PubMed
+  Central and choose **Acquire with papio**. The item appears only on links that
+  can name a paper.
 - **Select an identifier** in any page, right-click it and choose **Acquire
-  selected DOI, arXiv ID or PMID with papio**. Write the label for an arXiv ID or
-  a PMID: `arXiv:2401.00001` and `PMID: 12345678` work, and bare digits do not,
-  because a bare number can be several things. Select one paper at a time; for a
-  whole list use **Select papers on this page**.
+  selected DOI, arXiv ID, PMID or PMCID with papio**. Write the label for an arXiv
+  ID or a PMID: `arXiv:2401.00001` and `PMID: 12345678` work, and bare digits do
+  not, because a bare number can be several things. A PMC ID needs its `PMC`
+  prefix. Select one paper at a time; for a whole list use **Select papers on
+  this page**.
 - **Press Alt+Shift+D** to acquire the paper on the current page. Change the keys
   at `chrome://extensions/shortcuts`, or in Firefox under **Add-ons** → gear →
   **Manage Extension Shortcuts**.
 
 A short message in the page says whether the paper was added, was already in
 *papio*, or could not be read. A link to a supplement or a figure is refused
-rather than read as its article. Some pages, such as Firefox's PDF viewer, do not
-let an extension draw a message; the inbox and `papio jobs list` still show the job.
+rather than read as its article. The shortcut takes the paper the page itself
+declares, not a paper that the page only cites. Some pages, such as Firefox's PDF
+viewer, do not let an extension draw a message. A failure then shows as a **!** on
+the toolbar button, and the popup says what failed; an added paper is in the inbox.
+An arXiv ID or a PMID needs a current *papio* daemon.
 
 ### PDF downloads in Firefox
 

@@ -7,7 +7,7 @@
 // work. Sanitization and the fail-closed residual-secret guard live in
 // ./capture; the popup only wires the DOM.
 
-import { renderWorkEntry, wireWorkEntry } from "./work-entry";
+import { renderWorkEntry, watchWorkReceipts, wireWorkEntry } from "./work-entry";
 import {
   captureFixture,
   PROVIDERS,
@@ -4600,6 +4600,7 @@ if (
   wireHistoryLauncher();
   wirePrimaryShortcut();
   wireWorkEntry(document);
+  watchWorkReceipts(document, chrome.storage);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       void refresh();

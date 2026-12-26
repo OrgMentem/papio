@@ -6056,16 +6056,22 @@ func pageAcquireRequest(payload *protocol.PageAcquirePayload) (protocol.WorkRequ
 		DesiredVersion: "any",
 		Identifiers:    &protocol.Identifiers{DOI: normalizedDOI},
 	}
-	title := strings.TrimSpace(payload.Title)
-	// Characters, not bytes: WorkRequest validation counts characters, and a
-	// title it refuses fails the whole request although the DOI is enough.
-	if n := utf8.RuneCountInString(title); n >= 3 && n <= 500 {
-		request.Title = title
-	}
+	request.Title = usableTitle(payload.Title)
 	identity := "doi:" + normalizedDOI
 	sum := sha256.Sum256([]byte(identity))
 	request.RequestID = "page_acquire_" + hex.EncodeToString(sum[:])
 	return request, nil
+}
+
+// usableTitle returns a title WorkRequest accepts, or "". Characters, not
+// bytes: WorkRequest validation counts characters, and a title it refuses fails
+// the whole request although the identifier is enough.
+func usableTitle(title string) string {
+	title = strings.TrimSpace(title)
+	if n := utf8.RuneCountInString(title); n >= 3 && n <= 500 {
+		return title
+	}
+	return ""
 }
 
 func (b *Bridge) pageAcquireError(err error) ([]json.RawMessage, error) {

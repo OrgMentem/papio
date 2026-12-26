@@ -65,6 +65,7 @@ import {
   SESSION_PROBE_MESSAGE,
   SESSION_STATE_MESSAGE,
 } from "../src/popup";
+import { ACKNOWLEDGEMENT_FAILURES } from "../src/page-inject";
 import type { ActiveJob, JobStatus } from "../src/state";
 import {
   PDF_GRAB_REFUSAL_REASONS,
@@ -4777,14 +4778,14 @@ test("an acknowledgement with no popup behind it announces itself, failures incl
   const expected: [InPageAcknowledgementKind, string][] = [
     ["queued", "✓Added to papio"],
     ["already_held", "•You already have this paper"],
-    ["no_identifier", "!No DOI, arXiv ID or PMID found"],
+    ["no_identifier", "!No DOI, arXiv ID, PMID or PMCID found"],
     ["several_identifiers", "!Select one identifier at a time"],
     ["unavailable", "!papio is not connected"],
     ["failed", "!papio could not add this paper"],
   ];
   for (const [kind, text] of expected) {
     const page = ackPage();
-    renderInPageAcknowledgement(kind, true);
+    renderInPageAcknowledgement(kind, true, (ACKNOWLEDGEMENT_FAILURES as Record<string, string>)[kind]);
     const host = page.document.getElementById("papio-extension-action-ack-v1");
     expect(host?.getAttribute("role")).toBe("status");
     expect(host?.hasAttribute("aria-hidden")).toBe(false);

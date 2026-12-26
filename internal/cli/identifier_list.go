@@ -37,7 +37,7 @@ func parseIdentifierLines(data []byte) ([]listedIdentifier, error) {
 		if text == "" || strings.HasPrefix(text, "#") {
 			continue
 		}
-		ids, err := typedid.ClassifyPasted(text)
+		ids, err := typedid.Classify(text)
 		if err != nil {
 			return nil, fmt.Errorf("identifier list line %d: %w", line, withSchemeFlags(err))
 		}

@@ -170,11 +170,13 @@ Read this reference before work in this area. Paths in code spans and commands a
   `testdata/protocol/agent-decide-v2-cases.json`.
 - **`work_acquire` names a work by typed text or by named fields, never both.** `input` is
   the text exactly as typed; `internal/browser/work_acquire.go:workAcquireRequest` classifies
-  it with `typedid.ClassifyPasted`, and the ack's `work` says what it understood. The
+  it with `typedid.Classify`, and the ack's `work` says what it understood. The
   alternative is `identifiers`, or a full `title`/`authors`/`year` tuple. The decoder checks
   shape only: an identifier that does not parse is answered in `work_acquire_ack.error`,
   because a frame error ends the session. It shares `Bridge.submitBrowserWork` with
-  `page_acquire`, so both report duplicates the same way.
+  `page_acquire`, so both report duplicates the same way. The extension sends every
+  request for one paper as `work_acquire`; `page_acquire` is its fallback for a daemon
+  without the feature, and `page_bulk_submit` is for a selection made in the workspace.
 - **Never `await` a correlated request from inside an inbound-frame handler.**
   `background.ts` serializes inbound native frames through one chain
   (`enqueueInbound`/`onInbound`); a correlated reply can only arrive *through that same

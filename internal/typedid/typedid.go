@@ -14,7 +14,7 @@ package typedid
 
 import (
 	"fmt"
-	"regexp"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -30,31 +30,54 @@ func (e *UnknownSchemeError) Error() string {
 	return fmt.Sprintf("cannot infer identifier type %q", e.Raw)
 }
 
-var pubmedURLRE = regexp.MustCompile(`(?i)^https?://pubmed\.ncbi\.nlm\.nih\.gov/([0-9]+)/?(?:[?#].*)?$`)
-
-// ClassifyPasted is Classify that also reads a PubMed record URL.
-func ClassifyPasted(raw string) (*protocol.Identifiers, error) {
-	raw = strings.TrimSpace(raw)
-	if m := pubmedURLRE.FindStringSubmatch(raw); m != nil {
-		raw = "pmid:" + m[1]
+// fromLink reduces a link to an identifier host, with or without a scheme, to
+// the identifier its path names, so a tracking query or a fragment never
+// becomes part of the identifier. Anything else is returned unchanged.
+func fromLink(raw string) string {
+	text := raw
+	if !strings.Contains(text, "://") {
+		text = "https://" + text
 	}
-	return Classify(raw)
+	link, err := url.Parse(text)
+	if err != nil || (!strings.EqualFold(link.Scheme, "http") && !strings.EqualFold(link.Scheme, "https")) {
+		return raw
+	}
+	path := strings.TrimPrefix(link.Path, "/")
+	switch strings.ToLower(link.Hostname()) {
+	case "doi.org", "dx.doi.org", "www.doi.org":
+		// An old SICI DOI ends in "#", which url.Parse reads as an empty fragment.
+		if strings.HasSuffix(raw, "-#") {
+			path += "#"
+		}
+		return "doi:" + path
+	case "arxiv.org", "www.arxiv.org", "export.arxiv.org":
+		for _, route := range []string{"abs/", "pdf/", "html/"} {
+			if id, ok := strings.CutPrefix(path, route); ok {
+				return "arxiv:" + id
+			}
+		}
+	case "openalex.org", "www.openalex.org", "api.openalex.org":
+		return "openalex:" + strings.TrimPrefix(path, "works/")
+	case "pubmed.ncbi.nlm.nih.gov":
+		return "pmid:" + strings.TrimSuffix(path, "/")
+	}
+	return raw
 }
 
 // Classify sets exactly one normalized field from a prefixed identifier, a
-// recognized identifier URL, or an unambiguous bare shape. It returns an
+// recognized identifier link, or an unambiguous bare shape. It returns an
 // *UnknownSchemeError when the shape names no scheme or more than one.
 func Classify(raw string) (*protocol.Identifiers, error) {
 	ids := &protocol.Identifiers{}
 	var err error
-	raw = strings.TrimSpace(raw)
+	raw = fromLink(strings.TrimSpace(raw))
 	lower := strings.ToLower(raw)
 	switch {
-	case strings.HasPrefix(lower, "10."), strings.Contains(lower, "doi.org/"), strings.HasPrefix(lower, "doi:"):
+	case strings.HasPrefix(lower, "10."), strings.HasPrefix(lower, "doi:"):
 		ids.DOI, err = work.NormalizeDOI(raw)
-	case strings.HasPrefix(lower, "arxiv:"), strings.Contains(lower, "arxiv.org/"):
+	case strings.HasPrefix(lower, "arxiv:"):
 		ids.ArXiv, err = work.NormalizeArXiv(raw)
-	case strings.HasPrefix(lower, "openalex:"), strings.Contains(lower, "openalex.org/"):
+	case strings.HasPrefix(lower, "openalex:"):
 		ids.OpenAlex, err = work.NormalizeOpenAlex(raw)
 	case strings.HasPrefix(lower, "pmid:"):
 		ids.PMID, err = work.NormalizePMID(raw)

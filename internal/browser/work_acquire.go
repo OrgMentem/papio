@@ -9,8 +9,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
+	"unicode/utf8"
 
 	"papio/internal/app"
 	"papio/internal/job"
@@ -23,6 +25,9 @@ import (
 // pasting an identifier in the browser, not the page in front of them. It
 // follows the 32nd feature, so only wide peers receive it.
 const workAcquireFeature = protocol.WorkAcquireFeature
+
+// maxWorkIdentifierRunes is the protocol's bound on one named identifier.
+const maxWorkIdentifierRunes = 512
 
 // workAcquire queues one user-named work. Every refusal is an error ack: a
 // mistyped identifier must not end the browser session.
@@ -55,7 +60,7 @@ func (b *Bridge) workAcquire(ctx context.Context, payload *protocol.WorkAcquireP
 func workAcquireRequest(payload *protocol.WorkAcquirePayload) (request protocol.WorkRequest, kind, value string, err error) {
 	ids := payload.Identifiers
 	if payload.Input != "" {
-		ids, err = typedid.ClassifyPasted(payload.Input)
+		ids, err = typedid.Classify(payload.Input)
 		var unknown *typedid.UnknownSchemeError
 		if errors.As(err, &unknown) {
 			err = errors.New("papio cannot tell which kind of identifier this is. Put doi:, pmid:, pmcid:, arxiv:, isbn: or openalex: in front of it")
@@ -64,10 +69,16 @@ func workAcquireRequest(payload *protocol.WorkAcquirePayload) (request protocol.
 			return request, "", "", err
 		}
 	}
+	title := strings.TrimSpace(payload.Title)
+	// With an identifier the title is optional, and one a WorkRequest would
+	// refuse is left out, as for page_acquire.
+	if ids != nil {
+		title = usableTitle(title)
+	}
 	request = protocol.WorkRequest{
 		SchemaVersion:  protocol.WorkRequestSchemaVersion,
 		DesiredVersion: "any",
-		Title:          strings.TrimSpace(payload.Title),
+		Title:          title,
 		Authors:        payload.Authors,
 		Year:           payload.Year,
 		Collection:     cmp.Or(strings.TrimSpace(payload.Collection), strings.TrimSpace(payload.Label)),
@@ -84,6 +95,11 @@ func workAcquireRequest(payload *protocol.WorkAcquirePayload) (request protocol.
 		}
 		// The same key liveJobForCanonicalWork uses.
 		kind, value, _ = strings.Cut(canonical.Describe(), ":")
+		// Refuse before the job exists what work_acquire_ack.work cannot name:
+		// an invalid outbound frame ends the browser session.
+		if utf8.RuneCountInString(value) > maxWorkIdentifierRunes {
+			return request, "", "", fmt.Errorf("this %s identifier is longer than %d characters", kind, maxWorkIdentifierRunes)
+		}
 	}
 	// The whole request is the convergence key: a title-only work has no
 	// canonical identifier, so this is what makes a repeated Enter one job.

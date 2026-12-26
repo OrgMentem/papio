@@ -248,11 +248,13 @@ extension to read the relevant library and publisher pages. On Firefox only,
 `webRequest`, `webRequestBlocking` and `webRequestFilterResponse` let the
 extension keep a copy of a publisher's one-time PDF response in a tab *papio*
 opened for a paper, and save it to your download folder; the bytes do not leave
-your computer. When you choose a right-click item, the extension reads the DOI, arXiv ID or PMID
-from that link or selection and sends only the identifier and the page's bare
-origin to the local daemon. The selected text itself is not sent or stored. The
-keyboard shortcut reads the current page's paper metadata once, as the popup
-does. The `cookies` permission lets *papio* recover from a stale
+your computer. When you choose a right-click item, the extension reads the DOI, arXiv ID, PMID or PMCID
+from that link or selection and sends only the identifier to the local daemon.
+The selected text itself is not sent or stored. The keyboard shortcut reads the
+current page's paper metadata once, as the popup does, and sends the identifier
+and the paper's title. A daemon too old to take an identifier alone also gets the
+page's bare origin. A failure that the page cannot show is held, with that
+identifier, in the browser's session storage until the popup or inbox shows it. The `cookies` permission lets *papio* recover from a stale
 sign-in request. Before retrying, it can remove session cookies for the exact
 identity-provider host in the sign-in tab's cookie store. It does this at most
 once per sign-in, and only with host access. It keeps persistent cookies and

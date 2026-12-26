@@ -27,6 +27,8 @@ export interface WorkReceipt {
   at: number;
   input: string;
   reply: WorkAcquireReply;
+  /** The tab whose toolbar badge points at this receipt. */
+  tabId?: number;
 }
 
 const KIND_LABELS: Record<string, string> = {
@@ -84,14 +86,12 @@ function controls(doc: Document): {
   return { form, input, submit, result };
 }
 
-/** Fail closed: no box unless the connected daemon advertised the feature. A
- * result already on screen stays readable: an address-bar request to an older
- * daemon is answered here, and the inbox refreshes as it gains focus. */
+/** Fail closed: no box unless the connected daemon advertised the feature. The
+ * result line stands outside the box, so a refusal stays readable. */
 export function renderWorkEntry(doc: Document, daemonFeatures: readonly string[] | undefined): void {
   const entry = controls(doc);
   if (entry === undefined) return;
-  const available = (daemonFeatures ?? []).includes(WORK_ACQUIRE_FEATURE);
-  entry.form.hidden = !available && entry.result.hidden;
+  entry.form.hidden = !(daemonFeatures ?? []).includes(WORK_ACQUIRE_FEATURE);
 }
 
 function paint(doc: Document, text: string, tone: string): void {
@@ -155,12 +155,22 @@ interface ReceiptStorage {
   };
 }
 
-/** Show the result of an address-bar request once, in an inbox that is just
- * opening or already open. A refused identifier is put back in the box. */
+function clearTabBadge(tabId: number): void {
+  // Firefox requires the key; null restores the global badge on both browsers.
+  void chrome.action
+    ?.setBadgeText({ tabId, text: null as unknown as string })
+    .catch(() => undefined);
+}
+
+/** Show once, in a popup or inbox that is opening or already open, the result of
+ * a request that had no surface of its own: an address-bar entry, or a
+ * right-click or shortcut failure the page would not draw. A refused identifier
+ * is put back in the box. */
 export function watchWorkReceipts(
   doc: Document,
   storage: ReceiptStorage | undefined,
   now: () => number = Date.now,
+  seen: (tabId: number) => void = clearTabBadge,
 ): void {
   const session = storage?.session;
   if (session === undefined) return;
@@ -168,12 +178,12 @@ export function watchWorkReceipts(
     if (!isRecord(value) || !isReply(value["reply"])) return;
     void session.remove(WORK_RECEIPT_KEY).catch(() => undefined);
     const at = value["at"];
-    if (typeof at !== "number" || now() - at > WORK_RECEIPT_MAX_AGE_MS) return;
+    const tabId = value["tabId"];
+    // A badge still points at a kept failure, however long ago it happened.
+    if (typeof tabId === "number") seen(tabId);
+    else if (typeof at !== "number" || now() - at > WORK_RECEIPT_MAX_AGE_MS) return;
     const entry = controls(doc);
     if (entry === undefined) return;
-    // The daemon may lack the feature that shows the box, and that refusal is
-    // exactly what has to be read here.
-    entry.form.hidden = false;
     const copy = workAcquireCopy(value["reply"]);
     paint(doc, copy.text, copy.tone);
     if (!value["reply"].ok && entry.input.value === "" && typeof value["input"] === "string")
@@ -206,7 +216,7 @@ export function wireOmnibox(
 ): void {
   // Chrome parses this as XML: keep it free of markup characters.
   void omnibox.setDefaultSuggestion({
-    description: "Get a paper by DOI, PMID, arXiv, ISBN or OpenAlex ID",
+    description: "Get a paper by DOI, PMID, PMCID, arXiv, ISBN or OpenAlex ID",
   });
   omnibox.onInputEntered.addListener((text) => {
     void (async () => {

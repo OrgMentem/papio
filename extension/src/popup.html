@@ -464,8 +464,8 @@
         outline-offset: 2px;
       }
 
-      .work-entry > p {
-        grid-column: 1 / -1;
+      #work-entry-result {
+        margin: 0 0 var(--space-2);
       }
 
       .page-acquire-live {
@@ -1097,10 +1097,10 @@
          the daemon says it can answer. The result carries no live role: the
          popup's one announcer speaks it. -->
     <form id="work-entry" class="work-entry" hidden>
-      <input id="work-entry-input" type="text" maxlength="2000" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="DOI, PMID, arXiv, ISBN or OpenAlex ID" aria-label="Get a paper by identifier" aria-describedby="work-entry-result" />
+      <input id="work-entry-input" type="text" maxlength="2000" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="DOI, PMID, PMCID, arXiv, ISBN or OpenAlex ID" aria-label="Get a paper by identifier" aria-describedby="work-entry-result" />
       <button id="work-entry-submit" type="submit">Get paper</button>
-      <p id="work-entry-result" class="popup-result" hidden></p>
     </form>
+    <p id="work-entry-result" class="popup-result" hidden></p>
     <div id="daemon-status" class="daemon-status" role="status" aria-live="polite" hidden>
       <div id="daemon-status-message" class="daemon-status-message"></div>
       <div id="daemon-status-hint" class="daemon-status-hint"></div>

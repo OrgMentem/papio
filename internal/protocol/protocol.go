@@ -1454,6 +1454,7 @@ var HostRelayedFeatures = []string{
 	ZoteroAutoFetchFeature,
 	UnavailableRecoveryFeature,
 	TriageRetryFeature,
+	WorkAcquireFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and

@@ -72,6 +72,8 @@ import {
   type PageAcquireAckPayload,
   type PageAcquirePayload,
   type WorkAcquireAckPayload,
+  type WorkAcquirePayload,
+  WORK_ACQUIRE_FEATURE,
   type PageBulkIdentifier,
   type PageBulkStatusItem,
   type PageBulkSubmitSource,
@@ -7908,6 +7910,9 @@ export class Bridge {
     if (typeof payload.doi !== "string" || payload.doi.trim() === "") {
       return { error: "page has no DOI" };
     }
+    // `page_acquire` remains for daemons that predate `work_acquire`.
+    if (this.supportsWorkAcquire())
+      return this.acquireNamed({ doi: payload.doi.trim() }, payload.title);
     // Reduce here rather than at each caller. The daemon never reads this field
     // (`pageAcquireRequest` builds its request from DOI and title only), while a
     // landing-page URL routinely carries bearer-grade values — a Springer
@@ -7944,7 +7949,19 @@ export class Bridge {
     const input = typed.trim();
     if (input === "" || Array.from(input).length > WORK_INPUT_MAX || input.includes("\0"))
       return failure("invalid_request", "Enter one identifier, such as a DOI");
-    const result = await this.requestCorrelated("work_acquire", { input });
+    return this.sendWorkAcquire({ input });
+  }
+
+  private supportsWorkAcquire(): boolean {
+    return (this.store.daemonFeatures ?? []).includes(WORK_ACQUIRE_FEATURE);
+  }
+
+  /** The one request for one paper: `work_acquire`, naming it by typed text or
+   * by identifiers read from a link, a selection or a page. */
+  private async sendWorkAcquire(
+    payload: Omit<WorkAcquirePayload, "request_id">,
+  ): Promise<WorkAcquireReply> {
+    const result = await this.requestCorrelated("work_acquire", { ...payload });
     if (result.kind !== "response" || result.payload === undefined) {
       return result.code === "feature_unavailable"
         ? failure("feature_unavailable", "This papio daemon is too old for this. Update papio, then try again")
@@ -7961,53 +7978,59 @@ export class Bridge {
     };
   }
 
+  /** `work_acquire` for a paper named by identifier, answered in the shape of
+   * a page acquisition. A title the frame cannot carry is left out: the
+   * identifier is enough, and an invalid frame is a transport failure. */
+  private async acquireNamed(
+    identifiers: NonNullable<WorkAcquirePayload["identifiers"]>,
+    pageTitle: string | undefined,
+  ): Promise<PageAcquireAckPayload> {
+    const title = pageTitle?.trim();
+    const reply = await this.sendWorkAcquire({
+      identifiers,
+      ...(title && title.length <= 500 && !title.includes("\0") && !isURLLike(title)
+        ? { title }
+        : {}),
+    });
+    return reply.ok
+      ? {
+          job_id: reply.job_id,
+          outcome: reply.outcome,
+          duplicate: reply.outcome !== "submitted",
+        }
+      : { error: reply.error.message };
+  }
+
   /** Acquire one identifier from a right-click or the keyboard shortcut. These
    * gestures can wake a sleeping worker, so this waits for the daemon
-   * handshake, unlike the popup, which repaints until it is connected.
-   *
-   * `page_acquire` carries a DOI and nothing else. An arXiv ID or a PMID goes
-   * as a one-paper page-bulk submit, the only browser request that names them. */
+   * handshake, unlike the popup, which repaints until it is connected. A daemon
+   * without `work_acquire` can take a DOI only, over `page_acquire`. */
   async requestIdentifierAcquire(
     request: IdentifierAcquireRequest,
   ): Promise<IdentifierAcquireOutcome> {
     if (!(await this.ensureConnected())) return "unavailable";
-    const { identifier } = request;
-    if (identifier.kind === "doi") {
+    const { kind, value } = request.identifier;
+    let ack: PageAcquireAckPayload;
+    if (kind === "doi") {
       if (!this.pageAcquireAvailable()) return "unavailable";
-      const ack = await this.requestPageAcquire({
-        // The daemon requires an address and discards it. A local file or a
-        // viewer page has no web origin, so the DOI's resolver stands in.
+      ack = await this.requestPageAcquire({
+        // `page_acquire` requires an address and the daemon discards it. A
+        // local file has no web origin, so the DOI's resolver stands in.
         url: pageAcquireOrigin(request.pageURL) ?? "https://doi.org",
-        doi: identifier.value,
+        doi: value,
         ...(request.title !== undefined ? { title: request.title } : {}),
         source: request.source,
       });
-      if (ack.job_id === undefined) return "failed";
-      return ack.duplicate === true ? "already_queued" : "queued";
+    } else {
+      if (!this.supportsWorkAcquire()) return "outdated";
+      ack = await this.acquireNamed({ [kind]: value }, request.title);
     }
-    if (!(this.store.daemonFeatures ?? []).includes("page_bulk_acquire_v1")) {
-      return "unavailable";
-    }
-    // The batch records where its input came from as a bare HTTPS origin. Any
-    // other page falls back to the site that issues the identifier.
-    const pageOrigin = pageAcquireOrigin(request.pageURL) ?? "";
-    const reply = await this.requestPageBulkSubmit({
-      scan_id: this.deps.randomUUID().replace(/-/g, ""),
-      canonical_keys: [`${identifier.kind}:${identifier.value}`],
-      source: {
-        kind: "browser_page",
-        origin: isBareLowercaseHTTPSOrigin(pageOrigin)
-          ? pageOrigin
-          : identifier.kind === "arxiv"
-            ? "https://arxiv.org"
-            : "https://pubmed.ncbi.nlm.nih.gov",
-        detector: `${request.source}/1`,
-      },
-    });
-    if (!reply.ok) return "failed";
-    if (reply.submitted > 0) return "queued";
-    if (reply.joined > 0) return "already_queued";
-    return reply.already_owned > 0 ? "already_held" : "failed";
+    if (ack.job_id === undefined) return "failed";
+    if (ack.outcome === "already_validated") return "already_held";
+    // A reply from before `outcome` carries only `duplicate`.
+    return ack.outcome === "already_queued" || ack.duplicate === true
+      ? "already_queued"
+      : "queued";
   }
 
   private deliveryJobForDOI(doi: string | undefined): ActiveJob | undefined {
@@ -28311,6 +28334,12 @@ if (typeof chrome !== "undefined" && chrome.runtime?.id) {
         injection as Parameters<typeof chrome.scripting.executeScript>[0],
       ),
     successAckMode: () => getSuccessAckMode(),
+    keepFailure: async (receipt) => {
+      // The badge first: the surface that shows the receipt clears it.
+      if (receipt.tabId !== undefined)
+        await chrome.action.setBadgeText({ tabId: receipt.tabId, text: "!" });
+      await chrome.storage.session.set({ [WORK_RECEIPT_KEY]: receipt });
+    },
   });
   chrome.contextMenus?.onClicked.addListener((info, tab) => {
     void directAcquire.menuClicked(info, tab);

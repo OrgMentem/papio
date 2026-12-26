@@ -36,6 +36,7 @@ func TestWorkAcquireSubmitsEveryIdentifierKind(t *testing.T) {
 		{"typed doi", protocol.WorkAcquirePayload{Input: "https://doi.org/10.1000/Typed.1"}, "doi:10.1000/typed.1"},
 		{"typed arxiv", protocol.WorkAcquirePayload{Input: "arXiv:2301.08745"}, "arxiv:2301.08745"},
 		{"typed pmid", protocol.WorkAcquirePayload{Input: "15676839"}, "pmid:15676839"},
+		{"typed pmcid", protocol.WorkAcquirePayload{Input: "PMC8053968"}, "pmcid:PMC8053968"},
 		{"typed isbn", protocol.WorkAcquirePayload{Input: "isbn:978-1-4613-3087-5"}, "isbn:9781461330875"},
 		{"typed openalex", protocol.WorkAcquirePayload{Input: "W2036177018"}, "openalex:W2036177018"},
 		{"named ten digit pmid", protocol.WorkAcquirePayload{Identifiers: &protocol.Identifiers{PMID: "1234567890"}}, "pmid:1234567890"},
@@ -122,5 +123,31 @@ func TestWorkAcquireRefusalsKeepTheSession(t *testing.T) {
 	}
 	if ack := sendWorkAcquire(t, b, protocol.WorkAcquirePayload{Input: "15676839"}); ack.Outcome != "submitted" {
 		t.Fatalf("session after refusals = %+v", ack)
+	}
+}
+
+// An identifier the receipt cannot name must be refused before a job exists:
+// the oversized ack would end the browser session.
+func TestWorkAcquireRefusesAnIdentifierTheAckCannotName(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	runSync(t, b, hello())
+	// An arXiv version is the one part no normalizer bounds.
+	ack := sendWorkAcquire(t, b, protocol.WorkAcquirePayload{Input: "2401.00001v" + strings.Repeat("7", 600)})
+	if ack.JobID != "" || !strings.Contains(ack.Error, "longer than") {
+		t.Fatalf("ack = %+v, want a length refusal", ack)
+	}
+	var count int
+	if err := jobs.S.DB().QueryRowContext(context.Background(), "SELECT COUNT(*) FROM jobs").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("refused input created %d jobs", count)
+	}
+	// The extension reads a title off the page; a useless one is not a refusal.
+	ack = sendWorkAcquire(t, b, protocol.WorkAcquirePayload{
+		Identifiers: &protocol.Identifiers{ArXiv: "2401.00001"}, Title: "ab",
+	})
+	if ack.Outcome != "submitted" {
+		t.Fatalf("short title ack = %+v", ack)
 	}
 }

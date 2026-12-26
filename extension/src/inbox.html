@@ -272,7 +272,7 @@
         display: grid;
         gap: var(--space-2);
         grid-template-columns: minmax(0, 1fr) auto;
-        margin-bottom: var(--space-2);
+        margin: var(--space-4) 0 var(--space-2);
       }
 
       .work-entry[hidden] {
@@ -300,17 +300,9 @@
         outline-offset: 2px;
       }
 
-      .work-entry > p {
-        grid-column: 1 / -1;
-      }
-
-      .work-entry {
-        margin-top: var(--space-4);
-      }
-
       .work-entry-result {
         font-size: var(--font-size-small);
-        margin: 0;
+        margin: 0 0 var(--space-2);
         overflow-wrap: anywhere;
       }
 
@@ -1432,10 +1424,10 @@
       </div>
     </header>
     <form id="work-entry" class="work-entry" hidden>
-      <input id="work-entry-input" type="text" maxlength="2000" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="DOI, PMID, arXiv, ISBN or OpenAlex ID" aria-label="Get a paper by identifier" aria-describedby="work-entry-result" />
+      <input id="work-entry-input" type="text" maxlength="2000" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="DOI, PMID, PMCID, arXiv, ISBN or OpenAlex ID" aria-label="Get a paper by identifier" aria-describedby="work-entry-result" />
       <button id="work-entry-submit" type="submit">Get paper</button>
-      <p id="work-entry-result" class="work-entry-result" role="status" aria-live="polite" hidden></p>
     </form>
+    <p id="work-entry-result" class="work-entry-result" role="status" aria-live="polite" hidden></p>
     <nav class="inbox-tabs" aria-label="Inbox views" role="tablist">
       <button id="actions-tab" class="inbox-tab" type="button" role="tab" aria-controls="actions-panel" aria-selected="true" data-tab="actions" tabindex="0">Actions (0)</button>
       <button id="watch-tab" class="inbox-tab" type="button" role="tab" aria-controls="watch-panel" aria-selected="false" data-tab="watch" tabindex="-1">Watch hits (0)</button>
