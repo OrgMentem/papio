@@ -40,13 +40,13 @@ func (f *fakeLibKey) Resolve(_ context.Context, _ string, w work.Work) libkey.Lo
 func (f *fakeLibKey) Cached(string, work.Work) (libkey.Lookup, bool) { return f.lookup, f.cached }
 
 type recordedNotice struct {
-	doi     string
-	natures []string
+	identifier string
+	natures    []string
 }
 type fakeNotices struct{ calls []recordedNotice }
 
-func (f *fakeNotices) RecordReportedNotices(_ context.Context, doi, _ string, natures []string) error {
-	f.calls = append(f.calls, recordedNotice{doi, natures})
+func (f *fakeNotices) RecordReportedNotices(_ context.Context, identifier, _ string, natures []string) error {
+	f.calls = append(f.calls, recordedNotice{identifier, natures})
 	return nil
 }
 
@@ -165,10 +165,40 @@ func TestLibKeyEntitledRouteUsesTheOrdinaryHandoff(t *testing.T) {
 	if len(events) != 1 || events[0]["outcome"] != "resolved" || events[0]["full_text"] != true || events[0]["open_access"] != false {
 		t.Fatalf("lookup events = %v", events)
 	}
-	if len(notices.calls) != 1 || notices.calls[0].doi != "10.1002/example" || strings.Join(notices.calls[0].natures, ",") != "retraction,problematic_journal" {
+	if len(notices.calls) != 1 || notices.calls[0].identifier != "10.1002/example" || strings.Join(notices.calls[0].natures, ",") != "retraction,problematic_journal" {
 		t.Fatalf("notices = %+v, want both notices", notices.calls)
 	}
 	assertNoArticleID(t, jobs, row.ID)
+}
+
+func TestLibKeyPMIDOnlyNoticeAndWithdrawal(t *testing.T) {
+	ctx := context.Background()
+	router := &fakeLibKey{lookup: libkey.Lookup{
+		Outcome:    libkey.OutcomeResolved,
+		Resolution: libkey.InstitutionResolution{IntegrityNotices: []string{libkey.NoticeRetraction}},
+	}}
+	svc, jobs := newLibKeyService(t, config.ModeAssisted, router)
+	notices := &fakeNotices{}
+	svc.IntegrityNotices = notices
+	req := doiRequest("wr_libkey_pmid_01")
+	req.Identifiers.DOI, req.Identifiers.PMID = "", "12345678"
+	id, err := svc.Submit(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := jobs.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.lookUpLibKey(ctx, row)
+	router.cached = false
+	router.lookup.Resolution.IntegrityNotices = nil
+	svc.lookUpLibKey(ctx, row)
+	if len(notices.calls) != 2 || notices.calls[0].identifier != "pmid:12345678" ||
+		strings.Join(notices.calls[0].natures, ",") != libkey.NoticeRetraction ||
+		notices.calls[1].identifier != "pmid:12345678" || len(notices.calls[1].natures) != 0 {
+		t.Fatalf("want a retraction and withdrawal for the same PMID, got %+v", notices.calls)
+	}
 }
 
 func TestLibKeyFailuresKeepTheOpenURLRoute(t *testing.T) {

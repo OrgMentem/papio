@@ -211,7 +211,7 @@ func TestLibraryScopeProducesFindingAndTriageItemWithoutJob(t *testing.T) {
 		t.Fatalf("finding = %#v", finding)
 	}
 	items, err := sentinel.SnapshotItems(ctx, nil)
-	if err != nil || len(items) != 1 || items[0].Title != "Title from library" || items[0].ID != "retraction:10.1234/library-only" {
+	if err != nil || len(items) != 1 || items[0].Title != "Title from library" || items[0].Retraction.DOI != "10.1234/library-only" {
 		t.Fatalf("triage items = %#v, err = %v", items, err)
 	}
 	applied, err := sentinel.AcknowledgeRetraction(ctx, items[0].ID)
@@ -237,6 +237,7 @@ func TestZotioPageBoundMarksCacheTruncated(t *testing.T) {
 		return json.Marshal(map[string]any{"results": rows})
 	}}
 	catalog := NewLibraryCatalog(nil, client)
+	notifier := &recordingNotifier{}
 	catalog.maxPages = 2
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeRetractionDataset(t, w, csvNotice{
@@ -247,16 +248,26 @@ func TestZotioPageBoundMarksCacheTruncated(t *testing.T) {
 	sentinel := New(Options{
 		Store: testStore(t), Budgets: &recordingBudget{}, Policy: config.Source{Enabled: true},
 		Client: server.Client(), BaseURL: server.URL, DataDir: t.TempDir(),
-		Scope: config.RetractionScopeLibrary, LibraryDOIs: catalog,
+		Scope: config.RetractionScopeLibrary, LibraryDOIs: catalog, Notifier: notifier,
 	})
+	const doi = "10.1234/z-0001"
+	if err := sentinel.RecordReportedNotices(ctx, doi, "", []string{"concern"}); err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := sentinel.AcknowledgeRetraction(ctx, "retraction:"+doi); err != nil || !applied {
+		t.Fatalf("dismiss: %v, %v", applied, err)
+	}
 	if err := sentinel.RunDue(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if got := reportedNatures(t, sentinel); len(got) != 0 || len(notifier.events) != 0 {
+		t.Fatalf("partial sweep repeated dismissed notice: %v, %v", got, notifier.events)
 	}
 	sentinel.mu.Lock()
 	cached, ok := sentinel.readCache()
 	sentinel.mu.Unlock()
-	if !ok || !cached.Truncated {
-		t.Fatalf("cache truncated = %v (ok %v), want true after page bound", cached.Truncated, ok)
+	if !ok || !cached.Truncated || len(cached.Notices) != 1 {
+		t.Fatalf("want one dataset notice after page bound, got %+v (ok %v)", cached, ok)
 	}
 }
 
@@ -563,7 +574,7 @@ func TestSweepExposesRecognizedNotices(t *testing.T) {
 			if item.Title != "Library work" {
 				t.Fatalf("item title = %q, want local library title", item.Title)
 			}
-			if item.ID != "retraction:10.1234/original" || item.Kind != "retraction" || item.Retraction == nil {
+			if item.ID == "" || item.Kind != "retraction" || item.Retraction == nil {
 				t.Fatalf("item core = %+v", item)
 			}
 			if got := item.Retraction; got.DOI != "10.1234/original" || got.Nature != string(tc.wantNature) || !got.NoticedAt.Equal(now) || got.NoticeDOI != "10.2000/notice" {
@@ -733,7 +744,7 @@ func TestAcknowledgedNoticeStaysSilentAfterCacheLoss(t *testing.T) {
 				t.Fatalf("rebuilt cache notification = %#v, want only the unacknowledged notice", event)
 			}
 			items, err := restarted.SnapshotItems(ctx, nil)
-			if err != nil || len(items) != 1 || items[0].ID != "retraction:10.1234/new" {
+			if err != nil || len(items) != 1 || items[0].Retraction.DOI != "10.1234/new" {
 				t.Fatalf("inbox after cache rebuild = %#v, %v; want only the new notice", items, err)
 			}
 			now = now.Add(time.Minute)
@@ -781,7 +792,7 @@ func TestRunDueIgnoresFutureCacheTimestamps(t *testing.T) {
 				t.Fatalf("requests = %d, want one fetch despite a future %s", requests, field)
 			}
 			items, err := sentinel.SnapshotItems(ctx, nil)
-			if err != nil || len(items) != 1 || items[0].ID != "retraction:10.1234/future-cache" {
+			if err != nil || len(items) != 1 || items[0].Retraction.DOI != "10.1234/future-cache" {
 				t.Fatalf("inbox after clock rollback = %#v, %v; want the new retraction", items, err)
 			}
 			if err := sentinel.RunDue(ctx); err != nil || requests != 1 {
@@ -816,7 +827,7 @@ func TestRunDueBacksOffFailedFetchAfterFutureCacheTimestamp(t *testing.T) {
 		t.Fatalf("backoff pass = %v, requests %d; want no retry", err, client.requests)
 	}
 	items, err := sentinel.SnapshotItems(ctx, nil)
-	if err != nil || len(items) != 1 || items[0].ID != "retraction:10.1234/future-cache" {
+	if err != nil || len(items) != 1 || items[0].Retraction.DOI != "10.1234/future-cache" {
 		t.Fatalf("inbox after failed fetch = %#v, %v; want the previous notice preserved", items, err)
 	}
 	now = now.Add(24 * time.Hour)
@@ -890,6 +901,9 @@ func TestAcknowledgeHidesNoticeUntilTheNoticeChanges(t *testing.T) {
 	escalated, err := sentinel.SnapshotItems(ctx, nil)
 	if err != nil || len(escalated) != 1 || escalated[0].Retraction.Nature != "retraction" {
 		t.Fatalf("items after escalation = %#v, %v; want the retraction notice", escalated, err)
+	}
+	if applied, err := sentinel.AcknowledgeRetraction(ctx, items[0].ID); applied || !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("stale concern ID after escalation: %v, %v; want conflict", applied, err)
 	}
 	var acks int
 	if err := jobs.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM retraction_acks`).Scan(&acks); err != nil {

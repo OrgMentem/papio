@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"papio/internal/config"
+	"papio/internal/job"
 	"papio/internal/store"
 	"papio/internal/store/storetest"
 	"papio/internal/triage"
+	"papio/internal/watch"
 )
 
 func reportedNatures(t *testing.T, s *Sentinel) []string {
@@ -88,6 +90,40 @@ func TestReportedNoticeReachesTheInboxAndDismissesOnce(t *testing.T) {
 	}
 }
 
+func TestReportedPMIDNoticeInTriage(t *testing.T) {
+	ctx := context.Background()
+	db := testStore(t)
+	dir := t.TempDir()
+	s := NewReportedOnly(db, dir)
+	for _, invalid := range []string{"1234", "pmid:0", "pmid:abc"} {
+		if err := s.RecordReportedNotices(ctx, invalid, "", []string{"retraction"}); err == nil {
+			t.Fatalf("accepted invalid key %q", invalid)
+		}
+	}
+	if err := s.RecordReportedNotices(ctx, "pmid:1234", "Article", []string{"retraction", "problematic_journal"}); err != nil {
+		t.Fatal(err)
+	}
+	service := triage.New(db, watch.NewStore(db), &job.Store{S: db})
+	service.RegisterSource(NewReportedOnly(db, dir))
+	for _, label := range []string{"retraction", "Problematic journal"} {
+		page, err := service.Snapshot(ctx, triage.SnapshotRequest{Limit: 10})
+		if err != nil || len(page.Items) != 1 {
+			t.Fatalf("inbox: %+v, %v", page, err)
+		}
+		item := page.Items[0]
+		if item.Retraction.DOI != "pmid:1234" || item.Facts[0].Text != label ||
+			len(item.Links) != 1 || item.Links[0].URL != "https://pubmed.ncbi.nlm.nih.gov/1234/" {
+			t.Fatalf("want %s on PubMed, got %+v", label, item)
+		}
+		for _, want := range []triage.DecisionOutcome{triage.DecisionApplied, triage.DecisionAlreadyApplied} {
+			got, err := service.Decide(ctx, triage.DecisionInput{ItemID: item.ID, Operation: triage.DecisionDismiss}, nil)
+			if err != nil || got.Outcome != want {
+				t.Fatalf("dismiss %s: %+v, %v; want %s", label, got, err, want)
+			}
+		}
+	}
+}
+
 func TestJournalAndArticleConcernsSurviveRestartIndependently(t *testing.T) {
 	ctx := context.Background()
 	dir := storetest.DataDir(t)
@@ -105,7 +141,7 @@ func TestJournalAndArticleConcernsSurviveRestartIndependently(t *testing.T) {
 		t.Fatal(err)
 	}
 	const doi = "10.1234/paper"
-	const id = triage.RetractionIDPrefix + doi
+	var dismissedID string
 	natures := []string{"problematic_journal", "concern", "problematic_journal"}
 	for _, want := range []string{"concern", "Problematic journal", ""} {
 		if err := s.RecordReportedNotices(ctx, doi, "Article", natures); err != nil {
@@ -131,7 +167,13 @@ func TestJournalAndArticleConcernsSurviveRestartIndependently(t *testing.T) {
 		if want == "Problematic journal" && !strings.Contains(items[0].Title, "journal") {
 			t.Fatalf("warning looks article-specific: %s", items[0].Title)
 		}
-		if applied, err := s.AcknowledgeRetraction(ctx, id); err != nil || !applied {
+		if dismissedID != "" {
+			if applied, err := s.AcknowledgeRetraction(ctx, dismissedID); err != nil || applied {
+				t.Fatalf("retry after restart: %v, %v", applied, err)
+			}
+		}
+		dismissedID = items[0].ID
+		if applied, err := s.AcknowledgeRetraction(ctx, dismissedID); err != nil || !applied {
 			t.Fatalf("dismiss %s: %v, %v", want, applied, err)
 		}
 	}
@@ -235,13 +277,28 @@ func TestReportedNoticeDoesNotDuplicateTheDataset(t *testing.T) {
 	if got := reportedNatures(t, s); len(got) != 1 || got[0] != "10.1234/original retraction" {
 		t.Fatalf("inbox = %v", got)
 	}
-	id := triage.RetractionIDPrefix + "10.1234/original"
-	for _, want := range []int{1, 0} {
-		if applied, err := s.AcknowledgeRetraction(ctx, id); err != nil || !applied {
-			t.Fatalf("dismiss = %v, %v", applied, err)
+	concernID := items[0].ID
+	items, err = s.SnapshotItems(ctx, nil)
+	if err != nil || len(items) != 1 || items[0].ID == concernID {
+		t.Fatalf("expected a distinct retraction ID: %+v, %v", items, err)
+	}
+	legacy := triage.RetractionIDPrefix + "10.1234/original"
+	if applied, err := s.AcknowledgeRetraction(ctx, legacy); err != nil || !applied {
+		t.Fatalf("legacy dismissal: %v, %v", applied, err)
+	}
+	for _, retry := range []string{legacy, items[0].ID} {
+		if applied, err := s.AcknowledgeRetraction(ctx, retry); err != nil || applied {
+			t.Fatalf("retry %s: %v, %v", retry, applied, err)
 		}
-		if got := reportedNatures(t, s); len(got) != want {
-			t.Fatalf("inbox = %v, want %d item(s)", got, want)
-		}
+	}
+	items, err = s.SnapshotItems(ctx, nil)
+	if err != nil || len(items) != 1 || items[0].ID != concernID {
+		t.Fatalf("retry lost or changed the concern: %+v, %v", items, err)
+	}
+	if applied, err := s.AcknowledgeRetraction(ctx, concernID); err != nil || !applied {
+		t.Fatalf("dismiss concern: %v, %v", applied, err)
+	}
+	if got := reportedNatures(t, s); len(got) != 0 {
+		t.Fatalf("duplicate notice after dismissal: %v", got)
 	}
 }

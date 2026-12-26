@@ -21,10 +21,10 @@ type InstitutionRouter interface {
 	Cached(profile string, w work.Work) (libkey.Lookup, bool)
 }
 
-// IntegrityNotices records the notices one source currently reports for a DOI.
+// IntegrityNotices records the notices one source reports for a DOI or pmid:<digits>.
 // An empty list withdraws that source's earlier notices for it.
 type IntegrityNotices interface {
-	RecordReportedNotices(ctx context.Context, doi, title string, natures []string) error
+	RecordReportedNotices(ctx context.Context, identifier, title string, natures []string) error
 }
 
 // libKeyLookupEventKind records one answered lookup. The detail holds only the
@@ -65,33 +65,57 @@ func (s *Service) recordLibKeyLookup(ctx context.Context, row *job.Row, lookup l
 	if err := s.Jobs.RecordEvent(ctx, row.ID, libKeyLookupEventKind, detail); err != nil {
 		log.Printf("papio: recording LibKey lookup for %s: %v", row.ID, err)
 	}
-	if lookup.Outcome != libkey.OutcomeResolved || res.DOI == "" || s.IntegrityNotices == nil {
+	if lookup.Outcome != libkey.OutcomeResolved || s.IntegrityNotices == nil {
 		return
+	}
+	identifier := res.DOI
+	if identifier == "" {
+		// A resolved answer without a DOI matched the requested PMID.
+		pmid, err := work.NormalizePMID(row.Work.PMID)
+		if err != nil {
+			return
+		}
+		identifier = "pmid:" + pmid
 	}
 	// A notice informs; it never holds the job (ADR-0016 Decision 3).
 	title := row.Work.Title
 	if title == "" {
 		title = res.Title
 	}
-	if err := s.IntegrityNotices.RecordReportedNotices(ctx, res.DOI, title, res.IntegrityNotices); err != nil {
+	if err := s.IntegrityNotices.RecordReportedNotices(ctx, identifier, title, res.IntegrityNotices); err != nil {
 		log.Printf("papio: recording LibKey integrity notices for %s: %v", row.ID, err)
 	}
 }
 
-// libKeyCandidates returns the open copy LibKey reports, once the ordinary
-// sources and sibling versions have none and no ordinary retry is pending.
-func (s *Service) libKeyCandidates(ctx context.Context, row *job.Row, plan retryPlan) []resolver.Candidate {
-	if s.LibKey == nil {
-		return nil
+// appendLibKeyCandidate starts a new lookup only after ordinary sources and
+// siblings run out. A previous hop already crossed that boundary: restore its
+// live URL before the pending queue runs, even when ordinary sources repeat
+// their dead links. An invalid parent can still have a pending landing read
+// or derived PDF, so its status alone cannot rule out a retry.
+func (s *Service) appendLibKeyCandidate(ctx context.Context, row *job.Row, plan retryPlan, all []resolver.Candidate) ([]resolver.Candidate, error) {
+	if s.LibKey == nil || !row.Policy.SourceAllowed(config.SourceLibKey) {
+		return all, nil
 	}
-	exhausted, err := s.retryBudgetExhaustedProven(ctx, row.ID)
-	if !plan.atSiblingSearchBoundary(err == nil && exhausted) {
-		return nil
+	atBoundary := len(all) == 0 && plan.atSiblingSearchBoundary(false)
+	if len(all) == 0 && !atBoundary {
+		exhausted, err := s.retryBudgetExhaustedProven(ctx, row.ID)
+		atBoundary = err == nil && exhausted
+	}
+	if !atBoundary {
+		var previous bool
+		if err := s.Jobs.S.DB().QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM candidates WHERE job_id = ? AND source = ?)`,
+			row.ID, config.SourceLibKey).Scan(&previous); err != nil {
+			return nil, err
+		}
+		if !previous {
+			return all, nil
+		}
 	}
 	if open := s.lookUpLibKey(ctx, row).OpenCandidate; open != nil {
-		return []resolver.Candidate{*open}
+		all = append(all, *open)
 	}
-	return nil
+	return all, nil
 }
 
 // libKeyHop is the same step at the fetch-exhaustion boundary, where every

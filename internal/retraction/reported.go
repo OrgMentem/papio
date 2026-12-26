@@ -15,7 +15,7 @@ import (
 
 	"papio/internal/config"
 	"papio/internal/store"
-	"papio/internal/work"
+	"papio/internal/triage"
 )
 
 // Reported notices come from a source other than the Retraction Watch dataset:
@@ -58,16 +58,16 @@ func (s *Sentinel) inboxDataset() (map[string]Finding, error) {
 	return cached.Notices, err
 }
 
-// RecordReportedNotices replaces the notices reported for one DOI with natures.
+// RecordReportedNotices replaces the notices for one DOI or tagged PMID.
 // An empty list withdraws them. A repeat keeps the time a notice was first
 // seen, and an unchanged report writes nothing.
-func (s *Sentinel) RecordReportedNotices(ctx context.Context, doi, title string, natures []string) error {
+func (s *Sentinel) RecordReportedNotices(ctx context.Context, identifier, title string, natures []string) error {
 	if s == nil {
 		return nil
 	}
-	doi, err := work.NormalizeDOI(doi)
+	doi, err := triage.RetractionWorkKey(identifier)
 	if err != nil {
-		return errors.New("retraction: reported notice has no valid DOI")
+		return errors.New("retraction: reported notice has no valid DOI or PMID")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -76,7 +76,7 @@ func (s *Sentinel) RecordReportedNotices(ctx context.Context, doi, title string,
 		return err
 	}
 	// Most successful lookups have no notices. Avoid copying the inbox
-	// unless this DOI actually has a previous report to withdraw.
+	// unless this work actually has a previous report to withdraw.
 	if len(natures) == 0 {
 		before := len(notices)
 		maps.DeleteFunc(notices, func(_ string, r report) bool { return r.DOI == doi })
@@ -150,10 +150,8 @@ func (s *Sentinel) readReported() (map[string]report, error) {
 		if key != findingKey(f) || f.NoticeDOI != "" {
 			return nil, errors.New("retraction: invalid reported notice key")
 		}
-		if f.Nature == problematicJournal {
-			f.Nature = NatureConcern
-		}
-		if !validFinding(f) {
+		workKey, err := triage.RetractionWorkKey(f.DOI)
+		if err != nil || workKey != f.DOI || f.NoticedAt.IsZero() || (f.Nature != problematicJournal && !validNature(f.Nature)) {
 			return nil, errors.New("retraction: invalid reported notice")
 		}
 	}
@@ -261,7 +259,7 @@ func (s *Sentinel) syncDismissals(ctx context.Context, dataset map[string]Findin
 			r.Dismissed = true
 			r.MatchedDOI = f.NoticeDOI
 			reports[id] = r
-		} else if r.Dismissed && r.MatchedDOI == "" {
+		} else if r.Dismissed && (r.MatchedDOI == "" || r.MatchedDOI == f.NoticeDOI) {
 			if err := s.ackDataset(ctx, f); err != nil {
 				return err
 			}
@@ -272,7 +270,7 @@ func (s *Sentinel) syncDismissals(ctx context.Context, dataset map[string]Findin
 	return nil
 }
 
-// The public item ID names a work, so expose its most severe pending notice.
+// Expose only the most severe pending notice per work.
 // Prefer the dataset for duplicates: it carries the notice DOI.
 func pendingNotices(dataset map[string]Finding, reports map[string]report, acked map[string]bool) map[string]Finding {
 	pending := make(map[string]Finding, len(dataset)+len(reports))

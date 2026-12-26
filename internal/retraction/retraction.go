@@ -392,6 +392,12 @@ func (s *Sentinel) RunDue(ctx context.Context) error {
 		nextCache.LastFetchError = boundedFetchError(lastFetchErr)
 		nextCache.LastFetchErrorAt = now
 	}
+	// A partial sweep can match a dismissal, but cannot prove a notice
+	// disappeared. Synchronize before publishing anything eligible for retry.
+	if err := s.syncReportedDismissals(ctx, notices); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	if err := s.writeCache(nextCache); err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("retraction: write cache: %w", err)
@@ -589,13 +595,17 @@ func (s *Sentinel) SnapshotItems(ctx context.Context, tx *sql.Tx) ([]triage.Item
 		}
 		links := []triage.Link{}
 		ops := []string{"dismiss"}
-		if !work.HasDotSegment(finding.DOI) {
+		if pmid, ok := strings.CutPrefix(finding.DOI, "pmid:"); ok {
+			facts = append(facts, triage.Fact{Label: "PMID", Text: pmid})
+			links = append(links, triage.Link{Rel: "landing", URL: "https://pubmed.ncbi.nlm.nih.gov/" + pmid + "/"})
+			ops = append(ops, "open")
+		} else if !work.HasDotSegment(finding.DOI) {
 			links = append(links, triage.Link{Rel: "doi", URL: "https://doi.org/" + finding.DOI})
 			ops = append(ops, "open")
 		}
 		items = append(items, triage.Item{
 			Kind:  triage.KindRetraction,
-			ID:    triage.RetractionIDPrefix + finding.DOI,
+			ID:    finding.itemID(),
 			Title: title,
 			Facts: facts,
 			Links: links,
@@ -609,6 +619,10 @@ func (s *Sentinel) SnapshotItems(ctx context.Context, tx *sql.Tx) ([]triage.Item
 	return items, nil
 }
 
+func (f Finding) itemID() string {
+	return triage.RetractionItemID(f.DOI, string(f.Nature), f.NoticeDOI)
+}
+
 // AcknowledgeRetraction clears one current notice from the inbox. It reports
 // whether this call was the one that recorded the acknowledgement; a repeat is
 // not an error. An unknown item, a work with no current notice, or a missing
@@ -619,9 +633,18 @@ func (s *Sentinel) AcknowledgeRetraction(ctx context.Context, itemID string) (bo
 	if s == nil || s.store == nil {
 		return false, sql.ErrNoRows
 	}
-	doi, ok := strings.CutPrefix(itemID, triage.RetractionIDPrefix)
-	if !ok || doi == "" {
+	rest, ok := strings.CutPrefix(itemID, triage.RetractionIDPrefix)
+	if !ok || rest == "" {
 		return false, sql.ErrNoRows
+	}
+	// A legacy DOI can itself contain colons.
+	legacy := strings.HasPrefix(rest, "10.")
+	doi := rest
+	if !legacy {
+		_, doi, ok = strings.Cut(rest, ":")
+		if !ok || doi == "" {
+			return false, sql.ErrNoRows
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -638,18 +661,22 @@ func (s *Sentinel) AcknowledgeRetraction(ctx context.Context, itemID string) (bo
 		return false, err
 	}
 	target, found := pendingNotices(dataset, reported, acked)[doi]
-	if !found {
-		for _, f := range dataset {
-			if f.DOI == doi {
+	// A work-only retry must not advance to the next pending notice.
+	// A stale notice-specific ID must never select a replacement either.
+	if legacy || !found || target.itemID() != itemID {
+		for key, f := range dataset {
+			if f.DOI == doi && acked[key] && (legacy || f.itemID() == itemID) {
 				return false, nil
 			}
 		}
 		for _, r := range reported {
-			if r.DOI == doi {
+			if r.DOI == doi && r.Dismissed && (legacy || r.itemID() == itemID) {
 				return false, nil
 			}
 		}
-		return false, sql.ErrNoRows
+		if !legacy || !found {
+			return false, sql.ErrNoRows
+		}
 	}
 	if _, exists := dataset[findingKey(target)]; exists {
 		if err := s.ackDataset(ctx, target); err != nil {
@@ -713,10 +740,10 @@ func (s *Sentinel) acknowledged(ctx context.Context, tx *sql.Tx) (map[string]boo
 	return acked, nil
 }
 
-// pruneAcks drops acknowledgements whose notice is no longer current, so the
-// table stays bounded by the live notice set and a reissued notice is shown
-// again rather than staying silently acknowledged forever. Callers hold s.mu.
-func (s *Sentinel) pruneAcks(ctx context.Context, current map[string]Finding) error {
+func (s *Sentinel) syncReportedDismissals(ctx context.Context, current map[string]Finding) error {
+	if len(current) == 0 {
+		return nil
+	}
 	reported, err := s.readReported()
 	if err != nil {
 		return err
@@ -727,11 +754,16 @@ func (s *Sentinel) pruneAcks(ctx context.Context, current map[string]Finding) er
 			return err
 		}
 		if !maps.Equal(next, reported) {
-			if err := s.writeReported(next); err != nil {
-				return err
-			}
+			return s.writeReported(next)
 		}
 	}
+	return nil
+}
+
+// pruneAcks drops acknowledgements whose notice is no longer current, so the
+// table stays bounded by the live notice set and a reissued notice is shown
+// again rather than staying silently acknowledged forever. Callers hold s.mu.
+func (s *Sentinel) pruneAcks(ctx context.Context, current map[string]Finding) error {
 	acked, err := s.acknowledged(ctx, nil)
 	if err != nil {
 		return err
@@ -1231,10 +1263,11 @@ func validFinding(f Finding) bool {
 			return false
 		}
 	}
-	if f.NoticedAt.IsZero() {
-		return false
-	}
-	switch f.Nature {
+	return !f.NoticedAt.IsZero() && validNature(f.Nature)
+}
+
+func validNature(nature Nature) bool {
+	switch nature {
 	case NatureRetraction, NatureCorrection, NatureConcern:
 		return true
 	default:

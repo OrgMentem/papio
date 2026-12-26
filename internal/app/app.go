@@ -973,8 +973,9 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 		plan.merge(siblingPlan)
 		searchedBasis = basis
 	}
-	if len(all) == 0 {
-		all = append(all, s.libKeyCandidates(ctx, row, plan)...)
+	all, err = s.appendLibKeyCandidate(ctx, row, plan, all)
+	if err != nil {
+		return nil, plan, err
 	}
 
 	ranked, evidence := resolver.Rank(row.Policy.DesiredVersion, all)
@@ -1089,10 +1090,9 @@ const landingReadEventKind = "job.landing_read"
 // yet their own Landing URL (doi.org, redirecting to the publisher) was
 // advertising a working, unauthenticated PDF via citation_pdf_url the whole
 // time. One GET per unique landing URL per pass; fetchCandidates calls this
-// twice — once at the top to re-derive any landing_derived candidate an
-// earlier pass already inserted and that is still pending/retryable (see
-// rederivableLandingSeeds), then again at the fetch-exhaustion boundary for
-// candidates that just failed permanently this pass. A hit inserts a
+// first to re-derive pending candidates (see rederivableLandingSeeds), then
+// whenever the queue drains with new permanent failures, including failures
+// from the sibling and LibKey hops. A hit inserts a
 // derived candidate that inherits its parent's source, access basis,
 // version, reuse license and identity confidence, so ranking, budgets and
 // source policy still apply to it exactly as they did to the parent — this
@@ -2264,7 +2264,6 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 	oaBrowserURL := s.recoverOABrowserHint(ctx, row.ID, live)
 	libKeyTried := false
 	hopTried := false
-	landingExpansionTried := false
 	landingSeeds := make([]landingSeed, 0, 1)
 	seenLanding := map[string]bool{}
 	skips := suppressionSummary{}
@@ -2346,19 +2345,16 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			// hand on both dead candidate rows (landing_redacted = the doi.org
 			// resolver link) and still parked 38 times over 3 days because an
 			// unrelated resolver gate kept declaring the pass "not exhausted
-			// yet". This one-shot check runs before the sibling hop and before
-			// any retry-park decision below: a deterministic recovery route
-			// already in hand must never sit behind either.
-			if !landingExpansionTried {
-				landingExpansionTried = true
-				if s.LandingReader != nil {
-					ok, err := s.expandLandingSeeds(ctx, row, live, landingSeeds, &plan)
-					if err != nil {
-						return err
-					}
-					if ok {
-						continue
-					}
+			// yet". Drain each batch before the next hop or retry decision.
+			// seenLanding spans all batches, so a later hop adds only new pages.
+			if s.LandingReader != nil && len(landingSeeds) > 0 {
+				ok, err := s.expandLandingSeeds(ctx, row, live, landingSeeds, &plan)
+				if err != nil {
+					return err
+				}
+				landingSeeds = landingSeeds[:0]
+				if ok {
+					continue
 				}
 			}
 			// The pending queue drained. Before any terminal or parking

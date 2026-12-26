@@ -47,8 +47,7 @@ const (
 	KindPdfGrab     = "pdf_grab"
 	PdfGrabIDPrefix = KindPdfGrab + ":"
 
-	// RetractionIDPrefix opens the item ID of every retraction notice; the rest
-	// of the ID is the normalized DOI of the work the notice concerns.
+	// RetractionIDPrefix opens both notice-specific IDs and legacy work IDs.
 	RetractionIDPrefix = KindRetraction + ":"
 
 	// HumanActionIDPrefix and WatchHitIDPrefix open the item IDs of human
@@ -1825,31 +1824,57 @@ func identifiersByWorkRequest(ctx context.Context, tx *sql.Tx, workRequestIDs []
 	return out, rows.Err()
 }
 
+// RetractionItemID distinguishes notices on the same work, including a
+// replacement notice DOI and a journal warning carried as a concern.
+func RetractionItemID(key, nature, noticeDOI string) string {
+	sum := sha256.Sum256([]byte(nature + "\x00" + noticeDOI))
+	return RetractionIDPrefix + hex.EncodeToString(sum[:16]) + ":" + key
+}
+
+// RetractionWorkKey preserves the tagged PMID in the existing required doi
+// field when the source knows only a PubMed record.
+func RetractionWorkKey(raw string) (string, error) {
+	if strings.HasPrefix(raw, "pmid:") {
+		pmid, err := work.NormalizePMID(raw)
+		if err != nil {
+			return "", err
+		}
+		return "pmid:" + pmid, nil
+	}
+	return work.NormalizeDOI(raw)
+}
+
 func normalizeRetractionItem(item *Item) error {
 	if item.Retraction == nil || item.Kind != KindRetraction {
 		return errors.New("invalid retraction triage item")
 	}
-	doi, err := work.NormalizeDOI(item.Retraction.DOI)
+	key, err := RetractionWorkKey(item.Retraction.DOI)
 	if err != nil {
-		return fmt.Errorf("invalid retraction DOI: %w", err)
-	}
-	if item.ID == "" {
-		item.ID = RetractionIDPrefix + doi
-	}
-	if item.ID != RetractionIDPrefix+doi {
-		return errors.New("invalid retraction item ID")
+		return fmt.Errorf("invalid retraction work: %w", err)
 	}
 	if item.Retraction.Nature != "retraction" && item.Retraction.Nature != "correction" && item.Retraction.Nature != "concern" {
 		return errors.New("invalid retraction nature")
 	}
-	item.Retraction.DOI = doi
+	item.Retraction.DOI = key
 	item.Retraction.NoticeDOI = normalizeOptionalDOI(item.Retraction.NoticeDOI)
+	id := RetractionItemID(key, item.Retraction.Nature, item.Retraction.NoticeDOI)
+	if item.ID == "" {
+		item.ID = id
+	}
+	if item.ID != id && item.ID != RetractionIDPrefix+key &&
+		!(item.Retraction.Nature == "concern" && item.Retraction.NoticeDOI == "" && item.ID == RetractionItemID(key, "problematic_journal", "")) {
+		return errors.New("invalid retraction item ID")
+	}
 	item.Title = bounded(item.Title, 500)
 	if item.Title == "" {
-		item.Title = doi
+		item.Title = key
 	}
 	item.Facts = normalizeFacts(item.Facts)
-	item.Links = canonicalLinks(doi, "", "", "")
+	if pmid, ok := strings.CutPrefix(key, "pmid:"); ok {
+		item.Links = canonicalLinks("", "", "", pmid)
+	} else {
+		item.Links = canonicalLinks(key, "", "", "")
+	}
 	item.Ops = normalizeOps(item.Ops)
 	return nil
 }
