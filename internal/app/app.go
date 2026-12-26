@@ -201,15 +201,15 @@ type Service struct {
 
 	RetryDelay time.Duration
 	Now        func() time.Time
-	// deferredMu guards deferredLogged and deferredDelay, the per-process
+	// deferredMu guards deferredCauses and deferredDelay, the per-process
 	// memory that keeps unknown-presence deferrals quiet and escalating:
-	// deferredLogged records publication rows already logged while deferred
+	// deferredCauses records why each deferred publication row waits
 	// so maintenance does not log one line per row per pass forever, and
 	// deferredDelay tracks the current backoff per job so a permanently
 	// broken filesystem parks longer instead of cycling at a fixed delay.
 	// Both reset when the row settles.
 	deferredMu     sync.Mutex
-	deferredLogged map[string]struct{}
+	deferredCauses map[string]string
 	deferredDelay  map[string]time.Duration
 	// suppression is the host-aware daemon fetch suppression rule
 	// (ADR-0031). Nil disables it: fetchCandidates fetches everything.
@@ -506,7 +506,9 @@ func (s *Service) Process(ctx context.Context, row *job.Row) (err error) {
 	}
 
 	jobID := row.ID
-	defer func() { err = s.settleCancelledPass(ctx, jobID, err) }()
+	defer func() {
+		err = s.settleCancelledPass(ctx, jobID, s.settleUnpromotedPublication(ctx, claimant, err))
+	}()
 
 	// Attribute every credit this pass spends to this job. Set once here, at
 	// the top of the pass, so resolve, enrichment, discovery and the sibling
@@ -2108,8 +2110,13 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			// nor discard (it would touch shared candidate rows): abandon.
 			return
 		}
-		if conflict && err == nil {
-			err = s.discardDeferredIdentityReview(context.WithoutCancel(ctx), deferredReview)
+		var unpromoted *unpromotedError
+		if conflict && err == nil || errors.As(err, &unpromoted) {
+			// An unpromoted file is a validated answer: parking the job on
+			// the earlier mismatch would strand its journal.
+			if discardErr := s.discardDeferredIdentityReview(context.WithoutCancel(ctx), deferredReview); discardErr != nil {
+				err = errors.Join(err, discardErr)
+			}
 			return
 		}
 		materializeErr := s.materializeDeferredIdentityReview(context.WithoutCancel(ctx), row.ID, deferredReview)
@@ -4666,7 +4673,9 @@ func (s *Service) materializeDeferredIdentityReview(ctx context.Context, jobID s
 		return err
 	}
 	if row.State != job.StateFetching && row.State != job.StateValidating {
-		return fmt.Errorf("cannot materialize deferred identity review for job %s in state %s", jobID, row.State)
+		// The job moved on under this pass, for example a cancel from another
+		// process: a conflict, which Process accepts for a cancelled job.
+		return fmt.Errorf("%w: cannot materialize deferred identity review for job %s in state %s", job.ErrConflict, jobID, row.State)
 	}
 
 	actualSHA, hashErr := fileSHA256(review.binding.QuarantinePath)
@@ -4937,6 +4946,9 @@ func (s *Service) validateCandidateWithConclusiveReview(
 	}
 	_, err = s.Jobs.FinalizePublication(ctx, publication.ID, func() (job.PromotionResult, error) {
 		path, created, promoteErr := s.Artifacts.Promote(result.TempPath, result.SHA256)
+		if promoteErr != nil {
+			promoteErr = &unpromotedError{publication: publication, err: promoteErr}
+		}
 		return job.PromotionResult{Path: path, Created: created}, promoteErr
 	})
 	if err != nil {
@@ -4953,6 +4965,28 @@ func (s *Service) validateCandidateWithConclusiveReview(
 	s.autoImportReady(ctx, row)
 	s.runReadyHook(ctx, row, result.SHA256)
 	return true, false, nil
+}
+
+// unpromotedError is a validated file that could not be moved into the
+// artifact store (a full disk, a permission error). The journal keeps it.
+type unpromotedError struct {
+	publication job.PublicationInput
+	err         error
+}
+
+func (e *unpromotedError) Error() string { return e.err.Error() }
+func (e *unpromotedError) Unwrap() error { return e.err }
+
+// settleUnpromotedPublication defers a publication the worker's own promotion
+// could not finish, as recovery does: one unmovable file is no reason to stop
+// the daemon. Adoption calls do not come through here and keep the error.
+func (s *Service) settleUnpromotedPublication(ctx context.Context, owner string, err error) error {
+	var unpromoted *unpromotedError
+	if !errors.As(err, &unpromoted) {
+		return err
+	}
+	return s.deferUnsettledPublication(context.WithoutCancel(ctx),
+		job.PreparedPublication{PublicationInput: unpromoted.publication}, owner, err)
 }
 
 // hasPublicationEdgeFresh resolves an ambiguous finalization result through a
@@ -5013,7 +5047,10 @@ func (s *Service) RecoverPreparedPublications(ctx context.Context) error {
 // runnable jobs in retry_wait, so errors stay best-effort and never stop
 // acquisition workers. It satisfies daemon.MaintenanceRunner without
 // importing that package.
-type PreparedPublicationRecovery struct{ svc *Service }
+type PreparedPublicationRecovery struct {
+	svc     *Service
+	failure error
+}
 
 // PreparedPublicationRecovery returns the maintenance runner that retries
 // deferred publication rows.
@@ -5021,12 +5058,62 @@ func (s *Service) PreparedPublicationRecovery() *PreparedPublicationRecovery {
 	return &PreparedPublicationRecovery{svc: s}
 }
 
-// RunDue performs one bounded retry pass over all prepared publications.
+// RunDue performs one bounded retry pass over all prepared publications. A
+// paper it files gets the ready notice and on_ready hook that the path which
+// journaled it never reached.
 func (r *PreparedPublicationRecovery) RunDue(ctx context.Context) error {
 	if r == nil || r.svc == nil || r.svc.Jobs == nil {
 		return nil
 	}
-	return r.svc.reconcilePreparedPublications(ctx, "")
+	s := r.svc
+	before, err := s.Jobs.PreparedPublications(ctx, "")
+	if err != nil {
+		return err
+	}
+	passErr := s.reconcilePreparedPublications(ctx, "")
+	after, err := s.Jobs.PreparedPublications(ctx, "")
+	if err != nil {
+		return errors.Join(passErr, err)
+	}
+	waiting := make(map[string]bool, len(after))
+	var deferred []string
+	s.deferredMu.Lock()
+	for _, publication := range after {
+		waiting[publication.ID] = true
+		if why, ok := s.deferredCauses[publication.ID]; ok {
+			deferred = append(deferred, fmt.Sprintf("job %s: %s", publication.JobID, shortCause(why)))
+		}
+	}
+	s.deferredMu.Unlock()
+	r.failure = nil
+	if len(deferred) > 0 {
+		r.failure = fmt.Errorf("%d validated PDF(s) wait to be filed; %s", len(deferred), deferred[0])
+	}
+	for _, publication := range before {
+		if waiting[publication.ID] || publication.Role != job.PublicationRoleMain {
+			continue
+		}
+		row, err := s.Jobs.Get(ctx, publication.JobID)
+		if err != nil {
+			passErr = errors.Join(passErr, err)
+			continue
+		}
+		if row.State != job.StateReady || row.ArtifactSHA256 != publication.SHA256 {
+			continue
+		}
+		s.recordStandaloneOutcome(ctx, row)
+		passErr = errors.Join(passErr, s.recoverMissingReadyHook(ctx, row))
+	}
+	return passErr
+}
+
+// MaintenanceFailure keeps deferred publications visible to `papio doctor`
+// although the pass itself succeeds. It satisfies daemon's health check.
+func (r *PreparedPublicationRecovery) MaintenanceFailure() error {
+	if r == nil {
+		return nil
+	}
+	return r.failure
 }
 
 // hookOrphanAgeMargin pads the age gate on unattested and possibly-reused
@@ -5303,12 +5390,10 @@ func (s *Service) consumePublishedPublication(ctx context.Context, publicationID
 // publication waits out recovery, then frees its reclaimed lease. The journal
 // and artifact rows stay: a deferred row settles on a later startup or
 // maintenance pass once the filesystem error clears, instead of stopping
-// startup or the rows after it. Logging happens only on the transition into
-// deferral — when the job is newly parked, or the first time per row per
-// process — so maintenance does not log one line per row per pass forever.
+// startup or the rows after it.
 func (s *Service) deferPublicationRow(ctx context.Context, publication job.PreparedPublication, recoveryOwner, why string) {
-	parked := s.parkDeferredPublicationJob(ctx, publication.JobID, "publication_presence_unknown")
-	s.logDeferredPublication(publication, parked, why)
+	s.parkDeferredPublicationJob(ctx, publication.JobID, job.ReasonPublicationPresenceUnknown, why)
+	s.logDeferredPublication(publication, why)
 	if recoveryOwner != "" {
 		_ = s.Jobs.Release(context.WithoutCancel(ctx), publication.JobID, recoveryOwner)
 	}
@@ -5324,34 +5409,33 @@ func (s *Service) deferUnsettledPublication(ctx context.Context, publication job
 	if err != nil {
 		return errors.Join(cause, err)
 	}
-	parked := false
 	if row.LeaseOwner == "" || row.LeaseOwner == owner || row.LeaseExpiresAt < store.Now() {
-		parked = s.parkDeferredPublicationJob(ctx, publication.JobID, "publication_unsettled")
+		s.parkDeferredPublicationJob(ctx, publication.JobID, job.ReasonPublicationUnsettled, cause.Error())
 	}
-	s.logDeferredPublication(publication, parked, cause.Error())
+	s.logDeferredPublication(publication, cause.Error())
 	return nil
 }
 
-func (s *Service) logDeferredPublication(publication job.PreparedPublication, parked bool, why string) {
-	first := s.markDeferredLogged(publication.ID)
-	if parked || first {
+// logDeferredPublication logs a deferral once per row until the row settles,
+// so maintenance does not repeat one line per row per pass.
+func (s *Service) logDeferredPublication(publication job.PreparedPublication, why string) {
+	if s.markDeferred(publication.ID, why) {
 		log.Printf("papio: deferring prepared publication %s: %s", publication.ID, why)
 	}
 }
 
-// markDeferredLogged records that one publication row has been logged while
-// deferred and reports whether this call is the first per row per process.
-func (s *Service) markDeferredLogged(publicationID string) bool {
+// markDeferred records why one publication row is deferred, for the log and
+// the maintenance health report, and reports whether this call is the first
+// per row per process.
+func (s *Service) markDeferred(publicationID, why string) bool {
 	s.deferredMu.Lock()
 	defer s.deferredMu.Unlock()
-	if s.deferredLogged == nil {
-		s.deferredLogged = make(map[string]struct{})
+	if s.deferredCauses == nil {
+		s.deferredCauses = make(map[string]string)
 	}
-	if _, ok := s.deferredLogged[publicationID]; ok {
-		return false
-	}
-	s.deferredLogged[publicationID] = struct{}{}
-	return true
+	_, seen := s.deferredCauses[publicationID]
+	s.deferredCauses[publicationID] = why
+	return !seen
 }
 
 // clearDeferredPublicationState forgets the per-process deferral memory for
@@ -5359,7 +5443,7 @@ func (s *Service) markDeferredLogged(publicationID string) bool {
 func (s *Service) clearDeferredPublicationState(publicationID, jobID string) {
 	s.deferredMu.Lock()
 	defer s.deferredMu.Unlock()
-	delete(s.deferredLogged, publicationID)
+	delete(s.deferredCauses, publicationID)
 	delete(s.deferredDelay, jobID)
 }
 
@@ -5372,9 +5456,9 @@ func (s *Service) clearDeferredPublicationState(publicationID, jobID string) {
 // pushed out the same way. Non-runnable jobs stay where they are; the next
 // startup or maintenance pass retries them. The park makes no request, so it
 // carries retry_kind source_gate and never spends the retry budget. reason
-// names the cause on the transition. It reports whether it newly scheduled
-// the job.
-func (s *Service) parkDeferredPublicationJob(ctx context.Context, jobID, reason string) bool {
+// and cause name why on the transition. It reports whether it scheduled the
+// job.
+func (s *Service) parkDeferredPublicationJob(ctx context.Context, jobID, reason, cause string) bool {
 	row, err := s.Jobs.Get(ctx, jobID)
 	if err != nil {
 		return false
@@ -5404,7 +5488,7 @@ func (s *Service) parkDeferredPublicationJob(ctx context.Context, jobID, reason 
 	}
 	next := nowFn().Add(delay)
 	s.deferredMu.Unlock()
-	detail := map[string]any{"reason": reason, "retry_kind": retryKindSourceGate}
+	detail := map[string]any{"reason": reason, "cause": shortCause(cause), "retry_kind": retryKindSourceGate}
 	switch row.State {
 	case job.StateValidating, job.StateFetching, job.StateResolving:
 		if err := s.Jobs.Transition(ctx, jobID, row.State, job.StateRetryWait, detail, job.WithRetryAt(next)); err != nil {
@@ -5432,6 +5516,15 @@ func (s *Service) parkDeferredPublicationJob(ctx context.Context, jobID, reason 
 	s.deferredDelay[jobID] = delay
 	s.deferredMu.Unlock()
 	return true
+}
+
+// shortCause bounds an error for a job event.
+func shortCause(cause string) string {
+	const limit = 200
+	if len(cause) <= limit {
+		return cause
+	}
+	return strings.ToValidUTF8(cause[:limit], "") + "…"
 }
 
 // probePublishedDestination verifies a stored artifact and reports whether
@@ -5567,9 +5660,15 @@ func (s *Service) reconcilePreparedPublicationsForOwner(ctx context.Context, job
 			_ = s.Jobs.Release(context.WithoutCancel(ctx), publication.JobID, recoveryOwner)
 		}
 		if err != nil {
-			edge, edgeErr := s.hasPublicationEdgeFresh(ctx, publication.PublicationInput)
-			if edgeErr != nil {
-				return errors.Join(err, fmt.Errorf("checking ambiguous publication recovery: %w", edgeErr))
+			// A failed promotion returns before the commit, so only other
+			// errors leave the outcome ambiguous and worth a fresh check.
+			edge := false
+			if promotionErr == nil {
+				var edgeErr error
+				edge, edgeErr = s.hasPublicationEdgeFresh(ctx, publication.PublicationInput)
+				if edgeErr != nil {
+					return errors.Join(err, fmt.Errorf("checking ambiguous publication recovery: %w", edgeErr))
+				}
 			}
 			if !edge {
 				adopting := jobID != "" && owner == ""

@@ -333,6 +333,15 @@ func classifyBrowserDownload(record *ArtifactProducerRecord, in producerInputs, 
 	}
 }
 
+// rejectedByValidation reports whether a transition event turned bytes down.
+// Recovery parking a validated file it could not yet store did not.
+func rejectedByValidation(event producerEvent) bool {
+	reason := detailString(event.detail, "reason")
+	return event.kind == "job.transition" && detailString(event.detail, "from") == StateValidating &&
+		detailString(event.detail, "to") != StateReady &&
+		reason != ReasonPublicationPresenceUnknown && reason != ReasonPublicationUnsettled
+}
+
 // boundArtifactProducer finds the effect tuple for the promoted bytes. A
 // download_complete naming the exact digest is authoritative; otherwise the
 // attempt's latest browser download is used when it carries a tuple and no
@@ -357,8 +366,7 @@ func boundArtifactProducer(all, window []producerEvent, sha string) (*ArtifactPr
 	}
 	for i := len(window) - 1; i >= 0; i-- {
 		event := window[i]
-		if event.kind == "job.transition" && detailString(event.detail, "from") == StateValidating &&
-			detailString(event.detail, "to") != StateReady {
+		if rejectedByValidation(event) {
 			return nil, "no_download_record"
 		}
 		if event.kind != "browser.download_complete" {
@@ -438,7 +446,7 @@ func viewerCaptureBeforePromotion(window []producerEvent) (producerEvent, bool) 
 		case "handoff.opened", "browser.provider_drive_epoch_started", "browser.provider_outcome":
 			return producerEvent{}, false
 		case "job.transition":
-			if detailString(event.detail, "from") == StateValidating && detailString(event.detail, "to") != StateReady {
+			if rejectedByValidation(event) {
 				return producerEvent{}, false
 			}
 		}

@@ -4,6 +4,8 @@ package browser
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -556,7 +558,7 @@ func TestDownloadCompleteRefusesUnsuccessfulTerminalJob(t *testing.T) {
 // re-ran adoption against a directory that no longer existed and recorded
 // browser.adoption_deferred, naming the legacy root the job never used.
 func TestDownloadCompleteAfterReadyCollectionIsQuiet(t *testing.T) {
-	for _, mode := range []string{"same_download", "later_download"} {
+	for _, mode := range []string{"same_download", "later_download", "deferred_publication"} {
 		t.Run(mode, func(t *testing.T) {
 			b, jobs, cfg, data := newBridgeWithHoldingsAndZotio(t, nil, nil, func(cfg *config.Config) {
 				// Production layout: the effective root is distinct from the
@@ -573,9 +575,41 @@ func TestDownloadCompleteAfterReadyCollectionIsQuiet(t *testing.T) {
 				inFrame(t, protocol.MsgViewerCapture, id, map[string]any{"mechanism": "stream_capture"}),
 				inFrame(t, protocol.MsgDownloadStarted, id, map[string]any{"download_id": 2, "filename": "paper.pdf"}),
 			)
-			writeFixturePDF(t, filepath.Join(cfg.EffectiveAdoptionRoot(), id, "paper.pdf"))
+			landed := filepath.Join(cfg.EffectiveAdoptionRoot(), id, "paper.pdf")
+			writeFixturePDF(t, landed)
+			// A directory at the destination postpones the filing, so the job
+			// leaves validating once before it is promoted.
+			var blocked string
+			if mode == "deferred_publication" {
+				body, err := os.ReadFile(landed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sum := sha256.Sum256(body)
+				if blocked, err = b.svc.Artifacts.ArtifactPath(hex.EncodeToString(sum[:])); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(blocked, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := b.SweepAdoptions(ctx); err != nil {
 				t.Fatal(err)
+			}
+			if blocked != "" {
+				recovery := b.svc.PreparedPublicationRecovery()
+				if err := recovery.RunDue(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if parked, err := jobs.Get(ctx, id); err != nil || parked.State != job.StateRetryWait {
+					t.Fatalf("parked: row=%+v err=%v", parked, err)
+				}
+				if err := os.Remove(blocked); err != nil {
+					t.Fatal(err)
+				}
+				if err := recovery.RunDue(ctx); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := b.SweepTerminalAdoptions(ctx); err != nil {
 				t.Fatal(err)
@@ -637,7 +671,7 @@ func TestDownloadCompleteAfterReadyCollectionIsQuiet(t *testing.T) {
 				}
 			}
 			key := browserDownloadKey{JobID: id, DownloadID: int64(downloadID)}
-			if mode == "same_download" {
+			if mode != "later_download" {
 				if len(deferred) != 0 {
 					t.Fatalf("adopted download reported as deferred: %+v", deferred)
 				}

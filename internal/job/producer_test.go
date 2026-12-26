@@ -476,3 +476,21 @@ func TestProducerStatsWithoutAnEndCountsEveryRecordedEvent(t *testing.T) {
 		t.Fatal("ProducerStats accepted an open period that starts in the future")
 	}
 }
+
+// Recovery parks a validated file it cannot store yet. That exit from
+// validating rejects nothing, so the download still names the producer.
+func TestDeferredPublicationKeepsTheDownloadProducer(t *testing.T) {
+	js := testStore(t)
+	jobID, candidateID := producerJob(t, js, "wr_producer_deferred", "browser", []producerFixtureEvent{
+		{"browser.download_complete", map[string]any{"download_id": 7, "filename": "paper.pdf", "producer": genericTuple("drive-deferred")}},
+	})
+	if err := js.Transition(context.Background(), jobID, StateValidating, StateRetryWait,
+		map[string]any{"reason": ReasonPublicationUnsettled}); err != nil {
+		t.Fatal(err)
+	}
+	got := promoteForProducer(t, js, jobID, candidateID, strings.Repeat("9", 64))
+	assertProducer(t, got, ProducerAdapter)
+	if got.Basis != "attempt_download" {
+		t.Fatalf("record = %+v", got)
+	}
+}

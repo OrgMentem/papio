@@ -622,6 +622,13 @@ func transitionPublicationMainTx(ctx context.Context, tx *sql.Tx, input Publicat
 	return nil
 }
 
+// Transition reasons for a publication that recovery parks in retry_wait.
+// Leaving validating for one of these rejects nothing about the bytes.
+const (
+	ReasonPublicationPresenceUnknown = "publication_presence_unknown"
+	ReasonPublicationUnsettled       = "publication_unsettled"
+)
+
 // publicationFromStateTx returns the state the job may leave to complete the
 // journaled transition. That is normally the journal's own from state. A
 // publication deferred while the filesystem was unreadable has its validating

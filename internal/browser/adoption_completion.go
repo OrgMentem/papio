@@ -149,12 +149,14 @@ func (b *Bridge) downloadAlreadyPromoted(ctx context.Context, key browserDownloa
 		AND (
 			SELECT r.seq FROM events r WHERE r.job_id = s.job_id AND r.kind = 'job.transition'
 			AND r.seq > s.seq AND json_extract(r.detail_json, '$.from') = ?4
+			AND COALESCE(json_extract(r.detail_json, '$.reason'), '') NOT IN (?6, ?7)
 			ORDER BY r.seq LIMIT 1
 		) = (
 			SELECT MAX(r.seq) FROM events r WHERE r.job_id = s.job_id AND r.kind = 'job.transition'
 			AND json_extract(r.detail_json, '$.from') = ?4 AND json_extract(r.detail_json, '$.to') = ?5
 		)
-	)`, key.JobID, key.DownloadID, filename, job.StateValidating, job.StateReady).Scan(&promoted)
+	)`, key.JobID, key.DownloadID, filename, job.StateValidating, job.StateReady,
+		job.ReasonPublicationPresenceUnknown, job.ReasonPublicationUnsettled).Scan(&promoted)
 	if err != nil {
 		log.Printf("papio: checking promoted browser download: %v", err)
 		return false

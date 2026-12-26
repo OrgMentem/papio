@@ -3,15 +3,23 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"papio/internal/hook"
 	"papio/internal/job"
+	"papio/internal/pdf"
+	"papio/internal/resolver"
 	"papio/internal/store"
+	"papio/internal/work"
 )
 
 // prepareValidatedPublication journals a validated main PDF for a job in
@@ -223,6 +231,129 @@ func TestRecoverPreparedPublicationsSurvivesDiscardRefusal(t *testing.T) {
 	}
 	if prepared, err := jobs.PreparedPublications(ctx, row.ID); err != nil || len(prepared) != 1 {
 		t.Fatalf("journal = %+v, %v; want it kept", prepared, err)
+	}
+}
+
+// The worker's own first promotion failure defers the publication instead of
+// ending the worker, stays visible to doctor, and logs only once.
+func TestProcessDefersItsOwnUnpromotablePublication(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := newTestService(t)
+	svc.Resolvers = []ResolverEntry{{
+		Adapter: &fakeResolver{name: "fixture", cands: []resolver.Candidate{
+			conclusiveQueueCandidate("https://example.test/first-promotion.pdf", 1),
+		}},
+		Policy: svc.Config.Sources["fixture"],
+	}}
+	id, err := svc.Submit(ctx, doiRequest("wr_first_promotion"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := jobs.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sha string
+	svc.Fetch = fakeDownload(new(int))
+	svc.Validate = func(ctx context.Context, path, hint string, target work.Work) (pdf.ValidationReport, error) {
+		// A directory at the destination makes promotion fail.
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return pdf.ValidationReport{}, err
+		}
+		sum := sha256.Sum256(body)
+		sha = hex.EncodeToString(sum[:])
+		dest, err := svc.Artifacts.ArtifactPath(sha)
+		if err != nil {
+			return pdf.ValidationReport{}, err
+		}
+		if err := os.MkdirAll(dest, 0o700); err != nil {
+			return pdf.ValidationReport{}, err
+		}
+		return passValidation()(ctx, path, hint, target)
+	}
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(previous)
+	claimed, err := jobs.Claim(ctx, row.ID, "worker", time.Minute)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim = %+v, %v", claimed, err)
+	}
+	if err := svc.Process(ctx, claimed); err != nil {
+		t.Fatalf("the worker stopped on its own unmovable file: %v", err)
+	}
+	if got, err := jobs.Get(ctx, row.ID); err != nil || got.State != job.StateRetryWait {
+		t.Fatalf("job = %+v, %v; want retry_wait", got, err)
+	}
+	if prepared, err := jobs.PreparedPublications(ctx, row.ID); err != nil || len(prepared) != 1 {
+		t.Fatalf("journal = %+v, %v; want it kept", prepared, err)
+	}
+	recovery := svc.PreparedPublicationRecovery()
+	if err := recovery.RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if recovery.MaintenanceFailure() == nil {
+		t.Fatal("a deferred publication is invisible to doctor")
+	}
+	if n := strings.Count(logged.String(), "deferring prepared publication"); n != 1 {
+		t.Fatalf("deferral logged %d times, want once:\n%s", n, logged.String())
+	}
+	dest, err := svc.Artifacts.ArtifactPath(sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := recovery.RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := jobs.Get(ctx, row.ID); err != nil || got.State != job.StateReady {
+		t.Fatalf("job = %+v, %v; want ready", got, err)
+	}
+	if err := recovery.MaintenanceFailure(); err != nil {
+		t.Fatalf("doctor still degraded: %v", err)
+	}
+}
+
+// A paper that maintenance files gets its on_ready hook without a restart.
+func TestMaintenanceFiledPublicationRunsReadyHook(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := newTestService(t)
+	svc.ReadyHook = &hook.Runner{Command: "true", Timeout: time.Second}
+	row, _, _, _ := prepareValidatedPublication(t, svc, jobs, "maintenance_hook", "")
+	if err := svc.PreparedPublicationRecovery().RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer svc.hookWG.Wait()
+	events, err := jobs.Events(ctx, row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event["kind"] == "hook.on_ready_dispatched" {
+			return
+		}
+	}
+	t.Fatalf("no on_ready dispatch in %+v", events)
+}
+
+// A cancel from another process that lands before the deferred identity review
+// is a conflict Process accepts, not a failure that stops the daemon.
+func TestCancelBeforeDeferredIdentityReviewIsAccepted(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := newTestService(t)
+	row, candidate, _, path, digest := seedTitleOnlyValidatingCandidate(
+		t, svc, jobs, "wr_cancel_review", "cancel-review", "cancel-review")
+	if err := jobs.Cancel(ctx, row.ID, job.TerminalReasonCancelledByUser); err != nil {
+		t.Fatal(err)
+	}
+	err := svc.materializeDeferredIdentityReview(ctx, row.ID, &conclusiveIdentityReview{
+		binding: job.HumanActionBinding{CandidateID: candidate.ID, QuarantinePath: path, QuarantineSHA256: digest},
+	})
+	if err := svc.settleCancelledPass(ctx, row.ID, err); err != nil {
+		t.Fatalf("cancel reported as a processor failure: %v", err)
 	}
 }
 
