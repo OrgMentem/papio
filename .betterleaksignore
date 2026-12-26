@@ -12,6 +12,10 @@
 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
 5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8
 56965e2a1a995c74da500088947af11dfa27951cc350d0b97d0633075969c31b
+# Credential placeholders in URLs that tests expect papio to refuse: the EZproxy
+# prefix test and the command resolver test (generic-credential-uri).
+d74ff0ee8da3b9806b18c877dbf29bbde50b5bd8e4dad7a3a725000feb82e8f1
+dd9b14f77c42535a01512e4070f19d273d26e039c31d78e275e377be47c0c28a
 # Ledger finding id in a bridge_test.go comment, not a key.
 2f53047f1675dcd7dba120fd672067fdcddf7256ce579dc938eeea137b1a2cef
 # Captured provider pages under extension/fixtures: the ACM event_group_key
