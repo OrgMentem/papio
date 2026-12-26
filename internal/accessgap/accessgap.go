@@ -104,6 +104,7 @@ func Works(ctx context.Context, s *store.Store, refusedOnly bool) ([]Gap, error)
 			        OR EXISTS (SELECT 1 FROM delivery_requests d WHERE d.job_id = j.id)
 			        OR EXISTS (SELECT 1 FROM human_actions a WHERE a.job_id = j.id AND a.kind = ?)) AS delivery
 			FROM jobs j
+			WHERE j.forgotten_at IS NULL
 		)
 		SELECT o.id, o.state, o.policy_json, o.terminal_reason, o.delivery,
 		       (o.delivery AND EXISTS (SELECT 1 FROM delivery_requests d

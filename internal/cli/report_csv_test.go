@@ -89,7 +89,7 @@ func csvTestReport() batch.Report {
 	title := func(title string) protocol.WorkRequest { return protocol.WorkRequest{Title: title} }
 	report := batch.Report{BatchID: "batch-csv", Summary: batch.ReportSummary{Total: 4, Outcomes: map[string]int{}}, Works: []batch.ReportWork{
 		{JobID: "job_1", Outcome: "acquired", Reason: "import_skipped", Provenance: batch.Provenance{Source: "unpaywall", AccessBasis: "open_access", Provider: "repo.example.org"},
-			Work: protocol.WorkRequest{Title: "Commas, \"quotes\"\nand lines", Authors: []string{"Ada Lovelace", "=Evil"}, Year: 2020, Identifiers: &protocol.Identifiers{DOI: "10.1000/a", ISBN: "9780306406157"}}},
+			Work: protocol.WorkRequest{Title: "Commas, \"quotes\"\nand lines", Authors: []string{"Ada Lovelace", "=Evil"}, Year: 2020, Identifiers: &protocol.Identifiers{DOI: "10.1000/a", PMCID: "PMC1234567", ISBN: "9780306406157"}}},
 		{JobID: "job_2", Outcome: "failed", FailureClass: "no_identifier", Work: title("=cmd|' /C calc'!A0")},
 		{Outcome: "skipped_owned", Work: title("Owned")},
 		{Outcome: "failed", FailureClass: "submission", Work: title("Refused")},
@@ -136,6 +136,9 @@ func TestBatchReportCSV(t *testing.T) {
 	if first := rows[0]; first["title"] != "Commas, \"quotes\"\nand lines" || first["authors"] != "Ada Lovelace; =Evil" || first["doi"] != "10.1000/a" ||
 		first["isbn"] != "9780306406157" || first["year"] != "2020" || first["source"] != "unpaywall" || first["access_basis"] != "open_access" || first["provider"] != "repo.example.org" {
 		t.Errorf("first row = %v", first)
+	}
+	if rows[0]["pmcid"] != "PMC1234567" {
+		t.Errorf("lost PMCID: %v", rows[0])
 	}
 	if rows[1]["title"] != "'=cmd|' /C calc'!A0" {
 		t.Errorf("formula title = %q, want it neutralised", rows[1]["title"])

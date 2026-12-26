@@ -71,6 +71,20 @@ func (f *fixture) works(refusedOnly bool) []Gap {
 
 var tests = work.Venue{Container: "The Journal of Tests & Trials", ISSN: "0317-8471"}
 
+func TestWorksPreservesPMCIDOnlyRequests(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	id, err := f.js.CreateRequest(ctx, "wr_pmc", work.Work{PMCID: "PMC1234567"}, "", "", job.Policy{AccessMode: "delegated"}, nil, job.PrincipalCLI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE jobs SET state = 'unavailable', terminal_reason = ? WHERE id = ?`, job.TerminalReasonNoLegalCandidates, id)
+	gaps := f.works(false)
+	if len(gaps) != 1 || gaps[0].Record().PMCID != "PMC1234567" {
+		t.Fatalf("PMCID gap export = %+v", gaps)
+	}
+}
+
 func TestWorksCountsOnlyAccessOutcomes(t *testing.T) {
 	f := newFixture(t)
 	refused := f.add("10.1/refused", 2001, "", job.StateUnavailable, string(job.TerminalReasonNoEntitlement), tests)
