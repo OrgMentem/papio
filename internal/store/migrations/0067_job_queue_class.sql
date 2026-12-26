@@ -11,3 +11,13 @@ ALTER TABLE jobs ADD COLUMN queue_class TEXT NOT NULL DEFAULT 'normal'
 
 -- NULL on a job from before this migration: its created_at stands in.
 ALTER TABLE jobs ADD COLUMN enqueued_at TEXT;
+
+-- A parked or finished job that returns to work joins the queue again: the time
+-- it was out is not queue age. A trigger, because several paths hand a job back
+-- and one that forgot would put it ahead of everything in its class.
+CREATE TRIGGER jobs_requeued AFTER UPDATE OF state ON jobs
+  WHEN OLD.state NOT IN ('queued', 'resolving', 'fetching', 'validating', 'retry_wait')
+   AND NEW.state IN ('queued', 'resolving', 'fetching', 'validating', 'retry_wait')
+BEGIN
+  UPDATE jobs SET enqueued_at = NEW.updated_at WHERE id = NEW.id;
+END;

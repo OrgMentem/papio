@@ -106,6 +106,8 @@ func ActivityText(kind string, detail map[string]any) string {
 		return clampActivityText("Moved to " + to)
 	case "job.superseded":
 		return "Superseded by a newer request"
+	case "job.queue_class_raised":
+		return "Moved up the queue"
 	case "action.reminder":
 		if age, ok := activityDetailInt64(detail, "age_seconds"); ok && age > 0 {
 			return clampActivityText(fmt.Sprintf("Still waiting on you (open for %s)", formatActivityAge(age)))

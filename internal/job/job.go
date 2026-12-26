@@ -572,13 +572,16 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 		return CreateResult{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// Reserve the writer before reading the receipt or choosing a live job. A
+	// submission that joins a live job may raise its class, and `papio mcp`
+	// writes this database beside the daemon: SQLite refuses a read transaction
+	// that upgrades after another process committed, without waiting.
+	if _, err := tx.ExecContext(ctx, `UPDATE submission_receipts SET fingerprint=fingerprint WHERE request_id=?`, requestID); err != nil {
+		return CreateResult{}, err
+	}
 	fingerprint := ""
 	if once {
 		fingerprint = onceFingerprint(w, pol, zotioKey, collection)
-		// Reserve the writer before reading the receipt or choosing a live job.
-		if _, err := tx.ExecContext(ctx, `UPDATE submission_receipts SET fingerprint=fingerprint WHERE request_id=?`, requestID); err != nil {
-			return CreateResult{}, err
-		}
 		var existing, storedFingerprint string
 		err := tx.QueryRowContext(ctx, `SELECT job_id,fingerprint FROM submission_receipts WHERE request_id=?`, requestID).Scan(&existing, &storedFingerprint)
 		if err == nil {
@@ -1230,7 +1233,6 @@ func (js *Store) transition(ctx context.Context, jobID, from, to string, detail 
 	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE jobs SET state = ?, updated_at = ?,
-		        enqueued_at = `+requeuedAt+`,
 		        retry_at = ?,
 		        terminal_reason = COALESCE(?, terminal_reason),
 		        artifact_sha256 = COALESCE(?, artifact_sha256),
@@ -1238,7 +1240,7 @@ func (js *Store) transition(ctx context.Context, jobID, from, to string, detail 
 		        lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END,
 		        lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
 		 WHERE id = ? AND state = ? AND acquisition_disposition = 'active'`,
-		to, now, to, now, nullable(cfg.retryAt), nullable(cfg.terminalReason), nullable(cfg.artifactSHA), cfg.candidateID,
+		to, now, nullable(cfg.retryAt), nullable(cfg.terminalReason), nullable(cfg.artifactSHA), cfg.candidateID,
 		releaseLease, releaseLease, jobID, from)
 	if err != nil {
 		return err
@@ -1328,8 +1330,8 @@ func (js *Store) TransitionTx(ctx context.Context, tx *sql.Tx, jobID, from, to s
 	}
 	releaseLease := releasesLease(to)
 	res, err := tx.ExecContext(ctx,
-		"UPDATE jobs SET state = ?, updated_at = ?, enqueued_at = "+requeuedAt+", retry_at = ?, terminal_reason = COALESCE(?, terminal_reason), artifact_sha256 = COALESCE(?, artifact_sha256), selected_candidate_id = COALESCE(?, selected_candidate_id), lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END, lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END WHERE id = ? AND state = ?",
-		to, now, to, now, nullable(cfg.RetryAt), nil, nil, nil, releaseLease, releaseLease, jobID, from)
+		"UPDATE jobs SET state = ?, updated_at = ?, retry_at = ?, terminal_reason = COALESCE(?, terminal_reason), artifact_sha256 = COALESCE(?, artifact_sha256), selected_candidate_id = COALESCE(?, selected_candidate_id), lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END, lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END WHERE id = ? AND state = ?",
+		to, now, nullable(cfg.RetryAt), nil, nil, nil, releaseLease, releaseLease, jobID, from)
 	if err != nil {
 		return err
 	}
@@ -1361,7 +1363,7 @@ func (js *Store) RepairAwaitingHumanTx(ctx context.Context, tx *sql.Tx, jobID st
 		}
 		expected[actionID] = struct{}{}
 	}
-	res, err := tx.ExecContext(ctx, "UPDATE jobs SET state = ?, updated_at = ?, enqueued_at = ?, retry_at = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND state = ? AND (lease_owner IS NULL OR lease_expires_at < ?)", StateResolving, now, now, jobID, StateAwaitingHuman, now)
+	res, err := tx.ExecContext(ctx, "UPDATE jobs SET state = ?, updated_at = ?, retry_at = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND state = ? AND (lease_owner IS NULL OR lease_expires_at < ?)", StateResolving, now, jobID, StateAwaitingHuman, now)
 	if err != nil {
 		return err
 	}
@@ -1805,7 +1807,9 @@ func (js *Store) ClaimNext(ctx context.Context, owner string, lease time.Duratio
 	}
 	js.held[id] = owner
 	js.fairness.served(selection.class, selection.offered)
-	js.recordSelection(ctx, selection)
+	if len(selection.offered) > 1 {
+		js.recordSelection(ctx, selection)
+	}
 	return row, nil
 }
 
@@ -3644,10 +3648,10 @@ func (js *Store) resolveReview(ctx context.Context, input ResolveReviewInput, le
 		return ReviewResolution{}, err
 	}
 	res, err = tx.ExecContext(ctx, `
-		UPDATE jobs SET state = ?, updated_at = ?, enqueued_at = `+requeuedAt+`, lease_owner = NULL, lease_expires_at = NULL,
+		UPDATE jobs SET state = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL,
 		        retry_at = NULL, terminal_reason = ?, selected_candidate_id = NULL, artifact_sha256 = NULL
 		WHERE id = ? AND state = ?`,
-		to, now, to, now, nullable(string(terminalReason)), action.JobID, from)
+		to, now, nullable(string(terminalReason)), action.JobID, from)
 	if err != nil {
 		return ReviewResolution{}, normalizeReviewBusy(err)
 	}

@@ -5662,14 +5662,18 @@ func (b *Bridge) activityPage(ctx context.Context, request *protocol.ActivityPag
 	if b.jobs == nil || b.jobs.S == nil {
 		return b.unavailable(request.RequestID, "activity_page_unavailable", "activity history is temporarily unavailable", "activity page", nil)
 	}
-	if err := b.jobs.S.DB().QueryRowContext(ctx, "SELECT COALESCE(MAX(seq),0), COALESCE(MIN(seq),0) FROM events").Scan(&latest, &earliest); err != nil {
+	// The watermark and the unread count cover the rows the page shows, so
+	// scheduler selections are in neither.
+	if err := b.jobs.S.DB().QueryRowContext(ctx,
+		"SELECT COALESCE((SELECT MAX(seq) FROM events WHERE kind <> ?),0), COALESCE((SELECT MIN(seq) FROM events),0)",
+		store.EventKindSchedulerSelected).Scan(&latest, &earliest); err != nil {
 		return b.unavailable(request.RequestID, "activity_page_unavailable", "activity history is temporarily unavailable", "activity page", err)
 	}
 	if request.SeenThroughSeq != "" {
 		if seen, err := strconv.ParseInt(request.SeenThroughSeq, 10, 64); err == nil && seen > 0 {
 			if earliest > 0 && seen < earliest-1 {
 				gap = true
-			} else if err := b.jobs.S.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM events WHERE seq > ?", seen).Scan(&newCount); err != nil {
+			} else if err := b.jobs.S.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM events WHERE seq > ? AND kind <> ?", seen, store.EventKindSchedulerSelected).Scan(&newCount); err != nil {
 				return b.unavailable(request.RequestID, "activity_page_unavailable", "activity history is temporarily unavailable", "activity page", err)
 			}
 		}

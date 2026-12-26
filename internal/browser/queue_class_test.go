@@ -5,11 +5,31 @@ package browser
 import (
 	"context"
 	"testing"
+	"time"
 
 	"papio/internal/job"
 	"papio/internal/protocol"
 	"papio/internal/work"
 )
+
+func TestActivityPageDoesNotCountSchedulerSelections(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	runSync(t, b, hello())
+	at := time.Date(2026, 8, 12, 10, 0, 0, 0, time.UTC)
+	for range 2 {
+		appendEventAt(t, jobs, "", "test.activity", map[string]any{}, at)
+	}
+	for range 20 {
+		appendEventAt(t, jobs, "", job.EventSchedulerSelected, map[string]any{}, at)
+	}
+	msgs, _ := runSync(t, b, inFrame(t, protocol.MsgActivityPageRequest, "", protocol.ActivityPageRequestPayload{
+		RequestID: "activity-hidden", Limit: 50, SeenThroughSeq: "1",
+	}))
+	page := firstOfType(msgs, protocol.MsgActivityPageResponse).Payload.(*protocol.ActivityPageResponsePayload)
+	if page.NewCountSince == nil || *page.NewCountSince != 1 || page.LatestSeq != page.Entries[0].Seq {
+		t.Fatalf("new_count_since = %v latest_seq = %d, want the one row shown after seq 1", page.NewCountSince, page.LatestSeq)
+	}
+}
 
 func TestPageAcquireQueuesInteractively(t *testing.T) {
 	b, jobs, _, _ := newBridge(t)

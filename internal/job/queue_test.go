@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 
@@ -85,9 +84,6 @@ func TestLowerClassesAreServedUnderASustainedInteractiveStream(t *testing.T) {
 		queueWork(t, js, fmt.Sprintf("batch-%d", i), QueueNormal)
 		queueWork(t, js, fmt.Sprintf("watch-%d", i), QueueBackground)
 	}
-	recovering := queueWork(t, js, "crashed", QueueBackground)
-	queueExec(t, js, `UPDATE jobs SET state = 'fetching', lease_owner = 'dead', lease_expires_at = ? WHERE id = ?`,
-		store.FormatTime(time.Now().Add(-time.Minute)), recovering)
 
 	var order []QueueClass
 	sinceNormal, sinceBackground := 0, 0
@@ -100,9 +96,6 @@ func TestLowerClassesAreServedUnderASustainedInteractiveStream(t *testing.T) {
 			t.Fatalf("ClaimNext = %#v, %v", row, err)
 		}
 		class := classOf(t, js, row.ID)
-		if class == QueueBackground && !slices.Contains(order, QueueBackground) && row.ID != recovering {
-			t.Fatalf("first background claim = %s, want the interrupted job %s ahead of older queued work", row.ID, recovering)
-		}
 		order = append(order, class)
 		sinceNormal, sinceBackground = sinceNormal+1, sinceBackground+1
 		switch class {
@@ -132,10 +125,11 @@ func TestQueueOrderWithinAClass(t *testing.T) {
 	queueExec(t, js, `UPDATE jobs SET state = 'retry_wait', retry_at = ? WHERE id = ?`,
 		store.FormatTime(time.Now().Add(time.Hour)), notDue)
 
-	// A retry waits from the moment it fell due, not from its creation.
-	for _, want := range []string{interrupted, first, second, retry} {
+	// A retry waits from the moment it fell due, not from its creation. Work
+	// that is mid-flight takes its turn by age.
+	for _, want := range []string{first, second, interrupted, retry} {
 		if row := claimAndPark(t, js); row.ID != want {
-			t.Fatalf("claimed %s, want %s (%s)", row.Work.DOI, want, "interrupted, first, second, then the retry")
+			t.Fatalf("claimed %s, want %s (%s)", row.Work.DOI, want, "first, second, interrupted, then the retry")
 		}
 	}
 	if row, err := js.ClaimNext(context.Background(), "worker", time.Minute); err != nil || row != nil {
@@ -230,8 +224,63 @@ func TestQueueClassIsAClosedVocabulary(t *testing.T) {
 	}
 }
 
+// `papio mcp` writes the database beside the daemon. A promotion that read
+// first and upgraded later failed at once with SQLITE_BUSY.
+func TestPromotionWaitsForAnotherProcess(t *testing.T) {
+	ctx := context.Background()
+	dir := storetest.DataDir(t)
+	open := func() *Store {
+		s, err := store.Open(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return &Store{S: s}
+	}
+	daemon, mcp := open(), open()
+	id := queueWork(t, daemon, "bulk", QueueBackground)
+	for name, promote := range map[string]func() error{
+		"resubmission": func() error {
+			_, err := mcp.CreateRequestForWork(ctx, "wr_bulk", work.Work{DOI: "10.1000/bulk"}, "", "",
+				Policy{AccessMode: "conservative", DesiredVersion: "any"}, nil, Attribution{QueueClass: QueueInteractive}, false)
+			return err
+		},
+		"page request": func() error { return mcp.RaiseQueueClass(ctx, id, QueueInteractive) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			queueExec(t, daemon, `UPDATE jobs SET queue_class = 'background' WHERE id = ?`, id)
+			tx, err := daemon.S.DB().BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			if _, err := tx.Exec(`UPDATE jobs SET updated_at = updated_at`); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- promote() }()
+			time.Sleep(200 * time.Millisecond)
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if got := classOf(t, daemon, id); got != QueueInteractive {
+				t.Fatalf("class = %s, want %s", got, QueueInteractive)
+			}
+		})
+	}
+}
+
 func TestClaimRecordsTheSelection(t *testing.T) {
 	js := testStore(t)
+	queueWork(t, js, "alone", QueueNormal)
+	claimAndPark(t, js)
+	var uncontested int
+	if err := js.S.DB().QueryRow(`SELECT COUNT(*) FROM events WHERE kind = ?`, EventSchedulerSelected).Scan(&uncontested); err != nil || uncontested != 0 {
+		t.Fatalf("selection events for an uncontested claim = %d, %v; want none", uncontested, err)
+	}
 	queueWork(t, js, "bulk", QueueBackground)
 	id := queueWork(t, js, "asked", QueueInteractive)
 	claimAndPark(t, js)
@@ -321,17 +370,30 @@ func TestJobReturnedByAPersonRejoinsTheQueue(t *testing.T) {
 			queueExec(t, js, `UPDATE jobs SET state = 'unavailable' WHERE id = ?`, id)
 			return js.Retry(ctx, id)
 		},
+		"maintenance repair": func(js *Store, id string) error {
+			return js.RepairAwaitingHuman(ctx, id, nil, nil)
+		},
+		"adopted file": func(js *Store, id string) error {
+			if _, err := js.OpenHumanAction(ctx, id, "manual_download", "supply the file", AccessClassification{}); err != nil {
+				return err
+			}
+			return js.TransitionAwaitingToValidatingIfAdoptEligible(ctx, id, 0)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			js := testStore(t)
 			id := queueWork(t, js, "parked", QueueNormal)
-			queueExec(t, js, `UPDATE jobs SET state = 'awaiting_human', enqueued_at = ? WHERE id = ?`, old, id)
+			queueExec(t, js, `UPDATE jobs SET state = 'awaiting_human', enqueued_at = ?, created_at = ? WHERE id = ?`, old, old, id)
+			waiting := queueWork(t, js, "waiting", QueueNormal)
 			if err := resume(js, id); err != nil {
 				t.Fatal(err)
 			}
 			status, err := js.QueueStatus(ctx, id)
 			if err != nil || status == nil || status.AgeSeconds > 60 {
 				t.Fatalf("QueueStatus = %+v, %v; want a wait that began now", status, err)
+			}
+			if row := claimAndPark(t, js); row.ID != waiting {
+				t.Fatalf("claimed %s, want the job that was already queued", row.Work.DOI)
 			}
 		})
 	}

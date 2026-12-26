@@ -109,14 +109,10 @@ const runnablePredicate = `(
 
 // queuedSince is the time a job joined the queue it waits in now. A retry joins
 // when it falls due, so an old job does not lead its class at every retry.
+// Migration 0067 restarts enqueued_at when a parked or finished job returns to
+// work, on every path that changes the state.
 const queuedSince = `CASE WHEN state = 'retry_wait' THEN COALESCE(retry_at, enqueued_at, created_at)
 	ELSE COALESCE(enqueued_at, created_at) END`
-
-// requeuedAt is the enqueued_at value for a state change. A job a person hands
-// back rejoins the queue then: the time it was parked is not queue age. It takes
-// the target state and the current time, and reads the row's old state.
-const requeuedAt = `CASE WHEN state IN ('awaiting_human','needs_review') AND ? IN ('resolving','fetching','validating')
-	THEN ? ELSE enqueued_at END`
 
 // queueCandidate is the job one class offers for the next claim.
 type queueCandidate struct {
@@ -134,8 +130,9 @@ type queueSelection struct {
 }
 
 // selectRunnable picks the next job to lease for owner, or nil when nothing is
-// claimable. Within a class, work interrupted mid-flight goes first, then the
-// longest wait. The caller holds heldMu.
+// claimable. Within a class the longest wait goes first; work interrupted
+// mid-flight keeps its age, so it needs no rank of its own. The caller holds
+// heldMu.
 func (js *Store) selectRunnable(ctx context.Context, owner string) (*queueSelection, error) {
 	now := store.Now()
 	// Each class offers up to 32 rows so that jobs a live local worker still
@@ -146,8 +143,7 @@ func (js *Store) selectRunnable(ctx context.Context, owner string) (*queueSelect
 			       COUNT(*) OVER (PARTITION BY queue_class) AS waiting,
 			       ROW_NUMBER() OVER (
 			         PARTITION BY queue_class
-			         ORDER BY state IN ('resolving','fetching','validating') DESC,
-			                  `+queuedSince+` ASC, rowid ASC) AS place
+			         ORDER BY `+queuedSince+` ASC, rowid ASC) AS place
 			  FROM jobs WHERE `+runnablePredicate+`)
 		 WHERE place <= 32
 		 ORDER BY queue_class, place`, now, now, now, now)
@@ -185,8 +181,9 @@ func (js *Store) selectRunnable(ctx context.Context, owner string) (*queueSelect
 	return selection, nil
 }
 
-// EventSchedulerSelected records which job a worker took and what else waited.
-// It exists to calibrate the fairness bounds, so the activity feed omits it.
+// EventSchedulerSelected records which job a worker took and what else waited,
+// when more than one class competed for the claim. It exists to calibrate the
+// fairness bounds, so the activity feed omits it.
 const EventSchedulerSelected = store.EventKindSchedulerSelected
 
 // recordSelection appends the calibration event for a claim that succeeded. A
@@ -251,6 +248,12 @@ func (js *Store) RaiseQueueClass(ctx context.Context, jobID string, class QueueC
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// Reserve the writer before the reads: `papio mcp` writes this database
+	// beside the daemon, and SQLite refuses a read transaction that upgrades
+	// after another process committed, without waiting for busy_timeout.
+	if _, err := tx.ExecContext(ctx, `UPDATE jobs SET queue_class = queue_class WHERE id = ?`, jobID); err != nil {
+		return err
+	}
 	var state string
 	if err := tx.QueryRowContext(ctx, `SELECT state FROM jobs WHERE id = ?`, jobID).Scan(&state); err != nil {
 		return err

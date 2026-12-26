@@ -41,9 +41,11 @@ Claims go to the highest class with an eligible job, except:
   claim goes to background work.
 
 Background work thus gets at least one claim in every twenty. The counts reset
-with the daemon. Within a class, work interrupted mid-flight goes first, then
-the longest wait. A wait starts at `enqueued_at`, which is reset when a person
-hands a parked or finished job back; a retry's wait starts when it falls due.
+with the daemon. Within a class the longest wait goes first. A wait starts at
+`enqueued_at`, which a trigger (migration 0067) restarts when a parked or
+finished job returns to work; a retry's wait starts when it falls due. Work
+interrupted mid-flight keeps its age and gets no rank of its own: a rank let
+every reopened job, which is `resolving`, pass the queued jobs of its class.
 
 ## Decision 3: A class is not a permission
 
@@ -54,9 +56,10 @@ not read it. The institutional scheduler keeps its own order.
 ## Observability
 
 `jobs.diagnose_v3` adds a job's class, phase and wait; `jobs.queue_v1` counts
-each class for `papio status`. Every claim appends a `scheduler.selected` event
-(`queue_class`, `reason`, `wait_seconds`, `waiting`) for tuning the bounds. The
-activity feed omits it.
+each class for `papio status`. A claim that more than one class competed for
+appends a `scheduler.selected` event (`queue_class`, `reason`, `wait_seconds`,
+`waiting`) for tuning the bounds. The activity feed and its unread count omit
+it.
 
 ## Alternatives
 
