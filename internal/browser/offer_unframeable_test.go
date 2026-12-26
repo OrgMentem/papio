@@ -164,3 +164,82 @@ func TestWithheldRouteDoesNotStarveASibling(t *testing.T) {
 		})
 	}
 }
+
+// A library that already reported no access is not opened again because a
+// rediscovered open-access route cannot be offered.
+func TestUnframeableRouteDoesNotReopenARefusingLibrary(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	ctx := context.Background()
+	id := park(t, jobs, "wr_refused_library", handoffWork())
+	if err := jobs.RecordNoEntitlementRequeue(ctx, id, "no_entitlement"); err != nil {
+		t.Fatal(err)
+	}
+	detail := app.OABrowserHandoffActionDetail("https://oa_repository.example.org/paper.pdf")
+	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, detail, job.Access(false, "")); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := runSync(t, b, hello())
+	more, _ := runSync(t, b)
+	if offer := firstOfType(append(msgs, more...), protocol.MsgJobOffer); offer != nil {
+		t.Fatalf("offered %+v", offer)
+	}
+	actions, err := jobs.ListHumanActions(ctx, true)
+	if err != nil || len(actions) != 1 || actions[0].Detail != detail {
+		t.Fatalf("actions = %+v, %v; want the open-access action still open", actions, err)
+	}
+}
+
+// An open that can show nothing is not counted as opened.
+func TestFocusDoesNotCountAnUnofferableRoute(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	ctx := context.Background()
+	runSync(t, b, helloAs("0.12.0"))
+	id := park(t, jobs, "wr_focus_title_only", work.Work{Title: "Only a Title"})
+	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, app.OABrowserHandoffActionDetail("https://oa_repository.example.org/paper.pdf"), job.Access(false, "")); err != nil {
+		t.Fatal(err)
+	}
+	queued, live, err := b.FocusHandoffs(ctx, []string{id})
+	if err != nil || !live || queued != 0 {
+		t.Fatalf("focus = %d, %v, %v; want nothing queued on a live session", queued, live, err)
+	}
+}
+
+// The candidate follows its job to the library's safety domain.
+func TestUnframeableFallbackRefencesTheCandidate(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	ctx := context.Background()
+	runSync(t, b, materializationHello(t))
+	id := parkInstitutional(t, jobs, "wr_refence", handoffWork(), "")
+	candidateID := explicitMaterializationCandidate(t, jobs, id, "oa:oa_repository.example.org")
+	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, app.OABrowserHandoffActionDetail("https://oa_repository.example.org/paper.pdf"), job.Access(false, "")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.FocusHandoffs(ctx, []string{id}); err != nil {
+		t.Fatal(err)
+	}
+	runSync(t, b)
+	candidate, err := jobs.GetBrowserCandidate(ctx, candidateID)
+	if err != nil || candidate == nil || strings.HasPrefix(candidate.SafetyDomainID, "oa:") {
+		t.Fatalf("candidate = %+v, %v; want it off the open-access fence", candidate, err)
+	}
+}
+
+// A repository URL with characters the wire refuses is encoded, not sent raw:
+// a raw one failed self-validation and ended the session.
+func TestHandoffLinkEncodesAnOpenAccessURL(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	ctx := context.Background()
+	runSync(t, b, hello())
+	id := park(t, jobs, "wr_encoded_link", handoffWork())
+	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, app.OABrowserHandoffActionDetail("https://repo.example.org/論文|a%20b.pdf"), job.Access(false, "")); err != nil {
+		t.Fatal(err)
+	}
+	frames, err := b.handoffLink(ctx, &protocol.HandoffLinkRequestPayload{RequestID: "request-encoded", JobID: id})
+	if err != nil || len(frames) != 1 {
+		t.Fatalf("handoff link = %v, %v", frames, err)
+	}
+	const want = "https://repo.example.org/%E8%AB%96%E6%96%87%7Ca%20b.pdf"
+	if !strings.Contains(string(frames[0]), want) {
+		t.Fatalf("frame = %s, want url %s", frames[0], want)
+	}
+}

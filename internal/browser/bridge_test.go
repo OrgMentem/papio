@@ -12106,12 +12106,12 @@ func TestHandoffLinkRoutineOutcomesAndFreshResolution(t *testing.T) {
 	t.Run("outbound frame violations remain fatal", func(t *testing.T) {
 		b, jobs, _, _ := newBridge(t)
 		id := park(t, jobs, "wr_handoff_invalid_frame", handoffWork())
-		detail := app.OABrowserHandoffActionDetail("https://oa.example.edu/report/{draft}")
+		detail := app.OABrowserHandoffActionDetail("https://oa.example.edu/report/draft")
 		if _, err := jobs.OpenHumanAction(context.Background(), id, handoffActionKind, detail, job.Access(false, "")); err != nil {
 			t.Fatal(err)
 		}
 		frames, err := b.handoffLink(context.Background(), &protocol.HandoffLinkRequestPayload{
-			RequestID: "request-invalid-frame-001",
+			RequestID: "not a correlation id", // the frame fails self-validation
 			JobID:     id,
 		})
 		if !errors.Is(err, ErrOutboundFrame) {

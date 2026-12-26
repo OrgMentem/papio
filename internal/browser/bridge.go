@@ -885,6 +885,16 @@ func (b *Bridge) FocusHandoffs(ctx context.Context, jobIDs []string) (queued int
 		if _, offerable := b.offerableAccessMode(*row); !offerable {
 			continue
 		}
+		// The same holds for a route no offer can carry and nothing can replace.
+		if offerRouteProblem(b.handoffURL(*row, focusableAction[jobID])) != "" {
+			permitted, err := b.unframeableFallbackPermitted(ctx, *row, focusableAction[jobID])
+			if err != nil {
+				return queued, true, err
+			}
+			if !permitted {
+				continue
+			}
+		}
 		// Materialization is papio driving the provider page. A manual
 		// download is the opposite instruction — the human fetches the file —
 		// so it takes the plain offer path below and never pins a candidate.
@@ -1397,6 +1407,8 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 	offeredBefore := maps.Clone(b.offered)
 	materializationOfferedBefore := maps.Clone(b.materializationOffered)
 	materializationTrackedBefore := maps.Clone(b.materializationTracked)
+	focusPendingBefore := maps.Clone(b.focusPending)
+	focusSentBefore := maps.Clone(b.focusSent)
 	deliveredBefore := make(map[string]bool, len(b.pendingCaptures))
 	for id, pending := range b.pendingCaptures {
 		if pending != nil {
@@ -1412,6 +1424,7 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 		b.offered = offeredBefore
 		b.materializationOffered = materializationOfferedBefore
 		b.materializationTracked = materializationTrackedBefore
+		b.focusPending, b.focusSent = focusPendingBefore, focusSentBefore
 		for id, pending := range b.pendingCaptures {
 			if pending != nil {
 				pending.delivered = deliveredBefore[id]
@@ -2437,6 +2450,12 @@ func (b *Bridge) institutionalRoute(ctx context.Context, jobID string, p *protoc
 	routeURL, ok := app.ResolveHumanActionURL(*action, *row, b.cfg.InstitutionFor)
 	if !ok || routeURL == "" {
 		result.Outcome, result.Detail = "not_eligible", "no current institutional route is available"
+		return b.frameInstitutionalRoute(jobID, result)
+	}
+	// Checked before the permit: a reply that fails validation ends the session
+	// after the effect is already committed.
+	if routeURL, ok = protocol.WireURL(routeURL); !ok {
+		result.Outcome, result.Detail = "not_eligible", "the route URL cannot be sent to the browser"
 		return b.frameInstitutionalRoute(jobID, result)
 	}
 	leaseUntil := b.now().Add(b.actionExpiry())
@@ -4622,11 +4641,8 @@ func (b *Bridge) handoffLink(ctx context.Context, request *protocol.HandoffLinkR
 		if !ok {
 			return setResult("not_openurl", "no usable handoff URL is configured for this job", "")
 		}
-		if len(target) == 0 || len(target) > 4000 {
-			return setResult("unavailable", "the generated handoff URL is unavailable", "")
-		}
-		parsed, parseErr := url.ParseRequestURI(target)
-		if parseErr != nil || parsed.Scheme != "https" || parsed.Host == "" {
+		target, ok = protocol.WireURL(target)
+		if !ok {
 			return setResult("unavailable", "the generated handoff URL is unavailable", "")
 		}
 		return setResult("opened", "", target)
@@ -12822,7 +12838,7 @@ func (b *Bridge) serviceMaterializationCandidate(
 	if len(hosts) == 0 {
 		return nil, nil
 	}
-	expected := &protocol.JobOfferExpected{DOI: row.Work.DOI, Title: truncate(row.Work.Title, 500)}
+	expected := &protocol.JobOfferExpected{DOI: row.Work.DOI, Title: truncateRunes(row.Work.Title, 500)}
 	if expected.DOI == "" && expected.Title == "" {
 		expected = nil
 	}
@@ -13690,7 +13706,7 @@ func (b *Bridge) browserOfferHosts(row job.Row, action job.HumanAction, events [
 	appendHost(offerHost)
 	libKeyURL := LibKeyURL(inst, row.Work)
 	if libKeyURL != "" && offerURL == libKeyURL {
-		if host := resolverHost(inst.OpenURLBase); host != "" && host != libKeyHost {
+		if host := resolverHost(inst.OpenURLBase); offerHostGrammar.MatchString(strings.ToLower(strings.TrimSuffix(host, "."))) && host != libKeyHost {
 			appendHost(host)
 		}
 	}
@@ -13773,26 +13789,30 @@ func offerRouteProblem(offerURL string) string {
 // would do so again on every hello while the job waits. An open-access or
 // publisher-first route that would have been offered now moves on to the
 // library, as after any other failure of that route. A route with no fallback,
-// or a work the library cannot look up, stays open for the operator, whose
-// `papio actions open` still has the URL.
+// a library that already reported no access, or a work the library cannot look
+// up leaves the action open for the operator.
 func (b *Bridge) withholdUnframeableOffer(ctx context.Context, row job.Row, action job.HumanAction) bool {
 	problem := offerRouteProblem(b.handoffURL(row, action))
 	if problem == "" {
 		return false
 	}
 	fellBack := false
-	if row.Work.HasFetchableIdentifier() && (b.focusPending[row.ID] || !action.Quiesced(b.now())) {
-		if _, offerable := b.offerableAccessMode(row); offerable {
-			var err error
-			if fellBack, err = b.fallbackOAHandoff(ctx, row.ID, "route_unframeable"); err != nil {
-				log.Printf("papio: moving %s off a route the browser cannot be offered (%s): %v", row.ID, problem, err)
-				return true
-			}
+	if b.focusPending[row.ID] || !action.Quiesced(b.now()) {
+		permitted, err := b.unframeableFallbackPermitted(ctx, row, action)
+		if _, offerable := b.offerableAccessMode(row); err == nil && permitted && offerable {
+			fellBack, err = b.fallbackOAHandoff(ctx, row.ID, "route_unframeable")
+		}
+		if err != nil {
+			log.Printf("papio: moving %s off a route the browser cannot be offered (%s): %v", row.ID, problem, err)
+			return true
 		}
 	}
 	if fellBack {
 		// An explicit open still waits for the route that replaces this one.
 		log.Printf("papio: %s left a route the browser cannot be offered (%s)", row.ID, problem)
+		if err := b.refenceMaterializationCandidate(ctx, row); err != nil {
+			log.Printf("papio: moving the browser candidate of %s to its new route: %v", row.ID, err)
+		}
 		return true
 	}
 	delete(b.focusPending, row.ID)
@@ -13801,6 +13821,42 @@ func (b *Bridge) withholdUnframeableOffer(ctx context.Context, row job.Row, acti
 		log.Printf("papio: withholding the browser offer for %s: %s", row.ID, problem)
 	}
 	return true
+}
+
+// unframeableFallbackPermitted reports whether this route has a library route
+// to move on to. A library that already reported no access is never opened
+// again for a rediscovered route.
+func (b *Bridge) unframeableFallbackPermitted(ctx context.Context, row job.Row, action job.HumanAction) (bool, error) {
+	if action.Kind != handoffActionKind || !row.Work.HasFetchableIdentifier() {
+		return false, nil
+	}
+	if base, ok := b.cfg.OpenURLBaseFor(row.Policy.Resolver); !ok || base == "" {
+		return false, nil
+	}
+	if _, oa := app.OABrowserHandoffURL(action.Detail); !oa && action.Detail != job.PublisherFirstHandoffDetail {
+		return false, nil
+	}
+	requeued, err := b.institutionalRouteRequeued(ctx, row.ID)
+	return err == nil && !requeued, err
+}
+
+// refenceMaterializationCandidate puts a job's candidate under the safety
+// domain of the route that replaced the one it was minted for, so it
+// serializes with its siblings on that route.
+func (b *Bridge) refenceMaterializationCandidate(ctx context.Context, row job.Row) error {
+	if !b.institutionalMaterializationAvailable() {
+		return nil
+	}
+	attempt, err := b.jobs.MaterializationAttemptRevision(ctx, row.ID)
+	if err != nil {
+		return err
+	}
+	current, err := b.jobs.CurrentBrowserCandidateForJob(ctx, row.ID, attempt)
+	if err != nil || current == nil {
+		return err
+	}
+	_, err = b.prepareMaterializationCandidate(ctx, row)
+	return err
 }
 
 func browserOfferHostMatches(offerHosts []string, latchHost string) bool {
@@ -13920,7 +13976,7 @@ func (b *Bridge) offerAtURL(row job.Row, action job.HumanAction, accessMode, dir
 		}
 	}
 	hosts := b.browserOfferHosts(row, action, events, offerURL)
-	expected := &protocol.JobOfferExpected{DOI: row.Work.DOI, Title: truncate(row.Work.Title, 500)}
+	expected := &protocol.JobOfferExpected{DOI: row.Work.DOI, Title: truncateRunes(row.Work.Title, 500)}
 	if expected.DOI == "" && expected.Title == "" {
 		expected = nil
 	}
@@ -14452,4 +14508,17 @@ func (b *Bridge) candidateSafetyDomain(ctx context.Context, key []byte, profileI
 		}
 	}
 	return institutional, nil
+}
+
+// truncateRunes cuts to the wire's limit, which counts characters. Adapters
+// compare the expected title exactly, so a byte cut would refuse the right page.
+func truncateRunes(s string, n int) string {
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }

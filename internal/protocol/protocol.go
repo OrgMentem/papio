@@ -7533,6 +7533,29 @@ func (p *ReviewPreviewRequestPayload) validate() error {
 	return nil
 }
 
+// WireURL percent-encodes the characters a URL from a metadata source or a
+// configured base may carry but the wire's URL fields refuse (spaces, "|",
+// non-ASCII text), so the page still opens. It reports whether the result is an
+// https URL those fields accept.
+func WireURL(raw string) (string, bool) {
+	const allowed = "-._~:/?#[]@!$&'()*+,;=%"
+	isHex := func(c byte) bool { return strings.IndexByte("0123456789abcdefABCDEF", c) >= 0 }
+	var out strings.Builder
+	for i := range len(raw) {
+		c := raw[i]
+		escaped := c == '%' && i+2 < len(raw) && isHex(raw[i+1]) && isHex(raw[i+2])
+		switch {
+		case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9',
+			escaped || c != '%' && strings.IndexByte(allowed, c) >= 0:
+			out.WriteByte(c)
+		default:
+			fmt.Fprintf(&out, "%%%02X", c)
+		}
+	}
+	encoded := out.String()
+	return encoded, validateTriageURL("url", encoded, "https") == nil
+}
+
 func validateTriageURL(what, value, scheme string) error {
 	if err := validateTriageText(what, value, 4000); err != nil {
 		return err
