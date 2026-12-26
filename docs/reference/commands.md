@@ -793,7 +793,7 @@ papio daemon
 
 Run the daemon as a background service that starts when you sign in
 
-Register the daemon with your own service manager and start it: a launchd agent on macOS, a systemd user unit on Linux, a logon task on Windows. The service starts the daemon when you sign in and restarts it after a crash, so watches, retries and alerts run with no browser or terminal open. It needs no administrator rights. The service runs the papio binary you invoked with the current --config. There is one service for each user: installing it again updates it, restarts the daemon under it, and moves it to the current --config. A running daemon is stopped first. --uninstall stops the service and removes it; papio commands and the browser then start the daemon when they need it.
+Register the daemon with your own service manager and start it: a launchd agent on macOS, a systemd user unit on Linux, a logon task on Windows. The service starts the daemon when you sign in and restarts it after a crash, so watches, retries and alerts run with no browser or terminal open. It needs no administrator rights. The service runs the papio binary you invoked with the current --config. There is one service for each user: installing it again updates it, restarts the daemon under it, and moves it to the current --config. Use an absolute data_dir. If installation fails, papio restores the previous service or restarts the previous daemon. --uninstall stops the service and removes it; papio commands and the browser then start the daemon when they need it.
 
 ```
 papio daemon install [flags]

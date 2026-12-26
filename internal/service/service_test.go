@@ -35,7 +35,8 @@ func fakeManager(t *testing.T, goos string, fail func(string) bool) (*Manager, *
 	t.Helper()
 	home := t.TempDir()
 	var calls []string
-	loaded := false // launchd's view of the job
+	loaded := false
+	var task string
 	return &Manager{
 		GOOS: goos, Home: home, ConfigDir: filepath.Join(home, "papio"), UID: "501", Username: `HOST\reader`,
 		poll: time.Millisecond,
@@ -45,16 +46,44 @@ func fakeManager(t *testing.T, goos string, fail func(string) bool) (*Manager, *
 			if fail != nil && fail(line) {
 				return "refused", errors.New("exit status 1")
 			}
-			if name == "launchctl" {
+			switch name {
+			case "launchctl":
 				switch args[0] {
 				case "bootstrap":
 					loaded = true
 				case "bootout":
 					loaded = false
 				case "print":
-					if !loaded && fail == nil {
+					if !loaded {
 						return "Could not find service", errors.New("exit status 113")
 					}
+					return "path = " + filepath.Join(home, "Library", "LaunchAgents", Label+".plist"), nil
+				}
+			case "systemctl":
+				switch args[1] {
+				case "show":
+					if !loaded {
+						return "LoadState=not-found", nil
+					}
+					return "FragmentPath=" + filepath.Join(home, ".config", "systemd", "user", systemdUnit) + "\nUnitFileState=enabled", nil
+				case "enable":
+					loaded = true
+				case "disable":
+					loaded = false
+				}
+			case "schtasks":
+				switch args[0] {
+				case "/query":
+					if task == "" {
+						return "The system cannot find the file specified", errors.New("missing")
+					}
+					return task, nil
+				case "/create":
+					data, err := os.ReadFile(args[len(args)-1])
+					task = string(data)
+					return "", err
+				case "/delete":
+					task = ""
 				}
 			}
 			return "", nil
@@ -86,7 +115,7 @@ func TestDefinitionsCarryTheSpecBack(t *testing.T) {
 		t.Run(goos, func(t *testing.T) {
 			manager, _ := fakeManager(t, goos, nil)
 			spec := awkwardSpec(t)
-			if err := manager.Install(context.Background(), spec); err != nil {
+			if err := manager.Install(context.Background(), spec, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			state, err := manager.Inspect(context.Background())
@@ -132,7 +161,7 @@ func TestSystemdUnitEscapesAndRestartsOnlyAfterFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`ExecStart="/opt/a b/pa\"pio" "--config" "/c/100%%/$$X.toml" "daemon" "--supervised" "--socket" "/d/papio.sock"` + "\n",
+		`ExecStart="/opt/a b/pa\"pio" "--config" "/c/100%%/$$X.toml" "daemon" "--supervised" "--socket" "/d/papio.sock" "--service-data" "/d"` + "\n",
 		`Environment="PATH=/usr/bin:/x%%y"` + "\n",
 		"StandardError=append:/d/50%%/daemon.log\n",
 		"Restart=on-failure\n", "WantedBy=default.target\n",
@@ -212,14 +241,16 @@ func TestWindowsQuote(t *testing.T) {
 func TestInstallAndUninstallCommands(t *testing.T) {
 	t.Run("linux", func(t *testing.T) {
 		manager, calls := fakeManager(t, "linux", nil)
-		if err := manager.Install(context.Background(), awkwardSpec(t)); err != nil {
+		if err := manager.Install(context.Background(), awkwardSpec(t), nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		if removed, err := manager.Uninstall(context.Background()); err != nil || !removed {
 			t.Fatalf("uninstall = %t, %v", removed, err)
 		}
 		want := []string{
+			"systemctl --user show -p FragmentPath,DropInPaths,UnitFileState,LoadState papio.service",
 			"systemctl --user daemon-reload", "systemctl --user enable papio.service", "systemctl --user restart papio.service",
+			"systemctl --user show -p FragmentPath,DropInPaths,UnitFileState,LoadState papio.service",
 			"systemctl --user disable --now papio.service", "systemctl --user daemon-reload",
 		}
 		if !slices.Equal(*calls, want) {
@@ -231,16 +262,17 @@ func TestInstallAndUninstallCommands(t *testing.T) {
 	})
 	t.Run("windows", func(t *testing.T) {
 		manager, calls := fakeManager(t, "windows", nil)
-		if err := manager.Install(context.Background(), awkwardSpec(t)); err != nil {
+		if err := manager.Install(context.Background(), awkwardSpec(t), nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := manager.Uninstall(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		want := []string{
-			"schtasks /create /f /tn papio daemon reader /xml " + manager.DefinitionPath(),
-			"schtasks /end /tn papio daemon reader", "schtasks /run /tn papio daemon reader",
-			"schtasks /query /tn papio daemon reader", "schtasks /end /tn papio daemon reader", "schtasks /delete /f /tn papio daemon reader",
+			"schtasks /query /tn papio daemon reader /xml",
+			"schtasks /create /tn papio daemon reader /xml " + manager.DefinitionPath(),
+			"schtasks /run /tn papio daemon reader",
+			"schtasks /query /tn papio daemon reader /xml", "schtasks /end /tn papio daemon reader", "schtasks /delete /f /tn papio daemon reader",
 		}
 		if !slices.Equal(*calls, want) {
 			t.Fatalf("commands = %q, want %q", *calls, want)
@@ -252,28 +284,34 @@ func TestInstallAndUninstallCommands(t *testing.T) {
 // and gone, before the new definition is loaded: launchctl bootout reports
 // "in progress" and returns while the old daemon still stops.
 func TestLaunchdReinstallWaitsForTheOldJob(t *testing.T) {
-	prints := 0
-	manager, calls := fakeManager(t, "darwin", func(line string) bool {
-		switch {
-		case strings.HasPrefix(line, "launchctl print"):
-			prints++
-			return prints > 3
-		case strings.HasPrefix(line, "launchctl bootout"):
-			return true
-		}
-		return false
-	})
-	if err := manager.Install(context.Background(), awkwardSpec(t)); err != nil {
+	manager, _ := fakeManager(t, "darwin", nil)
+	ctx := context.Background()
+	if err := manager.Install(ctx, awkwardSpec(t), nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	target := "gui/501/com.orgmentem.papio"
-	want := []string{
-		"launchctl print " + target, "launchctl bootout " + target,
-		"launchctl print " + target, "launchctl print " + target, "launchctl print " + target,
-		"launchctl enable " + target, "launchctl bootstrap gui/501 " + manager.DefinitionPath(),
+	run := manager.Run
+	pending := 0
+	manager.Run = func(ctx context.Context, name string, args ...string) (string, error) {
+		switch args[0] {
+		case "bootout":
+			pending = 2
+			return "Operation now in progress", errors.New("in progress")
+		case "print":
+			if pending > 0 {
+				pending--
+				if pending == 0 {
+					_, _ = run(ctx, name, "bootout", manager.launchdTarget())
+				}
+			}
+		case "bootstrap":
+			if pending != 0 {
+				t.Fatal("bootstrapped before the old job exited")
+			}
+		}
+		return run(ctx, name, args...)
 	}
-	if !slices.Equal(*calls, want) {
-		t.Fatalf("commands = %q, want %q", *calls, want)
+	if err := manager.Install(ctx, awkwardSpec(t), nil, nil); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -287,7 +325,7 @@ func TestForeignDefinitionIsLeftAlone(t *testing.T) {
 	if err := os.WriteFile(path, []byte(own), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.Install(context.Background(), awkwardSpec(t)); !errors.Is(err, ErrForeignDefinition) {
+	if err := manager.Install(context.Background(), awkwardSpec(t), nil, nil); !errors.Is(err, ErrForeignDefinition) {
 		t.Fatalf("install over a hand-written unit = %v", err)
 	}
 	if _, err := manager.Uninstall(context.Background()); !errors.Is(err, ErrForeignDefinition) {
@@ -301,7 +339,7 @@ func TestForeignDefinitionIsLeftAlone(t *testing.T) {
 func TestFailedUninstallCanBeRepeated(t *testing.T) {
 	refuse := true
 	manager, _ := fakeManager(t, "linux", func(line string) bool { return refuse && strings.Contains(line, "disable") })
-	if err := manager.Install(context.Background(), awkwardSpec(t)); err != nil {
+	if err := manager.Install(context.Background(), awkwardSpec(t), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := manager.Uninstall(context.Background()); err == nil || !strings.Contains(err.Error(), "refused") {
@@ -313,6 +351,83 @@ func TestFailedUninstallCanBeRepeated(t *testing.T) {
 	}
 	if removed, err := manager.Uninstall(context.Background()); err != nil || removed {
 		t.Fatalf("uninstall with nothing installed = %t, %v", removed, err)
+	}
+}
+
+func TestForeignRegistrationSurvivesInstallAndUninstall(t *testing.T) {
+	for platform, output := range map[string]string{
+		"darwin":  "path = /other/job.plist",
+		"linux":   "FragmentPath=/etc/systemd/user/papio.service",
+		"windows": "<Task><Actions><Exec><Command>other</Command></Exec></Actions></Task>",
+	} {
+		t.Run(platform, func(t *testing.T) {
+			m, _ := fakeManager(t, platform, nil)
+			m.Run = func(_ context.Context, name string, args ...string) (string, error) {
+				if args[0] != "print" && args[0] != "/query" && args[1] != "show" {
+					t.Fatalf("modified foreign job: %s %v", name, args)
+				}
+				return output, nil
+			}
+			ctx := context.Background()
+			spec := awkwardSpec(t)
+			for _, exists := range []bool{false, true} {
+				if exists {
+					data, err := m.Render(spec)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := writeFile(m.DefinitionPath(), data); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := m.Install(ctx, spec, func() error { t.Fatal("stopped daemon"); return nil }, nil); !errors.Is(err, ErrForeignDefinition) {
+					t.Fatalf("install: %v", err)
+				}
+				if _, err := m.Uninstall(ctx); exists && !errors.Is(err, ErrForeignDefinition) {
+					t.Fatalf("uninstall: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestInstallRestoresPreviousRegistration(t *testing.T) {
+	for platform, command := range map[string]string{"darwin": "bootstrap", "linux": "restart", "windows": "/run"} {
+		t.Run(platform, func(t *testing.T) {
+			ctx := context.Background()
+			fail := false
+			m, _ := fakeManager(t, platform, func(line string) bool {
+				if fail && strings.Contains(line, command) {
+					fail = false
+					return true
+				}
+				return false
+			})
+			first := awkwardSpec(t)
+			if err := m.Install(ctx, first, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, startup := range []bool{false, true} {
+				fail = !startup
+				if err := m.Install(ctx, awkwardSpec(t), nil, func() error { return errors.New("no daemon") }); err == nil {
+					t.Fatal("installation succeeded")
+				}
+				got, err := m.Inspect(ctx)
+				if err != nil || !got.Registered || !reflect.DeepEqual(got.Spec, first) {
+					t.Fatalf("previous registration lost: %+v, %v", got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestInstallStagesBeforeHandoff(t *testing.T) {
+	m, _ := fakeManager(t, "darwin", nil)
+	if err := os.WriteFile(filepath.Join(m.Home, "Library"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Install(context.Background(), awkwardSpec(t), func() error { t.Fatal("daemon stopped"); return nil }, nil); err == nil {
+		t.Fatal("installed without a writable directory")
 	}
 }
 

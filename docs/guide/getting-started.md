@@ -182,11 +182,9 @@ The interactive setup asks for:
    account ID. If Zotero is installed with a resolver already configured,
    `papio init` offers it as the default. For scripted setup, use
    `--institution-url`.
-6. Whether to start *papio* when you sign in. It defaults to no. Answer yes if
-   you plan to use watches: see
-   [Keep the background service running](user-guide.md#keep-the-background-service-running).
-   The question does not appear where *papio* cannot install the service, or
-   when it is already installed.
+
+For unattended watches, use `papio init --install-service` or run `papio daemon install` later.
+See [Keep the background service running](user-guide.md#keep-the-background-service-running).
 
 ```sh
 papio init --institution-url "https://university.primo.exlibrisgroup.com/discovery/search?vid=UNIV:LIBRARY"

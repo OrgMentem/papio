@@ -22,7 +22,7 @@ import (
 )
 
 func newDaemonCommand(opt *options) *cobra.Command {
-	var socket string
+	var socket, serviceData string
 	var supervised bool
 	command := &cobra.Command{
 		Use:         "daemon",
@@ -33,6 +33,9 @@ func newDaemonCommand(opt *options) *cobra.Command {
 			cfg, err := opt.loadConfig()
 			if err != nil {
 				return err
+			}
+			if serviceData != "" && filepath.Clean(cfg.DataDir) != serviceData {
+				return fmt.Errorf("data_dir in %s no longer matches %s; run 'papio daemon install' again", cfg.Path, serviceData)
 			}
 			if socket == "" {
 				socket = filepath.Join(cfg.DataDir, "papio.sock")
@@ -147,6 +150,8 @@ func newDaemonCommand(opt *options) *cobra.Command {
 		},
 	}
 	command.PersistentFlags().StringVar(&socket, "socket", "", "Unix socket path")
+	command.PersistentFlags().StringVar(&serviceData, "service-data", "", "data directory selected at service installation")
+	_ = command.PersistentFlags().MarkHidden("service-data")
 	command.Flags().BoolVar(&supervised, "supervised", false, "run as the service that 'papio daemon install' registers")
 	_ = command.Flags().MarkHidden("supervised")
 	callExisting := func(ctx context.Context, method string, result any) error {
@@ -155,6 +160,7 @@ func newDaemonCommand(opt *options) *cobra.Command {
 		}
 		return opt.socketCall(ctx, socket, method, struct{}{}, result)
 	}
+	var deploy bool
 	stop := &cobra.Command{
 		Use:   "stop",
 		Short: "Stop the running daemon without autostarting one",
@@ -167,6 +173,11 @@ func newDaemonCommand(opt *options) *cobra.Command {
 					return err
 				}
 				stopSocket = filepath.Join(cfg.DataDir, "papio.sock")
+			}
+			if deploy {
+				if handled, err := restartDeployedService(cmd.Context(), opt, stopSocket); handled || err != nil {
+					return err
+				}
 			}
 			service := supervisedDaemon(opt, stopSocket)
 			var result map[string]bool
@@ -199,6 +210,8 @@ func newDaemonCommand(opt *options) *cobra.Command {
 			return opt.printResult(result, "Daemon stopped")
 		},
 	}
+	stop.Flags().BoolVar(&deploy, "deploy", false, "restart an installed service with this binary")
+	_ = stop.Flags().MarkHidden("deploy")
 	status := &cobra.Command{
 		Use:   "status",
 		Short: "Check the running daemon without autostarting one",
@@ -214,7 +227,7 @@ func newDaemonCommand(opt *options) *cobra.Command {
 			return opt.printResult(result, "Daemon %s (%s)", result.Status, result.Version)
 		},
 	}
-	command.AddCommand(stop, status, newDaemonInstallCommand(opt, &socket), newDaemonSuperviseCommand(opt, &socket))
+	command.AddCommand(stop, status, newDaemonInstallCommand(opt, &socket), newDaemonSuperviseCommand(opt, &socket, &serviceData))
 	return command
 }
 

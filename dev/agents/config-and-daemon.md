@@ -7,8 +7,10 @@ Read this reference before work in this area. Paths in code spans and commands a
   (e.g. `shibboleth_entity_id`, `proquest_account_id`) means the **old daemon binary
   rejects the whole config** the moment the field is present. So a config change and the
   binary that understands it **must deploy together** — otherwise every CLI call fails to
-  parse. Deploy order: build binary → `mv` into place → `papio daemon stop` → next command
-  autostarts the new daemon. There is no `daemon restart`; `daemon status`/`stop` don't
+  parse. `make dev-deploy` builds the binary, moves it into place and runs
+  `papio daemon stop --deploy`. This restarts a matching service with the new binary.
+  Without a service, the next command autostarts the new daemon.
+  There is no `daemon restart`; `daemon status`/`stop` don't
   autostart, other commands do.
 - **`DisallowUnknownFields` covers struct fields, NOT map keys — but `[sources.*]` names
   are now whitelisted separately.** `Config.Sources` is a `map[string]Source`, so strict
@@ -131,10 +133,10 @@ Read this reference before work in this area. Paths in code spans and commands a
   removed. The service runs `papio daemon --supervised` (hidden flag), which records
   `supervised` in `papio.daemon.json`. A supervised daemon that finds another daemon
   in place must exit **0** (`internal/cli/daemon_service.go:yieldToRunningDaemon`),
-  because launchd and systemd restart every failure. `daemon stop` also ends with 0,
-  so the deploy order above still holds, but the daemon that the next command
-  autostarts runs outside the service until the next sign-in or another `papio daemon
-  install`. Task Scheduler does not restart a program that failed, so the Windows
+  because launchd and systemd restart every failure. `daemon stop` also ends with 0.
+  The installer checks both the file and the manager's registration. It holds the
+  startup lock until the service claims the data directory or rollback finishes.
+  Task Scheduler does not restart a program that failed, so the Windows
   task runs the hidden `papio daemon supervise`, which does.
 - **macOS TCC can hang the daemon's `open(2)` on `~/Downloads/papio` — and every
   `make dev-deploy` re-arms it.** `download_adoption_root` lives under `~/Downloads`

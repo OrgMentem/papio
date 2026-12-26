@@ -1316,6 +1316,12 @@ it back under the service, and also after you move the `papio` program.
 
 - **One service for each user.** It runs the config you installed it with. If you
   run `papio --config other.toml daemon install`, the service moves to that config.
+  Use an absolute path for `data_dir`. If you change that path, run the install
+  command again. The service will not open a different database on the old socket.
+- **If installation fails.** *papio* checks the existing service and writes the new
+  definition before it stops the daemon. It leaves other services alone. If the
+  replacement fails to start, *papio* tries to restore the previous service or
+  restart the daemon directly. Check `papio daemon status` if recovery also fails.
 - **Shell variables.** The service gets your `PATH` from the time of the install,
   but no other variable from your shell, except the ones that move *papio*'s
   config or your downloads folder. If you keep a key in an environment variable,

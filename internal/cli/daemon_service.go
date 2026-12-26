@@ -19,6 +19,7 @@ import (
 	"papio/internal/config"
 	"papio/internal/daemon"
 	"papio/internal/doctor"
+	"papio/internal/ipc"
 	"papio/internal/service"
 )
 
@@ -51,8 +52,7 @@ type serviceInstallResult struct {
 	ConfigPath     string `json:"config_path"`
 	DataDir        string `json:"data_dir"`
 	LogPath        string `json:"log_path"`
-	// Daemon is "running", "running_outside_service" when another command
-	// started a daemon first, or "starting" when it is not serving yet.
+	// Daemon is "running" or "starting" during store work.
 	Daemon string `json:"daemon"`
 	PID    int    `json:"pid,omitempty"`
 	// ReplacedConfigPath is the profile an earlier service served, when this
@@ -65,8 +65,6 @@ func (r serviceInstallResult) summary() string {
 	switch r.Daemon {
 	case "running":
 		return fmt.Sprintf("the daemon is running (pid %d) and starts again when you sign in", r.PID)
-	case "running_outside_service":
-		return fmt.Sprintf("another papio process started the daemon first (pid %d); the service takes over at your next sign-in", r.PID)
 	default:
 		return "the daemon is still starting; check it with 'papio daemon status'"
 	}
@@ -80,7 +78,7 @@ func newDaemonInstallCommand(opt *options, socket *string) *cobra.Command {
 		Long: "Register the daemon with your own service manager and start it: a launchd agent on macOS, a systemd user unit on Linux, a logon task on Windows. " +
 			"The service starts the daemon when you sign in and restarts it after a crash, so watches, retries and alerts run with no browser or terminal open. It needs no administrator rights. " +
 			"The service runs the papio binary you invoked with the current --config. There is one service for each user: installing it again updates it, restarts the daemon under it, and moves it to the current --config. " +
-			"A running daemon is stopped first. --uninstall stops the service and removes it; papio commands and the browser then start the daemon when they need it.",
+			"Use an absolute data_dir. If installation fails, papio restores the previous service or restarts the previous daemon. --uninstall stops the service and removes it; papio commands and the browser then start the daemon when they need it.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			manager, err := opt.currentService()
@@ -118,8 +116,6 @@ func installService(ctx context.Context, opt *options, manager *service.Manager,
 	if err != nil {
 		return serviceInstallResult{}, err
 	}
-	// Everything that can refuse the install comes before the running daemon
-	// is stopped.
 	if _, err := manager.Render(spec); err != nil {
 		return serviceInstallResult{}, err
 	}
@@ -156,33 +152,97 @@ func installService(ctx context.Context, opt *options, manager *service.Manager,
 	if err := createPrivateLog(spec.LogPath); err != nil {
 		return serviceInstallResult{}, err
 	}
-	if err := stopDaemonForService(ctx, opt, cfg, spec.Socket); err != nil {
+	unlock, err := daemon.LockHandoff(ctx, spec.Socket)
+	if err != nil {
 		return serviceInstallResult{}, err
 	}
-	if err := manager.Install(ctx, spec); err != nil {
-		return serviceInstallResult{}, err
+	current, held := daemon.ReadInstance(spec.DataDir)
+	stopped := false
+	previousLive := false
+	if previous.Registered {
+		instance, live := daemon.ReadInstance(previous.Spec.DataDir)
+		previousLive = live && instance.Supervised && instance.Socket == previous.Spec.Socket
+		if previousLive && instance.Phase != daemon.PhaseRunning {
+			unlock()
+			return serviceInstallResult{}, fmt.Errorf("daemon %d is %s; run 'papio daemon install' again when it finishes", instance.PID, instance.Activity())
+		}
 	}
-	status, held := awaitServiceDaemon(ctx, spec)
-	if err := ctx.Err(); err != nil {
-		return serviceInstallResult{}, err
+	handoff := func() error {
+		if !held {
+			if conn, err := ipc.Dial(ctx, spec.Socket); err == nil {
+				_ = conn.Close()
+				return fmt.Errorf("cannot verify that %s serves %s", spec.Socket, spec.DataDir)
+			}
+			return ctx.Err()
+		}
+		if current.Phase != daemon.PhaseRunning {
+			return fmt.Errorf("daemon %d is %s; run 'papio daemon install' again when it finishes", current.PID, current.Activity())
+		}
+		if current.Socket != spec.Socket {
+			return fmt.Errorf("daemon %d serves %s, not %s", current.PID, current.Socket, spec.Socket)
+		}
+		if current.Supervised {
+			if !previous.Registered || previous.Spec.DataDir != spec.DataDir || previous.Spec.Socket != spec.Socket {
+				return fmt.Errorf("daemon %d belongs to another service", current.PID)
+			}
+			// launchd and systemd drain their own process on unregister.
+			if manager.GOOS != "windows" {
+				return nil
+			}
+		}
+		stopped = !current.Supervised
+		return daemon.StopInstance(ctx, spec.DataDir, spec.Socket, current)
 	}
-	switch {
-	case !held:
-		return serviceInstallResult{}, fmt.Errorf("the %s is installed, but its daemon did not start within %s; see %s, or remove the service with 'papio daemon install --uninstall'", result.Kind, serviceStartWait, spec.LogPath)
-	case status.Phase != daemon.PhaseRunning:
+	verify := func() error {
+		status, live := awaitServiceDaemon(ctx, spec)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !live || status.Socket != spec.Socket || !status.Supervised || status.Phase == daemon.PhaseStarting || status.Phase == daemon.PhaseStopping {
+			return fmt.Errorf("the %s did not start its daemon on %s; see %s", result.Kind, spec.Socket, spec.LogPath)
+		}
 		result.Daemon = "starting"
-	case status.Supervised:
-		result.Daemon = "running"
-	default:
-		result.Daemon = "running_outside_service"
+		if status.Phase == daemon.PhaseRunning {
+			result.Daemon = "running"
+		}
+		result.PID = status.PID
+		return nil
 	}
-	result.PID = status.PID
-	return result, nil
+	err = manager.Install(ctx, spec, handoff, verify)
+	recovery := context.WithoutCancel(ctx)
+	var fallback bool
+	if err != nil && previousLive {
+		// The manager can fail twice, including when it reloads the old
+		// definition. Restore availability even if supervision is down.
+		status, live := awaitServiceDaemon(recovery, previous.Spec)
+		fallback = !live || status.Phase == daemon.PhaseStopping
+	}
+	unlock()
+	if fallback {
+		err = errors.Join(err, restoreDaemon(recovery, opt, previous.Spec))
+	}
+	if err != nil && stopped {
+		err = errors.Join(err, restoreDaemon(recovery, opt, spec))
+	}
+	return result, err
+}
+
+func restoreDaemon(ctx context.Context, opt *options, spec service.Spec) error {
+	starter := opt.autostarter(spec.Socket)
+	starter.DataDir, starter.LogPath = spec.DataDir, spec.LogPath
+	starter.Args = []string{"--config", spec.ConfigPath, "daemon", "--socket", spec.Socket}
+	if err := starter.Ensure(ctx); err != nil {
+		return fmt.Errorf("restore previous daemon: %w", err)
+	}
+	return nil
 }
 
 // serviceSpec describes the daemon the service runs for cfg. The service
 // manager starts it from another directory, so every path is absolute.
 func serviceSpec(cfg config.Config, socket string) (service.Spec, error) {
+	if !filepath.IsAbs(cfg.DataDir) {
+		return service.Spec{}, fmt.Errorf("set data_dir in %s to an absolute path before installing the service", cfg.Path)
+	}
 	executable, err := invocationPath()
 	if err != nil {
 		return service.Spec{}, err
@@ -324,31 +384,33 @@ func createPrivateLog(path string) error {
 	return file.Close()
 }
 
-// stopDaemonForService stops the daemon that serves cfg's data directory, so
-// the service's own daemon can claim it. No daemon is success.
-func stopDaemonForService(ctx context.Context, opt *options, cfg config.Config, socket string) error {
-	shutdown := func(ctx context.Context) error {
-		var result map[string]bool
-		return opt.socketCall(ctx, socket, "daemon.shutdown", struct{}{}, &result)
+// A deploy must not let the next CLI command steal service ownership or
+// move an installation belonging to a different profile.
+func restartDeployedService(ctx context.Context, opt *options, socket string) (bool, error) {
+	manager, err := opt.currentService()
+	if err != nil {
+		return false, err
 	}
-	err := daemon.StopDaemon(ctx, socket, shutdown, func(pid int) {
-		if opt.errOut != nil {
-			_, _ = fmt.Fprintf(opt.errOut, "papio: waiting for the daemon (pid %d) to finish stopping\n", pid)
-		}
-	})
-	if err == nil {
-		return nil
+	state, err := manager.Inspect(ctx)
+	if err != nil || !state.Installed {
+		return false, err
 	}
-	down, unreachable := daemonDownState(opt, socket, err)
-	switch {
-	case !unreachable:
-		return fmt.Errorf("stop the running daemon: %w", err)
-	case down.held:
-		return fmt.Errorf("%w; run 'papio daemon install' again when it finishes", down)
-	case down.elsewhere:
-		return fmt.Errorf("a daemon (pid %d) holds %s and serves %s; stop it with 'papio daemon stop --socket %s'", down.status.PID, cfg.DataDir, down.status.Socket, down.status.Socket)
+	cfg, err := opt.loadConfig()
+	if err != nil {
+		return false, err
 	}
-	return nil
+	spec, err := serviceSpec(cfg, socket)
+	if err != nil {
+		return false, err
+	}
+	if state.Spec.DataDir != spec.DataDir && state.Spec.Socket != spec.Socket {
+		return false, nil
+	}
+	if state.Spec.ConfigPath != spec.ConfigPath || state.Spec.Socket != spec.Socket || state.Spec.DataDir != spec.DataDir {
+		return false, fmt.Errorf("installed service uses %s on %s; deploy with that profile", state.Spec.ConfigPath, state.Spec.Socket)
+	}
+	_, err = installService(ctx, opt, manager, cfg, socket)
+	return true, err
 }
 
 // awaitServiceDaemon waits until a daemon serves spec's data directory. It
@@ -369,12 +431,11 @@ func uninstallService(ctx context.Context, opt *options, manager *service.Manage
 	if err != nil {
 		return err
 	}
-	if state.Installed {
-		// Ask the daemon itself first: Windows can only kill it. The service
-		// manager stops a daemon that does not answer, so a failure is not
-		// final here.
+	if state.Registered && manager.GOOS == "windows" {
 		if status, held := daemon.ReadInstance(state.Spec.DataDir); held && status.Supervised && status.Socket == state.Spec.Socket {
-			_ = stopDaemonForService(ctx, opt, config.Config{DataDir: state.Spec.DataDir}, state.Spec.Socket)
+			if err := daemon.StopInstance(ctx, state.Spec.DataDir, state.Spec.Socket, status); err != nil {
+				return err
+			}
 		}
 	}
 	removed, err := manager.Uninstall(ctx)
@@ -390,7 +451,7 @@ func uninstallService(ctx context.Context, opt *options, manager *service.Manage
 
 // newDaemonSuperviseCommand is what the Windows logon task runs. It is hidden:
 // nobody needs to type it.
-func newDaemonSuperviseCommand(opt *options, socket *string) *cobra.Command {
+func newDaemonSuperviseCommand(opt *options, socket, serviceData *string) *cobra.Command {
 	return &cobra.Command{
 		Use:    "supervise",
 		Short:  "Run the daemon and restart it when it fails",
@@ -405,11 +466,14 @@ func newDaemonSuperviseCommand(opt *options, socket *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if filepath.Clean(cfg.DataDir) != *serviceData {
+				return fmt.Errorf("data_dir in %s no longer matches %s; run 'papio daemon install' again", cfg.Path, *serviceData)
+			}
 			logPath := filepath.Join(cfg.DataDir, "daemon.log")
 			if err := createPrivateLog(logPath); err != nil {
 				return err
 			}
-			args := []string{"--config", cfg.Path, "daemon", "--supervised"}
+			args := []string{"--config", cfg.Path, "daemon", "--supervised", "--service-data", *serviceData}
 			if *socket != "" {
 				args = append(args, "--socket", *socket)
 			}
@@ -507,19 +571,6 @@ func probeDaemonService(ctx context.Context, opt *options, cfg config.Config) (d
 		status.DaemonRunning, status.DaemonSupervised = held, held && instance.Supervised
 	}
 	return status, nil
-}
-
-// offerInitService reports whether init should ask about the service: not
-// where it cannot work, and not again once it is installed.
-func offerInitService(ctx context.Context, opt *options) bool {
-	manager, err := opt.currentService()
-	if err != nil {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	state, err := manager.Inspect(ctx)
-	return err == nil && !state.Installed && manager.Check(ctx) == nil
 }
 
 func installInitService(ctx context.Context, opt *options, cfg config.Config) (string, error) {

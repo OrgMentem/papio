@@ -7,6 +7,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -258,11 +259,16 @@ func (m *Manager) Inspect(ctx context.Context) (State, error) {
 	if err != nil || !exists {
 		return State{}, err
 	}
-	return State{Installed: true, Registered: m.registered(ctx), Spec: spec}, nil
+	registered, err := m.registration(ctx, spec, true)
+	return State{Installed: true, Registered: registered, Spec: spec}, err
 }
 
 func (m *Manager) read() (Spec, bool, error) {
 	path := m.DefinitionPath()
+	info, err := os.Lstat(path)
+	if err == nil && !info.Mode().IsRegular() {
+		return Spec{}, false, fmt.Errorf("%s %w", path, ErrForeignDefinition)
+	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Spec{}, false, nil
@@ -275,31 +281,23 @@ func (m *Manager) read() (Spec, bool, error) {
 		text = decodeUTF16(data)
 	}
 	spec, ok := parseRecord(text)
-	if !ok {
+	expected, err := m.Render(spec)
+	if !ok || err != nil || !bytes.Equal(expected, data) {
 		return Spec{}, false, fmt.Errorf("%s %w", path, ErrForeignDefinition)
 	}
 	return spec, true, nil
 }
 
-func (m *Manager) registered(ctx context.Context) bool {
-	var err error
-	switch m.GOOS {
-	case "darwin":
-		_, err = m.Run(ctx, "launchctl", "print", m.launchdTarget())
-	case "windows":
-		_, err = m.Run(ctx, "schtasks", "/query", "/tn", m.taskName())
-	default:
-		_, err = m.Run(ctx, "systemctl", "--user", "is-enabled", systemdUnit)
+// Install stages the complete replacement before handing off a daemon. Keep
+// the old definition until the new process has claimed the selected profile.
+// Recovery must work even when the installer was interrupted.
+func (m *Manager) Install(ctx context.Context, spec Spec, handoff, verify func() error) (err error) {
+	old, exists, err := m.read()
+	if err != nil {
+		return err
 	}
-	return err == nil
-}
-
-// Install writes the definition for spec, registers it and starts the daemon,
-// replacing an earlier definition that papio wrote. A daemon that already
-// serves the data directory must be stopped first, or the new one leaves the
-// directory to it and exits.
-func (m *Manager) Install(ctx context.Context, spec Spec) error {
-	if _, _, err := m.read(); err != nil {
+	registered, err := m.registration(ctx, old, exists)
+	if err != nil {
 		return err
 	}
 	definition, err := m.Render(spec)
@@ -310,11 +308,53 @@ func (m *Manager) Install(ctx context.Context, spec Spec) error {
 	if err := writeFile(path, definition); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
-	switch m.GOOS {
-	case "darwin":
-		if err := m.bootout(ctx); err != nil {
+	replacing := false
+	defer func() {
+		if err == nil {
+			return
+		}
+		recovery := context.WithoutCancel(ctx)
+		if replacing {
+			if _, cleanup := m.Uninstall(recovery); cleanup != nil {
+				err = errors.Join(err, fmt.Errorf("remove failed service: %w", cleanup))
+				return
+			}
+		}
+		if exists {
+			previous, _ := m.Render(old)
+			if restore := writeFile(path, previous); restore != nil {
+				err = errors.Join(err, fmt.Errorf("restore service definition: %w", restore))
+			} else if replacing && registered {
+				err = errors.Join(err, m.start(recovery))
+			}
+		} else if !replacing {
+			err = errors.Join(err, os.Remove(path))
+		}
+	}()
+	if handoff != nil {
+		if err := handoff(); err != nil {
 			return err
 		}
+	}
+	if registered {
+		if err := m.unregister(ctx); err != nil {
+			return err
+		}
+	}
+	replacing = true
+	if err := m.start(ctx); err != nil {
+		return err
+	}
+	if verify != nil {
+		return verify()
+	}
+	return nil
+}
+
+func (m *Manager) start(ctx context.Context) error {
+	path := m.DefinitionPath()
+	switch m.GOOS {
+	case "darwin":
 		// A job the user once disabled refuses to load until it is enabled.
 		if out, err := m.Run(ctx, "launchctl", "enable", m.launchdTarget()); err != nil {
 			return commandError("launchctl enable", out, err)
@@ -323,12 +363,9 @@ func (m *Manager) Install(ctx context.Context, spec Spec) error {
 			return commandError("launchctl bootstrap", out, err)
 		}
 	case "windows":
-		if out, err := m.Run(ctx, "schtasks", "/create", "/f", "/tn", m.taskName(), "/xml", path); err != nil {
+		if out, err := m.Run(ctx, "schtasks", "/create", "/tn", m.taskName(), "/xml", path); err != nil {
 			return commandError("schtasks /create", out, err)
 		}
-		// A supervisor whose daemon was just stopped can still be exiting, and
-		// a task that is running ignores /run. /end fails when none is.
-		_, _ = m.Run(ctx, "schtasks", "/end", "/tn", m.taskName())
 		if out, err := m.Run(ctx, "schtasks", "/run", "/tn", m.taskName()); err != nil {
 			return commandError("schtasks /run", out, err)
 		}
@@ -350,25 +387,17 @@ func (m *Manager) Install(ctx context.Context, spec Spec) error {
 // reports false when there was nothing to remove. The definition goes last,
 // so an uninstall that failed part way can be run again.
 func (m *Manager) Uninstall(ctx context.Context) (bool, error) {
-	if _, exists, err := m.read(); err != nil || !exists {
+	spec, exists, err := m.read()
+	if err != nil || !exists {
 		return false, err
 	}
-	switch m.GOOS {
-	case "darwin":
-		if err := m.bootout(ctx); err != nil {
+	registered, err := m.registration(ctx, spec, true)
+	if err != nil {
+		return false, err
+	}
+	if registered || m.GOOS == "linux" {
+		if err := m.unregister(ctx); err != nil {
 			return false, err
-		}
-	case "windows":
-		if m.registered(ctx) {
-			// /end fails when the task is not running, which is fine.
-			_, _ = m.Run(ctx, "schtasks", "/end", "/tn", m.taskName())
-			if out, err := m.Run(ctx, "schtasks", "/delete", "/f", "/tn", m.taskName()); err != nil {
-				return false, commandError("schtasks /delete", out, err)
-			}
-		}
-	default:
-		if out, err := m.Run(ctx, "systemctl", "--user", "disable", "--now", systemdUnit); err != nil {
-			return false, commandError("systemctl --user disable --now "+systemdUnit, out, err)
 		}
 	}
 	if err := os.Remove(m.DefinitionPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -402,16 +431,17 @@ func (m *Manager) taskName() string {
 // has let go of it: bootout can return while the daemon still stops, and a
 // bootstrap in that window fails.
 func (m *Manager) bootout(ctx context.Context) error {
-	if !m.registered(ctx) {
-		return nil
-	}
 	out, bootoutErr := m.Run(ctx, "launchctl", "bootout", m.launchdTarget())
 	poll := m.poll
 	if poll <= 0 {
 		poll = 200 * time.Millisecond
 	}
 	deadline := time.Now().Add(managerTimeout)
-	for m.registered(ctx) {
+	for {
+		loaded, err := m.registration(ctx, Spec{}, true)
+		if err != nil || !loaded {
+			return err
+		}
 		// "Operation now in progress" also exits non-zero, so an error is
 		// final only when the job is still there at the deadline.
 		if !time.Now().Before(deadline) {
@@ -426,7 +456,6 @@ func (m *Manager) bootout(ctx context.Context) error {
 		case <-time.After(poll):
 		}
 	}
-	return nil
 }
 
 func commandError(what, output string, err error) error {

@@ -14,7 +14,7 @@ import (
 // daemonArgs are the arguments after the executable. The config path is
 // always named, so the service keeps serving the profile it was installed for.
 func (s Spec) daemonArgs() []string {
-	return []string{"--config", s.ConfigPath, "daemon", "--supervised", "--socket", s.Socket}
+	return []string{"--config", s.ConfigPath, "daemon", "--supervised", "--socket", s.Socket, "--service-data", s.DataDir}
 }
 
 // renderLaunchd writes a launchd agent. KeepAlive restarts only a daemon that
@@ -86,6 +86,16 @@ func systemdQuote(value string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%").Replace(value) + `"`
 }
 
+const taskDescription = "papio paper-acquisition daemon"
+
+func (spec Spec) taskArgs() string {
+	args := []string{"--config", spec.ConfigPath, "daemon", "supervise", "--socket", spec.Socket, "--service-data", spec.DataDir}
+	for i, arg := range args {
+		args[i] = windowsQuote(arg)
+	}
+	return strings.Join(args, " ")
+}
+
 // renderTask writes a Task Scheduler definition. The logon trigger and the
 // principal name this user, which is what lets a user without administrator
 // rights create it, and ExecutionTimeLimit turns off the three-day default
@@ -100,17 +110,13 @@ func renderTask(spec Spec, username string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"--config", spec.ConfigPath, "daemon", "supervise", "--socket", spec.Socket}
-	for i, arg := range args {
-		args[i] = windowsQuote(arg)
-	}
 	account := escapeXML(username)
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-16"?>` + "\n")
 	fmt.Fprintf(&b, "<!-- %s -->\n", record)
 	b.WriteString(`<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>papio paper-acquisition daemon</Description>
+    <Description>` + taskDescription + `</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -133,7 +139,7 @@ func renderTask(spec Spec, username string) ([]byte, error) {
   <Actions Context="Author">
     <Exec>
       <Command>` + escapeXML(spec.Executable) + `</Command>
-      <Arguments>` + escapeXML(strings.Join(args, " ")) + `</Arguments>
+      <Arguments>` + escapeXML(spec.taskArgs()) + `</Arguments>
     </Exec>
   </Actions>
 </Task>
