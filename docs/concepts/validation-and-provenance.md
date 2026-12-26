@@ -63,7 +63,8 @@ papio actions resolve <action-id> --revision <revision> --reject
 `--accept` states that you verified the quarantined PDF is the requested work.
 The daemon promotes that same quarantined file — its identity result recorded as
 `user_confirmed`, not as a machine pass — without downloading it again; only if
-the file has since disappeared or changed is the candidate refetched.
+the file has since disappeared or changed is the candidate refetched. Different
+bytes get a new identity check, which can open a new review.
 `--reject` records that it is not the
 requested work and cancels the review. Neither option can override an
 encrypted or active-content rejection, or a wrong-work rejection other than a

@@ -45,7 +45,7 @@ func Explain(state, reason, resolver, accessMode string, cfg config.Config) Expl
 		return Explanation{Category: "validation_incomplete", Guidance: "PDF validation could not finish within its bounds; inspect the quarantined file, then re-run or override."}
 	case "encrypted_or_active_content":
 		return Explanation{Category: "unsafe_pdf", Guidance: "The PDF is encrypted or carries active content papio could not strip; accept the review to re-check the same file, or reject it to try another source."}
-	case "semantic_or_identity_review":
+	case "semantic_or_identity_review", "review_does_not_cover_file":
 		return Explanation{Category: "identity_review", Guidance: "Confirm the downloaded PDF is the requested paper; approve it to finish, or reject to try another source."}
 	case "resolver_temporarily_unavailable", "candidate_temporarily_unavailable", "acquisition_inputs_temporarily_unavailable":
 		return Explanation{Category: "retrying", Guidance: "A source was temporarily unavailable; papio will retry automatically. No action needed."}

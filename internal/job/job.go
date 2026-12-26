@@ -3152,6 +3152,22 @@ func (js *Store) AcceptedIdentityReviewSHA256(ctx context.Context, candidateID i
 	return sha, nil
 }
 
+// SanitizedFrom reports whether papio recorded rewriting the candidate's
+// source file into the adopted file.
+func (js *Store) SanitizedFrom(ctx context.Context, jobID string, candidateID int64, sourceSHA256, adoptedSHA256 string) (bool, error) {
+	var found bool
+	err := js.S.DB().QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM events WHERE job_id = ? AND kind = 'job.pdf_sanitized'
+		AND json_extract(detail_json, '$.candidate_id') = ?
+		AND json_extract(detail_json, '$.source_sha256') = ?
+		AND lower(json_extract(detail_json, '$.adopted_sha256')) = lower(?)
+	)`, jobID, candidateID, sourceSHA256, adoptedSHA256).Scan(&found)
+	if err != nil {
+		return false, fmt.Errorf("checking sanitized rewrite of candidate %d: %w", candidateID, err)
+	}
+	return found, nil
+}
+
 // CandidateReviewNamesBytes reports whether any resolved review of candidateID,
 // of either kind, recorded the digest of the bytes it was about. When one did,
 // the candidate's review_override can be checked against those bytes instead of

@@ -5,6 +5,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -717,7 +718,8 @@ func (s *Service) resumeAcceptedReview(ctx context.Context, row *job.Row) (bool,
 	}
 	if err := s.Jobs.Transition(ctx, row.ID, job.StateResolving, job.StateFetching,
 		map[string]any{"reason": "review_accepted_resume"}); err != nil {
-		return false, err
+		err = s.settleFetchConflict(ctx, row.ID, 0, err)
+		return err == nil, err
 	}
 	reused, err := s.reuseAcceptedReview(ctx, row)
 	if err != nil || reused {
@@ -725,7 +727,8 @@ func (s *Service) resumeAcceptedReview(ctx context.Context, row *job.Row) (bool,
 	}
 	if err := s.Jobs.Transition(ctx, row.ID, job.StateFetching, job.StateResolving,
 		map[string]any{"reason": "missing_live_candidate_after_recovery"}); err != nil {
-		return false, err
+		err = s.settleFetchConflict(ctx, row.ID, 0, err)
+		return err == nil, err
 	}
 	return false, nil
 }
@@ -4666,6 +4669,8 @@ func fileSHA256(path string) (string, error) {
 }
 
 type conclusiveIdentityReview struct {
+	// reason overrides the parked transition's "conclusive_doi_mismatch".
+	reason  string
 	detail  string
 	binding job.HumanActionBinding
 }
@@ -4674,7 +4679,7 @@ type conclusiveIdentityReviewHandler func(context.Context, *job.Row, *conclusive
 
 func (s *Service) openConclusiveIdentityReview(ctx context.Context, jobID, from string, review *conclusiveIdentityReview) error {
 	if err := s.Jobs.ParkWithHumanAction(ctx, jobID, from, job.StateNeedsReview,
-		"verify_identity", review.detail, withSuppressionDetail(ctx, map[string]any{"reason": "conclusive_doi_mismatch"}),
+		"verify_identity", review.detail, withSuppressionDetail(ctx, map[string]any{"reason": cmp.Or(review.reason, "conclusive_doi_mismatch")}),
 		job.Access(false, ""), job.WithHumanActionBinding(review.binding)); err != nil {
 		return err
 	}
@@ -4839,6 +4844,7 @@ func (s *Service) validateCandidateWithConclusiveReview(
 	// attachment. Strip it and re-validate the rewrite: that removes the risk
 	// instead of asking a human to accept it, and the review below still fires
 	// whenever the rewrite fails or the file carries anything else.
+	sourceSHA256 := result.SHA256
 	sanitized, sanitizedReport, sanitizedOK, sanitizeErr := s.sanitizeEmbeddedFiles(ctx, row, stored, result, report)
 	if sanitizeErr != nil {
 		_ = s.Jobs.FinishAttempt(context.WithoutCancel(ctx), attempt, "error", 0, safeType(sanitizeErr))
@@ -4851,12 +4857,33 @@ func (s *Service) validateCandidateWithConclusiveReview(
 		// A review bound the sanitized rewrite when the first pass made one.
 		operatorAccepted = operatorAccepted || (acceptedSHA256 != "" && strings.EqualFold(acceptedSHA256, result.SHA256))
 	}
+	// The rewrite carries the time it was made, so the same source file
+	// sanitized again has a new digest. The recorded rewrite still connects it
+	// to the accept.
+	if sanitizedOK && !operatorAccepted && acceptedSHA256 != "" {
+		operatorAccepted, err = s.Jobs.SanitizedFrom(ctx, row.ID, stored.ID, sourceSHA256, acceptedSHA256)
+		if err != nil {
+			_ = s.Jobs.FinishAttempt(context.WithoutCancel(ctx), attempt, "error", 0, safeType(err))
+			return false, false, err
+		}
+	}
 	// The override answers an identity doubt only for the bytes the operator
 	// was shown: other bytes, or an unsafe_pdf accept, leave the question open.
 	// The cost is one more review when a source serves a different file after
 	// the accept. An override whose review recorded no digest cannot be checked
 	// and keeps its original meaning.
 	identityOverride := stored.ReviewOverride && (operatorAccepted || !reviewNamesBytes)
+	// A doubt that reopens a review the operator already answered says so, so
+	// it is not read as the same question twice and its cost can be counted.
+	uncoveredReason, uncoveredDetail := "", ""
+	if stored.ReviewOverride && !identityOverride {
+		uncoveredReason = "review_does_not_cover_file"
+		if acceptedSHA256 != "" {
+			uncoveredDetail = "The source served a different file than the one you accepted. "
+		} else {
+			uncoveredDetail = "Your earlier accept did not cover the identity of this file. "
+		}
+	}
 	active := report.Structural.HasJavaScript || report.Structural.HasEmbeddedFiles
 	needsIdentityReview := report.Text.NeedsReview || report.Identity.Result == pdf.IdentityReview
 	// A foreign front-matter DOI is the objection a conclusive review puts to
@@ -4911,8 +4938,9 @@ func (s *Service) validateCandidateWithConclusiveReview(
 			identityDetail = fmt.Sprintf("Document front matter DOI evidence is ambiguous (%s); check which DOI identifies the requested work", strings.Join(conclusiveVeto.DOIs, ", "))
 		}
 		review := &conclusiveIdentityReview{
-			detail: fmt.Sprintf("%s; local quarantine file: %s — %s",
-				identityDetail, result.TempPath, strings.Join(conclusiveVeto.Evidence, "; ")),
+			reason: uncoveredReason,
+			detail: fmt.Sprintf("%s%s; local quarantine file: %s — %s",
+				uncoveredDetail, identityDetail, result.TempPath, strings.Join(conclusiveVeto.Evidence, "; ")),
 			binding: job.HumanActionBinding{
 				CandidateID: stored.ID, QuarantinePath: result.TempPath, QuarantineSHA256: result.SHA256,
 			},
@@ -4920,11 +4948,12 @@ func (s *Service) validateCandidateWithConclusiveReview(
 		parked, reviewErr := onConclusiveReview(ctx, row, review)
 		return false, parked, reviewErr
 	case needsIdentityReview && !identityOverride:
-		s.settleRejectedValidationAttempt(ctx, row.ID, attempt, "needs_review", "semantic_or_identity_review")
+		reviewReason := cmp.Or(uncoveredReason, "semantic_or_identity_review")
+		s.settleRejectedValidationAttempt(ctx, row.ID, attempt, "needs_review", reviewReason)
 		_ = s.Jobs.MarkCandidate(ctx, stored.ID, "skipped")
 		if err := s.Jobs.ParkWithHumanAction(ctx, row.ID, job.StateValidating, job.StateNeedsReview, "verify_identity",
-			fmt.Sprintf("PDF text or identity requires human verification; local quarantine file: %s", result.TempPath),
-			withSuppressionDetail(ctx, map[string]any{"reason": "semantic_or_identity_review"}), job.Access(false, ""),
+			fmt.Sprintf("%sPDF text or identity requires human verification; local quarantine file: %s", uncoveredDetail, result.TempPath),
+			withSuppressionDetail(ctx, map[string]any{"reason": reviewReason}), job.Access(false, ""),
 			job.WithHumanActionBinding(job.HumanActionBinding{
 				CandidateID: stored.ID, QuarantinePath: result.TempPath, QuarantineSHA256: result.SHA256,
 			}),

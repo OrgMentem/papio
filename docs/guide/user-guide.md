@@ -1144,7 +1144,8 @@ command exits nonzero; list it again and re-inspect the file.
 work you wanted. The daemon imports that same file — no second download — and
 records the result as `user_confirmed`, not as an automatic match. If the
 quarantined file has since been removed or altered, the candidate is fetched
-again instead. `--reject` records that it is not
+again instead, and different bytes get a new identity check that can open a new
+review. `--reject` records that it is not
 the right work and cancels the review. Resolution
 applies only to an open `verify_identity` action. It does not waive an
 encrypted or active-content rejection, or a wrong-work rejection other than a

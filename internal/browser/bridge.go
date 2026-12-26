@@ -346,6 +346,9 @@ type holdingsProvider interface {
 // holds the offer/handoff flow, and later hellos from other browsers wait as
 // pending instead of silently stealing the session. A fresh hello from the
 type Bridge struct {
+	// keptDigests maps a keptFile to its SHA-256.
+	keptDigests sync.Map
+
 	jobs     *job.Store
 	svc      *app.Service
 	holdings holdingsProvider
@@ -9601,6 +9604,9 @@ func (b *Bridge) recoverDeferredAutoBind(ctx context.Context, grabID, jobID stri
 			return err
 		}
 		for _, m := range matches {
+			if m == candidate {
+				continue // weighed above
+			}
 			info, err := os.Stat(m)
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
@@ -9654,11 +9660,37 @@ func (b *Bridge) recoverDeferredAutoBind(ctx context.Context, grabID, jobID stri
 	return nil
 }
 
+// keptFile identifies one state of a file under rejected/.
+type keptFile struct {
+	path  string
+	size  int64
+	mtime time.Time
+}
+
+// keptFileDigest hashes a kept file once: the sweep asks every few seconds for
+// as long as the job waits.
+func (b *Bridge) keptFileDigest(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	key := keptFile{path: path, size: info.Size(), mtime: info.ModTime()}
+	if digest, ok := b.keptDigests.Load(key); ok {
+		return digest.(string), nil
+	}
+	digest, err := fileDigest(path)
+	if err != nil {
+		return "", err
+	}
+	b.keptDigests.Store(key, digest)
+	return digest, nil
+}
+
 // refusedByValidation reports whether this job already validated exactly these
 // bytes and refused them. The verdict sits on the candidate that adoption keys
 // by the file's digest, so a different file under the same name is unaffected.
 func (b *Bridge) refusedByValidation(ctx context.Context, jobID, path string) (bool, error) {
-	digest, err := fileDigest(path)
+	digest, err := b.keptFileDigest(path)
 	if err != nil {
 		return false, err
 	}
@@ -9961,7 +9993,7 @@ func (b *Bridge) sweepTerminalAdoptionsIn(ctx context.Context, root string, coll
 			if b.adoptionDirMayHoldBytes(filepath.Join(root, e.Name())) {
 				continue
 			}
-			if b.adoptionDirMayHoldBytes(filepath.Join(filepath.Dir(root), "rejected", e.Name())) {
+			if b.adoptionDirMayHoldBytes(filepath.Join(root, "rejected", e.Name())) {
 				continue
 			}
 		}
