@@ -2715,19 +2715,53 @@ test("a shift-click range of 40 hits is dismissed in one batch, and undo restore
   expect(rows(page.document)).toBe(10);
 });
 
-test("a stale item in a batch keeps its row and the others still apply", async () => {
+test("a replacement review loses the check on refresh", async () => {
+  const action = verifyIdentity();
+  const page = await inboxDocument((message) => snapshotReply(snapshot([action]), message), BATCH_FEATURE);
+  tick(page, action.id);
+  expect(button(page.document, "bulk-reject").textContent).toBe("Reject 1");
+  action.revision = 5;
+  button(page.document, "refresh-inbox").click();
+  await settle();
+  expect(page.document.querySelector<HTMLInputElement>(".item-check input")?.checked).toBe(false);
+  expect(page.document.getElementById("bulk-bar")?.hidden).toBe(true);
+});
+
+test("a reject conflict refresh leaves an unrelated dismissal undoable", async () => {
+  const fixture = snapshot([verifyIdentity(), ...hits(1)], {
+    counts: counts({ pending_total: 2, actions: 1, watch_hits: 1, retractions: 0 }),
+  });
+  const page = await inboxDocument((message) => message.type === "papio.triage.decideBatch"
+    ? applyBatch(message, () => "conflict") : snapshotReply(fixture, message), BATCH_FEATURE);
+  button(page.document, "watch-tab").click();
+  tick(page, "hit:1:0");
+  button(page.document, "bulk-dismiss").click();
+  button(page.document, "actions-tab").click();
+  tick(page, "action:1");
+  button(page.document, "bulk-reject").click();
+  button(page.document, "confirm-submit").click();
+  await settle();
+  expect(batches(page.requests)).toHaveLength(1);
+  expect(page.requests.some((request) => request.type === "papio.triage.decide")).toBe(false);
+  expect(rows(page.document)).toBe(0);
+  button(page.document, "undo-dismiss").click();
+  expect(rows(page.document)).toBe(1);
+});
+
+test("acquire gives each hit its own request and continues after a conflict", async () => {
   let fixture = snapshot(hits(3), { counts: counts({ pending_total: 3, watch_hits: 3, actions: 0, retractions: 0 }) });
   const page = await inboxDocument((message) => {
-    if (message.type !== "papio.triage.decideBatch") return snapshotReply(fixture, message);
+    if (message.type !== "papio.triage.decide") return snapshotReply(fixture, message);
     fixture = snapshot([hits(3)[1]!], { counts: counts({ pending_total: 1, watch_hits: 1, actions: 0, retractions: 0 }) });
-    return applyBatch(message, (id) => id === "hit:1:1" ? "conflict" : "applied");
+    return { ok: true, outcome: message.request["item_id"] === "hit:1:1" ? "conflict" : "applied" };
   }, BATCH_FEATURE);
   button(page.document, "watch-tab").click();
   tick(page, "hit:1:0");
   button(page.document, "bulk-select-all").click();
   button(page.document, "bulk-acquire").click();
   await settle();
-  expect(batches(page.requests)[0]?.map((entry) => entry["op"])).toEqual(["acquire", "acquire", "acquire"]);
+  expect(page.requests.filter((request) => request.type === "papio.triage.decide").map((request) => request.request["item_id"]))
+    .toEqual(["hit:1:0", "hit:1:1", "hit:1:2"]);
   expect(rows(page.document)).toBe(1);
   expect(page.document.querySelector("[data-triage-item-id='hit:1:1'] .item-result")?.textContent).toContain("changed elsewhere");
   expect(page.document.getElementById("bulk-bar")?.hidden).toBe(true);

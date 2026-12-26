@@ -76,20 +76,6 @@ test("every dismiss frame leaves before the first reply", async () => {
   expect((await pending).every((outcome) => outcome.status === "applied")).toBe(true);
 });
 
-test("acquire goes out in small frames and stops when one gets no answer", async () => {
-  const sizes: number[] = [];
-  const items = Array.from({ length: 25 }, (_, index) => hit(`hit:1:${index}`));
-  const outcomes = await decideInBatches(items, "acquire", async (entries) => {
-    sizes.push(entries.length);
-    if (sizes.length === 2) return { ok: false, error: { code: "timeout", message: "The daemon did not answer" } };
-    return applyAll(entries);
-  });
-  expect(sizes).toEqual([10, 10]);
-  expect(outcomes.filter((outcome) => outcome.status === "applied")).toHaveLength(10);
-  expect(outcomes.filter((outcome) => outcome.unknown === true)).toHaveLength(10);
-  expect(outcomes.at(-1)?.message).toContain("Not sent");
-});
-
 test("a reply that skips an item never counts as applied", async () => {
   const outcomes = await decideInBatches([hit("hit:1:a"), hit("hit:1:b")], "dismiss", async () =>
     ({ ok: true, results: [{ item_id: "hit:1:b", outcome: "applied" }] }));

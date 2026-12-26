@@ -24,10 +24,6 @@ export interface BulkOutcome {
   unknown?: true;
 }
 
-/** An acquire may ask zotio whether the paper is already held, so it goes out
- * in small frames, one after another. */
-const ACQUIRE_CHUNK = 10;
-
 const BULK_OPS: readonly BulkOp[] = ["acquire", "dismiss", "reject"];
 
 /** The wire entry for one decision, or null when the row may not be decided in
@@ -104,27 +100,15 @@ async function sendChunk(
  * rejects. Items the caller passes must have a bulkEntry for `op`.
  *
  * Dismiss and reject frames all leave before the first await, because a page
- * that is being hidden may not live to send a second one. Acquire frames go
- * one at a time and stop at the first frame without an answer. */
+ * that is being hidden may not live to send a second one. */
 export async function decideInBatches(
   items: TriageSnapshotItem[],
-  op: BulkOp,
+  op: "dismiss" | "reject",
   send: (entries: TriageDecideBatchEntry[]) => Promise<unknown>,
 ): Promise<BulkOutcome[]> {
-  const size = op === "acquire" ? ACQUIRE_CHUNK : MAX_TRIAGE_DECIDE_BATCH;
-  const chunks: TriageSnapshotItem[][] = [];
-  for (let start = 0; start < items.length; start += size) chunks.push(items.slice(start, start + size));
-  if (op !== "acquire") return (await Promise.all(chunks.map((chunk) => sendChunk(chunk, op, send)))).flat();
-  const outcomes: BulkOutcome[] = [];
-  let stopped = false;
-  for (const chunk of chunks) {
-    if (stopped) {
-      for (const item of chunk) outcomes.push({ item, status: "failed", message: "Not sent: an earlier request got no answer." });
-      continue;
-    }
-    const settled = await sendChunk(chunk, op, send);
-    outcomes.push(...settled);
-    stopped = settled.every((outcome) => outcome.unknown === true);
+  const chunks: Promise<BulkOutcome[]>[] = [];
+  for (let start = 0; start < items.length; start += MAX_TRIAGE_DECIDE_BATCH) {
+    chunks.push(sendChunk(items.slice(start, start + MAX_TRIAGE_DECIDE_BATCH), op, send));
   }
-  return outcomes;
+  return (await Promise.all(chunks)).flat();
 }

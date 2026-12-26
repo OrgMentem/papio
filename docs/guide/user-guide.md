@@ -684,8 +684,10 @@ number of ticked rows it applies to. It covers only the open tab and only rows
 the filter shows. Dismissed rows share the usual undo, which puts all of them
 back; **Reject** asks once first, and **Acquire** starts at once. If an item changed
 in the meantime, only that item is left alone. Accepting a PDF stays one at a
-time, because it applies to the file you looked at. The inbox does not refresh
-itself while rows are ticked.
+time, because it applies to the file you looked at. The inbox pauses automatic
+refresh only while you can see a ticked row. If a refresh shows a new revision
+of a review, the inbox clears its tick. A conflict does not shorten the undo
+window for other rows.
 
 The same works from the terminal: `papio inbox decide <item-id>... --op dismiss`
 and `papio actions dismiss <action-id>@<revision>...`.

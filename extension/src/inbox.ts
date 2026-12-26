@@ -169,7 +169,7 @@ interface PageState {
   connectingVisible: boolean;
   selectedID: string | null;
   /** Rows ticked for a bulk decision. `selectedID` is the keyboard cursor. */
-  checked: Set<string>;
+  checked: Map<string, number | undefined>;
   /** The last ticked row, where a shift-click range starts. */
   checkAnchor: string | null;
   expandedItemIDs: Set<string>;
@@ -227,7 +227,7 @@ const state: PageState = {
   connectionKnown: false,
   connectingVisible: false,
   selectedID: null,
-  checked: new Set(),
+  checked: new Map(),
   checkAnchor: null,
   expandedItemIDs: new Set(),
   pending: new Set(),
@@ -2351,7 +2351,13 @@ function render(): void {
     state.selectedID = activeItems[0]?.id ?? null;
   }
   if (state.selectedID === null && activeItems.length > 0) state.selectedID = activeItems[0]?.id ?? null;
-  for (const id of state.checked) if (itemForID(id) === null) state.checked.delete(id);
+  for (const [id, revision] of state.checked) {
+    const item = itemForID(id);
+    if (item === null || item.revision !== revision) {
+      state.checked.delete(id);
+      if (state.checkAnchor === id) state.checkAnchor = null;
+    }
+  }
 
   elements.list.replaceChildren();
   const actionGroups = [
@@ -2443,7 +2449,8 @@ function isBulkSelectable(item: TriageSnapshotItem): boolean {
 /** The selection a bulk button acts on: ticked rows of the open tab that the
  * filter still shows. A hidden row is never decided. */
 function checkedItems(): TriageSnapshotItem[] {
-  return itemsForTab(state.activeTab).filter((item) => state.checked.has(item.id) && isBulkSelectable(item));
+  return itemsForTab(state.activeTab).filter((item) =>
+    state.checked.has(item.id) && state.checked.get(item.id) === item.revision && isBulkSelectable(item));
 }
 
 /** Every row has the slot, so rows with and without a checkbox line up. */
@@ -2471,7 +2478,7 @@ function setChecked(itemID: string, checked: boolean, extend: boolean): void {
   const anchor = extend ? rows.findIndex((item) => item.id === state.checkAnchor) : -1;
   const from = anchor < 0 ? to : anchor;
   for (const item of rows.slice(Math.min(from, to), Math.max(from, to) + 1)) {
-    if (checked) state.checked.add(item.id);
+    if (checked) state.checked.set(item.id, item.revision);
     else state.checked.delete(item.id);
   }
   state.checkAnchor = itemID;
@@ -2674,6 +2681,15 @@ async function refreshInbox(append = false): Promise<void> {
     setConnection(false, snapshotResult.message, snapshotResult.code);
   }
   if (countsResult.ok) state.counts = countsResult.value;
+  // A conflict can refresh the snapshot during another decision's undo window.
+  if (state.dismissals.length > 0 && (snapshotResult.ok || countsResult.ok)) {
+    if (snapshotResult.ok && state.snapshot !== null) {
+      const held = new Map(state.dismissals.map(({ item }) => [item.id, item.revision]));
+      state.snapshot.items = state.snapshot.items.filter((row) =>
+        !held.has(row.id) || held.get(row.id) !== row.revision);
+    }
+    for (const { item } of state.dismissals) adjustCounts(item, -1);
+  }
   if (waitingResult !== null) {
     state.waitingJobs = waitingResult;
     scheduleWaitingOverlayExpiry();
@@ -2777,7 +2793,7 @@ function autoRefreshAllowed(): boolean {
   if (!state.connected || state.loading) return false;
   if (
     state.confirmation !== null ||
-    state.checked.size > 0 ||
+    (state.checked.size > 0 && checkedItems().length > 0) ||
     state.pending.size > 0 ||
     state.dismissals.length > 0 ||
     state.dismissalCommitInFlight
@@ -2836,7 +2852,7 @@ function refreshOnReturn(): void {
   if (
     state.loading ||
     state.confirmation !== null ||
-    state.checked.size > 0 ||
+    (state.checked.size > 0 && checkedItems().length > 0) ||
     state.pending.size > 0 ||
     state.dismissals.length > 0 ||
     state.dismissalCommitInFlight
@@ -3264,7 +3280,7 @@ function reportBulkFailures(outcomes: BulkOutcome[], verb: string): boolean {
   return failures.some((outcome) => outcome.status === "conflict" || outcome.unknown === true);
 }
 
-/** One acquire or reject for a daemon that has no batch message. */
+/** Give each ownership lookup its own timeout. Older daemons also need single rejects. */
 async function decideOne(item: TriageSnapshotItem, op: "acquire" | "reject"): Promise<BulkOutcome> {
   try {
     const result = resultForMutation(op === "acquire"
@@ -3310,7 +3326,7 @@ async function decideChecked(op: "acquire" | "reject", chosen = checkedItems()):
   state.focusSelectionAfterRender = true;
   render();
   let outcomes: BulkOutcome[] = [];
-  if (batchDecisionsAvailable()) {
+  if (op === "reject" && batchDecisionsAvailable()) {
     outcomes = await decideInBatches(items, op, sendBatch);
   } else {
     for (const item of items) {
@@ -3334,12 +3350,7 @@ async function decideChecked(op: "acquire" | "reject", chosen = checkedItems()):
     showFeedback(message, applied.length);
   }
   render();
-  // The incoming snapshot still holds rows waiting out an undo window, so
-  // commit those first, as an explicit refresh does.
-  if (refresh && !state.dismissalCommitInFlight) {
-    await commitDismissals();
-    await refreshInbox();
-  }
+  if (refresh && !state.dismissalCommitInFlight) await refreshInbox();
 }
 
 function bulkRejectMessage(items: TriageSnapshotItem[]): string {
@@ -4077,7 +4088,7 @@ function bootstrap(): void {
   });
   undoButton.addEventListener("click", undoDismissals);
   bulkSelectAll.addEventListener("click", () => {
-    for (const item of itemsForTab(state.activeTab)) if (isBulkSelectable(item)) state.checked.add(item.id);
+    for (const item of itemsForTab(state.activeTab)) if (isBulkSelectable(item)) state.checked.set(item.id, item.revision);
     syncChecks();
   });
   bulkAcquire.addEventListener("click", () => void decideChecked("acquire"));

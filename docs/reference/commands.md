@@ -76,9 +76,9 @@ papio actions
 
 ### `papio actions dismiss`
 
-Close a stale human action; cancels its parked job when it was the last open action
+Close stale human actions; cancels a parked job when it was the last open action
 
-Close a stale human action.
+Close stale human actions.
 
 An advisory on a terminal job has no other way out: cancel refuses a
 terminal job, resolve is identity-review only, and the startup sweep
@@ -95,13 +95,20 @@ job. Otherwise the job is left untouched.
 --revision guards against dismissing an action that changed after you
 listed it; take it from the revision column of `papio actions list`.
 
+To dismiss several actions, write each one as <action-id>@<revision>,
+for example `papio actions dismiss 12@1 15@3`. Each is checked and
+applied on its own: a stale revision fails only that action. One row per
+action reports applied, already_applied, conflict or error, and the
+command exits nonzero if any did not apply. --json prints
+{"results": [...], "truncated": bool}.
+
 ```
-papio actions dismiss <action-id> [flags]
+papio actions dismiss <action-id>... [flags]
 ```
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--revision` | `int64` | `0` | revision the action had when you listed it |
+| `--revision` | `int64` | `0` | revision a single action had when you listed it |
 
 ### `papio actions list`
 
@@ -1144,9 +1151,9 @@ papio inbox counts
 
 ### `papio inbox decide`
 
-Acquire, dismiss, or retry one triage inbox item
+Acquire, dismiss or reject inbox items, or retry one action
 
-Acquire, dismiss, or retry one triage inbox item. <item-id> is the first column
+Acquire, dismiss or reject inbox items, or retry one action. <item-id> is the first column
 of `papio inbox` (also `id` in `papio inbox --json`).
 
 Dismissing a captured PDF grab (an item id starting with "pdf_grab:")
@@ -1161,16 +1168,25 @@ redrives a job whose action has waited past actions.stale_after_seconds.
 A decision that did not apply (conflict or invalid) exits nonzero after
 printing its outcome.
 
+Several watch hits and human actions can be decided in one command. Write
+a human action as action:<id>@<revision>, with the revision from
+`papio actions list`; it takes --op dismiss, or --op reject for an
+identity or unsafe-PDF review. To accept a review, use `papio actions
+resolve`: each accept is bound to the file you inspected. Each item is
+applied on its own, so a stale one fails alone, and a dismissed watch hit
+is dismissed for every watch that found it. With several items, or any
+action:<id>@<revision>, --json prints {"results": [...], "truncated": bool}.
+
 ```
-papio inbox decide <item-id> [flags]
+papio inbox decide <item-id>... [flags]
 ```
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--delete-grab` | `bool` | `false` | confirm that dismissing a captured PDF grab permanently deletes its file |
-| `--op` | `string` |  | acquire, dismiss, or retry |
+| `--op` | `string` |  | acquire, dismiss, reject or retry |
 | `--revision` | `int64` | `0` | for retry: revision of the human action, from papio inbox --json |
-| `--watch-scope` | `string` | `all` | for dismiss: all, or a comma-separated list of watch IDs |
+| `--watch-scope` | `string` | `all` | for dismissing one watch hit: all, or a comma-separated list of watch IDs |
 
 ## `papio init`
 

@@ -194,7 +194,8 @@ for the full pre-split extension history.
 - **Get a paper by typing its identifier.** The popup and the inbox have a box for a DOI, PMID, PMC ID, arXiv ID, ISBN, OpenAlex ID, or a doi.org, arXiv, PubMed, PubMed Central or OpenAlex link. The paper does not have to be on the page in front of you. In the address bar, type `papio`, press Space or Tab, enter the identifier, and press Enter; the inbox opens with the result. The address-bar keyword is for Chrome and Edge only. The box appears only when the *papio* daemon supports it.
 - **Decide many inbox rows at once.** Tick rows in the inbox, shift-click for a
   range, or press `x` on the current row, then use **Acquire**, **Dismiss** or
-  **Reject** in the bar that appears. Undo puts back every row of a bulk
+  **Reject** in the bar that appears. A new PDF revision clears the tick.
+  A conflict leaves Undo available for every row of a bulk
   dismissal. An item that changed elsewhere is left alone and the others still
   apply. Accepting a PDF stays one at a time. An older daemon still works; it
   gets one request per item.
