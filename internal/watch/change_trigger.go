@@ -108,6 +108,8 @@ func (s *Store) SetZoteroChangeTriggers(ctx context.Context, enabled bool) error
 		query, args = `INSERT INTO watch_change_triggers (watch_id, seen_through)
 			SELECT w.id, ?`+zoteroBackfillWatches+` AND t.watch_id IS NULL`, []any{store.Now()}
 	}
+	s.triggerMu.Lock()
+	defer s.triggerMu.Unlock()
 	if _, err := s.S.DB().ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("changing Zotero change triggers: %w", err)
 	}
@@ -118,6 +120,29 @@ func (s *Store) SetZoteroChangeTriggers(ctx context.Context, enabled bool) error
 type changeWatch struct {
 	Watch
 	seenThrough time.Time
+	// position is the stored seen_through. A run writes and submits only while
+	// the trigger still holds it, so a run that outlives the switch does
+	// neither.
+	position string
+}
+
+var errTriggerChanged = errors.New("the change trigger is off or was turned on again")
+
+// triggerPosition returns the stored seen_through of an enabled on-change
+// watch, or "" without one.
+func (s *Store) triggerPosition(ctx context.Context, watchID int64) (string, error) {
+	var position string
+	err := s.S.DB().QueryRowContext(ctx, `
+		SELECT t.seen_through FROM watch_change_triggers t
+		JOIN watches w ON w.id = t.watch_id
+		WHERE t.watch_id = ? AND w.enabled = 1`, watchID).Scan(&position)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("reading watch change trigger: %w", err)
+	}
+	return position, nil
 }
 
 func (s *Store) changeWatches(ctx context.Context) ([]changeWatch, error) {
@@ -132,7 +157,7 @@ func (s *Store) changeWatches(ctx context.Context) ([]changeWatch, error) {
 		return nil, fmt.Errorf("listing on-change watches: %w", err)
 	}
 	defer rows.Close()
-	seen := make(map[int64]time.Time)
+	seen := make(map[int64]changeWatch)
 	for rows.Next() {
 		var id int64
 		var text string
@@ -143,7 +168,7 @@ func (s *Store) changeWatches(ctx context.Context) ([]changeWatch, error) {
 		if err != nil {
 			return nil, fmt.Errorf("watch %d has an unreadable change position: %w", id, err)
 		}
-		seen[id] = at
+		seen[id] = changeWatch{seenThrough: at, position: text}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -157,8 +182,9 @@ func (s *Store) changeWatches(ctx context.Context) ([]changeWatch, error) {
 	}
 	selected := make([]changeWatch, 0, len(seen))
 	for _, watched := range watches {
-		if at, ok := seen[watched.ID]; ok {
-			selected = append(selected, changeWatch{Watch: watched, seenThrough: at})
+		if change, ok := seen[watched.ID]; ok {
+			change.Watch = watched
+			selected = append(selected, change)
 		}
 	}
 	return selected, nil
@@ -175,11 +201,11 @@ func (s *Store) recordTrigger(ctx context.Context, watchID int64, trigger string
 	return count > 0, err
 }
 
-func (s *Store) markChangeRun(ctx context.Context, watchID int64, at, seenThrough time.Time) error {
+func (s *Store) markChangeRun(ctx context.Context, watchID int64, at time.Time, position string, seenThrough time.Time) error {
 	if _, err := s.S.DB().ExecContext(ctx, `
 		UPDATE watch_change_triggers
 		SET last_trigger = ?, last_change_run_at = ?, last_change_error = '', seen_through = ?
-		WHERE watch_id = ?`, TriggerChange, store.FormatTime(at), store.FormatTime(seenThrough), watchID); err != nil {
+		WHERE watch_id = ? AND seen_through = ?`, TriggerChange, store.FormatTime(at), store.FormatTime(seenThrough), watchID, position); err != nil {
 		return fmt.Errorf("recording watch change run: %w", err)
 	}
 	return nil
@@ -217,21 +243,22 @@ func (r *Runner) startTriggeredRun(ctx context.Context, watched Watch, trigger s
 
 // RunChanges runs every enabled on-change watch for items added to Zotero up
 // to through. The cap and the ownership and cool-down rules are those of a
-// timed run. Items beyond the cap wait for the timed run, so a bulk import
-// cannot turn the cap into a rate.
+// timed run. Items beyond the cap stay in the window, oldest first, and more
+// reports that another run must take them. Each job asks for automatic Zotero
+// import; zotio.auto_import_paused still pauses it.
 //
 // It leaves last_run_at and the failure counter alone: frequent changes must
 // not postpone the timed run, and a Zotero that closes at the wrong moment
 // must not disable the watch.
-func (r *Runner) RunChanges(ctx context.Context, through time.Time) error {
+func (r *Runner) RunChanges(ctx context.Context, through time.Time) (more bool, err error) {
 	if r == nil || r.Store == nil || r.Backfill == nil {
-		return errors.New("watch runner is not configured")
+		return false, errors.New("watch runner is not configured")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	watches, err := r.Store.changeWatches(ctx)
 	if err != nil || len(watches) == 0 {
-		return err
+		return false, err
 	}
 	at := r.now().UTC()
 	var refreshErr error
@@ -242,7 +269,9 @@ func (r *Runner) RunChanges(ctx context.Context, through time.Time) error {
 	for _, watched := range watches {
 		runErr := refreshErr
 		if runErr == nil {
-			runErr = r.runChange(ctx, watched, at, through)
+			var left bool
+			left, runErr = r.runChange(ctx, watched, at, through)
+			more = more || left
 		}
 		if runErr == nil {
 			continue
@@ -254,36 +283,60 @@ func (r *Runner) RunChanges(ctx context.Context, through time.Time) error {
 		}
 		cancel()
 	}
-	return errors.Join(failures...)
+	return more, errors.Join(failures...)
 }
 
-func (r *Runner) runChange(ctx context.Context, watched changeWatch, at, through time.Time) error {
-	r.Store.submissionMu.Lock()
-	defer r.Store.submissionMu.Unlock()
-	// The watch may have been removed since it was listed.
-	if _, err := r.Store.Get(ctx, watched.ID); errors.Is(err, sql.ErrNoRows) {
-		return nil
-	} else if err != nil {
-		return err
-	}
+func (r *Runner) runChange(ctx context.Context, watched changeWatch, at, through time.Time) (bool, error) {
 	if through.Before(watched.seenThrough) {
 		through = watched.seenThrough
 	}
+	autoImport := true
 	queued, err := r.Backfill.QueueMissingPDF(ctx, zotio.QueueOptions{
 		Collection: watched.Collection, Limit: watched.PerRunCap,
-		New: &zotio.NewItems{After: watched.seenThrough, Through: through},
+		New:        &zotio.NewItems{After: watched.seenThrough, Through: through},
+		AutoImport: &autoImport,
+		Fence: func(ctx context.Context) (func(), error) {
+			return r.fenceChangeSubmit(ctx, watched)
+		},
 	})
+	if errors.Is(err, errTriggerChanged) {
+		return false, nil
+	}
 	if err != nil {
-		return fmt.Errorf("queueing new Zotero items: %w", err)
+		return false, fmt.Errorf("queueing new Zotero items: %w", err)
 	}
 	if queued == nil {
-		return errors.New("queueing new Zotero items returned no result")
+		return false, errors.New("queueing new Zotero items returned no result")
 	}
-	if err := r.Store.markChangeRun(ctx, watched.ID, at, through); err != nil {
-		return err
+	more := !queued.NextNew.IsZero()
+	if more {
+		through = queued.NextNew
+	}
+	if err := r.Store.markChangeRun(ctx, watched.ID, at, watched.position, through); err != nil {
+		return false, err
 	}
 	r.notifyBackfill(ctx, watched.Watch, at, len(queued.Queued))
-	return nil
+	return more, nil
+}
+
+// fenceChangeSubmit holds off removal and the switch while one job of a change
+// run is submitted, and refuses once the watch or its trigger is gone.
+func (r *Runner) fenceChangeSubmit(ctx context.Context, watched changeWatch) (func(), error) {
+	r.Store.submissionMu.Lock()
+	r.Store.triggerMu.Lock()
+	release := func() {
+		r.Store.triggerMu.Unlock()
+		r.Store.submissionMu.Unlock()
+	}
+	position, err := r.Store.triggerPosition(ctx, watched.ID)
+	if err == nil && position != watched.position {
+		err = errTriggerChanged
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 func (r *Runner) notifyBackfill(ctx context.Context, watch Watch, runStart time.Time, queued int) {

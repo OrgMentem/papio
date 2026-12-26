@@ -544,11 +544,12 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	// every item ownership_unknown when the generic holdings registry is the
 	// intended answer for this daemon.
 	var browserZotio *zotio.Service
+	var zotioClient *zotio.Client
 	if strings.TrimSpace(cfg.Zotio.Executable) != "" {
 		// zotio is optional: an empty executable disables the deep Zotero
 		// integration (auto-import, plan/apply, queue) while hooks remain the
 		// generic hand-off seam.
-		zotioClient := zotio.New(cfg.Zotio)
+		zotioClient = zotio.New(cfg.Zotio)
 		zotioService.CLI = zotioClient
 		browserZotio = zotioService
 		service.AutoImporter = citationEnrichingImporter{
@@ -592,9 +593,9 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		LibrarySources: cfg.Library.Sources,
 	}
 	var zoteroChanges *watch.ChangeListener
-	if service.ZoteroDesktop != nil {
-		watchRunner.Refresh = zotioService.CLI.Sync
-		zoteroChanges = &watch.ChangeListener{Runner: watchRunner, Desktop: service.ZoteroDesktop}
+	if zotioClient != nil {
+		watchRunner.Refresh = zotioClient.SyncItems
+		zoteroChanges = &watch.ChangeListener{Runner: watchRunner, Desktop: zotioClient}
 	}
 	var retractions *retraction.Sentinel
 	if policy := credentials.SourcePolicy(config.SourceRetractionWatch); policy.Enabled {

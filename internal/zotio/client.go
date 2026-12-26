@@ -25,8 +25,12 @@ import (
 
 const (
 	MinimumVersion = "0.10.0"
-	maxStdoutBytes = 8 << 20
-	maxStderrBytes = 64 << 10
+	// MinimumChangeSyncVersion is the first zotio whose sync from Zotero 7
+	// to 9 lists the changes Zotero has not uploaded yet. An older one can
+	// miss a new item or its new PDF, so a library-change run needs it.
+	MinimumChangeSyncVersion = "0.36.0"
+	maxStdoutBytes           = 8 << 20
+	maxStderrBytes           = 64 << 10
 )
 
 var (
@@ -361,7 +365,38 @@ func (c *Client) GetItem(ctx context.Context, key string) (*Item, error) {
 // The command emits NDJSON progress events; success requires one terminal
 // summary with no errored resources.
 func (c *Client) Sync(ctx context.Context) error {
-	out, err := c.run(ctx, "--agent", "sync")
+	return c.sync(ctx)
+}
+
+// SyncItems refreshes only what the missing-PDF queue reads: items, and the
+// collections a collection filter is checked against.
+func (c *Client) SyncItems(ctx context.Context) error {
+	return c.sync(ctx, "--resources", "items,collections")
+}
+
+// ErrChangeSyncUnsupported means the installed zotio is older than
+// MinimumChangeSyncVersion.
+var ErrChangeSyncUnsupported = errors.New("zotio is too old to see unsynced Zotero changes")
+
+// CheckChangeSync returns ErrChangeSyncUnsupported for a zotio that cannot
+// serve a library-change run. Other papio work keeps the MinimumVersion floor.
+func (c *Client) CheckChangeSync(ctx context.Context) error {
+	out, err := c.run(ctx, "version", "--agent")
+	if err != nil {
+		return fmt.Errorf("zotio version: %w", err)
+	}
+	version, err := parseVersion(string(out), c.Executable)
+	if err != nil {
+		return err
+	}
+	if compareVersion(version, MinimumChangeSyncVersion) < 0 {
+		return ErrChangeSyncUnsupported
+	}
+	return nil
+}
+
+func (c *Client) sync(ctx context.Context, args ...string) error {
+	out, err := c.run(ctx, append([]string{"--agent", "sync"}, args...)...)
 	if err != nil {
 		return fmt.Errorf("syncing Zotio library: %w", err)
 	}

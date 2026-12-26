@@ -211,6 +211,10 @@ Read this reference before work in this area. Paths in code spans and commands a
   leaves `last_run_at` and the failure counter alone, so a change run can neither
   postpone the timed run nor disable the watch. Its state has its own method,
   `watch.change_triggers_v1`: an older CLI refuses a `watch.list` row with a new field.
+  The listener needs `zotio.MinimumChangeSyncVersion`; `zotio.MinimumVersion` stays
+  the floor for everything else. A change run submits under
+  `watch.Store.triggerMu`, taken after `submissionMu`, and writes `seen_through`
+  only while the trigger still holds the value the run started from.
 - **The latest migration is `0069_watch_change_triggers.sql`**; the next is 0070, and it
   owes the four `user_version` bumps above. The claim-release work added no
   migration, but two job event kinds that operations can count:

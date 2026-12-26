@@ -77,7 +77,7 @@ func (c watchChanges) summary(watchID int64) string {
 	case watch.ListenerWaiting:
 		text += " (waiting for Zotero desktop)"
 	case watch.ListenerUnsupported:
-		text += " (not available: needs zotio with `desktop status`; only the cadence runs)"
+		text += " (not available: needs zotio 0.36.0 or later; only the cadence runs)"
 	case watch.ListenerFailed:
 		text += " (cannot listen now; papio tries again)"
 	}

@@ -159,6 +159,9 @@ type Store struct {
 	S *store.Store
 	// submissionMu fences removal against an in-flight acquisition submit.
 	submissionMu sync.Mutex
+	// triggerMu makes turning a change trigger on or off wait for the change
+	// run's submission in flight. Take it after submissionMu, never before.
+	triggerMu sync.Mutex
 }
 
 // NewStore creates the watch store over the existing process-wide database.

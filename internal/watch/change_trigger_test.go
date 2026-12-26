@@ -5,6 +5,7 @@ package watch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,7 +21,10 @@ type fakeDesktop struct {
 	err      error
 	asked    int
 	waits    int
+	sync     error
 }
+
+func (f *fakeDesktop) CheckChangeSync(context.Context) error { return f.sync }
 
 func (f *fakeDesktop) DesktopStatus(context.Context) (zotio.DesktopStatus, error) {
 	if f.err != nil {
@@ -114,6 +118,9 @@ func TestChangeListenerRunsOncePerSettledChange(t *testing.T) {
 	if second.Limit != 3 || second.New == nil || !second.New.After.Equal(first.New.Through) {
 		t.Fatalf("second run = %+v, want the cap and a window that continues the first (%+v)", second, first.New)
 	}
+	if second.AutoImport == nil || !*second.AutoImport {
+		t.Fatal("a change run did not ask for automatic import")
+	}
 	if second.New.Through.Before(changed) {
 		t.Fatalf("window ends %v, before the change at %v", second.New.Through, changed)
 	}
@@ -144,6 +151,11 @@ func TestChangeListenerRunsWhileZoteroKeepsWriting(t *testing.T) {
 	if f.now.Sub(last.New.Through) < changeSettle {
 		t.Fatal("the run took items the Connector may still be saving")
 	}
+	// The writes after that cutoff get their own run once Zotero is quiet.
+	f.advance(changeMinGap + changeSettle)
+	if len(f.queue.options) != runs+2 {
+		t.Fatalf("runs after the writes stopped = %d, want 2", len(f.queue.options)-runs)
+	}
 }
 
 func TestChangeListenerWaitsForZotero(t *testing.T) {
@@ -167,12 +179,93 @@ func TestChangeListenerNeedsZotioSupport(t *testing.T) {
 	for name, desktop := range map[string]*fakeDesktop{
 		"no desktop commands": {err: zotio.ErrDesktopPresenceUnsupported},
 		"no data directory":   {statuses: []zotio.DesktopStatus{{Running: true, ConnectorReachable: true}}},
+		"sync misses changes": {sync: zotio.ErrChangeSyncUnsupported, statuses: []zotio.DesktopStatus{readyDesktop}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newChangeFixture(t)
 			f.listener.Desktop = desktop
 			if delay := f.listener.step(context.Background()); delay != changeUnsupportedRecheck || f.listener.State() != ListenerUnsupported {
 				t.Fatalf("delay = %v, state = %q", delay, f.listener.State())
+			}
+		})
+	}
+}
+
+func TestChangeListenerDrainsItemsOverTheCap(t *testing.T) {
+	f := newChangeFixture(t)
+	next := f.now.Add(-30 * time.Minute)
+	f.queue.result = &zotio.QueueResult{NextNew: next}
+	f.advance(2 * time.Minute)
+	f.queue.result = &zotio.QueueResult{}
+	f.advance(changeMinGap)
+	if len(f.queue.options) != 2 || !f.queue.options[1].New.After.Equal(next) {
+		t.Fatalf("runs = %+v, want a second one from %v without another change", f.queue.options, next)
+	}
+	f.advance(time.Hour)
+	if len(f.queue.options) != 2 {
+		t.Fatalf("a drained library ran %d times, want 2", len(f.queue.options))
+	}
+}
+
+func TestChangeListenerFollowsZoteroToAnotherDataDirectory(t *testing.T) {
+	f := newChangeFixture(t)
+	f.advance(2 * time.Minute)
+	moved := readyDesktop
+	moved.DataDir = "/elsewhere"
+	f.desktop.statuses = []zotio.DesktopStatus{moved}
+	var statted string
+	f.listener.fingerprint = func(dir string) (string, error) { statted = dir; return f.print, nil }
+	// The old database never changes again.
+	f.advance(changePresenceRecheck + 2*changeSettle)
+	if statted != "/elsewhere" || len(f.queue.options) != 2 {
+		t.Fatalf("watching %q after %d runs, want the new directory and a run for it", statted, len(f.queue.options))
+	}
+}
+
+// queueFunc is a backfill queue that acts during the run.
+type queueFunc func(zotio.QueueOptions) (*zotio.QueueResult, error)
+
+func (f queueFunc) QueueMissingPDF(_ context.Context, options zotio.QueueOptions) (*zotio.QueueResult, error) {
+	return f(options)
+}
+
+// A run that outlives the switch submits nothing more and leaves the cutoff of
+// the new setting alone.
+func TestChangeRunStopsWhenTheSwitchChanges(t *testing.T) {
+	ctx := context.Background()
+	for name, again := range map[string]bool{"off": false, "off and on": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newChangeFixture(t)
+			var want string
+			f.listener.Runner.Backfill = queueFunc(func(options zotio.QueueOptions) (*zotio.QueueResult, error) {
+				release, err := options.Fence(ctx)
+				if err != nil {
+					t.Fatalf("first submission refused: %v", err)
+				}
+				release()
+				if err := f.watches.SetZoteroChangeTriggers(ctx, false); err != nil {
+					t.Fatal(err)
+				}
+				if again {
+					if err := f.watches.SetZoteroChangeTriggers(ctx, true); err != nil {
+						t.Fatal(err)
+					}
+					if want, err = f.watches.triggerPosition(ctx, f.id); err != nil {
+						t.Fatal(err)
+					}
+				}
+				release, err = options.Fence(ctx)
+				if err == nil {
+					release()
+					t.Fatal("submitted after the switch changed")
+				}
+				return nil, fmt.Errorf("submitting: %w", err)
+			})
+			if _, err := f.listener.Runner.RunChanges(ctx, f.now); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := f.watches.triggerPosition(ctx, f.id); err != nil || got != want {
+				t.Fatalf("position = %q, %v; want %q", got, err, want)
 			}
 		})
 	}
@@ -221,7 +314,7 @@ func TestOnChangeWatchKeepsItsCadenceAndRecordsTheTrigger(t *testing.T) {
 	ctx := context.Background()
 	f := newChangeFixture(t)
 	runner := f.listener.Runner
-	if err := runner.RunChanges(ctx, f.now); err != nil {
+	if _, err := runner.RunChanges(ctx, f.now); err != nil {
 		t.Fatal(err)
 	}
 	// A failed refresh does not stop the timed run: it reads the last mirror.
@@ -250,7 +343,7 @@ func TestRunChangesSkipsDisabledAndPlainWatches(t *testing.T) {
 	if _, err := f.watches.S.DB().ExecContext(ctx, `UPDATE watches SET enabled = 0 WHERE id = ?`, f.id); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.listener.Runner.RunChanges(ctx, f.now); err != nil {
+	if _, err := f.listener.Runner.RunChanges(ctx, f.now); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.queue.options) != 0 || f.refreshes != 0 {

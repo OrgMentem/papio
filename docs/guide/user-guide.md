@@ -1170,16 +1170,22 @@ papio watch edit <watch-id> --on-change=false   # turn it off
 
 While Zotero desktop is open, the daemon looks at the size and time of Zotero's
 database files every 10 seconds. It never opens them. When the library has been
-quiet for one minute, *papio* syncs zotio's local mirror and queues the new
-items. Two such runs are at least five minutes apart.
+quiet for one minute, *papio* syncs the items in zotio's local mirror and queues
+the new ones. Two such runs are at least five minutes apart. Zotero that never
+goes quiet gets a run every ten minutes.
 
 A change run differs from a timed run in what it takes:
 
 - It takes only items added since its last look that *papio* has never
   requested. `--limit-per-run`, `--collection`, the ownership check and the
   `unavailable` wait apply as usual.
-- When you add more items than `--limit-per-run`, the rest wait for the timed
-  run. So do items that were already in Zotero when you turned the option on.
+- When you add more items than `--limit-per-run`, further runs take the rest,
+  oldest first, five minutes apart.
+- Items that were already in Zotero when you turned the option on wait for the
+  timed run. So do items synced from another device with an older date added.
+- Each job asks for automatic Zotero import, so the PDF is attached to the item
+  even when `zotio.auto_import` is off. `zotio.auto_import_paused` still pauses
+  it. Timed runs keep following `zotio.auto_import`.
 - It does not move the timed run. The cadence stays the fallback for a change
   that *papio* missed.
 
@@ -1189,9 +1195,10 @@ run: `trigger: change`, `trigger: cadence`, or `trigger: manual` for
 the last change run failed. A failed change run is tried again and does not
 count towards disabling the watch.
 
-The option needs a zotio with `zotio desktop status`. The PDF is attached to the
-Zotero item only when automatic import is on (`zotio.auto_import`); otherwise
-import the ready paper yourself.
+The option needs zotio 0.36.0 or later, with zotio's default desktop API. An
+older zotio can miss a new item or its new PDF on Zotero 7 to 9, so *papio* does
+not listen with it: `papio watch list` says so, and only the cadence runs. The
+rest of the Zotero integration works with the older zotio as before.
 
 The extension popup shows **Auto-fetch new Zotero items** when you have an
 enabled Zotero backfill watch. It turns this option on or off for all of them.

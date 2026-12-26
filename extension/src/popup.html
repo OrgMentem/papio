@@ -743,6 +743,12 @@
         cursor: pointer;
       }
 
+      .zotero-auto-fetch-note {
+        color: var(--color-muted);
+        font-size: var(--font-size-small);
+        margin: 4px 0 0;
+      }
+
       .leftover-tabs-message {
         color: var(--color-muted);
         font-size: var(--font-size-small);
@@ -1166,6 +1172,7 @@
           <input id="zotero-auto-fetch-toggle" type="checkbox" />
           <span>Auto-fetch new Zotero items</span>
         </label>
+        <p class="zotero-auto-fetch-note">Needs Zotero desktop and zotio 0.36.0 or later.</p>
       </section>
 
       <section id="leftover-tabs" class="launcher-action leftover-tabs" hidden aria-labelledby="leftover-tabs-heading">

@@ -52,9 +52,11 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 			"it). Use --mode alert to only report new works to the watch digest and\n" +
 			"acquire them on demand.\n\n" +
 			"With --on-change, a backfill watch also runs a few minutes after an item is\n" +
-			"added to Zotero while Zotero desktop is open. Such a run takes only items\n" +
-			"added since the last look, up to --limit-per-run. The cadence still runs and\n" +
-			"covers everything else.",
+			"added to Zotero while Zotero desktop is open. This needs zotio 0.36.0 or\n" +
+			"later. Such a run takes only items added since the last look, --limit-per-run\n" +
+			"at a time, and asks for automatic Zotero import\n" +
+			"(zotio.auto_import_paused still pauses it). The cadence still runs and covers\n" +
+			"everything else.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.MaximumNArgs(1)(cmd, args); err != nil {
 				return err
@@ -113,7 +115,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 	flags.StringVar(&mode, "mode", watch.ModeAcquire, "discovery mode: acquire or alert")
 	flags.StringVar(&cadence, "cadence", "daily", "daily, weekly, or Nh")
 	flags.IntVar(&perRunCap, "limit-per-run", watch.DefaultPerRunCap, "maximum new papers queued per run (1-50)")
-	flags.BoolVar(&onChange, "on-change", false, "backfill only: also run soon after an item is added to Zotero")
+	flags.BoolVar(&onChange, "on-change", false, "backfill only: also run soon after an item is added to Zotero (zotio 0.36.0+)")
 	flags.IntVar(&yearFrom, "year-from", 0, "minimum publication year")
 	flags.IntVar(&yearTo, "year-to", 0, "maximum publication year")
 	flags.BoolVar(&oaOnly, "oa-only", false, "return only open-access works")
@@ -180,7 +182,7 @@ func newWatchEditCommand(opt *options) *cobra.Command {
 	flags.IntVar(&yearFrom, "year-from", 0, "minimum publication year (0 clears)")
 	flags.IntVar(&yearTo, "year-to", 0, "maximum publication year (0 clears)")
 	flags.BoolVar(&oaOnly, "oa-only", false, "return only open-access works")
-	flags.BoolVar(&onChange, "on-change", false, "Zotero backfill only: also run soon after an item is added (=false turns it off)")
+	flags.BoolVar(&onChange, "on-change", false, "Zotero backfill only: also run soon after an item is added, with zotio 0.36.0+ (=false turns it off)")
 	return command
 }
 

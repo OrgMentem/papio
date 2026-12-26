@@ -20,6 +20,9 @@ import (
 type ZoteroDesktop interface {
 	DesktopStatus(context.Context) (zotio.DesktopStatus, error)
 	WaitForDesktop(context.Context) (zotio.DesktopStatus, error)
+	// CheckChangeSync returns zotio.ErrChangeSyncUnsupported for a zotio
+	// whose sync can miss a change.
+	CheckChangeSync(context.Context) error
 }
 
 // ChangeListener states, as `papio watch list` shows them.
@@ -45,6 +48,9 @@ const (
 	// changeMinGap spaces two runs. Each run syncs zotio's mirror, which
 	// reads the whole library from Zotero desktop.
 	changeMinGap = 5 * time.Minute
+	// changePresenceRecheck spaces the checks that notice Zotero restarted
+	// with another data directory: the old database never changes again.
+	changePresenceRecheck = 10 * time.Minute
 	// changeStuckRewait spaces checks of a Zotero that is open but stuck,
 	// because zotio answers such a wait at once.
 	changeStuckRewait = 3 * time.Minute
@@ -75,6 +81,7 @@ type ChangeListener struct {
 	last         string
 	pendingSince time.Time // zero when no change waits for a run
 	changedAt    time.Time
+	checkedAt    time.Time // of the last desktop status
 	notBefore    time.Time
 	failures     int
 }
@@ -136,6 +143,14 @@ func (l *ChangeListener) step(ctx context.Context) time.Duration {
 		return l.connect(ctx)
 	}
 	now := l.now()
+	if now.Sub(l.checkedAt) >= changePresenceRecheck {
+		status, err := l.Desktop.DesktopStatus(ctx)
+		if err != nil {
+			return l.fail(ctx, err)
+		}
+		l.checkedAt = now
+		l.follow(status)
+	}
 	current, err := l.stat(l.dataDir)
 	if err != nil {
 		l.dataDir = ""
@@ -161,21 +176,45 @@ func (l *ChangeListener) step(ctx context.Context) time.Duration {
 		l.dataDir = ""
 		return 0
 	}
+	l.checkedAt = now
+	if l.follow(status) {
+		return changePoll
+	}
 	runCtx, cancel := context.WithTimeout(ctx, changeRunTimeout)
 	defer cancel()
-	if err := l.Runner.RunChanges(runCtx, now.Add(-changeSettle)); err != nil {
+	through := now.Add(-changeSettle)
+	more, err := l.Runner.RunChanges(runCtx, through)
+	if err != nil {
 		return l.fail(ctx, err)
 	}
 	l.failures = 0
 	l.pendingSince = time.Time{}
+	// Another run takes the items over the cap, and those written after the
+	// cutoff while Zotero never went quiet.
+	if more || l.changedAt.After(through) {
+		l.pendingSince = now
+	}
 	l.notBefore = now.Add(changeMinGap)
 	l.setState(ListenerListening)
 	return changePoll
 }
 
+// follow moves to the data directory a ready Zotero reports, when it is not
+// the one watched. The next poll then counts as a change.
+func (l *ChangeListener) follow(status zotio.DesktopStatus) bool {
+	if !status.Ready() || status.DataDir == "" || status.DataDir == l.dataDir {
+		return false
+	}
+	l.dataDir, l.last = status.DataDir, ""
+	return true
+}
+
 // connect waits until Zotero is ready and starts listening. The first look
 // counts as a change, so items saved while papio was stopped are found.
 func (l *ChangeListener) connect(ctx context.Context) time.Duration {
+	if err := l.Desktop.CheckChangeSync(ctx); err != nil {
+		return l.fail(ctx, err)
+	}
 	status, err := l.Desktop.DesktopStatus(ctx)
 	if err == nil && !status.Ready() {
 		l.setState(ListenerWaiting)
@@ -199,6 +238,7 @@ func (l *ChangeListener) connect(ctx context.Context) time.Duration {
 	}
 	now := l.now()
 	l.dataDir, l.last, l.changedAt, l.pendingSince = status.DataDir, last, now, now
+	l.checkedAt = now
 	l.setState(ListenerListening)
 	return changePoll
 }
@@ -208,7 +248,7 @@ func (l *ChangeListener) fail(ctx context.Context, err error) time.Duration {
 	if ctx.Err() != nil {
 		return 0
 	}
-	if errors.Is(err, zotio.ErrDesktopPresenceUnsupported) {
+	if errors.Is(err, zotio.ErrDesktopPresenceUnsupported) || errors.Is(err, zotio.ErrChangeSyncUnsupported) {
 		l.setState(ListenerUnsupported)
 		return changeUnsupportedRecheck
 	}

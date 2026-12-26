@@ -49,7 +49,18 @@ func TestQueueMissingPDFNewItemsWindow(t *testing.T) {
 	for _, request := range submitter.requests {
 		keys = append(keys, request.ZotioItemKey)
 	}
-	if len(keys) != 2 || keys[0] != "NEWITEM1" || keys[1] != "BOUNDARY" {
-		t.Fatalf("submitted %v (skipped %+v), want only the new items", keys, result.Skipped)
+	if len(keys) != 2 || keys[0] != "BOUNDARY" || keys[1] != "NEWITEM1" || !result.NextNew.IsZero() {
+		t.Fatalf("submitted %v (skipped %+v, next %v), want only the new items, oldest first", keys, result.Skipped, result.NextNew)
+	}
+
+	// Over the cap, the run says where the next one starts.
+	submitter.requests = nil
+	result, err = service.QueueMissingPDF(ctx, QueueOptions{Limit: 1, New: window})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(submitter.requests) != 1 || submitter.requests[0].ZotioItemKey != "BOUNDARY" ||
+		!result.NextNew.Equal(time.Date(2026, 7, 15, 12, 0, 30, 0, time.UTC)) {
+		t.Fatalf("submitted %+v, next %v; want the oldest item and the time of the one left", submitter.requests, result.NextNew)
 	}
 }

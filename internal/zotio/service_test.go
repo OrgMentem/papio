@@ -77,7 +77,7 @@ type fakeSubmitter struct {
 	requests []protocol.WorkRequest
 }
 
-func (f *fakeSubmitter) Submit(_ context.Context, request protocol.WorkRequest) (string, error) {
+func (f *fakeSubmitter) SubmitWithAutoImport(_ context.Context, request protocol.WorkRequest, _ *bool) (string, error) {
 	f.requests = append(f.requests, request)
 	return "job_" + request.ZotioItemKey, nil
 }
@@ -86,7 +86,7 @@ type existingJobSubmitter struct {
 	calls int
 }
 
-func (s *existingJobSubmitter) Submit(context.Context, protocol.WorkRequest) (string, error) {
+func (s *existingJobSubmitter) SubmitWithAutoImport(context.Context, protocol.WorkRequest, *bool) (string, error) {
 	s.calls++
 	return "job_existing_live", nil
 }

@@ -122,7 +122,7 @@ type fakeZotioSubmitter struct {
 	requests []protocol.WorkRequest
 }
 
-func (f *fakeZotioSubmitter) Submit(_ context.Context, request protocol.WorkRequest) (string, error) {
+func (f *fakeZotioSubmitter) SubmitWithAutoImport(_ context.Context, request protocol.WorkRequest, _ *bool) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, request)

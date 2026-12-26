@@ -478,3 +478,16 @@ func TestPreflightAcceptsEveryWriteTargetPapioUnderstands(t *testing.T) {
 		})
 	}
 }
+
+// A zotio below 0.36.0 can report a successful sync that omits an unsynced
+// item, so a library-change run must not trust it. It stays usable otherwise.
+func TestCheckChangeSyncNeedsTheFixedSync(t *testing.T) {
+	for version, want := range map[string]error{"0.35.0": ErrChangeSyncUnsupported, "0.36.0": nil} {
+		client := &Client{Executable: "zotio", Exec: func(context.Context, ...string) ([]byte, error) {
+			return []byte("zotio " + version + "\n"), nil
+		}}
+		if err := client.CheckChangeSync(context.Background()); !errors.Is(err, want) {
+			t.Fatalf("zotio %s: error = %v, want %v", version, err, want)
+		}
+	}
+}

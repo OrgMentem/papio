@@ -33,6 +33,10 @@ func (s *Store) Edit(ctx context.Context, input EditInput) (*Watch, error) {
 	if input.Label == nil && input.Collection == nil && input.CadenceHours == nil && input.PerRunCap == nil && input.YearFrom == nil && input.YearTo == nil && input.OAOnly == nil && input.OnChange == nil {
 		return nil, invalidInput("at least one of --label, --collection, --cadence, --limit-per-run, --year-from, --year-to, --oa-only or --on-change is required")
 	}
+	if input.OnChange != nil {
+		s.triggerMu.Lock()
+		defer s.triggerMu.Unlock()
+	}
 	tx, err := s.S.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err

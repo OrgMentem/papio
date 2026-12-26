@@ -34,7 +34,9 @@ type CLI interface {
 
 // Submitter is papio's command-independent acquisition application service.
 type Submitter interface {
-	Submit(context.Context, protocol.WorkRequest) (string, error)
+	// SubmitWithAutoImport submits one request. A nil autoImport keeps the
+	// configured default.
+	SubmitWithAutoImport(context.Context, protocol.WorkRequest, *bool) (string, error)
 }
 
 // Service coordinates Zotio observations with papio acquisition requests.
@@ -76,6 +78,11 @@ type QueueOptions struct {
 	SourcesDeny        []string `json:"sources_deny,omitempty"`
 	// New narrows a run to newly added items. Nil considers the whole queue.
 	New *NewItems `json:"-"`
+	// AutoImport overrides zotio.auto_import for the submitted jobs.
+	AutoImport *bool `json:"-"`
+	// Fence, when set, guards each submission: it returns the release to call
+	// after it, or an error that ends the run.
+	Fence func(context.Context) (release func(), err error) `json:"-"`
 }
 
 // QueuedJob links one Zotero parent item to its idempotent papio request/job.
@@ -98,6 +105,9 @@ type QueueResult struct {
 	Preflight *PreflightResult `json:"preflight"`
 	Queued    []QueuedJob      `json:"queued"`
 	Skipped   []SkippedItem    `json:"skipped"`
+	// NextNew is when the oldest new item that did not fit the limit was
+	// added. It is zero unless a NewItems run left items for another run.
+	NextNew time.Time `json:"-"`
 }
 
 // OwnershipStatus describes one work's present local-library state.
@@ -440,7 +450,12 @@ func (s *Service) QueueMissingPDF(ctx context.Context, options QueueOptions) (*Q
 	if err != nil {
 		return nil, err
 	}
-	items, err := s.CLI.MissingPDF(ctx, strings.TrimSpace(options.Collection), 0)
+	var items []MissingPDFItem
+	if options.New != nil {
+		items, err = s.newMissingPDF(ctx, strings.TrimSpace(options.Collection), *options.New)
+	} else {
+		items, err = s.CLI.MissingPDF(ctx, strings.TrimSpace(options.Collection), 0)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -465,14 +480,10 @@ func (s *Service) QueueMissingPDF(ctx context.Context, options QueueOptions) (*Q
 	}
 	for _, row := range items {
 		if len(result.Queued) >= options.Limit {
-			break
-		}
-		if options.New != nil {
-			if fresh, err := s.isNewItem(ctx, row, *options.New); err != nil {
-				return nil, err
-			} else if !fresh {
-				continue
+			if options.New != nil {
+				result.NextNew, _ = addedAt(row)
 			}
+			break
 		}
 		request, reason := s.requestForQueueItem(ctx, row, options)
 		if reason != "" {
@@ -496,7 +507,7 @@ func (s *Service) QueueMissingPDF(ctx context.Context, options QueueOptions) (*Q
 				continue
 			}
 		}
-		jobID, err := s.Submitter.Submit(ctx, request)
+		jobID, err := s.submitQueued(ctx, request, options)
 		if err != nil {
 			return nil, fmt.Errorf("submitting Zotio item %s: %w", row.Key, err)
 		}
@@ -508,6 +519,17 @@ func (s *Service) QueueMissingPDF(ctx context.Context, options QueueOptions) (*Q
 		})
 	}
 	return result, nil
+}
+
+func (s *Service) submitQueued(ctx context.Context, request protocol.WorkRequest, options QueueOptions) (string, error) {
+	if options.Fence != nil {
+		release, err := options.Fence(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+	}
+	return s.Submitter.SubmitWithAutoImport(ctx, request, options.AutoImport)
 }
 
 // observePersonalItems records provenance only after a personal-library Zotio
