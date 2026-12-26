@@ -250,14 +250,17 @@ commits any pending dismissals.
 | `openurl_base_url` | Default institution's HTTPS OpenURL resolver base. |
 | `shibboleth_entity_id` | Optional default IdP entity ID for skipping a provider's WAYF selector. |
 | `proquest_account_id` | Optional default ProQuest account ID for the `accountid` append. |
-| `openathens_domain` | Optional default OpenAthens organisation domain (`go.openathens.net/redirector/<domain>`); sends the DOI browser route through the institution's redirector, with the OpenURL route as fallback. |
+| `openathens_domain` | Send publisher DOI links through the institution's OpenAthens redirector. Takes precedence over EZproxy. |
+| `ezproxy_prefix` | Send publisher DOI links through the library proxy, for example `https://ezproxy.example.edu/login?url=`. |
+| `libkey_mode`, `libkey_library_id` | Use a keyless LibKey link or ask Third Iron for the library's routes in `api` mode. |
 | `download_adoption_root` | Root containing the per-job adopted downloads; when empty, *papio* uses `<your download folder>/papio`. It must be a `papio` directory inside the browser's own download directory — steering cannot reach anywhere else. |
 | `action_expiry_seconds` | Browser-offer expiry and the first human-action reminder threshold; later reminders back off per action. |
 
 `[browser.resolvers.<name>]` profiles replace the default institution for a
 selected job. They carry their own `openurl_base_url` and optional
-`shibboleth_entity_id`, `proquest_account_id`, `openathens_domain`, `libkey_mode`, `libkey_library_id`,
-and `document_delivery`; they never inherit a default identity.
+`shibboleth_entity_id`, `proquest_account_id`, `openathens_domain`, `ezproxy_prefix`,
+`institution_name`, `libkey_mode`, `libkey_library_id`, `libkey_api_key`,
+`libkey_credential_ref` and `document_delivery`; they never inherit a default identity.
 
 ## Permissions and data boundary
 
@@ -351,17 +354,17 @@ provider's login jump straight to your institution's sign-in page instead of
 stopping at a “Where are you from?” chooser. A ProQuest account ID causes *papio* to append `?accountid=` to
 the resolver link, which can unlock the institution's ProQuest route.
 
-With an `openathens_domain`, *papio* tries the publisher first for every
+With `openathens_domain` or `ezproxy_prefix`, *papio* tries the publisher first for every
 valid DOI in delegated mode, even without a packaged adapter. The exception is
 a DOI prefix where, for the same institution profile, the publisher said there
 was no access and the library route then produced a verified PDF: *papio*
 remembers that and sends later papers with that prefix to the library first,
 with the publisher as their one fallback. In assisted
-mode, the domain adds only the prefixes with measured redirector support:
+mode, both settings use the same shorter list of additional prefixes:
 Elsevier `10.1016`, T&F `10.1080`, SAGE `10.1177`, APA PsycNet `10.1037`,
 Wiley `10.1002`/`10.1111`, OUP `10.1093`, Cambridge `10.1017`, and Nature
 `10.1038`. PsychiatryOnline `10.1176`, ACS `10.1021`, and Science `10.1126`
-already go before the OpenURL route without OpenAthens.
+already go before the library route without either setting.
 
 With an `openathens_domain`, *papio* wraps all these publisher-first routes in
 `https://go.openathens.net/redirector/<domain>?url=https://doi.org/<doi>`.
@@ -370,14 +373,27 @@ never from a page. When the publisher supports your institution's single
 sign-on through OpenAthens, the redirector starts sign-in. Otherwise it opens
 the plain publisher page. The extension treats the redirector as a hop, not a
 sign-in page; `login.openathens.net`,
-`connect.openathens.net` and identity-provider pages remain sign-in pages. When the
-redirector route ends without a PDF, *papio* moves the job to the OpenURL route in
-a new attempt. An explicit `papio actions retry-publisher` uses the redirector too.
+`connect.openathens.net` and identity-provider pages remain sign-in pages.
 
-For multiple libraries, define `[browser.resolvers.<name>]` profiles. Every
-named profile carries its own `openurl_base_url` and optional
-`shibboleth_entity_id`, `proquest_account_id`, `openathens_domain`, `libkey_mode`, `libkey_library_id`,
-and `document_delivery`. A named profile never inherits
-the default profile's login identity, so a job stays with the institution that
-was selected for it. The complete key constraints and profile syntax are in the
-[Configuration reference](../reference/config-reference.md#browserresolvers).
+With an [EZproxy prefix](../guide/user-guide.md#use-your-librarys-ezproxy)
+instead, *papio* opens `https://<proxy-host>/login?url=https://doi.org/<doi>`.
+That page can redirect immediately, ask for credentials or refuse the destination.
+The extension waits for you on a login form and tries the library route after
+a known destination refusal. Neither page proves that you have a live session.
+The extension can match a packaged publisher adapter under the offered proxy's
+suffix. It keeps the actual proxy URL and needs permission to read that host.
+Other pages use generic extraction and, when enabled, the acquisition agent.
+
+`papio actions retry-publisher` uses the same publisher settings. For a library
+attempt, *papio* uses [LibKey](../reference/config-reference.md#libkey-lookups)
+when available, otherwise the profile's OpenURL resolver. A library link alone
+does not tell *papio* whether you need to sign in. In delegated mode it can
+try the link and wait if the page asks for sign-in.
+
+Automatic handoffs and `papio actions open --job <id>` use the running
+daemon's settings. If a restart cleared the LibKey result, opening the action
+can refresh it. `papio actions open --job <id> --dry-run` does no lookup, so
+its preview can differ from the link that opens.
+
+For multiple libraries, [configure a profile for each one](../reference/config-reference.md#browserresolvers).
+A job keeps the institution you selected.

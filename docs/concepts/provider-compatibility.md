@@ -19,7 +19,7 @@ open a link or an address on another site, save a PDF from inside its tab,
 scroll, wait or go back. It does not need the page to name the DOI; the PDF
 identity check after the download decides. It stops at sign-in, challenge,
 payment and consent pages and keeps the tab for you. It needs effective browser
-access to each site it visits. With an OpenAthens domain, *papio* tries the
+access to each site it visits. With an OpenAthens domain or an EZproxy prefix, *papio* tries the
 publisher first for every valid DOI in delegated mode, even when the registry
 has no adapter. When the publisher has no access, the institution's library
 route is tried once, and a prefix the library served goes to the library first

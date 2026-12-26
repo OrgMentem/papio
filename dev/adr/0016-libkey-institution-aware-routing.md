@@ -2,10 +2,10 @@
 
 Status: Proposed (2026-08-07). Drafted from the integration consult
 (dev/scratch/oracle/papio-integrations-r1.md, -r2.md), then reviewed against
-the tree the same day. Keyless `link` mode (Decisions 1, 2's link half, and
-6's fallback rule) is implemented in the Unreleased changelog; `api` mode,
-the Decision 4 presentation carriers, and Decision 7's init/doctor surfaces
-remain unimplemented. Formal acceptance is the maintainer's call.
+the tree the same day. Amended 2026-12-27 for both modes, credential scope,
+setup, diagnostics and the existing browser protocol. Formal acceptance is
+the maintainer's call. The API contract follows Third Iron's documentation;
+fixtures do not establish live library coverage.
 
 ## Context
 
@@ -27,14 +27,9 @@ Two constraints already in force shape every decision below:
   external request beyond the resolver page already open in the browser.
   LibKey resolution — an HTTP call to `libkey.io` or
   `public-api.thirdiron.com` — therefore cannot live in the extension.
-- **Config is strict and deploys in lockstep.** Per AGENTS.md, `[browser]` and
-  `[sources.*]` decode with `DisallowUnknownFields`, and `[sources.*]` map
-  keys are separately whitelisted (`validSourceNames` in
-  `internal/config/config.go`). A `libkey` source and new
-  `[browser.resolvers.*]` fields are both **decoded fields**, not free-form —
-  the config change and the daemon binary that understands it must ship
-  together, and adding the source name is a second edit beyond adding its
-  struct fields.
+- **Config is strict and deploys in lockstep.** Both `[browser]` and the
+  source registry reject unknown keys. Install the matching daemon before
+  writing a config with new profile fields or a `[sources.libkey]` table.
 
 LibKey Nomad (the companion extension) is proprietary — its Firefox package is
 marked "All Rights Reserved" (r1 §1.5) — so this ADR uses only Third Iron's
@@ -50,10 +45,18 @@ ordered:
 ```text
 OA/API candidates
   → typed sibling versions
-  → LibKey (structured API or LibKey.io link)
-  → existing institution OpenURL fallback
+  → LibKey API lookup if enabled (open candidate and independent notices)
+  → publisher DOI handoff when eligible (OpenAthens before EZproxy)
+  → library handoff (LibKey API route or keyless link, otherwise OpenURL)
   → document delivery (ADR-0017)
 ```
+
+This order separates a metadata lookup from navigation. An API result does
+not displace an eligible publisher-first attempt. Route memory can put the
+library first for a profile and DOI prefix. Keep the existing one-fallback
+rule between publisher and library. Automatic and explicit opens use the
+running profile and refresh a missing API result as needed. A dry run must
+not make a request just to predict the destination.
 
 It runs after OA and sibling resolution have been exhausted and before the
 bare OpenURL fallback, per r1 §3.2. The extension receives only the resolved
@@ -105,24 +108,19 @@ libkey_library_id = 1234
 libkey_api_key = ""          # optional individual-library override
 ```
 
-Precedence, most to least specific:
+Mode is explicit. `link` never spends a key, even when the operator stages one
+before switching to `api`. Both modes require a positive library ID and an
+OpenURL base. Off means no library ID or profile key.
 
-1. Profile-specific `libkey_api_key` (an individual-library key scoped to one
-   institution profile).
-2. Global `[sources.libkey].api_key` (a universal integration-partner key).
-3. Keyless `link` mode.
-4. Existing OpenURL fallback (Decision 6 covers when LibKey itself fails).
+In `api` mode a profile's `libkey_credential_ref` or `libkey_api_key` takes
+precedence over `[sources.libkey].credential_ref` or `api_key`. Each scope
+accepts a reference or a literal, never both. A missing referenced key does
+not authorize another scope. Snapshots keep references and remove literals.
+When removal would change which key a profile uses, the portable config
+selects keyless `link` until the operator restores the key and API mode.
 
-**Consequence, stated up front because it is easy to miss:** every one of
-`libkey_mode`, `libkey_library_id`, `libkey_api_key` under
-`[browser.resolvers.*]`, and the whole `[sources.libkey]` table, is a new
-decoded field under strict decoding. Per AGENTS.md, shipping this config
-change and the daemon binary together is not a suggestion — an old binary
-handed a config file with any of these keys present rejects the **entire**
-file, not just the unknown field, and `[sources.libkey]` additionally needs
-its name added to `validSourceNames` or it parses cleanly and silently does
-nothing (the exact `[sources.unpaywal]` failure mode AGENTS.md already
-documents for source names).
+The default institution and each named profile accept the same fields.
+Shared credentials are the only implicit connection between profiles.
 
 ## Decision 3: `bestIntegratorLink` is decomposed, never followed blindly
 
@@ -132,7 +130,8 @@ followed by PDF, article page, document delivery, and resolver routes (r1
 §3.2, r2 §4C). Treating "best" as "downloadable" would silently hand the
 browser handoff an alert page instead of the article, or worse, treat an
 integrity notice as a dead end instead of surfacing it. The resolution
-contract keeps these apart instead of collapsing them into one link:
+contract keeps these apart instead of collapsing them into one link. This
+sketch describes the roles, not a Go interface:
 
 ```go
 type InstitutionResolution struct {
@@ -157,6 +156,8 @@ Per-field handling:
    against an existing Crossref/Retraction Watch notice by canonical work
    identity and notice type, keeping all source evidence rather than
    overwriting one source's finding with another's.
+   Retain notices independently of the Retraction Watch sweep and preserve
+   acknowledgement across repeated lookups and daemon restarts.
 2. **OA full-text route**: emitted as an ordinary OA `CandidateObservation`
    and run through the existing fetch/validation path — the same pipeline
    every other OA resolver candidate takes, not a LibKey-specific shortcut.
@@ -208,42 +209,28 @@ AuthRequired`:
 For `unknown`, delegated mode tries the configured route instead of stopping
 for a speculative login; if the page produces a login wall, the extension
 surfaces it and the state becomes `required` on the next observation. The
-boolean must never again drive presentation copy such as "open access" or
-"sign in first" — only `route_class` plus `auth_requirement` may produce that
-copy (r2 §1B). Building that presentation is out of scope here: it depends on
-a **future** negotiated triage-snapshot schema version — the consult named it
-"triage-snapshot/2", but schema 2 is already shipped and closed
-(`internal/browser/bridge.go`, `internal/protocol/protocol.go`; see
-ADR-0017's correction of the same stale claim), so the carrier is the next
-version reached through the existing `schema_versions` negotiation
-(ADR-0001's immutable, feature-negotiated
-protocol — `papio-browser/1` itself does not bump) and a
-feature-gated `handoff_access_observation_v1` message carrying a narrow
-post-contact auth observation (`direct_pdf` / `accessible_article` /
-`login_wall` / `inconclusive`) that can move `unknown` to a resolved state
-after the browser attempt. Both are **declared dependents of this decision,
-not decided here** — this ADR fixes only that the existing boolean stays a
-narrow execution gate and never a presentation signal, so that later ADR does
-not have to re-litigate it.
+boolean alone must never drive presentation copy such as "open access" or
+"sign in first". Use the route and observed browser state as well. Preserve
+the existing negotiated schemas. The daemon can distinguish an open route
+from an untested library link without a new snapshot version or a separate
+post-contact message. A working library session may need no user action.
 
 ## Decision 5: credential hygiene
 
-Third Iron's article-lookup API places `access_token` in the request query
-string (r1 §3.2, r2 §4C), which makes existing daemon-wide hygiene rules
-load-bearing rather than cosmetic for this integration specifically:
+Use the [Third Iron API](https://thirdiron.atlassian.net/wiki/spaces/BrowZineAPIDocs/pages/65929220)
+with `Authorization: Bearer` on requests to `public-api.thirdiron.com`.
+The provider also documents [DOI and PMID lookup](https://thirdiron.atlassian.net/wiki/spaces/BrowZineAPIDocs/pages/2961408001).
+Do not put a key in a URL, follow API redirects or forward authorization
+to any returned destination.
 
-- The request URL, with its token, exists only in active memory. It is never
-  logged, never placed in an event payload, and never written to SQLite.
-- Logs, error messages, and `events` redact the **entire query string**, not
-  just the token parameter — a request URL is treated the same way ADR-0014's
-  `app.safeType`/`api.safeMessage` discipline already treats upstream error
-  text: assume it is not safe to persist verbatim.
+- Keep tokens, raw response bodies and upstream error text out of logs,
+  events and SQLite. Report result classes rather than request URLs.
 - The LibKey source budget is keyed by a **credential fingerprint**, following
   the existing `source_budgets` identity pattern (`internal/budget`): a
   truncated SHA-256 of the credential, written to the database and read back
   in diagnostics, never the credential itself. A profile-specific key and the
-  global integration-partner key are different identities even when both
-  resolve the same library.
+  global integration-partner key share an allowance only if the credential
+  value is the same.
 - LibKey never calls `nomad-api.*` or reuses a credential extracted from
   Nomad. Nomad's package is proprietary ("All Rights Reserved"); inspecting it
   does not create a licence to reuse its endpoints or credential (r1 §1.5).
@@ -257,13 +244,22 @@ it does not replace it. Specifically:
 | Condition                                       | Behaviour                                                          |
 | ------------------------------------------------ | -------------------------------------------------------------------- |
 | No library ID or mode `off`                       | Skip LibKey entirely                                                 |
-| `api` mode without a usable key                   | Doctor/config error; fall back to `link` mode or OpenURL              |
+| `api` mode without a usable key                   | Reject missing configuration; an unresolved reference at runtime leaves OpenURL available |
 | Unknown DOI/PMID                                  | Continue to OpenURL                                                  |
 | Library does not subscribe, or work unavailable   | Continue to OpenURL / document delivery                              |
-| `401`/`403`                                       | Disable that credential's API attempts until repaired; do not retry-loop |
+| `401`                                            | Stop using that key until restart                                    |
+| `403`                                            | Stop using that key for this library until restart                   |
 | `429`                                             | Respect the provider limit via the existing source-budget mechanism; current job continues through OpenURL |
 | Third Iron outage / 5xx / timeout                 | Continue through OpenURL                                             |
 | Returned URL violates host/HTTPS policy           | Reject the route                                                     |
+
+Cache results in memory by profile, library, credential and identifier:
+24 hours for successes and misses (`404`), ten minutes for transient errors.
+Honor the source budget and `Retry-After` across jobs. Keep institutional
+routes on HTTPS port 443 and scoped to the returned service: matching
+library on LibKey or BrowZine, configured resolver for a resolver link,
+configured delivery hosts for a delivery form. External OA candidates use
+the ordinary fetch policy.
 
 Third Iron documents that its article IDs are unstable and may change over
 time (r1 §3.2). LibKey article IDs are therefore **never persisted**; a job
@@ -284,12 +280,11 @@ library-ID discovery:
   a pasted BrowZine/LibKey.io URL (`https://browzine.com/libraries/1234`,
   `https://libkey.io/libraries/1234`) — Third Iron documents the ID as present
   in that URL shape.
-- Noninteractive flag: one `--libkey-library-id <number-or-BrowZine/LibKey-URL>`
-  (implemented; blank clears both fields). The consult sketched three flags
-  (`--libkey-mode`, `--libkey-library-id`, `--libkey-url`), but the repo's
-  ProQuest precedent is a single flag accepting a bare id or a pasted URL,
-  and link mode is implied by supplying an id; a mode-only flag could only
-  say "off", which blank already says.
+- `--resolver` selects one named profile per run. `--libkey-library-id`
+  accepts a number or BrowZine/LibKey URL; blank disables LibKey.
+  `--libkey-mode` selects `off`, `link` or `api` independently of an ID
+  change. `--libkey-key-scope` distinguishes a shared partner key from an
+  individual profile key, which determines the diagnostic probe below.
   **No `--libkey-api-key` flag** — a flag value leaks into shell history and
   process listings. The key is collected via a no-echo interactive prompt or
   `PAPIO_LIBKEY_API_KEY` during noninteractive init, written into the
@@ -349,8 +344,8 @@ a competing design.
 
 ## Consequences
 
-- `internal/config`'s strict decoding and `validSourceNames` whitelist both
-  need the `libkey` source and the three new `[browser.resolvers.*]` fields
+- `internal/config`'s strict decoding and source registry both
+  need the `libkey` source and the new `[browser.resolvers.*]` fields
   before any daemon can read this config; that binary and the config change
   deploy together (Decision 2).
 - `InstitutionResolution.DeliveryRoute` is the seam this ADR hands to
@@ -361,7 +356,7 @@ a competing design.
   apply to every institutional route, not only LibKey's — an implementer
   should not special-case LibKey's auth handling separately from the OpenURL
   path's.
-- A LibKey-fronted offer's origin is `libkey.io`, so every extension
+- A keyless LibKey offer's origin is `libkey.io`, so every extension
   mechanism keyed to "the offer origin is the institution's resolver" must
   derive the institution differently: the per-job institution origin is the
   offer origin when the daemon's config-derived resolver origins know it,
@@ -373,10 +368,9 @@ a competing design.
   additionally refuses `link` mode without an OpenURL base, because the
   handoff gates key on the base and a base-less LibKey config would sit
   validated but unreachable.
-- The privacy-policy table needs an update describing what the daemon sends
-  to Third Iron (requested DOI/PMID and library ID during resolution; a fixed
-  public probe DOI and library ID during `doctor`; the configured API key
-  where `api` mode is enabled) — nothing crosses the extension boundary.
+- Keep the privacy policy explicit about directory requests, fixed diagnostic
+  probes and per-paper lookups. The extension receives browser routes but
+  never the API credential.
 - No browser protocol revision and no new extension permission or store
   release are required for this ADR's daemon-side routing and LibKey.io link
   construction. A future LibKey-specific page adapter (for provider UI LibKey

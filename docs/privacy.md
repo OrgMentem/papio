@@ -1,6 +1,6 @@
 # Privacy policy
 
-_Last updated: 2026-12-10_
+_Last updated: 2026-12-27_
 
 *papio* runs on your computer. It has no hosted service, user account, telemetry, or
 analytics. This policy covers the *papio* application (daemon and CLI) and the
@@ -44,6 +44,8 @@ column lists anything else sent.
 | `www.ebi.ac.uk` (Europe PMC) | — | Resolving a DOI, PMID, PMCID, or title | **On** |
 | `europepmc.org` | — | Downloading the PDF of an open-access article you requested by PMCID | **On** |
 | `export.arxiv.org` | — | Resolving an arXiv ID or DOI, and `papio search` when configured | **On** |
+| `public-api.thirdiron.com` (LibKey) | Third Iron key in the authorization header; library ID for article requests | Looking up a DOI or PMID in `api` mode, even in conservative mode. Setup can request the Library List. Diagnostics check that list or a fixed public DOI (`10.1038/nature12373`). | Off unless you configure LibKey API access or request discovery with a partner key |
+| `libkey.io` | Library ID | Checking a link with a fixed public identifier, without cookies or following redirects | Only for `link` mode diagnostics |
 | `doi.org` | your `email`, in the User-Agent | Confirming that a DOI exists before an institutional handoff | **On** |
 | Your institution's configured delivery API (`document_delivery.base_url` — ILLiad in v1) | your `api_key`, `patron_ref`, and the request's bibliographic identifiers | Submitting or polling one of your document-delivery requests | Off — requires configuration |
 | `api.openalex.org` | your `email`, your API key, if set | `papio search` and watches (the default discovery backend) | **On** |
@@ -153,6 +155,13 @@ and may still contain your IP address. Captures are retained
 for 14 days and up to 10 per host by default; both limits are configurable in
 `[captures]`. Run `papio adapter captures purge --all` to remove every capture, or
 `papio adapter captures purge --host <host>` to remove captures for one host.
+
+**LibKey.** The extension never receives the Third Iron API key. Setup can
+write a key to the private config file. Use `papio config credentials migrate`
+to move it to your credential store. *papio* can reuse the library directory
+and successful diagnostic checks in the data directory for 24 hours. It keeps
+article lookup results in memory for up to 24 hours. Job history and integrity
+notices can outlast that cache.
 
 **Bug reports.** The data directory may also contain `papio.db` (request history,
 titles, identifiers, and notification-intent payloads), `native-host.log`
@@ -290,8 +299,11 @@ unrelated purposes.
 
 The third-party scholarly services in the table receive the data listed there
 because they are needed to find or download the paper you requested. During browser
-handoff, your browser contacts your institution and the publisher directly. *papio*
-is not an intermediary for those requests.
+handoff, your browser contacts your institution and the publisher. A LibKey
+link sends Third Iron your library ID and the paper's identifier. OpenAthens
+receives your organisation domain and DOI link if you use its redirector.
+With EZproxy, your library proxy receives the DOI link and can see requests
+for publisher pages and files that pass through it.
 
 ## Changes
 

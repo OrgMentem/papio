@@ -66,7 +66,9 @@ Read this reference before work in this area. Paths in code spans and commands a
   itself forward must check `queuedOffers` — the session-evidence sweep's source
   exemption in `reofferInstitutionalSiblings` did not, and stranded the only waiting
   paper after a sign-in until `papio actions open`.
-- **`requires_auth` is always on the wire, and an explicit `false` means no sign-in.**
+- **`requires_auth` is always on the wire. `false` skips the initial sign-in gate.**
+  A LibKey handoff starts with unknown authentication. It does not prove open
+  access. A login wall changes the gate; delivery evidence determines the access basis.
   `JobOfferPayload.RequiresAuth` and `InstitutionalCandidateOfferPayload.RequiresAuth`
   (`internal/protocol/protocol.go`) have no `omitempty`. The value comes from
   `internal/browser/bridge.go:handoffNeedsSignIn`: the handoff's own `RequiresAuth`,

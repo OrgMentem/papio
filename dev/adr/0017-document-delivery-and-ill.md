@@ -160,13 +160,10 @@ class; papio never infers it from the existence of an account, a missing
 checkbox in one render, an API accepting a request, or the institution's
 country or hostname.
 
-`kind` is explicit configuration. **Papio never guesses which ILL system an
-institution runs** from branding, page text, or a landing page. No such
-inference exists anywhere in the resolver profile today, and this decision
-establishes the rule for `document_delivery.kind` rather than inheriting an
-enforced precedent — the consult's config sketch names sibling fields
-(`ezproxy_prefix`, `services_api_kind`) that are likewise proposals, not
-shipped code. A broken or
+`kind` is explicit configuration. **_papio_ never guesses which ILL system an
+institution runs** from branding, page text, a landing page or a configured
+`ezproxy_prefix`. Only `document_delivery.kind = "libkey"` selects a
+LibKey form. A LibKey lookup never submits a request. A broken or
 misconfigured document-delivery integration falls back to the profile's
 OpenURL route rather than disabling institutional access; it never falls back
 to a *different* institution's profile.

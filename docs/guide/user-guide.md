@@ -848,8 +848,8 @@ also stops it.
 ### Use your library's OpenAthens link
 
 Some libraries show a resolver page that stays empty in a background tab. If your
-library uses OpenAthens, you can skip that page for papers from publishers *papio*
-has an adapter for. *papio* then opens the paper's DOI through your library's
+library uses OpenAthens, you can skip that page for any valid DOI in delegated
+mode. *papio* then opens the paper's DOI through your library's
 OpenAthens redirector. The redirector signs in to the publisher with your
 institution and opens the article.
 
@@ -870,11 +870,59 @@ institution and opens the article.
 3. Update *papio* to a version that knows the key before you save the config. An
    older *papio* rejects the whole config file when it sees an unknown key.
 
-*papio* offers the redirector link first. If that route ends without a PDF, for
-example because your library has no access or the page changed, *papio* moves the
-paper to your library's OpenURL route. It offers the redirector once for each paper.
+*papio* normally tries the redirector first. If the publisher refuses access,
+*papio* tries the library route. A verified copy from the library can change
+the [order for later papers](../concepts/browser-handoff.md#institution-specific-routing).
 The redirector does not sign you in by itself. If OpenAthens asks you to sign in,
 sign in normally in the tab.
+
+### Use your library's EZproxy
+
+Check a publisher link on your library's site. If it starts with a login
+address like the one below, copy everything through `url=` or `qurl=`.
+Keep an `auth=` tag if your library includes one.
+
+1. Update *papio* and the extension before you add the new setting.
+2. Set your library's OpenURL resolver and proxy prefix together. Replace both
+   example addresses. `--ezproxy-prefix` also accepts a complete library link.
+
+   ```sh
+   papio init --non-interactive \
+     --openurl-base 'https://library.example.edu/discovery/openurl' \
+     --ezproxy-prefix 'https://ezproxy.example.edu/login?url='
+   ```
+
+   To edit the config instead, use `[browser]` for the default library or
+   `[browser.resolvers.campus]` for a library you select with `--resolver campus`:
+
+   ```toml
+   [browser.resolvers.campus]
+   openurl_base_url = "https://library.example.edu/discovery/openurl"
+   ezproxy_prefix = "https://ezproxy.example.edu/login?auth=staff&qurl="
+   ```
+
+3. Remove `openathens_domain` from that profile if you want EZproxy instead.
+   OpenAthens takes precedence when both settings exist.
+4. Run `papio daemon stop` so the next job uses the new settings.
+5. Allow the extension to read the proxy and its publisher hosts when it asks.
+   For example, a publisher page can appear on `www-example-com.ezproxy.example.edu`.
+
+Sign in normally if the proxy asks. Some libraries accept publisher links but
+do not proxy `doi.org`. If the proxy repeatedly says the destination is not
+configured, ask your library about `doi.org` or clear `ezproxy_prefix`.
+The OpenURL resolver still works without the proxy.
+
+### Find a library copy with LibKey
+
+If your library uses LibKey, find the number after `/libraries/` in one of
+its BrowZine or LibKey.io links. For a library you already set up, run
+`papio init --libkey-library-id 1234 --libkey-mode link` with that number.
+This opens the library link in your browser without a key.
+
+If your library gives you a Third Iron API key, use
+[LibKey lookups](../reference/config-reference.md#libkey-lookups) instead.
+The daemon can then find an open PDF without a tab or send your browser
+straight to a library copy. Neither mode grants a subscription.
 
 ### Watch the institution session
 

@@ -212,11 +212,11 @@ data.
 
 ## LibKey as an institution-aware routing layer
 
-**Context:** Institutional handoff today ends at a bare OpenURL link. LibKey, a third-party service some institutions subscribe to, can resolve a DOI or PMID to a direct PDF, an article-landing page, a document-delivery route, or an integrity alert such as a retraction notice, scoped to a specific library's subscriptions.
+**Context:** A library's OpenURL resolver can lead to a search page. LibKey can identify a PDF, article page or delivery form for a DOI or PMID.
 
-**Decision:** ADR-0016 keeps LibKey resolution entirely in the daemon's existing institutional-routing stage, after open-access and sibling-version resolution and before the bare OpenURL fallback; the extension never calls LibKey directly or holds a LibKey key. It proposes two resolver modes, a keyless link mode and a keyed structured-API mode, configured per institution profile, with any LibKey error or empty result falling through to the existing OpenURL path. LibKey's own "best" recommendation is deliberately decomposed rather than followed blindly, since it ranks integrity alerts ahead of full text. Only the keyless link mode is decided and built; the keyed API mode and its presentation surfaces remain proposed.
+**Decision:** ADR-0016 gives each library a choice of a keyless link or a [Third Iron API lookup](../reference/config-reference.md#libkey-lookups). The daemon handles the key. It checks open copies like any other PDF and keeps integrity notices separate from download links. For browser access, a publisher-first route can use OpenAthens or EZproxy. The library route uses LibKey when available and keeps OpenURL as a fallback.
 
-**Why:** Keeping the integration daemon-side matches the rule that the extension originates no external request beyond the resolver page already open in the browser, and treating LibKey's result as several distinct signals, alert, open-access route, institutional route, delivery route, rather than one link avoids silently handing the browser an alert page instead of the article.
+**Why:** Third Iron can rank a retraction notice above the article. Treating the two separately lets the researcher read both. A library link alone does not prove that the browser needs a sign-in.
 
 ## Document delivery and interlibrary loan as a durable route
 

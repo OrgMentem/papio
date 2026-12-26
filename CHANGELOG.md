@@ -10,6 +10,9 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Use your library’s EZproxy for DOI links.** Give `papio init --ezproxy-prefix` a library link or the prefix ending in `url=` or `qurl=`. Keep your OpenURL resolver as a fallback. Update the extension too, so it recognizes proxy sign-in pages and publisher pages under proxy host names. If you set both routes, OpenAthens takes precedence.
+- **LibKey can find an open copy or a direct library link.** Choose `papio init --libkey-mode api` with a Third Iron key, or keep `link` mode without a key. Use `--resolver` to set up one named library. `papio doctor` checks the route, and `papio inbox` shows integrity notices without stopping the download. Update *papio* before saving these settings. Older versions reject the new configuration keys.
+
 - `papio jobs forget` and optional history retention remove acquisition history and temporary files. They keep published PDFs and library attachments.
 
 ### Changed

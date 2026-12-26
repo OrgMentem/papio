@@ -50,9 +50,16 @@ Read this reference before work in this area. Paths in code spans and commands a
   intended to kill runaway jobs would have killed a job that succeeded on pass 1,376.
   When the healthy and pathological distributions overlap by a decimal order of
   magnitude, the count is the wrong instrument, not the wrong number.
-- **Route order with an OpenAthens domain is chosen per institution profile and DOI
+- **LibKey lookup and browser order are separate** (ADR-0016). Only `api`
+  mode looks up the paper before handoff. An open candidate still needs PDF
+  validation. A library URL is not proof of a session or entitlement. Keep
+  the key in the Third Iron authorization header, never the route. Test a
+  cold cache after restart for both automatic and explicit opens. A dry run
+  must not warm it. Test two profiles sharing a key: `401` affects both,
+  `403` only the denied library.
+- **Route order with OpenAthens or EZproxy is chosen per institution profile and DOI
   registrant prefix, and the choice is remembered in the store.** In delegated mode
-  with a valid `openathens_domain`, `internal/app/app.go:SelectInstitutionalHandoffDetail`
+  with a valid `openathens_domain` or `ezproxy_prefix`, the daemon
   offers the publisher first for every DOI, unless route memory for the key
   (`internal/job/route_memory.go:RouteMemoryKey`: profile, `"default"` for the default
   institution, and `internal/routes/routes.go:DOIRegistrantPrefix`) says the library
@@ -60,6 +67,12 @@ Read this reference before work in this area. Paths in code spans and commands a
   the discovery page renders nothing; memory exists because some prefixes are held on
   a platform only the library resolver names (three of seventeen failed works in
   `dev/live-cohort.md`, "Comparison arm: an agent in a second browser").
+  - **OpenAthens wins over EZproxy.** With only a proxy, append the plain
+    DOI URL to `url=` and percent-encode it for `qurl=`. Preserve the optional
+    `auth` tag. Test both a login form and a destination refusal at `/login`:
+    neither proves that the session is live. Match rewritten publisher names
+    only under the offered proxy suffix. Keep the proxy host for navigation
+    and permission checks. Permission on the original publisher is insufficient.
   - **One fallback each way, never a loop.** A publisher refusal (`no_entitlement`,
     also `document_delivery_available`) gives one library attempt, with no publisher
     direct GET. On a library-first job, a refusal, `wrong_work` or terminal

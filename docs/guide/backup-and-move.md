@@ -54,6 +54,10 @@ Restore then lists what needs you:
 
 - **Credentials** that this computer cannot find. Set each one again with
   `papio config credentials set`.
+- **LibKey profiles that switched to `link`.** The snapshot keeps key references
+  but removes literal keys. If a profile used a literal key, restore the key
+  before switching [LibKey lookups](../reference/config-reference.md#libkey-lookups)
+  back to `api`. A shared key does not replace a removed profile key.
 - **Commands** that the snapshot left out. Add them to the config again.
 - **Folders and programs** in the config that do not exist here.
 - **Papers whose file did not travel** because it waited for validation or your

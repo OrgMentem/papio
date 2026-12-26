@@ -262,7 +262,16 @@ report not OK. The checks below explain the common ones; run `papio doctor --jso
 | `source_openalex` | An enabled OpenAlex source has email and API key. | Set `email`; use `papio config credentials set sources.openalex` for account capacity. |
 | `source_core` | An enabled CORE source has an API credential. | Run `papio config credentials set sources.core`, or disable the source. |
 | `source_crossref-tdm` | An enabled Crossref TDM source has an API credential. | Run `papio config credentials set sources.crossref_tdm`, or disable the source. |
+| `libkey`, `libkey:<profile>` | With a shared key, checks the library against Third Iron's active Library List. With a profile key, checks a fixed DOI. `link` mode warns because a reachable link cannot prove which library it serves. | Check the library ID and [key scope](../reference/config-reference.md#libkey-lookups). A temporary outage can produce a warning. A rejected key or missing library fails the check. |
 | `credits_<source>` | Today's metered spend is named, with the ceiling and the credentials that ceiling is shared by: `openalex has committed 12 of 5000 credits today, from 10000 reported by the provider (shared by anonymous, key-05e71a0b2f38b802)`. The fuse keeps one row per source per day, so the credential list is what the allowance is shared by, not a per-credential breakdown of the spend. Reported for every source whose `daily_credit_fraction` is non-zero, healthy or not. | A warning means today's allowance is spent and that source is parked until `00:00 UTC` — *papio* is waiting, not broken. Lower the reserve by raising `daily_credit_fraction`, or add capacity on the provider. A warning naming a changed cost schedule means the provider's prices no longer match what *papio* committed against, and egress stays closed until the new schedule is acknowledged. Before the day's first response arrives the ceiling reads as a conservative cap rather than a fraction of the provider's figure. |
+
+**If a LibKey job goes straight to OpenURL**, check the selected profile with
+`papio doctor --json`. The check does not download a paper or prove that
+your subscription covers it. *papio* can reuse a successful check for 24 hours.
+A `401` stops lookups with that key. A `403` stops them for that library and
+key only. Correct the key or library ID, then run `papio daemon stop` before
+trying again. A `429` means the service has limited requests. *papio* waits
+before asking again and keeps OpenURL available.
 
 See [`config-reference.md`](../reference/config-reference.md) for exact keys and allowed
 values.

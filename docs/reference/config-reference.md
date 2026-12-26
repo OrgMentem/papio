@@ -12,9 +12,9 @@ with `~/` are expanded when *papio* loads them.
 ## Integration credentials
 
 `papio config credentials` manages TypeSafe, OpenAlex, Semantic Scholar, PubMed, CORE,
-Crossref TDM, OpenAIRE, ILLiad and notification-webhook credentials through one
+Crossref TDM, OpenAIRE, LibKey, ILLiad and notification-webhook credentials through one
 service. The default store is macOS Keychain, Windows Credential Manager or
-Linux Secret Service. Linux needs an unlocked Secret Service; Papio never falls
+Linux Secret Service. Linux needs an unlocked Secret Service; *papio* never falls
 back to a plaintext file when a store is unavailable.
 
 ```sh
@@ -28,10 +28,12 @@ manager can pipe input with `--key-stdin`. Never put a real secret in a command
 argument. Use the global `--config <path>` to select a profile.
 
 The targets are `sources.openalex`, `sources.semanticscholar`, `sources.core`,
-`sources.crossref_tdm`, `sources.openaire`, `sources.pubmed`, `agent.typesafe`, `notify.webhook`,
+`sources.crossref_tdm`, `sources.openaire`, `sources.pubmed`, `sources.libkey`,
+`browser.libkey`, `browser.resolvers.<name>.libkey`, `agent.typesafe`, `notify.webhook`,
 `browser.document_delivery`, and
 `browser.resolvers.<name>.document_delivery`. Delivery targets exist when that
 institution has an ILLiad route configured.
+The `browser` targets for LibKey require a library ID on that profile.
 
 OpenAIRE and webhooks take a typed JSON record through stdin. These examples
 show the input shape; replace the placeholders through your secret manager,
@@ -366,10 +368,13 @@ the configuration change.
 | `openurl_base_url` | string URL | empty | Legacy/default institutional OpenURL resolver base. It must use `https://` and must not contain a `#` fragment or userinfo (named profiles follow the same rule); an empty value prevents default-profile institutional routing. Existing query parameters are preserved when *papio* adds citation metadata. Prefer the institution's direct-link-enabled endpoint so a single electronic service bypasses the resolver menu. |
 | `shibboleth_entity_id` | string URL | empty | Default institution's Shibboleth IdP entityID (`https://`). When set, a provider login wall is auto-routed to this IdP (skipping the WAYF selector). Empty disables federated login-routing for the default profile. |
 | `proquest_account_id` | string digits | empty | Default institution's ProQuest account id (digits, max 64). When set, *papio* appends `?accountid=<id>` to unlock the institution's ProQuest link-resolver without a manual sign-in. Empty disables the append. During `papio init` you may paste a ProQuest URL containing `accountid=` instead of the bare id. |
-| `openathens_domain` | string domain | empty | Default institution's OpenAthens organisation domain: the `<domain>` in `go.openathens.net/redirector/<domain>`, such as `example.edu`. It must be a bare lowercase DNS name of at least two labels (letters, digits, hyphens and dots; no scheme, slash, port or query) and is rejected at load otherwise. When set, *papio* sends the DOI browser route through `https://go.openathens.net/redirector/<domain>?url=https://doi.org/<doi>`. That redirector signs in to the publisher with your institution's identity provider and then opens the article, so a paper whose publisher has a packaged adapter reaches its page without the library's discovery layer. *papio* offers it first and falls back to the `openurl_base_url` route when it parks without a PDF. Empty disables it. Built only from this value and the job's validated DOI — never from a page. Because config is strict-mode, deploy the binary that knows this key before you add it. See [Use your library's OpenAthens link](../guide/user-guide.md#use-your-librarys-openathens-link). |
+| `openathens_domain` | string domain | empty | The organisation domain in `go.openathens.net/redirector/<domain>`, such as `example.edu`. Use a bare lowercase DNS name of at least two labels (letters, digits, hyphens and dots; no scheme, slash, port or query). Routes publisher DOI links through [OpenAthens](../guide/user-guide.md#use-your-librarys-openathens-link) instead of EZproxy. |
+| `ezproxy_prefix` | string URL | empty | [EZproxy login prefix](../guide/user-guide.md#use-your-librarys-ezproxy), such as `https://ezproxy.example.edu/login?url=` or `https://ezproxy.example.edu/login?auth=staff&qurl=`. Requires `openurl_base_url`. Use HTTPS, an optional port, `/login`, an optional `auth` tag (letters, digits, `.`, `_`, `~`, `-`), then an empty `url=` or `qurl=` (case-insensitive). Only `qurl=` takes a percent-encoded destination. |
 | `institution_name` | string | empty | The default institution's name as a publisher's organisation search matches it, such as `Example University`. The acquisition agent may type it into that search. At most 200 characters and no control characters. When empty, the agent uses `openathens_domain`; when both are empty, it does not type an institution. A named profile sets its own under `[browser.resolvers.<name>]`. Because config is strict-mode, deploy the binary that knows this key before you add it. |
-| `libkey_mode` | string | empty | LibKey routing for the default institution: empty or `off` disables it; `link` routes DOI/PMID handoffs through the keyless `libkey.io/libraries/<id>/<doi-or-pmid>` institution link ahead of the bare OpenURL resolver, falling back to OpenURL for works without a DOI or PMID and whenever LibKey is unavailable. `api` is reserved and rejected (not implemented). `link` requires both a positive `libkey_library_id` and a non-empty `openurl_base_url` on the default institution. |
-| `libkey_library_id` | integer | `0` | The institution's numeric Third Iron library id — the number in its BrowZine/LibKey.io URL (`…/libraries/<id>/…`). Required (positive) when `libkey_mode = "link"`; setting it without `link` mode is rejected rather than left silently dead. |
+| `libkey_mode` | string | empty | Empty or `off` disables LibKey. `link` opens a keyless `libkey.io/libraries/<id>/<doi-or-pmid>` link. `api` enables [LibKey lookups](#libkey-lookups) with a Third Iron key. Both modes require `openurl_base_url` and a positive `libkey_library_id`. |
+| `libkey_library_id` | integer | `0` | The number in your BrowZine or LibKey.io URL (`…/libraries/<id>/…`). Remove the ID and profile credentials when you turn LibKey off. |
+| `libkey_api_key` | string | empty | A literal key for this institution. Prefer `papio config credentials set browser.libkey` to store the key outside the file. |
+| `libkey_credential_ref` | string | empty | A credential store or `env:` reference instead of `libkey_api_key`. If the reference fails, *papio* skips the lookup rather than using a different key. |
 | `default_resolver` | string | empty | Named `[browser.resolvers.<name>]` profile used when a request omits `resolver` (e.g. `papio acquire` without `--resolver`). Empty preserves the historical default institution. Must name a configured profile — the implicit `default` profile (when `openurl_base_url` is set) or a `[browser.resolvers.<name>]` key; an unconfigured name is rejected at load. |
 | `download_adoption_root` | path string | empty | Root for browser-download adoption; adoption is confined to a job subdirectory beneath it. When empty the effective value is `<your download folder>/papio` — on macOS `~/Downloads/papio`, on Linux/BSD the XDG `XDG_DOWNLOAD_DIR` folder (falling back to `~/Downloads`), on Windows the `Downloads` known folder. It must be a `papio` directory inside the folder your browser downloads into: Chrome can only steer a download to a path relative to its own download directory, so any other root adopts nothing at all, silently. `papio init` creates the effective root, and `papio doctor`'s `adoption_root` check fails and names the resolved path when it is unreachable. The root must be on a filesystem that can publish a file without replacing an existing one (a hard link or an exclusive rename). An exFAT volume on macOS supports neither, so a **Send PDF to papio** capture is never copied into a job folder there: *papio* keeps the capture in its own storage and retries, and never writes a partial file in place. On macOS, keep the root on an APFS volume. |
 | `action_expiry_seconds` | integer seconds | `1800` | Browser-handoff expiry and the initial age before an open human action is reminded. Later reminders double their per-action interval through 24 hours. It must be in 0..2592000 seconds (30 days). |
@@ -387,13 +392,73 @@ with passwords, MFA, CAPTCHA tokens, or publisher credentials.
 non-interactively with `--extension-id` / `--firefox-extension-id`, so the
 native messaging host installs on the first run.
 
+### LibKey lookups
+
+Use `link` if you know your library ID but have no API key. With a Third Iron
+key, `api` can find a PDF before you visit the library site. Update *papio*
+before you save these settings. Older versions reject the new keys, including
+`[sources.libkey]`.
+
+For example, to use an individual library key for a named profile, start with:
+
+```toml
+[browser.resolvers.campus]
+openurl_base_url = "https://library.example.edu/discovery/openurl"
+libkey_mode = "link"
+libkey_library_id = 1234
+```
+
+1. Replace the example URL and ID with your library's values.
+2. Run `papio config credentials set browser.resolvers.campus.libkey`.
+3. Enter the key at the hidden prompt.
+4. Change `libkey_mode` to `"api"` in that profile.
+5. Run `papio daemon stop` to release the old settings.
+6. Run `papio doctor` to check the route. Select it with `papio acquire --resolver campus --doi <doi>`.
+
+For the default institution, use `[browser]` and `browser.libkey` instead.
+For a shared integration-partner key, use `papio config credentials set sources.libkey`.
+A profile's own key takes precedence. You can store a key in `link` mode
+before switching to `api`. The config must name a key or reference for `api`.
+
+Alternatively, run `papio init --resolver campus --libkey-mode api --libkey-key-scope profile`
+for guided setup. `--libkey-key-scope shared` is the default. With a shared
+partner key and no ID, setup can search Third Iron's Library List for the
+institution name or resolver domain. Select a match if several appear, or
+supply the ID or a BrowZine or LibKey.io link with `--libkey-library-id`.
+
+For unattended setup, supply `PAPIO_LIBKEY_API_KEY` through your secret manager.
+Never put the key in a command argument. Setup writes a key from the environment
+or hidden prompt to the private config file. Run `papio config credentials migrate`
+to move it to the credential store.
+
+After the open sources and other versions yield no paper, *papio* asks Third
+Iron about the DOI or PMID. It handles each part of the reply separately:
+
+- An open copy goes through the usual download and identity checks, even in
+  conservative mode. Conservative mode does not open a library tab automatically.
+- For a [library handoff](../concepts/browser-handoff.md#institution-specific-routing),
+  *papio* prefers a library PDF, then an article page, then a resolver link.
+  A publisher-first attempt still takes precedence over those browser links.
+- With `document_delivery.kind = "libkey"`, *papio* can use a delivery form.
+  You submit the form yourself.
+- `papio inbox` shows retractions, expressions of concern and problematic
+  journal notices independently of the Retraction Watch source. A notice
+  does not stop acquisition.
+
+Without a DOI or PMID, or if the lookup fails or returns no usable route,
+*papio* keeps the profile's OpenURL fallback. For institutional links, *papio*
+accepts HTTPS on port 443 for the same library on LibKey or BrowZine.
+Resolver and delivery links can also use the corresponding configured hosts.
+Open copies follow the normal download rules.
+
 ### `[browser.resolvers]`
 
 Named resolver profiles are per-institution tables keyed by a lowercase
 alphanumeric name; `default` is reserved for the implicit top-level
 institution and is rejected at load if used as a profile key. A name that matches a packaged provider route hint (a provider family such as `sage-doi-pdf`, or an exact route revision) is also rejected at load. Each carries
 its own OpenURL base and, optionally, the same `shibboleth_entity_id`,
-`proquest_account_id`, `openathens_domain`, `libkey_mode`, and `libkey_library_id` fields as the
+`proquest_account_id`, `openathens_domain`, `ezproxy_prefix`, `institution_name`,
+`libkey_mode`, `libkey_library_id`, `libkey_api_key` and `libkey_credential_ref` fields as the
 default `[browser]` institution — so a multi-institution user routes each
 job's login to the right library instead of inheriting the default's
 identity:
@@ -403,9 +468,9 @@ identity:
 openurl_base_url = "https://library.example.edu/discovery/openurl?institution=EXAMPLE"
 shibboleth_entity_id = "https://idp.example.edu/idp/shibboleth"  # optional
 proquest_account_id = "12345"                                     # optional
-openathens_domain = "example.edu"                                 # optional
+ezproxy_prefix = "https://ezproxy.example.edu/login?url="          # optional alternative to openathens_domain
 libkey_mode = "link"                                              # optional
-libkey_library_id = 1234                                          # required for link mode
+libkey_library_id = 1234                                          # required for link and api modes
 ```
 
 A profile may also be written as a bare string — `campus =
@@ -439,8 +504,8 @@ acquisition candidate falls back to the profile's plain OpenURL route, the
 same behavior as before this table existed. The identical table nests under
 `[browser.resolvers.<name>.document_delivery]` for a named institution
 profile, alongside that profile's own `openurl_base_url`,
-`shibboleth_entity_id`, `proquest_account_id`, `openathens_domain`, `libkey_mode`, and
-`libkey_library_id`.
+`shibboleth_entity_id`, `proquest_account_id`, `openathens_domain`, `ezproxy_prefix`
+and `libkey_*` fields.
 
 | Key | Type | Default | Effect and constraints |
 | --- | --- | --- | --- |
@@ -786,7 +851,7 @@ separately from *papio*'s general strict-unknown-field rejection: the map
 itself decodes freely, and `validate()` rejects an unrecognized key at load
 with the list below. The valid names are `arxiv`, `europepmc`, `unpaywall`,
 `openalex`, `core`, `crossref_tdm`, `crossref_metadata`, `retraction_watch`,
-`semanticscholar`, `openaire`, `open_books`, and `pubmed`. One further name, `openalex_content`, is
+`semanticscholar`, `openaire`, `open_books`, `libkey`, and `pubmed`. One further name, `openalex_content`, is
 a removed key: an earlier *papio* release wrote it into `Default()` and no
 adapter for it ever shipped, so a config carrying it loads normally and
 drops the key silently rather than breaking on upgrade — it is not a valid
@@ -803,7 +868,7 @@ raises the effective pacing; a short-lived personal token does not. Each named s
 | Key | Type | Default | Effect and constraints |
 | --- | --- | --- | --- |
 | `enabled` | boolean | source-specific; see below | Enables the resolver policy. |
-| `credential_ref` | string | empty | OS-store or environment reference for OpenAlex, Semantic Scholar, PubMed, CORE, Crossref TDM or OpenAIRE. Cannot coexist with literal credential fields. Resolved before source pacing and quota identity are chosen. |
+| `credential_ref` | string | empty | OS-store or environment reference for OpenAlex, Semantic Scholar, PubMed, CORE, Crossref TDM, OpenAIRE or LibKey. Cannot coexist with literal credential fields. Resolved before source pacing and quota identity are chosen. |
 | `api_key` | string | empty | Legacy credential or token; use `papio config credentials migrate` to move it into the shared store. CORE and Crossref TDM require a key; OpenAlex supports a smaller keyless allowance and also needs `email`. For `openaire` this holds a *personal access token*, which OpenAIRE expires one hour after issuing it — usable for a manual check, not for unattended operation; use `client_id`/`client_secret` instead. |
 | `client_id` | string | empty | Legacy OpenAIRE registered-service client id. Migrate it together with `client_secret` into one atomic record. Unlike a personal access token these credentials do not expire, so this is the only OpenAIRE credential that survives unattended operation. Must be set together with `client_secret`; half a pair is ignored. |
 | `client_secret` | string | empty | Legacy secret paired with `client_id`. *papio* exchanges the pair for a short-lived access token at OpenAIRE's AAI endpoint and re-exchanges it before expiry; the secret is never logged or echoed in an error. |
@@ -829,7 +894,11 @@ raises the effective pacing; a short-lived personal token does not. Each named s
 | `retraction_watch` | `true` | 1 | 1 |
 | `semanticscholar` | `true` | 1 | 1 |
 | `open_books` | `true` | 0.5 | 1 |
+| `libkey` | `true` | 2 | 2 |
 | `pubmed` | `false` | 2 | 1 |
+
+The `libkey` source controls API lookups. No acquisition uses that API
+until you select `libkey_mode = "api"` for an institution.
 
 `pubmed` is paced from [NCBI's documented limits](https://www.ncbi.nlm.nih.gov/books/NBK25497/):
 **3 requests per second** without an API key and **10** with one. Inside one second a
