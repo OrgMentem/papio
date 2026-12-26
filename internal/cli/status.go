@@ -92,7 +92,13 @@ func newStatusCommand(opt *options) *cobra.Command {
 				case <-cmd.Context().Done():
 					return nil
 				case <-ticker.C:
-					if err := refresh(); err != nil {
+					err := refresh()
+					// An interrupt during a refresh ends the follower as one
+					// between two refreshes does.
+					if cmd.Context().Err() != nil {
+						return nil
+					}
+					if err != nil {
 						return err
 					}
 				}

@@ -312,6 +312,7 @@ execution records kept during the initial build.
   task in the inbox no longer shows a `Diagnosis` line.
 
 ### Fixed
+- **Ctrl-C during a refresh ends `papio status --follow` cleanly.** It could end with `context canceled` and an error exit status.
 - **A reused `request_id` no longer rewrites an earlier job.** `papio acquire --request-id <id>` with the id of a finished job and another DOI replaced that job's identifiers, so it claimed to be about the new paper. *papio* now refuses a different work under a used id with a `conflict` error and leaves the earlier job as it is; use a new id. The same work under the same id behaves as before, also with more metadata. A Zotero item whose DOI you correct still queues.
 - **A pasted identifier link keeps only the identifier.** A doi.org link with a tracking query no longer submits the query as part of the DOI, and an arXiv link with a query is no longer refused. `papio acquire <link>` also reads a PubMed record link.
 - **One paper's unusual URL no longer ends the browser session.** An open-access link with an underscore in its host name, or too long to send, made every browser sync fail. Such a paper now takes your library's route when it has one, and otherwise stays in the inbox; `papio actions open` does not count it as opened. Links with spaces, `|` or non-Latin characters are percent-encoded and still open.
