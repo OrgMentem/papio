@@ -16,6 +16,7 @@ import (
 // command. Each exception must explain why it cannot carry a domain fact or
 // transition that belongs on the CLI surface.
 var rpcOnlyInfrastructure = map[string]string{
+	"browser.host_hello": "The native-messaging host declares which frame types its own binary decodes; only that process knows the answer, and it changes no domain fact.",
 	"browser.sync":       "The native-messaging host uses this extension handshake to publish browser session state; browser sessions and browser use expose the resulting user-visible state.",
 	"jobs.add_component": "ADR-0009 ratified this path-in-adoption-root form for an external consumer, so its params are frozen. `papio jobs add-component` files the same component through jobs.add_component_staged, which reads a copy the CLI staged under the data directory instead of a path the caller names.",
 }

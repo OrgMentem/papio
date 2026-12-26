@@ -374,6 +374,10 @@ type Bridge struct {
 	// Version and Features are daemon capabilities announced in hello_ack.
 	Version  string
 	Features []string
+	// hostRelayed is protocol.HostRelayedFeatures; hostDeclared is what each
+	// session's native host said it relays. See HostHello.
+	hostRelayed  []string
+	hostDeclared map[string][]string
 
 	mu             sync.Mutex
 	agentBackend   acquisitionagent.Backend
@@ -757,6 +761,8 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		grabs:                  grabs,
 		Version:                version,
 		Features:               required,
+		hostRelayed:            protocol.HostRelayedFeatures,
+		hostDeclared:           map[string][]string{},
 		arbitration:            newSessionArbitration(nextEpoch),
 		offered:                map[string]bool{},
 		cancelSent:             map[string]bool{},
@@ -1269,7 +1275,7 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 			}
 			out = append(out, outdated...)
 		} else {
-			ack, err := b.helloAck(sessionRoleHolder, promoted.ExtensionVersion, promoted.Features)
+			ack, err := b.helloAck(sessionRoleHolder, promoted.ExtensionVersion, promoted.Features, b.hostDeclared[promoted.ID]...)
 			if err != nil {
 				return nil, err
 			}
@@ -1559,6 +1565,7 @@ func (b *Bridge) settleCancelledCapture(sessionID string, pending *pendingPageCa
 
 // release forgets a departing session. The caller holds b.mu.
 func (b *Bridge) release(sessionID string) {
+	delete(b.hostDeclared, sessionID)
 	b.retireAgentDecisions(sessionID)
 	departed, holderReleased := b.arbitration.release(sessionID)
 	if holderReleased {
@@ -1589,6 +1596,16 @@ func (b *Bridge) finishReloadRelease(departed *browserSession) {
 	}
 }
 
+// HostHello records which of protocol.HostRelayedFeatures the native host of
+// sessionID decodes. A host declares once, before it relays the hello. A host
+// that never does is older than the list, so its session gets none of them; a
+// daemon restart makes the extension reconnect, which starts a new host.
+func (b *Bridge) HostHello(sessionID string, features []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.hostDeclared[sessionID] = features
+}
+
 // helloAck builds the capability acknowledgement frame for the role this
 // session was granted: sessionRoleHolder, or sessionRolePending for a hello
 // that lost arbitration. A pending session is acked too — it still drives
@@ -1596,8 +1613,9 @@ func (b *Bridge) finishReloadRelease(departed *browserSession) {
 // and it can only know they exist from the feature list carried here.
 // Below SessionRolesMinExtensionVersion the frame carries neither role nor
 // browser_holder_generation, and handleHello never acks a pending session.
+// hostFeatures is what the session's native host declared (HostHello).
 // The caller holds b.mu.
-func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string) (json.RawMessage, error) {
+func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostFeatures ...string) (json.RawMessage, error) {
 	features := slices.Clone(b.Features)
 	// A peer requesting native-viewer outcomes also supports snapshot v3+.
 	// Replace its redundant v2 hint. Older peers receive the unchanged
@@ -1646,6 +1664,11 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string) (json
 	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && b.agentBackend != nil && !b.agentClosed && slices.Contains(peerFeatures, protocol.AgentActionsV2Feature) {
 		features = append(features, protocol.AgentActionsV2Feature)
 	}
+	// Last, so no conditional entry can bring back a feature whose frames this
+	// session's host would reject, and the legacy prefix stays as truncated.
+	features = slices.DeleteFunc(features, func(feature string) bool {
+		return slices.Contains(b.hostRelayed, feature) && !slices.Contains(hostFeatures, feature)
+	})
 	payload := protocol.HelloAckPayload{
 		DaemonVersion:   b.Version,
 		Features:        features,
@@ -4900,7 +4923,7 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 		}
 		// Ack first, then refuse holdership. A pending browser still serves
 		// user-initiated, holder-independent requests.
-		ack, err := b.helloAck(sessionRolePending, session.ExtensionVersion, session.Features)
+		ack, err := b.helloAck(sessionRolePending, session.ExtensionVersion, session.Features, b.hostDeclared[sessionID]...)
 		if err != nil {
 			return nil, err
 		}
@@ -4969,7 +4992,7 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 	if session.Outdated {
 		return b.extensionOutdatedError()
 	}
-	ack, err := b.helloAck(sessionRoleHolder, session.ExtensionVersion, session.Features)
+	ack, err := b.helloAck(sessionRoleHolder, session.ExtensionVersion, session.Features, b.hostDeclared[sessionID]...)
 	if err != nil {
 		return nil, err
 	}

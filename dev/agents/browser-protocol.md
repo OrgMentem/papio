@@ -138,6 +138,17 @@ Read this reference before work in this area. Paths in code spans and commands a
   feature; reserve version-gated `hello_ack` fields (like `adapter_control`) for
   negotiation that carries a payload. Do not reintroduce a second copy of either bound
   in the bridge.
+- **A feature whose frames the extension sends needs the native host too.** The host
+  strictly decodes every inbound frame, so a host older than the daemon ends the
+  session on a new message type, field or enum value. Add the feature's name to
+  `internal/protocol/protocol.go:HostRelayedFeatures`, in the same change as the frame.
+  The host declares that list at start (`browser.host_hello`), and `helloAck` drops a
+  listed feature for a session whose host did not declare it. Send the new frame, field
+  or value only when the feature was advertised; a new field on an existing message
+  needs its own feature name. Frames the daemon sends need no entry: the host does not
+  decode them. The daemon does not end an old host: a daemon restart already makes the
+  extension start a new one, and a manifest that names a stale binary would respawn the
+  same old host (`papio doctor` reports that case).
 - **Agent actions v2 is three new message types, not new fields on the v1 agent
   messages.** `agent_decide_request_v2` (extension to daemon, observation with page
   text, controls, history and offered text sources), `agent_decide_result_v2`

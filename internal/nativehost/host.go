@@ -259,6 +259,11 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 
 	syncer := &ipcSyncer{client: ipc.NewSocketClient(socket), sessionID: newSessionID()}
+	// Before the relay, so the daemon knows this host when it acknowledges
+	// hello. An older daemon has no such method and the session works without it.
+	if err := syncer.hostHello(ctx); err != nil {
+		fmt.Fprintln(stderr, "papio-native-host: declare host features:", err)
+	}
 	runErr := newBridge(syncer, stdin, stdout, stderr).run(ctx)
 	// Best-effort goodbye so the daemon releases this browser's session
 	// immediately instead of waiting out the staleness window. The relay ctx
@@ -350,6 +355,13 @@ func (s *ipcSyncer) Sync(ctx context.Context, messages []json.RawMessage) ([]jso
 		return nil, transportSyncFailure(err)
 	}
 	return resp.Outbound, nil
+}
+
+// hostHello declares the features whose frames this binary decodes.
+func (s *ipcSyncer) hostHello(ctx context.Context) error {
+	var resp struct{}
+	return s.client.Call(ctx, job.NewID("rpc"), api.BrowserHostHelloMethod,
+		api.BrowserHostHello{SessionID: s.sessionID, Features: protocol.HostRelayedFeatures}, &resp)
 }
 
 // goodbye tells the daemon this browser session is gone. Fire-and-forget.

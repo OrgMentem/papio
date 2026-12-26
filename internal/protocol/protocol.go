@@ -1409,6 +1409,16 @@ const MaxHelloAckFeatures = 64
 // entries.
 const LegacyHelloAckFeatures = 32
 
+// HostRelayedFeatures names each hello_ack feature that needs the native host:
+// the extension answers it with a new frame type, field or enum value, and the
+// host strictly decodes every inbound frame. A browser can run a host older
+// than the daemon, which ends the whole session on such a frame. The host
+// declares the list it was built with, and the daemon advertises a listed
+// feature only to a session whose host declared it.
+var HostRelayedFeatures = []string{
+	// One line per feature, the same name the daemon advertises.
+}
+
 // HelloAckPayload announces the daemon version, supported bridge features and
 // the acknowledged session's role. Every field is optional so extensions stay
 // compatible with older daemons that acknowledge hello with an empty object.

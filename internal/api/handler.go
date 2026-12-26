@@ -42,6 +42,18 @@ import (
 // -ldflags "-X papio/internal/api.Version=<v>". Defaults to a dev marker.
 var Version = "0.1.0-dev"
 
+// BrowserHostHelloMethod is how a native host declares, once at start, which of
+// protocol.HostRelayedFeatures its own decoder accepts. It is a method of its
+// own because the daemon decodes params strictly: a new browser.sync key would
+// end every session of a newer host against an older daemon.
+const BrowserHostHelloMethod = "browser.host_hello"
+
+// BrowserHostHello is the BrowserHostHelloMethod request body.
+type BrowserHostHello struct {
+	SessionID string   `json:"session_id"`
+	Features  []string `json:"features"`
+}
+
 type SubmitResult struct {
 	JobID string `json:"job_id"`
 }
@@ -570,6 +582,9 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		},
 		"zotio.tags.retractions": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return zotioTagsRetractions(ctx, raw, system)
+		},
+		BrowserHostHelloMethod: func(_ context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return browserHostHello(raw, system)
 		},
 		"browser.sync": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return browserSync(ctx, raw, system)
@@ -2072,6 +2087,15 @@ func zotioApply(ctx context.Context, raw json.RawMessage, system *bootstrap.Syst
 		return zotioFailure(err)
 	}
 	return marshal(result)
+}
+
+func browserHostHello(raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	var params BrowserHostHello
+	if err := ipc.DecodeParams(raw, &params); err != nil {
+		return badParams(err)
+	}
+	system.Browser.HostHello(params.SessionID, params.Features)
+	return marshal(struct{}{})
 }
 
 func browserSync(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
