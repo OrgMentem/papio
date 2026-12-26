@@ -1215,6 +1215,40 @@ func (js *Store) ReleaseUnconsumedMaterializationClaim(ctx context.Context, cand
 	return true, tx.Commit()
 }
 
+// ReleaseUnroutedMaterializationClaim gives back a claim whose surface was
+// built but never issued a route: the daemon refused the route, and the
+// extension closes the scaffold. Like ReleaseUnconsumedMaterializationClaim it
+// returns the candidate to 'eligible' only without an artifact winner, so the
+// scheduler offers it again.
+func (js *Store) ReleaseUnroutedMaterializationClaim(ctx context.Context, claimID, candidateID string) error {
+	tx, err := js.S.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := store.Now()
+	res, err := tx.ExecContext(ctx, `UPDATE materialization_claims SET phase='abandoned', lease_until=?, updated_at=?
+		WHERE id=? AND candidate_id=? AND phase IN ('claimed','bound')
+		  AND route_issuance_ordinal=0 AND effect_ordinal=0
+		  AND NOT EXISTS (SELECT 1 FROM effect_permits p WHERE p.claim_id=materialization_claims.id)`,
+		now, now, claimID, candidateID)
+	if err != nil {
+		return err
+	}
+	if affected, err := res.RowsAffected(); err != nil || affected == 0 {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE browser_candidates SET status='eligible', updated_at=?
+		WHERE id=? AND status IN ('claimed','materializing')
+		  AND NOT EXISTS (SELECT 1 FROM artifact_winners
+		    WHERE candidate_id=browser_candidates.id
+		      AND job_attempt_revision=browser_candidates.job_attempt_revision)`,
+		now, candidateID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // BindMaterialization acknowledges the physical resource for a claim. Binding
 // IDs are minted at claim creation. A live claim may replace its tab while
 // bound or route_issued; navigated and settled tab fences are immutable.

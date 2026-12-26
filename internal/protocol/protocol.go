@@ -1444,6 +1444,10 @@ const MaxHelloAckFeatures = 64
 // entries.
 const LegacyHelloAckFeatures = 32
 
+// SessionSignOutFeature gates session_evidence evidence="signed_out", a value an
+// older daemon or native host rejects.
+const SessionSignOutFeature = "session_sign_out_v1"
+
 // HostRelayedFeatures names each hello_ack feature that needs the native host:
 // the extension answers it with a new frame type, field or enum value, and the
 // host strictly decodes every inbound frame. A browser can run a host older
@@ -1458,6 +1462,7 @@ var HostRelayedFeatures = []string{
 	TriageRetryFeature,
 	WorkAcquireFeature,
 	TriageDecideBatchFeature,
+	SessionSignOutFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
@@ -6816,7 +6821,7 @@ func validateTriageTime(what, value string) error {
 }
 
 func (p *SessionEvidencePayload) validate() error {
-	if err := enumRequired("session_evidence.evidence", p.Evidence, "warm_verified", "auth_returned"); err != nil {
+	if err := enumRequired("session_evidence.evidence", p.Evidence, "warm_verified", "auth_returned", "signed_out"); err != nil {
 		return err
 	}
 	if err := validateTriageTime("session_evidence.at", p.At); err != nil {

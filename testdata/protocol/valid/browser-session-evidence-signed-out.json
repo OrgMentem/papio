@@ -1,0 +1,1 @@
+{"protocol":"papio-browser/1","type":"session_evidence","msg_id":"session-ev-005","seq":9,"payload":{"evidence":"signed_out","origin_hint":"https://openurl.example.edu","at":"2026-08-03T12:00:00Z"}}

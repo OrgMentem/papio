@@ -3143,7 +3143,7 @@
             "additionalProperties": false,
             "required": ["evidence", "at"],
             "properties": {
-              "evidence": { "enum": ["warm_verified", "auth_returned"] },
+              "evidence": { "enum": ["warm_verified", "auth_returned", "signed_out"] },
               "origin_hint": {
                 "type": "string",
                 "maxLength": 300,

@@ -815,6 +815,7 @@ The Slice 0 answer splits the attributable failures about evenly between
 resolver-terminal landings and unpainted pages. The unpainted-page reveal and
 its recovery shipped on 2026-08-30, so branch (1) was the open one. The rule and
 its reasons are in ADR-0028, "Amendment 2026-12-25".
+`internal/job/shared_sign_in.go:SharedSignInPredicate` is the one predicate.
 
 To measure it, count `browser.sign_in_shared` events by their `evidence` value
 against `browser.auth_returned`, and papers reaching `ready` per day at one

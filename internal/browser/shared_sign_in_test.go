@@ -4,6 +4,8 @@ package browser
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -11,83 +13,158 @@ import (
 	"papio/internal/protocol"
 )
 
-// sharedSignInScene is one institution with a paper that holds its sign-in and
-// two papers parked behind it, driven through real frames.
+// sharedSignInScene is a batch of papers on one library resolver, with the
+// candidates the daemon mints itself (one safety domain for all of them),
+// driven through real frames. owner is the paper the daemon offered first and
+// holds the institution's sign-in.
 type sharedSignInScene struct {
-	b                *Bridge
-	jobs             *job.Store
-	claimID          string
-	owner            string
-	dependent, third string
-	depCandidate     string
-	ownerBinding     string
-	frames           int
-	thirdCandidate   string
+	b       *Bridge
+	jobs    *job.Store
+	owner   string
+	waiting []string
+	offers  map[string]string // job ID to offered candidate ID
+	frames  int
+}
+
+// boundPaper is one paper's surface as the extension knows it.
+type boundPaper struct {
+	job   string
+	claim protocol.InstitutionalClaimResponsePayload
+	bind  protocol.InstitutionalBindResponsePayload
+	tab   int64
 }
 
 func newSharedSignInScene(t *testing.T) *sharedSignInScene {
 	t.Helper()
+	ctx := context.Background()
 	b, jobs, _, _ := newBridge(t)
-	s := &sharedSignInScene{b: b, jobs: jobs, claimID: "claim-shared-sign-in"}
-	s.owner = parkInstitutional(t, jobs, "shared-owner", handoffWork(), "")
-	s.dependent = parkInstitutional(t, jobs, "shared-dependent", handoffWork(), "")
-	s.third = parkInstitutional(t, jobs, "shared-third", handoffWork(), "")
+	s := &sharedSignInScene{b: b, jobs: jobs, offers: map[string]string{}}
 	runSync(t, b, authClaimHello(t))
-	seedAuthenticationClaimProfile(t, jobs, s.claimID)
-	// Seeding revises the profile the hello created. Age that revision past
-	// uncorrelatedEvidenceQuarantine, as in an institution configured before today.
-	if _, err := jobs.S.DB().ExecContext(context.Background(),
-		`UPDATE institution_profiles SET updated_at='2026-01-01T00:00:00.000000000Z'`); err != nil {
-		t.Fatal(err)
+	var ids []string
+	for _, request := range []string{"shared-one", "shared-two", "shared-three"} {
+		id := parkInstitutional(t, jobs, request, handoffWork(), "")
+		row, err := jobs.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The daemon's own minting, so the domain is the production one. A
+		// paper with a candidate the holder has seen never falls back to the
+		// URL offer.
+		if _, err := b.prepareMaterializationCandidate(ctx, *row); err != nil {
+			t.Fatal(err)
+		}
+		b.materializationTracked[id] = true
+		ids = append(ids, id)
 	}
-	ownerCandidate := explicitMaterializationCandidate(t, jobs, s.owner, "domain-shared-owner")
-	s.depCandidate = explicitMaterializationCandidate(t, jobs, s.dependent, "domain-shared-dependent")
-	s.thirdCandidate = explicitMaterializationCandidate(t, jobs, s.third, "domain-shared-third")
-	granted, _ := runSync(t, b, inFrame(t, protocol.MsgAuthenticationClaimRequest, s.owner,
-		protocol.AuthenticationClaimRequestPayload{
-			RequestID: "shared-req", CandidateID: ownerCandidate,
-			MaterializationKind: "browser_tab", Trigger: "automatic",
-		}))
-	if grant := authClaimResponse(t, granted); grant.Outcome != "open_new" {
-		t.Fatalf("owner grant = %+v, want open_new", grant)
+	for range 3 {
+		s.collect(runSync(t, b))
 	}
-	s.ownerBinding = bindCandidate(t, b, s.owner, ownerCandidate, "shared-owner", 4)
-	s.send(t, protocol.MsgAuthPending, s.owner, map[string]any{})
+	if len(s.offers) != 1 {
+		t.Fatalf("offers = %v, want one paper to hold the sign-in", s.offers)
+	}
+	for _, id := range ids {
+		if _, offered := s.offers[id]; offered {
+			s.owner = id
+		} else {
+			s.waiting = append(s.waiting, id)
+		}
+	}
 	return s
+}
+
+func (s *sharedSignInScene) collect(msgs []*protocol.BrowserMessage, _ any) []*protocol.BrowserMessage {
+	for _, m := range msgs {
+		if m.Type == protocol.MsgInstitutionalCandidateOffer {
+			s.offers[m.JobID] = m.Payload.(*protocol.InstitutionalCandidateOfferPayload).CandidateID
+		}
+	}
+	return msgs
 }
 
 func (s *sharedSignInScene) send(t *testing.T, typ, jobID string, payload any) []*protocol.BrowserMessage {
 	t.Helper()
-	msgs, _ := runSync(t, s.b, inFrame(t, typ, jobID, payload))
-	return msgs
+	msgs, raw := runSync(t, s.b, inFrame(t, typ, jobID, payload))
+	return s.collect(msgs, raw)
 }
 
-// nextAt gives each session frame its own time. inFrame reuses one msg_id, so
-// two frames with one time are a replay, which the evidence table ignores.
-func (s *sharedSignInScene) nextAt() string {
+// candidate polls until the daemon has offered the paper.
+func (s *sharedSignInScene) candidate(t *testing.T, jobID string) string {
+	t.Helper()
+	for range 4 {
+		if id := s.offers[jobID]; id != "" {
+			return id
+		}
+		s.collect(runSync(t, s.b))
+	}
+	t.Fatalf("%s was not offered", jobID)
+	return ""
+}
+
+func (s *sharedSignInScene) bind(t *testing.T, jobID, candidateID string, tab int64) (boundPaper, string) {
+	t.Helper()
+	claimed := s.send(t, protocol.MsgInstitutionalClaimRequest, jobID, protocol.InstitutionalClaimRequestPayload{
+		RequestID: "claim-" + jobID, CandidateID: candidateID, MaterializationKind: "browser_tab",
+	})
+	claim := *firstOfType(claimed, protocol.MsgInstitutionalClaimResponse).Payload.(*protocol.InstitutionalClaimResponsePayload)
+	if claim.Outcome != "claimed" {
+		t.Fatalf("claim = %+v", claim)
+	}
+	bound := s.send(t, protocol.MsgInstitutionalBindRequest, jobID, protocol.InstitutionalBindRequestPayload{
+		RequestID: "bind-" + jobID, ClaimID: claim.ClaimID, BindingID: claim.BindingID, TabID: tab,
+	})
+	bind := *firstOfType(bound, protocol.MsgInstitutionalBindResponse).Payload.(*protocol.InstitutionalBindResponsePayload)
+	return boundPaper{job: jobID, claim: claim, bind: bind, tab: tab}, bind.Outcome
+}
+
+func (s *sharedSignInScene) route(t *testing.T, p boundPaper) protocol.InstitutionalRouteResponsePayload {
+	t.Helper()
+	msgs := s.send(t, protocol.MsgInstitutionalRouteRequest, p.job, protocol.InstitutionalRouteRequestPayload{
+		RequestID: "route-" + p.job, ClaimID: p.claim.ClaimID, BindingID: p.claim.BindingID,
+		InstitutionalRequestID: "effect-" + p.job,
+	})
+	return *firstOfType(msgs, protocol.MsgInstitutionalRouteResponse).Payload.(*protocol.InstitutionalRouteResponsePayload)
+}
+
+// open takes an offered paper through bind, route and the browser's
+// navigation: its article tab then stays open.
+func (s *sharedSignInScene) open(t *testing.T, jobID string, tab int64) boundPaper {
+	t.Helper()
+	p, outcome := s.bind(t, jobID, s.candidate(t, jobID), tab)
+	if outcome != "bound" {
+		t.Fatalf("bind of %s = %+v", jobID, p.bind)
+	}
+	route := s.route(t, p)
+	if route.Outcome != "issued" {
+		t.Fatalf("route of %s = %+v", jobID, route)
+	}
+	msgs := s.send(t, protocol.MsgInstitutionalNavigatedRequest, jobID, protocol.InstitutionalNavigatedRequestPayload{
+		RequestID: "navigated-" + jobID, ClaimID: p.claim.ClaimID, BindingID: p.claim.BindingID,
+		RouteIssuanceOrdinal: route.RouteIssuanceOrdinal, EffectOrdinal: route.EffectOrdinal,
+		InstitutionalRequestID: route.InstitutionalRequestID, TabID: tab,
+	})
+	ack := firstOfType(msgs, protocol.MsgInstitutionalNavigatedResponse).Payload.(*protocol.InstitutionalNavigatedResponsePayload)
+	if ack.Outcome != "acknowledged" {
+		t.Fatalf("navigated %s = %+v", jobID, ack)
+	}
+	return p
+}
+
+func (s *sharedSignInScene) evidence(t *testing.T, kind string, observed time.Time) {
+	t.Helper()
+	s.send(t, protocol.MsgSessionEvidence, "", map[string]any{
+		"evidence": kind, "at": observed.UTC().Format(time.RFC3339Nano),
+		"origin_hint": "https://openurl.example.edu",
+	})
+}
+
+// signIn sends what the extension sends around one sign-in of a paper: the
+// wall, the return, and the uncorrelated session frame.
+func (s *sharedSignInScene) signIn(t *testing.T, jobID string) {
+	t.Helper()
+	s.send(t, protocol.MsgAuthPending, jobID, map[string]any{})
 	s.frames++
-	return time.Date(2026, 12, 1, 12, 0, s.frames, 0, time.UTC).Format(time.RFC3339)
-}
-
-// signInReturns sends what the extension sends when a sign-in completes: the
-// job's auth_returned, then the uncorrelated session frame.
-func (s *sharedSignInScene) signInReturns(t *testing.T, jobID string, elapsed int) []*protocol.BrowserMessage {
-	t.Helper()
-	msgs := s.send(t, protocol.MsgAuthReturned, jobID, map[string]any{"elapsed_ms": elapsed})
-	return append(msgs, s.send(t, protocol.MsgSessionEvidence, "",
-		map[string]any{"evidence": "auth_returned", "at": s.nextAt()})...)
-}
-
-func (s *sharedSignInScene) probeConfirms(t *testing.T) []*protocol.BrowserMessage {
-	t.Helper()
-	return s.send(t, protocol.MsgSessionEvidence, "",
-		map[string]any{"evidence": "warm_verified", "at": s.nextAt()})
-}
-
-func (s *sharedSignInScene) openProbeWindow() {
-	s.b.mu.Lock()
-	defer s.b.mu.Unlock()
-	clear(s.b.lastSessionEvidenceAt)
+	s.send(t, protocol.MsgAuthReturned, jobID, map[string]any{"elapsed_ms": 1000 + s.frames})
+	s.evidence(t, "auth_returned", time.Now())
 }
 
 func (s *sharedSignInScene) requireShared(t *testing.T, want bool) {
@@ -96,47 +173,54 @@ func (s *sharedSignInScene) requireShared(t *testing.T, want bool) {
 	if err != nil || profile == nil {
 		t.Fatalf("profile: %v %v", profile, err)
 	}
-	lease, found, err := s.jobs.GetAuthenticationEntryLease(context.Background(), s.claimID)
-	if err != nil || !found {
-		t.Fatalf("lease found=%v err=%v", found, err)
-	}
-	if got := s.b.sharedSignInEvidence(context.Background(), lease, profile) != ""; got != want {
-		t.Fatalf("sign-in shared = %v, want %v (lease %+v)", got, want, lease)
+	if got := s.b.sharedSignInEvidence(context.Background(), profile) != ""; got != want {
+		t.Fatalf("sign-in shared = %v, want %v", got, want)
 	}
 }
 
-// One sign-in carries the institution's other papers without any adapter
-// reading an article: the resolver's own page confirms the session after the
-// sign-in returned, and every parked paper is offered and binds its own tab.
-func TestConfirmedSignInReleasesEveryParkedPaper(t *testing.T) {
+// confirmed is the scene after the owner signed in and the resolver's own page
+// confirmed it, with the owner's article tab still open.
+func confirmedSharedSignInScene(t *testing.T) *sharedSignInScene {
+	t.Helper()
+	s := newSharedSignInScene(t)
+	s.open(t, s.owner, 4)
+	s.signIn(t, s.owner)
+	s.evidence(t, "warm_verified", time.Now())
+	s.requireShared(t, true)
+	return s
+}
+
+// One sign-in carries the institution's other papers on the same resolver route
+// without any adapter reading an article, while the first paper's tab is open.
+func TestConfirmedSignInReleasesEveryParkedPaperOnOneRoute(t *testing.T) {
 	s := newSharedSignInScene(t)
 	ctx := context.Background()
-
-	msgs := s.signInReturns(t, s.owner, 60000)
-	for range 2 {
-		polled, _ := runSync(t, s.b)
-		msgs = append(msgs, polled...)
+	s.open(t, s.owner, 4)
+	s.signIn(t, s.owner)
+	for range 3 {
+		s.collect(runSync(t, s.b))
 	}
-	if offersForJob(msgs, s.dependent)+offersForJob(msgs, s.third) != 0 {
-		t.Fatalf("auth_returned alone released a parked paper: %v", msgs)
+	if len(s.offers) != 1 {
+		t.Fatalf("auth_returned alone released a parked paper: %v", s.offers)
 	}
 	s.requireShared(t, false)
 
-	// Seconds later, inside the window auth_returned's session frame opened.
-	msgs = s.probeConfirms(t)
-	polled, _ := runSync(t, s.b)
-	msgs = append(msgs, polled...)
-	if offersForJob(msgs, s.dependent) == 0 || offersForJob(msgs, s.third) == 0 {
-		t.Fatalf("a confirmed sign-in left a parked paper unoffered: %v", msgs)
+	s.evidence(t, "warm_verified", time.Now())
+	domains := map[string]bool{}
+	for i, id := range append([]string{s.owner}, s.waiting...) {
+		if id != s.owner {
+			s.open(t, id, int64(10+i))
+		}
+		candidate, err := s.jobs.GetBrowserCandidate(ctx, s.offers[id])
+		if err != nil {
+			t.Fatal(err)
+		}
+		domains[candidate.SafetyDomainID] = true
 	}
-
-	bindCandidate(t, s.b, s.dependent, s.depCandidate, "shared-dep", 9)
-	bindCandidate(t, s.b, s.third, s.thirdCandidate, "shared-third", 10)
-	lease, _, err := s.jobs.GetAuthenticationEntryLease(ctx, s.claimID)
-	if err != nil || lease.HumanOwnerID != s.owner || lease.OwnerBindingID != s.ownerBinding || lease.EntitledAt != "" {
-		t.Fatalf("lease after shared binds = %+v, %v; want the owner's, not marked entitled", lease, err)
+	if len(domains) != 1 {
+		t.Fatalf("safety domains = %v, want one resolver route", domains)
 	}
-	for _, id := range []string{s.dependent, s.third} {
+	for _, id := range s.waiting {
 		events, err := s.jobs.Events(ctx, id)
 		if err != nil {
 			t.Fatal(err)
@@ -156,53 +240,141 @@ func TestConfirmedSignInReleasesEveryParkedPaper(t *testing.T) {
 	}
 }
 
-// A probe on its own never shares anything: received before the sign-in
-// returned, it says nothing about that sign-in.
-func TestProbeBeforeTheReturnSharesNothing(t *testing.T) {
+// A check that read the page before the sign-in returned says nothing about
+// that sign-in, however late it arrives, and does not hold back the check that
+// follows it within the same minute.
+func TestDelayedProbeConfirmsNothingAndTheNextOneDoes(t *testing.T) {
 	s := newSharedSignInScene(t)
-	msgs := s.probeConfirms(t)
-	msgs = append(msgs, s.signInReturns(t, s.owner, 60000)...)
-	polled, _ := runSync(t, s.b)
-	msgs = append(msgs, polled...)
-	if offersForJob(msgs, s.dependent)+offersForJob(msgs, s.third) != 0 {
-		t.Fatalf("a probe older than the sign-in released a parked paper: %v", msgs)
-	}
+	s.open(t, s.owner, 4)
+	before := time.Now()
+	s.signIn(t, s.owner)
+	s.evidence(t, "warm_verified", before)
 	s.requireShared(t, false)
+	s.evidence(t, "warm_verified", time.Now())
+	s.requireShared(t, true)
 }
 
-// The library's page can read signed in while the publisher route still asks
-// for a sign-in. The first paper that meets such a page stops the sharing, so
-// the institution shows one sign-in page and not one per paper. Only that
-// paper's own return followed by a new probe shares again.
-func TestSignInPageAfterSharingWithdrawsIt(t *testing.T) {
-	s := newSharedSignInScene(t)
-	s.signInReturns(t, s.owner, 60000)
-	s.probeConfirms(t)
-	s.requireShared(t, true)
-	bindCandidate(t, s.b, s.dependent, s.depCandidate, "shared-wall", 9)
+// A sign-out withdraws the sharing before a bound paper gets its route: one
+// paper takes the free sign-in and the others get no page to sign in on.
+func TestSignOutBeforeTheRouteIsIssuedLeavesOneSignIn(t *testing.T) {
+	s := confirmedSharedSignInScene(t)
+	ctx := context.Background()
+	first, outcome := s.bind(t, s.waiting[0], s.candidate(t, s.waiting[0]), 10)
+	if outcome != "bound" {
+		t.Fatalf("bind = %+v", first.bind)
+	}
+	// Both offers can be in the browser before either claims.
+	second := explicitBind(t, s, s.waiting[1], 11)
 
-	s.send(t, protocol.MsgAuthPending, s.dependent, map[string]any{})
+	s.evidence(t, "signed_out", time.Now())
 	s.requireShared(t, false)
-	s.openProbeWindow()
-	s.probeConfirms(t)
+	if route := s.route(t, first); route.Outcome != "issued" {
+		t.Fatalf("first route after the sign-out = %+v, want the one new sign-in", route)
+	}
+	if route := s.route(t, second); route.Outcome != "not_eligible" {
+		t.Fatalf("second route after the sign-out = %+v, want not_eligible", route)
+	}
+	candidate, err := s.jobs.GetBrowserCandidate(ctx, second.claim.CandidateID)
+	if err != nil || candidate.Status != "eligible" {
+		t.Fatalf("refused candidate = %+v, %v; want eligible again", candidate, err)
+	}
+}
+
+// explicitBind claims and binds a paper from its durable candidate.
+func explicitBind(t *testing.T, s *sharedSignInScene, jobID string, tab int64) boundPaper {
+	t.Helper()
+	ctx := context.Background()
+	attempt, err := s.jobs.MaterializationAttemptRevision(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := s.jobs.CurrentBrowserCandidateForJob(ctx, jobID, attempt)
+	if err != nil || candidate == nil {
+		t.Fatalf("candidate = %v, %v", candidate, err)
+	}
+	p, outcome := s.bind(t, jobID, candidate.ID, tab)
+	if outcome != "bound" {
+		t.Fatalf("bind = %+v", p.bind)
+	}
+	return p
+}
+
+// A paper that meets a sign-in page stops the sharing. Closing its tab lets the
+// next waiting paper take over, although the first paper's tab is still open.
+func TestDependentClosedAtTheSignInWallReleasesTheQueue(t *testing.T) {
+	s := confirmedSharedSignInScene(t)
+	dependent := s.open(t, s.waiting[0], 10)
+	s.send(t, protocol.MsgAuthPending, dependent.job, map[string]any{})
 	s.requireShared(t, false)
-	// An offer already sent may be refreshed, but the bind refuses a surface.
-	claimed := s.send(t, protocol.MsgInstitutionalClaimRequest, s.third, protocol.InstitutionalClaimRequestPayload{
-		RequestID: "shared-wall-third-claim", CandidateID: s.thirdCandidate, MaterializationKind: "browser_tab",
-	})
-	claim := firstOfType(claimed, protocol.MsgInstitutionalClaimResponse).Payload.(*protocol.InstitutionalClaimResponsePayload)
-	if claim.Outcome == "claimed" {
-		bound := s.send(t, protocol.MsgInstitutionalBindRequest, s.third, protocol.InstitutionalBindRequestPayload{
-			RequestID: "shared-wall-third-bind", ClaimID: claim.ClaimID, BindingID: claim.BindingID, TabID: 10,
-		})
-		if got := firstOfType(bound, protocol.MsgInstitutionalBindResponse).Payload.(*protocol.InstitutionalBindResponsePayload); got.Outcome != "not_eligible" {
-			t.Fatalf("bind while another paper is at a sign-in page = %+v, want not_eligible", got)
-		}
+	// A check of the library's page does not answer the publisher's wall.
+	s.evidence(t, "warm_verified", time.Now())
+	s.requireShared(t, false)
+	third := s.waiting[1]
+	delete(s.offers, third) // an offer from while the sign-in was still shared
+	s.collect(runSync(t, s.b))
+	if s.offers[third] != "" {
+		t.Fatalf("a paper was offered behind a standing sign-in page")
 	}
 
-	s.signInReturns(t, s.dependent, 30000)
-	s.requireShared(t, false)
-	s.openProbeWindow()
-	s.probeConfirms(t)
+	generation := s.b.arbitration.generation()
+	closed := s.send(t, protocol.MsgClaimObservation, dependent.job, protocol.ClaimObservationPayload{
+		RequestID: "closed-dependent", AuthenticationClaimID: dependent.bind.AuthenticationClaimID,
+		BindingID: dependent.claim.BindingID, BrowserHolderGeneration: generation,
+		GateOccurrenceID: dependent.bind.GateOccurrenceID,
+		ObservationID:    "owner-closed-" + strconv.FormatInt(generation, 10), EventOrdinal: 1, EventKind: "owner_closed",
+	})
+	if ack := claimObservationAckPayload(t, closed); ack.Outcome != "applied" {
+		t.Fatalf("owner_closed = %+v", ack)
+	}
 	s.requireShared(t, true)
+	delete(s.offers, third)
+	s.open(t, third, 11)
+}
+
+// An explicit open of a waiting paper opens that paper when the paper that
+// signed in waits for nothing, confirmed or not.
+func TestExplicitOpenOpensTheRequestedPaper(t *testing.T) {
+	for _, confirmed := range []bool{false, true} {
+		t.Run(strconv.FormatBool(confirmed), func(t *testing.T) {
+			s := newSharedSignInScene(t)
+			s.open(t, s.owner, 4)
+			s.signIn(t, s.owner)
+			if confirmed {
+				s.evidence(t, "warm_verified", time.Now())
+			}
+			requested := s.waiting[0]
+			ctx := context.Background()
+			attempt, err := s.jobs.MaterializationAttemptRevision(ctx, requested)
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidate, err := s.jobs.CurrentBrowserCandidateForJob(ctx, requested, attempt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msgs := s.send(t, protocol.MsgAuthenticationClaimRequest, requested, protocol.AuthenticationClaimRequestPayload{
+				RequestID: "explicit-shared", CandidateID: candidate.ID,
+				MaterializationKind: "browser_tab", Trigger: "explicit",
+			})
+			if got := authClaimResponse(t, msgs); got.Outcome != "open_new" {
+				t.Fatalf("explicit open = %+v, want open_new", got)
+			}
+		})
+	}
+}
+
+// An extension says it can report a sign-out; only then does the daemon ask.
+func TestSignOutReportIsAskedOnlyOfAPeerThatOffersIt(t *testing.T) {
+	for _, offered := range []bool{false, true} {
+		b, _, _, _ := newBridge(t)
+		var features []string
+		if offered {
+			features = []string{sessionSignOutFeature}
+		}
+		msgs, _ := runSync(t, b, helloWithFeatures(t, WideHelloAckMinExtensionVersion, features...))
+		ack := firstOfType(msgs, protocol.MsgHelloAck).Payload.(*protocol.HelloAckPayload)
+		if got := slices.Contains(ack.Features, sessionSignOutFeature); got != offered {
+			t.Fatalf("offered=%v advertised=%v", offered, got)
+		}
+	}
 }

@@ -48,6 +48,27 @@ func TestHostRelayedFeatureReachesOnlyADeclaringHost(t *testing.T) {
 	}
 }
 
+// The sign-out report is negotiated with the extension after the daemon's own
+// list, and still needs a host that relays it.
+func TestSignOutFeatureNeedsTheHostToo(t *testing.T) {
+	b, _, _, _ := newBridge(t)
+	b.hostRelayed = protocol.HostRelayedFeatures
+	for _, host := range [][]string{nil, protocol.HostRelayedFeatures} {
+		ack, err := b.helloAck(sessionRoleHolder, WideHelloAckMinExtensionVersion, []string{sessionSignOutFeature}, host...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := protocol.DecodeBrowserMessage(ack)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := slices.Contains(msg.Payload.(*protocol.HelloAckPayload).Features, sessionSignOutFeature)
+		if got != (host != nil) {
+			t.Fatalf("host declared %v: advertised = %v", host, got)
+		}
+	}
+}
+
 // The recovery frames are new on the wire: a host that declared nothing gets
 // neither the history list nor the inbox retry, and keeps everything else.
 func TestAnOlderHostGetsNoRecoveryFeature(t *testing.T) {

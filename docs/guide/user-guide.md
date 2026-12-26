@@ -749,9 +749,11 @@ back, the extension resumes. This keeps you to one login per research session â€
 it does not automate your credentials.
 
 After a paper's sign-in comes back and your library's page confirms that you
-are signed in, the other papers waiting at that library open without a new
-sign-in. If one of them still meets a sign-in page, the rest wait until you
-finish it, so only one sign-in is in front of you at a time.
+are signed in, the other papers waiting at that library open one after another
+without a new sign-in, and their downloads run side by side. If one of them
+still meets a sign-in page, the rest wait until you finish it or close its tab,
+so only one sign-in is in front of you at a time. Signing out of the library
+also stops it.
 
 ### Use your library's OpenAthens link
 

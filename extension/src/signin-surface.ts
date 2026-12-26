@@ -364,6 +364,11 @@ export class SignInLifecycle {
     return (await this.operatorPresent()) ? "open" : "presence";
   }
 
+  /** Whether the operator asked for this job's surface by name. */
+  async explicitlyOpened(jobID: string): Promise<boolean> {
+    return (await this.get(jobID))?.explicit_open === true;
+  }
+
   /** May a daemon offer for this job create a tab now? Opening is
    * presence-gated: an offer that arrives while the operator is away, or
    * while every browser window is minimized, waits and opens when they are

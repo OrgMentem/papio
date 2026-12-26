@@ -90,11 +90,13 @@ const (
 	activityFeedFeature            = "activity_feed_v1"
 	triageCountsSchema2Feature     = "triage_counts_schema_v2"
 	sessionEvidenceFeature         = "session_evidence_v1"
-	deliveryContextFeature         = "delivery_context_v1"
-	pageCaptureTermsFeature        = "page_capture_terms_v1"
-	triageSnapshotSchema3Feature   = "triage_snapshot_schema_v3"
-	triageSnapshotSchema4Feature   = "triage_snapshot_schema_v4"
-	pageBulkAcquireFeature         = "page_bulk_acquire_v1"
+	// helloAck adds sessionSignOutFeature for a peer whose hello advertised it.
+	sessionSignOutFeature        = protocol.SessionSignOutFeature
+	deliveryContextFeature       = "delivery_context_v1"
+	pageCaptureTermsFeature      = "page_capture_terms_v1"
+	triageSnapshotSchema3Feature = "triage_snapshot_schema_v3"
+	triageSnapshotSchema4Feature = "triage_snapshot_schema_v4"
+	pageBulkAcquireFeature       = "page_bulk_acquire_v1"
 	// New negotiated read/presentation capabilities. Keep this order frozen
 	// with the hello_ack feature assertion.
 	surfacePresenceFeature       = "surface_presence_v1"
@@ -444,6 +446,8 @@ type Bridge struct {
 	// Session evidence is timing-only and throttled per exact configured
 	// resolver profile.
 	lastSessionEvidenceAt map[string]time.Time
+	// lastSignInReturnAt is when a paper last returned from a sign-in.
+	lastSignInReturnAt time.Time
 	// Reoffer sweeps are accounted per profile within one sync cycle; a
 	// successful sweep for one profile must not suppress another profile.
 	reofferRanThisSync map[string]bool
@@ -1199,6 +1203,31 @@ func (b *Bridge) recoverMaterializationFocus(ctx context.Context) error {
 	return nil
 }
 
+// explicitlyOpened reports that the operator's open of this job by name is
+// still owed. focusPending alone does not say so: a holder change also marks
+// every paper with a candidate to be recovered, and the paced drive asks
+// through the same door. The caller holds b.mu.
+func (b *Bridge) explicitlyOpened(ctx context.Context, jobID string) bool {
+	if !b.focusPending[jobID] {
+		return false
+	}
+	events, err := b.jobs.Events(ctx, jobID)
+	if err != nil {
+		log.Printf("papio: reading whether %s was opened by name: %v", jobID, err)
+		return false
+	}
+	if pending, _ := explicitOpenPending(events); !pending {
+		return false
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i]["kind"] == "handoff.opened" {
+			detail, _ := events[i]["detail"].(map[string]any)
+			return detail["principal"] == "cli"
+		}
+	}
+	return false
+}
+
 // explicitOpenPending compares event sequence, not timestamps. An offer or
 // either claim outcome closes every earlier open; a later explicit open
 // restores it. Explicit means the operator's CLI or the operator-authorized
@@ -1673,6 +1702,9 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 	// can receive it, and only one that advertised it while a backend is live.
 	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && b.agentBackend != nil && !b.agentClosed && slices.Contains(peerFeatures, protocol.AgentActionsV2Feature) {
 		features = append(features, protocol.AgentActionsV2Feature)
+	}
+	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && slices.Contains(peerFeatures, sessionSignOutFeature) {
+		features = append(features, sessionSignOutFeature)
 	}
 	// Last, so no conditional entry can bring back a feature whose frames this
 	// session's host would reject, and the legacy prefix stays as truncated.
@@ -2351,15 +2383,14 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 			result.Outcome, result.Detail = "error", "authentication entry lease is unavailable"
 			return b.frameInstitutionalBind(jobID, result)
 		}
-		if found {
-			sharedBy = b.sharedSignInEvidence(ctx, lease, profile)
-		}
+		sharedBy = b.sharedSignInEvidence(ctx, profile)
 		ownsEntry := found && (lease.OwnerID == jobID || lease.HumanOwnerID == jobID)
 		if sharedBy == "" {
 			leaseID := evidenceObservationID("authentication_claim_lease", authenticationClaimID, jobID, strconv.FormatInt(b.arbitration.generation(), 10))
 			if _, reserveErr := b.jobs.ReserveAuthenticationEntryLease(ctx, job.AuthenticationEntryLeaseInput{
 				AuthenticationClaimID: authenticationClaimID, LeaseID: leaseID, OwnerID: jobID,
 				BrowserHolderGeneration: b.arbitration.generation(), LeaseUntil: b.now().Add(b.actionExpiry()),
+				Supersede: b.explicitlyOpened(ctx, jobID),
 			}); reserveErr != nil {
 				if !errors.Is(reserveErr, job.ErrAuthenticationEntryLeaseBusy) {
 					result.Outcome, result.Detail = "error", "authentication entry lease is unavailable"
@@ -2369,7 +2400,7 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 				// the scaffold and clearing the workflow, which is exactly right
 				// here: no surface, no retry storm, and the scheduler re-offers
 				// this candidate once the institution is free.
-				result.Outcome, result.Detail = "not_eligible", "another sign-in for this institution is in progress"
+				result.Outcome, result.Detail = "not_eligible", signInElsewhereDetail
 				return b.frameInstitutionalBind(jobID, result)
 			}
 			ownsEntry = true
@@ -2503,6 +2534,31 @@ func (b *Bridge) institutionalRoute(ctx context.Context, jobID string, p *protoc
 		result.Outcome, result.Detail = "not_eligible", "the route URL cannot be sent to the browser"
 		return b.frameInstitutionalRoute(jobID, result)
 	}
+	// The bind may have ridden a sign-in that was shared then. A sign-out, a
+	// sign-in page or expiry since withdraws it, and navigating now would put a
+	// second sign-in page in front of the user. Only a first issuance is
+	// checked: a replay repeats a navigation already permitted.
+	if claim.Phase == "bound" {
+		held, err := b.signInHeldAtRoute(ctx, claim, profile, *action)
+		if err != nil {
+			result.Outcome, result.Detail = "error", "authentication entry lease is unavailable"
+			return b.frameInstitutionalRoute(jobID, result)
+		}
+		if held {
+			// The extension closes the scaffold on not_eligible, so give the
+			// candidate back for the scheduler to offer once the institution
+			// is free.
+			if err := b.jobs.ReleaseUnroutedMaterializationClaim(ctx, claim.ID, candidate.ID); err != nil {
+				log.Printf("papio: releasing the unrouted claim of %s: %v", jobID, err)
+				result.Outcome, result.Detail = "busy", signInElsewhereDetail
+				return b.frameInstitutionalRoute(jobID, result)
+			}
+			b.clearMaterializationOffer(jobID)
+			b.materializationScheduleVersion++
+			result.Outcome, result.Detail = "not_eligible", signInElsewhereDetail
+			return b.frameInstitutionalRoute(jobID, result)
+		}
+	}
 	leaseUntil := b.now().Add(b.actionExpiry())
 	if claim.LeaseUntil != "" {
 		parsed, parseErr := time.Parse(time.RFC3339Nano, claim.LeaseUntil)
@@ -2571,6 +2627,43 @@ func (b *Bridge) institutionalRoute(ctx context.Context, jobID string, p *protoc
 	result.ClaimID, result.BindingID = claim.ID, p.BindingID
 	result.InstitutionalRequestID = p.InstitutionalRequestID
 	return b.frameInstitutionalRoute(jobID, result)
+}
+
+// signInElsewhereDetail is the refusal the extension reads as "wait for the
+// institution", on a bind and on a route.
+const signInElsewhereDetail = "another sign-in for this institution is in progress"
+
+// signInHeldAtRoute asks the bind's question again when the route is issued:
+// does this paper's navigation still have the institution's sign-in, shared or
+// its own? A paper that bound behind a shared sign-in since withdrawn takes the
+// free entry here, so one paper meets the sign-in page and the rest wait.
+func (b *Bridge) signInHeldAtRoute(ctx context.Context, claim *job.MaterializationClaim, profile *job.InstitutionProfile, action job.HumanAction) (bool, error) {
+	jobID := action.JobID
+	if _, openAccess := app.OABrowserHandoffURL(action.Detail); openAccess || !handoffNeedsSignIn(action) ||
+		profile.AuthenticationClaimID == "" || b.sharedSignInEvidence(ctx, profile) != "" {
+		return false, nil
+	}
+	lease, found, err := b.jobs.GetAuthenticationEntryLease(ctx, profile.AuthenticationClaimID)
+	if err != nil {
+		return false, err
+	}
+	if found && (lease.OwnerID == jobID || lease.HumanOwnerID == jobID) {
+		return false, nil
+	}
+	if _, err := b.jobs.ReserveAuthenticationEntryLease(ctx, job.AuthenticationEntryLeaseInput{
+		AuthenticationClaimID: profile.AuthenticationClaimID,
+		LeaseID: evidenceObservationID("authentication_claim_lease", profile.AuthenticationClaimID, jobID,
+			strconv.FormatInt(b.arbitration.generation(), 10)),
+		OwnerID: jobID, BrowserHolderGeneration: b.arbitration.generation(), LeaseUntil: b.now().Add(b.actionExpiry()),
+		Supersede: b.explicitlyOpened(ctx, jobID),
+	}); err != nil {
+		if errors.Is(err, job.ErrAuthenticationEntryLeaseBusy) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, b.jobs.SetAuthenticationEntryLeaseOwnerBinding(ctx, profile.AuthenticationClaimID, jobID,
+		b.arbitration.generation(), claim.BindingID, claim.TabID)
 }
 
 func (b *Bridge) frameInstitutionalRoute(jobID string, p protocol.InstitutionalRouteResponsePayload) ([]json.RawMessage, error) {
@@ -3209,12 +3302,28 @@ func (b *Bridge) authenticationClaim(ctx context.Context, jobID string, p *proto
 		return response("not_eligible", "institution profile authority was lost")
 	}
 	claimID := profile.AuthenticationClaimID
-	leaseID := evidenceObservationID("authentication_claim_lease", claimID, jobID, strconv.FormatInt(b.arbitration.generation(), 10))
+	generation := b.arbitration.generation()
+	if b.sharedSignInEvidence(ctx, profile) != "" {
+		// The paper opens on its own surface and takes no slot: nobody is
+		// waiting at a sign-in page to focus instead.
+		occurrenceID, occErr := b.ensureAuthenticationClaimGateOccurrence(ctx, profile, claimID, jobID, requestID)
+		if occErr != nil {
+			return response("error", "gate occurrence state is unavailable")
+		}
+		return b.authenticationClaimResponse(jobID, protocol.AuthenticationClaimResponsePayload{
+			RequestID: requestID, Outcome: "open_new",
+			AuthenticationClaimID: claimID, BrowserHolderGeneration: &generation,
+			GateOccurrenceID: occurrenceID, LeaseUntil: store.FormatTime(b.now().Add(b.actionExpiry())),
+		})
+	}
+	leaseID := evidenceObservationID("authentication_claim_lease", claimID, jobID, strconv.FormatInt(generation, 10))
 	lease, reserveErr := b.jobs.ReserveAuthenticationEntryLease(ctx, job.AuthenticationEntryLeaseInput{
 		AuthenticationClaimID: claimID, LeaseID: leaseID, OwnerID: jobID,
-		BrowserHolderGeneration: b.arbitration.generation(), LeaseUntil: b.now().Add(b.actionExpiry()),
+		BrowserHolderGeneration: generation, LeaseUntil: b.now().Add(b.actionExpiry()),
+		// An explicit open opens the requested paper. A holder still at its
+		// sign-in (reserved) is focused instead.
+		Supersede: p.Trigger == "explicit",
 	})
-	generation := b.arbitration.generation()
 	if reserveErr != nil {
 		if !errors.Is(reserveErr, job.ErrAuthenticationEntryLeaseBusy) {
 			return response("error", "authentication entry lease is unavailable")
@@ -7882,6 +7991,10 @@ func (b *Bridge) profilesSharingOneClaim(ctx context.Context, names []string) ([
 	return profiles, nil
 }
 
+// probeWindowSuffix marks the lastSessionEvidenceAt key of a profile's probe
+// window.
+const probeWindowSuffix = "\x00probe"
+
 // sessionEvidence records the first attributable profile observation within
 // each throttle window, then applies activity/reoffer side effects. Distinct
 // profiles remain independently attributable within one sync.
@@ -7920,6 +8033,25 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 	if len(msgIDs) > 0 {
 		msgID = msgIDs[0]
 	}
+	// The frame is validated as RFC3339 before it reaches here.
+	observedAt, err := time.Parse(time.RFC3339Nano, p.At)
+	if err != nil {
+		return err
+	}
+	// A sign-out withdraws what was shared (job.SharedSignInPredicate), so it
+	// is recorded at once, outside the throttle, and releases nothing. The
+	// windows open again: the confirmation after the next sign-in is news.
+	if p.Evidence == "signed_out" {
+		for _, profile := range wantedProfiles {
+			obsID := evidenceObservationID("session_evidence", msgID, profile, p.Evidence, p.At)
+			if _, _, err := b.recordProfileEvidence(ctx, obsID, profile, "", job.ProfileEvidenceSignedOut, job.ProfileEvidenceProbe, p.At); err != nil {
+				return err
+			}
+			delete(b.lastSessionEvidenceAt, profile)
+			delete(b.lastSessionEvidenceAt, profile+probeWindowSuffix)
+		}
+		return nil
+	}
 	// Recorded profiles drive the side effects. A throttled or unprovable
 	// profile is not an error and does not veto its siblings: each profile
 	// carries its own evidence row, throttle window and reoffer pin.
@@ -7932,9 +8064,10 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 	for _, profile := range wantedProfiles {
 		// The resolver probe that confirms a sign-in arrives seconds after the
 		// sign-in's own auth_returned frame, inside that frame's window. It is
-		// recorded on its own window, because sharing the sign-in depends on it
-		// (sharedSignInEvidence); it does not release parked work a second time.
-		probeWindow := profile + "\x00probe"
+		// recorded on its own window, which each return opens again (recordAuth),
+		// because sharing the sign-in depends on it; it does not release parked
+		// work a second time.
+		probeWindow := profile + probeWindowSuffix
 		confirms := false
 		if throttled(profile) {
 			if p.Evidence != "warm_verified" || throttled(probeWindow) {
@@ -7952,7 +8085,9 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 			// not recorded, so it must not release parked work either.
 			continue
 		}
-		if p.Evidence == "warm_verified" {
+		// A page read before the last return confirms nothing about it, so it
+		// must not hold back the check that does.
+		if p.Evidence == "warm_verified" && observedAt.After(b.lastSignInReturnAt) {
 			b.lastSessionEvidenceAt[probeWindow] = now
 		}
 		if confirms {
@@ -8221,6 +8356,12 @@ func (b *Bridge) recordAuth(ctx context.Context, msg *protocol.BrowserMessage) e
 			// promotion the evidence fence exists to prevent.
 			return nil
 		}
+		// The first probe after this return decides whether the sign-in is
+		// shared, so an earlier probe's window must not swallow it.
+		b.lastSignInReturnAt = b.now()
+		maps.DeleteFunc(b.lastSessionEvidenceAt, func(key string, _ time.Time) bool {
+			return strings.HasSuffix(key, probeWindowSuffix)
+		})
 		if err := b.upsertProfileGate(ctx, evidenceObservationID("auth_returned", msg.MsgID, msg.JobID, elapsed), resolverName, msg.JobID, job.HumanGateLogin, job.HumanGateResolved, `{"source":"auth_returned"}`); err != nil {
 			return err
 		}
@@ -12968,17 +13109,13 @@ func (b *Bridge) claimBoundAutomaticMaterializationEnabled() bool {
 //     that job is admitted per poll even here — a job with several eligible
 //     candidates across revisions/safety domains must not scaffold more
 //     than one at a time while its claim is still unresolved;
-//   - the lease is human AND durably entitled (a fenced entitled_landing
-//     observation applied — not merely auth_returned's state='human', which
-//     only proves an IdP round trip happened, not that it reached entitled
-//     content): every eligible dependent is admitted, since each proceeds
-//     on its own materialization binding without a fresh login wall
-//     (ADR-0022 Decision 6: "successful resolution resumes eligible
-//     siblings through normal daemon scheduling");
-//   - the lease is human and the institution's own page confirmed the session
-//     after that sign-in returned (job.ConfirmedSignInPredicate): admitted the
-//     same way, for that exact profile only, until a paper meets a sign-in page
-//     again;
+//   - the sign-in is shared (job.SharedSignInPredicate): an entitled_landing,
+//     or the institution's own page confirming the session after a paper's
+//     sign-in returned. Every eligible dependent is admitted, whatever the
+//     lease, since each proceeds on its own materialization binding without a
+//     fresh login wall (ADR-0022 Decision 6: "successful resolution resumes
+//     eligible siblings through normal daemon scheduling"). A merely human
+//     lease is not enough: auth_returned only proves an IdP round trip;
 //   - any other state (reserved by a different job, human but neither entitled
 //     nor confirmed, or a lookup failure): parked — this job is a dependent of
 //     an unresolved claim and stays tabless until one of those observations
@@ -13103,6 +13240,9 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 			continue
 		}
 		switch {
+		case b.sharedSignInEvidence(ctx, profile) != "":
+			// Shared (job.SharedSignInPredicate): every eligible dependent
+			// proceeds on its own binding and takes no slot.
 		case !found || lease.State == job.AuthenticationEntryLeaseExpired:
 			// No occupancy, or the last one has ended: fresh arbitration.
 			// Nothing offered an `expired` row to Reserve once, so an
@@ -13136,10 +13276,6 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 				continue
 			}
 			claimSlotUsed[claimID] = true
-		case b.sharedSignInEvidence(ctx, lease, profile) != "":
-			// Landed and entitled, or confirmed for this exact profile by the
-			// library's own page after the sign-in returned: every eligible
-			// dependent proceeds on its own binding.
 		case lease.State == job.AuthenticationEntryLeaseReserved && lease.OwnerID == descriptor.JobID:
 			if claimSlotUsed[claimID] {
 				continue
@@ -13196,7 +13332,8 @@ func (b *Bridge) institutionSignInHeldElsewhere(ctx context.Context, candidate j
 		return false
 	}
 	profile, err := b.jobs.GetInstitutionProfile(ctx, candidate.InstitutionProfileID)
-	if err != nil || profile == nil || profile.AuthenticationClaimID == "" {
+	if err != nil || profile == nil || profile.AuthenticationClaimID == "" ||
+		b.sharedSignInEvidence(ctx, profile) != "" {
 		return false
 	}
 	lease, found, leaseErr := b.jobs.GetAuthenticationEntryLease(ctx, profile.AuthenticationClaimID)
@@ -13233,7 +13370,9 @@ func (b *Bridge) institutionSignInHeldElsewhere(ctx context.Context, candidate j
 		inFlight, err := b.jobs.InstitutionalEffectInFlight(ctx, lease.OwnerBindingID)
 		return err == nil && inFlight
 	case job.AuthenticationEntryLeaseHuman:
-		return b.sharedSignInEvidence(ctx, lease, profile) == ""
+		// The holder's sign-in is over. A paper the operator opened by name
+		// takes the entry at its bind (AuthenticationEntryLeaseInput.Supersede).
+		return !b.explicitlyOpened(ctx, candidate.JobID)
 	case job.AuthenticationEntryLeaseReserved:
 		// A reserved lease is renewed on EVERY same-owner reserve call, so its
 		// deadline is rolling, not absolute: an owner that re-reserves inside

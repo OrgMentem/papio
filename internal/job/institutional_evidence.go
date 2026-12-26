@@ -1041,6 +1041,8 @@ type AuthenticationEntryLeaseInput struct {
 	OwnerID                 string
 	BrowserHolderGeneration int64
 	LeaseUntil              time.Time
+	// Supersede: see supersedes.
+	Supersede bool
 }
 
 type AuthenticationEntryLease struct {
@@ -1097,6 +1099,13 @@ func scanAuthenticationEntryLease(scan func(...any) error) (AuthenticationEntryL
 		l.OwnerTabHint = &v
 	}
 	return l, nil
+}
+
+// The operator asked for one paper by name (AuthenticationEntryLeaseInput.
+// Supersede): a completed sign-in that another paper holds waits for nobody, so
+// the requested paper takes the entry instead of being refused.
+func (in AuthenticationEntryLeaseInput) supersedes(current AuthenticationEntryLease) bool {
+	return in.Supersede && current.OwnerID != in.OwnerID && current.HumanOwnerID != in.OwnerID
 }
 
 func (in AuthenticationEntryLeaseInput) validate() error {
@@ -1167,8 +1176,9 @@ func reserveAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, in Authentic
 			return nil, ownerErr
 		}
 		ownerTerminal := ownerErr == nil && Terminal(ownerState)
+		superseded := current.State == AuthenticationEntryLeaseHuman && in.supersedes(current)
 		humanRevoked := current.State == AuthenticationEntryLeaseHuman &&
-			(current.BrowserHolderGeneration != in.BrowserHolderGeneration || ownerTerminal)
+			(current.BrowserHolderGeneration != in.BrowserHolderGeneration || ownerTerminal || superseded)
 		if current.State == AuthenticationEntryLeaseHuman && !humanRevoked {
 			var verdict ProfileEvidenceVerdict
 			evidenceErr := q.QueryRowContext(ctx, `
@@ -1285,6 +1295,8 @@ func reserveAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, in Authentic
 			switch {
 			case ownerTerminal:
 				reason = ClaimReleaseJobTerminal
+			case superseded:
+				reason = ClaimReleaseOperatorOpen
 			case humanRevoked:
 				reason = ClaimReleaseSignInRevoked
 			}

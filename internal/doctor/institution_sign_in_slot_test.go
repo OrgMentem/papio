@@ -156,6 +156,8 @@ func TestSignInSlotStaysQuietForAConfirmedSignIn(t *testing.T) {
 		query string
 		args  []any
 	}{
+		{`INSERT INTO daemon_authority_key(singleton, hmac_key, created_at, holder_generation)
+			VALUES(1, zeroblob(32), ?, 7)`, []any{store.FormatTime(now)}},
 		{`INSERT INTO institution_profiles(id, configured_name, revision, authority_digest,
 			authentication_claim_id, created_at, updated_at)
 			VALUES('profile-slot','default',1,'digest','auth-claim-slot',?,?)`,
@@ -165,7 +167,6 @@ func TestSignInSlotStaysQuietForAConfirmedSignIn(t *testing.T) {
 			VALUES('slot-return',7,'profile-slot',1,'auth_returned','auth_return',?1,?1,?1),
 			      ('slot-probe',7,'profile-slot',1,'warm_verified','probe',?2,?2,?2)`,
 			[]any{store.FormatTime(now.Add(-2 * time.Minute)), store.FormatTime(now.Add(-time.Minute))}},
-		{`UPDATE authentication_entry_leases SET evidence_observation_id='slot-return'`, nil},
 	} {
 		if _, err := db.DB().ExecContext(context.Background(), stmt.query, stmt.args...); err != nil {
 			t.Fatal(err)

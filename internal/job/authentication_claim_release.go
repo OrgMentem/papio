@@ -41,6 +41,7 @@ const (
 	ClaimReleaseParkedForHuman      = "parked_for_human"
 	ClaimReleaseHolderCannotBind    = "holder_cannot_bind"
 	ClaimReleaseSignInRevoked       = "sign_in_revoked"
+	ClaimReleaseOperatorOpen        = "operator_open"
 )
 
 // entryBindingRetention decides what a release does with the binding that

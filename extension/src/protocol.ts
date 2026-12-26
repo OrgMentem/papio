@@ -311,7 +311,7 @@ export interface AuthPayload {
 /** Timing-only evidence that an institutional resolver session is available.
  * origin_hint is a bare resolver origin and never an IdP path or query. */
 export interface SessionEvidencePayload {
-  evidence: "warm_verified" | "auth_returned";
+  evidence: "warm_verified" | "auth_returned" | "signed_out";
   origin_hint?: string;
   at: string;
 }
@@ -4554,7 +4554,7 @@ function validatePayload(
         at: "required",
       });
       const evidence = str(p, "evidence", "session_evidence", 20);
-      if (evidence !== "warm_verified" && evidence !== "auth_returned") {
+      if (evidence !== "warm_verified" && evidence !== "auth_returned" && evidence !== "signed_out") {
         fail(
           `session_evidence.evidence is invalid: ${JSON.stringify(evidence)}`,
         );

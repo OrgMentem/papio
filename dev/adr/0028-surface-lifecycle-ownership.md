@@ -427,34 +427,70 @@ the identity provider, and two `entitled_landing` records existed.
 
 **Decision.** A completed sign-in is also shared when the library's own page
 confirms the session afterwards
-(`internal/job/shared_sign_in.go:ConfirmedSignInPredicate`). Neither half is
-enough alone. `auth_returned` still resumes nothing, and a keep-alive probe
-still mints no surface and shares nothing without a completed sign-in. All of
-these must hold:
+(`internal/job/shared_sign_in.go:SharedSignInPredicate`). Neither half is enough
+alone. `auth_returned` still resumes nothing, and a keep-alive probe still
+shares nothing without a completed sign-in.
 
-- the entry is `human`, made so by an `auth_returned` of the current browser
-  holder generation;
-- a decisive probe of the configured resolver origin was received after that
-  return, in the same generation, less than 30 minutes ago, for the exact
-  profile and revision (Decision 2: evidence never crosses profiles);
-- no paper of the claim has met a sign-in page since that return, and the
-  profile has not read signed out. A wall withdraws sharing until a later
-  return and then a later probe. This is the 2026-10-14 item 2 rule: a library
-  page that reads signed in does not prove that the publisher route passes.
+*Confirmation and freshness.* All of these must hold:
 
-Admission, the held-elsewhere gate and the bind ask one function
-(`internal/browser/shared_sign_in.go:sharedSignInEvidence`), and the queue
-diagnosis and doctor use the same predicate. A dependent that binds this way
-does not take the owner binding, and the entry is not marked entitled. When the
-owner's own paper exits, the entry is released as before and one waiter
-reserves it at once. The extension's one-unresolved-sign-in latch is unchanged.
-Each shared bind writes `browser.sign_in_shared` with the evidence that allowed
-it, so papers per sign-in can be counted.
+- a paper returned from the identity provider (`auth_returned` from that paper,
+  never the uncorrelated session frame) in the current browser holder
+  generation, on any profile of the authentication claim;
+- a decisive probe of the exact profile and revision was *observed* by the
+  browser after the daemon received that return, and received less than 30
+  minutes ago (Decision 2: evidence never crosses profiles). The extension
+  stamps `session_evidence.at` with the time the page was read.
+
+The sharing does not depend on the entry lease or on the tab of the paper that
+signed in. Fresh probes keep it alive after that paper finishes.
+
+*Revocation.* Both kinds of sharing (this one and `entitled_landing`) end on:
+
+- a sign-out: the extension sends `session_evidence` `evidence=signed_out` when
+  the resolver probe reads signed out, gated on `session_sign_out_v1`, and the
+  daemon records it outside the throttle;
+- a sign-in page (`browser.auth_pending`) that a paper of the claim met on the
+  surface it still holds, until that paper returns and, for a confirmed
+  sign-in, a probe follows that return. This is the 2026-10-14 item 2 rule: a
+  library page that reads signed in does not prove that the publisher route
+  passes;
+- expiry: 30 minutes without a confirming probe, or a new browser holder
+  generation.
+
+*Recovery after a close.* The sign-in page is tied to the surface that met it.
+Closing that tab abandons its claim, so it holds nobody back, and the waiting
+papers proceed without reopening the dismissed one.
+
+*Pacing: openings, not downloads.* While the sign-in is shared, a navigated
+library or publisher surface no longer parks its siblings in the scheduler:
+every paper of one library route has one safety domain, so the park rule held
+the whole queue behind the first article tab. Openings stay one at a time. The
+single effect permit covers route issue to navigation, and the extension's
+one-unresolved-sign-in latch covers navigation until the page settles or a
+download starts. Downloads run in parallel. Open-access domains keep the park
+rule.
+
+The daemon asks the sharing question again when it issues a route. A paper that
+bound behind a sharing since withdrawn takes the free entry, so one paper meets
+the sign-in page; if another paper holds the entry, the daemon releases the
+claim and answers `not_eligible`.
+
+*Explicit open.* An operator who opens a waiting paper by name gets that paper.
+The paper that signed in is focused only while its entry is still `reserved`,
+that is, while it waits at its sign-in. A `human` entry is superseded
+(`operator_open`).
+
+Admission, the held-elsewhere gate, the bind, the route, the claim request, the
+scheduler, the queue diagnosis and doctor use one predicate. A dependent that
+binds this way does not take the owner binding, and the entry is not marked
+entitled. Each shared bind writes `browser.sign_in_shared` with the evidence
+that allowed it, so papers per sign-in can be counted.
 
 The probe that follows a sign-in arrives seconds after the sign-in's own
-`session_evidence`, inside its 60-second window, and both sides dropped it.
-Each side now gives the probe its own window. A probe inside the other frame's
-window is recorded but does not release parked work a second time.
+`session_evidence`, inside its 60-second window. The probe has its own window on
+both sides, which each return opens again; a page read before the return does
+not close it. A probe inside the other frame's window is recorded but does not
+release parked work a second time.
 
 ## Acceptance scenarios
 

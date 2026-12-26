@@ -1770,6 +1770,7 @@ test("hello is the first outgoing frame with a valid msg_id and seq 0", async ()
     "native_click_adoption_v1",
     "agent_navigation_v1",
     "agent_actions_v2",
+    "session_sign_out_v1",
   ]);
 });
 
@@ -22592,10 +22593,99 @@ test("a resolver check that confirms a sign-in is sent inside the sign-in's own 
   expect(h.bridge.emitSessionEvidence("auth_returned", origin)).toBe(true);
   h.clock.now += 5_000;
   expect(h.bridge.emitSessionEvidence("warm_verified", origin)).toBe(true);
-  // Each kind still keeps its own cadence.
-  expect(h.bridge.emitSessionEvidence("auth_returned", origin)).toBe(false);
+  // Each kind keeps its own cadence; another return asks for its own check.
   expect(h.bridge.emitSessionEvidence("warm_verified", origin)).toBe(false);
+  expect(h.bridge.emitSessionEvidence("auth_returned", origin)).toBe(false);
+  expect(h.bridge.emitSessionEvidence("warm_verified", origin)).toBe(true);
 });
+
+test("a sign-out reaches only a daemon that takes it, at once, and a page read before a return holds no later check back", async () => {
+  const origin = "https://resolver.example.edu";
+  const older = makeHarness();
+  await older.bridge.start();
+  await older.port.inbound(helloAck({ features: ["session_evidence_v1"] }));
+  expect(older.bridge.emitSessionEvidence("signed_out", origin)).toBe(false);
+
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["session_evidence_v1", "session_sign_out_v1"] }));
+  expect(h.bridge.emitSessionEvidence("warm_verified", origin)).toBe(true);
+  expect(h.bridge.emitSessionEvidence("signed_out", origin)).toBe(true);
+  expect(h.bridge.emitSessionEvidence("signed_out", origin)).toBe(true);
+  // The check after the next sign-in is news, inside the same minute.
+  expect(h.bridge.emitSessionEvidence("warm_verified", origin)).toBe(true);
+
+  const readBefore = h.clock.now;
+  h.clock.now += 1_000;
+  expect(h.bridge.emitSessionEvidence("auth_returned", origin)).toBe(true);
+  expect(h.bridge.emitSessionEvidence("warm_verified", origin, readBefore)).toBe(true);
+  expect(h.bridge.emitSessionEvidence("warm_verified", origin)).toBe(true);
+});
+
+/** Answers one candidate's claim, bind, route and navigation as the daemon does. */
+async function driveCandidateToNavigated(h: Harness, jobID: string, candidateID: string, bindingID: string): Promise<void> {
+  const reply = async (type: string, request: { payload: Record<string, unknown> }, payload: Record<string, unknown>) =>
+    h.port.inbound({
+      protocol: "papio-browser/1",
+      type,
+      msg_id: `${type}_${bindingID}`,
+      job_id: jobID,
+      seq: 3,
+      payload: { request_id: request.payload["request_id"], claim_id: `claim_${bindingID}`, binding_id: bindingID, ...payload },
+    });
+  const request = async (type: string) => {
+    await settle();
+    const frame = h.frames().find((candidate) => candidate.type === type && candidate.job_id === jobID);
+    if (frame === undefined) throw new Error(`no ${type} for ${jobID}`);
+    return frame;
+  };
+  await reply("institutional_claim_response", await request("institutional_claim_request"), {
+    outcome: "claimed", candidate_id: candidateID, browser_holder_generation: 1, lease_until: "2030-01-01T00:05:00Z",
+  });
+  await reply("institutional_bind_response", await request("institutional_bind_request"), { outcome: "bound" });
+  const route = await request("institutional_route_request");
+  await reply("institutional_route_response", route, {
+    outcome: "issued",
+    route_issuance_ordinal: 1,
+    effect_ordinal: (route.payload["expected_effect_ordinal"] as number) + 1,
+    institutional_request_id: route.payload["institutional_request_id"],
+    url: `https://${PROVIDER_HOST}/${bindingID}`,
+  });
+  await reply("institutional_navigated_response", await request("institutional_navigated_request"), { outcome: "acknowledged" });
+  await settle();
+}
+
+for (const ending of ["settles on its page", "is closed at its sign-in page"] as const)
+  test(`one sign-in per institution: a second candidate on one resolver waits until the first one ${ending}`, async () => {
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(helloAck({
+      features: ["institutional_materialization_v1", "effect_permit_v1", AUTH_CLAIM],
+      resolver_origins: [EVIDENCED_ORIGIN],
+      browser_holder_generation: 1,
+    }));
+    for (const paper of ["a", "b"]) {
+      const offer = candidateOffer(`job_pace_${paper}`, `cand_pace_${paper}`) as { payload: Record<string, unknown> };
+      offer.payload["provider_hosts"] = ["resolver.example.edu", PROVIDER_HOST];
+      await h.port.inbound(offer);
+    }
+    const claimsForB = () => h.frames().filter((frame) => frame.type === "institutional_claim_request" && frame.job_id === "job_pace_b");
+    await driveCandidateToNavigated(h, "job_pace_a", "cand_pace_a", "bind_pace_a");
+    expect(claimsForB()).toHaveLength(0);
+
+    const tabID = h.backend.store.materializations!["job_pace_a"]!.tab_id;
+    if (ending === "settles on its page") {
+      await h.tabs.completeNavigation(tabID, `https://${PROVIDER_HOST}/bind_pace_a`);
+    } else {
+      await h.tabs.userNavigate(tabID, ONE_SIGNIN_IDP);
+      await h.tabs.completeNavigation(tabID, ONE_SIGNIN_IDP);
+      await settle();
+      expect(claimsForB()).toHaveLength(0);
+      await h.tabs.userClose(tabID);
+    }
+    await settle();
+    expect(claimsForB()).toHaveLength(1);
+  });
 
 test("currentSessionEvidence for a job on B is not labelled warm or fresh by A's evidence", async () => {
   const jobA = "job_session_evidence_scope_a";

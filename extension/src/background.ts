@@ -497,6 +497,8 @@ const TRIAGE_COUNTS_SCHEMA_3_FEATURE = "triage_counts_schema_v3";
 const SURFACE_PRESENCE_FEATURE = "surface_presence_v1";
 const WORK_PULSE_FEATURE = "work_pulse_v1";
 const SESSION_EVIDENCE_FEATURE = "session_evidence_v1";
+/** The daemon and its native host accept session_evidence "signed_out". */
+const SESSION_SIGN_OUT_FEATURE = "session_sign_out_v1";
 const DELIVERY_CONTEXT_FEATURE = "delivery_context_v1";
 const PROVIDER_DIRECT_GET_FEATURE = "provider_direct_get_v1";
 const HANDOFF_LINK_FEATURE = "handoff_link_v1";
@@ -11351,6 +11353,12 @@ export class Bridge {
       expectedEffectOrdinal === undefined
     )
       return;
+    // One route at a time per institution: a scaffold bound while another
+    // paper's route has not settled waits for it (wakeSignInSiblings).
+    // Materializations run one at a time, so no other one marks its route
+    // between this check and the navigation below.
+    const routeJob = findByJob(this.store, jobID);
+    if (routeJob !== undefined && (await this.materializationLatched(routeJob))) return;
     const routeResponse = await this.materializationRPC(
       "institutional_route_request",
       "institutional_route_response",
@@ -11475,6 +11483,8 @@ export class Bridge {
         await this.applyMaterialization(jobID, { type: "scaffold_lost" });
         return;
       }
+      // This navigation holds the institution's latch until the page settles.
+      if (findByJob(this.store, jobID)?.requires_auth === true) await this.markSignInRoute(jobID);
       await this.deps.tabs.update(currentTabID, { url: freshURL });
     } catch {
       const currentAfterFailure = this.materializationCorrelation(jobID);
@@ -11493,6 +11503,7 @@ export class Bridge {
       await this.removeMaterializationTab(currentTabID);
       this.releaseHandoffDrive(jobID);
       await this.applyMaterialization(jobID, { type: "scaffold_lost" });
+      await this.settleSignInRoute(jobID);
       return;
     }
     correlation = this.materializationCorrelation(jobID);
@@ -11629,7 +11640,7 @@ export class Bridge {
     if (gated !== undefined && gated.tab_id < 0 && gatedJob?.requires_auth !== false) {
       // One unresolved sign-in per institution: the candidate waits; the end
       // of the other sign-in wakes it (wakeSignInSiblings).
-      if (gatedJob !== undefined && this.signInLatchedFor(this.jobInstitutionOrigin(gatedJob), jobID)) return;
+      if (gatedJob !== undefined && (await this.materializationLatched(gatedJob))) return;
       const gate = await this.signIn.offerGate(jobID);
       if (
         gate === "closed" ||
@@ -15009,6 +15020,7 @@ export class Bridge {
             // Agent actions v2 crosses documents and saves PDFs itself, so it
             // needs filename steering (spec section 1). Firefox keeps v1.
             ...(this.isFirefox() ? [] : [AGENT_ACTIONS_V2_FEATURE]),
+            SESSION_SIGN_OUT_FEATURE,
           ],
         },
         undefined,
@@ -16658,34 +16670,49 @@ export class Bridge {
    * host) or the most recent offer's origin, which need not be the origin
    * that produced this evidence at all. */
   emitSessionEvidence(
-    evidence: "warm_verified" | "auth_returned",
+    evidence: "warm_verified" | "auth_returned" | "signed_out",
     originHint?: string,
+    observedAt?: number,
   ): boolean {
     const now = this.deps.now();
     // One window per kind of evidence: the resolver check that confirms a
     // sign-in follows its auth_returned within seconds, and the daemon shares
     // the sign-in with the institution's other papers only once it hears that
-    // confirmation.
+    // confirmation. A return or a sign-out opens that check's window again, so
+    // the first confirmation after it is never held back. A sign-out is never
+    // throttled: it withdraws the sharing.
+    if (evidence !== "warm_verified")
+      this.sessionEvidenceSentAt.delete(`warm_verified ${originHint ?? ""}`);
+    const returnKey = `returned ${originHint ?? ""}`;
+    if (evidence === "auth_returned") this.sessionEvidenceSentAt.set(returnKey, now);
     const throttleKey = `${evidence} ${originHint ?? ""}`;
     const sentAt = this.sessionEvidenceSentAt.get(throttleKey);
-    if (sentAt !== undefined) {
+    if (evidence !== "signed_out" && sentAt !== undefined) {
       const age = now - sentAt;
       if (age >= 0 && age < SESSION_EVIDENCE_THROTTLE_MS) return false;
     }
     // session_evidence releases parked handoffs, which only the holder owns;
     // the daemon accordingly refuses the frame from a pending session.
+    const features = this.store.daemonFeatures ?? [];
     if (
       !this.holderRole() ||
-      !(this.store.daemonFeatures ?? []).includes(SESSION_EVIDENCE_FEATURE)
+      !features.includes(SESSION_EVIDENCE_FEATURE) ||
+      (evidence === "signed_out" && !features.includes(SESSION_SIGN_OUT_FEATURE))
     )
       return false;
     const payload: Record<string, unknown> = {
       evidence,
-      at: new Date(now).toISOString(),
+      // When the page was read, not when this frame is built: the daemon
+      // counts a check only for a sign-in that returned before it.
+      at: new Date(observedAt ?? now).toISOString(),
     };
     if (isBareHTTPSOrigin(originHint)) payload.origin_hint = originHint;
     if (!this.send("session_evidence", payload)) return false;
-    this.sessionEvidenceSentAt.set(throttleKey, now);
+    // A page read before the last return confirms nothing about it, so it must
+    // not hold back the check that does.
+    const returnedAt = this.sessionEvidenceSentAt.get(returnKey);
+    if (evidence !== "warm_verified" || returnedAt === undefined || (observedAt ?? now) >= returnedAt)
+      this.sessionEvidenceSentAt.set(throttleKey, now);
     return true;
   }
 
@@ -16725,7 +16752,7 @@ export class Bridge {
       lastAuthReturnedAt: now,
       authEvidenceByOrigin: this.withAuthEvidence(s, origin, now),
     }));
-    this.emitSessionEvidence("warm_verified", origin);
+    this.emitSessionEvidence("warm_verified", origin, evidence.observedAt);
     await this.drainQueuedHandoffs(origin, undefined, false);
     await this.reloadAuthenticationHandoffs(origin);
   }
@@ -16797,6 +16824,12 @@ export class Bridge {
     return job.requires_auth === true && this.signInLatchedFor(this.jobInstitutionOrigin(job), job.job_id);
   }
 
+  /** Whether this materialization waits for another paper's sign-in route to
+   * settle. The operator's explicit open of this exact job does not wait. */
+  private async materializationLatched(job: ActiveJob): Promise<boolean> {
+    return this.signInLatched(job) && !(await this.signIn.explicitlyOpened(job.job_id));
+  }
+
   /** signInLatched for an offer whose job record may not exist yet. */
   private signInLatchedFor(origin: string | undefined, jobID: string): boolean {
     if (origin === undefined) return false;
@@ -16831,8 +16864,10 @@ export class Bridge {
    * folded into it. */
   private async wakeSignInSiblings(origin: string | undefined, exceptJobID: string, drain = true): Promise<void> {
     if (origin === undefined) return;
+    // A candidate waits as "accepted" or "queued", with or without its
+    // scaffold; scheduleMaterialization ignores one already navigated.
     for (const other of this.store.activeJobs)
-      if (other.job_id !== exceptJobID && other.status === "queued" && other.requires_auth !== false &&
+      if (other.job_id !== exceptJobID && other.requires_auth !== false &&
         this.materializationCorrelation(other.job_id) !== undefined && this.jobInstitutionOrigin(other) === origin)
         void this.scheduleMaterialization(other.job_id, true);
     if (drain) await this.releaseQueuedHandoffs();
@@ -25301,6 +25336,7 @@ export class Bridge {
       // down — the daemon learns the true set of live surfaces from the
       // reconcile round trip, not from a cancellation it never asked for.
       await this.update((s) => patchJob(s, job.job_id, { tab_id: -1 }));
+      await this.settleSignInRoute(job.job_id);
       return;
     }
     this.releaseHandoffDrive(job.job_id);
@@ -25806,6 +25842,8 @@ export class Bridge {
       early.ids.add(item.id);
       if (early.ids.size > 1) early.ambiguous = true;
       this.downloads.set(earlyJobID, early);
+      // Its route passed: the next paper opens while this one downloads.
+      void this.settleSignInRoute(earlyJobID);
     } else {
       const conflict = this.downloadGrabConflict(item);
       if (conflict !== undefined) {
@@ -28459,12 +28497,14 @@ if (typeof chrome !== "undefined" && chrome.runtime?.id) {
     onFreshSessionEvidence: (evidence: FreshSessionEvidence) => {
       void bridge.recordFreshSessionEvidence(evidence);
     },
-    onOriginAuthenticationChanged: (origin: string, authenticated: boolean) => {
+    onOriginAuthenticationChanged: (origin, authenticated, verdict) => {
       // A committed "no longer authenticated" must retract that origin's
       // release authority now, not let it idle out over AUTH_EVIDENCE_TTL_MS.
       // Signing out is exactly when papio must stop opening queued handoffs
       // into a session that will bounce them to a login wall.
       if (!authenticated) void bridge.revokeAuthEvidence(origin);
+      // The daemon withdraws what that session shared; "unknown" says nothing.
+      if (verdict === "out") bridge.emitSessionEvidence("signed_out", origin);
       void bridge.syncConnectionBadge();
     },
     onOriginPermissionChanged: (origin: string, granted: boolean) => {

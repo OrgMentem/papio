@@ -70,7 +70,8 @@ const candidateSchedulePageSize = 128
 //
 // One candidate is returned per safety domain in each rotation pass. A bound,
 // route-issued, or navigated scaffold suppresses all siblings in that landed
-// domain until the claim settles or is fenced. Current job attempt and exact
+// domain until the claim settles or is fenced; a navigated one stops doing so
+// while the institution's sign-in is shared (SharedSignInPredicate). Current job attempt and exact
 // institution-profile revision are checked in SQL, as are active suppressions
 // and live claims.
 //
@@ -302,7 +303,7 @@ func (js *Store) scheduleEligibleKeysetPage(ctx context.Context, after Candidate
 			SELECT 1 FROM ` + parkedSiblingSurfaceTables + `
 			 WHERE ` + parkedSiblingSurfaceMatches + `
 		  )`
-	args := []any{now, now}
+	args := append([]any{now}, parkedSiblingSurfaceArgs(time.Now())...)
 	if after.CreatedAt != "" || after.CandidateID != "" {
 		where += ` AND (c.created_at > ? OR (c.created_at = ? AND c.id > ?))`
 		args = append(args, after.CreatedAt, after.CreatedAt, after.CandidateID)
@@ -336,11 +337,17 @@ func (js *Store) scheduleEligibleKeysetPage(ctx context.Context, after Candidate
 }
 
 // parkedSiblingSurfaceTables and parkedSiblingSurfaceMatches are the
-// scheduler's park rule for candidate `c`: a bound, route-issued, or navigated
-// scaffold in the same landed safety domain holds every sibling back. The rule
-// is split into its tables and its predicate so HandoffQueueBlocker, which must
-// NAME the sibling rather than only test for one, evaluates exactly what the
-// scheduler evaluates. The predicate's single `?` is the current time.
+// scheduler's park rule for candidate `c` of profile `p`: a bound,
+// route-issued, or navigated scaffold in the same landed safety domain holds
+// every sibling back. Once the sign-in is shared, a navigated library or
+// publisher surface no longer does: every paper of one library route has one
+// domain, so parking behind an open article tab would hold the whole queue.
+// Openings stay one at a time (the single effect permit until the navigation,
+// then the extension's sign-in latch until the page settles). Open-access
+// domains keep the fence. The rule is split into its tables and its predicate
+// so HandoffQueueBlocker, which must NAME the sibling rather than only test for
+// one, evaluates exactly what the scheduler evaluates. The predicate's
+// arguments are parkedSiblingSurfaceArgs.
 const parkedSiblingSurfaceTables = `materialization_claims parked
 			  JOIN browser_candidates sibling ON sibling.id=parked.candidate_id
 			  JOIN jobs parked_job ON parked_job.id=sibling.job_id`
@@ -355,7 +362,13 @@ const parkedSiblingSurfaceMatches = `sibling.safety_domain_id=c.safety_domain_id
 			        WHERE p.claim_id=parked.id
 			          AND p.status IN ('held','unknown_completion')
 			     )
-			   )`
+			   )
+			   AND NOT (parked.phase='navigated' AND c.safety_domain_id NOT LIKE 'oa:%'
+			     AND ` + SharedSignInPredicate + `)`
+
+func parkedSiblingSurfaceArgs(now time.Time) []any {
+	return append([]any{store.FormatTime(now)}, SharedSignInArgs(now)...)
+}
 
 // queueBlockerCandidate selects the job's current eligible candidate `c` on a
 // live profile revision `p` - the only candidate the scheduler could offer, so
@@ -382,8 +395,8 @@ type HandoffQueueBlocker struct {
 // candidate, in the order a poll meets them: the scheduler's safety-domain
 // rule, then (only for an action that requires authentication, as in
 // admitAutomaticMaterializationCandidates) the institution's single sign-in
-// slot. The slot reading mirrors institutionSignInHeldElsewhere: an entitled or
-// confirmed sign-in is shared, and a lapsed reservation or an ended occupancy is free
+// slot. The slot reading mirrors institutionSignInHeldElsewhere: a shared
+// sign-in holds nobody, and a lapsed reservation or an ended occupancy is free
 // unless an institutional effect is still in flight on its binding.
 //
 // It is strictly read-only. GetAuthenticationEntryLease retires a lapsed
@@ -393,8 +406,10 @@ func (js *Store) HandoffQueueBlocker(ctx context.Context, jobID string, requires
 	if strings.TrimSpace(jobID) == "" {
 		return nil, nil
 	}
-	now := store.Now()
+	at := time.Now()
+	now := store.FormatTime(at)
 	var blocker HandoffQueueBlocker
+	args := append([]any{jobID}, parkedSiblingSurfaceArgs(at)...)
 	err := js.S.DB().QueryRowContext(ctx, `SELECT sibling.job_id, parked.phase, parked.updated_at
 		FROM browser_candidates c
 		JOIN institution_profiles p ON p.id=c.institution_profile_id,
@@ -403,7 +418,7 @@ func (js *Store) HandoffQueueBlocker(ctx context.Context, jobID string, requires
 		  AND sibling.job_id<>c.job_id
 		  AND `+parkedSiblingSurfaceMatches+`
 		ORDER BY parked.updated_at, parked.id LIMIT 1`,
-		jobID, now).Scan(&blocker.JobID, &blocker.Phase, &blocker.Since)
+		args...).Scan(&blocker.JobID, &blocker.Phase, &blocker.Since)
 	if err == nil {
 		return &blocker, nil
 	}
@@ -413,6 +428,8 @@ func (js *Store) HandoffQueueBlocker(ctx context.Context, jobID string, requires
 	if !requiresAuth {
 		return nil, nil
 	}
+	args = append([]any{jobID}, SharedSignInArgs(at)...)
+	args = append(args, now, now)
 	err = js.S.DB().QueryRowContext(ctx, `SELECT COALESCE(NULLIF(l.human_owner_id,''), l.owner_id),
 		       COALESCE(m.phase, l.state), COALESCE(m.updated_at, l.updated_at)
 		FROM browser_candidates c
@@ -422,8 +439,9 @@ func (js *Store) HandoffQueueBlocker(ctx context.Context, jobID string, requires
 		      AND m.phase IN ('claimed','bound','route_issued','navigated')
 		WHERE `+queueBlockerCandidate+`
 		  AND l.owner_id<>c.job_id AND COALESCE(l.human_owner_id,'')<>c.job_id
+		  AND NOT `+SharedSignInPredicate+`
 		  AND (
-		    (l.state='human' AND COALESCE(l.entitled_at,'')='' AND NOT (`+ConfirmedSignInPredicate+`))
+		    l.state='human'
 		    OR (l.state='reserved' AND (l.lease_until IS NULL OR l.lease_until > ?))
 		    OR (l.state IN ('reserved','expired') AND EXISTS (SELECT 1 FROM effect_permits e
 		        WHERE e.binding_id=l.owner_binding_id AND e.effect_kind='institutional'
@@ -431,7 +449,7 @@ func (js *Store) HandoffQueueBlocker(ctx context.Context, jobID string, requires
 		    OR (l.state='expired' AND l.lease_until > ? AND COALESCE(l.owner_binding_id,'')<>'')
 		  )
 		ORDER BY c.created_at, c.id LIMIT 1`,
-		jobID, ConfirmedSignInCutoff(time.Now()), now, now).Scan(&blocker.JobID, &blocker.Phase, &blocker.Since)
+		args...).Scan(&blocker.JobID, &blocker.Phase, &blocker.Since)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

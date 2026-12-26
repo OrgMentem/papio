@@ -2409,8 +2409,9 @@ func semverLess(a, b string) bool {
 // A holder becomes permanent in exactly one shape. A lease reaches the human
 // window with a BOUND surface, which earns lease_until=NULL - the unbounded
 // window a real human needs (institutional_evidence.go's §4.5 rule). It is
-// released when that surface closes, or shared the moment the sign-in lands
-// and is marked entitled or confirmed (job.ConfirmedSignInPredicate). A tab that stays open behind a sign-in nobody
+// released when that surface closes, or shared once the sign-in lands on
+// entitled content or the library's page confirms it
+// (job.SharedSignInPredicate). A tab that stays open behind a sign-in nobody
 // completes satisfies neither, so the slot is held with no deadline.
 //
 // papio deliberately does not evict it on a timer. Measured live 2026-08-23:
@@ -2425,6 +2426,9 @@ func checkInstitutionSignInSlot(ctx context.Context, db *store.Store, add func(s
 	if db == nil {
 		return
 	}
+	sharedArgs := job.SharedSignInArgs(time.Now())
+	args := append([]any{app.OABrowserHandoffDetail + "%"}, sharedArgs...)
+	args = append(args, sharedArgs...)
 	rows, err := db.DB().QueryContext(ctx, `
 		SELECT COALESCE(NULLIF(l.human_owner_id, ''), l.owner_id), COALESCE(l.entitled_at, ''),
 		       (SELECT COUNT(*) FROM human_actions a
@@ -2438,12 +2442,22 @@ func checkInstitutionSignInSlot(ctx context.Context, db *store.Store, add func(s
 		 WHERE l.state = 'human' AND l.lease_until IS NULL
 		   AND (l.entitled_at IS NULL OR l.entitled_at = '')
 		   AND l.owner_binding_id IS NOT NULL AND l.owner_binding_id <> ''
-		   -- A sign-in the library's own page confirmed is shared too.
-		   AND NOT EXISTS (SELECT 1 FROM institution_profiles p
-		         WHERE p.authentication_claim_id = l.authentication_claim_id
-		           AND (p.tombstoned_at IS NULL OR p.tombstoned_at = '')
-		           AND `+job.ConfirmedSignInPredicate+`)`,
-		app.OABrowserHandoffDetail+"%", job.ConfirmedSignInCutoff(time.Now()))
+		   -- Admission shares per profile: warn unless some profile of the
+		   -- claim is shared and every paper waiting behind it is on a shared one.
+		   AND (NOT EXISTS (SELECT 1 FROM institution_profiles p
+		          WHERE p.authentication_claim_id = l.authentication_claim_id
+		            AND (p.tombstoned_at IS NULL OR p.tombstoned_at = '')
+		            AND `+job.SharedSignInPredicate+`)
+		     OR EXISTS (SELECT 1 FROM institution_profiles p
+		          JOIN browser_candidates w ON w.institution_profile_id = p.id
+		           AND w.status IN ('eligible','claimed','materializing')
+		          JOIN human_actions h ON h.job_id = w.job_id
+		           AND h.status = 'open' AND h.kind = 'openurl_handoff'
+		          WHERE p.authentication_claim_id = l.authentication_claim_id
+		            AND (p.tombstoned_at IS NULL OR p.tombstoned_at = '')
+		            AND w.job_id <> COALESCE(NULLIF(l.human_owner_id, ''), l.owner_id)
+		            AND NOT `+job.SharedSignInPredicate+`))`,
+		args...)
 	if err != nil {
 		add("institution_sign_in_slot", Warn,
 			"papio could not read which paper holds the institution's sign-in slot",

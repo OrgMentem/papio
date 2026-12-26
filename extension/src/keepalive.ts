@@ -209,7 +209,7 @@ export interface KeepaliveOptions {
   onFreshSessionEvidence?(evidence: FreshSessionEvidence): void;
   /** Committed authentication state changed for one configured origin.
    * Badge and UI state only — never a release trigger. */
-  onOriginAuthenticationChanged?(origin: string, authenticated: boolean): void;
+  onOriginAuthenticationChanged?(origin: string, authenticated: boolean, verdict: SessionVerdict): void;
   /** Effective resolver host access changed. A revocation retracts local
    * release authority but never writes a signed-out verdict. */
   onOriginPermissionChanged?(origin: string, granted: boolean): void;
@@ -2060,7 +2060,7 @@ export class KeepaliveManager {
         this.options.onFreshSessionEvidence?.({ origin, observedAt: now, generation, source });
       }
       if (authenticated !== prior && this.isConfiguredMember(origin)) {
-        this.options.onOriginAuthenticationChanged?.(origin, authenticated);
+        this.options.onOriginAuthenticationChanged?.(origin, authenticated, reduction.verdict);
       }
     } else {
       // Verdict preserved: an incomplete/failed/empty/stale scan is not evidence.
