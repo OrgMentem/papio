@@ -6521,7 +6521,7 @@ func (b *Bridge) canonicalJobProbe(ctx context.Context, kind, value, stateClause
 		SELECT j.id
 		FROM jobs j
 		JOIN identifiers i ON i.work_request_id = j.work_request_id
-		WHERE i.kind = ? AND i.value = ? AND `+stateClause+`
+		WHERE i.kind = ? AND i.value = ? AND `+job.IdentifierNamesWork+` AND `+stateClause+`
 		ORDER BY j.created_at DESC
 		LIMIT 1`, kind, value).Scan(&jobID)
 	if errors.Is(err, sql.ErrNoRows) {

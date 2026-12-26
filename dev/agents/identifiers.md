@@ -34,6 +34,10 @@ Read this reference before work in this area. Paths in code spans and commands a
   no version axis, and `PMC123.2` is refused. An OpenURL cannot carry one:
   `Work.HasInstitutionalIdentifier` is false for a PMCID-only work, and Europe PMC's record
   supplies the DOI or PMID a handoff needs.
+- **A PMCID beside another identifier is unverified.** *papio* does not check the pair at
+  submit, so such a PMCID joins no live job (`job.IdentifierNamesWork`) and enters no
+  ownership query (`ownership.Query.WithPMCID`) until one source record carries it with the
+  same DOI or PMID (`job.Store.VerifyPMCID`). Zotio has no PMCID lookup.
 - **A bare ten-digit string must stay an error.** It is simultaneously a valid ISBN-10
   (`isbnDigitsRE`) and a valid PMID (`pmidRE`), so the bare path caps PMIDs at nine digits
   while `--pmid` accepts ten — the flag already states the scheme, the bare form cannot.

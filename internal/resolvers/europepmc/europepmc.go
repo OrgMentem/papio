@@ -42,6 +42,9 @@ type Options struct {
 	Client           HTTPClient
 	BaseURL          string
 	MaxResponseBytes int64
+	// Admit charges one more request to the source's budget. The caller of
+	// Resolve charges the first; a fallback query is a second one.
+	Admit func(context.Context) error
 }
 
 // Resolver implements resolver.Resolver using Europe PMC's REST search.
@@ -49,6 +52,7 @@ type Resolver struct {
 	client  HTTPClient
 	baseURL string
 	maxBody int64
+	admit   func(context.Context) error
 }
 
 var _ resolver.Resolver = (*Resolver)(nil)
@@ -63,7 +67,7 @@ func NewWithOptions(opts Options) *Resolver {
 	if maxBody <= 0 {
 		maxBody = defaultMaxBody
 	}
-	return &Resolver{client: opts.Client, baseURL: baseURL, maxBody: maxBody}
+	return &Resolver{client: opts.Client, baseURL: baseURL, maxBody: maxBody, admit: opts.Admit}
 }
 
 // Name identifies this adapter to the resolver registry.
@@ -92,10 +96,16 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 	license := reuseLicense(result.License)
 	sourceID := safeEvidenceValue(strings.TrimSpace(result.Source) + "/" + strings.TrimSpace(result.ID))
 	resolved := resolvedWork(result)
-	version := resolver.VersionPublished
 	if mode == matchPMCID {
 		resolved.PMCID = result.pmcid()
-		version = result.pmcVersion()
+	}
+	// The record's author-manuscript flag describes the copy PMC holds. A
+	// publisher link beside it is still the version of record.
+	versionOf := func(link string) string {
+		if mode == matchPMCID && linksPMCCopy(link) {
+			return result.pmcVersion()
+		}
+		return resolver.VersionPublished
 	}
 
 	var pdfEntries []fullTextURL
@@ -127,7 +137,7 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 			Source:             "europepmc",
 			URL:                strings.TrimSpace(ft.URL),
 			Landing:            htmlLanding,
-			Version:            version,
+			Version:            versionOf(ft.URL),
 			AccessBasis:        resolver.AccessOpen,
 			ReuseLicense:       license,
 			ExpectedMIME:       "application/pdf",
@@ -153,7 +163,7 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 			Source:             "europepmc",
 			URL:                htmlLanding,
 			Landing:            "",
-			Version:            version,
+			Version:            versionOf(htmlLanding),
 			AccessBasis:        resolver.AccessOpen,
 			ReuseLicense:       license,
 			ExpectedMIME:       "text/html",

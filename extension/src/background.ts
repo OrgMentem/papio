@@ -12390,9 +12390,15 @@ export class Bridge {
     ) {
       return failure("scan_failed", "Could not scan the page");
     }
+    // Which rows may be offered is known only from a current hello.
+    if (
+      !this.hasCurrentHello() &&
+      scanned.papers.some((paper) => paper.identifier?.kind === "pmcid")
+    )
+      await this.ensureConnected();
     return {
       ok: true,
-      // An older daemon refuses a whole status request over one PMCID row.
+      // An older daemon or native host cannot read a PMCID row.
       items: this.pageBulkPMCIDAvailable()
         ? scanned.papers
         : scanned.papers.filter((paper) => paper.identifier?.kind !== "pmcid"),
@@ -13316,17 +13322,19 @@ export class Bridge {
   }): Promise<
     BrokerReply<{ items: PageBulkStatusItem[]; truncated: boolean }>
   > {
-    // The scan already withholds these rows; this covers a daemon that was
-    // replaced by an older one while the workspace was open.
-    if (
-      !this.pageBulkPMCIDAvailable() &&
-      request.identifiers.some((identifier) => identifier.kind === "pmcid")
-    )
-      return failure(
-        "pmcid_unsupported",
-        "This papio daemon cannot read PubMed Central IDs — rescan the page, or update papio",
-      );
-    const result = await this.requestCorrelated("page_bulk_status_request", request);
+    // The host and the daemon must both read a "pmcid" row, and either can be
+    // replaced while the workspace is open, so each send is built from the
+    // features of the hello it follows. A row left out keeps no status.
+    let sent = request.identifiers;
+    const result = await this.requestCorrelated("page_bulk_status_request", request, {
+      rebuild: () => {
+        sent = this.pageBulkPMCIDAvailable()
+          ? request.identifiers
+          : request.identifiers.filter((identifier) => identifier.kind !== "pmcid");
+        return sent.length === 0 ? null : { ...request, identifiers: sent };
+      },
+    });
+    if (sent.length === 0) return { ok: true, items: [], truncated: false };
     if (result.kind !== "response" || result.payload === undefined)
       return this.nativeFailure(result);
     if (result.code !== undefined)

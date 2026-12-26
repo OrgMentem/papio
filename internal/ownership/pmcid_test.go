@@ -24,6 +24,10 @@ func TestPMCIDMatchesExactly(t *testing.T) {
 		}
 	}
 	base := QueryFor("10.1234/x", "", "", VersionAny, "")
+	// Beside another identifier the PMCID is unverified, so it is not asked.
+	if got := base.WithPMCID("PMC12345"); !reflect.DeepEqual(got, base) {
+		t.Errorf("DOI query took the PMCID: %+v", got)
+	}
 	if got := base.WithPMCID(""); !reflect.DeepEqual(got, base) {
 		t.Errorf("an empty PMCID changed the query: %+v", got)
 	}

@@ -751,6 +751,22 @@ func classifyBatchOwnership(ctx context.Context, caller Caller, requests []proto
 	if len(result.Works) != len(requests) {
 		return nil, fmt.Errorf("Zotio ownership lookup returned %d results for %d works", len(result.Works), len(requests))
 	}
+	// Zotio has no PMCID lookup, so it answers not_owned for such a work
+	// without having looked. The work is still acquired; say it was not checked.
+	unchecked := 0
+	for _, request := range requests {
+		ids := request.Identifiers
+		if ids != nil && ids.PMCID != "" && ids.DOI == "" && ids.PMID == "" && ids.ArXiv == "" && ids.ISBN == "" {
+			unchecked++
+		}
+	}
+	if unchecked != 0 {
+		warning := fmt.Sprintf("%d work(s) named only by PMCID were not checked against Zotero", unchecked)
+		if result.StalenessWarning != "" {
+			warning = result.StalenessWarning + "; " + warning
+		}
+		result.StalenessWarning = warning
+	}
 	return &result, nil
 }
 

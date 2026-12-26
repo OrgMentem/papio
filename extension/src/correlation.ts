@@ -278,6 +278,10 @@ export interface NativeRequestResult {
 export interface CorrelatedRequestOptions {
   jobID?: string | undefined;
   requestID?: string | undefined;
+  /** For a body that depends on what the hello advertised: run once per
+   * attempt, after the current hello, and sent in place of `payload`. A null
+   * result has nothing to send. */
+  rebuild?: (() => Record<string, unknown> | null) | undefined;
 }
 
 export type CorrelationInboundDisposition =
@@ -340,7 +344,9 @@ export class NativeRequestCorrelation {
           message: "This daemon does not support the requested inbox feature",
         };
       }
-      const result = await this.send(kind, payload, policy, options);
+      const body = options.rebuild === undefined ? payload : options.rebuild();
+      if (body === null) return { kind: "response" };
+      const result = await this.send(kind, body, policy, options);
       if (result.kind !== "transport" || attempt + 1 === attempts) return result;
     }
     return {

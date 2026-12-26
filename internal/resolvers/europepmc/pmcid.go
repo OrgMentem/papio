@@ -19,6 +19,7 @@ const renderedPDFURL = "https://europepmc.org/api/getPdf?pmcid="
 // PMCID no record echoes, or whose record contradicts the work's DOI or PMID,
 // falls back to the query the work would have made without one.
 func (r *Resolver) find(ctx context.Context, requested work.Work) (*epmcResult, matchMode, error) {
+	asked := false
 	if pmcid, err := work.NormalizePMCID(requested.PMCID); err == nil {
 		result, err := r.findOne(ctx, "PMCID:"+pmcid, matchPMCID, requested, "core")
 		if err != nil {
@@ -27,10 +28,16 @@ func (r *Resolver) find(ctx context.Context, requested work.Work) (*epmcResult, 
 		if result != nil && !result.contradicts(requested) {
 			return result, matchPMCID, nil
 		}
+		asked = true
 	}
 	queryString, mode := buildQuery(requested)
 	if queryString == "" {
 		return nil, mode, nil
+	}
+	if asked && r.admit != nil {
+		if err := r.admit(ctx); err != nil {
+			return nil, mode, err
+		}
 	}
 	result, err := r.findOne(ctx, queryString, mode, requested, "core")
 	return result, mode, err
@@ -66,6 +73,19 @@ func (result *epmcResult) contradicts(requested work.Work) bool {
 	record := resolvedWork(result)
 	return (requested.DOI != "" && record.DOI != "" && !strings.EqualFold(requested.DOI, record.DOI)) ||
 		(requested.PMID != "" && record.PMID != "" && requested.PMID != record.PMID)
+}
+
+// linksPMCCopy reports a link to the copy PubMed Central or Europe PMC hosts.
+func linksPMCCopy(link string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(link))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "europepmc.org", "www.europepmc.org", "pmc.ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov":
+		return true
+	}
+	return false
 }
 
 // pmcid returns the record's own canonical PMCID, or "".

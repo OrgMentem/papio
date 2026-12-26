@@ -220,7 +220,7 @@ func (r *UnavailableRecheck) sameWorkAlreadyActiveOrDelivered(ctx context.Contex
 		SELECT EXISTS (
 			SELECT 1 FROM jobs j
 			JOIN identifiers i ON i.work_request_id = j.work_request_id
-			WHERE i.kind = ? AND i.value = ? AND j.id != ?
+			WHERE i.kind = ? AND i.value = ? AND j.id != ? AND `+job.IdentifierNamesWork+`
 			  AND j.state NOT IN (?, ?, ?)
 		)`, kind, value, row.ID, job.StateUnavailable, job.StateFailed, job.StateCancelled).Scan(&exists)
 	return exists, err

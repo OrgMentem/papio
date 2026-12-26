@@ -16437,7 +16437,7 @@ test("a first scan of a never-before-scanned HTTPS origin reads the page and per
   expect(Object.keys(h.pageBulkScans.current.byId)).toEqual([result.snapshot.scanId]);
 });
 
-test("PMCID rows are withheld from a daemon that did not advertise them", async () => {
+test("PMCID rows are offered and sent only after a hello that advertises them", async () => {
   const row = (kind: "doi" | "pmcid", value: string) => ({
     localId: kind,
     detector: "generic-identifiers/1",
@@ -16445,12 +16445,19 @@ test("PMCID rows are withheld from a daemon that did not advertise them", async 
     label: "A paper",
     occurrences: 1,
   });
+  const ask = [
+    { local_id: "doi", kind: "doi" as const, value: "10.1234/a" },
+    { local_id: "pmcid", kind: "pmcid" as const, value: "PMC7000001" },
+  ];
   for (const supported of [false, true]) {
     const h = makeHarness();
-    // Private worker state: the features of the last hello_ack.
-    Object.assign((h.bridge as unknown as { store: object }).store, {
-      daemonFeatures: supported ? ["page_bulk_pmcid_v1"] : [],
-    });
+    await h.bridge.start();
+    await h.port.inbound(
+      helloAck({
+        daemon_version: CURRENT_DAEMON,
+        features: ["page_bulk_acquire_v1", ...(supported ? ["page_bulk_pmcid_v1"] : [])],
+      }),
+    );
     h.deps.scripting.executeScript = async () => [
       {
         result: {
@@ -16466,15 +16473,14 @@ test("PMCID rows are withheld from a daemon that did not advertise them", async 
     expect(scanned.snapshot.items.map((item) => item.localId)).toEqual(
       supported ? ["doi", "pmcid"] : ["doi"],
     );
-    if (supported) continue;
-    // A row scanned before the daemon was downgraded must not reach it either:
-    // that daemon refuses the frame, not just the row.
-    await expect(
-      h.bridge.requestPageBulkStatus({
-        scan_id: "scan-1",
-        identifiers: [{ local_id: "pmcid", kind: "pmcid", value: "PMC7000001" }],
-      }),
-    ).resolves.toMatchObject({ ok: false, error: { code: "pmcid_unsupported" } });
+    // A row scanned before a downgrade must not reach the older side, which
+    // refuses the frame; the other rows are still asked about.
+    const posted = h.port.posted.length;
+    void h.bridge.requestPageBulkStatus({ scan_id: "scan-bulk-pmcid001", identifiers: ask });
+    const sent = await h.port.waitForFrame("page_bulk_status_request", posted);
+    expect(
+      (sent.payload as { identifiers: { local_id: string }[] }).identifiers.map((id) => id.local_id),
+    ).toEqual(supported ? ["doi", "pmcid"] : ["doi"]);
   }
 });
 

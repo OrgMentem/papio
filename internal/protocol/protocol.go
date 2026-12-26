@@ -1442,6 +1442,7 @@ const LegacyHelloAckFeatures = 32
 // feature only to a session whose host declared it.
 var HostRelayedFeatures = []string{
 	// One line per feature, the same name the daemon advertises.
+	PageBulkPMCIDFeature, // a "pmcid" row in page_bulk status and start frames
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and

@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -130,5 +131,39 @@ func TestPMCIDJobsConvergeAndSurviveRecheck(t *testing.T) {
 	}
 	if ids := unavailableWorkRequest(row).Identifiers; ids == nil || ids.PMCID != pmcidOnly {
 		t.Fatalf("recheck identifiers = %+v, want the PMCID kept", ids)
+	}
+}
+
+// A caller can put paper B's PMCID beside paper A's DOI. A later request for B
+// by PMCID must not be answered with A's job; a PMCID whose record names the
+// same DOI does name the job.
+func TestOnlyAConfirmedPMCIDJoinsAJobSubmittedWithADOI(t *testing.T) {
+	for _, test := range []struct {
+		name, doi string
+		joins     bool
+	}{
+		{"the record names another DOI", "10.1234/another.paper", false},
+		{"the record names the same DOI", pmcidOnlyDOI, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			svc, jobs, _ := europePMCService(t, pmcidRecord("Y"))
+			// A download that fails for now keeps the first job live.
+			svc.Fetch = func(context.Context, resolver.Candidate, string) (fetch.Result, error) {
+				return fetch.Result{}, &resolver.TemporaryError{Err: errors.New("synthetic outage")}
+			}
+			request := pmcidRequest("wr_pmcid_beside_doi")
+			request.Identifiers.DOI = test.doi
+			first := processOnce(t, svc, jobs, request)
+			if job.Terminal(first.State) {
+				t.Fatalf("first job = %q, want it live", first.State)
+			}
+			second, err := svc.Submit(context.Background(), pmcidRequest("wr_pmcid_alone"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (second == first.ID) != test.joins {
+				t.Fatalf("joined = %t, want %t", second == first.ID, test.joins)
+			}
+		})
 	}
 }

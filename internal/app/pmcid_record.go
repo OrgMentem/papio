@@ -3,6 +3,8 @@ package app
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"papio/internal/resolver"
 	"papio/internal/work"
@@ -12,6 +14,17 @@ import (
 // record echoed the requested PMCID.
 type PMCIDLookup interface {
 	LookupPMCID(ctx context.Context, pmcid string) (work.Work, bool, error)
+}
+
+// confirmsPMCID reports that one source record carries the work's PMCID
+// together with a DOI or PMID the work holds, which is what lets the PMCID
+// name this job to a later request (job.IdentifierNamesWork).
+func confirmsPMCID(w work.Work, candidates []resolver.Candidate) bool {
+	return w.PMCID != "" && slices.ContainsFunc(candidates, func(c resolver.Candidate) bool {
+		record := c.ResolvedWork
+		return c.Authority == resolver.AuthorityExactEcho && record.PMCID == w.PMCID &&
+			((w.DOI != "" && strings.EqualFold(record.DOI, w.DOI)) || (w.PMID != "" && record.PMID == w.PMID))
+	})
 }
 
 // recordLookup is one identifier-keyed bibliographic record lookup.

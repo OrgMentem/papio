@@ -3,9 +3,9 @@ package store_test
 
 import "testing"
 
-// 0067 rebuilds identifiers to widen the kind CHECK. Every row must survive
+// 0068 rebuilds identifiers to widen the kind CHECK. Every row must survive
 // with its raw value and provenance, and the table's own constraints with it.
-func TestSchema67RebuildsIdentifiersForPMCID(t *testing.T) {
+func TestSchema68RebuildsIdentifiersForPMCID(t *testing.T) {
 	t.Parallel()
 	db := openFixture(t, 66, `
 		INSERT INTO work_requests(id, created_at, desired_version) VALUES

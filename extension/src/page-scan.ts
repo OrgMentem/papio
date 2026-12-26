@@ -73,7 +73,7 @@ export function scanDocument(root: Document | Element | string = document, tabUR
   const DOI_TEXT_RE = /10\.\d{4,}\/\S+/g;
   const ARXIV_LABELED_RE = /\barXiv\s*:\s*([a-zA-Z0-9./-]+)/gi;
   const PMID_LABELED_RE = /\bPMID\s*:\s*(\d+)/gi;
-  const PMCID_LABELED_RE = /\bPMCID\s*:\s*(PMC[1-9]\d{0,9})(?!\d|\.\d)/gi;
+  const PMCID_LABELED_RE = /\bPMCID\s*:\s*(PMC[1-9]\d{0,9})(?![\w]|[.-]\w)/gi;
   // Mirrors `DOI_STRICT_RE` in deliver.ts. `\S` was too broad: it admits the URL
   // delimiters `& =`, so a path-carried query fragment could land inside the
   // identifier. This function cannot IMPORT the authoritative extractor —

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"slices"
 )
 
 // Registry is the daemon's configured set of holdings providers, shared by
@@ -97,11 +96,16 @@ func QueryFor(doi, arxiv, pmid, desiredVersion, entityKind string) Query {
 	return query
 }
 
-// WithPMCID adds a PMCID to a query, dropping one papio cannot match exactly.
-// It comes last so the claims of a query without one keep their order.
+// WithPMCID adds a PMCID to a query that names its work by nothing else,
+// dropping one papio cannot match exactly. papio does not check a caller's
+// PMCID against the DOI or PMID beside it, and a wrong one would report the
+// requested paper as held because the library holds another.
 func (q Query) WithPMCID(pmcid string) Query {
+	if len(q.Identifiers) != 0 {
+		return q
+	}
 	if id, ok := NormalizeIdentifier(Identifier{Kind: KindPMCID, Value: pmcid}); ok {
-		q.Identifiers = append(slices.Clone(q.Identifiers), id)
+		q.Identifiers = []Identifier{id}
 	}
 	return q
 }

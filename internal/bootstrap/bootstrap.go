@@ -837,7 +837,12 @@ func resolverEntries(cfg config.Config, budgets *budget.Manager, client *fetch.S
 	source := selectSourcePolicies(cfg, views)
 	return []app.ResolverEntry{
 		{Adapter: arxiv.NewWithOptions(arxiv.Options{Client: client, BaseURL: cfg.Sources[config.SourceArXiv].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceArXiv)},
-		{Adapter: europepmc.NewWithOptions(europepmc.Options{Client: client, BaseURL: cfg.Sources[config.SourceEuropePMC].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceEuropePMC)},
+		{Adapter: europepmc.NewWithOptions(europepmc.Options{
+			Client: client, BaseURL: cfg.Sources[config.SourceEuropePMC].BaseURLForDev,
+			Admit: func(ctx context.Context) error {
+				return budgets.Acquire(ctx, config.SourceEuropePMC, source.SourcePolicy(config.SourceEuropePMC), 0)
+			},
+		}), Policy: source.SourcePolicy(config.SourceEuropePMC)},
 		{Adapter: unpaywall.NewWithOptions(unpaywall.Options{Client: client, ContactEmail: cfg.Email, BaseURL: cfg.Sources[config.SourceUnpaywall].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceUnpaywall)},
 		{Adapter: openalex.NewWithOptions(openalex.Options{Client: mustOpenAlexClient(budgets, cfg, source), ContactEmail: cfg.Email, APIKey: source.SourcePolicy(config.SourceOpenAlex).APIKey, BaseURL: cfg.Sources[config.SourceOpenAlex].BaseURLForDev, SiblingTitleSearch: cfg.Sources[config.SourceOpenAlex].SiblingTitleSearch}), Policy: source.SourcePolicy(config.SourceOpenAlex)},
 		{Adapter: semanticscholar.NewWithOptions(semanticscholar.Options{Client: client, APIKey: source.SourcePolicy(config.SourceSemanticScholar).APIKey, BaseURL: cfg.Sources[config.SourceSemanticScholar].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceSemanticScholar)},

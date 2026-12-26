@@ -705,6 +705,7 @@ test("a PMC URL that is not an article page, and a bare number, name no paper", 
       <li><a href="https://pmc.ncbi.nlm.nih.gov/articles/7000001/">Digits</a></li>
       <li><a href="https://pmc.example.org/articles/PMC7000001/">Other host</a></li>
       <li>PMCID: 7000001 and PMC7000001 and PMCID: PMC7000001.2</li>
+      <li>PMCID: PMC7000001abc and PMCID: PMC7000001-2</li>
     </ul>`),
   );
   expect(result.papers).toEqual([]);

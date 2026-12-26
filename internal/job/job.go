@@ -779,6 +779,26 @@ func liveJobForRequest(ctx context.Context, tx *sql.Tx, requestID string) (strin
 		`SELECT id, state FROM jobs WHERE work_request_id = ? ORDER BY created_at DESC`, requestID)
 }
 
+// IdentifierNamesWork is the SQL condition, on identifiers alias i, that a row
+// may name its job's work to another request. papio does not check a caller's
+// PMCID against the DOI or PMID beside it, and a wrong one would hand that job
+// to a request for another paper. A PMCID therefore counts only when a record
+// confirmed it, or when the caller submitted no other identifier.
+const IdentifierNamesWork = `(i.kind != 'pmcid' OR i.provenance != 'submitted' OR NOT EXISTS (
+	SELECT 1 FROM identifiers o
+	WHERE o.work_request_id = i.work_request_id AND o.kind != 'pmcid' AND o.provenance = 'submitted'))`
+
+// VerifyPMCID records that a source record carries the job's PMCID together
+// with the DOI or PMID the job already holds.
+func (js *Store) VerifyPMCID(ctx context.Context, jobID, pmcid string) error {
+	_, err := js.S.DB().ExecContext(ctx, `
+		UPDATE identifiers SET provenance = ?
+		WHERE kind = 'pmcid' AND value = ? AND provenance = ?
+		  AND work_request_id = (SELECT work_request_id FROM jobs WHERE id = ?)`,
+		string(ProvenanceVerified), pmcid, string(ProvenanceSubmitted), jobID)
+	return err
+}
+
 func liveJobForCanonicalWork(ctx context.Context, tx *sql.Tx, w work.Work) (string, error) {
 	kind, value, ok := strings.Cut(w.Describe(), ":")
 	if !ok {
@@ -792,7 +812,7 @@ func liveJobForCanonicalWork(ctx context.Context, tx *sql.Tx, w work.Work) (stri
 	return firstLiveJob(ctx, tx, `
 		SELECT j.id, j.state FROM jobs j
 		JOIN identifiers i ON i.work_request_id = j.work_request_id
-		WHERE i.kind = ? AND i.value = ?
+		WHERE i.kind = ? AND i.value = ? AND `+IdentifierNamesWork+`
 		ORDER BY j.created_at DESC`, kind, value)
 }
 
@@ -850,7 +870,7 @@ func liveJobForCanonicalWorkExcept(ctx context.Context, tx *sql.Tx, w work.Work,
 	return firstLiveJob(ctx, tx, `
 		SELECT j.id, j.state FROM jobs j
 		JOIN identifiers i ON i.work_request_id = j.work_request_id
-		WHERE i.kind = ? AND i.value = ? AND j.id != ?
+		WHERE i.kind = ? AND i.value = ? AND j.id != ? AND `+IdentifierNamesWork+`
 		ORDER BY j.created_at DESC`, kind, value, exclude)
 }
 
@@ -880,7 +900,7 @@ func supersededJobsForCanonicalWork(ctx context.Context, tx *sql.Tx, w work.Work
 		rows, err := tx.QueryContext(ctx, `
 			SELECT j.id, j.state FROM jobs j
 			JOIN identifiers i ON i.work_request_id = j.work_request_id
-			WHERE i.kind = ? AND i.value = ?
+			WHERE i.kind = ? AND i.value = ? AND `+IdentifierNamesWork+`
 			ORDER BY j.created_at DESC`, kind, value)
 		if err != nil {
 			return nil, err

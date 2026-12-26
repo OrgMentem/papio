@@ -126,7 +126,11 @@ func newBridgeWithHoldingsAndZotio(t *testing.T, holdings holdingsProvider, zoti
 			Identity:   pdf.IdentityDecision{Result: pdf.IdentityPass, Evidence: []string{"doi match"}},
 		}, nil
 	}
-	return NewBridge(jobs, svc, triageService, &watch.Runner{Store: watches}, previewServer, captureStore, holdings, zotioService, cfg, "0.1.0-test"), jobs, cfg, data
+	bridge := NewBridge(jobs, svc, triageService, &watch.Runner{Store: watches}, previewServer, captureStore, holdings, zotioService, cfg, "0.1.0-test")
+	// These tests stand for a native host as new as the daemon; the host gate
+	// has its own test (host_features_test.go).
+	bridge.hostRelayed = nil
+	return bridge, jobs, cfg, data
 }
 
 func handoffWork() work.Work {

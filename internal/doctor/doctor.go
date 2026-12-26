@@ -714,6 +714,7 @@ func duplicateLiveWorks(ctx context.Context, db *store.Store) (int, int, error) 
 		    FROM identifiers i
 		    JOIN jobs j ON j.work_request_id = i.work_request_id
 		   WHERE j.state NOT IN ('ready','imported','unavailable','failed','cancelled')
+		     AND `+job.IdentifierNamesWork+`
 		), dup AS (
 		  SELECT kind, value FROM live
 		   GROUP BY kind, value HAVING COUNT(*) > 1

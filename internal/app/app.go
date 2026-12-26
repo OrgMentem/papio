@@ -934,6 +934,11 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 		}
 		row.Work = updated.Work
 	}
+	if confirmsPMCID(row.Work, all) {
+		if err := s.Jobs.VerifyPMCID(ctx, row.ID, row.Work.PMCID); err != nil {
+			return nil, plan, err
+		}
+	}
 	// After promotion, so a DOI this pass adopted is covered too.
 	if err := s.enrichWorkType(ctx, row); err != nil {
 		return nil, plan, err

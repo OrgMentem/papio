@@ -39,7 +39,7 @@ func TestResolveByPMCID(t *testing.T) {
 	for _, test := range []struct {
 		name, fields, urls string
 		want               []string
-		version            string
+		version            string // of the copy PMC holds
 	}{
 		{"no listed PDF", `"isOpenAccess":"Y","hasPDF":"Y",`, "", []string{rendered}, resolver.VersionPublished},
 		{"publisher PDF listed", `"isOpenAccess":"Y","hasPDF":"Y",`, publisherPDF,
@@ -48,6 +48,8 @@ func TestResolveByPMCID(t *testing.T) {
 			[]string{"https://europepmc.org/articles/PMC123?pdf=render"}, resolver.VersionPublished},
 		{"record has no PDF", `"isOpenAccess":"Y","hasPDF":"N",`, "", nil, ""},
 		{"open-access author manuscript", `"isOpenAccess":"Y","hasPDF":"Y","authMan":"Y",`, "", []string{rendered}, resolver.VersionAccepted},
+		{"author manuscript beside the publisher PDF", `"isOpenAccess":"Y","hasPDF":"Y","authMan":"Y",`, publisherPDF,
+			[]string{"https://publisher.example.org/a.pdf", rendered}, resolver.VersionAccepted},
 		{"author manuscript outside the subset", `"isOpenAccess":"N","hasPDF":"Y","authMan":"Y",`, publisherPDF, nil, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -55,7 +57,11 @@ func TestResolveByPMCID(t *testing.T) {
 			var got []string
 			for _, c := range cands {
 				got = append(got, c.URL)
-				if c.Version != test.version || c.AccessBasis != resolver.AccessOpen || c.Authority != resolver.AuthorityExactEcho ||
+				version := test.version
+				if strings.Contains(c.URL, "publisher.example.org") {
+					version = resolver.VersionPublished
+				}
+				if c.Version != version || c.AccessBasis != resolver.AccessOpen || c.Authority != resolver.AuthorityExactEcho ||
 					!c.Direct || c.ResolvedWork.PMCID != "PMC123" || c.ResolvedWork.DOI != "10.1000/xyz" {
 					t.Errorf("candidate = %+v", c)
 				}
@@ -100,12 +106,14 @@ func TestResolveFallsBackWhenPMCIDDoesNotAnswer(t *testing.T) {
 				_, _ = w.Write([]byte(pmcResult(`"isOpenAccess":"Y",`, publisherPDF)))
 			}))
 			t.Cleanup(srv.Close)
-			cands, err := newResolver(srv).Resolve(context.Background(), work.Work{DOI: "10.1000/xyz", PMCID: "PMC123"})
+			admitted := 0
+			r := NewWithOptions(Options{Client: srv.Client(), BaseURL: srv.URL, Admit: func(context.Context) error { admitted++; return nil }})
+			cands, err := r.Resolve(context.Background(), work.Work{DOI: "10.1000/xyz", PMCID: "PMC123"})
 			if err != nil || len(cands) != 1 || cands[0].ResolvedWork.DOI != "10.1000/xyz" {
 				t.Fatalf("candidates = %+v, %v", cands, err)
 			}
-			if !slices.Equal(queries, []string{"PMCID:PMC123", `DOI:"10.1000/xyz"`}) {
-				t.Fatalf("queries = %q", queries)
+			if !slices.Equal(queries, []string{"PMCID:PMC123", `DOI:"10.1000/xyz"`}) || admitted != 1 {
+				t.Fatalf("queries = %q, admitted = %d", queries, admitted)
 			}
 		})
 	}
