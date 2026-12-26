@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -252,7 +253,7 @@ func Write(dataDir string, manifest *Manifest) error {
 	if err := temporary.Close(); err != nil {
 		return fmt.Errorf("closing batch manifest: %w", err)
 	}
-	if err := os.Rename(temporaryPath, path(dataDir, manifest.ID)); err != nil {
+	if err := ReplaceFile(temporaryPath, path(dataDir, manifest.ID)); err != nil {
 		return fmt.Errorf("publishing batch manifest: %w", err)
 	}
 	return nil
@@ -299,7 +300,7 @@ func Load(dataDir, requested string) (*Manifest, error) {
 }
 
 func loadPath(manifestPath string) (*Manifest, error) {
-	data, err := os.ReadFile(manifestPath)
+	data, err := readReplaced(manifestPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w", ErrManifestNotFound)
@@ -314,6 +315,15 @@ func loadPath(manifestPath string) (*Manifest, error) {
 		return nil, errors.New("invalid batch manifest")
 	}
 	return &manifest, nil
+}
+
+func readReplaced(path string) ([]byte, error) {
+	file, err := OpenReplaced(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(file)
 }
 
 // BuildReport joins manifest entries against current durable job rows, events,

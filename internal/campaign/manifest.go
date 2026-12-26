@@ -197,12 +197,12 @@ func Write(dataDir string, manifest *Manifest) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	return batch.ReplaceFile(name, path)
 }
 
 // Load reads and strictly validates the manifest of campaign id at path.
 func Load(path, id string) (*Manifest, error) {
-	file, err := os.Open(path)
+	file, err := batch.OpenReplaced(path)
 	if err != nil {
 		return nil, err
 	}
