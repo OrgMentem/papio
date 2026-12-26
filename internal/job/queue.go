@@ -110,7 +110,7 @@ const runnablePredicate = `(
 
 // queuedSince is the time a job joined the queue it waits in now. A retry joins
 // when it falls due, so an old job does not lead its class at every retry.
-// Migration 0067 restarts enqueued_at when a parked or finished job returns to
+// Migration 0070 restarts enqueued_at when a parked or finished job returns to
 // work, on every path that changes the state.
 const queuedSince = `CASE WHEN state = 'retry_wait' THEN COALESCE(retry_at, enqueued_at, created_at)
 	ELSE COALESCE(enqueued_at, created_at) END`

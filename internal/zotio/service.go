@@ -509,13 +509,13 @@ func (s *Service) QueueMissingPDF(ctx context.Context, options QueueOptions) (*Q
 				continue
 			}
 		}
-		jobID, err := s.submitQueued(ctx, request, options)
+		jobID, requestID, err := s.submitQueued(ctx, request, options)
 		if err != nil {
 			return nil, fmt.Errorf("submitting Zotio item %s: %w", row.Key, err)
 		}
 		result.Queued = append(result.Queued, QueuedJob{
 			ZotioItemKey: row.Key,
-			RequestID:    request.RequestID,
+			RequestID:    requestID,
 			JobID:        jobID,
 			Title:        request.Title,
 		})
@@ -523,22 +523,24 @@ func (s *Service) QueueMissingPDF(ctx context.Context, options QueueOptions) (*Q
 	return result, nil
 }
 
-func (s *Service) submitQueued(ctx context.Context, request protocol.WorkRequest, options QueueOptions) (string, error) {
+// submitQueued submits one queued item and reports the request id it went in
+// under.
+func (s *Service) submitQueued(ctx context.Context, request protocol.WorkRequest, options QueueOptions) (jobID, requestID string, err error) {
 	if options.Fence != nil {
 		release, err := options.Fence(ctx)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		defer release()
 	}
-	jobID, err := s.Submitter.SubmitWithAutoImport(ctx, request, options.AutoImport)
+	jobID, err = s.Submitter.SubmitWithAutoImport(ctx, request, options.AutoImport)
 	if errors.Is(err, job.ErrRequestIDReused) {
 		// The item was corrected in Zotero after an earlier attempt, so it
 		// now names another work and needs its own request id.
 		request.RequestID = correctedItemRequestID(request)
-		return s.Submitter.SubmitWithAutoImport(ctx, request, options.AutoImport)
+		jobID, err = s.Submitter.SubmitWithAutoImport(ctx, request, options.AutoImport)
 	}
-	return jobID, err
+	return jobID, request.RequestID, err
 }
 
 // observePersonalItems records provenance only after a personal-library Zotio

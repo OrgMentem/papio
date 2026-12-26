@@ -42,7 +42,7 @@ Claims go to the highest class with an eligible job, except:
 
 Background work thus gets at least one claim in every twenty. The counts reset
 with the daemon. Within a class the longest wait goes first. A wait starts at
-`enqueued_at`, which a trigger (migration 0067) restarts when a parked or
+`enqueued_at`, which a trigger (migration 0070) restarts when a parked or
 finished job returns to work; a retry's wait starts when it falls due. Work
 interrupted mid-flight keeps its age and gets no rank of its own: a rank let
 every reopened job, which is `resolving`, pass the queued jobs of its class.

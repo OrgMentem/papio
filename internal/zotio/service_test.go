@@ -95,11 +95,11 @@ func (s *existingJobSubmitter) SubmitWithAutoImport(context.Context, protocol.Wo
 // takenSubmitter refuses the item's first request id as naming other work.
 type takenSubmitter struct{ fakeSubmitter }
 
-func (s *takenSubmitter) Submit(ctx context.Context, request protocol.WorkRequest) (string, error) {
+func (s *takenSubmitter) SubmitWithAutoImport(ctx context.Context, request protocol.WorkRequest, autoImport *bool) (string, error) {
 	if request.RequestID == "request_zotio_"+request.ZotioItemKey {
 		return "", fmt.Errorf("%w: taken", job.ErrRequestIDReused)
 	}
-	return s.fakeSubmitter.Submit(ctx, request)
+	return s.fakeSubmitter.SubmitWithAutoImport(ctx, request, autoImport)
 }
 
 // An item whose DOI was corrected in Zotero must still queue.
