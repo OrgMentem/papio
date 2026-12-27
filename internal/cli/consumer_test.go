@@ -101,7 +101,7 @@ func TestConsumerFiltersSerializeConsumerParam(t *testing.T) {
 		{
 			name:   "actions",
 			args:   []string{"actions", "list", "--consumer", "inscribi"},
-			method: "actions.list_v3",
+			method: "actions.list_v4",
 			set:    func(result any) { *result.(*api.ActionsPageV3) = api.ActionsPageV3{} },
 		},
 	} {
@@ -224,7 +224,7 @@ func TestConsumerFilterRefusesOlderDaemon(t *testing.T) {
 		wantErr string
 	}{
 		{"jobs list", []string{"jobs", "list", "--consumer", "inscribi"}, []string{"jobs.list_v3"}, "jobs.list_v3"},
-		{"actions list", []string{"actions", "list", "--consumer", "inscribi"}, []string{"actions.list_v3"}, "actions.list_v3"},
+		{"actions list", []string{"actions", "list", "--consumer", "inscribi"}, []string{"actions.list_v4", "actions.list_v3"}, "actions.list_v3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out, errOut bytes.Buffer
@@ -264,7 +264,7 @@ func TestActionsListReportsStaleRows(t *testing.T) {
 	}
 	newRoot := func(out, errOut *bytes.Buffer) *cobra.Command {
 		return NewInProcessRoot(out, errOut, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
-			if method != "actions.list_v3" {
+			if method != "actions.list_v4" {
 				t.Fatalf("unexpected method %q", method)
 			}
 			*result.(*api.ActionsPageV3) = api.ActionsPageV3{Actions: rows}
@@ -365,7 +365,7 @@ func TestListingsStateTruncationOnTheTextSurface(t *testing.T) {
 		} {
 			var out, errOut bytes.Buffer
 			root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, params any, result any) error {
-				if method != "actions.list_v3" {
+				if method != "actions.list_v4" {
 					t.Fatalf("unexpected method %q", method)
 				}
 				limit := params.(map[string]any)["limit"].(int)

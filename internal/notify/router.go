@@ -83,8 +83,9 @@ type Router struct {
 	now        func() time.Time
 	revalidate func(context.Context, Record) (bool, error)
 	presenceMu sync.RWMutex
-	// routingMu guards desktop, webhook and policy, which SetRouting replaces.
+	// routingMu guards the channels, policy and durable event selection.
 	routingMu sync.RWMutex
+	eventSync eventSync
 }
 
 func NewRouter(options RouterOptions) *Router {
@@ -92,7 +93,9 @@ func NewRouter(options RouterOptions) *Router {
 	if now == nil {
 		now = time.Now
 	}
-	return &Router{ledger: options.Ledger, desktop: options.Desktop, webhook: options.Webhook, policy: options.Policy, presence: options.Presence, activity: options.Activity, now: now, revalidate: options.Revalidate}
+	r := &Router{ledger: options.Ledger, desktop: options.Desktop, webhook: options.Webhook, policy: options.Policy, presence: options.Presence, activity: options.Activity, now: now, revalidate: options.Revalidate}
+	r.eventSync.err = r.configureEvents(context.Background())
+	return r
 }
 
 // SetPresence updates the holder-independent focused-surface provider. It is
@@ -346,7 +349,6 @@ func (r *Router) RunDue(ctx context.Context) error {
 }
 
 func (r *Router) RunDueAt(ctx context.Context, now time.Time) error {
-	r = r.pinned()
 	if r == nil || r.ledger == nil {
 		return fmt.Errorf("notification router ledger is unavailable")
 	}
@@ -354,6 +356,8 @@ func (r *Router) RunDueAt(ctx context.Context, now time.Time) error {
 		now = r.currentTime()
 	}
 	now = now.UTC()
+	streamErr := r.queueEvents(ctx, now)
+	r = r.pinned()
 	rows, err := r.ledger.DueDesktop(ctx, now, 100)
 	if err != nil {
 		return err
@@ -365,7 +369,14 @@ func (r *Router) RunDueAt(ctx context.Context, now time.Time) error {
 			return err
 		}
 		for _, row := range webhooks {
-			if r.webhook == nil || r.policy.For(row.Intent.Category).Webhook == "off" {
+			if row.Intent.Category == eventCategory {
+				// Removing a subscription settles its pending rows at the
+				// configuration change. Hold them on temporary credential or
+				// cursor failures rather than delivering under a stale policy.
+				if streamErr != nil || !r.subscribed(row.Intent.EventKind) {
+					continue
+				}
+			} else if r.webhook == nil || r.policy.For(row.Intent.Category).Webhook == "off" {
 				// The leg was queued before the endpoint was removed or the
 				// category's policy turned off. Settle it skipped, as Route
 				// records a new leg then; a pending row would stay due
@@ -409,6 +420,14 @@ func (r *Router) RunDueAt(ctx context.Context, now time.Time) error {
 				}
 				if deliveryErr == nil {
 					deliveryErr = err
+					if row.Intent.Category == eventCategory {
+						// A transport error may quote the private endpoint.
+						failure := errWebhookDelivery
+						if DeliveryUncertain(err) {
+							failure = errWebhookUncertain
+						}
+						deliveryErr = fmt.Errorf("%w: %s", failure, webhookCause(err))
+					}
 				}
 			}
 		}
@@ -514,6 +533,9 @@ func (r *Router) RunDueAt(ctx context.Context, now time.Time) error {
 			return err
 		}
 		r.audit(ctx, "notify.attempted", row, "attempted")
+	}
+	if streamErr != nil {
+		return errors.Join(streamErr, deliveryErr)
 	}
 	return deliveryErr
 }

@@ -472,6 +472,7 @@ test("DOI-shaped path segments match without a /doi/ prefix (Scholar publisher l
   for (const [href, doi] of [
     ["https://link.springer.com/article/10.1007/s10734-012-9554-z", "10.1007/s10734-012-9554-z"],
     ["https://link.springer.com/chapter/10.1007/978-3-031-42902-6_6", "10.1007/978-3-031-42902-6_6"],
+    ["https://www.taylorfrancis.com/chapters/mono/10.1201/b12345-5/streams-flood-plains", "10.1201/b12345-5"],
     ["https://digital-library.example.org/content/10.1049/ip-cta:20020087", "10.1049/ip-cta:20020087"],
     ["https://journals.example.edu/download/10.5840/monist198669318.pdf", "10.5840/monist198669318"],
   ] as const) {

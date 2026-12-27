@@ -1,0 +1,25 @@
+{
+  "protocol": "papio-browser/1", "type": "triage_snapshot_response", "msg_id": "review-frame-001", "seq": 1,
+  "payload": {
+    "request_id": "review-request-001", "schema": 6, "generated_at": "2026-01-01T00:00:00Z",
+    "counts": {
+      "pending_total": 1, "actions": 1, "watch_hits": 0, "retractions": 0,
+      "jobs_working": 0, "jobs_needs_review": 1, "failure_groups_7d": 0
+    },
+    "items": [{
+      "kind": "human_action", "id": "action:17", "rank": 1, "title": "River sediment transport",
+      "facts": [], "links": [], "ops": ["accept", "reject"], "attention": "required",
+      "action_id": 17, "job_id": "job_review_01", "action_kind": "verify_identity", "job_state": "needs_review",
+      "revision": 4, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size_bytes": 1024,
+      "route_class": "verify_identity", "auth_requirement": "false", "run_key": "run-001",
+      "next_actor": "researcher", "guidance_variant": "verify_identity", "operation_variant": "accept_reject",
+      "review_evidence": {
+        "reason": "foreign_doi", "foreign_doi": true,
+        "requested_title": "River sediment transport", "requested_year": "2024",
+        "requested_doi": "10.1000/request", "found_doi": "10.2307/12345", "found_years": "2023",
+        "text": "1000 characters", "title_match": "No matching title line; 2 of 3 significant words found"
+      }
+    }],
+    "has_more": false, "unsupported_items_count": 0
+  }
+}

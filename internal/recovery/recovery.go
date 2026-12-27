@@ -139,9 +139,14 @@ func (s *Service) RetryAction(ctx context.Context, action triage.HumanAction) er
 		return err
 	}
 	if action.JobState == job.StateAwaitingHuman {
-		return s.Redrive(ctx, action.JobID, action.Revision)
+		return s.Jobs.RedriveFromAction(ctx, action.JobID, action.ActionID, action.Revision,
+			s.Config.OpenURLBaseFor, isOAHandoff, app.InstitutionalOpenURLHandoffDetail)
 	}
-	return s.SweptRetry(ctx, action.JobID)
+	var release func(context.Context, string) error
+	if s.Captures != nil {
+		release = s.Captures.ReleaseJob
+	}
+	return s.Jobs.RetryFromAction(ctx, action.JobID, action.ActionID, action.Revision, release)
 }
 
 func (s *Service) checkAction(ctx context.Context, action triage.HumanAction) error {

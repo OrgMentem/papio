@@ -38,7 +38,7 @@ func (c campaignCaller) Call(ctx context.Context, method string, params, result 
 }
 
 func newCampaignService(system *bootstrap.System) *campaign.Service {
-	service := &campaign.Service{Caller: campaignCaller{Router(system)}, Config: system.Config}
+	service := &campaign.Service{Caller: campaignCaller{Router(system)}, Config: system.Config, Store: system.Store}
 	if path := system.Config.Path; path != "" {
 		service.LoadConfig = func() (config.Config, error) { return config.Load(path) }
 	}
@@ -55,7 +55,9 @@ func AttachCampaignAdvancer(system *bootstrap.System) {
 	if !ok && system.Scheduler.Config.Maintenance != nil {
 		runners = daemon.MaintenanceRunners{system.Scheduler.Config.Maintenance}
 	}
-	system.Scheduler.Config.Maintenance = append(runners, daemon.UnlessPaused(newCampaignService(system), system.Pause.Paused))
+	service := newCampaignService(system)
+	service.Paused = system.Pause.Paused
+	system.Scheduler.Config.Maintenance = append(runners, service)
 }
 
 // jobStates reads the states of one bounded page of jobs, for a campaign whose

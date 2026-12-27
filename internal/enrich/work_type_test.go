@@ -25,6 +25,19 @@ func TestLookupWorkType(t *testing.T) {
 		{name: "chapter without an ISBN in its DOI uses the listed one", doi: "10.1000/ch.1", status: 200,
 			body: `{"message":{"DOI":"10.1000/CH.1","type":"book-chapter","container-title":["Book"],"ISBN":["bad","978-0-306-40615-7"]}}`,
 			want: work.BookContext{Type: "book-chapter", Title: "Book", ISBN: "9780306406157"}},
+		{name: "one explicit parent and the electronic edition", doi: "10.1201/b12345-5", status: 200,
+			body: `{"message":{"DOI":"10.1201/b12345-5","type":"book-chapter","ISBN":["9783319573786","9783319573793"],
+				"isbn-type":[{"value":"9783319573793","type":"electronic"}],"relation":{"is-part-of":[
+				{"id-type":"doi","id":"https://doi.org/10.1201/B12345"},{"id-type":"isbn","id":"9783319573793"}]}}}`,
+			want: work.BookContext{Type: "book-chapter", DOI: "10.1201/b12345", ISBN: "9783319573793"}},
+		{name: "two parents cannot disambiguate a PDF", doi: "10.1000/ch.1", status: 200,
+			body: `{"message":{"DOI":"10.1000/ch.1","type":"book-chapter","relation":{"is-part-of":[
+				{"id-type":"doi","id":"10.1000/book"},{"id-type":"doi","id":"10.1000/series"}]}}}`,
+			want: work.BookContext{Type: "book-chapter"}},
+		{name: "a version is not a parent", doi: "10.1000/ch.1", status: 200,
+			body: `{"message":{"DOI":"10.1000/ch.1","type":"book-chapter","relation":{"is-version-of":[
+				{"id-type":"doi","id":"10.1000/book"}],"is-part-of":[{"id-type":"doi","id":"10.1000/ch.1"}]}}}`,
+			want: work.BookContext{Type: "book-chapter"}},
 		{name: "monograph keeps no container", doi: "10.1000/9780306406157", status: 200,
 			body: `{"message":{"DOI":"10.1000/9780306406157","type":"monograph","container-title":["A Series"]}}`,
 			want: work.BookContext{Type: "monograph", ISBN: "9780306406157"}},
@@ -47,7 +60,7 @@ func TestLookupWorkType(t *testing.T) {
 			}))
 			defer server.Close()
 			got, err := NewWithOptions(Options{BaseURL: server.URL}).LookupWorkType(context.Background(), test.doi)
-			if (err != nil) != test.failed || got != test.want {
+			if (err != nil) != test.failed || got.Book != test.want {
 				t.Fatalf("got %+v, %v; want %+v, failed=%v", got, err, test.want, test.failed)
 			}
 			if _, temporary := resolver.Temporary(err); err != nil && temporary != test.temporary {

@@ -100,6 +100,8 @@ import {
   ZOTERO_AUTO_FETCH_FEATURE,
   UNAVAILABLE_RECOVERY_FEATURE,
   TRIAGE_RETRY_FEATURE,
+  TRIAGE_BATCH_RETRY_FEATURE,
+  TRIAGE_SNAPSHOT_SCHEMA_6_FEATURE,
   type WatchManageRequestPayload,
   isWatchManageCommand,
 } from "./protocol";
@@ -12230,18 +12232,19 @@ export class Bridge {
     limit?: number;
     cursor?: string;
   }): Promise<BrokerReply<{ snapshot: Record<string, unknown> }>> {
-    const features = this.store.daemonFeatures ?? [];
-    const schemaVersions: [1] | [2] | [3] | [4] | [5] | [4, 3] | [5, 4] =
-      features.includes(TRIAGE_SNAPSHOT_SCHEMA_5_FEATURE)
-        ? [5, 4]
-        : features.includes(TRIAGE_SNAPSHOT_SCHEMA_4_FEATURE)
-          ? [4, 3]
-          : features.includes(TRIAGE_SNAPSHOT_SCHEMA_3_FEATURE)
-            ? [3]
-            : features.includes(TRIAGE_SNAPSHOT_SCHEMA_2_FEATURE)
-              ? [2]
-              : request.schema_versions;
-    const result = await this.requestCorrelated("triage_snapshot_request", { ...request, schema_versions: schemaVersions });
+    // A read can reconnect through a different host. Negotiate on each send.
+    const result = await this.requestCorrelated("triage_snapshot_request", {}, {
+      rebuild: () => {
+        const features = this.store.daemonFeatures ?? [];
+        const versions = features.includes(TRIAGE_SNAPSHOT_SCHEMA_6_FEATURE) ? [6]
+          : features.includes(TRIAGE_SNAPSHOT_SCHEMA_5_FEATURE) ? [5, 4]
+          : features.includes(TRIAGE_SNAPSHOT_SCHEMA_4_FEATURE) ? [4, 3]
+          : features.includes(TRIAGE_SNAPSHOT_SCHEMA_3_FEATURE) ? [3]
+          : features.includes(TRIAGE_SNAPSHOT_SCHEMA_2_FEATURE) ? [2]
+          : [1];
+        return { ...request, schema_versions: versions };
+      },
+    });
     if (result.kind !== "response" || result.payload === undefined)
       return this.nativeFailure(result);
     if (result.code !== undefined)
@@ -12253,6 +12256,7 @@ export class Bridge {
     // Retry sends a field an older native host rejects, so the inbox must not
     // offer it until this connection can carry it.
     const items = snapshot["items"];
+    const features = this.store.daemonFeatures ?? [];
     if (!features.includes(TRIAGE_RETRY_FEATURE) && Array.isArray(items)) {
       for (const item of items) {
         if (isObjectRecord(item) && Array.isArray(item["ops"])) {
@@ -13936,9 +13940,12 @@ export class Bridge {
     watch_scope?: "all" | number[];
     expected_revision?: number;
   }): Promise<BrokerReply<{ outcome: string; detail?: string }>> {
-    if (request.op === "retry" && !(this.store.daemonFeatures ?? []).includes(TRIAGE_RETRY_FEATURE))
+    const retry = request.op === "retry";
+    const result = await this.requestCorrelated("triage_decide", request, retry ? {
+      rebuild: () => (this.store.daemonFeatures ?? []).includes(TRIAGE_RETRY_FEATURE) ? request : null,
+    } : undefined);
+    if (retry && result.kind === "response" && result.payload === undefined && result.code === undefined)
       return failure("feature_unavailable", "Update papio to retry from here");
-    const result = await this.requestCorrelated("triage_decide", request);
     if (result.kind !== "response" || result.payload === undefined)
       return this.nativeFailure(result);
     if (result.code !== undefined)
@@ -13958,9 +13965,12 @@ export class Bridge {
   async requestTriageDecisionBatch(
     entries: TriageDecideBatchEntry[],
   ): Promise<BrokerReply<{ results: unknown }>> {
-    const result = await this.requestCorrelated("triage_decide_batch", {
-      entries,
-    });
+    const retry = entries.some((entry) => entry.op === "retry");
+    const result = await this.requestCorrelated("triage_decide_batch", { entries }, retry ? {
+      rebuild: () => (this.store.daemonFeatures ?? []).includes(TRIAGE_BATCH_RETRY_FEATURE) ? { entries } : null,
+    } : undefined);
+    if (retry && result.kind === "response" && result.payload === undefined && result.code === undefined)
+      return failure("feature_unavailable", "Update papio to retry several actions at once");
     if (result.kind !== "response" || result.payload === undefined)
       return this.nativeFailure(result);
     return { ok: true, results: result.payload["results"] };

@@ -46,6 +46,23 @@ func TestChapterExpectsItsBookDOI(t *testing.T) {
 	}
 }
 
+func TestChapterOnlyExemptsAnExplicitParentBesideItsBoundDOI(t *testing.T) {
+	target := work.Work{DOI: "10.5555/river-system", Title: "Floods and changing river systems",
+		Book: work.BookContext{Type: "book-chapter", DOI: "10.5555/water"}}
+	own := target.Title + "\n" + target.DOI + "\n"
+	for _, tc := range []struct{ text, want string }{
+		{own + target.Book.DOI, VetoCompatible},
+		{own + "10.5555/water-2", VetoAmbiguous},
+		{own + target.Book.DOI + "\n10.5555/lakes", VetoAmbiguous},
+		{target.Book.DOI + "\nContents\n" + own, VetoAmbiguous},
+		{target.Title + "\n" + target.Book.DOI, VetoForeign},
+	} {
+		if got := CheckConclusiveIdentityOf(tc.text, target, []string{target.DOI}); got.Verdict != tc.want {
+			t.Errorf("%s: %+v, want %s", tc.text, got, tc.want)
+		}
+	}
+}
+
 func TestLongFileNeverPassesAChapterRequest(t *testing.T) {
 	chapter := work.Work{Book: work.BookContext{Type: "book-chapter"}}
 	for _, test := range []struct {

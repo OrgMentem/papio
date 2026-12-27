@@ -18,6 +18,9 @@ type BookContext struct {
 	Title string
 	// ISBN is the ISBN of the book the work is, or belongs to.
 	ISBN string
+	// DOI is the chapter record's explicit is-part-of DOI, never a version
+	// or alternate identifier of the chapter.
+	DOI string
 }
 
 // WorkTypeUnknown records a completed lookup that found no usable type.
@@ -93,12 +96,23 @@ func doiBookISBN(doi string) (string, int) {
 
 func isDigit(b byte) bool { return b >= '0' && b <= '9' }
 
+// MayNameBook limits extra metadata calls when a resolver already found a
+// candidate. These are lookup hints, never proof of a chapter. A job without
+// candidates gets the type from its version lookup regardless of DOI spelling.
+func (w Work) MayNameBook() bool {
+	if w.DOI == "" {
+		return false
+	}
+	return w.ISBN != "" || bookDOIHint.MatchString(w.DOI) || DOIBookISBN(w.DOI) != ""
+}
+
+var bookDOIHint = regexp.MustCompile(`(?i)(?:^10\.(?:4324|1201)/|^10\.1007/[^/]+_[0-9]+(?:-[0-9]+)?$|^10\.1017/(?:cbo|cor|[a-z0-9]+\.[0-9]{3}$)|^10\.1093/(?:oso|acprof|oxfordhb|oxfordre|med|law|book)/|[./_-](?:book|chapter|ch)[./_-]?[0-9]+(?:[./_-]|$))`)
+
 // IsContainerDOI reports whether candidate is the DOI of the book that contains
 // chapter, judged from the two names alone. Both must be spelled identically
 // through the book's ISBN, and candidate must then end, or carry only Oxford's
 // whole-book tail ".001.0001". A sibling chapter carries its own tail and is
-// never a container. A publisher whose book DOI does not hold the ISBN is not
-// recognised; its files keep going to review.
+// never a container. Outside these families we need an explicit parent record.
 func IsContainerDOI(candidate, chapter string) bool {
 	book, errBook := NormalizeDOI(candidate)
 	part, errPart := NormalizeDOI(chapter)
@@ -106,9 +120,11 @@ func IsContainerDOI(candidate, chapter string) bool {
 		return false
 	}
 	_, end := doiBookISBN(part)
-	if end == 0 || !strings.HasPrefix(book, part[:end]) {
+	if end == 0 || end == len(part) || !strings.HasPrefix(book, part[:end]) {
 		return false
 	}
-	tail := book[end:]
-	return tail == "" || tail == ".001.0001"
+	if book[end:] == ".001.0001" {
+		return strings.HasPrefix(part, "10.1093/") && strings.HasPrefix(part[end:], ".003.")
+	}
+	return book[end:] == "" && part[end:] != ".001.0001"
 }

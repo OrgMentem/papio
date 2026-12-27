@@ -76,6 +76,8 @@
 
 **Since ADR-0010:** the bundle is now `acquisition-bundle/2`, which adds one object to the accepted candidate: `entitlement`, recording the *route* by which access was obtained. That does not weaken the rule above — a route is not a rights judgement, it still binds to the acquisition rather than the digest, and `acquisition_mode` is derived from the candidate's existing `access_basis` rather than inferred. The whole object is omitted whenever *papio* has no route to report; a browser-adopted PDF earns one only when the session behind it was recorded fresh, which is ADR-0018 below. Any route *papio* does emit is a bare origin with no path, query, credentials, or fragment. v1 decoding is retained indefinitely.
 
+**Multiple PDFs:** *papio* keeps v2 for a single PDF. `acquisition-bundle/3` adds a manifest for the main PDF and each supplement or appendix. The main PDF's identity and access terms do not extend to those files.
+
 ADR-0010 also makes the daemon-wide `access_mode` a ceiling: a per-request `access_mode_override` may narrow it, never widen it. The configured mode is the operator's standing decision and the only brake papio has, so a submitting consumer must not be able to raise how much papio does without a human.
 
 ## Triage inbox is a full-tab extension page

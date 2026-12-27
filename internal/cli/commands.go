@@ -116,7 +116,7 @@ func isUnknownMethod(err error) bool {
 	}
 }
 
-// listAttributedJobsPage and listAttributedActionsPage prefer the _v3 methods,
+// listAttributedJobsPage and listAttributedActionsPage prefer the latest methods,
 // which carry the consumer that submitted each row (and, for actions, the
 // daemon's staleness verdict). They fall back to the older methods so a newer
 // CLI still lists against an older daemon — with one exception: a --consumer
@@ -153,7 +153,10 @@ func listAttributedActionsPage(ctx context.Context, opt *options, openOnly bool,
 	if consumer != "" {
 		params["consumer"] = consumer
 	}
-	err := opt.call(ctx, "actions.list_v3", params, &page)
+	err := opt.call(ctx, "actions.list_v4", params, &page)
+	if isUnknownMethod(err) {
+		err = opt.call(ctx, "actions.list_v3", params, &page)
+	}
 	if err == nil {
 		return page.Actions, page.Truncated, nil
 	}
@@ -931,8 +934,7 @@ func newActionsCommand(opt *options) *cobra.Command {
 				return printPage(opt, "actions", actions, truncated)
 			}
 			for _, action := range actions {
-				if _, err := fmt.Fprintf(opt.out, "%d\t%s\t%s\t%s\t%d%s%s%s\n", action.ID, action.JobID, action.Kind, action.Status, action.Revision,
-					consumerHint(action.Consumer), accessHint(action.HumanAction), staleHint(action)); err != nil {
+				if err := printAction(opt, action); err != nil {
 					return err
 				}
 			}
@@ -1211,7 +1213,7 @@ func newActionsCommand(opt *options) *cobra.Command {
 	open.Flags().Int64Var(&openActionID, "action", 0, "open only this action id")
 
 	resolve.Flags().BoolVar(&reject, "reject", false, "reject the identity review")
-	command.AddCommand(list, resolve, dismiss, open, publisherRetryCommand(opt))
+	command.AddCommand(list, showActionCommand(opt), resolve, dismiss, open, publisherRetryCommand(opt))
 	return command
 }
 
@@ -1650,9 +1652,10 @@ func newArtifactsCommand(opt *options) *cobra.Command {
 		Use:         "text <job-id-or-sha256>",
 		Short:       "Print the extracted text of a validated artifact, one page range at a time",
 		Annotations: map[string]string{"mcp:read-only": "true"},
-		Long: "Print the text of a validated artifact, extracted by the daemon's bounded\n" +
-			"pdftotext (the same tool, timeout and process-tree kill validation uses).\n" +
-			"No OCR runs: ocr_used is always false, so a scanned PDF yields little or no text.\n\n" +
+		Long: "Read a validated PDF with pdftotext on the daemon host. For sparse pages,\n" +
+			"the daemon also uses pdftoppm and Tesseract when available (up to three pages\n" +
+			"per read). ocr_used reports whether OCR supplied text. The daemon caches text\n" +
+			"privately in the profile and checks access and the PDF hash on every read.\n\n" +
 			"Only the artifact of a job in state ready or imported is served. A job in any\n" +
 			"other state, a quarantined file, a hash held only by jobs that are not ready or\n" +
 			"imported, and an unknown hash are each refused with a distinct error.\n\n" +
@@ -1709,14 +1712,14 @@ func newArtifactsCommand(opt *options) *cobra.Command {
 					resume += "-" + strconv.Itoa(resumeEnd)
 				}
 				_, err := fmt.Fprintf(opt.errOut,
-					"text truncated at the %d-byte limit inside page %d of %d; continue with --pages %s\n",
-					pdf.MaxTextBytes, result.LastPage, result.PagesTotal, resume)
+					"text truncated at page %d of %d; continue with --pages %s\n",
+					result.LastPage, result.PagesTotal, resume)
 				return err
 			}
 			return nil
 		},
 	}
-	text.Flags().StringVar(&textPages, "pages", "", "page range to read, a-b or a (default: the whole document, up to the byte limit)")
+	text.Flags().StringVar(&textPages, "pages", "", "page range to read, a-b or a (default: the whole document, up to the byte and OCR limits)")
 	text.Flags().IntVar(&textMaxBytes, "max-bytes", pdf.MaxTextBytes, "lower the per-read byte limit (never above 131072)")
 	text.Flags().BoolVar(&textSHA, "sha256", false, "interpret argument as an artifact hash")
 	command.AddCommand(locate)
@@ -1818,27 +1821,29 @@ func newBundleCommand(opt *options) *cobra.Command {
 	return command
 }
 
-// exportBundleResult prefers bundle.export_v2, which carries the exported
-// document in its result. bundle.export deliberately withholds that body so an
-// older CLI can decode a newer daemon's response, so a newer CLI must ask for
-// it by name — and fall back when the daemon predates the method, exactly as
-// submitAcquire does for acquire.submit_v2.
+// Older daemons can hold supplements but export only the main PDF. Check the
+// receipt before allowing that fallback. Daemons older than jobs.receipt also
+// predate components (ADR-0007).
 func exportBundleResult(ctx context.Context, opt *options, jobID, outputDir string) (api.BundleResult, error) {
 	params := map[string]string{"job_id": jobID, "output_dir": outputDir}
 	var result api.BundleResult
-	err := opt.call(ctx, "bundle.export_v2", params, &result)
-	if err == nil {
-		return result, nil
+	if err := opt.call(ctx, "bundle.export_v3", params, &result); !isUnknownMethod(err) {
+		return result, err
 	}
-	var remote *ipc.RemoteError
-	if !errors.As(err, &remote) || remote.Code != "unknown_method" {
+	var receipt api.Receipt
+	if err := opt.call(ctx, "jobs.receipt", map[string]string{"job_id": jobID}, &receipt); err != nil && !isUnknownMethod(err) {
 		return api.BundleResult{}, err
 	}
-	var legacy api.BundleResult
-	if err := opt.call(ctx, "bundle.export", params, &legacy); err != nil {
-		return api.BundleResult{}, err
+	for _, c := range receipt.Components {
+		if c.Role != job.ComponentMain {
+			return api.BundleResult{}, fmt.Errorf("the running daemon would omit the %s PDF: %w", c.Role, daemonUpgradeRequired("bundle.export_v3"))
+		}
 	}
-	return legacy, nil
+	if err := opt.call(ctx, "bundle.export_v2", params, &result); !isUnknownMethod(err) {
+		return result, err
+	}
+	err := opt.call(ctx, "bundle.export", params, &result)
+	return result, err
 }
 
 // refileRefusal prefixes a refile error with what failed, except for a

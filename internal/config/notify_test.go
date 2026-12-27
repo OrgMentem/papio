@@ -85,6 +85,15 @@ func TestNotifyValidationRejectsUnknownEnumsAndOutOfRangeBounds(t *testing.T) {
 		}
 	})
 
+	t.Run("notify.webhook_events", func(t *testing.T) {
+		mustAccept(t, with(func(n *Notify) {
+			n.WebhookEvents = []string{"job.transition", "campaign.chunk_submitted", "campaign.completed"}
+		}))
+		for _, bad := range [][]string{{""}, {"job.*"}, {"notify.webhook_failed"}, {"campaign.complete"}, {"job.transition", "job.transition"}} {
+			mustReject(t, with(func(n *Notify) { n.WebhookEvents = bad }), "notify.webhook_events")
+		}
+	})
+
 	t.Run("notify.max_per_hour", func(t *testing.T) {
 		for _, value := range []int{0, 1, 10000} {
 			mustAccept(t, with(func(n *Notify) { n.MaxPerHour = value }))

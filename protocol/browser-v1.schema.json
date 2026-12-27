@@ -1885,6 +1885,34 @@
         }
       ]
     },
+    "review_line": { "type": "string", "maxLength": 200, "pattern": "^[^\u0000-\u001f\u007f-\u009f]*$" },
+    "review_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "text"],
+      "properties": {
+        "reason": { "enum": ["foreign_doi", "ambiguous_doi", "title_mismatch", "no_text", "low_text", "identity_uncertain"] },
+        "requested_title": { "$ref": "#/$defs/review_line" },
+        "requested_doi": { "$ref": "#/$defs/review_line" },
+        "requested_year": { "$ref": "#/$defs/review_line" },
+        "found_doi": { "$ref": "#/$defs/review_line" },
+        "found_years": { "$ref": "#/$defs/review_line" },
+        "title_match": { "$ref": "#/$defs/review_line" },
+        "text": { "$ref": "#/$defs/review_line", "minLength": 1 },
+        "detail": { "$ref": "#/$defs/review_line" },
+        "foreign_doi": { "type": "boolean" },
+        "ocr_used": { "type": "boolean" }
+      }
+    },
+    "triage_family_fields": {
+      "oneOf": [
+        { "required": ["run_key", "next_actor", "guidance_variant", "operation_variant"] },
+        { "not": { "anyOf": [
+          { "required": ["run_key"] }, { "required": ["next_actor"] },
+          { "required": ["guidance_variant"] }, { "required": ["operation_variant"] }
+        ] } }
+      ]
+    },
     "human_action_item_v3": {
       "allOf": [
         { "$ref": "#/$defs/item_core" },
@@ -2000,9 +2028,19 @@
             },
             "route_class": { "$ref": "#/$defs/route_class_enum" },
             "auth_requirement": { "$ref": "#/$defs/auth_requirement_enum" },
-            "delivery": { "$ref": "#/$defs/delivery_v3" }
+            "delivery": { "$ref": "#/$defs/delivery_v3" },
+            "review_evidence": { "$ref": "#/$defs/review_evidence" },
+            "run_key": { "$ref": "#/$defs/family_run/properties/run_key" },
+            "next_actor": { "$ref": "#/$defs/family_run/properties/next_actor" },
+            "guidance_variant": { "$ref": "#/$defs/family_run/properties/guidance_variant" },
+            "operation_variant": { "$ref": "#/$defs/family_run/properties/operation_variant" }
           },
           "allOf": [
+            { "$ref": "#/$defs/triage_family_fields" },
+            {
+              "if": { "required": ["review_evidence"] },
+              "then": { "properties": { "action_kind": { "const": "verify_identity" } } }
+            },
             {
               "if": {
                 "properties": {
@@ -2108,6 +2146,7 @@
     },
     "pdf_grab_item_v4": {
       "type": "object",
+      "allOf": [{ "$ref": "#/$defs/triage_family_fields" }],
       "additionalProperties": false,
       "required": [
         "kind",
@@ -2150,6 +2189,10 @@
           }
         },
         "route_class": { "const": "pdf_identifier_needed" },
+        "run_key": { "$ref": "#/$defs/family_run/properties/run_key" },
+        "next_actor": { "$ref": "#/$defs/family_run/properties/next_actor" },
+        "guidance_variant": { "$ref": "#/$defs/family_run/properties/guidance_variant" },
+        "operation_variant": { "$ref": "#/$defs/family_run/properties/operation_variant" },
         "blocked_by": { "const": "identifier_missing" },
         "attention": { "const": "required" },
         "ops": { "const": ["provide_identifier", "dismiss"] }
@@ -4420,7 +4463,7 @@
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 1,
-                    "items": { "enum": [1, 2, 3, 4, 5] }
+                    "items": { "enum": [1, 2, 3, 4, 5, 6] }
                   }
                 ]
               },
@@ -4458,7 +4501,7 @@
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{8,64}$"
               },
-              "schema": { "enum": [1, 2, 3, 4, 5] },
+              "schema": { "enum": [1, 2, 3, 4, 5, 6] },
               "generated_at": { "type": "string", "format": "date-time" },
               "counts": { "$ref": "#/$defs/counts" },
               "items": { "type": "array", "maxItems": 100 },
@@ -4491,6 +4534,16 @@
               },
               {
                 "if": {
+                  "properties": { "schema": { "maximum": 5 } }
+                },
+                "then": { "properties": { "items": { "items": { "not": { "required": ["review_evidence"] } } } } }
+              },
+              {
+                "if": { "properties": { "schema": { "maximum": 4 } } },
+                "then": { "properties": { "items": { "items": { "not": { "required": ["run_key"] } } } } }
+              },
+              {
+                "if": {
                   "properties": { "schema": { "const": 1 } },
                   "required": ["schema"]
                 },
@@ -4501,7 +4554,7 @@
                 },
                 "else": {
                   "if": {
-                    "properties": { "schema": { "const": 4 } },
+                    "properties": { "schema": { "minimum": 4 } },
                     "required": ["schema"]
                   },
                   "then": {
@@ -4695,7 +4748,7 @@
                           "type": "string",
                           "pattern": "^action:[1-9][0-9]{0,15}$"
                         },
-                        "op": { "enum": ["dismiss", "reject"] },
+                        "op": { "enum": ["dismiss", "reject", "retry"] },
                         "expected_revision": {
                           "type": "integer",
                           "minimum": 1,

@@ -207,6 +207,47 @@ func TestConfigApplyChangesRoutingLiveAndDefersAnInstitution(t *testing.T) {
 	}
 }
 
+func TestConfigWebhookEventsStartLiveAtTheCurrentTailAndSurviveRestart(t *testing.T) {
+	system, path, posts := configFileSystem(t)
+	ctx := context.Background()
+	router := Router(system)
+	jobID, err := system.Jobs.CreateRequest(ctx, "events-live", work.Work{DOI: "10.1000/live"}, "", "",
+		job.Policy{AccessMode: config.ModeAssisted, DesiredVersion: "any", FetchMaxBytes: 1 << 20}, nil, job.PrincipalCLI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := `{"notify":{"webhook_events":["job.transition"]}}`
+	revision := currentRevision(t, router)
+	if _, rpcErr := applyConfig(t, router, "config.validate_v1", revision, patch); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if err := system.Jobs.Transition(ctx, jobID, job.StateQueued, job.StateResolving, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := system.Notify.RunDue(ctx); err != nil || posts.Load() != 0 {
+		t.Fatalf("validation or the default policy sent history: %v, posts = %d", err, posts.Load())
+	}
+	result, rpcErr := applyConfig(t, router, "config.apply_v1", revision, patch)
+	if rpcErr != nil || !slices.Contains(result.Reloaded, "notify.webhook_events") {
+		t.Fatalf("apply: %+v, %v", result, rpcErr)
+	}
+	if err := system.Jobs.Transition(ctx, jobID, job.StateResolving, job.StateFailed, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := system.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := startFromFile(t, path)
+	for range 2 {
+		if err := restarted.Notify.RunDue(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if posts.Load() != 1 {
+		t.Fatalf("expected only the terminal transition after restart, got %d posts", posts.Load())
+	}
+}
+
 func TestConfigSnapshotIsStrictAndCarriesNoSecret(t *testing.T) {
 	system, _, _ := configFileSystem(t)
 	router := Router(system)

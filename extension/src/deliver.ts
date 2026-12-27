@@ -307,6 +307,14 @@ export function doiFromURL(value: string, base?: string, depth = 0): string | un
     }
   }
 
+  // Taylor & Francis adds a human slug after the chapter DOI. It is not a
+  // DOI suffix. Keep this in step with the self-contained page scanner.
+  const chapterRoute = (host === "taylorfrancis.com" || host === "www.taylorfrancis.com") &&
+    /^\/(?:pdf\/)?chapters\//i.test(path);
+  const chapterDOI = chapterRoute
+    ? /^\/(?:pdf\/)?chapters\/(?:edit|mono)\/(10\.(?:4324|1201)\/[a-z0-9._-]+-\d+)(?:\/[^/]+)?\/?$/i.exec(path)?.[1]
+    : undefined;
+  if (chapterRoute && chapterDOI === undefined) return undefined;
   const cochraneDOI = cochraneDOIFromURL(url);
   if (
     cochraneDOI === undefined &&
@@ -339,7 +347,11 @@ export function doiFromURL(value: string, base?: string, depth = 0): string | un
     if (doi !== undefined) candidates.push(doi);
   }
 
-  if (cochraneDOI === undefined) {
+  if (chapterDOI !== undefined) {
+    const doi = qualifyURLDOI(chapterDOI);
+    if (doi === undefined) return undefined;
+    candidates.push(doi);
+  } else if (cochraneDOI === undefined) {
     if (isDOIResolver) {
       // The whole path is the identifier by definition, so there is no route
       // and no external suffix: `10.1234/article.pdf` is a DOI that ends in

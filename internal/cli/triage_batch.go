@@ -65,7 +65,7 @@ func decideInboxBatch(ctx context.Context, opt *options, args []string, op strin
 		switch {
 		case strings.HasPrefix(arg, triage.HumanActionIDPrefix):
 			if op == string(triage.DecisionAcquire) {
-				return usagef("%s is a human action; it takes --op dismiss or --op reject", arg)
+				return usagef("%s is a human action; it takes --op dismiss, --op reject or --op retry", arg)
 			}
 			id, revision, ok, err := splitRevision(arg)
 			if err != nil {
@@ -74,9 +74,13 @@ func decideInboxBatch(ctx context.Context, opt *options, args []string, op strin
 			if !ok {
 				return usagef("%q needs its own revision: write %s@<revision>, with the revision from `papio actions list`", arg, arg)
 			}
+			n, err := strconv.ParseInt(strings.TrimPrefix(id, triage.HumanActionIDPrefix), 10, 64)
+			if err != nil || n <= 0 || id != triage.HumanActionIDPrefix+strconv.FormatInt(n, 10) {
+				return usagef("expected action:<positive integer>@<revision>, got %q", arg)
+			}
 			entry.ItemID, entry.ExpectedRevision = id, revision
 		case strings.HasPrefix(arg, triage.WatchHitIDPrefix):
-			if op == string(triage.DecisionReject) {
+			if op == string(triage.DecisionReject) || op == string(triage.DecisionRetry) {
 				return usagef("%s is a watch hit; it takes --op acquire or --op dismiss", arg)
 			}
 		default:

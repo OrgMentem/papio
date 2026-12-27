@@ -17,6 +17,11 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Open a book chapter from its DOI.** The browser can follow chapter links
+  on SpringerLink, Cambridge Core, Taylor & Francis eBooks and Oxford Academic.
+- **Check a PDF before you accept it.** The inbox shows what you requested
+  beside what *papio* found in the PDF. You can also select several stopped
+  or stale jobs and retry them together. Both changes need a matching daemon.
 - **Acquire a paper with a right-click.** Right-click a link to a DOI, a
   publisher article, arXiv, PubMed or PubMed Central, or a selected DOI, `arXiv:`
   ID, `PMID:` number or `PMC` ID, and choose **Acquire with papio**. A supplement link, a bare number or

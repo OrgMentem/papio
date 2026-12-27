@@ -105,10 +105,11 @@ func (r *Record) UnmarshalJSON(data []byte) error {
 
 // Chunk is one consecutive slice of at most 50 works submitted as one batch.
 type Chunk struct {
-	Start   int    `json:"start"`
-	End     int    `json:"end"`
-	BatchID string `json:"batch_id"`
-	State   string `json:"state"`
+	Start       int    `json:"start"`
+	End         int    `json:"end"`
+	BatchID     string `json:"batch_id"`
+	State       string `json:"state"`
+	SubmittedBy string `json:"submitted_by,omitempty"`
 }
 
 // Manifest is the durable state of one campaign.
@@ -243,6 +244,9 @@ func Load(path, id string) (*Manifest, error) {
 		}
 		if chunk.State != "pending" && chunk.State != "inflight" && chunk.State != "acknowledged" {
 			return nil, errors.New("invalid campaign chunk state")
+		}
+		if chunk.SubmittedBy != "" && (chunk.State != ChunkAcknowledged || (chunk.SubmittedBy != "manual" && chunk.SubmittedBy != "scheduler")) {
+			return nil, errors.New("invalid campaign chunk submitter")
 		}
 	}
 	for i, row := range manifest.Records {

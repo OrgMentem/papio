@@ -34,7 +34,7 @@ func (js *Store) PendingWorkTypeDOI(ctx context.Context, jobID string) (string, 
 
 // RecordWorkType stores the record type of doi, once, while doi is still the
 // work's identifier.
-func (js *Store) RecordWorkType(ctx context.Context, jobID, doi string, book work.BookContext) error {
+func (js *Store) RecordWorkType(ctx context.Context, jobID, doi, title string, book work.BookContext) error {
 	if book.Type == "" {
 		return errors.New("recording work type: empty type")
 	}
@@ -44,6 +44,9 @@ func (js *Store) RecordWorkType(ctx context.Context, jobID, doi string, book wor
 	}
 	if book.ISBN != "" {
 		fields["book_isbn"] = book.ISBN
+	}
+	if book.DOI != "" {
+		fields["book_doi"] = book.DOI
 	}
 	detail, err := json.Marshal(fields)
 	if err != nil {
@@ -55,11 +58,12 @@ func (js *Store) RecordWorkType(ctx context.Context, jobID, doi string, book wor
 	}
 	defer func() { _ = tx.Rollback() }()
 	result, err := tx.ExecContext(ctx, `
-		UPDATE work_requests SET work_type = ?, book_title = ?, book_isbn = ?
+		UPDATE work_requests SET work_type = ?, book_title = ?, book_isbn = ?, book_doi = ?,
+		       title = CASE WHEN COALESCE(title, '') = '' THEN ? ELSE title END
 		WHERE id = (SELECT work_request_id FROM jobs WHERE id = ?) AND work_type IS NULL
 		  AND EXISTS (SELECT 1 FROM identifiers i
 		              WHERE i.work_request_id = work_requests.id AND i.kind = 'doi' AND i.value = ?)`,
-		book.Type, nullable(book.Title), nullable(book.ISBN), jobID, doi)
+		book.Type, nullable(book.Title), nullable(book.ISBN), nullable(book.DOI), nullable(title), jobID, doi)
 	if err != nil {
 		return fmt.Errorf("recording work type: %w", err)
 	}

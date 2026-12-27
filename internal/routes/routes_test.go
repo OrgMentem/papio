@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"papio/internal/work"
 )
 
 func TestRouteTableValidates(t *testing.T) {
@@ -653,7 +655,7 @@ func TestPublisherFirstAdapterMatchesOnlyTheRegistrantPrefix(t *testing.T) {
 		{"10.1176", ""},
 		{"", ""},
 	} {
-		got, ok := PublisherFirstAdapter(tc.doi, false, false)
+		got, ok := PublisherFirstAdapter(work.Work{DOI: tc.doi}, false, false)
 		if got != tc.adapter || ok != (tc.adapter != "") {
 			t.Errorf("PublisherFirstAdapter(%q) = %q, %v; want %q", tc.doi, got, ok, tc.adapter)
 		}
@@ -691,7 +693,7 @@ func TestPublisherFirstAdapterWithOpenAthens(t *testing.T) {
 			if delegated && tc.wantGeneric {
 				want = GenericPublisherFirstAdapter
 			}
-			got, ok := PublisherFirstAdapter(tc.doi, true, delegated)
+			got, ok := PublisherFirstAdapter(work.Work{DOI: tc.doi}, true, delegated)
 			if got != want || ok != (want != "") {
 				t.Errorf("PublisherFirstAdapter(%q, true, %v) = %q, %v; want %q", tc.doi, delegated, got, ok, want)
 			}
@@ -702,9 +704,33 @@ func TestPublisherFirstAdapterWithOpenAthens(t *testing.T) {
 		case "psychiatryonline", "acs":
 			want = tc.packaged
 		}
-		got, ok := PublisherFirstAdapter(tc.doi, false, true)
+		got, ok := PublisherFirstAdapter(work.Work{DOI: tc.doi}, false, true)
 		if got != want || ok != (want != "") {
 			t.Errorf("PublisherFirstAdapter(%q, false, true) = %q, %v; want %q", tc.doi, got, ok, want)
+		}
+	}
+}
+
+func TestPublisherFirstChapterRequiresDelegationAndRegisteredPart(t *testing.T) {
+	for doi, adapter := range map[string]string{
+		"10.1007/bf01410001_4":            "springer",
+		"10.1017/cbo9780306406157.004":    "cambridge",
+		"10.1093/oso/9780306406157.003.5": "oup",
+		"10.4324/9780306406157-5":         "taylorfrancis",
+		"10.1201/b12345-5":                "taylorfrancis",
+	} {
+		w := work.Work{DOI: doi, Book: work.BookContext{Type: "book-chapter"}}
+		for _, domain := range []bool{false, true} {
+			if got, ok := PublisherFirstAdapter(w, domain, true); !ok || got != adapter {
+				t.Errorf("%s with domain=%t: %q, %t; want %s", doi, domain, got, ok, adapter)
+			}
+		}
+		if _, ok := PublisherFirstAdapter(w, false, false); ok {
+			t.Errorf("%s switched the assisted route", doi)
+		}
+		w.Book.Type = "monograph"
+		if _, ok := PublisherFirstAdapter(w, false, true); ok {
+			t.Errorf("%s switched the whole-book route", doi)
 		}
 	}
 }
@@ -723,7 +749,7 @@ func TestPublisherFirstTablesNameRealExtensionAdapters(t *testing.T) {
 	if !known["acs"] || !known["nature"] {
 		t.Fatalf("adapter registry scan found %d ids and missed known ones; the pattern is stale", len(known))
 	}
-	for _, table := range [][]struct{ doiPrefix, adapterID string }{publisherFirstTable, openAthensFirstTable} {
+	for _, table := range [][]struct{ doiPrefix, adapterID string }{publisherFirstTable, openAthensFirstTable, chapterFirstTable} {
 		for _, row := range table {
 			if !known[row.adapterID] {
 				t.Errorf("prefix %s names adapter %q, which the extension does not package", row.doiPrefix, row.adapterID)

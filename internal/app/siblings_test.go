@@ -255,9 +255,9 @@ func (f *fakeRelations) Enrich(_ context.Context, requested work.Work) (work.Wor
 	return requested, false, nil
 }
 
-func (f *fakeRelations) VersionSiblings(_ context.Context, doi string) ([]string, error) {
+func (f *fakeRelations) VersionSiblings(_ context.Context, doi string) ([]string, work.Work, error) {
 	f.calls = append(f.calls, doi)
-	return append([]string(nil), f.siblings...), f.err
+	return append([]string(nil), f.siblings...), work.Work{}, f.err
 }
 
 // doiSwitchResolver answers per-DOI, so a test can give the sibling DOI a

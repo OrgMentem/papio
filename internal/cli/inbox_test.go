@@ -32,7 +32,7 @@ func TestInboxJSONEmitsSnapshotEnvelopeVerbatim(t *testing.T) {
 	}
 	var out, errOut bytes.Buffer
 	root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
-		if method != "triage.snapshot" {
+		if method != "triage.snapshot_v2" {
 			t.Fatalf("RPC method = %q", method)
 		}
 		*result.(*triage.Snapshot) = want
@@ -73,8 +73,8 @@ func assertInboxSanitizedRow(t *testing.T, snapshot triage.Snapshot, wantRow str
 	t.Helper()
 	var stdout, stderr bytes.Buffer
 	root := NewInProcessRoot(&stdout, &stderr, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
-		if method != "triage.snapshot" {
-			t.Fatalf("method = %q, want triage.snapshot", method)
+		if method != "triage.snapshot_v2" {
+			t.Fatalf("method = %q, want triage.snapshot_v2", method)
 		}
 		*result.(*triage.Snapshot) = snapshot
 		return nil

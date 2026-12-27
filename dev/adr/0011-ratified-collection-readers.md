@@ -87,6 +87,20 @@ identical document.
 `Exporter.Export` was split: `Document` builds and validates, `Export` calls it
 and then materialises. The reader cannot drift from what gets exported.
 
+### Amendment (2026-12-27): bundles with additional PDFs
+
+`bundle.document` returns the same versioned text as `bundle.json`, including
+the v3 manifest when a job holds supplements or appendices. `artifacts.locate`
+still locates only the main PDF. The CLI uses the unratified `bundle.export_v3`
+to receive a v2 or v3 body. Both older export methods still write the complete
+directory. They return only the path for a v3 export so a strict older decoder
+never receives an unknown field. Before falling back to an older daemon, the
+CLI checks the receipt and refuses to export if the daemon would omit a PDF.
+
+The v3 decoder verifies the digest over the whole document, including all
+roles and file metadata, with the Go encoding below. The digest detects
+changes, not authorship. The v1 and v2 decoders retain their original checks.
+
 ## Constraint recorded: `provenance_digest` is not portably verifiable
 
 Found while deciding whether a consumer could verify the document it receives.

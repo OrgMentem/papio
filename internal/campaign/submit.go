@@ -75,7 +75,13 @@ func CountJobs(ctx context.Context, caller batch.Caller, dataDir string, manifes
 		if err != nil {
 			return Progress{}, err
 		}
+		if stored.ID != chunk.BatchID || len(stored.Works) != chunk.End-chunk.Start {
+			return Progress{}, errors.New("campaign batch does not match its chunk")
+		}
 		for _, item := range stored.Works {
+			if chunk.State == ChunkAcknowledged && item.JobID == "" && item.Status != "skipped_owned" && item.Status != "submission_failed" {
+				return Progress{}, errors.New("campaign batch is missing a submission receipt")
+			}
 			if item.JobID != "" && !seen[item.JobID] {
 				seen[item.JobID] = true
 				ids = append(ids, item.JobID)
@@ -124,6 +130,10 @@ func (s *Step) Err() error { return errors.Join(s.PersistErr, s.SubmitErr) }
 // manifest until this returns, which is what keeps a pause and a second
 // submitter out.
 func SubmitNext(ctx context.Context, caller batch.Caller, cfg config.Config, manifest *Manifest) (*Step, error) {
+	return submitNext(ctx, caller, cfg, manifest, "manual")
+}
+
+func submitNext(ctx context.Context, caller batch.Caller, cfg config.Config, manifest *Manifest, submitter string) (*Step, error) {
 	if manifest.Paused {
 		return nil, ErrPaused
 	}
@@ -152,13 +162,13 @@ func SubmitNext(ctx context.Context, caller batch.Caller, cfg config.Config, man
 	step := &Step{Chunk: index, Works: works}
 	step.Output, step.SubmitErr = batch.Submit(ctx, caller, cfg.DataDir, requests, SubmitOptions(cfg, manifest))
 	if step.SubmitErr == nil {
-		chunk.State = ChunkAcknowledged
+		chunk.State, chunk.SubmittedBy = ChunkAcknowledged, submitter
 		manifest.AutoAdvance.ClearFailure()
 	}
 	if err := Write(cfg.DataDir, manifest); err != nil {
 		// What is stored is what a later write must keep: a retry state saved
 		// over an acknowledgement that never landed would hide the retry.
-		chunk.State = ChunkInflight
+		chunk.State, chunk.SubmittedBy = ChunkInflight, ""
 		step.PersistErr = fmt.Errorf("campaign %s chunk %d: jobs may already be accepted, but the manifest could not be saved and the chunk stays persisted as inflight; run `papio campaign report %s` to reconcile before retrying: %w", manifest.ID, index, manifest.ID, err)
 	}
 	return step, nil

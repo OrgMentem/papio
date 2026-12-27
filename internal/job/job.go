@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"papio/internal/artifact"
+	"papio/internal/review"
 	"papio/internal/store"
 	"papio/internal/work"
 )
@@ -1796,11 +1797,11 @@ func (js *Store) RepairParkWithAction(ctx context.Context, jobID, from, to strin
 		} else {
 			_, err = tx.ExecContext(ctx, `
 				UPDATE human_actions
-				SET detail = ?, requires_auth = ?, blocked_by = ?, diagnosis = ?, candidate_id = ?, quarantine_path = ?, quarantine_sha256 = ?,
+				SET detail = ?, requires_auth = ?, blocked_by = ?, diagnosis = ?, candidate_id = ?, quarantine_path = ?, quarantine_sha256 = ?, review_evidence = ?,
 					revision = revision + 1
 				WHERE id = ?`,
 				nullable(actionDetail), options.requiresAuth, options.blockedBy, nullable(options.diagnosis), options.binding.CandidateID, options.binding.QuarantinePath,
-				options.binding.QuarantineSHA256, actionID)
+				options.binding.QuarantineSHA256, nullable(options.reviewEvidence), actionID)
 		}
 	case errors.Is(err, sql.ErrNoRows):
 		binding := options.binding
@@ -1810,9 +1811,9 @@ func (js *Store) RepairParkWithAction(ctx context.Context, jobID, from, to strin
 		}
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO human_actions
-				(job_id, kind, status, detail, requires_auth, blocked_by, diagnosis, candidate_id, quarantine_path, quarantine_sha256, revision, created_at)
-			VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-			jobID, actionKind, nullable(actionDetail), options.requiresAuth, options.blockedBy, nullable(options.diagnosis), candidateID, path, sha, now)
+				(job_id, kind, status, detail, requires_auth, blocked_by, diagnosis, candidate_id, quarantine_path, quarantine_sha256, review_evidence, revision, created_at)
+			VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+			jobID, actionKind, nullable(actionDetail), options.requiresAuth, options.blockedBy, nullable(options.diagnosis), candidateID, path, sha, nullable(options.reviewEvidence), now)
 	default:
 		return err
 	}
@@ -2146,6 +2147,20 @@ func (js *Store) CheckRetry(ctx context.Context, jobID string) error {
 // durable resolving boundary. Ready, cancelled, active, and human-parked jobs
 // require their dedicated command instead of silently changing meaning.
 func (js *Store) Retry(ctx context.Context, jobID string) error {
+	return js.retry(ctx, jobID, 0, 0, nil)
+}
+
+// RetryFromAction requires that the selected action still belongs to this job
+// at the rendered revision. Release the old capture lease only after the fence
+// succeeds, but before publishing the new attempt. release must not use the DB.
+func (js *Store) RetryFromAction(ctx context.Context, jobID string, actionID, revision int64, release func(context.Context, string) error) error {
+	if actionID <= 0 || revision <= 0 {
+		return ErrConflict
+	}
+	return js.retry(ctx, jobID, actionID, revision, release)
+}
+
+func (js *Store) retry(ctx context.Context, jobID string, actionID, revision int64, release func(context.Context, string) error) error {
 	tx, err := js.S.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -2175,6 +2190,17 @@ func (js *Store) Retry(ctx context.Context, jobID string) error {
 	}
 	if changed, _ := result.RowsAffected(); changed != 1 {
 		return ErrConflict
+	}
+	if actionID != 0 {
+		var unchanged bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM human_actions WHERE job_id=? AND id=? AND revision=? AND status='open'
+		)`, jobID, actionID, revision).Scan(&unchanged); err != nil {
+			return err
+		}
+		if !unchanged {
+			return fmt.Errorf("%w: retry action changed; refresh the inbox", ErrConflict)
+		}
 	}
 	// Every other open action is closed by the terminal transition itself, but
 	// the conservative-mode advisory is exempt there and in the startup sweep so
@@ -2227,6 +2253,11 @@ func (js *Store) Retry(ctx context.Context, jobID string) error {
 		`INSERT INTO events(job_id, at, kind, detail_json) VALUES(?, ?, 'job.retry_requested', ?)`,
 		jobID, now, string(detail)); err != nil {
 		return err
+	}
+	if release != nil {
+		if err := release(ctx, jobID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -2400,12 +2431,12 @@ func (js *Store) Get(ctx context.Context, jobID string) (*Row, error) {
 		       j.spent_usd, j.terminal_reason, j.retry_at, j.created_at, j.updated_at,
 		       COALESCE(j.lease_owner,''), COALESCE(j.lease_expires_at,''),
 		       COALESCE(w.title,''), COALESCE(w.authors_json,'[]'), COALESCE(w.year,0), COALESCE(w.zotio_item_key,''),
-		       COALESCE(w.work_type,''), COALESCE(w.book_title,''), COALESCE(w.book_isbn,'')
+		       COALESCE(w.work_type,''), COALESCE(w.book_title,''), COALESCE(w.book_isbn,''), COALESCE(w.book_doi,'')
 		FROM jobs j JOIN work_requests w ON w.id = j.work_request_id
 		WHERE j.id = ?`, jobID).Scan(
 		&r.ID, &r.WorkRequestID, &r.State, &polJSON, &artifact, &selected, &r.SpentUSD, &terminal, &retryAt, &r.CreatedAt, &r.UpdatedAt,
 		&r.LeaseOwner, &r.LeaseExpiresAt, &r.Work.Title, &jsonScanner{&r.Work.Authors}, &r.Work.Year, &r.ZotioItemKey,
-		&r.Work.Book.Type, &r.Work.Book.Title, &r.Work.Book.ISBN)
+		&r.Work.Book.Type, &r.Work.Book.Title, &r.Work.Book.ISBN, &r.Work.Book.DOI)
 	if err != nil {
 		return nil, err
 	}
@@ -3238,6 +3269,7 @@ type HumanActionBinding struct {
 	CandidateID      int64
 	QuarantinePath   string
 	QuarantineSHA256 string
+	ReviewEvidence   *review.Evidence
 }
 
 // AcceptedReviewBinding returns the pending candidate and quarantined file
@@ -3336,6 +3368,7 @@ func (js *Store) CandidateReviewNamesBytes(ctx context.Context, candidateID int6
 
 type openHumanActionOptions struct {
 	binding                    *HumanActionBinding
+	reviewEvidence             string
 	requiresAuth               bool
 	blockedBy                  string
 	inheritResolvedHandoffAuth bool
@@ -3360,6 +3393,15 @@ func WithHumanActionBinding(binding HumanActionBinding) OpenHumanActionOption {
 		}
 		binding.QuarantinePath = strings.TrimSpace(binding.QuarantinePath)
 		binding.QuarantineSHA256 = strings.ToLower(strings.TrimSpace(binding.QuarantineSHA256))
+		if binding.ReviewEvidence != nil {
+			data, err := json.Marshal(binding.ReviewEvidence)
+			if err != nil {
+				return err
+			}
+			options.reviewEvidence = string(data)
+		} else {
+			options.reviewEvidence = ""
+		}
 		options.binding = &binding
 		return nil
 	}
@@ -3495,11 +3537,11 @@ func (js *Store) OpenHumanActionTx(ctx context.Context, tx *sql.Tx, jobID, kind,
 		} else {
 			_, err = tx.ExecContext(ctx, `
 				UPDATE human_actions
-				SET detail = ?, requires_auth = ?, blocked_by = ?, diagnosis = ?, candidate_id = ?, quarantine_path = ?, quarantine_sha256 = ?,
+				SET detail = ?, requires_auth = ?, blocked_by = ?, diagnosis = ?, candidate_id = ?, quarantine_path = ?, quarantine_sha256 = ?, review_evidence = ?,
 					revision = revision + 1
 				WHERE id = ?`,
 				nullable(detail), options.requiresAuth, options.blockedBy, nullable(options.diagnosis), options.binding.CandidateID, options.binding.QuarantinePath,
-				options.binding.QuarantineSHA256, actionID)
+				options.binding.QuarantineSHA256, nullable(options.reviewEvidence), actionID)
 		}
 		if err != nil {
 			return 0, err
@@ -3512,9 +3554,9 @@ func (js *Store) OpenHumanActionTx(ctx context.Context, tx *sql.Tx, jobID, kind,
 		}
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO human_actions
-				(job_id, kind, status, detail, requires_auth, blocked_by, diagnosis, candidate_id, quarantine_path, quarantine_sha256, revision, created_at)
-			VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-			jobID, kind, nullable(detail), options.requiresAuth, options.blockedBy, nullable(options.diagnosis), candidateID, path, sha, now)
+				(job_id, kind, status, detail, requires_auth, blocked_by, diagnosis, candidate_id, quarantine_path, quarantine_sha256, review_evidence, revision, created_at)
+			VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+			jobID, kind, nullable(detail), options.requiresAuth, options.blockedBy, nullable(options.diagnosis), candidateID, path, sha, nullable(options.reviewEvidence), now)
 		if err != nil {
 			return 0, err
 		}
@@ -4338,7 +4380,7 @@ func (js *Store) queryOpenHandoffJobs(ctx context.Context, queryer handoffQuerye
 		       j.spent_usd, COALESCE(j.terminal_reason,''), COALESCE(j.retry_at,''),
 		       j.created_at, j.updated_at, COALESCE(j.lease_owner,''), COALESCE(j.lease_expires_at,''),
 		       COALESCE(w.title,''), COALESCE(w.authors_json,'[]'), COALESCE(w.year,0), COALESCE(w.zotio_item_key,''),
-		       COALESCE(w.work_type,''), COALESCE(w.book_title,''), COALESCE(w.book_isbn,''),
+		       COALESCE(w.work_type,''), COALESCE(w.book_title,''), COALESCE(w.book_isbn,''), COALESCE(w.book_doi,''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'doi'),''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'pmid'),''),
 		       COALESCE((SELECT value FROM identifiers WHERE work_request_id = w.id AND kind = 'arxiv'),''),
@@ -4395,7 +4437,7 @@ func (js *Store) queryOpenHandoffJobs(ctx context.Context, queryer handoffQuerye
 			&artifact, &selectedID, &item.Row.SpentUSD, &item.Row.TerminalReason, &item.Row.RetryAt,
 			&item.Row.CreatedAt, &item.Row.UpdatedAt, &item.Row.LeaseOwner, &item.Row.LeaseExpiresAt,
 			&item.Row.Work.Title, &authorsJSON, &item.Row.Work.Year, &item.Row.ZotioItemKey,
-			&item.Row.Work.Book.Type, &item.Row.Work.Book.Title, &item.Row.Work.Book.ISBN,
+			&item.Row.Work.Book.Type, &item.Row.Work.Book.Title, &item.Row.Work.Book.ISBN, &item.Row.Work.Book.DOI,
 			&doi, &pmid, &arxiv, &isbn, &openalex, &pmcid,
 			&item.Action.ID, &item.Action.JobID, &item.Action.Kind, &item.Action.Status,
 			&item.Action.Detail, &item.Action.RequiresAuth, &item.Action.BlockedBy,
@@ -4488,8 +4530,9 @@ func (js *Store) ListOpenHumanActionsForJobs(ctx context.Context, jobIDs []strin
 // the row body of actions.list, decoded with DisallowUnknownFields, so widening
 // it would make every older papio reject a newer daemon's listing.
 type AttributedAction struct {
-	Action   HumanAction
-	Consumer string
+	Action         HumanAction
+	Consumer       string
+	ReviewEvidence *review.Evidence
 }
 
 func bareActions(rows []AttributedAction) []HumanAction {
@@ -4511,14 +4554,32 @@ func bareActions(rows []AttributedAction) []HumanAction {
 // gone must still be listed and closable, so a missing attribution can never make
 // an open action disappear from the inbox.
 func (js *Store) listHumanActions(ctx context.Context, openOnly bool, jobIDs []string, consumer string, limit int) ([]AttributedAction, bool, error) {
+	return js.queryHumanActions(ctx, openOnly, jobIDs, consumer, limit, 0, false)
+}
+
+// ReviewActions returns a page with evidence or a single action by ID. Read
+// evidence and revision together so a re-park cannot splice two files.
+func (js *Store) ReviewActions(ctx context.Context, openOnly bool, consumer string, limit int, actionID int64) ([]AttributedAction, bool, error) {
+	return js.queryHumanActions(ctx, openOnly, nil, consumer, EffectiveListLimit(limit), actionID, true)
+}
+
+func (js *Store) queryHumanActions(ctx context.Context, openOnly bool, jobIDs []string, consumer string, limit int, actionID int64, evidence bool) ([]AttributedAction, bool, error) {
+	column := "NULL"
+	if evidence {
+		column = "a.review_evidence"
+	}
 	q := `SELECT a.id, a.job_id, a.kind, a.status, COALESCE(a.detail,''), a.requires_auth, a.blocked_by, a.created_at,
-		COALESCE(a.candidate_id, 0), a.quarantine_path, a.quarantine_sha256, a.revision, j.consumer
+		COALESCE(a.candidate_id, 0), a.quarantine_path, a.quarantine_sha256, a.revision, j.consumer, ` + column + `
 		FROM human_actions a
 		LEFT JOIN jobs j ON j.id = a.job_id`
 	var where []string
 	var args []any
 	if openOnly {
 		where = append(where, `a.status = 'open'`)
+	}
+	if actionID != 0 {
+		where = append(where, `a.id = ?`)
+		args = append(args, actionID)
 	}
 	if jobIDs != nil {
 		where = append(where, `a.job_id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(jobIDs)), ",")+`)`)
@@ -4546,15 +4607,15 @@ func (js *Store) listHumanActions(ctx context.Context, openOnly bool, jobIDs []s
 	var out []AttributedAction
 	for rows.Next() {
 		var h HumanAction
-		var consumer sql.NullString
+		var consumer, summary sql.NullString
 		if err := rows.Scan(
 			&h.ID, &h.JobID, &h.Kind, &h.Status, &h.Detail, &h.RequiresAuth, &h.BlockedBy, &h.CreatedAt,
-			&h.CandidateID, &h.QuarantinePath, &h.QuarantineSHA256, &h.Revision, &consumer,
+			&h.CandidateID, &h.QuarantinePath, &h.QuarantineSHA256, &h.Revision, &consumer, &summary,
 		); err != nil {
 			_ = rows.Close()
 			return nil, false, err
 		}
-		out = append(out, AttributedAction{Action: h, Consumer: consumer.String})
+		out = append(out, AttributedAction{Action: h, Consumer: consumer.String, ReviewEvidence: review.Read(summary.String)})
 	}
 	if err := rows.Close(); err != nil {
 		return nil, false, err

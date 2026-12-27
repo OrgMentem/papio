@@ -943,14 +943,14 @@ export interface PageBulkSubmitV2ResultPayload {
 
 export interface TriageSnapshotRequestPayload {
   request_id: string;
-  schema_versions: [1] | [2] | [3] | [4] | [5] | [4, 3] | [5, 4];
+  schema_versions: [1] | [2] | [3] | [4] | [5] | [6] | [4, 3] | [5, 4];
   limit?: number;
   cursor?: string;
 }
 
 export interface TriageSnapshotResponsePayload {
   request_id: string;
-  schema: 1 | 2 | 3 | 4 | 5;
+  schema: 1 | 2 | 3 | 4 | 5 | 6;
   generated_at: string;
   counts: TriageCounts;
   items: TriageSnapshotItem[];
@@ -969,7 +969,24 @@ export interface TriageLink {
   url: string;
 }
 
+const REVIEW_REASONS = ["foreign_doi", "ambiguous_doi", "title_mismatch", "no_text", "low_text", "identity_uncertain"] as const;
+
+interface ReviewEvidence {
+  reason: (typeof REVIEW_REASONS)[number];
+  requested_title?: string;
+  requested_doi?: string;
+  requested_year?: string;
+  found_doi?: string;
+  found_years?: string;
+  title_match?: string;
+  text: string;
+  detail?: string;
+  foreign_doi?: boolean;
+  ocr_used?: boolean;
+}
+
 export interface TriageSnapshotItem {
+  review_evidence?: ReviewEvidence;
   kind: "watch_hit" | "human_action" | "retraction" | "pdf_grab";
   id: string;
   rank: number;
@@ -1105,6 +1122,8 @@ export interface TriageDecideResultPayload {
  * legal request and result under MAX_BROWSER_MESSAGE_BYTES; the arithmetic is
  * in internal/protocol/triage_batch.go. */
 export const TRIAGE_DECIDE_BATCH_FEATURE = "triage_decide_batch_v1";
+export const TRIAGE_BATCH_RETRY_FEATURE = "triage_batch_retry_v1";
+export const TRIAGE_SNAPSHOT_SCHEMA_6_FEATURE = "triage_snapshot_schema_v6";
 export const MAX_TRIAGE_DECIDE_BATCH = 50;
 export const MAX_TRIAGE_BATCH_ITEM_ID_CHARS = 512;
 export const MAX_TRIAGE_BATCH_DETAIL_CHARS = 200;
@@ -1112,11 +1131,11 @@ export const TRIAGE_BATCH_HIT_ID_RE = /^hit:[^\0]+$/;
 export const TRIAGE_BATCH_ACTION_ID_RE = /^action:[1-9][0-9]{0,15}$/;
 
 /** One batch decision. A watch hit takes acquire or dismiss without a revision;
- * a human action takes dismiss or reject and must carry the revision the user
+ * a human action takes dismiss, reject or retry and must carry the revision the user
  * saw. Accept is absent: each accept is bound to a viewed file's SHA-256. */
 export interface TriageDecideBatchEntry {
   item_id: string;
-  op: "acquire" | "dismiss" | "reject";
+  op: "acquire" | "dismiss" | "reject" | "retry";
   expected_revision?: number;
 }
 
@@ -3112,7 +3131,28 @@ const BLOCKED_BY_V3 = [
   "identity_review",
   "unknown",
 ];
-function triageItem(raw: unknown, schema: 1 | 2 | 3 | 4 | 5): void {
+function reviewEvidence(raw: unknown): void {
+  const what = "review_evidence";
+  const e = asRecord(raw, what);
+  requireFields<ReviewEvidence>(e, what, {
+    reason: "required", text: "required", requested_title: "optional",
+    requested_doi: "optional", requested_year: "optional", found_doi: "optional",
+    found_years: "optional", title_match: "optional", detail: "optional",
+    foreign_doi: "optional", ocr_used: "optional",
+  });
+  if (!REVIEW_REASONS.some((reason) => reason === e["reason"]) || e["text"] === "")
+    fail("review_evidence needs a known reason and text evidence");
+  for (const key of Object.keys(e)) {
+    if (key === "foreign_doi" || key === "ocr_used") {
+      if (typeof e[key] !== "boolean") fail(`${what}.${key} must be boolean`);
+    } else {
+      triageText(e, key, what, 200);
+      if (/\p{Cc}/u.test(e[key] as string)) fail(`${what}.${key} must not contain controls`);
+    }
+  }
+}
+
+function triageItem(raw: unknown, schema: TriageSnapshotResponsePayload["schema"]): void {
   const item = asRecord(raw, "triage item");
   const kind = triageText(item, "kind", "triage item", 50);
   const quartet = [
@@ -3152,7 +3192,7 @@ function triageItem(raw: unknown, schema: 1 | 2 | 3 | 4 | 5): void {
       fail("triage item.operation_variant is invalid");
   }
   if (kind === "pdf_grab") {
-    if (schema !== 4 && schema !== 5)
+    if (schema < 4)
       fail("pdf_grab items require triage-snapshot/4 or /5");
     const pdfOptional = schema >= 5 ? quartet : [];
     requireKeys(
@@ -3264,6 +3304,10 @@ function triageItem(raw: unknown, schema: 1 | 2 | 3 | 4 | 5): void {
       : kind === "retraction"
         ? ["notice_doi"]
         : [];
+  if (schema >= 6 && kind === "human_action" && item["action_kind"] === "verify_identity") {
+    optional.push("review_evidence");
+    if ("review_evidence" in item) reviewEvidence(item["review_evidence"]);
+  }
   requireKeys(item, `triage item ${kind}`, [...core, ...extra], optional);
   if (triageText(item, "id", `triage item ${kind}`, 1024) === "")
     fail("triage item.id is required");
@@ -3761,8 +3805,8 @@ function triageBatchEntries(p: Record<string, unknown>, what: string): void {
     });
     const op = triageText(row, "op", what, 20);
     if (isAction) {
-      if (op !== "dismiss" && op !== "reject")
-        fail(`${what}.op must be dismiss or reject for a human action`);
+      if (op !== "dismiss" && op !== "reject" && op !== "retry")
+        fail(`${what}.op must be dismiss, reject or retry for a human action`);
       if (!("expected_revision" in row))
         fail(`${what}.expected_revision is required for a human action`);
       int(row, "expected_revision", what, 1);
@@ -5925,7 +5969,8 @@ function validatePayload(
               versions[0] === 2 ||
               versions[0] === 3 ||
               versions[0] === 4 ||
-              versions[0] === 5)) ||
+              versions[0] === 5 ||
+              versions[0] === 6)) ||
           (versions.length === 2 &&
             ((versions[0] === 4 && versions[1] === 3) ||
               (versions[0] === 5 && versions[1] === 4)))
@@ -5961,15 +6006,16 @@ function validatePayload(
         p["schema"] !== 2 &&
         p["schema"] !== 3 &&
         p["schema"] !== 4 &&
-        p["schema"] !== 5
+        p["schema"] !== 5 &&
+        p["schema"] !== 6
       )
         fail("triage_snapshot_response.schema invalid");
-      const schema = p["schema"] as 1 | 2 | 3 | 4 | 5;
+      const schema = p["schema"];
       const items = p["items"];
       if (!Array.isArray(items) || items.length > 100)
         fail("triage_snapshot_response.items must have at most 100 entries");
       const pdfGrabCount =
-        schema === 4 || schema === 5
+        schema >= 4
           ? items.filter(
               (item) =>
                 typeof item === "object" &&
@@ -5977,7 +6023,7 @@ function validatePayload(
                 (item as Record<string, unknown>)["kind"] === "pdf_grab",
             ).length
           : 0;
-      const allowFloor = schema === 4 || schema === 5;
+      const allowFloor = schema >= 4;
       triageCounts(
         p["counts"],
         "triage_snapshot_response.counts",

@@ -12,6 +12,7 @@ import (
 	"papio/internal/bootstrap"
 	"papio/internal/ipc"
 	"papio/internal/job"
+	"papio/internal/review"
 )
 
 // JobRow is a job listing row plus the consumer that submitted it.
@@ -42,6 +43,8 @@ type ActionRow struct {
 	Consumer   *string `json:"consumer,omitempty"`
 	AgeSeconds int64   `json:"age_seconds"`
 	Stale      bool    `json:"stale"`
+	// Only actions.list_v4 and actions.show_v1 request evidence from the store.
+	ReviewEvidence *review.Evidence `json:"review_evidence,omitempty"`
 }
 
 // JobsPageV3 and ActionsPageV3 decode the jobs.list_v3 / actions.list_v3
@@ -120,9 +123,8 @@ func listJobsV3(ctx context.Context, raw json.RawMessage, system *bootstrap.Syst
 	return marshal(agentjson.Envelope("jobs", out, truncated))
 }
 
-// listActionsV3 is actions.list_v2 with attribution, staleness, and a consumer
-// filter.
-func listActionsV3(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+// Only v4 carries evidence. Older clients reject additional keys on v3.
+func listAttributedActions(ctx context.Context, raw json.RawMessage, system *bootstrap.System, evidence bool) ([]byte, *ipc.RPCError) {
 	var params struct {
 		OpenOnly *bool  `json:"open_only,omitempty"`
 		Limit    int    `json:"limit,omitempty"`
@@ -135,7 +137,15 @@ func listActionsV3(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 	if params.OpenOnly != nil {
 		openOnly = *params.OpenOnly
 	}
-	rows, truncated, err := system.Jobs.ListHumanActionsPageFor(ctx, openOnly, strings.TrimSpace(params.Consumer), params.Limit)
+	consumer := strings.TrimSpace(params.Consumer)
+	var rows []job.AttributedAction
+	var truncated bool
+	var err error
+	if evidence {
+		rows, truncated, err = system.Jobs.ReviewActions(ctx, openOnly, consumer, params.Limit, 0)
+	} else {
+		rows, truncated, err = system.Jobs.ListHumanActionsPageFor(ctx, openOnly, consumer, params.Limit)
+	}
 	if err != nil {
 		return failure(err)
 	}
@@ -146,6 +156,26 @@ func listActionsV3(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 		out = append(out, actionRow(row, staleAfter, now))
 	}
 	return marshal(agentjson.Envelope("actions", out, truncated))
+}
+
+func showAction(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+	var params struct {
+		ActionID int64 `json:"action_id"`
+	}
+	if err := ipc.DecodeParams(raw, &params); err != nil {
+		return badParams(err)
+	}
+	if params.ActionID <= 0 {
+		return nil, &ipc.RPCError{Code: "invalid_argument", Message: "action_id must be positive"}
+	}
+	rows, _, err := system.Jobs.ReviewActions(ctx, false, "", 1, params.ActionID)
+	if err != nil {
+		return failure(err)
+	}
+	if len(rows) == 0 {
+		return nil, &ipc.RPCError{Code: "not_found", Message: "action not found"}
+	}
+	return marshal(actionRow(rows[0], system.RunningConfig().Actions.EffectiveActionStaleAfter(), time.Now().UTC()))
 }
 
 // jobDetailParts loads the job/events/actions triple both jobs.get_v2 and
@@ -235,7 +265,7 @@ func validationReports(ctx context.Context, raw json.RawMessage, system *bootstr
 }
 
 func actionRow(row job.AttributedAction, staleAfter time.Duration, now time.Time) ActionRow {
-	out := ActionRow{HumanAction: row.Action}
+	out := ActionRow{HumanAction: row.Action, ReviewEvidence: row.ReviewEvidence}
 	if row.Consumer != "" {
 		consumer := row.Consumer
 		out.Consumer = &consumer

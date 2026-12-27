@@ -211,8 +211,14 @@ Option C.
   links on its own origin, and the daemon files each through the same gates
   (`internal/app/supplement_adopt.go:AdoptBrowserSupplement`). Points *(i)* and
   *(ii)* stand: no resolver emits a component, `ready` waits for none, and HTML is
-  still refused. The bundle still describes the main component only; the receipt
-  is where components are listed.
+  still refused.
+  **Amendment (2026-12-27):** A main-only export keeps `acquisition-bundle/2`.
+  With additional PDFs, `acquisition-bundle/3` includes their bytes and a
+  `components` manifest in receipt order, starting with the main PDF.
+  The receipt remains the current inventory. The manifest records the files
+  in this particular export. Only the main PDF carries provenance and identity
+  claims. Export checks every file and refuses a partial set. It never waits
+  for a download or changes job state. A later export can add new components.
   Component roles remain facts; completeness is a judgement and stays with the
   consumer, which accepts `unknown` where papio cannot enumerate.
 

@@ -33,6 +33,9 @@ test("only revision-guarded decisions without a byte binding can be batched", ()
   // Accept is bound to the SHA-256 of a viewed file, so it never appears.
   expect(bulkOps(action(7, ["accept", "reject", "open"]))).toEqual(["reject"]);
   expect(bulkEntry(action(7, ["dismiss"]), "dismiss")).toEqual({ item_id: "action:7", op: "dismiss", expected_revision: 3 });
+  expect(isTriageDecideBatchEntries([{ item_id: "action:7", op: "retry", expected_revision: 3 }])).toBe(true);
+  expect(isTriageDecideBatchEntries([{ item_id: "action:7", op: "retry" }])).toBe(false);
+  expect(isTriageDecideBatchEntries([{ item_id: "hit:1:a", op: "retry", expected_revision: 3 }])).toBe(false);
   const unrevised = action(7, ["dismiss"]);
   delete unrevised.revision;
   expect(bulkOps(unrevised)).toEqual([]);

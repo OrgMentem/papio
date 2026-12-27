@@ -2267,6 +2267,31 @@ test("retry declared on an item that is not a human action is not rendered", asy
   expect(page.document.querySelector("[data-triage-item-id='hit:retry-placeholder'] .item-controls")).toBeNull();
 });
 
+test("review evidence distinguishes DOI, title and extraction doubts without unlocking accept", async () => {
+  const evidence: Array<NonNullable<TriageSnapshotItem["review_evidence"]>> = [
+    { reason: "foreign_doi", requested_doi: "10.1000/request", found_doi: "10.2307/12345", foreign_doi: true, text: "2000 characters" },
+    { reason: "title_mismatch", requested_title: "River <script> sediment", title_match: "No matching title line; 2 of 4 significant words found", text: "1300 characters" },
+    { reason: "low_text", requested_year: "2024", text: "12 characters (OCR)", ocr_used: true },
+    { reason: "no_text", requested_title: "Ice cover", text: "No readable text" },
+  ];
+  const fixture = snapshot(evidence.map((review_evidence, index) => ({
+    ...verifyIdentity(`action:${index + 1}`, index + 1), action_id: index + 1, review_evidence,
+  })));
+  const page = await inboxDocument((message) => snapshotReply(fixture, message));
+  for (const e of evidence) {
+    const reason = page.document.querySelector(`[data-reason="${e.reason}"]`)!;
+    const row = reason.closest("article")!;
+    const panel = row.querySelector<HTMLElement>(".item-debug")!;
+    expect(panel.hidden).toBe(true);
+    reason.querySelector<HTMLButtonElement>("button")!.click();
+    expect(panel.hidden).toBe(false);
+    expect(panel.textContent).toContain(e.requested_title ?? e.requested_doi ?? e.requested_year!);
+    expect(panel.textContent).toContain(e.found_doi ?? e.title_match ?? e.text);
+    expect(panel.querySelector("script")).toBeNull();
+    expect(row.querySelector<HTMLButtonElement>("[data-operation='accept']")!.disabled).toBe(true);
+  }
+});
+
 test("retry sends the rendered revision and removes the row once applied", async () => {
   const action = manualAction("action:18", 1, "Stale manual download");
   action.ops = ["dismiss", "retry"];
@@ -2679,6 +2704,40 @@ function applyBatch(message: RuntimeRequest, outcome: (id: unknown) => string = 
     results: (message.request["entries"] as Array<Record<string, unknown>>)
       .map((entry) => ({ item_id: entry["item_id"], outcome: outcome(entry["item_id"]) })),
   };
+}
+
+for (const batch of [true, false]) {
+  test(`bulk retry uses rendered revisions and leaves unrelated selections alone (batch: ${batch})`, async () => {
+    const retry = (id: number, revision: number): TriageSnapshotItem => ({
+      ...manualAction(`action:${id}`, id, `Stale ${id}`), action_id: id, revision,
+      job_state: "awaiting_human", ops: ["dismiss", "retry"],
+    });
+    const a = retry(18, 3);
+    const b = retry(19, 9);
+    const review = verifyIdentity("action:17", 17);
+    let fixture = snapshot([review, a, b]);
+    const page = await inboxDocument((message) => {
+      if (message.type === "papio.triage.decideBatch") {
+        fixture = snapshot([review, retry(19, 10)]);
+        return applyBatch(message, (id) => id === b.id ? "conflict" : "applied");
+      }
+      if (message.type === "papio.triage.decide") return { ok: true, outcome: "applied" };
+      return snapshotReply(fixture, message);
+    }, { daemonFeatures: [...BATCH_FEATURE.daemonFeatures, "triage_retry_v1", ...(batch ? ["triage_batch_retry_v1"] : [])] });
+    tick(page, review.id);
+    expect(button(page.document, "bulk-retry").hidden).toBe(true);
+    tick(page, a.id);
+    tick(page, b.id);
+    expect(button(page.document, "bulk-retry").textContent).toBe("Retry 2");
+    button(page.document, "bulk-retry").click();
+    await settle();
+    const expected = [a, b].map((item) => ({ item_id: item.id, op: "retry", expected_revision: item.revision }));
+    expect(batches(page.requests)).toEqual(batch ? [expected] : []);
+    expect(page.requests.filter((r) => r.type === "papio.triage.decide").map((r) => r.request)).toEqual(batch ? [] : expected);
+    expect(page.document.querySelector(`[data-triage-item-id="${a.id}"]`)).toBeNull();
+    expect(page.document.querySelector(`[data-triage-item-id="${b.id}"]`) !== null).toBe(batch);
+    expect(page.document.querySelector<HTMLInputElement>(`[data-triage-item-id="${review.id}"] input`)?.checked).toBe(true);
+  });
 }
 
 test("a shift-click range of 40 hits is dismissed in one batch, and undo restores every row", async () => {

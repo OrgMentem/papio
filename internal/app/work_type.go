@@ -15,18 +15,17 @@ import (
 // WorkTypeLookup is the optional enricher capability that reads what kind of
 // work a DOI's own Crossref record describes.
 type WorkTypeLookup interface {
-	LookupWorkType(ctx context.Context, doi string) (work.BookContext, error)
+	LookupWorkType(ctx context.Context, doi string) (work.Work, error)
 }
 
 // enrichWorkType learns whether a DOI names a book or a chapter, so the
-// OpenURL and the identity check can treat it as one. It asks Crossref at most
-// once per work, and only for a DOI that has an ISBN built into it: an article
-// DOI costs no request. The type is optional: a refused budget or a failed
+// OpenURL and the identity check can treat it as one. Only likely books
+// need an extra lookup. The type is optional: a refused budget or a failed
 // request leaves the question open and never delays a route the job already
 // has. Persistence failures abort like every other enrichment.
 func (s *Service) enrichWorkType(ctx context.Context, row *job.Row) error {
 	lookup, ok := s.Enricher.(WorkTypeLookup)
-	if !ok || row.Work.Book.Type != "" || work.DOIBookISBN(row.Work.DOI) == "" {
+	if !ok || row.Work.Book.Type != "" || !row.Work.MayNameBook() {
 		return nil
 	}
 	name := config.SourceCrossrefMetadata
@@ -58,7 +57,7 @@ func (s *Service) enrichWorkType(ctx context.Context, row *job.Row) error {
 			return acquireErr
 		}
 	}
-	book, err := lookup.LookupWorkType(ctx, doi)
+	metadata, err := lookup.LookupWorkType(ctx, doi)
 	if errors.Is(err, resolver.ErrNotApplicable) {
 		return s.Jobs.FinishAttempt(ctx, attempt, "success", 0, "not_applicable")
 	}
@@ -83,12 +82,26 @@ func (s *Service) enrichWorkType(ctx context.Context, row *job.Row) error {
 		}
 		return nil
 	}
-	if err := s.Jobs.FinishAttempt(ctx, attempt, "success", 0, "work_type="+book.Type); err != nil {
+	if err := s.Jobs.FinishAttempt(ctx, attempt, "success", 0, "work_type="+metadata.Book.Type); err != nil {
 		return err
 	}
-	if err := s.Jobs.RecordWorkType(ctx, row.ID, doi, book); err != nil {
+	return s.recordWorkType(ctx, row, metadata)
+}
+
+func (s *Service) recordWorkType(ctx context.Context, row *job.Row, metadata work.Work) error {
+	if row.Work.Book.Type != "" || metadata.Book.Type == "" || metadata.DOI != row.Work.DOI {
+		return nil
+	}
+	doi, err := s.Jobs.PendingWorkTypeDOI(ctx, row.ID)
+	if err != nil || doi == "" || doi != metadata.DOI {
 		return err
 	}
-	row.Work.Book = book
+	if err := s.Jobs.RecordWorkType(ctx, row.ID, doi, metadata.Title, metadata.Book); err != nil {
+		return err
+	}
+	row.Work.Book = metadata.Book
+	if row.Work.Title == "" {
+		row.Work.Title = metadata.Title
+	}
 	return nil
 }

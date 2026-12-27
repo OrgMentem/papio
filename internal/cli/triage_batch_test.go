@@ -49,6 +49,27 @@ func runBatchCLI(t *testing.T, outcome func(api.TriageBatchEntry) string, args .
 
 func applied(api.TriageBatchEntry) string { return "applied" }
 
+func TestInboxDecideRetryReportsPartialConflict(t *testing.T) {
+	out, batches, err := runBatchCLI(t, func(entry api.TriageBatchEntry) string {
+		if entry.ItemID == "action:17" {
+			return "conflict"
+		}
+		return "applied"
+	}, "inbox", "decide", "action:17@3", "action:25@7", "--op", "retry", "--json")
+	want := [][]api.TriageBatchEntry{{
+		{ItemID: "action:17", Op: "retry", ExpectedRevision: 3}, {ItemID: "action:25", Op: "retry", ExpectedRevision: 7},
+	}}
+	if !errors.Is(err, errBatchNotApplied) || !reflect.DeepEqual(batches, want) {
+		t.Fatalf("batches = %+v, %v", batches, err)
+	}
+	var page struct {
+		Results []api.TriageBatchResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(out), &page); err != nil || len(page.Results) != 2 || page.Results[0].Outcome != "conflict" || page.Results[1].Outcome != "applied" {
+		t.Fatalf("retry output = %s, %v", out, err)
+	}
+}
+
 func TestActionsDismissSeveralCarriesEachRevision(t *testing.T) {
 	out, batches, err := runBatchCLI(t, func(entry api.TriageBatchEntry) string {
 		if entry.ItemID == "action:15" {
@@ -104,6 +125,9 @@ func TestBatchRefusesBeforeCallingTheDaemon(t *testing.T) {
 		{"inbox", "decide", "hit:1:a", "pdf_grab:g", "--op", "dismiss"},
 		{"inbox", "decide", "hit:1:a", "hit:1:b", "--op", "dismiss", "--watch-scope", "1"},
 		{"inbox", "decide", "action:7@1", "--op", "accept"},
+		{"inbox", "decide", "action:7@1", "action:8", "--op", "retry"},
+		{"inbox", "decide", "action:7@1", "hit:1:a", "--op", "retry"},
+		{"inbox", "decide", "action:7@1", "action:8@3", "--op", "retry", "--revision", "1"},
 	} {
 		_, batches, err := runBatchCLI(t, applied, args...)
 		var usage *usageError

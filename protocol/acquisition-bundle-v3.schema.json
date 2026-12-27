@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://papio.dev/protocol/acquisition-bundle-v3.schema.json",
+  "title": "papio AcquisitionBundle v3",
+  "description": "One acquisition with additional validated PDFs. Candidate, entitlement, and identity describe only the main PDF. No source paths, credentials, or signed URLs belong in the manifest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "job_id", "request_id", "identity", "candidate", "retrieved_at", "artifact", "components", "validation", "provenance_digest"],
+  "properties": {
+    "schema_version": { "const": "acquisition-bundle/3" },
+    "job_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,128}$" },
+    "request_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,128}$" },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "authors"],
+      "properties": {
+        "doi": { "type": "string", "pattern": "^10\\.[0-9]{4,9}/\\S{1,200}$" },
+        "title": { "anyOf": [{ "const": "" }, { "type": "string", "minLength": 3, "maxLength": 500 }] },
+        "authors": {
+          "type": ["array", "null"],
+          "maxItems": 100,
+          "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+        },
+        "year": { "type": "integer", "minimum": 1000, "maximum": 2100 },
+        "evidence": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 300 } }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "version", "access_basis", "reuse_license"],
+      "properties": {
+        "source": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "version": { "enum": ["published", "accepted", "preprint", "unknown"] },
+        "access_basis": { "enum": ["open_access", "licensed_api", "institutional", "manual"] },
+        "reuse_license": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "landing_url": { "type": "string", "format": "uri", "maxLength": 2000 },
+        "source_record_id": { "type": "string", "maxLength": 200 },
+        "entitlement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["route", "acquisition_mode"],
+          "properties": {
+            "route": { "type": "string", "pattern": "^https://[^/?#@]+$", "maxLength": 2000 },
+            "entitlement_ref": { "type": "string", "pattern": "^entitlement:(source:[a-z0-9_]{1,64}|sha256:[0-9a-f]{64})$" },
+            "acquisition_mode": { "enum": ["open_access", "daemon_held_credential", "operator_browser_session"] }
+          }
+        }
+      }
+    },
+    "retrieved_at": { "type": "string", "format": "date-time" },
+    "adapter_version": { "type": "string", "maxLength": 100 },
+    "artifact": {
+      "$ref": "#/$defs/pdf",
+      "unevaluatedProperties": false,
+      "required": ["ocr_used"],
+      "properties": {
+        "text_chars": { "type": "integer", "minimum": 0 },
+        "ocr_used": { "type": "boolean" }
+      }
+    },
+    "components": {
+      "description": "Entry zero matches artifact. Sort the rest by role, then SHA-256. Each (role, SHA-256) occurs once. Multiple roles can name the same PDF.",
+      "type": "array",
+      "minItems": 2,
+      "uniqueItems": true,
+      "prefixItems": [{ "$ref": "#/$defs/component", "properties": { "role": { "const": "main" } } }],
+      "items": { "$ref": "#/$defs/component", "properties": { "role": { "enum": ["supplement", "appendix"] } } }
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["structural", "identity"],
+      "properties": {
+        "structural": { "const": "pass" },
+        "identity": { "enum": ["pass", "user_confirmed"] },
+        "notes": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 300 } }
+      }
+    },
+    "provenance_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$", "description": "SHA-256 of the compact Go JSON encoding of the complete document with provenance_digest set to the empty string." },
+    "zotio_item_key": { "type": "string", "pattern": "^[A-Za-z0-9]{1,32}$" }
+  },
+  "if": { "not": { "required": ["zotio_item_key"] } },
+  "then": {
+    "properties": {
+      "identity": { "properties": { "title": { "minLength": 3 }, "authors": { "type": "array", "minItems": 1 } } }
+    }
+  },
+  "$defs": {
+    "pdf": {
+      "type": "object",
+      "required": ["sha256", "size_bytes", "mime", "page_count", "path"],
+      "properties": {
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "size_bytes": { "type": "integer", "minimum": 1 },
+        "mime": { "const": "application/pdf" },
+        "page_count": { "type": "integer", "minimum": 1 },
+        "path": { "type": "string", "pattern": "^artifacts/[a-f0-9]{64}\\.pdf$", "description": "The filename must match this entry's SHA-256." }
+      }
+    },
+    "component": {
+      "$ref": "#/$defs/pdf",
+      "unevaluatedProperties": false,
+      "required": ["role"],
+      "properties": { "role": { "type": "string" } }
+    }
+  }
+}

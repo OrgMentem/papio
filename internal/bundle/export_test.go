@@ -1424,14 +1424,14 @@ func TestBundleEvidenceNamesAChapter(t *testing.T) {
 	if err != nil || len(before.Identity.Evidence) != 0 {
 		t.Fatalf("untyped work: evidence = %v, %v", before, err)
 	}
-	if err := exporter.Jobs.RecordWorkType(ctx, id, "10.1002/example", work.BookContext{Type: "book-chapter", Title: "Book", ISBN: "9780306406157"}); err != nil {
+	if err := exporter.Jobs.RecordWorkType(ctx, id, "10.1002/example", "", work.BookContext{Type: "book-chapter", Title: "Book", ISBN: "9780306406157", DOI: "10.1002/volume"}); err != nil {
 		t.Fatal(err)
 	}
 	typed, _, err := exporter.Document(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(typed.Identity.Evidence, "|"); got != "crossref work type: book-chapter|book isbn: 9780306406157" {
+	if got := strings.Join(typed.Identity.Evidence, "|"); got != "crossref work type: book-chapter|book isbn: 9780306406157|book doi: 10.1002/volume" {
 		t.Fatalf("evidence = %q", got)
 	}
 	encoded, err := EncodeDocument(typed)

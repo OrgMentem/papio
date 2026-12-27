@@ -30,7 +30,7 @@ func TestActionsListV1FallbackHonoursLimit(t *testing.T) {
 	newRoot := func(out, errOut *bytes.Buffer) *cobra.Command {
 		return NewInProcessRoot(out, errOut, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
 			switch method {
-			case "actions.list_v3", "actions.list_v2":
+			case "actions.list_v4", "actions.list_v3", "actions.list_v2":
 				return &ipc.RemoteError{Code: "unknown_method", Message: "unknown method"}
 			case "actions.list":
 				*result.(*[]job.HumanAction) = actions

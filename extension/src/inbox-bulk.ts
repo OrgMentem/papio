@@ -24,7 +24,7 @@ export interface BulkOutcome {
   unknown?: true;
 }
 
-const BULK_OPS: readonly BulkOp[] = ["acquire", "dismiss", "reject"];
+const BULK_OPS: readonly BulkOp[] = ["acquire", "dismiss", "reject", "retry"];
 
 /** The wire entry for one decision, or null when the row may not be decided in
  * a batch. Accept never is: it is bound to a viewed file. Captured PDFs and
@@ -32,12 +32,13 @@ const BULK_OPS: readonly BulkOp[] = ["acquire", "dismiss", "reject"];
 export function bulkEntry(item: TriageSnapshotItem, op: BulkOp): TriageDecideBatchEntry | null {
   if (!item.ops.includes(op)) return null;
   if (item.kind === "watch_hit") {
-    if (op === "reject" || !TRIAGE_BATCH_HIT_ID_RE.test(item.id)) return null;
+    if ((op !== "acquire" && op !== "dismiss") || !TRIAGE_BATCH_HIT_ID_RE.test(item.id)) return null;
     if (Array.from(item.id).length > MAX_TRIAGE_BATCH_ITEM_ID_CHARS) return null;
     return { item_id: item.id, op };
   }
   if (item.kind !== "human_action" || op === "acquire") return null;
-  if (!Number.isSafeInteger(item.action_id) || !Number.isSafeInteger(item.revision)) return null;
+  if (!Number.isSafeInteger(item.action_id) || !Number.isSafeInteger(item.revision) ||
+      (item.action_id ?? 0) <= 0 || (item.revision ?? 0) <= 0) return null;
   return { item_id: `action:${item.action_id}`, op, expected_revision: item.revision as number };
 }
 
@@ -67,7 +68,8 @@ function readReply(items: TriageSnapshotItem[], entries: TriageDecideBatchEntry[
       case "already_applied":
         return { item, status: "applied" };
       case "conflict":
-        return { item, status: "conflict", message: "changed elsewhere — refreshed" };
+        return { item, status: "conflict", message: typeof result["detail"] === "string" && result["detail"] !== ""
+          ? result["detail"] : "changed elsewhere — refreshed" };
       case "error":
         return {
           item,
@@ -103,7 +105,7 @@ async function sendChunk(
  * that is being hidden may not live to send a second one. */
 export async function decideInBatches(
   items: TriageSnapshotItem[],
-  op: "dismiss" | "reject",
+  op: "dismiss" | "reject" | "retry",
   send: (entries: TriageDecideBatchEntry[]) => Promise<unknown>,
 ): Promise<BulkOutcome[]> {
   const chunks: Promise<BulkOutcome[]>[] = [];

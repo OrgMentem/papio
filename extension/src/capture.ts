@@ -46,6 +46,7 @@ export const PROVIDERS = [
   "acs",
   "wiley",
   "tandfonline",
+  "taylorfrancis",
   "sage",
   "psycnet",
   "hal",

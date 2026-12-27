@@ -7,8 +7,6 @@ package bundle
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -244,29 +242,10 @@ func (e *Exporter) locate(ctx context.Context, jobID string) (*job.Row, *job.Art
 		// `internal` both hides the reason and writes an error line per poll.
 		return nil, nil, fmt.Errorf("%w: job %s is %s, not ready", job.ErrConflict, jobID, row.State)
 	}
-	art, err := e.Jobs.GetArtifact(ctx, row.ArtifactSHA256)
-	if err != nil || art == nil {
-		if err == nil {
-			err = fmt.Errorf("job %s references missing artifact %s", jobID, row.ArtifactSHA256)
-		}
-		return nil, nil, err
-	}
-	// Verify before handing over a path: a caller must never be pointed at
-	// bytes that no longer match the digest they are recorded under.
-	if err := e.Artifacts.Verify(art.SHA256); err != nil {
-		return nil, nil, err
-	}
-	// Return the path Verify actually hashed, not the stored column. Verify
-	// resolves ArtifactPath(sha) against the store's CURRENT data directory,
-	// while artifacts.path is first-writer-wins — UpsertArtifact's ON CONFLICT
-	// updates identity_result and never path — so it stays pinned to whichever
-	// data_dir first saw the digest. After a data_dir move the two diverge and
-	// the column names bytes this call never checked.
-	verified, err := e.Artifacts.ArtifactPath(art.SHA256)
+	art, err := e.verifiedArtifact(ctx, row.ArtifactSHA256)
 	if err != nil {
 		return nil, nil, err
 	}
-	art.Path = verified
 	return row, art, nil
 }
 
@@ -281,6 +260,9 @@ func workTypeEvidence(book work.BookContext) []string {
 	if book.ISBN != "" {
 		lines = append(lines, "book isbn: "+book.ISBN)
 	}
+	if book.DOI != "" {
+		lines = append(lines, "book doi: "+book.DOI)
+	}
 	return lines
 }
 
@@ -288,6 +270,16 @@ func workTypeEvidence(book work.BookContext) []string {
 // without writing anything. bundle.export materialises; a ratified reader must
 // not, so the two phases are separated here rather than at the handler.
 func (e *Exporter) Document(ctx context.Context, jobID string) (*protocol.AcquisitionBundle, *job.Artifact, error) {
+	b, files, err := e.document(ctx, jobID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b, files[0], nil
+}
+
+// document returns the unique files from the same inventory as the manifest.
+// The main artifact always comes first, even for a pre-component acquisition.
+func (e *Exporter) document(ctx context.Context, jobID string) (*protocol.AcquisitionBundle, []*job.Artifact, error) {
 	row, art, err := e.locate(ctx, jobID)
 	if err != nil {
 		return nil, nil, err
@@ -343,14 +335,18 @@ func (e *Exporter) Document(ctx context.Context, jobID string) (*protocol.Acquis
 		Validation:   protocol.BundleValidation{Structural: "pass", Identity: identity},
 		ZotioItemKey: row.ZotioItemKey,
 	}
-	b.ProvenanceDigest, err = digest(b)
+	files, err := e.componentFiles(ctx, b, art)
+	if err != nil {
+		return nil, nil, err
+	}
+	b.ProvenanceDigest, err = b.ComputeProvenanceDigest()
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := b.Validate(); err != nil {
 		return nil, nil, fmt.Errorf("bundle validation: %w", err)
 	}
-	return b, art, nil
+	return b, files, nil
 }
 
 // exportPreMaterializeHook is a test hook invoked after the destination
@@ -361,7 +357,7 @@ func (e *Exporter) Document(ctx context.Context, jobID string) (*protocol.Acquis
 var exportPreMaterializeHook func()
 
 // Export creates (or verifies and reuses) bundle.json and its relative
-// content-addressed artifact. An empty destination uses DataDir/bundles/<job>.
+// content-addressed PDFs. An empty destination uses DataDir/bundles/<job>.
 //
 // Same-destination safety: a destination that already holds a bundle for a
 // different job is left untouched and Export returns a conflict. A provable
@@ -379,15 +375,18 @@ func (e *Exporter) Export(ctx context.Context, jobID, destination string) (strin
 	if disposition.Disposition == job.DispositionArchived {
 		return "", nil, fmt.Errorf("%w: acquisition is archived; restore it before export", job.ErrConflict)
 	}
-	b, art, err := e.Document(ctx, jobID)
-	if err != nil {
-		return "", nil, err
-	}
 	if destination == "" {
 		destination = filepath.Join(e.DataDir, "bundles", jobID)
 	}
 	unlock := lockExportDestination(destination)
 	defer unlock()
+
+	// Read the inventory under the destination lock. An older snapshot must
+	// never overwrite a concurrent export that picked up a new supplement.
+	b, files, err := e.document(ctx, jobID)
+	if err != nil {
+		return "", nil, err
+	}
 
 	destinationExisted, err := pathExists(destination)
 	if err != nil {
@@ -398,103 +397,101 @@ func (e *Exporter) Export(ctx context.Context, jobID, destination string) (strin
 	if err != nil {
 		return "", nil, err
 	}
-	artifactPath := filepath.Join(destination, filepath.FromSlash(b.Artifact.Path))
 	bundlePath := filepath.Join(destination, "bundle.json")
-	var artifactCreated bool
-	var artifactBackup string
-	rollback := func(primary error, bundleCreated bool) (string, *protocol.AcquisitionBundle, error) {
-		var restoreErr error
-		dropArtifact := artifactCreated
-		if artifactBackup != "" {
-			restoreErr = os.Rename(artifactBackup, artifactPath)
-			dropArtifact = false
+	oldBundle, bundleExisted, err := inspectExistingBundle(bundlePath)
+	if err != nil {
+		return "", nil, err
+	}
+	var previous *protocol.AcquisitionBundle
+	if bundleExisted {
+		previous, err = protocol.DecodeAcquisitionBundle(oldBundle)
+		if err != nil {
+			return "", nil, fmt.Errorf("existing bundle %s is not a valid bundle: %w", bundlePath, err)
 		}
-		cleanupErr := cleanupExport(destination, artifactsDir, artifactPath, bundlePath,
-			destinationExisted, artifactsDirExisted, dropArtifact, bundleCreated)
-		if restoreErr != nil || cleanupErr != nil {
-			return "", nil, fmt.Errorf("exporting bundle: %w", errors.Join(primary, restoreErr, cleanupErr))
+		if previous.JobID != jobID {
+			return "", nil, fmt.Errorf("%w: destination %s holds bundle for job %s, not %s", job.ErrConflict, destination, previous.JobID, jobID)
+		}
+		if err := preserveComponents(previous, b); err != nil {
+			return "", nil, err
+		}
+	}
+
+	encoded, err := EncodeDocument(b)
+	if err != nil {
+		return "", nil, err
+	}
+	var changes []artifactChange
+	rollback := func(primary error, published bool) (string, *protocol.AcquisitionBundle, error) {
+		var cleanupErr error
+		if published {
+			if bundleExisted {
+				cleanupErr = atomicWrite(bundlePath, oldBundle, 0o600)
+			} else {
+				cleanupErr = removeIfPresent(bundlePath)
+			}
+			if cleanupErr != nil {
+				// The new manifest may still be visible. Keep its verified files.
+				return "", nil, errors.Join(primary, cleanupErr)
+			}
+		}
+		for _, change := range changes {
+			if change.backup != "" {
+				cleanupErr = errors.Join(cleanupErr, os.Rename(change.backup, change.path))
+			} else if !namesArtifact(previous, change.sha) {
+				// A repaired missing file belongs to the restored document too.
+				cleanupErr = errors.Join(cleanupErr, removeIfPresent(change.path))
+			}
+		}
+		if !artifactsDirExisted {
+			cleanupErr = errors.Join(cleanupErr, removeIfPresent(artifactsDir))
+		}
+		if !destinationExisted {
+			cleanupErr = errors.Join(cleanupErr, removeIfPresent(destination))
+		}
+		if cleanupErr != nil {
+			return "", nil, fmt.Errorf("exporting bundle: %w", errors.Join(primary, cleanupErr))
 		}
 		return "", nil, primary
 	}
 	if err := os.MkdirAll(artifactsDir, 0o700); err != nil {
 		return rollback(err, false)
 	}
-	// No automatic staging reap: staging names are unique per attempt so
-	// leftovers never block a retry, and only the owning (possibly dead)
-	// process can prove abandonment. A cross-process Export must never
-	// remove another writer's active staging or a matching user file.
-	oldBundle, bundleExisted, err := inspectExistingBundle(bundlePath)
-	if err != nil {
+	if info, err := os.Lstat(artifactsDir); err != nil {
 		return rollback(err, false)
-	}
-	// oldNamesArtifact records whether the bundle a failed record restores
-	// still points at this export's artifact path. Those bytes are then the
-	// restored document's own and must survive the rollback.
-	oldNamesArtifact := false
-	if bundleExisted {
-		existing, decodeErr := protocol.DecodeAcquisitionBundle(oldBundle)
-		if decodeErr != nil {
-			return rollback(fmt.Errorf("existing bundle %s is not a valid bundle: %w", bundlePath, decodeErr), false)
-		}
-		if existing.JobID != jobID {
-			return rollback(fmt.Errorf("%w: destination %s holds bundle for job %s, not %s", job.ErrConflict, destination, existing.JobID, jobID), false)
-		}
-		oldNamesArtifact = existing.Artifact.Path == b.Artifact.Path
+	} else if !info.IsDir() {
+		return rollback(fmt.Errorf("bundle artifacts path %s is not a directory", artifactsDir), false)
 	}
 	if exportPreMaterializeHook != nil {
 		exportPreMaterializeHook()
 	}
-	artifactCreated, artifactBackup, err = materializeArtifact(art.Path, artifactPath, art.SHA256)
-	if err != nil {
-		return rollback(err, false)
-	}
-	encoded, err := EncodeDocument(b)
-	if err != nil {
-		return rollback(err, false)
+	// Staging names belong to the attempt that created them. Never reap
+	// another process's staging or a matching user file on retry.
+	for _, art := range files {
+		target := filepath.Join(artifactsDir, art.SHA256+".pdf")
+		created, backup, err := materializeArtifact(art.Path, target, art.SHA256)
+		if created || backup != "" {
+			changes = append(changes, artifactChange{path: target, sha: art.SHA256, backup: backup})
+		}
+		if err != nil {
+			return rollback(err, false)
+		}
 	}
 	if err := atomicWrite(bundlePath, encoded, 0o600); err != nil {
 		return rollback(err, false)
 	}
-	if err := e.record(ctx, jobID, art.SHA256, bundlePath); err != nil {
-		if bundleExisted {
-			restoreErr := atomicWrite(bundlePath, oldBundle, 0o600)
-			var cleanupErr error
-			if artifactBackup != "" {
-				if rerr := os.Rename(artifactBackup, artifactPath); rerr != nil {
-					cleanupErr = rerr
-				}
-			} else if artifactCreated && !oldNamesArtifact {
-				if rmErr := os.Remove(artifactPath); rmErr != nil && !os.IsNotExist(rmErr) {
-					cleanupErr = rmErr
-				}
-			}
-			if restoreErr != nil {
-				return "", nil, fmt.Errorf("exporting bundle: %w", errors.Join(err, restoreErr, cleanupErr))
-			}
-			if cleanupErr != nil {
-				return "", nil, fmt.Errorf("exporting bundle: %w", errors.Join(err, cleanupErr))
-			}
-			return "", nil, err
-		}
+	if err := e.record(ctx, jobID, b.Artifact.SHA256, bundlePath); err != nil {
 		return rollback(err, true)
 	}
-	if artifactBackup != "" {
-		if rmErr := os.Remove(artifactBackup); rmErr != nil && !os.IsNotExist(rmErr) {
-			return "", nil, fmt.Errorf("exporting bundle: %w", errors.Join(rmErr))
+	var cleanupErr error
+	for _, change := range changes {
+		if change.backup != "" {
+			cleanupErr = errors.Join(cleanupErr, removeIfPresent(change.backup))
 		}
 	}
-	return bundlePath, b, nil
-}
-
-func digest(b *protocol.AcquisitionBundle) (string, error) {
-	copy := *b
-	copy.ProvenanceDigest = ""
-	encoded, err := json.Marshal(copy)
-	if err != nil {
-		return "", err
+	if cleanupErr != nil {
+		return "", nil, fmt.Errorf("exporting bundle: %w", cleanupErr)
 	}
-	sum := sha256.Sum256(encoded)
-	return "sha256:" + hex.EncodeToString(sum[:]), nil
+	return bundlePath, b, nil
 }
 
 func materializeArtifact(source, target, expectedSHA string) (created bool, backup string, retErr error) {
@@ -707,26 +704,15 @@ func pathExists(path string) (bool, error) {
 	return false, err
 }
 
-func cleanupExport(destination, artifactsDir, artifactPath, bundlePath string, destinationExisted, artifactsDirExisted, artifactCreated, bundleCreated bool) error {
-	var errs []error
-	remove := func(path string) {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, err)
-		}
+type artifactChange struct {
+	path, sha, backup string
+}
+
+func removeIfPresent(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	if bundleCreated {
-		remove(bundlePath)
-	}
-	if artifactCreated {
-		remove(artifactPath)
-	}
-	if !artifactsDirExisted {
-		remove(artifactsDir)
-	}
-	if !destinationExisted {
-		remove(destination)
-	}
-	return errors.Join(errs...)
+	return nil
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {

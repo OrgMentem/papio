@@ -246,7 +246,20 @@ function printSelectorChecks(kind: "all" | "any", checks: SelectorCheck[]): void
 
 function printClassifyRules(doc: Document, spec: AdapterSpec): void {
   const bodyText = doc.body && doc.body.innerText ? doc.body.innerText.toLowerCase() : "";
-  const reports = spec.classify.map((rule) => evaluateRule(doc, bodyText, rule));
+  const path = doc.location.pathname;
+  const chapter = spec.classify.find(rule => rule.kind === "chapter" && rule.route.bookPaths.some(prefix => path.startsWith(prefix)));
+  const reports = spec.classify.map((rule) => {
+    const report = evaluateRule(doc, bodyText, rule);
+    if (rule.kind === "article" && chapter) report.matched = false;
+    if (rule.kind === "chapter") {
+      try {
+        report.matched &&= rule === chapter && !!new RegExp(rule.route.pagePattern, "i").exec(decodeURIComponent(path))?.[1];
+      } catch {
+        report.matched = false;
+      }
+    }
+    return report;
+  });
 
   let winner: number | null = null;
   for (const [i, report] of reports.entries()) {
@@ -268,6 +281,7 @@ function printClassifyRules(doc: Document, spec: AdapterSpec): void {
         ? `  (never evaluated by planExecution: rule [${winner + 1}] already won)`
         : "";
     console.log(`  [${i + 1}] kind=${rule.kind}  ${report.matched ? "MATCHED" : "not matched"}${tag}`);
+    if (rule.kind === "chapter") console.log(`        pagePattern  ${rule.route.pagePattern}`);
     printSelectorChecks("all", report.all);
     printSelectorChecks("any", report.any);
     if (rule.textSelector !== undefined) console.log(`        textSelector  ${rule.textSelector} (requires exactly one match)`);

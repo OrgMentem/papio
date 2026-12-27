@@ -38,6 +38,8 @@ func TestIsContainerDOI(t *testing.T) {
 		{"the chapter itself", "10.1007/978-3-319-57379-3_20", "10.1007/978-3-319-57379-3_20", false},
 		{"chapter is not the container of its book", "10.1007/978-3-319-57379-3_20", "10.1007/978-3-319-57379-3", false},
 		{"no isbn in the name", "10.9999/book", "10.9999/book.ch1", false},
+		{"Oxford tail on a Springer PDF", "10.1007/9780306406157.001.0001", "10.1007/9780306406157_1", false},
+		{"Oxford book is not its own chapter", "10.1093/oso/9780306406157", "10.1093/oso/9780306406157.001.0001", false},
 	} {
 		if got := IsContainerDOI(test.candidate, test.chapter); got != test.want {
 			t.Errorf("%s: got %v, want %v", test.name, got, test.want)

@@ -71,6 +71,7 @@ const ADAPTER_LABELS: Readonly<Record<string, string>> = {
   sciencedirect: "ScienceDirect (Elsevier)",
   springer: "Springer Nature Link",
   tandfonline: "Taylor & Francis Online",
+  taylorfrancis: "Taylor & Francis eBooks",
   thieme: "Thieme Connect",
   wiley: "Wiley Online Library",
 };

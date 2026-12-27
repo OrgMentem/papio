@@ -76,6 +76,18 @@ func (s *Service) decideBatchEntry(ctx context.Context, entry BatchEntry, runner
 		if entry.ExpectedRevision <= 0 {
 			return fail("expected_revision is required for a human action")
 		}
+		if entry.Operation == DecisionRetry {
+			result, err := s.retryAction(ctx, DecisionInput{
+				ItemID: entry.ItemID, Operation: DecisionRetry, ExpectedRevision: entry.ExpectedRevision,
+			})
+			if err != nil {
+				return fail("%v", err)
+			}
+			if result.Outcome == DecisionInvalid {
+				return fail("%s", result.Detail)
+			}
+			return BatchResult{Outcome: result.Outcome, Detail: result.Detail, JobID: result.JobID}
+		}
 		return decideBatchAction(ctx, entry, actionID, actions)
 	}
 	if !strings.HasPrefix(entry.ItemID, WatchHitIDPrefix) {
@@ -126,6 +138,6 @@ func decideBatchAction(ctx context.Context, entry BatchEntry, actionID int64, ac
 		}
 		return BatchResult{Outcome: DecisionOutcome(resolution.Outcome), JobID: resolution.JobID}
 	default:
-		return BatchResult{Outcome: DecisionError, Detail: "a human action can only be dismissed or rejected in a batch"}
+		return BatchResult{Outcome: DecisionError, Detail: "a human action can only be dismissed, rejected or retried in a batch"}
 	}
 }

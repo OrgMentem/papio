@@ -165,19 +165,19 @@ const maxVersionSiblings = 3
 
 // VersionSiblings returns the DOIs Crossref records as typed version
 // relations of doi (preprint and version edges, depth one), normalized,
-// deduplicated, capped, and never including doi itself. An unregistered or
-// relation-less DOI is (nil, nil); rate limits and upstream faults are
-// *resolver.TemporaryError like every other source client.
-func (e *Enricher) VersionSiblings(ctx context.Context, doi string) ([]string, error) {
-	relations, err := e.versionRelations(ctx, doi, versionRelationTypes, false)
+// deduplicated, capped, and never including doi itself. The same response
+// can attest a chapter, even if it lists no versions and its DOI is opaque.
+func (e *Enricher) VersionSiblings(ctx context.Context, doi string) ([]string, work.Work, error) {
+	var metadata work.Work
+	relations, err := e.lookupDOIRecord(ctx, doi, versionRelationTypes, false, &metadata)
 	if err != nil || len(relations) == 0 {
-		return nil, err
+		return nil, metadata, err
 	}
 	siblings := make([]string, len(relations))
 	for i, relation := range relations {
 		siblings[i] = relation.TargetDOI
 	}
-	return siblings, nil
+	return siblings, metadata, nil
 }
 
 // PublicationRelation preserves the registrant's direction and relation type.
@@ -196,10 +196,10 @@ var ErrPublicationSourceUnsupported = errors.New("enrich: Crossref has no record
 // version siblings. A DOI missing from Crossref returns ErrPublicationSourceUnsupported.
 // The injected HTTP client retains the source budget gate.
 func (e *Enricher) PublicationRelations(ctx context.Context, doi string) ([]PublicationRelation, error) {
-	return e.versionRelations(ctx, doi, []string{"is-preprint-of"}, true)
+	return e.lookupDOIRecord(ctx, doi, []string{"is-preprint-of"}, true, nil)
 }
 
-func (e *Enricher) versionRelations(ctx context.Context, doi string, types []string, verifySource bool) ([]PublicationRelation, error) {
+func (e *Enricher) lookupDOIRecord(ctx context.Context, doi string, types []string, verifySource bool, metadata *work.Work) ([]PublicationRelation, error) {
 	if e == nil || e.client == nil {
 		return nil, errors.New("enrich: HTTP client is not configured")
 	}
@@ -257,6 +257,11 @@ func (e *Enricher) versionRelations(ctx context.Context, doi string, types []str
 		if verifySource {
 			return nil, ErrPublicationSourceUnsupported
 		}
+		// Absence also answers the optional work-type question. Do not
+		// repeat the same request just because the DOI looks like a chapter.
+		if metadata != nil {
+			*metadata = work.Work{DOI: normalized, Book: work.BookContext{Type: work.WorkTypeUnknown}}
+		}
 		return nil, nil
 	case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 		return nil, temporaryStatus(resp)
@@ -271,11 +276,16 @@ func (e *Enricher) versionRelations(ctx context.Context, doi string, types []str
 		}
 		return nil, fmt.Errorf("enrich: invalid Crossref response: %w", err)
 	}
-	if verifySource {
-		source, err := work.NormalizeDOI(payload.Message.DOI)
-		if err != nil || source != normalized {
+	source, err := work.NormalizeDOI(payload.Message.DOI)
+	if err != nil || source != normalized {
+		if verifySource || payload.Message.DOI != "" {
 			return nil, errors.New("enrich: publication relation source DOI does not match the requested work")
 		}
+	} else if metadata != nil {
+		*metadata = payload.workMetadata(normalized)
+	}
+	if len(types) == 0 {
+		return nil, nil
 	}
 	seen := map[string]bool{normalized: true}
 	siblings := make([]PublicationRelation, 0, maxVersionSiblings)
@@ -303,8 +313,16 @@ func (e *Enricher) versionRelations(ctx context.Context, doi string, types []str
 
 type relationResponse struct {
 	Message struct {
-		DOI      string                      `json:"DOI"`
-		Relation map[string][]relationTarget `json:"relation"`
+		DOI            string                      `json:"DOI"`
+		Relation       map[string][]relationTarget `json:"relation"`
+		Type           string                      `json:"type"`
+		Title          []string                    `json:"title"`
+		ContainerTitle []string                    `json:"container-title"`
+		ISBN           []string                    `json:"ISBN"`
+		ISBNType       []struct {
+			Value string `json:"value"`
+			Type  string `json:"type"`
+		} `json:"isbn-type"`
 	} `json:"message"`
 }
 
