@@ -1745,8 +1745,9 @@ papio native-host install [flags]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--firefox-manifest-dir` | `string` |  | override the Firefox native-messaging manifest directory |
-| `--manifest-dir` | `string` |  | override the Chrome native-messaging manifest directory |
+| `--extension-id` | `string` |  | with --manifest-dir, reuse the installed host and allow only this configured Chrome ID or unpacked folder (macOS/Linux) |
+| `--firefox-manifest-dir` | `string` |  | install the Firefox manifest here; skip other browsers unless named |
+| `--manifest-dir` | `string` |  | install the Chrome manifest here; skip other browsers unless named |
 
 ### `papio native-host status`
 
@@ -1758,8 +1759,9 @@ papio native-host status [flags]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--firefox-manifest-dir` | `string` |  | override the Firefox native-messaging manifest directory |
-| `--manifest-dir` | `string` |  | override the Chrome native-messaging manifest directory |
+| `--extension-id` | `string` |  | with --manifest-dir, verify the host path and exactly one configured Chrome ID or unpacked folder (macOS/Linux) |
+| `--firefox-manifest-dir` | `string` |  | check the Firefox manifest here; skip other browsers unless named |
+| `--manifest-dir` | `string` |  | check the Chrome manifest here; skip other browsers unless named |
 
 ### `papio native-host uninstall`
 

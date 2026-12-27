@@ -59,7 +59,7 @@ func defaultInitDependencies() initDependencies {
 		CheckZotio:     checkZotioVersion,
 		InstallService: installInitService,
 		InstallNative: func(cfg config.Config) error {
-			_, err := installNativeHost(cfg, "", "")
+			_, err := installNativeHost(cfg, manifestScope{})
 			return err
 		},
 		RunDoctor: func(ctx context.Context, opt *options) (doctor.Report, error) {
@@ -988,7 +988,12 @@ func resolveChromeExtensionID(raw string) (id string, computedFrom string, err e
 	if _, err := os.Stat(filepath.Join(absolute, "manifest.json")); err != nil {
 		return "", "", fmt.Errorf("%s does not contain manifest.json; point at the folder Chrome loads", absolute)
 	}
-	return chromeUnpackedID(absolute), absolute, nil
+	// Chromium uses the resolved load directory, including through symlinks.
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return "", "", fmt.Errorf("resolving extension directory %q: %w", absolute, err)
+	}
+	return chromeUnpackedID(resolved), resolved, nil
 }
 
 // detectBrowsersBounded caps detection latency: the result is decorative,

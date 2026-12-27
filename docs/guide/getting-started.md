@@ -120,6 +120,18 @@ Install `zotio` and put it on your `PATH` when you want *papio* to import finish
 
     Manually loaded builds do not auto-update; reload after each rebuild.
 
+    **Separate Chrome data directory (macOS and Linux).** Install the extension once with **Load unpacked** in that browser. Chrome discards [DevTools installations and their permissions](https://github.com/chromium/chromium/blob/main/extensions/browser/extension_prefs.cc#L2707-L2715) at the next start. Keep the extension folder in place. A new path can change the ID.
+
+    After `papio init`, set `CHROME_DATA` to the browser's user data directory, not its `Default` subdirectory. From the checkout root, run:
+
+    ```sh
+    hosts="${CHROME_DATA:?Set the Chrome user data directory}/NativeMessagingHosts"
+    papio native-host install --manifest-dir "$hosts" --extension-id ./extension
+    papio native-host status --manifest-dir "$hosts" --extension-id ./extension --json
+    ```
+
+    This reuses the installed host and permits only the specified extension. Its ID must already appear in `browser.extension_id` or `browser.extension_ids`. Check for `manifest_matches: true`. This checks the registration, not site access. Grant access to the publisher in *papio* settings. Quit that browser, reopen it, and check site access again. To disconnect only that browser, run `papio native-host uninstall --manifest-dir "$hosts"`.
+
 !!! note "Windows connector refresh"
     On Windows the connector is registered under the current-user registry (`HKCU\Software\{Google\Chrome,Mozilla}\NativeMessagingHosts`) and runs from a copy of the `papio` binary — rerun `papio init` after upgrading *papio* so that copy is refreshed. On macOS and Linux the connector is a symlink and needs no refresh.
 

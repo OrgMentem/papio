@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -70,28 +72,55 @@ type nativeHostManifest struct {
 	AllowedExtensions []string `json:"allowed_extensions,omitempty"`
 }
 
-// selectManifestTargets resolves which browsers to act on. Explicit directory
-// overrides pin Chrome and Firefox only (used by tests and power users);
-// otherwise every known browser is returned and the caller filters by presence.
-func selectManifestTargets(chromeOverride, firefoxOverride string) ([]browserTarget, error) {
+type manifestScope struct {
+	chromeDir, firefoxDir string
+	extensionID           string // optional restriction to one already authorized Chrome extension
+}
+
+// A directory override selects only the named browser(s), even when another
+// browser has a registration in the user's default profile.
+func (s manifestScope) targets() ([]browserTarget, error) {
 	all, err := browserTargets()
+	if err != nil || (s.chromeDir == "" && s.firefoxDir == "") {
+		return all, err
+	}
+	targets := all[:0]
+	for _, t := range all {
+		switch t.id {
+		case "chrome":
+			t.dir = s.chromeDir
+		case "firefox":
+			t.dir = s.firefoxDir
+		default:
+			continue
+		}
+		if t.dir != "" {
+			t.present = true
+			targets = append(targets, t)
+		}
+	}
+	return targets, nil
+}
+
+func (s manifestScope) chromeIDs(cfg config.Config) ([]string, error) {
+	ids := cfg.Browser.ChromiumExtensionIDs()
+	if s.extensionID == "" {
+		return ids, nil
+	}
+	if s.chromeDir == "" || s.firefoxDir != "" {
+		return nil, errors.New("--extension-id requires --manifest-dir alone")
+	}
+	if runtime.GOOS == "windows" {
+		return nil, errors.New("Windows registers one native host for all Chrome profiles; --extension-id requires macOS or Linux")
+	}
+	id, _, err := resolveChromeExtensionID(s.extensionID)
 	if err != nil {
 		return nil, err
 	}
-	if chromeOverride == "" && firefoxOverride == "" {
-		return all, nil
+	if !slices.Contains(ids, id) {
+		return nil, fmt.Errorf("extension %s is not in browser.extension_id or browser.extension_ids; check the ID in chrome://extensions", id)
 	}
-	chrome, _ := findTarget(all, "chrome")
-	firefox, _ := findTarget(all, "firefox")
-	if chromeOverride != "" {
-		chrome.dir = chromeOverride
-	}
-	if firefoxOverride != "" {
-		firefox.dir = firefoxOverride
-	}
-	chrome.present = true
-	firefox.present = true
-	return []browserTarget{chrome, firefox}, nil
+	return []string{id}, nil
 }
 
 // pathLines lists paths one per line under a heading line break.
@@ -142,7 +171,7 @@ func newNativeHostCommand(opt *options) *cobra.Command {
 		Short:       "Manage browser native-messaging host registration",
 		Annotations: map[string]string{"mcp:hidden": "true"},
 	}
-	var manifestDir, firefoxManifestDir string
+	var scope manifestScope
 	var removeHost, dryRun bool
 
 	install := &cobra.Command{
@@ -154,7 +183,7 @@ func newNativeHostCommand(opt *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, err := installNativeHost(cfg, manifestDir, firefoxManifestDir)
+			result, err := installNativeHost(cfg, scope)
 			if err != nil {
 				return err
 			}
@@ -171,36 +200,26 @@ func newNativeHostCommand(opt *options) *cobra.Command {
 				"executable":            result.Executable,
 				"extension_id":          result.ExtensionID,
 				"extension_ids":         result.ExtensionIDs,
-				"firefox_extension_id":  cfg.Browser.FirefoxExtensionID,
+				"firefox_extension_id":  result.FirefoxExtensionID,
 				"browsers":              browsers,
 			}, "Installed native host for %d browser(s):\n%s  host:            %s -> %s",
 				len(result.Installed), lines, result.SymlinkPath, result.Executable)
 		},
 	}
-	install.Flags().StringVar(&manifestDir, "manifest-dir", "", "override the Chrome native-messaging manifest directory")
-	install.Flags().StringVar(&firefoxManifestDir, "firefox-manifest-dir", "", "override the Firefox native-messaging manifest directory")
+	install.Flags().StringVar(&scope.chromeDir, "manifest-dir", "", "install the Chrome manifest here; skip other browsers unless named")
+	install.Flags().StringVar(&scope.firefoxDir, "firefox-manifest-dir", "", "install the Firefox manifest here; skip other browsers unless named")
+	install.Flags().StringVar(&scope.extensionID, "extension-id", "", "with --manifest-dir, reuse the installed host and allow only this configured Chrome ID or unpacked folder (macOS/Linux)")
 
 	uninstall := &cobra.Command{
 		Use:   "uninstall",
 		Short: "Remove native-messaging host manifests and the host executable",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			targets, err := selectManifestTargets(manifestDir, firefoxManifestDir)
+			targets, err := scope.targets()
 			if err != nil {
 				return err
 			}
-			overridden := manifestDir != "" || firefoxManifestDir != ""
-			if overridden {
-				// An override names the directories to clean. Acting on the
-				// other browser's real registration would disconnect it.
-				kept := targets[:0:0]
-				for _, t := range targets {
-					if (t.id == "chrome" && manifestDir != "") || (t.id == "firefox" && firefoxManifestDir != "") {
-						kept = append(kept, t)
-					}
-				}
-				targets = kept
-			}
+			overridden := scope.chromeDir != "" || scope.firefoxDir != ""
 			// The shared host executable serves every installed browser, so an
 			// override removes it only on request.
 			withHost := !overridden || removeHost
@@ -272,8 +291,8 @@ func newNativeHostCommand(opt *options) *cobra.Command {
 		},
 	}
 	uninstall.Long = "Remove the native-messaging manifests of every known browser (Chrome, Edge, Vivaldi, Brave, Opera, Chromium, Firefox) and the shared host executable. With --manifest-dir or --firefox-manifest-dir, act only on the named directories (Chrome manifest, Firefox manifest) and keep the host executable unless --remove-host is given. It asks for no confirmation. --dry-run lists the files it would remove; on Windows the run also removes each browser's HKCU registry key, which the dry run does not list. `papio native-host install` restores the registrations; after an uninstall with --manifest-dir or --firefox-manifest-dir, reinstall with the same directory flags."
-	uninstall.Flags().StringVar(&manifestDir, "manifest-dir", "", "remove only the Chrome manifest in this directory; other browsers and the host executable stay")
-	uninstall.Flags().StringVar(&firefoxManifestDir, "firefox-manifest-dir", "", "remove only the Firefox manifest in this directory; other browsers and the host executable stay")
+	uninstall.Flags().StringVar(&scope.chromeDir, "manifest-dir", "", "remove only the Chrome manifest in this directory; other browsers and the host executable stay")
+	uninstall.Flags().StringVar(&scope.firefoxDir, "firefox-manifest-dir", "", "remove only the Firefox manifest in this directory; other browsers and the host executable stay")
 	uninstall.Flags().BoolVar(&removeHost, "remove-host", false, "with a directory override, also remove the shared host executable that every browser uses")
 	uninstall.Flags().BoolVar(&dryRun, "dry-run", false, "list what would be removed without removing it")
 
@@ -286,47 +305,61 @@ func newNativeHostCommand(opt *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			targets, err := selectManifestTargets(manifestDir, firefoxManifestDir)
+			chromeIDs, err := scope.chromeIDs(cfg)
 			if err != nil {
 				return err
 			}
+			targets, err := scope.targets()
+			if err != nil {
+				return err
+			}
+			symlinkPath := nativehost.ExecPath()
+			symlinkTarget, targetExists := nativehost.ExecTarget()
+			result := map[string]any{
+				"symlink_path":   symlinkPath,
+				"symlink_target": symlinkTarget,
+				"target_exists":  targetExists,
+			}
+			var text string
 			browsers := make([]map[string]any, 0, len(targets))
 			for _, t := range targets {
 				path := filepath.Join(t.dir, nativeHostManifestName+".json")
 				_, statErr := os.Stat(path)
+				present := statErr == nil
 				browsers = append(browsers, map[string]any{
 					"id":               t.id,
 					"label":            t.label,
 					"installed":        t.present,
 					"manifest_path":    path,
-					"manifest_present": statErr == nil,
+					"manifest_present": present,
 				})
+				switch t.id {
+				case "chrome":
+					id := cfg.Browser.ExtensionID
+					if scope.extensionID != "" {
+						id = chromeIDs[0]
+					}
+					result["manifest_path"], result["manifest_present"] = path, present
+					result["extension_id"], result["extension_ids"] = id, chromeIDs
+					text += fmt.Sprintf("manifest: %s (present=%t)\nextension_id: %s\n", path, present, id)
+					if scope.extensionID != "" {
+						err := verifyNativeHost(path, chromiumManifest(symlinkPath, chromeIDs))
+						result["manifest_matches"] = err == nil
+						if err != nil {
+							result["manifest_problem"] = err.Error()
+							text += "problem: " + err.Error() + "\n"
+						} else {
+							text += "manifest allows only this extension and points to the installed host\n"
+						}
+					}
+				case "firefox":
+					result["firefox_manifest_path"], result["firefox_manifest_present"] = path, present
+					result["firefox_extension_id"] = cfg.Browser.FirefoxExtensionID
+					text += fmt.Sprintf("firefox manifest: %s (present=%t)\nfirefox_extension_id: %s\n", path, present, cfg.Browser.FirefoxExtensionID)
+				}
 			}
-			chromeT, _ := findTarget(targets, "chrome")
-			firefoxT, _ := findTarget(targets, "firefox")
-			manifestPath := filepath.Join(chromeT.dir, nativeHostManifestName+".json")
-			firefoxManifestPath := filepath.Join(firefoxT.dir, nativeHostManifestName+".json")
-			_, manErr := os.Stat(manifestPath)
-			manifestPresent := manErr == nil
-			_, firefoxManErr := os.Stat(firefoxManifestPath)
-			firefoxManifestPresent := firefoxManErr == nil
-			symlinkPath := nativehost.ExecPath()
-			symlinkTarget, targetExists := nativehost.ExecTarget()
-			result := map[string]any{
-				"manifest_path":            manifestPath,
-				"manifest_present":         manifestPresent,
-				"extension_id":             cfg.Browser.ExtensionID,
-				"extension_ids":            cfg.Browser.ChromiumExtensionIDs(),
-				"firefox_manifest_path":    firefoxManifestPath,
-				"firefox_manifest_present": firefoxManifestPresent,
-				"firefox_extension_id":     cfg.Browser.FirefoxExtensionID,
-				"symlink_path":             symlinkPath,
-				"symlink_target":           symlinkTarget,
-				"target_exists":            targetExists,
-				"browsers":                 browsers,
-			}
-			text := fmt.Sprintf("manifest: %s (present=%t)\nextension_id: %s\nfirefox manifest: %s (present=%t)\nfirefox_extension_id: %s\nsymlink: %s -> %s (target_exists=%t)",
-				manifestPath, manifestPresent, cfg.Browser.ExtensionID, firefoxManifestPath, firefoxManifestPresent, cfg.Browser.FirefoxExtensionID, symlinkPath, symlinkTarget, targetExists)
+			result["browsers"] = browsers
+			text += fmt.Sprintf("symlink: %s -> %s (target_exists=%t)", symlinkPath, symlinkTarget, targetExists)
 			if problem := nativehost.ExecTargetProblem(); problem != "" {
 				result["target_problem"] = problem
 				text += "\nproblem: " + problem
@@ -334,9 +367,21 @@ func newNativeHostCommand(opt *options) *cobra.Command {
 			return opt.printResult(result, "%s", text)
 		},
 	}
-	status.Flags().StringVar(&manifestDir, "manifest-dir", "", "override the Chrome native-messaging manifest directory")
-	status.Flags().StringVar(&firefoxManifestDir, "firefox-manifest-dir", "", "override the Firefox native-messaging manifest directory")
+	status.Flags().StringVar(&scope.chromeDir, "manifest-dir", "", "check the Chrome manifest here; skip other browsers unless named")
+	status.Flags().StringVar(&scope.firefoxDir, "firefox-manifest-dir", "", "check the Firefox manifest here; skip other browsers unless named")
+	status.Flags().StringVar(&scope.extensionID, "extension-id", "", "with --manifest-dir, verify the host path and exactly one configured Chrome ID or unpacked folder (macOS/Linux)")
 
+	// An empty shell variable must not turn a scoped operation into a global one.
+	for _, child := range []*cobra.Command{install, uninstall, status} {
+		child.PreRunE = func(cmd *cobra.Command, _ []string) error {
+			for _, name := range []string{"manifest-dir", "firefox-manifest-dir", "extension-id"} {
+				if flag := cmd.Flags().Lookup(name); flag != nil && flag.Changed && strings.TrimSpace(flag.Value.String()) == "" {
+					return fmt.Errorf("--%s must not be empty", name)
+				}
+			}
+			return nil
+		}
+	}
 	command.AddCommand(install, uninstall, status)
 	return command
 }
@@ -354,16 +399,27 @@ type nativeHostInstallResult struct {
 	Executable          string
 	ExtensionID         string
 	ExtensionIDs        []string
+	FirefoxExtensionID  string
 	Installed           []installedManifest
 }
 
 // installNativeHost is the shared registration implementation used by both the
-// native-host subcommand and first-run setup. It writes and registers the host
-// manifest with every present browser: the shared Chromium allowlist for
-// Chrome/Edge/Vivaldi/Brave/Opera/Chromium, and the Gecko manifest for Firefox.
-func installNativeHost(cfg config.Config, manifestDir, firefoxManifestDir string) (nativeHostInstallResult, error) {
-	chromeIDs := cfg.Browser.ChromiumExtensionIDs()
-	if len(chromeIDs) == 0 {
+// native-host subcommand and first-run setup. A single-origin manifest uses
+// the existing host so it cannot repoint other profiles to a different binary.
+func installNativeHost(cfg config.Config, scope manifestScope) (nativeHostInstallResult, error) {
+	chromeIDs, err := scope.chromeIDs(cfg)
+	if err != nil {
+		return nativeHostInstallResult{}, err
+	}
+	targets, err := scope.targets()
+	if err != nil {
+		return nativeHostInstallResult{}, err
+	}
+	if scope.chromeDir == "" && scope.firefoxDir != "" {
+		if cfg.Browser.FirefoxExtensionID == "" {
+			return nativeHostInstallResult{}, errors.New("browser.firefox_extension_id is not set")
+		}
+	} else if len(chromeIDs) == 0 {
 		return nativeHostInstallResult{}, fmt.Errorf("browser.extension_id is not set in %s: set it before installing the native host (32 chars a-p; the fixed Chrome extension ID)", cfg.Path)
 	}
 
@@ -374,35 +430,37 @@ func installNativeHost(cfg config.Config, manifestDir, firefoxManifestDir string
 	// host symlink and disconnecting the extension. The host's own launch-time
 	// resolution (resolveExecutablePath) canonicalizes to the real binary, so
 	// pinning the stable invocation path is both correct and upgrade-proof.
-	exe, err := os.Executable()
-	if err != nil {
-		return nativeHostInstallResult{}, err
+	var changed []string
+	var exe, hostPath string
+	dirMode, fileMode := os.FileMode(0o755), os.FileMode(0o644)
+	if scope.extensionID != "" {
+		var ok bool
+		exe, ok = nativehost.ExecTarget()
+		if !ok {
+			return nativeHostInstallResult{}, errors.New("no installed native host; first run papio native-host install without --extension-id")
+		}
+		hostPath = nativehost.ExecPath()
+		dirMode, fileMode = 0o700, 0o600
+	} else {
+		exe, err = os.Executable()
+		if err != nil {
+			return nativeHostInstallResult{}, err
+		}
+		hostPath, err = nativehost.InstallExecutable(exe)
+		if err != nil {
+			return nativeHostInstallResult{}, err
+		}
+		changed = append(changed, "host executable "+hostPath)
 	}
-
-	hostPath, err := nativehost.InstallExecutable(exe)
-	if err != nil {
-		return nativeHostInstallResult{}, err
-	}
-	// Every step below changes a browser registration that stays changed when
-	// a later browser fails. The error names what was already done, so the
-	// operator knows which browsers now launch this binary and which kept
-	// their previous registration.
-	changed := []string{"host executable " + hostPath}
 	fail := func(label string, err error) (nativeHostInstallResult, error) {
 		return nativeHostInstallResult{}, partialNativeHostError("install", label, err, changed)
 	}
 
-	targets, err := selectManifestTargets(manifestDir, firefoxManifestDir)
-	if err != nil {
-		return fail("browser selection", err)
-	}
 	firefoxID := cfg.Browser.FirefoxExtensionID
 
 	result := nativeHostInstallResult{
-		SymlinkPath:  hostPath,
-		Executable:   exe,
-		ExtensionID:  chromeIDs[0],
-		ExtensionIDs: chromeIDs,
+		SymlinkPath: hostPath,
+		Executable:  exe,
 	}
 	for _, t := range targets {
 		if !t.present {
@@ -411,27 +469,29 @@ func installNativeHost(cfg config.Config, manifestDir, firefoxManifestDir string
 		var manifest nativeHostManifest
 		switch t.family {
 		case familyChromium:
+			result.ExtensionID, result.ExtensionIDs = chromeIDs[0], chromeIDs
 			manifest = chromiumManifest(hostPath, chromeIDs)
 		case familyGecko:
 			if firefoxID == "" {
 				continue
 			}
+			result.FirefoxExtensionID = firefoxID
 			manifest = geckoManifest(hostPath, firefoxID)
 		default:
 			continue
 		}
-		if err := os.MkdirAll(t.dir, 0o755); err != nil {
+		if err := os.MkdirAll(t.dir, dirMode); err != nil {
 			return fail(t.label, err)
 		}
 		path := filepath.Join(t.dir, nativeHostManifestName+".json")
-		if err := writeManifestAtomic(path, manifest); err != nil {
+		if err := writeManifestAtomic(path, manifest, fileMode); err != nil {
 			return fail(t.label, err)
 		}
 		if err := registerNativeManifest(t, path); err != nil {
 			changed = append(changed, t.label+" manifest "+path+" (written, not registered)")
 			return fail(t.label, err)
 		}
-		if err := verifyNativeHost(path); err != nil {
+		if err := verifyNativeHost(path, manifest); err != nil {
 			changed = append(changed, t.label+" manifest "+path+" (registered, failed verification)")
 			return fail(t.label, err)
 		}
@@ -460,9 +520,8 @@ func partialNativeHostError(action, at string, err error, changed []string) erro
 		action, at, err, strings.Join(changed, "; "), action, at)
 }
 
-// writeManifestAtomic writes the manifest as a 0644 file via a same-dir temp
-// file and rename, so a concurrent Chrome read never sees a partial manifest.
-func writeManifestAtomic(path string, manifest nativeHostManifest) error {
+// Publish via a same-directory rename so Chrome never sees a partial manifest.
+func writeManifestAtomic(path string, manifest nativeHostManifest, mode os.FileMode) error {
 	data, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
@@ -475,7 +534,7 @@ func writeManifestAtomic(path string, manifest nativeHostManifest) error {
 	}
 	name := tmp.Name()
 	defer func() { _ = os.Remove(name) }()
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -493,10 +552,8 @@ func writeManifestAtomic(path string, manifest nativeHostManifest) error {
 	return os.Rename(name, path)
 }
 
-// verifyNativeHost is the install smoke test: the manifest must re-read and
-// JSON-decode with the expected name, and the installed host executable must
-// resolve to a real target.
-func verifyNativeHost(manifestPath string) error {
+// Presence alone does not establish which host or extension a browser will use.
+func verifyNativeHost(manifestPath string, want nativeHostManifest) error {
 	data, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return fmt.Errorf("verifying native host manifest: %w", err)
@@ -505,8 +562,11 @@ func verifyNativeHost(manifestPath string) error {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return fmt.Errorf("verifying native host manifest %s: %w", manifestPath, err)
 	}
-	if manifest.Name != nativeHostManifestName {
-		return fmt.Errorf("native host manifest name = %q, want %q", manifest.Name, nativeHostManifestName)
+	if manifest.Name != want.Name || manifest.Type != want.Type || manifest.Path != want.Path {
+		return fmt.Errorf("manifest %s must name %s and use stdio with %s", manifestPath, want.Name, want.Path)
+	}
+	if !slices.Equal(manifest.AllowedOrigins, want.AllowedOrigins) || !slices.Equal(manifest.AllowedExtensions, want.AllowedExtensions) {
+		return fmt.Errorf("manifest %s does not allow exactly the selected extension IDs", manifestPath)
 	}
 	if _, ok := nativehost.ExecTarget(); !ok {
 		return fmt.Errorf("native host executable %s does not resolve to a real target", nativehost.ExecPath())

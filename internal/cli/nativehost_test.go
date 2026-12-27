@@ -544,6 +544,131 @@ func TestNativeHostInstallMultipleChromiumIDs(t *testing.T) {
 	}
 }
 
+func TestNativeHostSingleOriginProfile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not support per-profile registration")
+	}
+	primary := strings.Repeat("a", 32)
+	_, exe, registration := writeTestConfig(t, primary, "papio@orgmentem.com")
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id := chromeUnpackedID(dir)
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Browser.ExtensionIDs = []string{id}
+	if err := config.Save(cfg, ""); err != nil {
+		t.Fatal(err)
+	}
+	hosts := filepath.Join(t.TempDir(), "NativeMessagingHosts")
+	path := filepath.Join(hosts, nativeHostManifestName+".json")
+	install := func() error {
+		_, _, err := runCLI(t, "native-host", "install", "--manifest-dir", hosts, "--extension-id", dir)
+		return err
+	}
+	if err := install(); err == nil || !strings.Contains(err.Error(), "no installed native host") {
+		t.Fatalf("profile install without an existing host: %v", err)
+	}
+	host, err := nativehost.InstallExecutable(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := install(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Lstat(host)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("profile install replaced the shared host: %v", err)
+	}
+	if !slices.Equal(registration.installed, []nativeRegistrationCall{{"chrome", path}}) {
+		t.Fatalf("unexpected registrations: %v", registration.installed)
+	}
+	for name, mode := range map[string]os.FileMode{hosts: 0o700, path: 0o600} {
+		info, err := os.Stat(name)
+		if err != nil || info.Mode().Perm() != mode {
+			t.Fatalf("expected %s mode %o, got %v (%v)", name, mode, info, err)
+		}
+	}
+	var m nativeHostManifest
+	data, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(data, &m) != nil || m.Path != host ||
+		!slices.Equal(m.AllowedOrigins, []string{"chrome-extension://" + id + "/"}) {
+		t.Fatalf("profile manifest = %s (%v)", data, err)
+	}
+	check := func(match bool) {
+		t.Helper()
+		out, _, err := runCLI(t, "native-host", "status", "--json", "--manifest-dir", hosts, "--extension-id", id)
+		var status map[string]any
+		if err != nil || json.Unmarshal([]byte(out), &status) != nil ||
+			status["manifest_matches"] != match || status["extension_id"] != id ||
+			status["firefox_manifest_path"] != nil || (!match && status["manifest_problem"] == nil) {
+			t.Fatalf("wanted manifest_matches=%v, got %s (%v)", match, out, err)
+		}
+	}
+	check(true)
+	for _, wrong := range []nativeHostManifest{
+		chromiumManifest(host, []string{id, primary}),
+		chromiumManifest(host+"-old", []string{id}),
+	} {
+		if err := writeManifestAtomic(path, wrong, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+	}
+}
+
+func TestNativeHostRejectsAmbiguousScopeBeforeChangingAnything(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	_, _, registration := writeTestConfig(t, id, "papio@orgmentem.com")
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"install", "--extension-id", id},
+		{"install", "--manifest-dir", dir, "--extension-id", strings.Repeat("c", 32)},
+		{"install", "--manifest-dir", dir, "--extension-id", ""},
+		{"install", "--manifest-dir", dir, "--firefox-manifest-dir", t.TempDir(), "--extension-id", id},
+		{"install", "--manifest-dir", ""},
+		{"uninstall", "--firefox-manifest-dir", " "},
+	} {
+		if _, _, err := runCLI(t, append([]string{"native-host"}, args...)...); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	if _, err := os.Lstat(nativehost.ExecPath()); !os.IsNotExist(err) || len(registration.installed)+len(registration.removed) != 0 {
+		t.Fatalf("invalid scope changed host or browsers: %v, %+v", err, registration)
+	}
+}
+
+func TestNativeHostDirectoryOverridesSelectOnlyNamedBrowser(t *testing.T) {
+	_, _, registration := writeTestConfig(t, strings.Repeat("a", 32), "papio@orgmentem.com")
+	for _, tc := range []struct{ flag, browser string }{
+		{"--manifest-dir", "chrome"}, {"--firefox-manifest-dir", "firefox"},
+	} {
+		dir := t.TempDir()
+		registration.installed = nil
+		if _, _, err := runCLI(t, "native-host", "install", tc.flag, dir); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(registration.installed, []nativeRegistrationCall{{tc.browser, filepath.Join(dir, nativeHostManifestName+".json")}}) {
+			t.Fatalf("%s affected other browsers: %v", tc.flag, registration.installed)
+		}
+		out, _, err := runCLI(t, "native-host", "status", "--json", tc.flag, dir)
+		var status struct{ Browsers []struct{ ID string } }
+		if err != nil || json.Unmarshal([]byte(out), &status) != nil || len(status.Browsers) != 1 || status.Browsers[0].ID != tc.browser {
+			t.Fatalf("%s status: %s (%v)", tc.flag, out, err)
+		}
+	}
+}
+
 func TestBrowserTargetsDetectsInstalledForks(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("fork detection assertions are unix-path specific")

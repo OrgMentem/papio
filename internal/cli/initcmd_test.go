@@ -677,6 +677,13 @@ func TestResolveChromeExtensionID(t *testing.T) {
 	if err != nil || from != dir || id != chromeUnpackedID(dir) {
 		t.Fatalf("path input = %q %q %v", id, from, err)
 	}
+	link := filepath.Join(t.TempDir(), "linked-extension")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if linked, from, err := resolveChromeExtensionID(link); err != nil || linked != id || from != dir {
+		t.Fatalf("symlink input = %q %q %v, want same ID as %q", linked, from, err, dir)
+	}
 	// A relative separator-free name that IS a real extension folder must be
 	// classified as a folder, not a literal ID.
 	parent, base := filepath.Dir(dir), filepath.Base(dir)

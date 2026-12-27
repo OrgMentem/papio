@@ -12,6 +12,7 @@ execution records kept during the initial build.
 
 - **The activity feed explains when a paper needs site access.** Open the *papio* extension to allow the site or restore access. The job history records the reason without the site address.
 
+- **Connect a separate Chrome profile to one extension.** On macOS and Linux, `papio native-host install --manifest-dir DIR --extension-id ID` reuses the installed host. Use `status` with the same flags to check the path and allowed ID. A directory override now selects only the browsers you name.
 - **Use your library’s EZproxy for DOI links.** Give `papio init --ezproxy-prefix` a library link or the prefix ending in `url=` or `qurl=`. Keep your OpenURL resolver as a fallback. Update the extension too, so it recognizes proxy sign-in pages and publisher pages under proxy host names. If you set both routes, OpenAthens takes precedence.
 - **LibKey can find an open copy or a direct library link.** Choose `papio init --libkey-mode api` with a Third Iron key, or keep `link` mode without a key. Use `--resolver` to set up one named library. `papio doctor` checks the route, and `papio inbox` shows integrity notices without stopping the download. Update *papio* before saving these settings. Older versions reject the new configuration keys.
 
