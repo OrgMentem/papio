@@ -66,6 +66,21 @@ func TestDownloadSpoolFollowsHolderAndPreservesOriginal(t *testing.T) {
 	}
 }
 
+func TestDevReloadRefusesProfileWithoutDownloadSpool(t *testing.T) {
+	b, _, _, _ := newBridge(t)
+	runSync(t, b, hello())
+	const owner = "sess-owner-0000000000000000000000000"
+	id := "work-2"
+	b.HostHello(owner, protocol.HostRelayedFeatures, "", &id)
+	runSyncAs(t, b, owner, hello())
+	if _, _, err := b.RequestDevReload(owner); err == nil {
+		t.Fatal("reload would disable the unpacked extension in the owner window")
+	}
+	if sessions, _, _ := b.Sessions(); len(sessions) != 2 || sessions[0].ID != testSessionID || !sessions[0].Holder {
+		t.Fatal("refused reload took over the regular browser")
+	}
+}
+
 func TestDownloadSpoolRejectsUnrelatedFiles(t *testing.T) {
 	landing := filepath.Join(t.TempDir(), "papio")
 	b, jobs, _, _ := newBridgeWithHoldingsAndZotio(t, nil, nil, func(c *config.Config) { c.Browser.AdoptionRoot = landing })
