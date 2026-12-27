@@ -1313,7 +1313,8 @@ func EffectiveSourcePolicy(name string, s Source) Source {
 		// raising one beside an operator's value for the other could pass it.
 		keyed := strings.TrimSpace(s.APIKey) != ""
 		switch {
-		case keyed && s.RatePerSec == PubMedKeylessRatePerSec && s.Burst == PubMedKeylessBurst:
+		case keyed && ((s.RatePerSec == PubMedKeylessRatePerSec && s.Burst == PubMedKeylessBurst) ||
+			s.RatePerSec <= 0 || s.RatePerSec+float64(max(s.Burst, 1)) > PubMedKeyedRatePerSec+PubMedKeyedBurst):
 			s.RatePerSec, s.Burst = PubMedKeyedRatePerSec, PubMedKeyedBurst
 		case !keyed && (s.RatePerSec <= 0 || s.RatePerSec+float64(max(s.Burst, 1)) > PubMedKeylessRatePerSec+PubMedKeylessBurst):
 			// A pace written for a key must not be sent anonymously when that

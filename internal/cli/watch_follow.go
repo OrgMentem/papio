@@ -34,7 +34,7 @@ func (f *watchFollowFlags) register(command *cobra.Command) {
 	flags.StringVar(&f.venue, "venue", "", "follow a journal or other venue: ISSN or OpenAlex source ID (S…)")
 	flags.StringVar(&f.citesLibrary, "cites-library", "", "follow new citations of every paper in this configured library source")
 	flags.StringVar(&f.citesCollection, "cites-collection", "", "follow new citations of every paper in this Zotero collection (8-character key; needs zotio)")
-	command.MarkFlagsMutuallyExclusive("cites", "cited-by", "cites-library", "cites-collection")
+	command.MarkFlagsMutuallyExclusive("cites", "cited-by", "related-to", "cites-library", "cites-collection")
 }
 
 // hasTarget reports whether a flag replaces the query.

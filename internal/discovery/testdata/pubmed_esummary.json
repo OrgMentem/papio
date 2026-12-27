@@ -18,7 +18,8 @@
       "essn": "8765-4321",
       "articleids": [
         {"idtype": "pubmed", "idtypen": 1, "value": "90000001"},
-        {"idtype": "doi", "idtypen": 3, "value": "10.5555/Synthetic.001"}
+        {"idtype": "doi", "idtypen": 3, "value": "10.5555/Synthetic.001"},
+        {"idtype": "pmc", "idtypen": 8, "value": "PMC9000001"}
       ],
       "fulljournalname": "Journal of synthetic medicine"
     },

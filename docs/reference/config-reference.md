@@ -701,7 +701,7 @@ unknown `[notify]` fields.
 
 | Key | Type | Default | Effect and constraints |
 | --- | --- | --- | --- |
-| `sources` | string array | empty (= `["openalex"]`) | Discovery backends for `papio search` and watches, in merge-preference order. Valid entries: `arxiv`, `openalex`, `pubmed`, `semanticscholar` (each at most once). Results merge with DOI, then PMID, then title deduplication; earlier backends win ties. arXiv and PubMed support text and year searches but not citation snowballs. `pubmed` is searched only when you list it here. Per-backend credentials bind through `sources.<name>.credential_ref` (optional for Semantic Scholar and PubMed, which work keyless at public rate limits); arXiv needs no credential. |
+| `sources` | string array | empty (= `["openalex"]`) | Discovery backends for `papio search` and watches, in merge-preference order. Valid entries: `arxiv`, `openalex`, `pubmed`, `semanticscholar` (each at most once). Results merge with DOI, then PMID, then title deduplication; earlier backends win ties. PubMed accepts a DOI or PMID for citation searches. arXiv supports text and year searches but not citation searches. `pubmed` is searched only when you list it here. Per-backend credentials bind through `sources.<name>.credential_ref` (optional for Semantic Scholar and PubMed, which work keyless at public rate limits); arXiv needs no credential. |
 
 ## `[open_books]`
 
@@ -834,10 +834,14 @@ raises the effective pacing; a short-lived personal token does not. Each named s
 `pubmed` is paced from [NCBI's documented limits](https://www.ncbi.nlm.nih.gov/books/NBK25497/):
 **3 requests per second** without an API key and **10** with one. Inside one second a
 budget can release `burst + rate_per_sec` requests, so the keyless default is `2` and `1`.
-With a key, *papio* uses `8` and `2` instead, unless you changed either value yourself.
-Without a key, or while the configured key cannot be read, *papio* never goes above
-3 requests per second: a faster pair of values falls back to `2` and `1`.
-A page of results costs two requests. NCBI counts requests by key or, without a key, by
+With a key, *papio* uses `8` and `2` instead. You can set a slower pace.
+If the settings exceed the limit, *papio* uses the defaults for the available
+key or the keyless defaults if it cannot read the key.
+
+A text search costs up to two requests per page. A PubMed citation search
+adds one [ELink](https://www.ncbi.nlm.nih.gov/books/NBK25499/) request per page.
+A DOI seed adds up to two more requests to find and verify its PMID.
+NCBI counts requests by key or, without a key, by
 IP address, so other tools on your network share the keyless allowance. *papio* also sends
 `tool=papio` and your configured `email`, which NCBI asks for. Create a key in your NCBI
 account settings and save it with `papio config credentials set sources.pubmed`.

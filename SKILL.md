@@ -120,8 +120,9 @@ One line each; run `papio <command> --help` for the full flag set.
 - **`search`** — Query configured discovery backends (OpenAlex by default; arXiv, PubMed, Semantic Scholar).
   `--limit`, `--year-from/--year-to`, `--oa-only`, `--new-only` (omit works already in the
   library), `--source`. Results carry `owned`, `match_score`, and `match_kind` in `--json`.
-- **`search --cites/--cited-by/--related-to <doi>`** — Citation snowballing from a seed
-  paper: forward citations, backward references, OpenAlex-related works.
+- **`search --cites/--cited-by/--related-to <seed>`** — Find citing papers, references or
+  similar papers. A `PMID:12345678` seed selects PubMed. For a DOI, `--source pubmed`
+  selects PubMed alone. PubMed watches take the same options and an optional query.
 - **`watch add|list|run|remove`** — Repeat a search on a schedule (`--cadence daily|weekly|Nh`,
   `--limit-per-run`), acquiring (`--mode acquire`) or just reporting (`--mode alert`).
   `--source` pins it to one configured backend.
@@ -129,7 +130,8 @@ One line each; run `papio <command> --help` for the full flag set.
   runs it within minutes of an item being added to Zotero.
 - **`watch add --author|--venue|--cites|--cites-library|--cites-collection`** — Follow an author
   (ORCID), a journal (ISSN), or new citations of one paper, a library source, or a Zotero
-  collection instead of a query. `search --json` returns the IDs in `author_ids` and `venue`.
+  collection instead of a query. Collection watches rotate through up to 500 distinct
+  DOIs per run. `search --json` returns the IDs in `author_ids` and `venue`.
 - **`watch digest <id>`** + **`acquire --from-digest <id>`** — Review what an alert watch
   found, then queue all of it or only `--keys <id>` rows.
 - **`inbox` / `inbox counts` / `inbox decide <item-id>... --op acquire|dismiss|reject`** — The

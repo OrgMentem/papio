@@ -105,7 +105,7 @@ func TestPubMedSearchMapsRecordsInOneSearchAndOneBatch(t *testing.T) {
 		t.Fatalf("works = %+v, want 2", works)
 	}
 	first := works[0]
-	if first.Work.PMID != "90000001" || first.Work.DOI != "10.5555/synthetic.001" || first.Work.Year != 2024 ||
+	if first.Work.PMID != "90000001" || first.Work.PMCID != "PMC9000001" || first.Work.DOI != "10.5555/synthetic.001" || first.Work.Year != 2024 ||
 		first.Work.Title != "Effects of Exempli gratia on test & control groups." ||
 		first.Work.Container != "Journal of synthetic medicine" || first.ISSN != "1234-5678" {
 		t.Errorf("first = %+v", first)
@@ -239,18 +239,18 @@ func TestPubMedFailuresAreNotEmptyResults(t *testing.T) {
 	}
 }
 
-func TestPubMedCitationSeedsAreUnsupportedWithoutARequest(t *testing.T) {
+func TestPubMedInvalidSeedsDoNotSendARequest(t *testing.T) {
 	for name, params := range map[string]SearchParams{
-		"cites": {Cites: "10.5555/seed"}, "cited-by": {CitedBy: "10.5555/seed"},
-		"related-to": {RelatedTo: "10.5555/seed"}, "with query": {Query: "asthma", Cites: "10.5555/seed"},
+		"multiple": {Cites: "10.5555/seed", CitedBy: "1234"}, "ambiguous": {CitedBy: "1234567890"},
+		"pmcid": {RelatedTo: "PMC123"}, "with query": {Query: "asthma", Cites: "PMID:0"},
 	} {
 		stub := &pubmedStub{}
 		client := NewPubMedWithOptions(PubMedOptions{Client: stub})
 		_, searchErr := client.Search(context.Background(), params)
 		_, pageErr := client.SearchPage(context.Background(), params, "")
 		for _, err := range []error{searchErr, pageErr} {
-			if !errors.Is(err, ErrUnsupportedParams) || !strings.Contains(err.Error(), "pubmed: citation snowball is not supported") {
-				t.Errorf("%s: err = %v, want the unsupported-search error", name, err)
+			if err == nil {
+				t.Errorf("%s: accepted invalid citation seed", name)
 			}
 		}
 		if len(stub.requests) != 0 {

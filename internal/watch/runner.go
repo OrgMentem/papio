@@ -1140,16 +1140,8 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 	}
 	var scan *discoveryScan
 	var err error
-	var seedNote string
 	if watch.Filters.citesSet() {
-		params.CitesWorks, seedNote, err = r.citationSeeds(ctx, watch)
-		if err != nil {
-			return result, err
-		}
-	}
-	if watch.Filters.citesSet() && len(params.CitesWorks) == 0 {
-		// Nothing to search for. The run still delivers pending alerts.
-		scan = &discoveryScan{}
+		scan, err = r.scanCollection(ctx, watch, params)
 	} else if pager, ok := r.Discovery.(PagedDiscovery); ok {
 		scan, err = r.scanPages(ctx, pager, watch, params)
 	} else {
@@ -1157,9 +1149,6 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 	}
 	if err != nil {
 		return result, err
-	}
-	if seedNote != "" {
-		scan.limits = append(scan.limits, seedNote)
 	}
 	if watch.Mode == ModeAlert {
 		if records := append(append([]discoveredRequest(nil), scan.fresh...), scan.known...); len(records) > 0 {

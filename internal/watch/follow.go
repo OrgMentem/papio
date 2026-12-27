@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"slices"
 	"strings"
 
@@ -151,10 +150,8 @@ func (r *Runner) librarySource(name string) (config.LibrarySource, error) {
 	return config.LibrarySource{}, invalidInput("library source %q is not configured", name)
 }
 
-// citationSeeds reads the watched collection and returns the OpenAlex IDs of
-// its papers. note names what the bounded seed set left out, and is also set
-// when nothing can be searched yet: an empty collection is not a failure.
-func (r *Runner) citationSeeds(ctx context.Context, watch Watch) (ids []string, note string, err error) {
+// collectionDOIs takes a fresh, stable snapshot of the seed identities.
+func (r *Runner) collectionDOIs(ctx context.Context, watch Watch) ([]string, string, error) {
 	var dois []string
 	name := ""
 	if watch.Filters.CitesLibrary != "" {
@@ -175,11 +172,12 @@ func (r *Runner) citationSeeds(ctx context.Context, watch Watch) (ids []string, 
 		if r.Collections == nil {
 			return nil, "", errors.New("following a Zotero collection needs zotio, which is not configured")
 		}
+		var err error
 		if dois, err = r.Collections.CollectionDOIs(ctx, watch.Filters.CitesCollection); err != nil {
 			return nil, "", err
 		}
 	}
-	normalized := make([]string, 0, len(dois))
+	normalized := dois[:0]
 	for _, raw := range dois {
 		if doi, err := work.NormalizeDOI(raw); err == nil {
 			normalized = append(normalized, doi)
@@ -188,28 +186,24 @@ func (r *Runner) citationSeeds(ctx context.Context, watch Watch) (ids []string, 
 	// A stable order keeps the seed set, and so the stored scan position, the
 	// same while the collection does not change.
 	slices.Sort(normalized)
-	normalized = slices.Compact(normalized)
-	if len(normalized) == 0 {
-		return nil, name + " has no paper with a DOI, so there are no citations to follow", nil
-	}
-	if total := len(normalized); total > discovery.MaxCitesWorks {
-		normalized = normalized[:discovery.MaxCitesWorks]
-		note = fmt.Sprintf("%s has %d papers with a DOI; citations of only %d are followed", name, total, discovery.MaxCitesWorks)
-	}
-	resolver, ok := r.Discovery.(seedResolver)
-	if !ok {
-		return nil, "", errors.New("the discovery source cannot resolve a collection's papers")
-	}
-	var missingDOIs []string
-	for _, doi := range normalized {
+	return slices.Compact(normalized), name, nil
+}
+
+// collectionIDs caches only positive mappings. A missing DOI can appear
+// later, and a failed lookup must never turn into a cached negative.
+func (r *Runner) collectionIDs(ctx context.Context, resolver seedResolver, dois []string) ([]string, int, error) {
+	var ids, missingDOIs []string
+	for _, doi := range dois {
 		if id := r.seedIDs[doi]; id != "" {
 			ids = append(ids, id)
 		} else {
 			missingDOIs = append(missingDOIs, doi)
 		}
 	}
+	var lookupErr error
 	if len(missingDOIs) > 0 {
-		resolved, lookupErr := resolver.ResolveWorkIDs(ctx, missingDOIs)
+		var resolved map[string]string
+		resolved, lookupErr = resolver.ResolveWorkIDs(ctx, missingDOIs)
 		if r.seedIDs == nil {
 			r.seedIDs = make(map[string]string)
 		}
@@ -221,22 +215,11 @@ func (r *Runner) citationSeeds(ctx context.Context, watch Watch) (ids []string, 
 			r.seedIDs[doi] = id
 			ids = append(ids, id)
 		}
-		if lookupErr != nil {
-			message := fmt.Sprintf("resolving the papers of %s: %s", name, discovery.SanitizeError(lookupErr))
-			if len(ids) == 0 || ctx.Err() != nil {
-				return nil, "", errors.New(message)
-			}
-			note = strings.TrimPrefix(note+"; "+message, "; ")
-		}
 	}
-	missing := len(normalized) - len(ids)
+	var missing int
+	if lookupErr == nil {
+		missing = len(dois) - len(ids)
+	}
 	slices.Sort(ids)
-	ids = slices.Compact(ids)
-	if len(ids) == 0 {
-		return nil, fmt.Sprintf("OpenAlex knows none of the %d papers of %s", len(normalized), name), nil
-	}
-	if missing > 0 {
-		log.Printf("papio: watch %d: OpenAlex does not know %d of %d papers of %s; their citations are not followed", watch.ID, missing, len(normalized), name)
-	}
-	return ids, note, nil
+	return slices.Compact(ids), missing, lookupErr
 }

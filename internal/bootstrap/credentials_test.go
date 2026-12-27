@@ -233,4 +233,10 @@ func TestPubMedDiscoveryUsesResolvedKeyContactAndBudget(t *testing.T) {
 	if !errors.As(err, &deferred) || len(inner.keys) != 2 {
 		t.Fatalf("err = %v after %d requests, want the budget to refuse", err, len(inner.keys))
 	}
+	for _, seed := range []string{"PMID:42", "10.5555/example"} {
+		_, err = sources[0].Search(context.Background(), discovery.SearchParams{Cites: seed})
+		if !errors.As(err, &deferred) || len(inner.keys) != 2 {
+			t.Fatalf("seed %s bypassed the PubMed budget: %v after %d requests", seed, err, len(inner.keys))
+		}
+	}
 }

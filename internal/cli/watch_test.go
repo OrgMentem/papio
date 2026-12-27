@@ -48,9 +48,6 @@ func TestWatchCommandExposesRequestedFlags(t *testing.T) {
 			t.Fatalf("watch add missing --%s", name)
 		}
 	}
-	if add.Flags().Lookup("related-to") != nil {
-		t.Fatal("watch add still registers --related-to, which every watch refuses")
-	}
 }
 
 func TestWatchAddRefusesConflictingSnowballInputsLocally(t *testing.T) {

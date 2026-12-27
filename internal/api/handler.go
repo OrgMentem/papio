@@ -2362,14 +2362,14 @@ func browserResolveEffectPermit(ctx context.Context, raw json.RawMessage, system
 	return marshal(map[string]any{"resolved": true, "permit_id": params.PermitID})
 }
 
-// searchDiscovery maps strict RPC input to the bounded OpenAlex client.
+// searchDiscovery maps strict RPC input to the configured discovery sources.
 func searchDiscovery(ctx context.Context, raw json.RawMessage, system *bootstrap.System, v2 bool) ([]byte, *ipc.RPCError) {
 	var params discovery.SearchParams
 	if err := ipc.DecodeParams(raw, &params); err != nil {
 		return badParams(err)
 	}
 	if strings.TrimSpace(params.Query) == "" && !params.HasCitationSnowball() {
-		return badParams(errors.New("query is required unless a citation snowball DOI is supplied"))
+		return badParams(errors.New("query is required unless a citation snowball DOI or PMID is supplied"))
 	}
 	if system == nil || system.Discovery == nil {
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "discovery is not configured"}

@@ -2152,6 +2152,14 @@ func normalizeCitationSnowballFilters(filters *Filters) error {
 			*seed.value = ""
 			continue
 		}
+		if pmid := discovery.CitationPMID(*seed.value); pmid != "" {
+			if filters.Source != "" && filters.Source != config.SourcePubMed {
+				return invalidInput("a PMID citation seed requires the pubmed discovery source")
+			}
+			filters.Source = config.SourcePubMed
+			*seed.value = "pmid:" + pmid
+			continue
+		}
 		doi, err := work.NormalizeDOI(*seed.value)
 		if err != nil {
 			return invalidInput("watch invalid DOI for %s: %v", seed.name, err)
@@ -2212,10 +2220,11 @@ func normalizeCreateInput(input CreateInput) (CreateInput, error) {
 	if input.Filters.YearFrom > 0 && input.Filters.YearTo > 0 && input.Filters.YearFrom > input.Filters.YearTo {
 		return CreateInput{}, invalidInput("--year-from cannot exceed --year-to")
 	}
+	input.Filters.Source = strings.TrimSpace(input.Filters.Source)
 	if err := normalizeCitationSnowballFilters(&input.Filters); err != nil {
 		return CreateInput{}, err
 	}
-	if input.Filters.Source = strings.TrimSpace(input.Filters.Source); input.Filters.Source != "" {
+	if input.Filters.Source != "" {
 		backends := config.SourcesInRole(config.RoleDiscoveryBackend)
 		if !slices.Contains(backends, input.Filters.Source) {
 			return CreateInput{}, invalidInput("unknown discovery source %q (valid: %s)", input.Filters.Source, strings.Join(backends, ", "))
@@ -2231,24 +2240,24 @@ func normalizeCreateInput(input CreateInput) (CreateInput, error) {
 	case KindDiscovery:
 		snowballCount := input.Filters.citationSnowballCount()
 		if input.Query == "" && snowballCount == 0 && !input.Filters.hasFollowTarget() {
-			return CreateInput{}, invalidInput("watch query is required unless a citation snowball DOI is supplied")
+			return CreateInput{}, invalidInput("watch query is required unless a citation snowball seed or follow target is supplied")
 		}
 		if snowballCount > 1 && input.Filters.citesSet() {
-			return CreateInput{}, invalidInput("watch supports exactly one citation target: one DOI, one library source or one Zotero collection")
+			return CreateInput{}, invalidInput("watch supports exactly one citation target: one paper, one library source or one Zotero collection")
 		}
 		// Unless they pin one, watches search every discovery source, so they must use the
 		// common Semantic Scholar/OpenAlex snowball subset to avoid failing every
 		// scheduled tick when Semantic Scholar is configured.
 		if snowballCount > 1 {
-			return CreateInput{}, invalidInput("watch supports exactly one citation snowball DOI because configured discovery sources may include Semantic Scholar")
+			return CreateInput{}, invalidInput("watch supports exactly one citation snowball seed")
 		}
-		if input.Filters.RelatedTo != "" {
-			return CreateInput{}, invalidInput("watch related_to is unsupported because configured discovery sources may include Semantic Scholar")
+		if input.Filters.RelatedTo != "" && input.Filters.Source != config.SourcePubMed {
+			return CreateInput{}, invalidInput("watch related_to is unsupported without --source pubmed or a PMID seed")
 		}
-		if input.Query != "" && snowballCount != 0 && input.Filters.Source != discovery.SourceOpenAlex {
-			return CreateInput{}, invalidInput("watch query cannot be combined with a citation snowball because configured discovery sources may include Semantic Scholar")
+		if input.Query != "" && snowballCount != 0 && input.Filters.Source != discovery.SourceOpenAlex && input.Filters.Source != config.SourcePubMed {
+			return CreateInput{}, invalidInput("watch query cannot be combined with a citation snowball unless the source is openalex or pubmed")
 		}
-		if snowballCount != 0 && (input.Filters.Source == config.SourceArXiv || input.Filters.Source == config.SourcePubMed) {
+		if snowballCount != 0 && input.Filters.Source == config.SourceArXiv {
 			return CreateInput{}, invalidInput("discovery source %s does not support citation snowballs", input.Filters.Source)
 		}
 		if input.Label == "" {
