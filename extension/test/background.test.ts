@@ -9611,11 +9611,8 @@ test("a classify retry whose handoff tab closed settles instead of rejecting", a
 test("one blocked provider host stays a single indication across repeated updates", async () => {
   const h = makeHarness();
   h.deps.adapterSpecs.push(PROVIDER_ADAPTER);
-  let permissionChecks = 0;
-  h.deps.permissions.contains = async () => {
-    permissionChecks += 1;
-    return false;
-  };
+  let granted = false;
+  h.deps.permissions.contains = async () => granted;
 
   await h.bridge.start();
   await h.port.inbound(helloAck());
@@ -9626,7 +9623,13 @@ test("one blocked provider host stays a single indication across repeated update
     await h.tabs.completeNavigation(tabID, articleURL);
   }
 
-  expect(permissionChecks).toBe(1);
+  const errors = h.frames().filter((frame) => frame.type === "error");
+  expect(errors).toHaveLength(1);
+  expect(errors[0]?.payload).toEqual({
+    code: "provider_permission_missing",
+    message: "Open the papio extension to allow access to this site.",
+  });
+  expect(errors[0]?.job_id).toBe("job_deduplicated_provider_access");
   expect(
     h.frames().filter((frame) => frame.type === "provider_outcome"),
   ).toHaveLength(0);
@@ -9634,6 +9637,26 @@ test("one blocked provider host stays a single indication across repeated update
   expect(
     h.action.titles.filter((title) => title.includes(PROVIDER_HOST)),
   ).toHaveLength(1);
+
+  // Neither a grant nor a revocation requires a worker event to take effect.
+  granted = true;
+  await h.tabs.completeNavigation(tabID, articleURL);
+  expect(h.backend.store.blockedProviderHosts).toEqual([]);
+  granted = false;
+  await h.tabs.completeNavigation(tabID, articleURL);
+  expect(h.backend.store.blockedProviderHosts).toEqual([PROVIDER_HOST]);
+  expect(h.frames().filter((frame) => frame.type === "error")).toHaveLength(2);
+});
+
+test("only the holder reconciles a grant made while disconnected", async () => {
+  for (const role of ["holder", "pending"] as const) {
+    const h = makeHarness({ ...emptyStore(), blockedProviderHosts: [PROVIDER_HOST] });
+    h.deps.permissions.contains = async () => true;
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ role }));
+    await settle();
+    expect(h.backend.store.blockedProviderHosts).toEqual(role === "holder" ? [] : [PROVIDER_HOST]);
+  }
 });
 
 test("a stored provider blocker remains visible until effective access changes", async () => {
@@ -11655,7 +11678,7 @@ test("a provider landing that completes an institutional route still classifies 
   expect(planned).toContain(tabID);
 });
 
-test("a redrive whose tab already shows the target does not re-navigate, and still classifies", async () => {
+for (const delayed of [false, true]) test(`a ${delayed ? "governor-delayed" : "direct"} redrive whose tab already shows the target does not re-navigate, and still classifies`, async () => {
   // chrome.tabs.update with a url always navigates even to the identical URL,
   // destroying page state and re-arming Cloudflare on SAGE.
   const h = makeHarness();
@@ -11697,8 +11720,24 @@ test("a redrive whose tab already shows the target does not re-navigate, and sti
   // state and re-arm Cloudflare.
   h.tabs.seed({ id: tabID, url: targetURL });
   h.tabs.updates.splice(0);
+  const governor = h.bridge as unknown as {
+    claimEffectGovernor(id: string): string | undefined;
+    releaseEffectGovernor(id: string, token: string): void;
+  };
+  const token = delayed ? governor.claimEffectGovernor("other") : undefined;
+  let before = h.timers.length;
   await h.tabs.completeNavigation(tabID, targetURL);
   for (let i = 0; i < 40; i += 1) await Promise.resolve();
+  if (delayed) {
+    expect(token).toBeDefined();
+    governor.releaseEffectGovernor("other", token!);
+    const retry = h.timers.slice(before).find((timer) => timer.ms === 2_500);
+    expect(retry).toBeDefined();
+    before = h.timers.length;
+    h.clock.now += 2_500;
+    await retry!.fn();
+    planned.splice(0);
+  }
 
   expect(
     h.tabs.updates.some(
@@ -11706,7 +11745,7 @@ test("a redrive whose tab already shows the target does not re-navigate, and sti
     ),
   ).toBe(false);
 
-  const net = h.timers.find((timer) => timer.ms === 2_500);
+  const net = h.timers.slice(before).find((timer) => timer.ms === 2_500);
   expect(net).toBeDefined();
   h.clock.now += 2_500;
   void net!.fn();

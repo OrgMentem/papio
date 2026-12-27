@@ -19,6 +19,9 @@ import {
   type StoreShape,
 } from "./state";
 import { renderPapio } from "./dom";
+import {
+  coveredByManifest, coveringPattern, individualSites, observedPublisherHosts, rememberPublisherSites,
+} from "./publisher-grants";
 import { adapters, deliveryOrigins, type AdapterSpec } from "./adapters/types";
 export {
   ALL_SITES_ORIGIN,
@@ -214,16 +217,6 @@ async function permissionScope(): Promise<PermissionSnapshot> {
 
 function libraryPatterns(store: StoreShape): string[] {
   return (store.resolverOrigins ?? []).map((origin) => `${origin}/*`);
-}
-
-/** Include popup grants and sites with no packaged adapter, never a library
- * or a manifest host. Firefox can report the latter as optional grants. */
-function individualSites(origins: readonly string[], libraries: readonly string[]): string[] {
-  return origins.filter((origin) =>
-    /^https:\/\/[^/*]+\/\*$/.test(origin) &&
-    !libraries.includes(origin) &&
-    !coveredByManifest(origin),
-  );
 }
 
 /** Revoke `patterns` and report the origins the browser accepted.
@@ -743,31 +736,8 @@ async function renderDaemonFooter(): Promise<void> {
   }
 }
 
-// Keep static and dynamic wildcard coverage on identical match semantics so
-// the options page cannot disagree about whether an origin is already usable.
-function coveringPattern(origin: string, patterns: readonly string[], broaderOnly = false): string | undefined {
-  let host: string;
-  try {
-    host = new URL(origin).host;
-  } catch {
-    return;
-  }
-  return patterns.find((pattern) => {
-    if (broaderOnly && pattern === origin) return false;
-    if (pattern === ALL_SITES_ORIGIN) return true;
-    const m = /^https:\/\/(\*\.)?([^/*]+)\/\*$/.exec(pattern);
-    if (!m) return false;
-    return m[1] ? host === m[2] || host.endsWith(`.${m[2]}`) : host === m[2];
-  });
-}
-
 function coveredByPatterns(origin: string, patterns: readonly string[]): boolean {
   return coveringPattern(origin, patterns) !== undefined;
-}
-
-function coveredByManifest(origin: string): boolean {
-  const patterns = chrome.runtime.getManifest().host_permissions ?? [];
-  return coveredByPatterns(origin, patterns);
 }
 
 function coveredByAllSitesGrant(origin: string, allSitesGranted: boolean): boolean {
@@ -905,7 +875,7 @@ function previewPublisher(): string | undefined {
   return origin;
 }
 
-function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | undefined): void {
+function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | undefined, observed: Set<string>): void {
   const focused = document.activeElement;
   const focusOrigin = focused instanceof HTMLButtonElement ? focused.dataset.origin : undefined;
   publisherList.replaceChildren();
@@ -915,11 +885,18 @@ function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | u
     if (normalized) sites.add(`https://${normalized}/*`);
   }
   if (store) {
-    for (const origin of individualSites(current.origins, current.libraries)) sites.add(origin);
+    const allowed = individualSites(current.origins, current.libraries);
+    for (const origin of individualSites([...observed].map((host) => `https://${host}/*`), current.libraries)) {
+      if (!coveringPattern(origin, current.origins)) sites.add(origin);
+    }
+    for (const origin of allowed) sites.add(origin);
+    void rememberPublisherSites(observed, allowed);
   }
   for (const origin of sites) {
     const granted = current.origins.includes(origin);
     const broader = coveringPattern(origin, current.origins, true);
+    const host = new URL(origin).hostname;
+    const restore = !granted && !broader && observed.has(host);
     const item = document.createElement("li");
     const meta = document.createElement("div");
     const label = document.createElement("span");
@@ -931,7 +908,7 @@ function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | u
     else if (granted) status.textContent = "Allowed";
     else {
       status.classList.add("waiting");
-      status.textContent = "Waiting for access";
+      status.textContent = restore ? "Previously allowed. Access is now missing." : "Waiting for access";
     }
     meta.append(label, status);
     item.append(meta);
@@ -942,8 +919,8 @@ function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | u
     button.className = "btn";
     button.dataset.origin = origin;
     button.dataset.action = granted ? "revoke" : "allow";
-    button.textContent = granted ? "Revoke" : "Allow";
-    button.setAttribute("aria-label", `${button.textContent} access to ${new URL(origin).hostname}`);
+    button.textContent = granted ? "Revoke" : restore ? "Restore" : "Allow";
+    button.setAttribute("aria-label", `${button.textContent} access to ${host}`);
     button.disabled = changingSite;
     button.addEventListener("click", () => void changeSite(origin, granted));
     item.append(button);
@@ -1007,9 +984,10 @@ async function renderPermissionLists(
   libraryKept = true,
 ): Promise<PermissionSnapshot | undefined> {
   const generation = ++permissionGeneration;
-  const [permissions, store] = await Promise.all([
+  const [permissions, store, observed] = await Promise.all([
     chrome.permissions.getAll().catch(() => undefined),
     readOptionsStore().catch(() => undefined),
+    observedPublisherHosts(),
   ]);
   if (generation !== permissionGeneration) return;
   for (const button of document.querySelectorAll<HTMLButtonElement>("#provider-bulk button")) {
@@ -1034,7 +1012,7 @@ async function renderPermissionLists(
     libraries: store ? libraryPatterns(store) : [],
   };
   snapshot = store ? permissionSnapshot : undefined;
-  renderPublisherSites(permissionSnapshot, store);
+  renderPublisherSites(permissionSnapshot, store, observed);
   if (!store) publisherNotice("Could not load individual sites. Reload settings to try again.");
   if (allSitesList instanceof HTMLUListElement) {
     render(allSitesList, ALL_SITES_SOURCES, permissionSnapshot);

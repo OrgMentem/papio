@@ -1534,6 +1534,44 @@ test("a lone blocked source drops the section message and describes its own cont
   expect(described?.hidden).toBe(true);
 });
 
+test("the popup does not infer a missing grant from an unavailable live permission check", () => {
+  const doc = popupDocument();
+  renderNeedsAttention(doc, [], ["papers.example"], undefined, [], undefined, undefined, [], null);
+  const button = doc.querySelector<HTMLButtonElement>("#needs-you-list button")!;
+  expect(button.textContent).toBe("Settings");
+  expect(button.title).toContain("Could not check site access");
+});
+
+test("a popup restore requests only the lost host during the click and checks effective access", async () => {
+  const doc = popupDocument();
+  const host = "www.sciencedirect.com";
+  const requested: string[][] = [];
+  Object.assign(globalThis, {
+    chrome: {
+      permissions: {
+        request: async ({ origins }: { origins: string[] }) => {
+          requested.push(origins);
+          return true;
+        },
+        contains: async () => false,
+      },
+    },
+  });
+  renderNeedsAttention(doc, [], [host, "waiting.example", "covered.press.example", "bad.example/path"],
+    undefined, [], undefined, undefined, [], {
+      observed: new Set([host, "covered.press.example"]), origins: ["https://*.press.example/*"],
+    });
+  const buttons = Array.from(doc.querySelectorAll<HTMLButtonElement>("#needs-you-list button"));
+  expect(buttons.map((button) => button.textContent)).toEqual(["Restore", "Allow"]);
+  expect(buttons[0]!.title).toContain("Previously allowed");
+  expect(requested).toEqual([]);
+  buttons[0]!.click();
+  expect(requested).toEqual([[`https://${host}/*`]]);
+  await flushMicrotasks();
+  expect(doc.querySelector("#needs-you-list .popup-result")?.textContent).toContain("Not allowed");
+  expect(buttons[0]!.disabled).toBe(false);
+});
+
 test("provider grant requests the exact normalized https origin and rejects paths", async () => {
   const requested: unknown[] = [];
   Object.assign(globalThis, {

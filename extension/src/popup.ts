@@ -57,6 +57,7 @@ import type { AdapterControlNotice } from "./control";
 import { formatShare, parseStatsReply, type AcquisitionStats } from "./stats";
 import { renderZoteroAutoFetch, requestZoteroAutoFetch } from "./zotero-auto-fetch";
 import { deliveryOriginsForHost, providerViewerPDFURL } from "./adapters/types";
+import { coveringPattern, observedPublisherHosts } from "./publisher-grants";
 
 export { collectPageMetadata, renderInPageAcknowledgement };
 export type { InPageAcknowledgementKind, PageProbeResult };
@@ -2040,8 +2041,9 @@ export function renderNeedsAttention(
   onFocus: (jobID: string) => Promise<void> = openHandoff,
   authStalledJobs: readonly string[] = [],
   onRetry: (jobID: string) => Promise<void> = retryAuthStalled,
-  onGrantProvider: (host: string) => Promise<boolean> = grantProviderAccess,
+  onGrantProvider: (host: string, restore: boolean) => Promise<boolean> = grantProviderAccess,
   authDemand: readonly SessionAuthDemand[] = [],
+  publisherAccess?: { origins: readonly string[]; observed: ReadonlySet<string> } | null,
 ): void {
   const section = doc.getElementById("needs-you-section");
   const heading = doc.getElementById("needs-you-heading");
@@ -2068,9 +2070,9 @@ export function renderNeedsAttention(
       job.challenge_host.trim().length > 0 &&
       job.tab_id >= 0,
   );
-  const blocked = [
-    ...new Set(blockedProviderHosts.map((host) => host.trim().toLowerCase()).filter((host) => host.length > 0)),
-  ];
+  const blocked = [...new Set(blockedProviderHosts.map(publisherHost))].filter(
+    (host): host is string => !!host && (!publisherAccess || !coveringPattern(`https://${host}/*`, publisherAccess.origins)),
+  );
   const stalled = [
     ...new Set(authStalledJobs.filter((jobID) => typeof jobID === "string" && jobID.length > 0)),
   ];
@@ -2142,15 +2144,33 @@ export function renderNeedsAttention(
   }
 
   for (const host of visibleBlocked) {
+    if (publisherAccess === null) {
+      appendBlockerRow(doc, list, {
+        operationKey: `provider:${host}`,
+        ownerKey: host,
+        title: host,
+        reason: "Could not check site access. Open settings to check again.",
+        idleLabel: "Settings",
+        pendingLabel: "Opening…",
+        run: async () => {
+          await openOptions();
+          return null;
+        },
+      });
+      continue;
+    }
+    const restore = publisherAccess?.observed.has(host) ?? false;
     appendBlockerRow(doc, list, {
       operationKey: `provider:${host}`,
       ownerKey: host,
       title: host,
-      reason: "papio needs your permission to reach this source.",
-      idleLabel: "Allow",
-      pendingLabel: "Allowing…",
+      reason: restore
+        ? `Previously allowed. Restore HTTPS access to ${host} only.`
+        : "papio needs your permission to reach this source.",
+      idleLabel: restore ? "Restore" : "Allow",
+      pendingLabel: restore ? "Restoring…" : "Allowing…",
       run: async () => {
-        const granted = await onGrantProvider(host);
+        const granted = await onGrantProvider(host, restore);
         return granted
           ? { text: "Allowed", tone: "success" }
           : { text: "Not allowed — try again", tone: "degraded" };
@@ -4368,7 +4388,7 @@ export async function refresh(): Promise<void> {
   // synchronous pass. Sections revealing one by one over the next seconds
   // shift later cards mid-aim — a live mis-click hit "Focus" where the
   // leftover-tabs control had been a moment earlier.
-  const [acquisitionPause, freshActivity, _pulse, freshCounts, countMode, delivery, pageMetadata, session, orphanCount, consent, ungranted, zoteroAutoFetch] =
+  const [acquisitionPause, freshActivity, _pulse, freshCounts, countMode, delivery, pageMetadata, session, orphanCount, consent, ungranted, zoteroAutoFetch, publisherAccess] =
     await Promise.all([
       requestAcquisitionPause(),
       readPopupActivity(),
@@ -4398,6 +4418,7 @@ export async function refresh(): Promise<void> {
         return pending;
       })(),
       requestZoteroAutoFetch(),
+      store.blockedProviderHosts?.length ? readPublisherAccess() : undefined,
     ]);
   if (generation !== popupRefreshGeneration) return;
   renderZoteroAutoFetch(document, zoteroAutoFetch, (message) => announcePopupOperation(document, message));
@@ -4459,12 +4480,13 @@ export async function refresh(): Promise<void> {
     openHandoff,
     session?.stalledAuthJobs ?? [],
     retryAuthStalled,
-    async (host) => {
-      const granted = await grantProviderAccess(host);
+    async (host, restore) => {
+      const granted = await grantProviderAccess(host, restore);
       if (granted) await refresh();
       return granted;
     },
     session?.authDemand ?? [],
+    publisherAccess,
   );
   renderTermsConsent(document, store.activeJobs, consent, (value) => {
     void sendTermsConsent(value).then(() => refresh());
@@ -4607,12 +4629,29 @@ export function wireCapture(doc: Document = document, daemonFeatures?: string[])
   populateCaptureOptions(doc, daemonFeatures);
 }
 
-export async function grantProviderAccess(host: string): Promise<boolean> {
+async function readPublisherAccess() {
+  try {
+    const [permissions, observed] = await Promise.all([chrome.permissions.getAll(), observedPublisherHosts()]);
+    return { origins: permissions.origins ?? [], observed };
+  } catch {
+    return null;
+  }
+}
+
+export async function grantProviderAccess(host: string, restore = false): Promise<boolean> {
   const normalized = publisherHost(host);
   if (!normalized) return false;
+  const origin = `https://${normalized}/*`;
+  if (restore) {
+    // No delivery domains or wildcards on a restore. A prompt result alone
+    // does not prove the browser now allows this site.
+    const request = { origins: [origin] };
+    await chrome.permissions.request(request).catch(() => false);
+    return chrome.permissions.contains(request);
+  }
   // A provider's delivery hosts (ScienceDirect's signed PDF viewer) come with
   // it, or the browser never shows papio that PDF response.
-  return chrome.permissions.request({ origins: [`https://${normalized}/*`, ...deliveryOriginsForHost(normalized)] });
+  return chrome.permissions.request({ origins: [origin, ...deliveryOriginsForHost(normalized)] });
 }
 
 export async function openOptions(): Promise<void> {

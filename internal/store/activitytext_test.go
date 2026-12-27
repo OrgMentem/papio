@@ -23,6 +23,8 @@ func TestActivityTextCoversWrittenEventKinds(t *testing.T) {
 		{"action.reminder", nil, "Still waiting on you"},
 		{"browser.download_complete", map[string]any{"filename": "paper.pdf", "size_bytes": int64(1258291)}, "Download complete (paper.pdf, 1.2 MB)"},
 		{"browser.error", map[string]any{"code": "download_not_pdf"}, "Browser reported an error (download_not_pdf)"},
+		{"browser.error", map[string]any{"code": "provider_permission_missing"}, "Site access missing. Open the papio extension to allow this site."},
+		{"browser.error", map[string]any{"code": "provider_permission_lost"}, "Site access lost. Open the papio extension to restore access."},
 		{"browser.page_capture", nil, "Diagnostic page captured"},
 		{"browser.provider_outcome", map[string]any{"outcome": "no_entitlement"}, "Provider outcome: no entitlement"},
 		{"browser.no_entitlement_requeue", nil, "No entitlement here — requeued for other routes"},

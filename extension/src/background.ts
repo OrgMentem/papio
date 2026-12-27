@@ -168,6 +168,7 @@ import {
   getInPageToastEnabled,
   getSuccessAckMode,
 } from "./state";
+import { observePublisherGrants, observedPublisherHosts } from "./publisher-grants";
 import {
   DirectAcquire,
   registerAcquireMenus,
@@ -3761,9 +3762,6 @@ export class Bridge {
   private readonly resolverRouteRetryTimers = new Map<string, object>();
   /** A bounded retry budget tracks only ordinary provider render races. */
   private readonly classifyRetries = new Map<string, ClassifyRetry>();
-  /** Effective provider access is stable between permission changes, so retries
-   * and repeated tab updates do not repeatedly ask Chrome about the same host. */
-  private readonly providerAccessByHost = new Map<string, boolean>();
   /** Broker-tab ids whose auth attempt is already counted, so the SSO redirect
    * dance within one drive increments the budget only once. Worker-local. */
   private readonly authCountedTabs = new Set<number>();
@@ -4856,21 +4854,15 @@ export class Bridge {
   private async hasEffectiveProviderAccess(
     host: string,
   ): Promise<boolean | undefined> {
-    const cached = this.providerAccessByHost.get(host);
-    if (cached !== undefined) return cached;
+    // A browser-side change need not deliver an event to this worker.
     try {
-      const allowed = await this.deps.permissions.contains({
+      return await this.deps.permissions.contains({
         origins: [`https://${host}/*`],
       });
-      this.providerAccessByHost.set(host, allowed);
-      return allowed;
-    } catch (error) {
+    } catch {
       // A failed permission query is not proof of a missing grant, so keep the
       // handoff assisted instead of claiming a diagnosis we cannot establish.
-      console.error(
-        "papio: provider access check failed; staying assisted",
-        error,
-      );
+      console.error("papio: provider access check failed; staying assisted");
       return undefined;
     }
   }
@@ -4881,24 +4873,23 @@ export class Bridge {
     jobID: string,
     host: string,
   ): Promise<void> {
-    if (!this.currentBlockedProviderHosts().includes(host)) {
-      await this.update((store) => ({
-        ...store,
-        blockedProviderHosts: [
-          ...new Set([...(store.blockedProviderHosts ?? []), host]),
-        ],
-      }));
-      await this.syncConnectionBadge();
-    }
-
     const job = findByJob(this.store, jobID);
-    if (job !== undefined && job.blocked_provider_host !== host) {
-      // Keep the governed tab and job live. The popup's user-gesture-bound
-      // permission grant can then resume this exact page instead of leaving a
-      // terminal manual-download action behind.
-      await this.update((store) =>
-        patchJob(store, jobID, { blocked_provider_host: host }),
-      );
+    if (!job || job.blocked_provider_host === host) return;
+    const newHost = !this.currentBlockedProviderHosts().includes(host);
+    // Publish both markers synchronously before another tab event or grant.
+    await this.update((store) => ({
+      ...patchJob(store, jobID, { blocked_provider_host: host }),
+      ...(newHost ? { blockedProviderHosts: [...(store.blockedProviderHosts ?? []), host] } : {}),
+    }));
+    if (newHost) await this.syncConnectionBadge();
+    const prior = await observedPublisherHosts();
+    if (findByJob(this.store, jobID)?.blocked_provider_host !== host) return;
+    // The existing error frame records only the code. Keep the tab live.
+    if (this.hasCurrentHello() && this.helloRole === "holder") {
+      this.send("error", {
+        code: prior.has(host) ? "provider_permission_lost" : "provider_permission_missing",
+        message: "Open the papio extension to allow access to this site.",
+      }, jobID);
     }
   }
 
@@ -4923,13 +4914,14 @@ export class Bridge {
     return true;
   }
 
-  /** Permission changes invalidate the cache before repainting the durable
-   * host-level signal, so an Options-page grant clears it without a page reload. */
   async onPermissionsChanged(): Promise<void> {
-    // The change can wake the worker: blockers are known only once the store
-    // is loaded, and a denial cached before then is dropped with the rest.
     await this.ready;
-    this.providerAccessByHost.clear();
+    await this.resumeGrantedProviders();
+    await this.syncConnectionBadge();
+    await this.keepaliveManager?.onPermissionsChanged();
+  }
+
+  private async resumeGrantedProviders(): Promise<void> {
     const retryJobs = new Set<string>();
     for (const host of this.currentBlockedProviderHosts()) {
       if ((await this.hasEffectiveProviderAccess(host)) !== true) continue;
@@ -4950,14 +4942,6 @@ export class Bridge {
         );
       }
     }
-    await this.syncConnectionBadge();
-    // A RESOLVER grant is not provider work: the loop above only clears
-    // provider-host markers, so before this call the grant was observed and
-    // then never acted on for institutions — parked work kept waiting on a
-    // library page papio had just been allowed to read. Placed after the badge
-    // so an ungranted-resolver count repaints promptly instead of behind a
-    // probe, and awaited so the ordering is deterministic for callers.
-    await this.keepaliveManager?.onPermissionsChanged();
   }
 
   /** Resolve where handoffs open. `tab-group` degrades to `work-window` when
@@ -15525,6 +15509,7 @@ export class Bridge {
     this.federatedLoginOperatorNavigated.delete(jobID);
     this.federatedLoginRouteSettled.delete(jobID);
     this.federatedReDriven.delete(jobID);
+    this.resolverRedriveRetryTimers.delete(jobID);
     this.signInPageTabs.delete(jobID);
     this.signInReturnLandings.delete(jobID);
     this.wallRenewedAt.delete(jobID);
@@ -18480,6 +18465,15 @@ export class Bridge {
           }));
         }
         this.settleHelloWaiters(true);
+        // A grant while disconnected can leave a saved blocker with no
+        // subsequent navigation. Only the current holder may replay the page.
+        const generation = this.portGeneration;
+        void this.ready.then(async () => {
+          if (generation !== this.helloAckGeneration || this.helloRole !== "holder" ||
+              !this.store.blockedProviderHosts?.length) return;
+          await this.resumeGrantedProviders();
+          await this.syncConnectionBadge();
+        }).catch(() => console.error("papio: could not refresh site access"));
         // Resume only after this serialized handler yields; a correlated
         // result must be able to traverse the inbound FIFO.
         this.deps.setTimeout(() => {
@@ -20109,7 +20103,7 @@ export class Bridge {
     this.deps.setTimeout(async () => {
       if (this.resolverRedriveRetryTimers.get(jobID) !== marker) return;
       this.resolverRedriveRetryTimers.delete(jobID);
-      const job = findByJob(this.store, jobID as string);
+      const job = findByJob(this.store, jobID);
       // A spent redrive must not fire a second one (`federatedReDriven` is the
       // "still-walled page doesn't loop" marker). Fall into the classify branch
       // below instead: by then the tab is standing on whatever the redrive
@@ -20118,7 +20112,8 @@ export class Bridge {
       const openurl = this.federatedReDriven.has(jobID)
         ? undefined
         : this.offerURLs.get(jobID);
-      if (job === undefined || job.status !== "awaiting_download") return;
+      if (job?.tab_id !== tabID || job.status !== "awaiting_download" ||
+          job.download_initiated === true || this.downloads.has(jobID)) return;
       // Signed adapter control may have failed or suspended this job's adapter
       // since the timer was set; re-check right before any navigation.
       if (!this.hasDelegatedAuthority(job)) return;
@@ -20134,34 +20129,7 @@ export class Bridge {
         }
         return;
       }
-      const effectToken = this.claimEffectGovernor(jobID);
-      if (effectToken === undefined) {
-        this.scheduleResolverRedriveRetry(jobID, tabID);
-        return;
-      }
-      try {
-        const current = findByJob(this.store, jobID);
-        if (current?.tab_id === tabID && this.deps.tabs.update !== undefined) {
-          await this.deps.tabs.update(tabID, { url: openurl });
-        } else {
-          const opened = await this.openManagedTab({
-            url: openurl,
-            jobId: jobID,
-            purpose: "redrive",
-            focusExisting: false,
-          });
-          if (opened === undefined) {
-            this.scheduleResolverRedriveRetry(jobID, tabID);
-            return;
-          }
-        }
-        this.federatedLoginOperatorNavigated.delete(jobID);
-        this.federatedReDriven.add(jobID);
-      } catch {
-        this.scheduleResolverRedriveRetry(jobID, tabID);
-      } finally {
-        this.releaseEffectGovernor(jobID, effectToken);
-      }
+      await this.redriveResolver(jobID, tabID, openurl);
     }, CLASSIFY_RETRY_MS);
   }
 
@@ -20337,85 +20305,56 @@ export class Bridge {
       completedFederatedSignIn &&
       !this.federatedReDriven.has(jobID)
     ) {
-      const currentJob = findByJob(this.store, jobID);
-      const effectToken = this.claimEffectGovernor(jobID);
-      if (effectToken === undefined) {
-        // Session evidence is durable; retry this exact resolver redrive
-        // against the still-held one-use offer URL, not generic UI classify.
-        this.scheduleResolverRedriveRetry(jobID, tabID);
-        return false;
-      }
-      try {
-        if (
-          openurl !== undefined &&
-          currentJob?.tab_id === tabID &&
-          this.deps.tabs.update !== undefined
-        ) {
-          // The successful sign-in is still driving this exact tab. Reuse it
-          // for the resolver return instead of creating a second effectful tab.
-          //
-          // Only navigate if that would actually move the tab. chrome.tabs.update
-          // with a url ALWAYS navigates, even to the identical one, so a resolver
-          // URL that resolves back to the page this tab already shows costs a
-          // discarded render for nothing — and on a Cloudflare-fronted provider
-          // it re-arms the check against a fresh automated navigation. Measured
-          // live 2026-08-22 on job_012f55be2bbfe0abd0ce456e36: route issued,
-          // `auth_returned` 311 ms later, `challenge_blocked` immediately after,
-          // on a page whose own assessment scored `normal` on two captures. The
-          // human then had to solve a check that this navigation had summoned.
-          const currentURL = (await this.deps.tabs
-            .get(tabID)
-            .catch(() => undefined))?.url;
-          if (
-            currentURL === undefined ||
-            normalizeManagedTabURL(currentURL) !== normalizeManagedTabURL(openurl)
-          ) {
-            await this.deps.tabs.update(tabID, { url: openurl });
-          }
-          this.federatedLoginOperatorNavigated.delete(jobID);
-          this.federatedReDriven.add(jobID);
-          // A redrive is a BET that the navigation it starts will come back as
-          // a tab update and classify there. The bet is lost silently whenever
-          // it does not: a resolver URL that redirects straight back to the
-          // page this tab already shows produces no state change for Chrome to
-          // report, and this branch has already consumed the one landing event
-          // that would otherwise have classified. Measured live 2026-08-22 on
-          // job_012f55be2bbfe0abd0ce456e36: `auth_returned`, then three minutes
-          // of silence on a fully-rendered open-access article with its PDF
-          // link on screen, then the drive timeout — and across 48 recorded
-          // institutional permits, never one download effect. So net it: the
-          // marker above makes this retry classify the tab where it stands
-          // rather than redrive again.
-          this.scheduleResolverRedriveRetry(jobID, tabID);
-          return true;
-        }
-        if (openurl !== undefined) {
-          const opened = await this.openManagedTab({
-            url: openurl,
-            jobId: jobID,
-            purpose: "redrive",
-            focusExisting: false,
-          });
-          if (opened === undefined) {
-            this.scheduleResolverRedriveRetry(jobID, tabID);
-            return false;
-          }
-          this.federatedLoginOperatorNavigated.delete(jobID);
-          this.federatedReDriven.add(jobID);
-          this.scheduleResolverRedriveRetry(jobID, opened);
-          return true;
-        }
-      } catch {
-        this.scheduleResolverRedriveRetry(jobID, tabID);
-        return false;
-      } finally {
-        this.releaseEffectGovernor(jobID, effectToken);
-      }
-      return false;
+      return this.redriveResolver(jobID, tabID, openurl);
     }
 
     await this.maybeClassify(jobID, host);
     return true;
+  }
+
+  /** A delayed redrive needs the same landing check as an immediate one.
+   * Chrome can redirect back to the rendered article without another update. */
+  private async redriveResolver(jobID: string, tabID: number, openurl: string): Promise<boolean> {
+    const token = this.claimEffectGovernor(jobID);
+    if (token === undefined) {
+      this.scheduleResolverRedriveRetry(jobID, tabID);
+      return false;
+    }
+    try {
+      let landingTab = tabID;
+      if (this.deps.tabs.update !== undefined) {
+        const url = (await this.deps.tabs.get(tabID)).url;
+        const job = findByJob(this.store, jobID);
+        if (job?.tab_id !== tabID || job.status !== "awaiting_download" ||
+            job.download_initiated === true || this.downloads.has(jobID) ||
+            !this.hasDelegatedAuthority(job) || this.offerURLs.get(jobID) !== openurl) return false;
+        // Updating even to the identical URL discards the article and can
+        // restart a provider challenge.
+        if (url === undefined || normalizeManagedTabURL(url) !== normalizeManagedTabURL(openurl))
+          await this.deps.tabs.update(tabID, { url: openurl });
+      } else {
+        const opened = await this.openManagedTab({
+          url: openurl,
+          jobId: jobID,
+          purpose: "redrive",
+          focusExisting: false,
+        });
+        if (opened === undefined) {
+          this.scheduleResolverRedriveRetry(jobID, tabID);
+          return false;
+        }
+        landingTab = opened;
+      }
+      this.federatedLoginOperatorNavigated.delete(jobID);
+      this.federatedReDriven.add(jobID);
+      this.scheduleResolverRedriveRetry(jobID, landingTab);
+      return true;
+    } catch {
+      this.scheduleResolverRedriveRetry(jobID, tabID);
+      return false;
+    } finally {
+      this.releaseEffectGovernor(jobID, token);
+    }
   }
 
   /** Chrome's loading signal is the boundary between stale documents: title and
@@ -28808,8 +28747,9 @@ if (typeof chrome !== "undefined" && chrome.runtime?.id) {
     return false;
   });
   // A grant/revoke changes both resolver setup and whether a recorded provider
-  // blocker remains effective; clear the cached answer before repainting.
+  // blocker remains effective. History never authorizes a page read.
   chrome.permissions?.onAdded?.addListener(() => {
+    void observePublisherGrants();
     void bridge.onPermissionsChanged();
   });
   chrome.permissions?.onRemoved?.addListener(() => {
@@ -28868,5 +28808,6 @@ if (typeof chrome !== "undefined" && chrome.runtime?.id) {
     },
   });
   bridge.attachKeepalive(keepaliveManager);
+  void observePublisherGrants();
   void bridge.start();
 }

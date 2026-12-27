@@ -7,6 +7,7 @@ import { Window } from "happy-dom";
 
 import { adapters, adapterSupportsHost } from "../src/adapters/types";
 import type { Source } from "../src/options";
+import { observePublisherGrants, observedPublisherHosts } from "../src/publisher-grants";
 import { MANAGED_STATE_VERSION, PAGE_CAPTURE_CONSENT_KEY, STORAGE_KEY } from "../src/state";
 
 const ALL_SITES_ORIGIN = "https://*/*";
@@ -254,8 +255,63 @@ test("sets up a single unlisted publisher before a job and revokes it after reop
   siteAction(reopened, "papers.press.example")!.click();
   await settle();
   expect(reopened.permissionRemovals).toEqual([[origin]]);
-  expect(siteAction(reopened, "papers.press.example")).toBeNull();
+  expect(siteAction(reopened, "papers.press.example")?.textContent).toBe("Restore");
+  expect(reopened.permissionRequests).toEqual([]);
   expect(reopened.grantedOrigins.has(origin)).toBe(false);
+});
+
+test("worker observation remembers exact publisher names only and keeps them after loss", async () => {
+  const page = await optionsDocument({
+    resolverOrigins: ["https://library.example"],
+    manifestHosts: ["https://*.required.example/*"],
+  });
+  for (const origin of [
+    "https://papers.example/*", "https://library.example/*", "https://sub.required.example/*",
+    "https://*.press.example/*", ALL_SITES_ORIGIN, "https://papers.example/article?id=1", "http://other.example/*",
+  ]) page.grantedOrigins.add(origin);
+  await observePublisherGrants();
+  page.grantedOrigins.clear();
+  await observePublisherGrants();
+  expect([...await observedPublisherHosts()]).toEqual(["papers.example"]);
+  expect(page.permissionRequests).toEqual([]);
+});
+
+test("restores only the missing exact publisher after settings reopen, without a waiting job", async () => {
+  const host = "www.sciencedirect.com";
+  const site = `https://${host}/*`;
+  const first = await optionsDocument({
+    origins: [site, "https://library.example/*", "https://required.example/*", "https://*.press.example/*"],
+    resolverOrigins: ["https://library.example"],
+    manifestHosts: ["https://required.example/*"],
+  });
+  const page = await optionsDocument({ storageSeed: first.storageValues });
+  expect(page.document.querySelectorAll("#publisher-sites li")).toHaveLength(1);
+  expect(page.document.getElementById("publisher-sites")?.textContent).toContain("Previously allowed");
+  const restore = siteAction(page, host)!;
+  expect(restore.textContent).toBe("Restore");
+  expect(page.permissionRequests).toEqual([]);
+  restore.click();
+  expect(page.permissionRequests).toEqual([[site]]);
+  await settle();
+  expect(siteAction(page, host)?.textContent).toBe("Revoke");
+  expect(page.runtimeMessages).toEqual([]);
+});
+
+test("a prior exact grant never overrides current wildcard access or a failed permission check", async () => {
+  const host = "papers.press.example";
+  const first = await optionsDocument({ origins: [`https://${host}/*`] });
+  const covered = await optionsDocument({ storageSeed: first.storageValues, origins: ["https://*.press.example/*"] });
+  covered.setBlockedHosts([host]);
+  await settle();
+  expect(siteAction(covered, host)).toBeNull();
+  expect(covered.document.getElementById("publisher-sites")?.textContent).toContain("Allowed by");
+  covered.grantedOrigins.clear();
+  covered.notifyRemoved();
+  await settle();
+  expect(siteAction(covered, host)?.textContent).toBe("Restore");
+  const unknown = await optionsDocument({ storageSeed: first.storageValues, permissionReadFails: true });
+  expect(siteAction(unknown, host)).toBeNull();
+  expect(unknown.permissionRequests).toEqual([]);
 });
 
 test("never expands a typed site into a wildcard, URL, port, credential or delivery grant", async () => {
@@ -288,7 +344,7 @@ test("lists every stored blocker once and follows worker and browser changes wit
   page.grantedOrigins.delete(origin);
   page.notifyRemoved();
   await settle();
-  expect(siteAction(page, host)).toBeNull();
+  expect(siteAction(page, host)?.textContent).toBe("Restore");
   page.grantedOrigins.add("https://next.example/*");
   page.notifyAdded();
   await settle();

@@ -65,6 +65,12 @@ func ActivityText(kind string, detail map[string]any) string {
 		return "Fell back to open-access handoff"
 	case "browser.error":
 		if code := activityDetailString(detail, "code"); code != "" {
+			switch code {
+			case "provider_permission_missing":
+				return "Site access missing. Open the papio extension to allow this site."
+			case "provider_permission_lost":
+				return "Site access lost. Open the papio extension to restore access."
+			}
 			return clampActivityText(fmt.Sprintf("Browser reported an error (%s)", code))
 		}
 		return "Browser reported an error"
