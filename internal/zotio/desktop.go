@@ -103,6 +103,52 @@ func ImportNeedsDesktop(zotioItemKey, attachmentMode string) bool {
 	return route == "connector"
 }
 
+// DeliveryCheck reports the routes papio actually asks for, not the default
+// write targets in zotio's registry. An empty route means no --via argument.
+type DeliveryCheck struct {
+	Executable      string `json:"executable"`
+	Version         string `json:"version"`
+	AttachmentMode  string `json:"attachment_mode"`
+	NewItemVia      string `json:"new_item_via,omitempty"`
+	ExistingItemVia string `json:"existing_item_via,omitempty"`
+	Connector       string `json:"connector"`
+}
+
+// CheckDelivery follows a successful capability check. It never waits for
+// Zotero to start, tests a write or returns private profile information.
+func (s *Service) CheckDelivery(ctx context.Context, checked *PreflightResult) DeliveryCheck {
+	mode := s.attachmentMode()
+	check := DeliveryCheck{
+		Executable: checked.Executable, Version: checked.Version, AttachmentMode: mode,
+		NewItemVia: newItemRoute(mode), ExistingItemVia: existingItemRoute(mode),
+		Connector: "not_required",
+	}
+	if check.NewItemVia != "connector" && check.ExistingItemVia != "connector" {
+		return check
+	}
+	reader, ok := s.CLI.(desktopStatusReader)
+	if !ok {
+		check.Connector = "unsupported"
+		return check
+	}
+	status, err := reader.DesktopStatus(ctx)
+	switch {
+	case errors.Is(err, ErrDesktopPresenceUnsupported):
+		check.Connector = "unsupported"
+	case err != nil:
+		check.Connector = "unknown"
+	case status.Ready():
+		check.Connector = "ready"
+	case !status.Running:
+		check.Connector = "stopped"
+	case status.Stuck() || status.State == DesktopStateBusy || status.State == "starting":
+		check.Connector = status.State
+	default:
+		check.Connector = "unreachable"
+	}
+	return check
+}
+
 // recordDesktopPresence caches whether a capability registry advertises the
 // presence commands. Preflight calls it on every plan, so an upgraded zotio is
 // noticed without a daemon restart.

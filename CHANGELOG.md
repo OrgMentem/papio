@@ -10,6 +10,8 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Check the PDF route before importing.** `papio zotio preflight --delivery` checks whether Zotero desktop answers when you use stored files. It writes nothing to your library.
+
 - **The activity feed explains when a paper needs site access.** Open the *papio* extension to allow the site or restore access. The job history records the reason without the site address.
 
 - **Connect a separate Chrome profile to one extension.** On macOS and Linux, `papio native-host install --manifest-dir DIR --extension-id ID` reuses the installed host. Use `status` with the same flags to check the path and allowed ID. A directory override now selects only the browsers you name.

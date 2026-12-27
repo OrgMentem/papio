@@ -150,23 +150,19 @@ reaches real providers. Two guardrails, both deliberate:
 
 - The runner sends `auto_import: false` for every work unless you select that
   work by key. The daemon's default cannot opt a work in. To test delivery,
-  first check the destination with `papio zotio preflight`. Then pass
+  first check the PDF route with `papio zotio preflight --delivery`.
+  Confirm the destination library separately. A connector that answers
+  does not tell you which library will receive the paper. Then pass
   `-auto-import-key KEY` once for each paper you want in that library.
   The daemon can retry an import after the run ends. Cleanup does not undo it.
 - Cleanup cancels every job the run created that produced no artifact. A job
   that reached `ready` is **kept and named in the report**, and that is not a
   courtesy: `ready` is terminal, so `papio jobs cancel` refuses it
-  (`was already ready; nothing to cancel`). papio has no verb that discards an
-  acquired paper, so a measurement cannot undo one either. A public cohort
-  acquires papers you never asked for and they stay in your ready queue
-  permanently — read the report's `KEPT` line and decide what to do with them.
-
-  As of 2026-09-19 there is **no verb that discards an acquired paper** —
-  `papio jobs` offers `cancel`, `retry`, `refile` and no delete, and `cancel`
-  refuses a terminal job. A `ready` job is a permanent queue entry. Two runs of
-  the 18-work public cohort therefore left 18 papers in the ready queue and in
-  `papio doctor`'s `uncollected_acquisitions` warning. Budget for that before
-  running a public cohort repeatedly.
+  (`was already ready; nothing to cancel`). Review the report's `KEPT`
+  entries. `papio jobs forget JOB_ID --confirm` clears the acquisition
+  history and private temporary files. It keeps the job ID, published PDFs,
+  exported files and library attachments. Use an isolated profile for a run
+  you intend to discard.
 
 An interrupt stops new submissions. Cleanup uses its own short deadline to
 cancel jobs without artifacts. If a cancellation fails or stays uncertain,

@@ -4,6 +4,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,51 @@ import (
 	"papio/internal/ipc"
 	"papio/internal/zotio"
 )
+
+func TestZotioDeliveryRefusesUnverifiedConnector(t *testing.T) {
+	for _, tc := range []struct {
+		state, hint string
+	}{
+		{"stopped", "open Zotero"},
+		{"connector_off", "Allow other applications"},
+		{"unresponsive", "restart Zotero"},
+		{"busy", "wait for Zotero"},
+		{"unsupported", "update zotio"},
+		{"unknown", "desktop status"},
+		{"ready", ""},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			var out bytes.Buffer
+			root := NewInProcessRoot(&out, &bytes.Buffer{}, config.Config{}, func(_ context.Context, _ string, _ any, result any) error {
+				*result.(*zotio.DeliveryCheck) = zotio.DeliveryCheck{AttachmentMode: "stored", Connector: tc.state}
+				return nil
+			})
+			root.SetArgs([]string{"zotio", "preflight", "--delivery", "--json"})
+			err := root.ExecuteContext(context.Background())
+			if (err == nil) != (tc.hint == "") || err != nil && !strings.Contains(err.Error(), tc.hint) {
+				t.Fatalf("delivery check returned %v, want hint %q", err, tc.hint)
+			}
+			var check zotio.DeliveryCheck
+			if err := json.Unmarshal(out.Bytes(), &check); err != nil || check.Connector != tc.state {
+				t.Fatalf("lost the connector result on exit: %s (%v)", out.String(), err)
+			}
+		})
+	}
+}
+
+func TestZotioDeliveryNeverFallsBackToCapabilities(t *testing.T) {
+	var out bytes.Buffer
+	root := NewInProcessRoot(&out, &bytes.Buffer{}, config.Config{}, func(_ context.Context, method string, _ any, _ any) error {
+		if method == "zotio.preflight" {
+			return nil
+		}
+		return &ipc.RemoteError{Code: "unknown_method"}
+	})
+	root.SetArgs([]string{"zotio", "preflight", "--delivery"})
+	if err := root.ExecuteContext(context.Background()); err == nil || !strings.Contains(err.Error(), "restart the daemon") {
+		t.Fatalf("older daemon appeared to check delivery: output %q, error %v", out.String(), err)
+	}
+}
 
 func TestZotioApplyRendersSafeFailureDetail(t *testing.T) {
 	dataDir, err := os.MkdirTemp("", "pz-")

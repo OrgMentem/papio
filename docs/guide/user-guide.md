@@ -326,6 +326,16 @@ abstract as soon as Zotero saves it. The abstract comes from the DOI registry
 not send the paper through the Zotero Web API instead, because that route
 stores the PDF in Zotero's own file storage.
 
+Before you send a batch, run `papio zotio preflight --delivery`. In `stored`
+mode the command checks that the Zotero connector answers. It exits with an
+error if it cannot confirm this. In `linked-file` mode it skips the desktop
+check. Neither check writes a file to your library or tests Web API access.
+Check which library Zotero has open before you import.
+
+Without `--delivery`, `papio zotio preflight` checks only the zotio commands
+and version. The `write_target` values in its JSON describe zotio's defaults.
+They do not tell you where *papio* sends a PDF.
+
 Sometimes zotio cannot describe a new paper. The DOI registries that zotio
 asks, Crossref and DataCite, do not hold every DOI: a DOI from another
 registration agency, such as mEDRA, is not in either. And zotio does not read a

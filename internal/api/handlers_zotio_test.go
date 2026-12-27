@@ -237,6 +237,7 @@ func TestZotioHandlerRejectsUndecodableParams(t *testing.T) {
 		method string
 		params any
 	}{
+		{"zotio.preflight_delivery_v1", map[string]any{"write": true}},
 		{"zotio.queue", map[string]any{"limit": "twelve"}},
 		{"zotio.missing_count", map[string]any{"collection": 42}},
 		{"zotio.lookup_works", map[string]any{"works": "everything"}},
@@ -434,6 +435,7 @@ func TestZotioHandlerGuardsMissingZotioDependency(t *testing.T) {
 		method string
 		params any
 	}{
+		{"zotio.preflight_delivery_v1", map[string]any{}},
 		{"zotio.queue", map[string]any{"limit": 5}},
 		{"zotio.missing_count", map[string]any{}},
 		{"zotio.lookup_works", map[string]any{"works": []map[string]string{{"doi": "10.1000/x"}}}},

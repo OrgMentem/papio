@@ -250,7 +250,7 @@ var commandClassification = map[string]commandClass{
 	"papio snapshot restore":           {kind: kindStructured},
 	"papio doctor":                     {kind: kindStructured, rpcMethods: []string{"ping", "doctor.run"}},
 	"papio zotio":                      {kind: kindNone},
-	"papio zotio preflight":            {kind: kindStructured, rpcMethods: []string{"zotio.preflight"}},
+	"papio zotio preflight":            {kind: kindStructured, rpcMethods: []string{"zotio.preflight", "zotio.preflight_delivery_v1"}},
 	"papio zotio plan":                 {kind: kindStructured, rpcMethods: []string{"zotio.plan"}},
 	"papio zotio apply":                {kind: kindStructured, rpcMethods: []string{"zotio.apply"}},
 	"papio zotio import-backfill":      {kind: kindStructured, rpcMethods: []string{"zotio.import_backfill"}},

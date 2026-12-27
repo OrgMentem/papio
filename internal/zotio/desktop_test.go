@@ -72,6 +72,49 @@ func TestPreflightRecordsDesktopPresenceWithoutRequiringIt(t *testing.T) {
 	}
 }
 
+func TestDeliveryCheckRequiresPositiveConnectorEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		wire, want string
+	}{
+		{`{"running":true,"state":"ready","connector_reachable":false}`, "unreachable"},
+		{`{"running":true,"state":"busy"}`, "busy"},
+		{`{"running":false,"state":"stopped"}`, "stopped"},
+		{`{"running":true,"state":"connector_off"}`, "connector_off"},
+		{`{"running":true,"state":"unresponsive"}`, "unresponsive"},
+		{`{"running":true,"state":"starting"}`, "starting"},
+		{`{"running":true,"connector_reachable":true}`, "ready"},
+		{`{"error":"unavailable"}`, "unknown"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			client := &Client{Executable: "zotio", Exec: func(_ context.Context, args ...string) ([]byte, error) {
+				switch strings.Join(args, " ") {
+				case "capabilities":
+					return []byte(presenceRegistry), nil
+				case "desktop status --agent":
+					return []byte(tc.wire), nil
+				}
+				t.Fatalf("unexpected command in read-only check: %v", args)
+				return nil, nil
+			}}
+			service := Service{CLI: client}
+			if got := service.CheckDelivery(context.Background(), &PreflightResult{}); got.Connector != tc.want {
+				t.Fatalf("connector = %q, want %q", got.Connector, tc.want)
+			}
+		})
+	}
+}
+
+func TestLinkedFileDeliveryDoesNotProbeDesktop(t *testing.T) {
+	service := Service{AttachmentMode: "linked-file", CLI: &Client{Exec: func(context.Context, ...string) ([]byte, error) {
+		t.Fatal("a linked file never needs a desktop probe")
+		return nil, nil
+	}}}
+	check := service.CheckDelivery(context.Background(), &PreflightResult{})
+	if check.Connector != "not_required" || check.NewItemVia != "" || check.ExistingItemVia != "" {
+		t.Fatalf("linked-file check chose a storage route: %+v", check)
+	}
+}
+
 func TestWaitForDesktopOutcomes(t *testing.T) {
 	for name, tc := range map[string]struct {
 		stdout    string

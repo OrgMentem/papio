@@ -654,7 +654,10 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return runDoctor(ctx, raw, system)
 		},
 		"zotio.preflight": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return zotioPreflight(ctx, raw, system)
+			return zotioPreflight(ctx, raw, system, false)
+		},
+		"zotio.preflight_delivery_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return zotioPreflight(ctx, raw, system, true)
 		},
 		"zotio.queue": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return zotioQueue(ctx, raw, system)
@@ -1001,7 +1004,7 @@ func jobProvenance(ctx context.Context, raw json.RawMessage, system *bootstrap.S
 	return marshal(provenance)
 }
 
-func zotioPreflight(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+func zotioPreflight(ctx context.Context, raw json.RawMessage, system *bootstrap.System, delivery bool) ([]byte, *ipc.RPCError) {
 	var params struct{}
 	if err := ipc.DecodeParams(raw, &params); err != nil {
 		return badParams(err)
@@ -1014,6 +1017,9 @@ func zotioPreflight(ctx context.Context, raw json.RawMessage, system *bootstrap.
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: safeMessage(err, "Zotio preflight failed")}
 	}
 	update.NewZotio(system.Config.DataDir).RememberInstalledVersion(result.Version)
+	if delivery {
+		return marshal(system.Zotio.CheckDelivery(ctx, result))
+	}
 	return marshal(result)
 }
 

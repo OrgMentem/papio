@@ -234,7 +234,8 @@ retryable and a removed watch takes its schedule with it. Confirm before either.
 ### Output & filing
 
 - **`zotio plan <job-id>...`** → **`zotio apply <plan-id> --confirm-sha256 <digest>`** — The
-  preview-first Zotero write. `zotio preflight` checks the configured zotio;
+  preview-first Zotero write. `zotio preflight --delivery` checks the PDF route
+  and the desktop connector when needed. Confirm the target library separately.
   `papio zotio tags reconcile` (terminal only) converges the `papio:needs-action` / `papio:unavailable` ledger.
 - **`bundle document <job-id>` / `bundle export <job-id> -o <dir>`** — The validated
   acquisition bundle, printed or written idempotently.

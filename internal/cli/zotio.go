@@ -15,19 +15,31 @@ func newZotioCommand(opt *options) *cobra.Command {
 		Use:   "zotio",
 		Short: "Preview and apply Zotero integration through zotio",
 	}
+	var delivery bool
 	preflight := &cobra.Command{
 		Use:         "preflight",
 		Short:       "Verify the configured zotio version and capabilities",
 		Annotations: map[string]string{"mcp:read-only": "true"},
 		Args:        cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if delivery {
+				var check zotio.DeliveryCheck
+				if err := opt.call(cmd.Context(), "zotio.preflight_delivery_v1", struct{}{}, &check); err != nil {
+					if isUnknownMethod(err) {
+						return daemonUpgradeRequired("zotio preflight --delivery")
+					}
+					return err
+				}
+				return printDeliveryCheck(opt, check)
+			}
 			var result zotio.PreflightResult
 			if err := opt.call(cmd.Context(), "zotio.preflight", struct{}{}, &result); err != nil {
 				return err
 			}
-			return opt.printResult(result, "Zotio %s ready", result.Version)
+			return opt.printResult(result, "Zotio %s supports the required commands. Use --delivery to check the PDF route.", result.Version)
 		},
 	}
+	preflight.Flags().BoolVar(&delivery, "delivery", false, "Show the PDF route and check the Zotero connector if required, without writing")
 	plan := &cobra.Command{
 		Use:   "plan <job-id> [job-id...]",
 		Short: "Export ready jobs and preview exact zotio mutations",
@@ -92,6 +104,31 @@ func newZotioCommand(opt *options) *cobra.Command {
 	command.AddCommand(preflight)
 	command.AddCommand(tags)
 	return command
+}
+
+func printDeliveryCheck(opt *options, check zotio.DeliveryCheck) error {
+	if check.Connector == "not_required" {
+		return opt.printResult(check, "Zotio %s: linked files need no desktop connector. This check does not test Web API access.", check.Version)
+	}
+	if err := opt.printResult(check, "Zotio %s: %s PDFs. Zotero connector: %s.", check.Version, check.AttachmentMode, check.Connector); err != nil {
+		return err
+	}
+	switch check.Connector {
+	case "ready":
+		return nil
+	case "stopped":
+		return fmt.Errorf("open Zotero desktop and repeat the check")
+	case zotio.DesktopStateConnectorOff:
+		return fmt.Errorf(`in Zotero, turn on Settings > Advanced > "Allow other applications to communicate with Zotero"`)
+	case zotio.DesktopStateUnresponsive:
+		return fmt.Errorf("restart Zotero desktop and repeat the check")
+	case "starting", zotio.DesktopStateBusy:
+		return fmt.Errorf("wait for Zotero to finish starting or syncing and repeat the check")
+	case "unsupported":
+		return fmt.Errorf("update zotio to a version with desktop status and desktop wait")
+	default:
+		return fmt.Errorf("cannot verify the connector; run desktop status with the configured zotio")
+	}
 }
 
 // writeZotioPlan prints one plan's confirmation line and then the mutation it

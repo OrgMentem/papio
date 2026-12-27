@@ -892,6 +892,20 @@ func TestZotioPreflightCachesInstalledVersion(t *testing.T) {
 	}
 }
 
+func TestZotioDeliveryChecksTheRouteInsteadOfRegistryDefaults(t *testing.T) {
+	system := testSystem(t)
+	system.Zotio = &zotio.Service{CLI: preflightOnlyCLI{result: &zotio.PreflightResult{
+		Version: "1.2.3", Capabilities: []zotio.Capability{{Path: "import apply", WriteTarget: "web_api"}},
+	}}}
+	var result zotio.DeliveryCheck
+	if rpcErr := callMethod(t, Router(system), "zotio.preflight_delivery_v1", struct{}{}, &result); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if result.NewItemVia != "connector" || result.ExistingItemVia != "connector" || result.Connector != "unsupported" {
+		t.Fatalf("an older zotio cannot verify either stored route: %+v", result)
+	}
+}
+
 func TestRouterDoctorProducesStructuredReport(t *testing.T) {
 	system := testSystem(t)
 	var result struct {

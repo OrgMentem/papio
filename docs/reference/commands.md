@@ -2324,8 +2324,12 @@ papio zotio plan <job-id> [job-id...]
 Verify the configured zotio version and capabilities
 
 ```
-papio zotio preflight
+papio zotio preflight [flags]
 ```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--delivery` | `bool` | `false` | Show the PDF route and check the Zotero connector if required, without writing |
 
 ### `papio zotio tags`
 
