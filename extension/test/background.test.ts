@@ -92,7 +92,7 @@ import {
 } from "../src/background";
 import type { TabChangeInfo, TabInfo } from "../src/browser-types";
 import type { PresenceState, SignInLifecycle } from "../src/signin-surface";
-import type { SurfaceCloseDisposition } from "../src/surface-lifecycle";
+import type { SurfaceCloseDisposition, SurfaceLifecycle } from "../src/surface-lifecycle";
 import type { NativeRequestResult } from "../src/correlation";
 import {
   suspensionsDigest,
@@ -9572,6 +9572,235 @@ test("missing provider access stays actionable and resumes the exact tab after g
   expect(h.backend.store.activeJobs[0]?.blocked_provider_host).toBeUndefined();
 });
 
+async function permissionPark(features: string[] = [], grouped = false) {
+  const h = makeHarness(undefined, grouped ? { tabGroups: true, handoffSurface: "tab-group" } : undefined);
+  installManagedTabLedger(h, {});
+  const id = "job_permission_recovery";
+  const article = `https://${PROVIDER_HOST}/stable/article`;
+  const origins = [`https://${PROVIDER_HOST}/*`];
+  const access = { granted: false };
+  const clicks: number[] = [];
+  h.deps.adapterSpecs.push({
+    ...PROVIDER_ADAPTER,
+    download: { method: "click", selector: "button.download", requireKind: "article" },
+  });
+  h.deps.permissions.contains = async (query) =>
+    access.granted && query.origins.length === 1 && query.origins[0] === origins[0];
+  h.deps.scripting.executeScript = async (injection) => {
+    if (injection.func === assessDrivenPage) return [{ result: { kind: "normal" } }];
+    if (injection.func === planExecution) return plannerResult(injection, { kind: "article" });
+    if (injection.func === executePlannedPageEffect) {
+      clicks.push(injection.target.tabId!);
+      return [{ result: { ok: true } }];
+    }
+    return [];
+  };
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features, browser_holder_generation: 1 }));
+  await h.port.inbound(jobOffer(id));
+  const tab = trackedTab(h, id);
+  await h.tabs.completeNavigation(tab, article);
+  expect(h.backend.store.activeJobs[0]?.blocked_provider_host).toBe(PROVIDER_HOST);
+  expect(clicks).toEqual([]);
+  access.granted = true;
+  return { h, tab, article, access, clicks, origins, id };
+}
+
+test("site grant after timeout and worker sleep resumes one click in the original tab only after promotion", async () => {
+  const { h, tab, clicks, origins } = await permissionPark();
+  h.clock.now += 180_000;
+  await h.timers.find((timer) => timer.ms === 180_000)!.fn();
+  expect(h.backend.store.activeJobs[0]).toMatchObject({ parked_with_tab: true, tab_id: tab });
+  const woken = restartWorker(h);
+  const starting = woken.bridge.start();
+  await Promise.all([starting, woken.bridge.onPermissionsChanged(origins)]);
+  await woken.port.inbound(helloAck({ role: "pending" }));
+  await woken.bridge.onPermissionsChanged(origins);
+  expect(clicks).toEqual([]);
+  expect(woken.backend.store.activeJobs[0]?.blocked_provider_host).toBe(PROVIDER_HOST);
+  await woken.port.inbound(helloAck({ role: "holder", browser_holder_generation: 2 }));
+  await Promise.all([woken.bridge.onPermissionsChanged(origins), woken.bridge.onPermissionsChanged(origins)]);
+  expect(clicks).toEqual([tab]);
+  expect(woken.backend.store.activeJobs[0]?.blocked_provider_host).toBeUndefined();
+  expect(woken.backend.store.activeJobs[0]?.download_initiated).toBe(true);
+  expect(woken.tabs.created).toHaveLength(1);
+  expect(woken.tabs.navigations).toEqual([]);
+  expect(woken.tabs.reloaded).toEqual([]);
+  expect(woken.port.posted.map(parseBrowserMessage).filter((f) => f.type === "job_accept")).toEqual([]);
+});
+
+test("site grant after worker sleep uses live access on hello without an onAdded or tab event", async () => {
+  const { h, tab, clicks } = await permissionPark();
+  const woken = restartWorker(h);
+  await woken.bridge.start();
+  await woken.port.inbound(helloAck({ role: "holder", browser_holder_generation: 2 }));
+  await settle();
+  expect(clicks).toEqual([tab]);
+  expect(woken.tabs.created).toHaveLength(1);
+  expect(woken.tabs.navigations).toEqual([]);
+});
+
+test("site grant resumes an older fresh-link timeout without opening a new handoff", async () => {
+  const { h, tab, clicks } = await permissionPark();
+  const job = h.backend.store.activeJobs[0]!;
+  h.backend.store = { ...h.backend.store, activeJobs: [{
+    ...job, status: "queued", engagement_required: true, parked_with_tab: true, fresh_handoff: true,
+  }] };
+  const woken = restartWorker(h);
+  await woken.bridge.start();
+  await woken.port.inbound(helloAck({ features: ["handoff_link_v1"] }));
+  await settle();
+  expect(clicks).toEqual([tab]);
+  expect(woken.backend.store.activeJobs[0]?.engagement_required).toBe(false);
+  expect(woken.tabs.created).toHaveLength(1);
+  expect(woken.tabs.navigations).toEqual([]);
+});
+
+test("site grant respects a move out of the managed tab group before the lifecycle sweep", async () => {
+  const { h, tab, clicks, origins } = await permissionPark([], true);
+  expect(h.tabs.snapshot(tab)?.groupId).toBeGreaterThanOrEqual(0);
+  h.tabs.patch(tab, { groupId: -1 });
+  await h.bridge.onPermissionsChanged(origins);
+  expect(clicks).toEqual([]);
+});
+
+test("site grant checks the exact origin, not an unrelated permission, subdomain or stored marker", async () => {
+  const { h, tab, article, access, clicks, origins } = await permissionPark();
+  await h.bridge.onPermissionsChanged(["https://other.example/*"]);
+  await h.bridge.onPermissionsChanged([]);
+  await h.bridge.onPermissionsChanged(origins, "removed");
+  expect(clicks).toEqual([]);
+  access.granted = false;
+  await h.bridge.onPermissionsChanged(origins, "removed");
+  expect(h.backend.store.blockedProviderHosts).toEqual([PROVIDER_HOST]);
+  await h.bridge.onPermissionsChanged(origins);
+  expect(clicks).toEqual([]);
+  access.granted = true;
+  for (const url of [`https://other.${PROVIDER_HOST}/article`, `http://${PROVIDER_HOST}/article`]) {
+    h.tabs.patch(tab, { url });
+    await h.bridge.onPermissionsChanged(origins);
+    expect(clicks).toEqual([]);
+  }
+  h.tabs.patch(tab, { url: article });
+  await h.bridge.onPermissionsChanged(origins);
+  expect(clicks).toEqual([tab]);
+});
+
+for (const change of ["cancel", "assisted", "pin", "cede", "gone", "demote", "disconnect", "expired"] as const) {
+  test(`site grant does not revive an ineligible owner: ${change}`, async () => {
+    const { h, tab, id, clicks, origins } = await permissionPark();
+    switch (change) {
+      case "cancel": await h.port.inbound(daemonCancel(id, 9)); break;
+      case "assisted": await h.port.inbound(jobOffer(id, OPENURL, "assisted")); break;
+      case "pin": h.tabs.patch(tab, { pinned: true }); break;
+      case "cede": {
+        // The harness uses the same durable cession as the tab-move listener.
+        const surfaces = Reflect.get(h.bridge, "surfaces") as SurfaceLifecycle;
+        await surfaces.cedeOwnedTab(tab, undefined, "pinned_or_moved_out");
+        break;
+      }
+      case "gone": h.tabs.live.delete(tab); break;
+      case "demote": await h.port.inbound(sessionBusyError()); break;
+      case "disconnect": await h.port.emitDisconnect(); break;
+      case "expired": h.clock.now = Date.parse(EXPIRES) + 1; break;
+    }
+    await h.bridge.onPermissionsChanged(origins);
+    expect(clicks).toEqual([]);
+    expect(h.tabs.created).toHaveLength(1);
+    expect(h.tabs.navigations).toEqual([]);
+  });
+}
+
+test("site grant waits through a daemon pause and resumes on the next wake", async () => {
+  const { h, tab, origins, clicks } = await permissionPark(["acquisition_pause_v1"]);
+  const grant = h.bridge.onPermissionsChanged(origins);
+  const request = await h.port.waitForFrame("system_pause_status_request");
+  await h.port.inbound(nativeResult("system_pause_status_response", {
+    request_id: request.payload["request_id"], paused: true,
+    paused_at: "2026-01-02T03:04:05Z",
+  }));
+  await grant;
+  expect(clicks).toEqual([]);
+  expect(h.backend.store.activeJobs[0]?.blocked_provider_host).toBe(PROVIDER_HOST);
+  const cursor = h.port.posted.length;
+  const wake = h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  const retry = await h.port.waitForFrame("system_pause_status_request", cursor);
+  await h.port.inbound(nativeResult("system_pause_status_response", {
+    request_id: retry.payload["request_id"], paused: false,
+  }));
+  await wake;
+  await settle();
+  expect(clicks).toEqual([tab]);
+});
+
+test("site grant rechecks revocation after the planner yields and can recover again", async () => {
+  const { h, tab, origins, access, clicks } = await permissionPark();
+  const execute = h.deps.scripting.executeScript;
+  let plans = 0;
+  h.deps.scripting.executeScript = async (injection) => {
+    if (injection.func === planExecution && ++plans === 2) access.granted = false;
+    return execute(injection);
+  };
+  await h.bridge.onPermissionsChanged(origins);
+  expect(plans).toBe(2);
+  expect(clicks).toEqual([]);
+  expect(h.backend.store.blockedProviderHosts).toEqual([PROVIDER_HOST]);
+  access.granted = true;
+  await h.bridge.onPermissionsChanged(origins);
+  expect(clicks).toEqual([tab]);
+});
+
+test("site grant withdrawn while saving the download reservation releases the latch without a click", async () => {
+  const { h, tab, access, clicks, origins } = await permissionPark();
+  const save = h.backend.save.bind(h.backend);
+  h.backend.save = async (store) => {
+    await save(store);
+    if (store.activeJobs[0]?.download_initiated) access.granted = false;
+  };
+  await h.bridge.onPermissionsChanged(origins);
+  expect(access.granted).toBe(false);
+  expect(clicks).toEqual([]);
+  expect(h.backend.store.activeJobs[0]?.download_initiated).toBe(false);
+  expect(h.backend.store.blockedProviderHosts).toEqual([PROVIDER_HOST]);
+  h.backend.save = save;
+  access.granted = true;
+  await h.bridge.onPermissionsChanged(origins);
+  expect(clicks).toEqual([tab]);
+});
+
+test("site grant cannot cross a holder generation during the pause request", async () => {
+  const features = ["acquisition_pause_v1"];
+  const { h, origins, clicks } = await permissionPark(features);
+  const grant = h.bridge.onPermissionsChanged(origins);
+  const request = await h.port.waitForFrame("system_pause_status_request");
+  await h.port.inbound(helloAck({ role: "holder", browser_holder_generation: 2, features }));
+  await h.port.inbound(nativeResult("system_pause_status_response", {
+    request_id: request.payload["request_id"], paused: false,
+  }));
+  await grant;
+  expect(clicks).toEqual([]);
+  expect(h.backend.store.activeJobs[0]?.blocked_provider_host).toBe(PROVIDER_HOST);
+  await h.port.emitDisconnect();
+});
+
+test("site grant waits for signed control after a worker restart", async () => {
+  const h = controlHarness([controlJob("job_ctl_grant", 42, BETA_HOST, {
+    needs_terms_consent: false, blocked_provider_host: BETA_HOST, parked_with_tab: true,
+  })], await persistedControl(2));
+  const plans: number[] = [];
+  h.deps.scripting.executeScript = async (injection) => {
+    if (injection.func === planExecution) plans.push(injection.target.tabId!);
+    return [];
+  };
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ adapter_control: true }));
+  await h.bridge.onPermissionsChanged([`https://${BETA_HOST}/*`]);
+  expect(plans).toEqual([]);
+  await resolveControl(h, await currentResponse(2));
+  await settle();
+  expect(plans).toEqual([42]);
+});
+
 test("a classify retry whose handoff tab closed settles instead of rejecting", async () => {
   const h = makeHarness();
   h.deps.adapterSpecs.push(PROVIDER_ADAPTER);
@@ -9641,6 +9870,7 @@ test("one blocked provider host stays a single indication across repeated update
   // Neither a grant nor a revocation requires a worker event to take effect.
   granted = true;
   await h.tabs.completeNavigation(tabID, articleURL);
+  await settle();
   expect(h.backend.store.blockedProviderHosts).toEqual([]);
   granted = false;
   await h.tabs.completeNavigation(tabID, articleURL);

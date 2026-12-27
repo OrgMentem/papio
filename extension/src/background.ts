@@ -168,7 +168,7 @@ import {
   getInPageToastEnabled,
   getSuccessAckMode,
 } from "./state";
-import { observePublisherGrants, observedPublisherHosts } from "./publisher-grants";
+import { coveringPattern, observePublisherGrants, observedPublisherHosts } from "./publisher-grants";
 import {
   DirectAcquire,
   registerAcquireMenus,
@@ -2061,6 +2061,9 @@ interface ClassifyRetry {
   attempts: number;
 }
 type ClassificationDisposition = "apply" | "evidence_only";
+/** Recheck the grant and its original browser binding after asynchronous work.
+ * Only the caller that just reserved the download may pass its own latch. */
+type ProviderReplayCheck = (claimed?: boolean) => Promise<boolean>;
 
 interface BrokerFailure {
   ok: false;
@@ -3762,6 +3765,9 @@ export class Bridge {
   private readonly resolverRouteRetryTimers = new Map<string, object>();
   /** A bounded retry budget tracks only ordinary provider render races. */
   private readonly classifyRetries = new Map<string, ClassifyRetry>();
+  // Permission callbacks, holder promotion and worker wake can describe the
+  // same grant. Only one pass may consume the persisted job marker at a time.
+  private providerResumeChain = Promise.resolve();
   /** Broker-tab ids whose auth attempt is already counted, so the SSO redirect
    * dance within one drive increments the budget only once. Worker-local. */
   private readonly authCountedTabs = new Set<number>();
@@ -4191,6 +4197,7 @@ export class Bridge {
     void this.viewerRules.syncViewerDownloadRules();
     const permits = !this.control.blocksPositiveEffects();
     if (permits) {
+      if (this.hasCurrentHello()) void this.resumeGrantedProviders();
       for (const jobID of [...this.materializationsHeldForControl]) {
         this.materializationsHeldForControl.delete(jobID);
         void this.scheduleMaterialization(jobID, true);
@@ -4874,8 +4881,9 @@ export class Bridge {
     host: string,
   ): Promise<void> {
     const job = findByJob(this.store, jobID);
-    if (!job || job.blocked_provider_host === host) return;
+    if (!job) return;
     const newHost = !this.currentBlockedProviderHosts().includes(host);
+    if (!newHost && job.blocked_provider_host === host) return;
     // Publish both markers synchronously before another tab event or grant.
     await this.update((store) => ({
       ...patchJob(store, jobID, { blocked_provider_host: host }),
@@ -4893,55 +4901,142 @@ export class Bridge {
     }
   }
 
-  private async clearBlockedProviderHost(host: string): Promise<boolean> {
-    const hasMarker = this.store.activeJobs.some(
-      (job) => job.blocked_provider_host === host,
-    );
-    if (!hasMarker && !this.currentBlockedProviderHosts().includes(host))
-      return false;
+  /** A granted site can leave the badge before a paused job can use it.
+   * Never erase another job's retry just because it shares this hostname. */
+  private async clearProviderBadge(host: string): Promise<void> {
+    if (!this.store.blockedProviderHosts?.includes(host)) return;
     await this.update((store) => ({
       ...store,
-      activeJobs: store.activeJobs.map((job) => {
-        if (job.blocked_provider_host !== host) return job;
-        const { blocked_provider_host: _blockedProviderHost, ...unblocked } =
-          job;
-        return unblocked;
-      }),
-      blockedProviderHosts: (store.blockedProviderHosts ?? []).filter(
-        (blockedHost) => blockedHost !== host,
-      ),
+      blockedProviderHosts: store.blockedProviderHosts?.filter((h) => h !== host) ?? [],
     }));
-    return true;
+    await this.syncConnectionBadge();
   }
 
-  async onPermissionsChanged(): Promise<void> {
+  async onPermissionsChanged(origins?: readonly string[], change: "added" | "removed" = "added"): Promise<void> {
     await this.ready;
-    await this.resumeGrantedProviders();
+    await this.resumeGrantedProviders(origins, change);
     await this.syncConnectionBadge();
     await this.keepaliveManager?.onPermissionsChanged();
   }
 
-  private async resumeGrantedProviders(): Promise<void> {
-    const retryJobs = new Set<string>();
-    for (const host of this.currentBlockedProviderHosts()) {
-      if ((await this.hasEffectiveProviderAccess(host)) !== true) continue;
+  private resumeGrantedProviders(origins?: readonly string[], change: "added" | "removed" = "added"): Promise<void> {
+    const generation = this.portGeneration;
+    const holder = this.lastKnownBrowserHolderGeneration;
+    const current = () => this.hasCurrentHello() && this.helloRole === "holder" &&
+      this.store.connectionStatus === "connected" && this.portGeneration === generation &&
+      this.lastKnownBrowserHolderGeneration === holder;
+    const pass = this.providerResumeChain.then(async () => {
+      await this.surfaceReady;
+      const hosts = new Set(this.store.blockedProviderHosts);
       for (const job of this.store.activeJobs) {
-        if (job.blocked_provider_host === host) retryJobs.add(job.job_id);
+        if (job.blocked_provider_host) hosts.add(job.blocked_provider_host);
       }
-      await this.clearBlockedProviderHost(host);
-    }
-    for (const jobID of retryJobs) {
-      try {
-        await this.reclassifyCurrentProviderPage(jobID, true);
-      } catch (error) {
-        // A tab can disappear between the browser permission callback and the
-        // retry. Normal tab-close recovery remains authoritative.
-        console.error(
-          "papio: provider access granted after its tab closed",
-          error,
-        );
+      for (const host of hosts) {
+        if (origins && !coveringPattern(`https://${host}/*`, origins)) continue;
+        const access = await this.hasEffectiveProviderAccess(host);
+        if (access !== true) {
+          const waiting = this.store.activeJobs.find((job) => job.blocked_provider_host === host);
+          if (access === false && waiting && current()) await this.reportBlockedProviderHost(waiting.job_id, host);
+          continue;
+        }
+        await this.clearProviderBadge(host);
+        // Removing an exact grant can leave a wider grant intact. That
+        // changes the display, but is not a request to resume the paper.
+        if (change === "removed" || !current()) continue;
+        for (const job of this.store.activeJobs) {
+          if (job.blocked_provider_host === host)
+            await this.resumeProviderJob(job, host, current);
+        }
       }
+    });
+    this.providerResumeChain = pass.catch(() => {
+      console.error("papio: could not refresh site access");
+    });
+    return this.providerResumeChain;
+  }
+
+  /** A grant restores access, not ownership, delegation or an active drive.
+   * Work only on the original live surface. Never enqueue a handoff here:
+   * that path may recreate a vanished tab or navigate a new offer URL. */
+  private async resumeProviderJob(job: ActiveJob, host: string, current: () => boolean): Promise<void> {
+    const { job_id: id, tab_id: tabID } = job;
+    const eligible = (claimed = false) => {
+      const live = findByJob(this.store, id);
+      return current() && live?.blocked_provider_host === host && live.tab_id === tabID &&
+        tabID >= 0 && findByTab(this.store, tabID) === live && live.offered_at === job.offered_at &&
+        live.generic_drive_epoch?.drive_attempt_id === job.generic_drive_epoch?.drive_attempt_id &&
+        live.expires_at > this.deps.now() && this.hasDelegatedAuthority(live) &&
+        (!!live.download_initiated === claimed) && !this.downloads.has(id) && !live.manual_delivery_required &&
+        !live.challenge_blocked && !live.handoffAckPending && !this.queuedDriveJobIDs.has(id) &&
+        !this.control.isHostDomainSuspended(host) &&
+        (live.status === "accepted" || live.status === "awaiting_download" ||
+         live.status === "auth_pending" ||
+         (live.status === "queued" && live.parked_with_tab === true &&
+          live.fresh_handoff === true && live.engagement_required === true));
+    };
+    if (!eligible()) return;
+    const pause = await this.requestSystemPause();
+    if (!pause.ok || pause.paused || !eligible()) return;
+    const surface = await this.handoffSurface();
+    const livePage = async (claimed = false): Promise<TabInfo | undefined> => {
+      if (!eligible(claimed) || await this.hasEffectiveProviderAccess(host) !== true) return;
+      if (this.deps.tabLedger) {
+        const record = (await this.surfaces.snapshotTabLedger())[String(tabID)];
+        if (!record || record.job_id !== id || record.browser_epoch !== this.surfaces.browserEpoch ||
+            surfaceIsCeded(record) || record.content === true) return;
+      }
+      const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
+      if (tab?.id !== tabID || tab.pinned || tab.pendingUrl || tab.status === "loading" ||
+          !tab.url || !URL.canParse(tab.url) || isNonLandingURL(tab.url, job.ezproxy_origin)) return;
+      // A move out of our container yields ownership even before the
+      // lifecycle sweep has had a chance to mark the birth record ceded.
+      if (surface === "work-window" && this.store.workWindowID !== undefined &&
+          tab.windowId !== this.store.workWindowID) return;
+      if (surface === "tab-group" && this.store.handoffGroupID !== undefined &&
+          tab.groupId !== this.store.handoffGroupID &&
+          (tab.windowId === undefined || tab.groupId === undefined ||
+           this.handoffGroupIDsByWindow.get(tab.windowId) !== tab.groupId)) return;
+      const url = new URL(tab.url);
+      if (eligible(claimed) && url.protocol === "https:" && url.origin === `https://${host}` &&
+          !url.username && !url.password) return tab;
+    };
+    const tab = await livePage();
+    if (!tab?.url) return;
+    let interrupted = false;
+    if (isProxyLogin(job, tab.url)) {
+      await this.onTabUpdated(tabID, { status: "complete" }, tab);
+    } else {
+      if (job.status === "auth_pending") return;
+      if (!this.handoffDrives.has(id)) {
+        if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT) return;
+        this.registerHandoffDrive(id, tabID);
+      }
+      // Older workers spent the drive by queuing a fresh-link job but kept
+      // its live tab. Restore only that specific permission park.
+      if (job.status === "queued") {
+        await this.update((s) => patchJob(s, id, { status: "accepted", engagement_required: false }));
+      }
+      if (!eligible()) return;
+      await this.maybeClassify(id, host, "apply", async (claimed) => {
+        // A browser permission check or the planner may yield across a
+        // navigation, cancellation, demotion or site access withdrawal.
+        if ((await livePage(claimed))?.url !== tab.url) interrupted = true;
+        return !interrupted;
+      });
     }
+    const after = findByJob(this.store, id);
+    if (!current() || after?.blocked_provider_host !== host || after.tab_id !== tabID) return;
+    const access = await this.hasEffectiveProviderAccess(host);
+    if (access === false) await this.reportBlockedProviderHost(id, host);
+    if (access !== true || interrupted || !current()) return;
+    await this.update((s) => ({
+      ...s,
+      activeJobs: s.activeJobs.map((entry) => {
+        if (entry !== after) return entry;
+        const { blocked_provider_host: _host, ...unblocked } = entry;
+        return unblocked;
+      }),
+    }));
   }
 
   /** Resolve where handoffs open. `tab-group` degrades to `work-window` when
@@ -6934,6 +7029,12 @@ export class Bridge {
         // (measured 2026-08-23 and 2026-09-23: open-access and IP-denied
         // pages reported auth_pending from requires_auth alone and held the
         // library's one sign-in slot while papers queued behind it).
+        // A missing site grant is not a spent article attempt. Release the
+        // slot without closing the only page a later grant can resume.
+        if (current.blocked_provider_host && !current.download_initiated) {
+          await this.parkHandoffForManual(jobID);
+          return;
+        }
         if (await this.liveViewerChild(jobID)) {
           // Not a sign-in surface, and the operator is still working the
           // paper in an armed viewer child. Release the spent drive slot;
@@ -14969,6 +15070,7 @@ export class Bridge {
       .filter(
         (job) =>
           job.download_initiated !== true &&
+          job.blocked_provider_host === undefined &&
           job.challenge_blocked !== true &&
           job.tab_id >= 0 &&
           (job.landing_recheck_count ?? 0) <
@@ -15085,6 +15187,8 @@ export class Bridge {
     void this.reconcileOwnedTabsIfDue().catch((e: unknown) => {
       console.error("papio: owned-tab reconcile failed", e);
     });
+    // Retry an access grant deferred by pause, capacity or an asleep worker.
+    void this.resumeGrantedProviders();
     // A landing whose twenty-second classify net expired has no other trigger
     // left; see recheckUnclassifiedLandings. Same wake, same not-awaited
     // reason as the two passes above.
@@ -15326,7 +15430,7 @@ export class Bridge {
    * cleared by a full browser restart, but an in-progress Chrome download can
    * resume. Its job-scoped filename must block a second fetch before the local
    * CAS runs. */
-  private async claimDownloadInitiated(jobID: string): Promise<boolean> {
+  private async claimDownloadInitiated(jobID: string, permitted?: ProviderReplayCheck): Promise<boolean> {
     let browserItems: DownloadItemLike[];
     try {
       browserItems = await this.findJobDownloads(jobID);
@@ -15336,15 +15440,25 @@ export class Bridge {
     }
     if (browserItems.some((item) => item.state === "in_progress"))
       return false;
+    if (permitted && !await permitted()) return false;
     let claimed = false;
+    let reserved: ActiveJob | undefined;
     await this.update((store) => {
       const current = findByJob(store, jobID);
       if (!this.hasDelegatedAuthority(current) || this.downloads.has(jobID))
         return store;
       const result = claimJobDownloadInitiated(store, jobID);
       claimed = result.claimed;
+      if (claimed && permitted) reserved = findByJob(result.store, jobID);
       return result.store;
     });
+    if (claimed && permitted) {
+      if (!await permitted(true)) {
+        if (reserved && findByJob(this.store, jobID) === reserved)
+          await this.update((s) => patchJob(s, jobID, { download_initiated: false }));
+        return false;
+      }
+    }
     return claimed;
   }
   /** Check the durable and worker-local authority needed by one generic
@@ -18467,13 +18581,7 @@ export class Bridge {
         this.settleHelloWaiters(true);
         // A grant while disconnected can leave a saved blocker with no
         // subsequent navigation. Only the current holder may replay the page.
-        const generation = this.portGeneration;
-        void this.ready.then(async () => {
-          if (generation !== this.helloAckGeneration || this.helloRole !== "holder" ||
-              !this.store.blockedProviderHosts?.length) return;
-          await this.resumeGrantedProviders();
-          await this.syncConnectionBadge();
-        }).catch(() => console.error("papio: could not refresh site access"));
+        if (this.helloRole === "holder") void this.resumeGrantedProviders();
         // Resume only after this serialized handler yields; a correlated
         // result must be able to traverse the inbound FIFO.
         this.deps.setTimeout(() => {
@@ -21264,9 +21372,16 @@ export class Bridge {
     jobID: string,
     host: string,
     disposition: ClassificationDisposition = "apply",
+    permitted?: ProviderReplayCheck,
   ): Promise<PageVerdict | undefined> {
     const job = findByJob(this.store, jobID);
     if (!job) return undefined;
+    if (disposition === "apply" && !permitted && job.blocked_provider_host === host) {
+      // A tab event can race onAdded. Do not bypass the holder/pause checks
+      // or wait on a correlated daemon reply in the inbound frame chain.
+      void this.resumeGrantedProviders([`https://${host}/*`]);
+      return undefined;
+    }
     // Signed adapter control (control.ts), fail closed: while control cannot
     // be confirmed the job is left exactly as it is, parked for the human.
     // Checked before the adapter lookup so the generic and agent paths are
@@ -21353,8 +21468,8 @@ export class Bridge {
         if (access === false) await this.reportBlockedProviderHost(jobID, host);
         return;
       }
-      if (await this.clearBlockedProviderHost(host))
-        await this.syncConnectionBadge();
+      if (permitted && !await permitted()) return;
+      await this.clearProviderBadge(host);
       const now = this.deps.now();
       const firstUnknownAt = job.last_unknown_ms;
       if (firstUnknownAt === undefined || now - firstUnknownAt < 5000) {
@@ -21441,12 +21556,8 @@ export class Bridge {
       }
       return undefined;
     }
-    if (
-      disposition === "apply" &&
-      (await this.clearBlockedProviderHost(host))
-    ) {
-      await this.syncConnectionBadge();
-    }
+    if (permitted && !await permitted()) return;
+    if (disposition === "apply") await this.clearProviderBadge(host);
     const currentJob = findByJob(this.store, jobID);
     if (
       !currentJob ||
@@ -21535,6 +21646,7 @@ export class Bridge {
       console.error("papio: adapter planning failed; staying assisted", e);
       return;
     }
+    if (permitted && !await permitted()) return;
     if (refused !== undefined) {
       if (disposition === "evidence_only") return refused.verdict;
       // A classified article is not an executable plan. Keep the planner's
@@ -21636,6 +21748,7 @@ export class Bridge {
       host,
       providerKey,
       providerLeaseOwner,
+      permitted,
     );
   }
 
@@ -21646,10 +21759,11 @@ export class Bridge {
     host: string,
     providerKey: string,
     providerLeaseOwner: string | undefined,
+    permitted?: ProviderReplayCheck,
   ): Promise<void> {
     let releasedProviderLease = false;
     try {
-      await this.applyVerdict(jobID, spec, plan, host);
+      await this.applyVerdict(jobID, spec, plan, host, permitted);
     } finally {
       if (providerLeaseOwner !== undefined) {
         await this.releaseProviderDrainLease(providerKey, providerLeaseOwner);
@@ -24815,6 +24929,7 @@ export class Bridge {
     spec: AdapterSpec,
     plan: Plan,
     host: string,
+    permitted?: ProviderReplayCheck,
   ): Promise<void> {
     const job = findByJob(this.store, jobID);
     if (!job) return;
@@ -25001,6 +25116,7 @@ export class Bridge {
             effectFailed("revalidated plan lost its target");
             return;
           }
+          if (permitted && !await permitted()) return;
           const currentAuthority = findByJob(this.store, jobID);
           if (!this.hasDelegatedAuthority(currentAuthority)) {
             declineDownload("job stopped being delegated during revalidation");
@@ -25027,9 +25143,9 @@ export class Bridge {
           let claimedDownload = false;
           try {
             if (dl.method === "click") {
-              claimedDownload = await this.claimDownloadInitiated(jobID);
+              claimedDownload = await this.claimDownloadInitiated(jobID, permitted);
               if (!claimedDownload) {
-                declineDownload("another path already claimed the download");
+                declineDownload("could not reserve the download with current access");
                 return;
               }
             }
@@ -25102,9 +25218,9 @@ export class Bridge {
               );
               return;
             }
-            claimedDownload = await this.claimDownloadInitiated(jobID);
+            claimedDownload = await this.claimDownloadInitiated(jobID, permitted);
             if (!claimedDownload) {
-              declineDownload("the download latch was taken concurrently");
+              declineDownload("could not reserve the download with current access");
               return;
             }
             this.pendingDownloadURLs.set(url, jobID);
@@ -28748,12 +28864,12 @@ if (typeof chrome !== "undefined" && chrome.runtime?.id) {
   });
   // A grant/revoke changes both resolver setup and whether a recorded provider
   // blocker remains effective. History never authorizes a page read.
-  chrome.permissions?.onAdded?.addListener(() => {
+  chrome.permissions?.onAdded?.addListener(({ origins }) => {
     void observePublisherGrants();
-    void bridge.onPermissionsChanged();
+    void bridge.onPermissionsChanged(origins ?? []);
   });
-  chrome.permissions?.onRemoved?.addListener(() => {
-    void bridge.onPermissionsChanged();
+  chrome.permissions?.onRemoved?.addListener(({ origins }) => {
+    void bridge.onPermissionsChanged(origins ?? [], "removed");
   });
   // KEEPALIVE INTEGRATION
   // Constructed and attached synchronously, before bridge.start() runs (and

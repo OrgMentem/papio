@@ -17,7 +17,7 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
-- **Restore site access from the popup.** *papio* checks access with the browser and remembers which sites had access before. You can allow just the site a paper needs. The extension retries the open page after the grant.
+- **Restore site access from the popup.** *papio* checks access with the browser and remembers which sites had access before. You can allow just the site a paper needs. The extension keeps the paper open while it waits. After you allow access, it resumes in the same tab, even if the extension worker went to sleep.
 - **Delayed library redirects no longer need another page load.** If the tab already shows the destination, *papio* checks that page for the paper.
 - **Open papers through your library’s EZproxy.** *papio* waits when the
   proxy asks you to sign in. It tries the next route if the proxy refuses
