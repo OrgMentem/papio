@@ -10,6 +10,10 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Check unattended library access.** `papio doctor --unattended` checks the drive, the browser and recent sign-in evidence for each library. It also reports site permission errors and checks automatic Zotero delivery when you use it.
+- **Let *papio* choose a library.** Delegated requests can use a matching browser and recent successful downloads. After a refusal, *papio* can try another library. Use `--resolver` to keep a request with one library.
+- **Recover interrupted Zotero imports.** With a compatible zotio, *papio* can confirm a stored PDF and its parent without another upload. If the evidence is incomplete, it keeps the import for review.
+
 - **Check the PDF route before importing.** `papio zotio preflight --delivery` checks whether Zotero desktop answers when you use stored files. It writes nothing to your library.
 
 - **The activity feed explains when a paper needs site access.** Open the *papio* extension to allow the site or restore access. The job history records the reason without the site address.

@@ -248,7 +248,7 @@ var commandClassification = map[string]commandClass{
 	"papio snapshot create":            {kind: kindStructured, args: []string{"/tmp/papio-conformance.papio-snapshot"}, rpcMethods: []string{"profile.snapshot_v1"}},
 	"papio snapshot verify":            {kind: kindStructured},
 	"papio snapshot restore":           {kind: kindStructured},
-	"papio doctor":                     {kind: kindStructured, rpcMethods: []string{"ping", "doctor.run"}},
+	"papio doctor":                     {kind: kindStructured, rpcMethods: []string{"ping", "doctor.run", "doctor.unattended_v1"}},
 	"papio zotio":                      {kind: kindNone},
 	"papio zotio preflight":            {kind: kindStructured, rpcMethods: []string{"zotio.preflight", "zotio.preflight_delivery_v1"}},
 	"papio zotio plan":                 {kind: kindStructured, rpcMethods: []string{"zotio.plan"}},

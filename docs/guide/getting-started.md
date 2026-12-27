@@ -264,6 +264,23 @@ papio doctor
 It checks *papio* itself plus the pieces it depends on: your configuration, the
 background service and browser extension, the connector, and zotio.
 
+For unattended library access, run `papio doctor --unattended`. This extra check
+does not change settings, open tabs, grant site access or import a paper.
+
+1. Review the access mode and the drive. Choose delegated access only if you
+   want *papio* to act on your behalf. Leave the drive off for manual opens.
+2. Open the browser for your library. Run `papio browser sessions` to see
+   which browser handles papers. A connected browser does not prove a sign-in.
+3. Sign in through your library. Try one paper that your library provides.
+   In the extension, allow only the sites that you need.
+4. If you use automatic Zotero import, run `papio zotio preflight --delivery`
+   to check the route. For stored files, open Zotero desktop first.
+
+The extra check fails without recent sign-in evidence for at least one active
+route. Other libraries can still show warnings. A signed-in library page does
+not guarantee access to every paper. A site warning counts waiting papers
+with a recent permission error. Only the browser knows the current permissions.
+
 ## 4. Acquire a first paper
 
 Queue one DOI and wait for its job to settle:

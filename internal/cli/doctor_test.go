@@ -222,6 +222,47 @@ func TestDoctorRecoversAfterTransientReadinessFailure(t *testing.T) {
 	}
 }
 
+func TestDoctorUnattendedCannotPassAgainstAnOlderDaemon(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.Zotio.Executable = ""
+	cfg.Updates.Check = false
+	var out bytes.Buffer
+	opt := &options{
+		out:          &out,
+		jsonOutput:   true,
+		configLoader: func(string) (config.Config, error) { return cfg, nil },
+		rpcCall: func(_ context.Context, _ string, method string, _ any, result any) error {
+			switch method {
+			case "ping":
+				switch r := result.(type) {
+				case *daemonPingResult:
+					r.Status, r.Version = "ok", api.Version
+				case *doctor.DaemonStatus:
+					r.Status, r.Version = "ok", api.Version
+				}
+			case "doctor.run":
+				*result.(*doctor.Report) = doctor.Report{OK: true}
+			case "doctor.unattended_v1":
+				return &ipc.RemoteError{Code: "unknown_method"}
+			default:
+				t.Fatalf("unexpected method %q", method)
+			}
+			return nil
+		},
+	}
+	cmd := newDoctorCommand(opt)
+	cmd.SilenceUsage, cmd.SilenceErrors = true, true
+	cmd.SetArgs([]string{"--unattended"})
+	if err := cmd.ExecuteContext(context.Background()); !errors.Is(err, errDoctorFailed) {
+		t.Fatalf("doctor error: %v", err)
+	}
+	var report doctor.Report
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.OK || !strings.Contains(out.String(), "upgrade or restart") {
+		t.Fatalf("missing structured upgrade guidance: %s (%v)", out.String(), err)
+	}
+}
+
 func TestDoctorConfigFailureSkipsDaemon(t *testing.T) {
 	daemonCalled := false
 	deps := testDoctorDependencies(t, config.Config{}, doctor.DaemonStatus{})

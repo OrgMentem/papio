@@ -320,6 +320,9 @@ func runInit(cmd *cobra.Command, opt *options, deps initDependencies, input init
 	// is noise here. Summarize, show only what needs attention, and point at
 	// `papio doctor` for the rest.
 	writeInitDoctorSummary(opt.out, report)
+	if report.OK && !input.skipBrowser && len(cfg.ResolverNames()) > 0 {
+		fmt.Fprintln(opt.out, "For unattended library access, run: papio doctor --unattended")
+	}
 	fmt.Fprintln(opt.out, "\nNext: "+initNextAction(input, report))
 	if !report.OK {
 		return fmt.Errorf("init: %w", errDoctorFailed)

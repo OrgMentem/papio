@@ -1,11 +1,21 @@
 # ADR-0022: Institutional processing authority and staged enablement
 
 Status: **Accepted** (2026-08-11). Phases 0 through 3 are complete; Phase 4 is
-current. Automatic first-route, source-gate bypass, and effect concurrency
+current. Automatic first-route execution, source-gate bypass, and effect concurrency
 greater than one remain disabled. This ADR ratifies the authority, identity, fencing,
 cutover, and enablement rules for institutional processing. It supersedes the
 conflicting execution clauses in older active plans while retaining the
 browser-safety invariants in ADR-0003, ADR-0013, ADR-0018, and ADR-0021.
+
+## Amendment 2026-12-28: selecting a library is not permission to open it
+
+A delegated request without an explicit resolver may choose a configured
+library from current browser affinity, sign-in observations and recent
+validated institutional downloads. It may try another eligible library after
+a definite refusal and exhaustion of local alternatives. An explicit resolver
+pins the request. Neither selection nor fallback grants authority to issue a
+route. Each attempt still needs its own source, profile, human and effect
+checks. This does not enable the Phase 5 automatic first-route canary.
 
 ## Context
 

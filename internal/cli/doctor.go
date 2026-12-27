@@ -140,13 +140,17 @@ func newDoctorCommand(opt *options) *cobra.Command {
 }
 
 func newDoctorCommandWithDependencies(opt *options, deps doctor.IntegrationDependencies, readiness doctorReadinessRunner) *cobra.Command {
-	return &cobra.Command{
+	var unattended bool
+	command := &cobra.Command{
 		Use:         "doctor",
 		Short:       "Check acquisition readiness and local integrations",
 		Annotations: map[string]string{"mcp:read-only": "true"},
 		Args:        cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			report := runDoctor(cmd.Context(), deps, readiness)
+			if unattended {
+				checkUnattended(cmd.Context(), opt, &report)
+			}
 			if opt.jsonOutput {
 				if err := opt.printJSON(report); err != nil {
 					return err
@@ -160,6 +164,29 @@ func newDoctorCommandWithDependencies(opt *options, deps doctor.IntegrationDepen
 			return nil
 		},
 	}
+	command.Flags().BoolVar(&unattended, "unattended", false, "also check the drive, library sign-in, site access and automatic Zotero delivery")
+	return command
+}
+
+func checkUnattended(ctx context.Context, opt *options, report *doctor.Report) {
+	for _, check := range report.Checks {
+		if (check.Name == "daemon" || check.Name == "config") && check.Status == doctor.Fail {
+			return // The integration report already explains why the daemon is unavailable.
+		}
+	}
+	const method = "doctor.unattended_v1"
+	var extra doctor.Report
+	if err := opt.callExisting(ctx, method, struct{}{}, &extra); err != nil {
+		fix := "check the daemon log and retry 'papio doctor --unattended'"
+		if isUnknownMethod(err) {
+			fix = daemonUpgradeRequired(method).Error()
+		}
+		extra = doctor.Report{Checks: []doctor.Check{{
+			Name: "unattended", Status: doctor.Fail, Detail: "cannot check unattended acquisition", Remediation: fix,
+		}}}
+	}
+	report.OK = report.OK && extra.OK
+	report.Checks = append(report.Checks, extra.Checks...)
 }
 
 func runDoctor(ctx context.Context, deps doctor.IntegrationDependencies, readiness doctorReadinessRunner) doctor.Report {

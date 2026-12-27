@@ -375,7 +375,7 @@ the configuration change.
 | `libkey_library_id` | integer | `0` | The number in your BrowZine or LibKey.io URL (`…/libraries/<id>/…`). Remove the ID and profile credentials when you turn LibKey off. |
 | `libkey_api_key` | string | empty | A literal key for this institution. Prefer `papio config credentials set browser.libkey` to store the key outside the file. |
 | `libkey_credential_ref` | string | empty | A credential store or `env:` reference instead of `libkey_api_key`. If the reference fails, *papio* skips the lookup rather than using a different key. |
-| `default_resolver` | string | empty | Named `[browser.resolvers.<name>]` profile used when a request omits `resolver` (e.g. `papio acquire` without `--resolver`). Empty preserves the historical default institution. Must name a configured profile — the implicit `default` profile (when `openurl_base_url` is set) or a `[browser.resolvers.<name>]` key; an unconfigured name is rejected at load. |
+| `default_resolver` | string | empty | Preferred library when a request omits `resolver`. Delegated requests can prefer a browser connection or a previous successful route. Use `--resolver` to insist on one library. Set this field to a configured name or `default` for the top-level OpenURL base. |
 | `download_adoption_root` | path string | empty | Root for browser-download adoption; adoption is confined to a job subdirectory beneath it. When empty the effective value is `<your download folder>/papio` — on macOS `~/Downloads/papio`, on Linux/BSD the XDG `XDG_DOWNLOAD_DIR` folder (falling back to `~/Downloads`), on Windows the `Downloads` known folder. It must be a `papio` directory inside the folder your browser downloads into: Chrome can only steer a download to a path relative to its own download directory, so any other root adopts nothing at all, silently. `papio init` creates the effective root, and `papio doctor`'s `adoption_root` check fails and names the resolved path when it is unreachable. The root must be on a filesystem that can publish a file without replacing an existing one (a hard link or an exclusive rename). An exFAT volume on macOS supports neither, so a **Send PDF to papio** capture is never copied into a job folder there: *papio* keeps the capture in its own storage and retries, and never writes a partial file in place. On macOS, keep the root on an APFS volume. |
 | `action_expiry_seconds` | integer seconds | `1800` | Browser-handoff expiry and the initial age before an open human action is reminded. Later reminders double their per-action interval through 24 hours. It must be in 0..2592000 seconds (30 days). |
 | `native_viewer_helper` | removed | — | Removed. It named the macOS helper program that saved a PDF from Firefox's viewer; the extension now saves that PDF itself. A config that still sets it loads, the value is ignored, and `papio doctor` warns with `config_ignored_settings`. Delete the line. |
@@ -486,10 +486,17 @@ works.json --resolver campus`, or the corresponding MCP field. The selected
 name is snapshotted in the job policy, so re-opened actions cannot silently
 fall back to another institution.
 
-Set `browser.default_resolver` to one of these names (or leave it empty) to
-choose which profile an omitted `resolver` uses; an explicit
-`--resolver`/MCP `resolver` value always takes precedence, and an
-unconfigured `default_resolver` value is rejected at load.
+An explicit `--resolver` or MCP `resolver` pins the request to one library.
+Otherwise, delegated requests prefer a matching browser and recent sign-in
+evidence. They also use successful institutional downloads from the last
+30 days, first for the same paper and then for its DOI prefix. Set
+`browser.default_resolver` to choose the preferred library when that evidence
+does not decide. The configuration must name an existing library.
+
+After a definite refusal, *papio* tries the remaining eligible routes for that
+library before trying another library. It does not rotate an explicit selection
+or treat a sign-in prompt as a refusal. Use `papio doctor --unattended` to
+check the browser and sign-in evidence for each library.
 
 On a tracked Alma/Primo resolver page, the extension may follow the first
 same-origin `resolveService` link selected by the institution's Online Services

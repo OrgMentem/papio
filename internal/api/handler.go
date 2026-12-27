@@ -653,6 +653,13 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 		"doctor.run": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return runDoctor(ctx, raw, system)
 		},
+		"doctor.unattended_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			var params struct{}
+			if err := ipc.DecodeParams(raw, &params); err != nil {
+				return badParams(err)
+			}
+			return marshal(unattendedReport(ctx, system))
+		},
 		"zotio.preflight": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return zotioPreflight(ctx, raw, system, false)
 		},

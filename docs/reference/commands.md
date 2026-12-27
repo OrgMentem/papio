@@ -989,8 +989,12 @@ papio delivery submit <job-id> [flags]
 Check acquisition readiness and local integrations
 
 ```
-papio doctor
+papio doctor [flags]
 ```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--unattended` | `bool` | `false` | also check the drive, library sign-in, site access and automatic Zotero delivery |
 
 ## `papio drive`
 

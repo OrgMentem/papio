@@ -38,6 +38,9 @@ command from this skill.** If it is missing, install it first:
    connector, then runs `doctor`). It is interactive; for an unattended profile use
    `papio init --non-interactive --email you@example.org --skip-browser`.
 4. Confirm readiness: `papio doctor --json`
+   For unattended library work, also run `papio doctor --unattended --json`.
+   Report sign-in, site access and pause checks to the user. Do not change
+   permissions or resume a paused drive to clear a check.
 
 If `papio version` reports "command not found" after install, the install step did not
 put the binary on `$PATH`. Do not proceed with skill commands until verification succeeds.
