@@ -128,7 +128,8 @@ type ResolverEntry struct {
 
 // Service is the command-independent acquisition service.
 type Service struct {
-	Config config.Config
+	Config               config.Config
+	ResolverAvailability func(context.Context, []string) map[string]int
 	// Live, when set, carries the settings a running daemon can adopt without
 	// a restart. Config keeps the values the process started with.
 	Live *config.Live
@@ -420,6 +421,7 @@ func (s *Service) SubmitWithOptionsAs(ctx context.Context, principal job.Princip
 		return SubmitResult{}, &InvalidRequestError{Err: err}
 	}
 	resolverName := strings.TrimSpace(wr.Resolver)
+	automatic := resolverName == "" && mode == config.ModeDelegated
 	if resolverName == "" {
 		resolverName = strings.TrimSpace(s.Config.Browser.DefaultResolver)
 	}
@@ -430,6 +432,14 @@ func (s *Service) SubmitWithOptionsAs(ctx context.Context, principal job.Princip
 				return SubmitResult{}, &InvalidRequestError{Err: fmt.Errorf("unknown resolver %q (configured profiles: none)", resolverName)}
 			}
 			return SubmitResult{}, &InvalidRequestError{Err: fmt.Errorf("unknown resolver %q (configured profiles: %s)", resolverName, strings.Join(names, ", "))}
+		}
+	}
+	var choices []string
+	if automatic {
+		names := s.Config.ResolverNames()
+		if len(names) > 1 || len(names) == 1 && names[0] != "default" {
+			choices = names
+			resolverName = s.PreferredResolver(ctx, w, names)
 		}
 	}
 	desired := wr.DesiredVersion
@@ -447,12 +457,13 @@ func (s *Service) SubmitWithOptionsAs(ctx context.Context, principal job.Princip
 	}
 	pol := job.Policy{
 		AccessMode: mode, DesiredVersion: desired, Resolver: resolverName, MaxCostUSD: wr.MaxCostUSD,
-		SourcesAllow:  append([]string(nil), wr.SourcesAllow...),
-		SourcesDeny:   append([]string(nil), wr.SourcesDeny...),
-		FetchMaxBytes: s.Config.Fetch.MaxBytes,
-		AutoImport:    auto,
-		Collection:    strings.TrimSpace(wr.Collection),
-		ImportTags:    tags,
+		ResolverChoices: choices,
+		SourcesAllow:    append([]string(nil), wr.SourcesAllow...),
+		SourcesDeny:     append([]string(nil), wr.SourcesDeny...),
+		FetchMaxBytes:   s.Config.Fetch.MaxBytes,
+		AutoImport:      auto,
+		Collection:      strings.TrimSpace(wr.Collection),
+		ImportTags:      tags,
 	}
 	consumer, err := validConsumer(options.Consumer)
 	if err != nil {

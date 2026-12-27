@@ -140,13 +140,13 @@ func (js *Store) RouteFallbackAwaitingBrowser(ctx context.Context, jobID string)
 	err := js.S.DB().QueryRowContext(ctx, `WITH f AS (
 			SELECT seq, json_extract(detail_json, '$.reason') AS reason FROM events
 			WHERE job_id = ? AND kind = 'job.retry_requested' ORDER BY seq DESC LIMIT 1)
-		SELECT EXISTS (SELECT 1 FROM f WHERE reason IN (?, ?, ?))
+		SELECT EXISTS (SELECT 1 FROM f WHERE reason IN (?, ?, ?, ?))
 		AND NOT EXISTS (SELECT 1 FROM events e, f WHERE e.job_id = ? AND e.seq > f.seq
 			AND e.kind IN ('browser.job_accept', 'browser.provider_drive_epoch_started'))
 		AND NOT EXISTS (SELECT 1 FROM materialization_claims m JOIN browser_candidates c ON c.id = m.candidate_id
 			WHERE c.job_id = ? AND c.job_attempt_revision =
 				(SELECT COUNT(*) + 1 FROM events WHERE job_id = ? AND kind = 'job.retry_requested'))`,
-		jobID, PublisherFirstFallbackReason, LibraryFirstFallbackReason, LibKeyFallbackReason, jobID, jobID, jobID).Scan(&waiting)
+		jobID, PublisherFirstFallbackReason, LibraryFirstFallbackReason, LibKeyFallbackReason, resolverFallbackReason, jobID, jobID, jobID).Scan(&waiting)
 	return waiting, err
 }
 
@@ -161,7 +161,7 @@ func (js *Store) CurrentAttemptIsLibraryFallback(ctx context.Context, jobID stri
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
-	return reason.String == PublisherFirstFallbackReason || reason.String == LibKeyFallbackReason, err
+	return reason.String == PublisherFirstFallbackReason || reason.String == LibKeyFallbackReason || reason.String == resolverFallbackReason, err
 }
 
 // RecordPublisherFirstOffer records the job's one publisher-first offer and,

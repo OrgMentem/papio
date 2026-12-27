@@ -263,7 +263,7 @@ func unavailableWorkRequest(row *job.Row) protocol.WorkRequest {
 		Collection:         row.Policy.Collection,
 		DesiredVersion:     row.Policy.DesiredVersion,
 		AccessModeOverride: row.Policy.AccessMode,
-		Resolver:           row.Policy.Resolver,
+		Resolver:           row.Policy.RequestedResolver(),
 		MaxCostUSD:         row.Policy.MaxCostUSD,
 		SourcesAllow:       append([]string(nil), row.Policy.SourcesAllow...),
 		SourcesDeny:        append([]string(nil), row.Policy.SourcesDeny...),

@@ -164,7 +164,7 @@ func (b *Bridge) submitBrowserWork(ctx context.Context, request protocol.WorkReq
 	// non-secret multi-user identity is available at this boundary.
 	// One paper a person asked for now; joining a live job raises its class.
 	options.QueueClass = job.QueueInteractive
-	result, err := b.svc.SubmitWithOptionsAs(ctx, job.PrincipalUnknown, request, options)
+	result, err := b.svc.SubmitWithOptionsAs(b.routingContext(ctx), job.PrincipalUnknown, request, options)
 	if err != nil {
 		return "", "", err
 	}

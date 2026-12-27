@@ -37,6 +37,14 @@ func (js *Store) CreateOnceRequestForWork(ctx context.Context, requestID string,
 	return js.createRequest(ctx, requestID, w, zotioKey, collection, pol, rawIDs, who, false, true, "", 0, true)
 }
 
+// RequestedResolver identifies submission intent, not the current attempt.
+func (p Policy) RequestedResolver() string {
+	if len(p.ResolverChoices) != 0 {
+		return ""
+	}
+	return p.Resolver
+}
+
 // onceFingerprint identifies a once-only submission. Import tags are left out
 // here and in the live-job checks below: they decide nothing about the
 // acquisition, and zotio.import_tags can change between two deliveries of one
@@ -47,7 +55,7 @@ func onceFingerprint(w work.Work, pol Policy, zotioKey, collection string) strin
 		Work                                work.Work
 		Version, Resolver, Item, Collection string
 		AutoImport                          bool
-	}{w, pol.DesiredVersion, pol.Resolver, zotioKey, collection, pol.AutoImport})
+	}{w, pol.DesiredVersion, pol.RequestedResolver(), zotioKey, collection, pol.AutoImport})
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
@@ -58,10 +66,10 @@ func compatibleOncePolicy(ctx context.Context, tx *sql.Tx, id string, pol Policy
 		return false, err
 	}
 	var existing Policy
-	if err := json.Unmarshal([]byte(raw), &existing); err != nil {
+	if err := decodePolicy(raw, &existing); err != nil {
 		return false, err
 	}
-	return existing.DesiredVersion == pol.DesiredVersion && existing.AutoImport == pol.AutoImport && existing.Resolver == pol.Resolver && key.String == zotioKey && coll.String == collection, nil
+	return existing.DesiredVersion == pol.DesiredVersion && existing.AutoImport == pol.AutoImport && existing.RequestedResolver() == pol.RequestedResolver() && key.String == zotioKey && coll.String == collection, nil
 }
 
 // onceFilingIntentMismatch reports how the once-only request's filing intent
@@ -95,10 +103,10 @@ func checkOnceCanonicalWork(ctx context.Context, tx *sql.Tx, id string, pol Poli
 		return err
 	}
 	var existing Policy
-	if err := json.Unmarshal([]byte(raw), &existing); err != nil {
+	if err := decodePolicy(raw, &existing); err != nil {
 		return err
 	}
-	if existing.DesiredVersion != pol.DesiredVersion || existing.Resolver != pol.Resolver {
+	if existing.DesiredVersion != pol.DesiredVersion || existing.RequestedResolver() != pol.RequestedResolver() {
 		return nil
 	}
 	if mismatch := onceFilingIntentMismatch(existing, key.String, coll.String, pol, zotioKey, collection); mismatch != "" {

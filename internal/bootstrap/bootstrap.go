@@ -698,6 +698,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 
 	previewServer := preview.New(jobs)
 	bridge := browser.NewBridge(jobs, service, triageService, watchRunner, previewServer, captureStore, holdings, browserZotio, cfg, version)
+	service.ResolverAvailability = bridge.ResolverAvailability
 	// Only a resolved, explicitly configured backend reaches the browser.
 	// Credential values remain in the daemon; they never enter browser IPC.
 	installAcquisitionAgent(bridge, cfg, credentials.AgentKey(), os.Stderr)

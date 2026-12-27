@@ -6819,6 +6819,7 @@ func (b *Bridge) canonicalJobProbe(ctx context.Context, kind, value, stateClause
 // fold the failure into invalid with a log line; only the V2 cohort path
 // propagates the error.
 func (b *Bridge) submitPageBulkMembers(ctx context.Context, keys []string) ([]batch.MemberOutcome, error) {
+	ctx = b.routingContext(ctx)
 	outcomes := make([]batch.MemberOutcome, 0, len(keys))
 	for _, key := range keys {
 		outcome := batch.MemberOutcome{CanonicalKey: key}
@@ -6924,7 +6925,7 @@ func (b *Bridge) pageBulkSubmitV2(ctx context.Context, request *protocol.PageBul
 	if b.cohorts == nil {
 		return b.unavailable(request.RequestID, "page_bulk_cohort_unavailable", "page-bulk cohorts are temporarily unavailable", "page bulk cohort", nil)
 	}
-	result, err := b.cohorts.SubmitChunk(ctx, batch.ChunkRequest{
+	result, err := b.cohorts.SubmitChunk(b.routingContext(ctx), batch.ChunkRequest{
 		RequestID: request.RequestID, CohortID: request.CohortID,
 		Source:      batch.Source{Kind: request.Source.Kind, Label: request.Source.Origin, Detector: request.Source.Detector, ScanID: request.ScanID},
 		CohortTotal: int(request.CohortTotal), ChunkIndex: int(request.ChunkIndex),
@@ -9209,6 +9210,9 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 				return err
 			} else if fellBack {
 				return nil
+			}
+			if handled, err := b.fallbackResolver(ctx, *rowForEvidence, p.Outcome); err != nil || handled {
+				return err
 			}
 			if err := b.jobs.RecordNoEntitlementRequeue(ctx, jobID, p.Outcome); err != nil {
 				return err
@@ -12274,6 +12278,9 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 	// for it: a slot, its institution's sign-in, or the reoffer hold.
 	withheld := map[string]bool{}
 	for _, id := range candidateIDs {
+		if err := b.routeDisconnectedResolver(ctx, rows[id], handoff[id]); err != nil {
+			return nil, err
+		}
 		if !b.holderRoutes(rows[id], b.focusPending[id]) || b.withholdUnframeableOffer(ctx, rows[id], handoff[id]) {
 			withheld[id] = true
 			delete(handoff, id)

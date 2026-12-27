@@ -106,6 +106,38 @@ func (b *Bridge) resolverSession(resolver string, focus bool, now time.Time) *br
 	return shared
 }
 
+// ResolverConnections ranks the browser routes available at submission.
+// A connection says nothing about sign-in or entitlement.
+func (b *Bridge) ResolverConnections(names []string) map[string]int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.resolverConnectionsLocked(names)
+}
+
+// Use the same selection as an offer, without claiming or promoting a session.
+func (b *Bridge) resolverConnectionsLocked(names []string) map[string]int {
+	now := b.now()
+	var ranks map[string]int
+	for _, name := range names {
+		s := b.resolverSession(name, false, now)
+		if s == nil {
+			continue
+		}
+		if ranks == nil {
+			ranks = make(map[string]int, len(names))
+		}
+		switch {
+		case s.affinity.resolver != resolverProfileKey(name):
+			ranks[name] = 1
+		case s.manual:
+			ranks[name] = 3
+		default:
+			ranks[name] = 2
+		}
+	}
+	return ranks
+}
+
 func (b *Bridge) holderRoutes(row job.Row, focus bool) bool {
 	if !b.hasResolverAffinity() {
 		return true

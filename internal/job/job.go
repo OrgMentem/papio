@@ -351,15 +351,18 @@ func (e *ErrCostExceeded) Error() string {
 
 // Policy is the per-job policy snapshot stored in jobs.policy_json.
 type Policy struct {
-	AccessMode     string   `json:"access_mode"`
-	DesiredVersion string   `json:"desired_version"`
-	Resolver       string   `json:"resolver,omitempty"`
-	MaxCostUSD     *float64 `json:"max_cost_usd,omitempty"`
-	SourcesAllow   []string `json:"sources_allow,omitempty"`
-	SourcesDeny    []string `json:"sources_deny,omitempty"`
-	FetchMaxBytes  int64    `json:"fetch_max_bytes"`
-	AutoImport     bool     `json:"auto_import,omitempty"`
-	Collection     string   `json:"collection,omitempty"`
+	AccessMode     string `json:"access_mode"`
+	DesiredVersion string `json:"desired_version"`
+	Resolver       string `json:"resolver,omitempty"`
+	// ResolverChoices includes the active profile. A missing list pins the
+	// snapshot, including jobs created before automatic routing.
+	ResolverChoices []string `json:"-"`
+	MaxCostUSD      *float64 `json:"max_cost_usd,omitempty"`
+	SourcesAllow    []string `json:"sources_allow,omitempty"`
+	SourcesDeny     []string `json:"sources_deny,omitempty"`
+	FetchMaxBytes   int64    `json:"fetch_max_bytes"`
+	AutoImport      bool     `json:"auto_import,omitempty"`
+	Collection      string   `json:"collection,omitempty"`
 	// ImportTags are the user-chosen Zotero tags the import puts on the
 	// paper's item. policy_json stores them (see storedPolicy); the wire shape
 	// of a job row does not carry them.
