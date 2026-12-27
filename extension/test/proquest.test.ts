@@ -6,6 +6,7 @@
 import { expect, test } from "bun:test";
 
 import { adapters } from "../src/adapters/types";
+import { planExecution } from "../src/plan";
 import { classifyFixture, fixtureExists, loadFixture } from "./harness";
 
 const spec = adapters.find((a) => a.id === "proquest");
@@ -50,11 +51,21 @@ test.skipIf(!fixtureExists("proquest", "wrong-work"))(
 );
 
 test.skipIf(!fixtureExists("proquest", "drift"))(
-  "renamed download control (selector drift) fails closed to unknown",
+  "renamed ProQuest control needs both the article filename and the media object endpoint",
   () => {
-    const doc = loadFixture("proquest", "drift");
-    if (!doc) throw new Error("unreachable");
-    const v = classifyFixture(doc, spec, LEE_SEE);
-    expect(v.kind).toBe("unknown");
+    const doc = loadFixture("proquest", "drift")!;
+    doc.defaultView!.location.href = "https://www.proquest.com/docview/216440925";
+    const link = doc.querySelector("a[download='ProQuestDocument.pdf']")!;
+    const wall = loadFixture("proquest", "login-return")!.querySelector("form#institutionForm")!;
+    const login = doc.body.appendChild(doc.importNode(wall, true));
+    const plan = planExecution(doc, spec, LEE_SEE, { access_mode: "delegated" });
+    expect(plan).toMatchObject({ verdict: { kind: "article" }, url: link.getAttribute("href") });
+    expect(classifyFixture(doc, spec, { title: "A different paper on leadership" }).kind).toBe("wrong_work");
+    login.remove();
+    link.setAttribute("download", "Supplement.pdf");
+    expect(classifyFixture(doc, spec, LEE_SEE).kind).toBe("unknown");
+    link.setAttribute("download", "ProQuestDocument.pdf");
+    link.setAttribute("href", "https://www.proquest.com/docview/216440925/fulltextPDF");
+    expect(classifyFixture(doc, spec, LEE_SEE).kind).toBe("unknown");
   },
 );

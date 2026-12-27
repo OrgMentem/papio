@@ -1012,6 +1012,19 @@ test("packaged journal viewers resolve only their declared direct PDF endpoints"
     providerViewerPDFURL("https://attacker.example/doi/epdf/10.1177/0146167207301014"),
   ).toBeUndefined();
 });
+test("SAGE maps its captured reader link but refuses a mismatched article route", () => {
+  const doc = parseHTML(readFileSync(fixturePath("sage", "success"), "utf8"),
+    "https://journals.sagepub.com/doi/full/10.1177/0146167207301014");
+  const reader = doc.querySelector<HTMLAnchorElement>("section.format--pdf_epub a")!;
+  expect(providerViewerPDFURL(reader.href + "?source=article")).toBe(
+    "https://journals.sagepub.com/doi/pdf/10.1177/0018720814547570?download=true",
+  );
+  expect(providerViewerPDFURL(reader.href + "/supplement")).toBeUndefined();
+  const spec = adapters.find((a) => a.id === "sage")!;
+  const result = planExecution(doc, spec, { doi: "10.1177/0018720814547570" }, { access_mode: "delegated" });
+  expect(result).toMatchObject({ assisted: "declared route identity does not match page metadata" });
+});
+
 test("sage stays unknown when its PDF/EPUB marker is absent", () => {
   const spec = adapters.find((a) => a.id === "sage") as AdapterSpec;
   const page = parseHTML(
@@ -1238,6 +1251,23 @@ test.skipIf(cambridgeArticle === null)(
   },
 );
 
+test("Cambridge selects Download when Save PDF also offers View", async () => {
+  const spec = adapters.find((a) => a.id === "cambridge")!;
+  const doc = parseHTML(readFileSync(fixturePath("cambridge", "success"), "utf8"),
+    "https://www.cambridge.org/core/journals/global-sustainability/article/wellbeing-cost-of-carbon/TOKEN");
+  const plan = planExecution(doc, spec, { doi: "10.1017/sus.2025.10042" }, { access_mode: "delegated" });
+  if ("assisted" in plan) throw new Error(plan.assisted);
+  const url = "https://www.cambridge.org/core/services/aop-cambridge-core/content/view/TOKEN/S2059479825100422a.pdf/wellbeing-cost-of-carbon.pdf";
+  expect(plan.url).toBe(url);
+  const prev = { document: globalThis.document, location: globalThis.location };
+  Object.assign(globalThis, { document: doc, location: doc.location });
+  try {
+    expect(await executePlannedPageEffect(plan, spec.download!)).toEqual({ ok: true, url });
+  } finally {
+    Object.assign(globalThis, prev);
+  }
+});
+
 const cambridgePaywall = loadFixture("cambridge", "no-entitlement");
 test.skipIf(cambridgePaywall === null)(
   "captured Cambridge purchase wall wins despite citation_pdf_url metadata",
@@ -1304,6 +1334,28 @@ test.skipIf(tandfArticle === null)(
     expect(spec.download?.method).toBe("href");
   },
 );
+
+test("Taylor and Francis maps the captured EPUB viewer to the same article PDF", () => {
+  const link = tandfArticle!.querySelector("a.show-epub")!.getAttribute("href")!;
+  const viewer = new URL(link, "https://www.tandfonline.com");
+  expect(providerViewerPDFURL(viewer.href)).toBe(
+    "https://www.tandfonline.com/doi/pdf/10.1080/08989621.2025.2575211?download=true",
+  );
+  expect(providerViewerPDFURL(viewer.href + "/supplement")).toBeUndefined();
+});
+
+test("Taylor and Francis preserves the direct PDF query and refuses a sibling DOI", () => {
+  const spec = adapters.find((a) => a.id === "tandfonline")!;
+  const doi = "10.1080/10400419.2003.9651404";
+  const doc = parseHTML(readFileSync(fixturePath("tandfonline", "institutional"), "utf8"),
+    `https://www.tandfonline.com/doi/abs/${doi}`);
+  const link = doc.querySelector<HTMLAnchorElement>(spec.download!.selector)!;
+  link.search = "?download=true";
+  const plan = () => planExecution(doc, spec, { doi }, { access_mode: "delegated" });
+  expect(plan()).toMatchObject({ url: `https://www.tandfonline.com/doi/pdf/${doi}?download=true` });
+  link.href = "/doi/pdf/10.1080/08989621.2025.2575211";
+  expect(plan()).toMatchObject({ assisted: "declared action target does not match the requested work" });
+});
 
 const tandfPaywall = loadFixture("tandfonline", "no-entitlement");
 test.skipIf(tandfPaywall === null)(

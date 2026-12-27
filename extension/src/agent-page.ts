@@ -520,12 +520,9 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       }
       for (const [list, count] of entries) if (count >= 3) refMarked.add(list);
       const found: { element: Element; control: ControlV2; extra: unknown; tier: number; index: number }[] = [];
-      // Links whose only PDF evidence is their label, and whether this
-      // article (not a reference or related list) has an explicit PDF
-      // download anchor. Beside such an anchor a link merely labelled PDF
-      // (a viewer tab, a format switch) loses its pdf flag, so the declared
-      // file is the one PDF link the model is offered first.
-      const labelledPDF: ControlV2[] = [];
+      // Prefer the article's declared file over label-only links and
+      // viewer reloads, but keep those controls available for navigation.
+      const viewerCandidates: ControlV2[] = [];
       let declaredPDF = false;
       const ways: { text: string[]; accept: boolean; route: boolean }[] = [];
       let password = false;
@@ -673,12 +670,16 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
             if (anchor) {
               const url = destination;
               if (opensNewContext(anchor)) control.new_tab = true;
-              if (url && (declared || (anchor.getAttribute("type") ?? "").toLowerCase().includes("pdf") || /(?:\.pdf|\/pdf)$/i.test(url.pathname))) control.pdf = true;
-              else if (url && /\bpdf\b/i.test(label)) {
-                control.pdf = true;
-                labelledPDF.push(control);
-              }
               if (url) {
+                const file = (anchor.getAttribute("type") ?? "").toLowerCase().includes("pdf") || /(?:\.pdf|\/pdf)$/i.test(url.pathname);
+                if (declared || file || /\bpdf\b/i.test(label)) {
+                  control.pdf = true;
+                  // A viewer can link to itself at a /pdf path. Keep the
+                  // control, but prefer a distinct declared download over a reload.
+                  if (!declared && (!file || (url.origin === where.origin && url.pathname === where.pathname && url.search === where.search))) {
+                    viewerCandidates.push(control);
+                  }
+                }
                 control.href = cut(`${url.hostname.toLowerCase()}${url.pathname}`, 300);
                 address = `${url.hostname} ${url.pathname.replace(/[/._-]+/g, " ")}`;
               }
@@ -770,7 +771,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         found.push({ element: choice, control: file, extra: [choice.href, control.id], tier: -2, index: found.length });
         declaredPDF = true;
       }
-      if (declaredPDF) for (const control of labelledPDF) delete control.pdf;
+      if (declaredPDF) for (const control of viewerCandidates) delete control.pdf;
       let dialogGate: AgentPageGate | undefined;
       for (const way of ways) {
         const text = way.text.join(" ");
@@ -895,14 +896,34 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         if (anchor && opensNewContext(anchor) && webURL(anchor)) return { ok: true, effect: "new_tab", url: anchor.href };
         if (typeof element.scrollIntoView === "function") element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
         const rect = element.getBoundingClientRect();
-        const x = rect.left + rect.width / 2;
-        const y = rect.top + rect.height / 2;
-        let top = typeof document.elementFromPoint === "function" ? document.elementFromPoint(x, y) : null;
-        for (let depth = 0; top && depth < 32; depth++) {
-          const root = shadowOf(top);
-          const inner = root && typeof root.elementFromPoint === "function" ? root.elementFromPoint(x, y) : null;
-          if (!inner || inner === top) break;
-          top = inner;
+        let x = rect.left + rect.width / 2;
+        let y = rect.top + rect.height / 2;
+        const hitAt = (x: number, y: number) => {
+          let top = typeof document.elementFromPoint === "function" ? document.elementFromPoint(x, y) : null;
+          for (let depth = 0; top && depth < 32; depth++) {
+            const root = shadowOf(top);
+            const inner = root && typeof root.elementFromPoint === "function" ? root.elementFromPoint(x, y) : null;
+            if (!inner || inner === top) break;
+            top = inner;
+          }
+          return top;
+        };
+        let top = hitAt(x, y);
+        // A floating toolbar can cover the centre but leave a corner
+        // exposed. Only use a point that actually hits this control.
+        if (top && top !== element && !composedContains(element, top) && !composedContains(top, element) && rect.width > 0 && rect.height > 0) {
+          corners: for (const dx of [0.2, 0.8]) {
+            for (const dy of [0.2, 0.8]) {
+              const left = rect.left + rect.width * dx;
+              const upper = rect.top + rect.height * dy;
+              const candidate = hitAt(left, upper);
+              if (!candidate || (candidate !== element && !composedContains(element, candidate))) continue;
+              x = left;
+              y = upper;
+              top = candidate;
+              break corners;
+            }
+          }
         }
         if (top && top !== element && !composedContains(element, top) && !composedContains(top, element)) {
           let label: Element | null = null;
@@ -1045,9 +1066,12 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           if (media) return media.file ? { ok: true, effect: "download", url: media.url.href } : { ok: false, reason: "no_pdf" };
           const anchor = anchorOf(hit.element);
           if (!anchor || !webURL(anchor)) return { ok: false, reason: "not_link" };
-          // The browser downloads an explicit PDF download anchor with the
-          // person's own session; the page cannot read a cross-origin file.
-          if (explicitDownload(anchor)) return { ok: true, effect: "download", url: anchor.href };
+          // Ovid returns HTML to a fresh browser download but serves the
+          // same-origin PDF from the article page (dev/live-cohort.md).
+          // Keep cross-origin files on the browser download path.
+          if (explicitDownload(anchor) && (anchor.origin !== where.origin || !/(?:^|\.)ovid\.com$/i.test(where.hostname))) {
+            return { ok: true, effect: "download", url: anchor.href };
+          }
           url = anchor.href;
         }
         delete current.pdf;

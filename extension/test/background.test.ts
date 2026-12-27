@@ -9123,6 +9123,43 @@ test("a tracked resolver landing routes its electronic service only with origin 
   expect(injectedWithoutPermission).toBe(false);
 });
 
+for (const scenario of ["follow", "denied", "revoked", "assisted"] as const) {
+  test(`Primo Get PDF checks delegated access and reserves just one hop: ${scenario}`, async () => {
+    const h = makeHarness();
+    const href = "https://go.openathens.net/redirector/example.edu?url=https%3A%2F%2Fdoi.org%2F10.1000%2Fexample";
+    const offer = jobOffer("job_primo_follow", OPENURL, scenario === "assisted" ? "assisted" : "delegated") as { payload: Record<string, unknown> };
+    offer.payload["expected"] = { doi: "10.1000/example" };
+    h.deps.adapterSpecs.push(adapters.find((spec) => spec.id === "primo")!);
+    let checks = 0;
+    let navigations = 0;
+    h.deps.permissions.contains = async ({ origins }) => {
+      if (!origins.includes("https://doi.org/*")) return true;
+      expect(origins).toContain("https://go.openathens.net/*");
+      checks++;
+      return scenario !== "denied" && (scenario !== "revoked" || checks === 1);
+    };
+    h.deps.scripting.executeScript = async ({ func, args }) => {
+      if (func !== routeResolverService || !args?.[2]) return [];
+      const route = args[2] as { follow?: string };
+      expect(route).toMatchObject({ source: OPENURL, doi: "10.1000/example" });
+      if (!route.follow) return [{ result: { kind: "primo", href } }];
+      expect(route.follow).toBe(href);
+      expect(h.backend.store.activeJobs[0]?.primo_followed).toBe(true);
+      navigations++;
+      return [{ result: { kind: "routed", service: "Get PDF" } }];
+    };
+    await h.bridge.start();
+    await h.port.inbound(offer);
+    if (scenario === "assisted") await h.bridge.openHandoff("job_primo_follow");
+    const tabID = h.backend.store.activeJobs[0]!.tab_id;
+    await h.tabs.completeNavigation(tabID, OPENURL);
+    if (scenario === "follow") await h.tabs.completeNavigation(tabID, OPENURL);
+    expect(navigations).toBe(scenario === "follow" ? 1 : 0);
+    expect(h.downloads.started).toEqual([]);
+    expect(JSON.stringify(h.backend.store)).not.toContain("go.openathens.net");
+  });
+}
+
 test("a fresh resolver link routes after its one-use URL is retired", async () => {
   const jobID = "job_fresh_resolver_route";
   const entityID = "https://idp.example.edu/entity";
@@ -14290,8 +14327,25 @@ test("Chrome's built-in PDF viewer downloads the memory-only offered URL", async
   ]);
 });
 
+for (const scenario of ["matched", "wrong", "denied"] as const) {
+  test(`SAGE reader checks the requested DOI and access before downloading: ${scenario}`, async () => {
+    const h = makeHarness();
+    h.deps.adapterSpecs.push(adapters.find((spec) => spec.id === "sage")!);
+    h.deps.permissions.contains = async () => scenario !== "denied";
+    const url = "https://journals.sagepub.com/doi/reader/10.1177/0146167207301014";
+    const offer = jobOfferForHosts("job_sage_reader", ["journals.sagepub.com"], url) as { payload: Record<string, unknown> };
+    offer.payload["expected"] = { doi: scenario === "wrong" ? "10.1177/other" : "10.1177/0146167207301014" };
+    await h.bridge.start();
+    await h.port.inbound(offer);
+    await h.tabs.completeNavigation(h.backend.store.activeJobs[0]!.tab_id, url);
+    expect(h.downloads.started.map((download) => download.url)).toEqual(scenario === "matched"
+      ? ["https://journals.sagepub.com/doi/pdf/10.1177/0146167207301014?download=true"] : []);
+  });
+}
+
 test("Wiley epdf viewer route downloads the declared direct endpoint", async () => {
   const h = makeHarness();
+  h.deps.permissions.contains = async () => true;
   h.deps.adapterSpecs.push({
     id: "wiley",
     version: "0.2.0",
@@ -14331,6 +14385,7 @@ test("Wiley epdf viewer route downloads the declared direct endpoint", async () 
 
 test("Wiley pdfdirect viewer route downloads the settled PDF", async () => {
   const h = makeHarness();
+  h.deps.permissions.contains = async () => true;
   h.deps.adapterSpecs.push({
     id: "wiley",
     version: "0.3.0",

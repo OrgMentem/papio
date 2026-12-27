@@ -94,7 +94,10 @@ test("repair proposals preserve the rule's scoped access text", () => {
 });
 
 test("complete repairs survive the output limit and do not bind sanitized document tokens", () => {
-  const spec = adapters.find((candidate) => candidate.id === "proquest") as AdapterSpec;
+  // Reproduce the original id-only rule. The current adapter handles this drift.
+  const spec = structuredClone(adapters.find((candidate) => candidate.id === "proquest") as AdapterSpec);
+  spec.download!.selector = "a[id^='downloadPDFLink_']";
+  spec.classify.find((rule) => rule.kind === "article")!.all = [spec.download!.selector, "h1"];
   const html = readFileSync(fixturePath("proquest", "drift"), "utf8");
   const result = synthesizeAdapterRepair(html, spec, "drift", "article", 1);
   const top = result.candidates[0];

@@ -20951,6 +20951,21 @@ export class Bridge {
     if (!viewer) {
       const providerPDFURL = providerViewerPDFURL(url, this.deps.adapterSpecs);
       if (providerPDFURL !== undefined) {
+        const page = new URL(url);
+        const target = new URL(providerPDFURL);
+        const spec = this.deps.adapterSpecs.find((item) => adapterSupportsHost(page.hostname, item));
+        const expected = agentDecisionDOI(job.expected?.doi);
+        if (!spec || page.username || page.password || page.port ||
+            (job.expected?.doi && (!expected || doiFromURL(page.origin + page.pathname)?.toLowerCase() !== expected))) return;
+        for (const host of new Set([page.hostname, target.hostname])) {
+          if (this.control.isHostDomainSuspended(host) || await this.hasEffectiveProviderAccess(host) !== true) return;
+        }
+        const tab = await this.deps.tabs.get(job.tab_id).catch(() => undefined);
+        const current = findByJob(this.store, jobID);
+        if (tab?.url !== url || tab.status === "loading" || current?.tab_id !== job.tab_id ||
+            current.expected?.doi !== job.expected?.doi || !this.hasDelegatedAuthority(current) ||
+            this.control.isSuspended(spec)) return;
+        job = current;
         downloadURL = providerPDFURL;
         viewer = true;
       }
@@ -21194,8 +21209,7 @@ export class Bridge {
    * Route a resolver's first electronic service in the same tracked tab.
    * A retained legacy offer or the daemon-advertised resolver-origin set proves
    * the landing belongs to configured institutional access; the injected
-   * function separately accepts only same-origin Alma service links. Missing
-   * host permission or no electronic service stays assisted.
+   * function accepts same-origin Alma services or a work-bound Primo route.
    */
   private scheduleResolverRouteRetry(jobID: string, currentURL: string): void {
     if (this.resolverRouteRetryTimers.has(jobID)) return;
@@ -21257,7 +21271,8 @@ export class Bridge {
     );
     const landedOnInstitutionResolver =
       (landingURL.origin === institution || configuredOrigin) &&
-      /(?:openurl|uresolver)/i.test(landingURL.pathname);
+      (/(?:openurl|uresolver)/i.test(landingURL.pathname) ||
+        landingURL.pathname === "/discovery/fulldisplay");
     if (!offerIsResolver && !landedOnInstitutionResolver) return false;
 
     let granted = false;
@@ -21276,12 +21291,46 @@ export class Bridge {
       return true;
     }
     try {
+      const spec = this.deps.adapterSpecs.find((item) => item.id === "primo");
+      const doi = agentDecisionDOI(job.expected?.doi);
+      const primo = spec && doi && !job.primo_followed && landingURL.protocol === "https:" &&
+        !this.control.isSuspended(spec) ? { source: currentURL, doi } : undefined;
+      const generation = this.portGeneration;
       const results = await this.deps.scripting.executeScript({
         target: { tabId: job.tab_id },
         func: routeResolverService,
-        args: [null],
+        args: primo ? [null, 12_000, primo] : [null],
       });
-      const result = results[0]?.result as ResolverRoute | undefined;
+      let result = results[0]?.result as ResolverRoute | undefined;
+      if (result?.kind === "primo" && primo && spec) {
+        const follow = result.href;
+        const target = new URL(follow);
+        const origins = [`${landingURL.origin}/*`, "https://doi.org/*"];
+        if (target.origin === "https://go.openathens.net") origins.push(`${target.origin}/*`);
+        else if (target.origin !== "https://doi.org") return false;
+        const authorized = async (reserved: boolean) => {
+          if (!(await this.deps.permissions.contains({ origins }))) return false;
+          const tab = await this.deps.tabs.get(job.tab_id);
+          const live = findByJob(this.store, job.job_id);
+          return tab.url === currentURL && tab.status !== "loading" &&
+            live?.tab_id === job.tab_id && (live.status === "accepted" || live.status === "awaiting_download") &&
+            (live.primo_followed === true) === reserved && live.expected?.doi === job.expected?.doi &&
+            !live.download_initiated && !this.downloads.has(job.job_id) && this.hasDelegatedAuthority(live) &&
+            this.port !== null && generation === this.portGeneration && this.effectGovernorOwner?.token === effectToken &&
+            !this.control.isSuspended(spec) && !origins.some((origin) => this.control.isHostDomainSuspended(new URL(origin).hostname));
+        };
+        if (!(await authorized(false))) return false;
+        // Persist only the hop bound. A worker interruption cannot replay a
+        // redirector URL or turn a record link into a download permit.
+        await this.update((s) => patchJob(s, job.job_id, { primo_followed: true }));
+        if (!(await authorized(true))) return false;
+        const confirmed = await this.deps.scripting.executeScript({
+          target: { tabId: job.tab_id },
+          func: routeResolverService,
+          args: [null, 0, { ...primo, follow }],
+        });
+        result = confirmed[0]?.result as ResolverRoute | undefined;
+      }
       if (result?.kind === "routed") {
         this.resolverRoutes.add(job.job_id);
         return true;

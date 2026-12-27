@@ -137,6 +137,16 @@ function storageWith(raw: unknown): {
   };
 }
 
+test("the Primo follow bound survives a worker restart", async () => {
+  const fixture = storageWith({
+    version: MANAGED_STATE_VERSION,
+    activeJobs: [migrationJob({ primo_followed: true })],
+  });
+  const backend = chromeBackend(fixture.storage);
+  await backend.save(await backend.load());
+  expect((await backend.load()).activeJobs[0]?.primo_followed).toBe(true);
+});
+
 test("migration accepts a clean current state and writes an explicit version on save", async () => {
   const raw = { version: MANAGED_STATE_VERSION, activeJobs: [migrationJob()] };
   const fixture = storageWith(raw);

@@ -469,11 +469,12 @@ export function planExecution(
     }
   };
   const pagePath = root.location?.pathname ?? "";
-  // Determine the route once, not on every mutation in the settle window.
+  // Read the path once for both readiness and classification.
   const chapterRule = spec.classify.find(rule => rule.kind === "chapter" &&
     rule.route.bookPaths.some(prefix => pagePath.startsWith(prefix)));
   const chapterID = chapterRule?.kind === "chapter" ? chapterKey(chapterRule.route.pagePattern, pagePath) : undefined;
   const matchesPage = (rule: AdapterSpec["classify"][number]): boolean => {
+    if (rule.pathIncludes && !pagePath.includes(rule.pathIncludes)) return false;
     if (rule.kind === "chapter") return rule === chapterRule && !!chapterID;
     return rule.kind !== "article" || !chapterRule;
   };

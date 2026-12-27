@@ -33,6 +33,8 @@ export interface ChapterRoute {
 }
 
 export type ClassifyRule = ({ kind: PageKind } | { kind: "chapter"; route: ChapterRoute }) & {
+  /** Restrict weak page markers to a known route. */
+  pathIncludes?: string;
   /** Every CSS selector must match for the rule to fire. */
   all?: string[];
   /** At least one CSS selector must match for the rule to fire. */
@@ -337,12 +339,13 @@ export const adapters: AdapterSpec[] = [
   {
     // Verified live 2026-07-14 against Example University-authenticated ProQuest
     // (fixtures/proquest/*.html). The PDF link id is document-scoped
-    // (`downloadPDFLink_MSTAR_<docid>`), hence the prefix selector.
+    // (`downloadPDFLink_MSTAR_<docid>`). The drift fixture retains the
+    // article filename and media endpoint even when the id and class change.
     // A docview page without that link (citation-only, HTML-only, or
     // unentitled) stays `unknown`: distinguishing those needs fixtures
     // we do not have yet.
     id: "proquest",
-    version: "0.3.1",
+    version: "0.3.2",
     // The docview carries no citation meta tag at all, so the printed title in
     // the stable `documentTitle` id is the only identity evidence on the page.
     // Without a declared contract the planner refused every real job — a job
@@ -358,16 +361,23 @@ export const adapters: AdapterSpec[] = [
       // ProQuest's "Find your institution" wall (fixtures/proquest/login-return.html):
       // when the resolver routes here without a ProQuest institutional session,
       // it blocks the article behind an institution-selection form instead of
-      // showing the download link. Classify it `login` (ordered first) so papio
+      // showing the download link. Prefer the entitled article if both appear.
+      // Otherwise classify the wall as `login` so papio
       // surfaces it as a human sign-in step rather than staying silently
       // assisted/unknown — Example University routes heavily through ProQuest. After the user
       // authenticates (OpenAthens/Shibboleth → Example University), the re-drive lands on the
-      // entitled docview matched by the article rule below.
+      // entitled docview.
+      {
+        kind: "article",
+        all: [
+          "a[id^='downloadPDFLink_'], a[download='ProQuestDocument.pdf'][href^='https://media.proquest.com/media/hms/OBJ/']",
+          "h1#documentTitle",
+        ],
+      },
       { kind: "login", all: ["form#institutionForm", "input#institutionName"] },
-      { kind: "article", all: ["a[id^='downloadPDFLink_']", "h1"] },
     ],
     download: {
-      selector: "a[id^='downloadPDFLink_']",
+      selector: "a[id^='downloadPDFLink_'], a[download='ProQuestDocument.pdf'][href^='https://media.proquest.com/media/hms/OBJ/']",
       requireKind: "article",
       workTarget: { kind: "opaque" },
       allowedDestinations: [{ origin: "https://media.proquest.com", pathPrefix: "/media/" }],
@@ -612,7 +622,7 @@ export const adapters: AdapterSpec[] = [
     // Verified live 2026-07-14 against an institutionally authenticated EBSCOhost record
     // and its provider-owned download-format modal (fixtures/ebsco/success.html).
     id: "ebsco",
-    version: "0.3.0",
+    version: "0.3.1",
     hosts: ["research.ebsco.com"],
     // EBSCO adds punctuation to citation titles. Bind execution to the exact
     // DOI supplied by the rendered page; a missing or different DOI refuses.
@@ -626,33 +636,44 @@ export const adapters: AdapterSpec[] = [
     classify: [
       {
         kind: "article",
-        all: [
-          "meta[name='citation_title']",
-          "button[data-auto='card-call-to-action-download-button']",
+        all: ["meta[name='citation_title']"],
+        any: [
+          "button[data-auto='card-call-to-action-download-button']:not([disabled])",
+          "[data-auto='pdf-full-text'] iframe[title='PDF full text']",
         ],
       },
       {
+        kind: "article",
+        pathIncludes: "/viewer/pdf/",
+        all: ["meta[name='citation_title']", "canvas"],
+      },
+      {
+        kind: "article",
+        all: [
+          "meta[name='citation_title']",
+          "[data-auto='modal'] button[data-auto='bulk-download-modal-download-button']:not([disabled])",
+        ],
+        textSelector: "[data-auto='modal'] fieldset[data-auto='bulk-download-formats-group-fullText']",
+        textAny: ["pdf"],
+      },
+      {
+        // The same CTA also appears on entitled records before PDF controls paint.
         kind: "no_entitlement",
         all: [
           "meta[name='citation_title']",
           "button[data-auto='card-call-to-action']",
         ],
-      },
-      {
-        // Live flow lands on the PDF viewer, where the article renders to
-        // canvas; the record-page download button is absent there.
-        kind: "article",
-        all: ["meta[name='citation_title']", "canvas"],
+        deferUntilDeadline: true,
       },
     ],
     download: {
-      // Entitlement is implied on the viewer (the article is rendered); the real
-      // gate is the viewer URL, whose opid/recordId build the aggregator call.
+      // The viewer and search details routes carry the same opid/record pair.
+      // Never click the bulk modal or use its iframe URL as a file.
       selector: "meta[name='citation_title']",
       requireKind: "article",
       workTarget: { kind: "opaque" },
       method: "api",
-      idPattern: "^https://research\\.ebsco\\.com/c/([A-Za-z0-9_-]+)/viewer/pdf/([A-Za-z0-9_-]+)(?:[?#]|$)",
+      idPattern: "^https://research\\.ebsco\\.com/c/([A-Za-z0-9_-]+)/(?:viewer/pdf|search/details)/([A-Za-z0-9_-]+)(?:[?#]|$)",
       urlTemplate:
         "https://research.ebsco.com/api/researcher-edge-aggregator/v1/records/{2}/fulltext/pdf?sourceRecordId={2}&opid={1}&intent=view&lang=en-US",
       jsonField: "url",
@@ -988,7 +1009,7 @@ export const adapters: AdapterSpec[] = [
     // direct route is derived only after its semantic PDF/EPUB section appears,
     // avoiding generic button styling and a viewer-specific href as evidence.
     id: "sage",
-    version: "0.2.0",
+    version: "0.3.0",
     hosts: ["journals.sagepub.com"],
     workEvidence: { kind: "doi", selector: "meta[name='publication_doi']", attribute: "content" },
     settleTimeoutMs: 5000,
@@ -1004,10 +1025,12 @@ export const adapters: AdapterSpec[] = [
       workTarget: { kind: "opaque" },
       method: "url",
       viewerRoutes: [
+        { pathPrefix: "/doi/reader/" },
         { pathPrefix: "/doi/epdf/" },
         { pathPrefix: "/doi/epub/" },
       ],
-      idPattern: "/doi/(?:[a-z]+/)?(10\\.[^?#]+)",
+      idPattern: "^https://journals\\.sagepub\\.com/doi/(?:[a-z]+/)?(10\\.\\d{4,9}/[^/?#]+)(?:[?#]|$)",
+      routeIdentity: { selector: "meta[name='publication_doi']", attribute: "content" },
       urlTemplate: "https://journals.sagepub.com/doi/pdf/{1}?download=true",
     },
   },
@@ -1095,7 +1118,7 @@ export const adapters: AdapterSpec[] = [
     // download button. `no_entitlement` stays first — the Access Denial page
     // carries no download control at all, so the two can never both match.
     id: "tandfonline",
-    version: "0.2.0",
+    version: "0.3.0",
     hosts: ["tandfonline.com"],
     workEvidence: { kind: "doi", selector: "meta[name='publication_doi']", attribute: "content" },
     settleTimeoutMs: 5000,
@@ -1116,13 +1139,17 @@ export const adapters: AdapterSpec[] = [
     download: {
       selector: ".downloadPDFLink a.show-pdf[href*='/doi/pdf/']",
       requireKind: "article",
-      workTarget: { kind: "opaque" },
+      workTarget: {
+        kind: "doi",
+        attribute: "href",
+        pattern: "^(?:https://(?:www\\.)?tandfonline\\.com)?/doi/pdf/(10\\.\\d{4,9}/[^/?#]+)(?:[?#]|$)",
+      },
       method: "href",
-      viewerRoutes: [{
-        pathPrefix: "/doi/epdf/",
-        idPattern: "/doi/epdf/(10\\.[^?#]+)",
+      viewerRoutes: ["/doi/epdf/", "/doi/epub/"].map((pathPrefix) => ({
+        pathPrefix,
+        idPattern: `^https://(?:www\\.)?tandfonline\\.com${pathPrefix}(10\\.\\d{4,9}/[^/?#]+)$`,
         urlTemplate: "https://www.tandfonline.com/doi/pdf/{1}?download=true",
-      }],
+      })),
     },
   },
   {
@@ -1214,7 +1241,7 @@ export const adapters: AdapterSpec[] = [
     // content-view anchor. Chapters share the service, but the content ID
     // must be the chapter's, not the book's or a recommended item's.
     id: "cambridge",
-    version: "0.2.0",
+    version: "0.3.0",
     hosts: ["cambridge.org"],
     workEvidence: { kind: "doi", selector: "meta[name='citation_doi']", attribute: "content" },
     settleTimeoutMs: 5000,
@@ -1245,13 +1272,16 @@ export const adapters: AdapterSpec[] = [
         kind: "article",
         all: [
           "meta[name='citation_journal_title']",
-          "[data-test-id='buttonSavePDFOptions']",
-          "a[href*='/core/services/aop-cambridge-core/content/view/']",
+          ".action-bar [data-test-id='buttonSavePDFOptions']",
+          ".action-bar a[href*='/core/services/aop-cambridge-core/content/view/']",
         ],
       },
     ],
     download: {
-      selector: ".action-bar a[href*='/core/services/aop-cambridge-core/content/view/']",
+      // Save PDF offers both Download and View for the same file. Select
+      // Download when present, but keep the single View link on chapters.
+      selector: ".action-bar a[download][href*='/core/services/aop-cambridge-core/content/view/'], " +
+        ".action-bar:not(:has(a[download][href*='/core/services/aop-cambridge-core/content/view/'])) a[href*='/core/services/aop-cambridge-core/content/view/']",
       requireKind: "article",
       workTarget: { kind: "opaque" },
       method: "href",

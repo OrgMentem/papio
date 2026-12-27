@@ -149,6 +149,45 @@ test("observe carries no query string, fragment, form value or cookie", async ()
     expect(serialized).not.toContain(secret);
 });
 
+test("a toolbar over the centre of a PDF button leaves an exposed click point", async () => {
+  const win = setup(`<main><button>Download PDF</button><aside>Toolbar</aside></main>`);
+  const button = win.document.querySelector("button")!;
+  const toolbar = win.document.querySelector("aside")!;
+  patch(button, "getBoundingClientRect", () => ({ left: 0, top: 0, width: 100, height: 50 }));
+  win.document.elementFromPoint = ((x: number) => x < 30 ? button : toolbar) as never;
+  const presses: number[] = [];
+  button.addEventListener("mousedown", event => {
+    if (event instanceof win.MouseEvent) presses.push(event.clientX);
+  });
+  button.addEventListener("click", () => button.textContent = "Downloading");
+  const first = await observe();
+  expect(await run({ op: "click", id: find(first, "Download PDF").id, revision: first.revision })).toEqual({ ok: true, effect: "clicked" });
+  expect(presses).toEqual([20]);
+  expect(button.textContent).toBe("Downloading");
+});
+
+test("the current viewer loses the PDF flag beside a download, but not a different query", async () => {
+  setup(`<main><a href="/pdf?id=1#page=2">Viewer</a><a href="/pdf?id=2">Alternate</a>
+    <a download="paper.pdf" href="/file">Download PDF</a></main>`, "https://publisher.example/pdf?id=1");
+  const first = await observe();
+  expect(find(first, "Viewer").pdf).toBeUndefined();
+  expect(find(first, "Alternate").pdf).toBe(true);
+  expect(find(first, "Download PDF").pdf).toBe(true);
+});
+
+test("Ovid save_pdf reads a declared same-origin file in the article page, not a fresh browser download", async () => {
+  setup(`<main><a download="paper.pdf" href="/file?ticket=PRIVATE">Download PDF</a>
+    <a download="other.pdf" href="https://cdn.example/file">CDN</a></main>`, "https://journals.ovid.com/article");
+  const first = await observe();
+  const calls = mockFetch([() => new Response(pdfBody(100))]);
+  expect(await run({ op: "pdf_begin", id: find(first, "Download PDF").id, revision: first.revision }))
+    .toMatchObject({ ok: true, is_pdf: true, chunks: 1 });
+  expect(calls[0]!.url).toBe("https://journals.ovid.com/file?ticket=PRIVATE");
+  expect(await run({ op: "pdf_begin", id: find(first, "CDN").id, revision: first.revision }))
+    .toEqual({ ok: true, effect: "download", url: "https://cdn.example/file" });
+  expect(calls).toHaveLength(1);
+});
+
 test("a covered link names the banner control; after the banner goes the click works", async () => {
   const win = setup();
   const link = win.document.getElementById("pdf")!;

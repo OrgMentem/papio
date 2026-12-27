@@ -3,7 +3,60 @@
 import { expect, test } from "bun:test";
 
 import { routeResolverService } from "../src/resolver";
-import { parseHTML } from "./harness";
+import { loadFixture, parseHTML } from "./harness";
+
+const doi = "10.1007/978-1-4899-2271-7";
+const direct = `https://doi.org/${doi}`;
+const gateway = "https://go.openathens.net/redirector/example.edu?url=";
+const redirected = gateway + encodeURIComponent(direct);
+
+test("Primo Get PDF rechecks the captured record and exact link at navigation", async () => {
+  const doc = loadFixture("primo", "success")!;
+  const link = doc.querySelector<HTMLAnchorElement>("a[href*='/discovery/sourceRecord']")!;
+  const request = { source: doc.location.href, doi };
+  // The August capture has the same container as the later DOI and
+  // OpenAthens records. Restore the live query that sanitization removes.
+  expect(await routeResolverService(doc, 0, request)).toEqual({ kind: "no_service" });
+  link.insertAdjacentHTML("beforebegin", `<a class="anchor-tag-style" href="${direct}">Read Online</a>`);
+  const pending = routeResolverService(doc, 200, request);
+  link.href = redirected;
+  expect(await pending).toEqual({ kind: "primo", href: redirected });
+  expect(await routeResolverService(doc, 0, { ...request, follow: redirected })).toMatchObject({ kind: "routed" });
+  link.href = direct;
+  expect(await routeResolverService(doc, 0, { ...request, follow: redirected })).toEqual({ kind: "no_service" });
+  expect(await routeResolverService(doc, 0, request)).toEqual({ kind: "primo", href: direct });
+  expect(await routeResolverService(doc, 0, { ...request, source: "https://other.example/" })).toEqual({ kind: "no_service" });
+  link.remove();
+  expect(await routeResolverService(doc, 0, { ...request, follow: direct })).toEqual({ kind: "no_service" });
+});
+
+test("Primo refuses ambiguous records and foreign or altered DOI routes", async () => {
+  const doc = loadFixture("primo", "success")!;
+  const link = doc.querySelector<HTMLAnchorElement>("a[href*='/discovery/sourceRecord']")!;
+  const request = { source: doc.location.href, doi };
+  for (const href of [
+    direct + "other", direct + "/extra", direct + "?x", direct + "#x",
+    direct.replace("https:", "http:"), direct.replace("doi.org", "user@doi.org"),
+    gateway + encodeURIComponent("https://other.example/"), redirected + "&url=x",
+    gateway + encodeURIComponent(encodeURIComponent(direct)), redirected.replace("go.", "login."),
+    redirected.replace("https%3A", "http%3A"), redirected.replace("go.", "user@go."),
+  ]) {
+    link.href = href;
+    expect(await routeResolverService(doc, 0, request)).toEqual({ kind: "no_service" });
+    expect(await routeResolverService(doc, 0, { ...request, follow: href })).toEqual({ kind: "no_service" });
+  }
+  link.href = direct;
+  const node = Array.from(doc.querySelectorAll("[data-qa='brief_result_identifier'] nde-highlight > span"))
+    .find((span) => span.textContent?.startsWith("DOI:"))!;
+  const duplicate = node.cloneNode(true);
+  node.after(duplicate);
+  expect(await routeResolverService(doc, 0, request)).toEqual({ kind: "no_service" });
+  node.remove();
+  duplicate.textContent = "DOI: 10.1000/different";
+  expect(await routeResolverService(doc, 0, request)).toEqual({ kind: "no_service" });
+  duplicate.textContent = "";
+  expect(await routeResolverService(doc, 0, request)).toEqual({ kind: "no_service" });
+});
 
 function serviceLink(name: string, id: string): string {
   return `<a aria-label="${name} - (Opens in a new tab)" href="/view/action/uresolver.do?operation=resolveService&amp;package_service_id=${id}&amp;institutionId=2101">${name}</a>`;

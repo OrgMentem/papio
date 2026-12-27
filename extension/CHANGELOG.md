@@ -17,6 +17,13 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Follow Get PDF from Primo.** *papio* follows a DOI link directly or
+  through OpenAthens when the record and link match the requested DOI.
+  It keeps the paper in the same tab.
+- **Find more full-text links.** *papio* recognizes renamed ProQuest links,
+  EBSCO record pages, SAGE readers and Taylor & Francis ePub viewers.
+  It prefers Download over View on Cambridge Core. On Ovid, it can read
+  the PDF from the article page.
 - **Restore site access from the popup.** *papio* checks access with the browser and remembers which sites had access before. You can allow just the site a paper needs. The extension keeps the paper open while it waits. After you allow access, it resumes in the same tab, even if the extension worker went to sleep.
 - **Delayed library redirects no longer need another page load.** If the tab already shows the destination, *papio* checks that page for the paper.
 - **Open papers through your library’s EZproxy.** *papio* waits when the

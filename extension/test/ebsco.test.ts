@@ -84,6 +84,25 @@ test("EBSCO PDF viewer classifies as article (canvas-rendered) for the api downl
   expect(spec.download?.idPattern).toContain("viewer/pdf");
 });
 
+test("EBSCO search details use the DOI-bound API with a PDF frame or full-text modal", () => {
+  const doc = fixture("success");
+  doc.defaultView!.location.href = "https://research.ebsco.com/c/6to2aa/search/details/wwmkxi34sr?route=search";
+  const expected = { ...DIRKS_FERRIN, doi: "10.1037/0021-9010.87.4.611" };
+  const plan = () => planExecution(doc, spec, expected, { access_mode: "delegated" });
+  const api = "https://research.ebsco.com/api/researcher-edge-aggregator/v1/records/wwmkxi34sr/fulltext/pdf?sourceRecordId=wwmkxi34sr&opid=6to2aa&intent=view&lang=en-US";
+  doc.querySelector("[data-auto='card-call-to-action-download-button']")!.remove();
+  const frame = doc.querySelector("[data-auto='pdf-full-text']")!;
+  frame.remove();
+  expect(plan()).toMatchObject({ method: "api", url: api });
+  doc.querySelector("[data-auto='bulk-download-formats-group-fullText']")!.textContent = "Citation";
+  doc.body.insertAdjacentHTML("beforeend", "<canvas></canvas>");
+  expect(plan().verdict.kind).toBe("no_entitlement");
+  doc.body.append(frame);
+  expect(plan()).toMatchObject({ method: "api", url: api });
+  doc.querySelector("meta[name='citation_doi']")!.setAttribute("content", "10.1000/unrelated");
+  expect(plan()).toMatchObject({ verdict: { kind: "wrong_work" }, required_consequence: "none" });
+});
+
 test("EBSCO viewer API accepts only the packaged content-file destination", async () => {
   const href = "https://research.ebsco.com/c/example/viewer/pdf/record?route=details";
   const doc = fixture("viewer-current");
@@ -152,11 +171,11 @@ test("EBSCO refuses missing or mismatched DOI metadata even when the title match
   }
 });
 
-test("EBSCO refuses record and nested viewer routes before execution", () => {
-  for (const path of ["/c/example/details/record", "/c/example/viewer/pdf/record/extra", "/nested/c/example/viewer/pdf/record"]) {
-    const doc = fixture("viewer-current");
+test("EBSCO refuses unsupported details and nested viewer routes before execution", () => {
+  for (const path of ["/c/example/details/record", "/c/example/search/details/record/extra", "/c/example/viewer/pdf/record/extra", "/nested/c/example/viewer/pdf/record"]) {
+    const doc = fixture("success");
     doc.defaultView!.location.href = `https://research.ebsco.com${path}`;
-    const planned = planExecution(doc, spec, { title: "Example scholarly article", doi: "10.1000/example-paper" }, { access_mode: "delegated" });
+    const planned = planExecution(doc, spec, { ...DIRKS_FERRIN, doi: "10.1037/0021-9010.87.4.611" }, { access_mode: "delegated" });
     expect(planned).toHaveProperty("assisted");
   }
 });
