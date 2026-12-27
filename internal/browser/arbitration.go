@@ -28,8 +28,8 @@ type browserSession struct {
 	pendingDevReload            string
 	// A manual claim lasts for this connection, including a repeated hello.
 	manual bool
-	// The launcher names a preferred resolver, not an authenticated identity.
-	resolverProfile string
+	// Local routing policy for this connection, independent of sign-in.
+	affinity resolverAffinity
 	// A parked action can request this connection once, not on every poll.
 	routedActions map[string]int64
 	// control is what this session reported about signed adapter control. A

@@ -234,6 +234,12 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return fmt.Errorf("reject native-messaging origin: %w", err)
 	}
 
+	// Read this before autostart: the daemon and its children do not inherit
+	// this browser's routing label.
+	profileID, err := takeBrowserProfileID()
+	if err != nil {
+		return err
+	}
 	socket := filepath.Join(cfg.DataDir, "papio.sock")
 	starter := daemon.NewAutostarter(socket)
 	starter.Args = []string{"--config", cfg.Path, "daemon", "--socket", socket}
@@ -259,9 +265,12 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 
 	syncer := &ipcSyncer{client: ipc.NewSocketClient(socket), sessionID: newSessionID()}
-	// Before the relay, so the daemon knows this host when it acknowledges
-	// hello. An older daemon has no such method and the session works without it.
-	if err := syncer.hostHello(ctx); err != nil {
+	// An untagged browser can work with an older daemon. A profiled one
+	// must never fall back to a shared session after a failed declaration.
+	if err := syncer.hostHello(ctx, profileID); err != nil {
+		if syncer.requireProfile {
+			return fmt.Errorf("declare browser profile: %w", err)
+		}
 		fmt.Fprintln(stderr, "papio-native-host: declare host features:", err)
 	}
 	runErr := newBridge(syncer, stdin, stdout, stderr).run(ctx)
@@ -316,15 +325,17 @@ func validateOrigin(args []string, chromeIDs []string, firefoxID string) error {
 // fresh one-shot connection (ipc.Client semantics); session_id lets the daemon
 // arbitrate between concurrently connected browsers.
 type ipcSyncer struct {
-	client    *ipc.Client
-	sessionID string
+	client         *ipc.Client
+	sessionID      string
+	requireProfile bool
 }
 
 // syncRequest is the browser.sync request body.
 type syncRequest struct {
-	SessionID string            `json:"session_id,omitempty"`
-	Goodbye   bool              `json:"goodbye,omitempty"`
-	Messages  []json.RawMessage `json:"messages"`
+	SessionID      string            `json:"session_id,omitempty"`
+	RequireProfile bool              `json:"require_profile,omitempty"`
+	Goodbye        bool              `json:"goodbye,omitempty"`
+	Messages       []json.RawMessage `json:"messages"`
 }
 
 // syncResponse is the browser.sync response body.
@@ -337,7 +348,7 @@ func (s *ipcSyncer) request(goodbye bool, messages []json.RawMessage) syncReques
 	if messages == nil {
 		messages = []json.RawMessage{}
 	}
-	return syncRequest{SessionID: s.sessionID, Goodbye: goodbye, Messages: messages}
+	return syncRequest{SessionID: s.sessionID, RequireProfile: s.requireProfile && !goodbye, Goodbye: goodbye, Messages: messages}
 }
 
 func (s *ipcSyncer) Sync(ctx context.Context, messages []json.RawMessage) ([]json.RawMessage, error) {
@@ -357,14 +368,33 @@ func (s *ipcSyncer) Sync(ctx context.Context, messages []json.RawMessage) ([]jso
 	return resp.Outbound, nil
 }
 
-// hostHello declares the features whose frames this binary decodes.
-func (s *ipcSyncer) hostHello(ctx context.Context) error {
+// Only an unset variable means shared. Keep invalid declarations present
+// but do not forward arbitrary environment text or an oversized value.
+func takeBrowserProfileID() (*string, error) {
+	const key = "BROWSER_PROFILE_ID"
+	id, present := os.LookupEnv(key)
+	if !present {
+		return nil, nil
+	}
+	if err := os.Unsetenv(key); err != nil {
+		return nil, fmt.Errorf("clear browser profile variable: %w", err)
+	}
+	if !config.ValidBrowserProfileID(id) {
+		id = ""
+	}
+	return &id, nil
+}
+
+// hostHello declares the features whose frames this binary decodes and
+// optional launcher settings, separately from the extension's hello.
+func (s *ipcSyncer) hostHello(ctx context.Context, profileID *string) error {
+	s.requireProfile = profileID != nil
 	var resp struct{}
 	return s.client.Call(ctx, job.NewID("rpc"), api.BrowserHostHelloMethod,
 		api.BrowserHostHello{
 			SessionID: s.sessionID, Features: protocol.HostRelayedFeatures,
-			DownloadSpool:   os.Getenv("BROWSER_DOWNLOAD_SPOOL"),
-			ResolverProfile: os.Getenv("BROWSER_RESOLVER_PROFILE"),
+			DownloadSpool: os.Getenv("BROWSER_DOWNLOAD_SPOOL"),
+			ProfileID:     profileID,
 		}, &resp)
 }
 

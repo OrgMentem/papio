@@ -925,6 +925,30 @@ func TestRouterShutdownRespondsThenCancels(t *testing.T) {
 	}
 }
 
+func TestBrowserProfileRequiresHostDeclaration(t *testing.T) {
+	system := testSystem(t)
+	router := Router(system)
+	const session = "profile-session-01"
+	hello := json.RawMessage(`{"protocol":"papio-browser/1","type":"hello","msg_id":"client-profile-1","seq":0,"payload":{"extension_version":"1.2.3"}}`)
+	request := map[string]any{"session_id": session, "require_profile": true, "messages": []json.RawMessage{hello}}
+	if err := callMethod(t, router, "browser.sync", request, nil); err == nil || err.Code != "invalid_argument" {
+		t.Fatalf("missing declaration after a restart: %v", err)
+	}
+	if err := callMethod(t, router, BrowserHostHelloMethod, map[string]string{"session_id": session, "profile_id": ""}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := callMethod(t, router, "browser.sync", request, nil); err != nil {
+		t.Fatalf("invalid profile should still permit a manual connection: %v", err)
+	}
+	spoof := json.RawMessage(`{"protocol":"papio-browser/1","type":"hello","msg_id":"client-profile-2","seq":0,"payload":{"extension_version":"1.2.3","profile_id":"p-17"}}`)
+	if err := callMethod(t, router, "browser.sync", map[string]any{"session_id": "other", "messages": []json.RawMessage{spoof}}, nil); err == nil || err.Code != "invalid_argument" {
+		t.Fatalf("extension supplied a profile ID: %v", err)
+	}
+	if sessions, _, _ := system.Browser.Sessions(); len(sessions) != 1 || sessions[0].ID != session {
+		t.Fatalf("unexpected connections: %+v", sessions)
+	}
+}
+
 func TestRouterBrowserSyncHandshakeAndInvalidFrame(t *testing.T) {
 	system := testSystem(t)
 	router := Router(system)

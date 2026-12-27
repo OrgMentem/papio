@@ -209,11 +209,8 @@
         font-weight: 600;
       }
 
-      /* The exact match pattern no longer spends a second visible line per row.
-         It stays in the accessibility tree (read as row text, and repeated in
-         the switch's accessible name) and comes back on screen through the
-         row's [data-tip] tooltip on hover or keyboard focus. */
-      .source-host {
+      /* Non-provider switches show their pattern on hover and keyboard focus. */
+      [data-tip] .source-host {
         border: 0;
         clip-path: inset(50%);
         height: 1px;
@@ -222,6 +219,97 @@
         position: absolute;
         white-space: nowrap;
         width: 1px;
+      }
+
+      #publisher-form {
+        overflow-wrap: anywhere;
+        padding: var(--space-3) var(--space-4);
+      }
+
+      #publisher-message[data-tone="success"] {
+        background: var(--color-ok-surface);
+        color: var(--color-ok);
+      }
+
+      #publisher-form > div {
+        display: flex;
+        gap: var(--space-2);
+        margin-block: var(--space-1);
+      }
+
+      #publisher-host {
+        background: var(--color-surface);
+        border: 1px solid var(--color-muted);
+        border-radius: var(--radius-control);
+        color: var(--color-ink);
+        flex: 1;
+        font: inherit;
+        min-width: 0;
+        padding-inline: var(--space-2);
+      }
+
+      #publisher-host::placeholder {
+        color: var(--color-muted);
+        opacity: 1;
+      }
+
+      #publisher-host[aria-invalid="true"] {
+        border-color: var(--color-danger);
+      }
+
+      #publisher-form .hint[data-invalid] {
+        color: var(--color-danger);
+      }
+
+      #publisher-sites:not(:empty),
+      #provider-bulk {
+        border-top: 1px solid var(--color-border);
+      }
+
+      #publisher-sites li,
+      #sources li {
+        align-items: center;
+        flex-direction: row;
+        overflow-wrap: anywhere;
+      }
+
+      #publisher-sites .btn {
+        flex: none;
+        min-width: 6em;
+      }
+
+      #publisher-sites .btn[data-action="allow"],
+      #publisher-form .btn:not(:disabled) {
+        background: var(--color-primary-surface);
+        border-color: var(--color-primary-border);
+        color: var(--color-primary);
+        font-weight: 600;
+      }
+
+      #publisher-sites .btn[data-action="allow"]:hover,
+      #publisher-form .btn:hover:not(:disabled) {
+        background: var(--color-primary-hover);
+      }
+
+      #publisher-sites .waiting {
+        color: var(--color-warning);
+      }
+
+      @media (max-width: 26rem) {
+        #publisher-sites .source-label {
+          font-size: var(--font-size-small);
+        }
+      }
+
+      #sources .source-label,
+      #sources .source-host {
+        display: inline-block;
+        margin-right: var(--space-2);
+        max-width: 100%;
+      }
+
+      #provider-bulk .hint {
+        flex-basis: 100%;
       }
 
       .hint {
@@ -668,14 +756,24 @@
     <section>
       <h2>Provider access</h2>
       <p class="lede">
-        Grant access per source. Access is only used to complete one explicitly requested download after
-        you have signed in yourself. Login, MFA, and CAPTCHAs always stay with you. Revoking returns the
-        source to assisted behaviour immediately. Revoke all provider access also removes all-sites access
-        when it is enabled.
+        Allow one publisher site before you request a paper, even if the provider is not on the list.
+        <em>papio</em> retries waiting pages when you allow access. You still handle sign-in and CAPTCHAs.
       </p>
       <div class="card">
+        <form id="publisher-form">
+          <label class="source-label" for="publisher-host">Publisher hostname</label>
+          <div>
+            <input id="publisher-host" type="text" placeholder="journals.example.org"
+              autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="publisher-scope" />
+            <button id="allow-site" class="btn" type="submit" disabled>Allow site</button>
+          </div>
+          <span id="publisher-scope" class="hint" role="status">All HTTPS pages on this host only. Subdomains need separate access.</span>
+        </form>
+        <p id="publisher-message" class="inline-feedback-message hint" role="status" hidden></p>
+        <ul id="publisher-sites" class="rows" aria-label="Waiting and allowed sites"></ul>
         <div class="card-toolbar" id="provider-bulk">
-          <button id="grant-all" class="btn" type="button">Grant all providers</button>
+          <span class="hint">Each switch covers the listed domains and their subdomains. Revoke all also removes individual sites and all-sites access.</span>
+          <button id="grant-all" class="btn" type="button">Grant all listed providers</button>
           <button id="revoke-all" class="btn" type="button">Revoke all provider access</button>
         </div>
         <p id="provider-permission-message" class="inline-feedback-message hint" role="status" hidden></p>

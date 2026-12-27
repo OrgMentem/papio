@@ -294,6 +294,7 @@ func (c Config) clone() Config {
 	c.Sources = maps.Clone(c.Sources)
 	c.Browser.ExtensionIDs = slices.Clone(c.Browser.ExtensionIDs)
 	c.Browser.DocumentDelivery = cloneDocumentDelivery(c.Browser.DocumentDelivery)
+	c.Browser.ProfileResolvers = maps.Clone(c.Browser.ProfileResolvers)
 	c.Browser.Resolvers = maps.Clone(c.Browser.Resolvers)
 	for name, inst := range c.Browser.Resolvers {
 		inst.DocumentDelivery = cloneDocumentDelivery(inst.DocumentDelivery)

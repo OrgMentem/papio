@@ -1036,7 +1036,7 @@ export function clearPendingDelivery(
  * jobs, without retaining the worker-local offer URL; version 9 adds a closed
  * native-download recovery receipt that never restores dispatch authority. */
 export const MANAGED_STATE_VERSION = 9;
-const STORAGE_KEY = "papio_state_v1";
+export const STORAGE_KEY = "papio_state_v1";
 type UnknownRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is UnknownRecord {
@@ -1061,6 +1061,18 @@ function safeHost(value: unknown): string | undefined {
   )
     return undefined;
   return host;
+}
+
+/** A single DNS name, never a match pattern, URL, or numeric address. URL
+ * parsing alone accepts "*" as a hostname and rewrites some numeric names. */
+export function publisherHost(value: string): string | undefined {
+  const host = safeHost(value);
+  if (!host || !/\.[a-z][a-z0-9-]*$/.test(host)) return undefined;
+  try {
+    return new URL(`https://${host}/`).hostname === host ? host : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** True when a string is an address rather than a name. Shared with the wire

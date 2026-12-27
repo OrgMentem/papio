@@ -18,8 +18,10 @@ func connectResolverBrowsers(t *testing.T, b *Bridge) {
 		"east": {OpenURLBase: "https://east.example.edu/openurl"},
 		"west": {OpenURLBase: "https://west.example.edu/openurl"},
 	}
+	b.cfg.Browser.ProfileResolvers = map[string]string{"p-17": "east"}
 	runSyncAs(t, b, sessA, hello())
-	b.HostHello(sessB, protocol.HostRelayedFeatures, "", "east")
+	id := "p-17"
+	b.HostHello(sessB, protocol.HostRelayedFeatures, "", &id)
 	runSyncAs(t, b, sessB, hello())
 }
 
@@ -48,7 +50,7 @@ func TestResolverRoutesNewWorkToPendingBrowser(t *testing.T) {
 		t.Fatalf("profile = %+v, %v", profile, err)
 	}
 	if _, found, err := jobs.CurrentProfileEvidence(ctx, profile.ID, profile.Revision, b.arbitration.generation()); err != nil || found {
-		t.Fatalf("the launcher label must not establish authentication: evidence=%t, %v", found, err)
+		t.Fatalf("a profile mapping must not establish authentication: evidence=%t, %v", found, err)
 	}
 	runSyncAs(t, b, sessB, inFrame(t, protocol.MsgJobAccept, id, protocol.JobAcceptPayload{}))
 	events, err := jobs.Events(ctx, id)
@@ -136,11 +138,12 @@ func TestResolverRoutingRespectsManualAndStaleSessions(t *testing.T) {
 			b, jobs, _, _ := newBridge(t)
 			advance := settableClock(b)
 			runSyncAs(t, b, sessA, hello())
-			label := "default"
+			b.cfg.Browser.ProfileResolvers = map[string]string{"p-42": "default"}
+			profileID := "p-42"
 			if tc == "unknown" {
-				label = "unconfigured"
+				profileID = "default"
 			}
-			b.HostHello(sessB, nil, "", label)
+			b.HostHello(sessB, nil, "", &profileID)
 			runSyncAs(t, b, sessB, hello())
 			switch tc {
 			case "manual":
@@ -163,10 +166,57 @@ func TestResolverRoutingRespectsManualAndStaleSessions(t *testing.T) {
 	}
 }
 
+func TestUnmappedBrowserProfileRequiresManualSelection(t *testing.T) {
+	for _, profileID := range []string{"default", " p-42", "P-42", ""} {
+		t.Run("declared_"+profileID, func(t *testing.T) {
+			b, jobs, _, _ := newBridge(t)
+			b.cfg.Browser.ProfileResolvers = map[string]string{"p-42": "default"}
+			b.HostHello(sessA, nil, "", &profileID)
+			runSyncAs(t, b, sessA, hello())
+			id := parkInstitutional(t, jobs, "wr_route_unmapped", handoffWork(), "")
+			if queued, live, err := b.FocusHandoffs(t.Context(), []string{id}); err != nil || live || queued != 0 {
+				t.Fatalf("unmapped browser accepted focus: %d, %t, %v", queued, live, err)
+			}
+			msgs, _ := runSyncAs(t, b, sessA)
+			if firstOfType(msgs, protocol.MsgJobOffer) != nil || firstOfType(msgs, protocol.MsgHandoffFocus) != nil {
+				t.Fatal("unmapped browser received institutional work")
+			}
+			if _, err := b.Claim(sessA); err != nil {
+				t.Fatal(err)
+			}
+			msgs, _ = runSyncAs(t, b, sessA)
+			if offer := firstOfType(msgs, protocol.MsgJobOffer); offer == nil || offer.JobID != id {
+				t.Fatal("manual selection did not release the handoff")
+			}
+		})
+	}
+}
+
+func TestUnmappedHolderYieldsToSharedBrowser(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	profileID := "unknown"
+	b.HostHello(sessA, nil, "", &profileID)
+	runSyncAs(t, b, sessA, materializationHello(t))
+	b.HostHello(sessB, protocol.HostRelayedFeatures, "", nil)
+	runSyncAs(t, b, sessB, materializationHello(t))
+	id := parkInstitutional(t, jobs, "wr_unmapped_holder", handoffWork(), "")
+	explicitMaterializationCandidate(t, jobs, id, "unmapped-holder")
+	msgs, _ := runSyncAs(t, b, sessA)
+	if firstOfType(msgs, protocol.MsgInstitutionalCandidateOffer) != nil || firstOfType(msgs, protocol.MsgJobOffer) != nil {
+		t.Fatal("unmapped holder received an automatic offer")
+	}
+	msgs, _ = runSyncAs(t, b, sessB)
+	if offer := firstOfType(msgs, protocol.MsgInstitutionalCandidateOffer); offer == nil || offer.JobID != id {
+		t.Fatal("shared browser did not take the candidate from the unmapped holder")
+	}
+}
+
 func TestResolverRoutesAutomaticCandidateWithoutExplicitFocus(t *testing.T) {
 	b, jobs, _, _ := newBridge(t)
 	runSyncAs(t, b, sessA, materializationHello(t))
-	b.HostHello(sessB, protocol.HostRelayedFeatures, "", "default")
+	b.cfg.Browser.ProfileResolvers = map[string]string{"p-42": "default"}
+	profileID := "p-42"
+	b.HostHello(sessB, protocol.HostRelayedFeatures, "", &profileID)
 	runSyncAs(t, b, sessB, materializationHello(t))
 	id := parkInstitutional(t, jobs, "wr_route_candidate", handoffWork(), "")
 	explicitMaterializationCandidate(t, jobs, id, "route-default")

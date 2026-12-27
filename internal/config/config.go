@@ -421,6 +421,9 @@ type Browser struct {
 	// library. The top-level OpenURLBase / ShibbolethEntityID /
 	// ProquestAccountID fields above are the implicit "default" profile.
 	Resolvers map[string]Institution `toml:"resolvers,omitempty"`
+	// ProfileResolvers maps opaque browser profile IDs to resolver names.
+	// This is local routing policy, never evidence of a sign-in.
+	ProfileResolvers map[string]string `toml:"profile_resolvers,omitempty"`
 	// DefaultResolver selects the named browser resolver profile when a request
 	// omits resolver. Empty preserves the historical default institution. Older
 	// strict-mode daemons reject this unknown field, so config writers should
@@ -1667,6 +1670,14 @@ func (c *Config) validate() error {
 			return err
 		}
 	}
+	for id, resolver := range c.Browser.ProfileResolvers {
+		if !ValidBrowserProfileID(id) {
+			return fmt.Errorf("browser.profile_resolvers keys must match %s", browserProfileIDRE)
+		}
+		if _, ok := c.InstitutionFor(resolver); resolver == "" || !ok {
+			return fmt.Errorf("browser.profile_resolvers values must name a configured resolver (use default for browser.openurl_base_url)")
+		}
+	}
 	if n := len(c.resolverOriginList()); n > MaxResolverOrigins {
 		// hello_ack carries at most MaxResolverOrigins origins. Truncating
 		// would leave the origins that sort last configured but without an
@@ -1988,6 +1999,10 @@ var firefoxExtensionIDRE = regexp.MustCompile(`^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+
 
 var resolverNameRE = regexp.MustCompile(`^[a-z0-9]+$`)
 var proquestAccountIDRE = regexp.MustCompile(`^[0-9]+$`)
+var browserProfileIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+// ValidBrowserProfileID matches a profile ID exactly, without folding or trimming.
+func ValidBrowserProfileID(id string) bool { return browserProfileIDRE.MatchString(id) }
 
 // validateInstitutionName bounds the name the acquisition agent may type into
 // a publisher's organisation search: at most 200 code points and no control

@@ -10,12 +10,19 @@ import (
 	"papio/internal/job"
 )
 
+// Only an absent profile is shared. A declared profile without a local
+// resolver can serve a manual claim, but never an automatic offer.
+type resolverAffinity struct {
+	declared bool
+	resolver string
+}
+
 func (b *Bridge) hasResolverAffinity() bool {
-	if holder := b.arbitration.holderSession(); holder != nil && holder.resolverProfile != "" {
+	if holder := b.arbitration.holderSession(); holder != nil && holder.affinity.declared {
 		return true
 	}
 	for _, s := range b.arbitration.pending {
-		if s.resolverProfile != "" {
+		if s.affinity.declared {
 			return true
 		}
 	}
@@ -26,10 +33,13 @@ func (s *browserSession) routeKind() string {
 	if s.manual {
 		return "manual"
 	}
-	if s.resolverProfile != "" {
-		return "resolver"
+	if !s.affinity.declared {
+		return "shared"
 	}
-	return "shared"
+	if s.affinity.resolver == "" {
+		return "unmapped"
+	}
+	return "resolver"
 }
 
 func focusCompatible(s *browserSession, now time.Time) bool {
@@ -48,19 +58,19 @@ func (b *Bridge) resolverSession(resolver string, focus bool, now time.Time) *br
 		}
 		return s != nil && !s.Outdated && now.Sub(s.LastSyncAt) <= sessionStaleAfter
 	}
-	profile := resolverProfileKey(resolver)
+	target := resolverAffinity{declared: true, resolver: resolverProfileKey(resolver)}
 	var shared, match *browserSession
-	if holder != nil && now.Sub(holder.LastSyncAt) <= sessionStaleAfter && (holder.manual || holder.ID == legacySessionID) {
+	if holder != nil && now.Sub(holder.LastSyncAt) <= sessionStaleAfter && (holder.manual || holder.ID == legacySessionID && !holder.affinity.declared) {
 		if !usable(holder) {
 			return nil
 		}
 		return holder
 	}
 	if usable(holder) {
-		if holder.resolverProfile == profile {
+		if holder.affinity == target {
 			return holder
 		}
-		if holder.resolverProfile == "" {
+		if !holder.affinity.declared {
 			shared = holder
 		}
 	}
@@ -79,12 +89,12 @@ func (b *Bridge) resolverSession(resolver string, focus bool, now time.Time) *br
 		if !usable(s) {
 			continue
 		}
-		switch s.resolverProfile {
-		case profile:
+		switch s.affinity {
+		case target:
 			if older(s, match) {
 				match = s
 			}
-		case "":
+		case resolverAffinity{}:
 			if older(s, shared) {
 				shared = s
 			}
@@ -163,7 +173,7 @@ func (b *Bridge) routePendingBrowser(ctx context.Context, sessionID string, now 
 	s := b.arbitration.pending[sessionID]
 	holder := b.arbitration.holderSession()
 	if b.jobs == nil || holder == nil || holder.ID == legacySessionID || s.Outdated ||
-		s.resolverProfile == holder.resolverProfile || !b.holderCanYield(ctx, now) {
+		s.affinity == holder.affinity || s.affinity.declared && s.affinity.resolver == "" || !b.holderCanYield(ctx, now) {
 		return
 	}
 	// Focus can include a manual download or a paper outside the offer page.

@@ -498,6 +498,33 @@ or initiating physical-item, scan, or interlibrary-loan requests. Script access
 remains constrained by `extension/manifest.json` host permissions; an unlisted
 custom resolver origin stays in assisted mode.
 
+### `[browser.profile_resolvers]`
+
+Use this optional table to route institutional work to a particular browser.
+Map each browser profile ID to an existing resolver name. In this example,
+`campus` names the resolver above. `default` requires `browser.openurl_base_url`
+and always means that institution, even if `browser.default_resolver` names another one.
+
+```toml
+[browser.profile_resolvers]
+p-17 = "campus"
+p-42 = "default"
+```
+
+Set `BROWSER_PROFILE_ID` in the browser launcher so the native host inherits
+the same ID, such as `p-17`. Use 1 to 64 lowercase ASCII letters, digits,
+hyphens or underscores. Start with a letter or digit. Use an opaque ID,
+never a credential. The ID does not prove that you signed in.
+
+Without the variable, the browser remains available as a shared fallback.
+With an empty, invalid or unmapped ID, the browser receives no automatic
+institutional work. To select it manually, run `papio browser sessions`,
+then `papio browser use <session-id>`.
+
+Update the CLI, daemon and native host before adding the table. Run
+`papio daemon stop` after changing the mapping. The next command starts
+the daemon. Restart the browser process after changing its environment.
+
 ### `[browser.document_delivery]`
 
 Configures the default institution's document-delivery / interlibrary-loan

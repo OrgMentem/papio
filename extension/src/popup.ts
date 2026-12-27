@@ -21,6 +21,7 @@ import {
   chromeBackend,
   CATCH_UP_ENABLED_KEY,
   getSuccessAckMode,
+  publisherHost,
   type SuccessAckMode,
   type ActiveJob,
   type PendingDelivery,
@@ -4607,12 +4608,8 @@ export function wireCapture(doc: Document = document, daemonFeatures?: string[])
 }
 
 export async function grantProviderAccess(host: string): Promise<boolean> {
-  const normalized = host.trim().toLowerCase();
-  try {
-    if (new URL(`https://${normalized}/`).hostname !== normalized) return false;
-  } catch {
-    return false;
-  }
+  const normalized = publisherHost(host);
+  if (!normalized) return false;
   // A provider's delivery hosts (ScienceDirect's signed PDF viewer) come with
   // it, or the browser never shows papio that PDF response.
   return chrome.permissions.request({ origins: [`https://${normalized}/*`, ...deliveryOriginsForHost(normalized)] });

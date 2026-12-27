@@ -67,6 +67,61 @@ func openFixture(t *testing.T, path string) *Edit {
 	return edit
 }
 
+func TestBrowserProfileResolversRoundTrip(t *testing.T) {
+	path := writeEditFixture(t, `access_mode = "assisted"
+[browser]
+openurl_base_url = "https://default.example.test/"
+[browser.resolvers.campus]
+openurl_base_url = "https://campus.example.test/"
+[browser.profile_resolvers]
+p-17 = "campus"
+9_a = "default"
+`)
+	edit := openFixture(t, path)
+	proposal, err := edit.Propose(json.RawMessage(`{"browser":{"profile_resolvers":{"p-17":null,"p-18":"campus"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := edit.config.WithReloadable(proposal.next)
+	if !reflect.DeepEqual(running.Browser.ProfileResolvers, map[string]string{"p-17": "campus", "9_a": "default"}) {
+		t.Fatalf("staging or reload changed restart-only mappings: %v", running.Browser.ProfileResolvers)
+	}
+	if _, _, err := proposal.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	after := openFixture(t, path)
+	if got := after.config.Browser.ProfileResolvers; !reflect.DeepEqual(got, map[string]string{"p-18": "campus", "9_a": "default"}) {
+		t.Fatalf("wrong mappings after save: %v", got)
+	}
+	if _, err := after.Propose(json.RawMessage(`{"browser":{"resolvers":{"campus":null}}}`)); err == nil {
+		t.Fatal("deleting a resolver left a dangling mapping")
+	}
+}
+
+func TestBrowserProfileResolversValidation(t *testing.T) {
+	const header = `[browser]
+openurl_base_url = "https://default.example.test/"
+[browser.profile_resolvers]
+`
+	for _, entry := range []string{
+		`"" = "default"`, `"-abc" = "default"`, `_abc = "default"`, `ABC = "default"`,
+		`"p.1" = "default"`, `" p" = "default"`, `"é" = "default"`, strings.Repeat("x", 65) + ` = "default"`,
+		`p = ""`, `p = "unknown"`, `p = " default"`, `p = 1`, `p = { resolver = "default" }`,
+	} {
+		if _, err := loadConfigText(t, header+entry); err == nil {
+			t.Errorf("accepted profile mapping %s", entry)
+		}
+	}
+	if _, err := loadConfigText(t, `[browser.profile_resolvers]
+p = "default"`); err == nil {
+		t.Fatal("accepted default without a configured resolver")
+	}
+	key := strings.Repeat("x", 64)
+	if cfg, err := loadConfigText(t, header+key+` = "default"`); err != nil || cfg.Browser.ProfileResolvers[key] != "default" {
+		t.Fatalf("64-character profile mapping failed: %v", err)
+	}
+}
+
 func TestInstitutionEditsKeepLibKeyPrivateUntilRestart(t *testing.T) {
 	edit := openFixture(t, writeEditFixture(t, `access_mode = "assisted"
 [browser]

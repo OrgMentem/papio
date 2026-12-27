@@ -53,10 +53,10 @@ const BrowserHostHelloMethod = "browser.host_hello"
 
 // BrowserHostHello is the BrowserHostHelloMethod request body.
 type BrowserHostHello struct {
-	SessionID       string   `json:"session_id"`
-	Features        []string `json:"features"`
-	DownloadSpool   string   `json:"download_spool,omitempty"`
-	ResolverProfile string   `json:"resolver_profile,omitempty"`
+	SessionID     string   `json:"session_id"`
+	Features      []string `json:"features"`
+	DownloadSpool string   `json:"download_spool,omitempty"`
+	ProfileID     *string  `json:"profile_id,omitempty"`
 }
 
 type SubmitResult struct {
@@ -2311,18 +2311,22 @@ func browserHostHello(raw json.RawMessage, system *bootstrap.System) ([]byte, *i
 	if err := ipc.DecodeParams(raw, &params); err != nil {
 		return badParams(err)
 	}
-	system.Browser.HostHello(params.SessionID, params.Features, params.DownloadSpool, params.ResolverProfile)
+	system.Browser.HostHello(params.SessionID, params.Features, params.DownloadSpool, params.ProfileID)
 	return marshal(struct{}{})
 }
 
 func browserSync(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
 	var params struct {
-		SessionID string            `json:"session_id,omitempty"`
-		Goodbye   bool              `json:"goodbye,omitempty"`
-		Messages  []json.RawMessage `json:"messages,omitempty"`
+		SessionID      string            `json:"session_id,omitempty"`
+		RequireProfile bool              `json:"require_profile,omitempty"`
+		Goodbye        bool              `json:"goodbye,omitempty"`
+		Messages       []json.RawMessage `json:"messages,omitempty"`
 	}
 	if err := ipc.DecodeParams(raw, &params); err != nil {
 		return badParams(err)
+	}
+	if params.RequireProfile && !system.Browser.HasProfileDeclaration(params.SessionID) {
+		return badParams(errors.New("missing browser host profile declaration; reconnect the native host"))
 	}
 	outbound, err := system.Browser.Sync(ctx, params.SessionID, params.Goodbye, params.Messages)
 	if err != nil {

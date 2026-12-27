@@ -662,11 +662,57 @@ func frameLength(data []byte) int {
 	return 4 + int(binary.LittleEndian.Uint32(data[:4]))
 }
 
+func TestBrowserProfileHostHello(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"p-17_a", `"p-17_a"`},
+		{"", `""`},
+		{" p-17_a", `""`},
+		{strings.Repeat("x", 65), `""`},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			t.Setenv("BROWSER_PROFILE_ID", tc.input)
+			t.Setenv("BROWSER_DOWNLOAD_SPOOL", "")
+			id, err := takeBrowserProfileID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if again, err := takeBrowserProfileID(); err != nil || again != nil {
+				t.Fatal("daemon autostart would inherit the browser profile ID")
+			}
+			syncer := serveHostRPC(t, "browser.host_hello", func(params json.RawMessage) ([]byte, *ipc.RPCError) {
+				var hello struct {
+					SessionID string          `json:"session_id"`
+					Features  []string        `json:"features"`
+					ProfileID json.RawMessage `json:"profile_id"`
+				}
+				if err := ipc.DecodeParams(params, &hello); err != nil || string(hello.ProfileID) != tc.want {
+					t.Errorf("host hello profile_id = %s, want %s: %v", hello.ProfileID, tc.want, err)
+				}
+				return []byte(`{}`), nil
+			})
+			if err := syncer.hostHello(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+			if !syncer.request(false, nil).RequireProfile {
+				t.Fatal("profiled browser could rejoin as shared after a daemon restart")
+			}
+		})
+	}
+}
+
 // serveSyncRPC runs a real ipc.Server answering browser.sync with handle, and
 // returns an ipcSyncer wired to it. This exercises the production
 // classification in ipcSyncer.Sync, which every other test in this file
 // bypasses with fakeSyncer.
 func serveSyncRPC(t *testing.T, handle func(json.RawMessage) ([]byte, *ipc.RPCError)) *ipcSyncer {
+	t.Helper()
+	return serveHostRPC(t, syncMethod, handle)
+}
+
+func serveHostRPC(t *testing.T, method string, handle func(json.RawMessage) ([]byte, *ipc.RPCError)) *ipcSyncer {
 	t.Helper()
 	// A unix socket path is capped near 104 bytes, and t.TempDir() embeds the
 	// full subtest name, so use a short directory of our own.
@@ -679,7 +725,7 @@ func serveSyncRPC(t *testing.T, handle func(json.RawMessage) ([]byte, *ipc.RPCEr
 	ctx, cancel := context.WithCancel(context.Background())
 	var handled atomic.Bool
 	server := &ipc.Server{SocketPath: socket, Handler: ipc.HandlerFunc(func(_ context.Context, request ipc.Request) ([]byte, *ipc.RPCError) {
-		if request.Method != syncMethod {
+		if request.Method != method {
 			return nil, &ipc.RPCError{Code: "unknown_method", Message: "unexpected method"}
 		}
 		handled.Store(true)
@@ -700,7 +746,7 @@ func serveSyncRPC(t *testing.T, handle func(json.RawMessage) ([]byte, *ipc.RPCEr
 		// A missing pipe is also a fatal transport error. Require the fixture
 		// response to have run so fatal-result cases cannot pass for that reason.
 		if !handled.Load() {
-			t.Error("browser.sync never reached the test daemon")
+			t.Errorf("%s never reached the test daemon", method)
 		}
 	})
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)

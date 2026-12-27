@@ -5,7 +5,9 @@
 // by itself — that only happens here, explicitly.
 
 import {
-  chromeBackend,
+  migrateManagedState,
+  publisherHost,
+  STORAGE_KEY,
   ALL_SITES_ORIGIN,
   CATCH_UP_ENABLED_KEY,
   IN_PAGE_TOAST_KEY,
@@ -117,7 +119,15 @@ const LIBRARY_RESOLVERS: Source[] = [
 type PermissionSnapshot = {
   origins: readonly string[];
   allSitesGranted: boolean;
+  libraries: readonly string[];
 };
+
+// Options observes the worker's store. A backend load also writes the migrated
+// store back, which could overwrite a new blocker or trigger our own listener.
+const stateArea = chrome.storage.session ?? chrome.storage.local;
+async function readOptionsStore(): Promise<StoreShape> {
+  return migrateManagedState((await stateArea.get(STORAGE_KEY))[STORAGE_KEY]);
+}
 
 function render(
   list: HTMLUListElement,
@@ -127,21 +137,33 @@ function render(
   list.replaceChildren();
   for (const source of sources) {
     const item = document.createElement("li");
-    // One visible line: the friendly label. The exact pattern stays in the DOM
-    // for assistive tech, in the switch's accessible name, and returns on
-    // screen through the row tooltip on hover or keyboard focus.
-    item.setAttribute("data-tip", source.origin);
+    const patterns = sourceOrigins(source);
+    // Provider switches can include a second domain for PDF delivery.
+    // Show the full scope before the click, including on touch screens.
+    if (list !== sourceList) item.setAttribute("data-tip", source.origin);
 
     const meta = document.createElement("div");
     const label = document.createElement("div");
     label.className = "source-label";
     label.textContent = source.label;
-    const host = document.createElement("div");
-    host.className = "source-host";
-    host.textContent = source.origin;
-    meta.append(label, host);
+    meta.append(label);
+    for (const pattern of patterns) {
+      const host = document.createElement("div");
+      host.className = "source-host hint";
+      host.textContent = pattern;
+      meta.append(host);
+    }
 
-    const specificallyGranted = sourceOrigins(source).every((origin) => permissionSnapshot.origins.includes(origin));
+    const specificallyGranted = patterns.every((origin) => permissionSnapshot.origins.includes(origin));
+    if (list === sourceList && !specificallyGranted && !permissionSnapshot.allSitesGranted) {
+      const active = patterns.filter((pattern) => permissionSnapshot.origins.includes(pattern));
+      if (active.length) {
+        const partial = document.createElement("div");
+        partial.className = "hint";
+        partial.textContent = `Already allowed: ${active.join(", ")}. Turn on the switch to allow the remaining sites.`;
+        meta.append(partial);
+      }
+    }
     const coveredByAllSites =
       source.origin !== ALL_SITES_ORIGIN &&
       !specificallyGranted &&
@@ -161,21 +183,22 @@ function render(
     toggle.className = "switch";
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-checked", specificallyGranted ? "true" : "false");
-    toggle.setAttribute("aria-label", `Access to ${source.label} (${source.origin})`);
+    toggle.setAttribute("aria-label", `Access to ${source.label} (${patterns.join(", ")})`);
 
     toggle.addEventListener("click", () => {
       // permissions.request must be invoked directly in the trusted click
       // callback. Awaiting a state read first loses Chrome's user gesture.
       toggle.disabled = true;
-      const change: Promise<unknown> = specificallyGranted
-        ? revokeOrigins(sourceOrigins(source))
-        : chrome.permissions.request({ origins: sourceOrigins(source) });
-      const refresh = (): void => {
-        void renderPermissionLists().then(() => {
-          if (toggle.isConnected) toggle.disabled = false;
-        });
-      };
-      void change.then(refresh, refresh);
+      const change = specificallyGranted
+        ? revokeOrigins(patterns).then(() => true)
+        : chrome.permissions.request({ origins: patterns });
+      void change.catch(() => false).then(async (accepted) => {
+        await renderPermissionLists();
+        if (toggle.isConnected) toggle.disabled = false;
+        if (!accepted && list === sourceList) {
+          setProviderPermissionNotice(`The browser did not ${specificallyGranted ? "remove" : "allow"} access to ${source.label}. Check site access in your browser.`);
+        }
+      });
     });
 
     item.append(meta, toggle);
@@ -183,18 +206,23 @@ function render(
   }
 }
 
-async function grantedPermissionOrigins(): Promise<readonly string[]> {
-  return chrome.permissions.getAll().then(
-    (permissions) => permissions.origins ?? [],
-    () => [],
-  );
+async function permissionScope(): Promise<PermissionSnapshot> {
+  const [permissions, store] = await Promise.all([chrome.permissions.getAll(), readOptionsStore()]);
+  const origins = permissions.origins ?? [];
+  return { origins, allSitesGranted: origins.includes(ALL_SITES_ORIGIN), libraries: libraryPatterns(store) };
 }
 
-/** The permission patterns of the libraries the daemon configured. */
-async function configuredLibraryPatterns(): Promise<readonly string[]> {
-  return chromeBackend(chrome.storage).load().then(
-    (store) => (store.resolverOrigins ?? []).map((origin) => `${origin}/*`),
-    () => [],
+function libraryPatterns(store: StoreShape): string[] {
+  return (store.resolverOrigins ?? []).map((origin) => `${origin}/*`);
+}
+
+/** Include popup grants and sites with no packaged adapter, never a library
+ * or a manifest host. Firefox can report the latter as optional grants. */
+function individualSites(origins: readonly string[], libraries: readonly string[]): string[] {
+  return origins.filter((origin) =>
+    /^https:\/\/[^/*]+\/\*$/.test(origin) &&
+    !libraries.includes(origin) &&
+    !coveredByManifest(origin),
   );
 }
 
@@ -210,8 +238,8 @@ async function configuredLibraryPatterns(): Promise<readonly string[]> {
  *
  * Chrome removes every grant a named pattern contains, so the all-sites
  * pattern is named only when it is granted. */
-async function revokeOrigins(patterns: readonly string[]): Promise<readonly string[]> {
-  const [granted, libraries] = await Promise.all([grantedPermissionOrigins(), configuredLibraryPatterns()]);
+async function revokeOrigins(patterns: readonly string[], scope?: PermissionSnapshot): Promise<readonly string[]> {
+  const { origins: granted, libraries } = scope ?? await permissionScope();
   const named = patterns.filter((pattern) => pattern !== ALL_SITES_ORIGIN || granted.includes(pattern));
   const wildcards = named.filter((pattern) => pattern !== ALL_SITES_ORIGIN);
   const origins = [
@@ -240,11 +268,16 @@ async function revokeOrigins(patterns: readonly string[]): Promise<readonly stri
  * (or a provider wildcard) also removes the grants it contains, so those are
  * requested again. Returns false when the browser did not give them back. */
 async function revokeProviderAccess(providers: readonly string[]): Promise<boolean> {
-  const [before, libraries] = await Promise.all([grantedPermissionOrigins(), configuredLibraryPatterns()]);
-  const revoked = await revokeOrigins(
-    [...providers, ALL_SITES_ORIGIN].filter((origin) => !libraries.includes(origin)),
-  );
-  const after = await grantedPermissionOrigins();
+  const scope = await permissionScope();
+  const { origins: before, libraries } = scope;
+  // Firefox accepts removal of its manifest grants, including the library
+  // domains that also appear in the adapter list. Keep those out up front.
+  const revoked = await revokeOrigins([
+    ...providers.filter((origin) => !libraries.includes(origin) && !coveredByManifest(origin)),
+    ...individualSites(before, libraries),
+    ALL_SITES_ORIGIN,
+  ], scope);
+  const after = (await chrome.permissions.getAll()).origins ?? [];
   const lost = before.filter(
     (origin) =>
       (coveredByManifest(origin) || libraries.includes(origin)) &&
@@ -265,17 +298,17 @@ function wireProviderBulk(sources: readonly Source[]): void {
     grantAll.addEventListener("click", () => {
       // permissions.request must reach Chrome before any await.
       const change = chrome.permissions.request({ origins });
-      void change.then(
-        () => void renderPermissionLists(),
-        () => void renderPermissionLists(),
-      );
+      void change.catch(() => false).then(async (allowed) => {
+        await renderPermissionLists();
+        if (!allowed) setProviderPermissionNotice("The browser did not allow all listed providers. Check the switches below.");
+      });
     });
   }
   if (revokeAll instanceof HTMLButtonElement) {
     revokeAll.addEventListener("click", () => {
       void revokeProviderAccess(origins).then(
         (libraryKept) => void renderPermissionLists(true, libraryKept),
-        () => void renderPermissionLists(true),
+        () => setProviderPermissionNotice("Could not revoke all provider access. Check site access in your browser."),
       );
     });
   }
@@ -670,7 +703,7 @@ async function renderDaemonFooter(): Promise<void> {
   try {
     // Share the popup's persisted bridge-state read rather than opening a
     // second native connection from this page.
-    daemon = await chromeBackend(chrome.storage).load();
+    daemon = await readOptionsStore();
   } catch {
     // A storage failure is indistinguishable from an unavailable daemon here.
   }
@@ -712,19 +745,24 @@ async function renderDaemonFooter(): Promise<void> {
 
 // Keep static and dynamic wildcard coverage on identical match semantics so
 // the options page cannot disagree about whether an origin is already usable.
-function coveredByPatterns(origin: string, patterns: readonly string[]): boolean {
+function coveringPattern(origin: string, patterns: readonly string[], broaderOnly = false): string | undefined {
   let host: string;
   try {
     host = new URL(origin).host;
   } catch {
-    return false;
+    return;
   }
-  return patterns.some((pattern) => {
+  return patterns.find((pattern) => {
+    if (broaderOnly && pattern === origin) return false;
     if (pattern === ALL_SITES_ORIGIN) return true;
     const m = /^https:\/\/(\*\.)?([^/*]+)\/\*$/.exec(pattern);
     if (!m) return false;
     return m[1] ? host === m[2] || host.endsWith(`.${m[2]}`) : host === m[2];
   });
+}
+
+function coveredByPatterns(origin: string, patterns: readonly string[]): boolean {
+  return coveringPattern(origin, patterns) !== undefined;
 }
 
 function coveredByManifest(origin: string): boolean {
@@ -798,14 +836,11 @@ function setConfiguredResolversNotice(message: string | null): void {
 // Render the user's configured resolver origins (from the daemon, via hello_ack)
 // that aren't already covered by a static wildcard. Each is grantable exactly
 // like a provider source, so institution identity stays in config, not code.
-async function renderConfiguredResolvers(permissionSnapshot: PermissionSnapshot): Promise<void> {
+function renderConfiguredResolvers(permissionSnapshot: PermissionSnapshot, store: StoreShape | undefined): void {
   const list = document.getElementById("configured-resolvers");
   if (!(list instanceof HTMLUListElement)) return;
   const section = document.getElementById("configured-resolvers-section");
-  let store: StoreShape;
-  try {
-    store = await chromeBackend(chrome.storage).load();
-  } catch {
+  if (!store) {
     if (section instanceof HTMLElement) section.hidden = false;
     list.replaceChildren();
     setConfiguredResolversNotice("papio could not load your library resolvers");
@@ -828,28 +863,179 @@ async function renderConfiguredResolvers(permissionSnapshot: PermissionSnapshot)
 const allSitesList = document.getElementById("all-sites-access");
 const sourceList = document.getElementById("sources");
 const libraryResolverList = document.getElementById("library-resolvers");
+const publisherInput = document.querySelector<HTMLInputElement>("#publisher-host")!;
+const publisherSubmit = document.querySelector<HTMLButtonElement>("#allow-site")!;
+const publisherScope = document.getElementById("publisher-scope")!;
+const publisherHint = publisherScope.textContent;
+const publisherForm = document.getElementById("publisher-form")!;
+const publisherList = document.getElementById("publisher-sites")!;
+const publisherMessage = document.getElementById("publisher-message")!;
+let snapshot: PermissionSnapshot | undefined;
+let permissionGeneration = 0;
+let changingSite = false;
+
+function publisherNotice(message = "", degraded = true): void {
+  publisherMessage.hidden = !message;
+  publisherMessage.textContent = message;
+  publisherMessage.dataset.tone = degraded ? "degraded" : "success";
+}
+
+function previewPublisher(): string | undefined {
+  const value = publisherInput.value.trim();
+  const host = publisherHost(value);
+  publisherSubmit.disabled = true;
+  publisherInput.setAttribute("aria-invalid", String(!!value && !host));
+  publisherScope.toggleAttribute("data-invalid", !!value && !host);
+  if (!host) {
+    publisherScope.textContent = value ? "Enter a hostname such as journals.example.org, without a path or wildcard." : publisherHint;
+    return;
+  }
+  const origin = `https://${host}/*`;
+  if (!snapshot) {
+    publisherScope.textContent = `Cannot verify access to ${origin} yet.`;
+    return;
+  }
+  const grant = coveringPattern(origin, snapshot.origins);
+  if (grant) {
+    publisherScope.textContent = `Already allowed by ${grant}`;
+    return;
+  }
+  publisherScope.textContent = `Allow ${origin} only`;
+  publisherSubmit.disabled = changingSite;
+  return origin;
+}
+
+function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | undefined): void {
+  const focused = document.activeElement;
+  const focusOrigin = focused instanceof HTMLButtonElement ? focused.dataset.origin : undefined;
+  publisherList.replaceChildren();
+  const sites = new Set<string>();
+  for (const host of store?.blockedProviderHosts ?? []) {
+    const normalized = publisherHost(host);
+    if (normalized) sites.add(`https://${normalized}/*`);
+  }
+  if (store) {
+    for (const origin of individualSites(current.origins, current.libraries)) sites.add(origin);
+  }
+  for (const origin of sites) {
+    const granted = current.origins.includes(origin);
+    const broader = coveringPattern(origin, current.origins, true);
+    const item = document.createElement("li");
+    const meta = document.createElement("div");
+    const label = document.createElement("span");
+    label.className = "source-label";
+    label.textContent = origin;
+    const status = document.createElement("span");
+    status.className = "hint";
+    if (broader) status.textContent = `${granted ? "Also allowed" : "Allowed"} by ${broader}`;
+    else if (granted) status.textContent = "Allowed";
+    else {
+      status.classList.add("waiting");
+      status.textContent = "Waiting for access";
+    }
+    meta.append(label, status);
+    item.append(meta);
+    publisherList.append(item);
+    if (!granted && broader) continue;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn";
+    button.dataset.origin = origin;
+    button.dataset.action = granted ? "revoke" : "allow";
+    button.textContent = granted ? "Revoke" : "Allow";
+    button.setAttribute("aria-label", `${button.textContent} access to ${new URL(origin).hostname}`);
+    button.disabled = changingSite;
+    button.addEventListener("click", () => void changeSite(origin, granted));
+    item.append(button);
+    if (origin === focusOrigin) button.focus({ preventScroll: true });
+  }
+  previewPublisher();
+}
+
+// Keep the request in the click/submit gesture. The worker already listens
+// for onAdded and resumes the specific waiting tabs; never open another tab.
+async function changeSite(origin: string, revoke: boolean): Promise<void> {
+  if (changingSite) return;
+  changingSite = true;
+  publisherNotice(revoke ? `Removing ${origin}…` : `Waiting for the browser to allow ${origin}…`, false);
+  publisherSubmit.disabled = true;
+  for (const button of publisherList.querySelectorAll("button")) button.disabled = true;
+  const request = { origins: [origin] };
+  try {
+    if (revoke) await chrome.permissions.remove(request);
+    else await chrome.permissions.request(request);
+  } catch {
+    // Browser refusals can reject or resolve false. Re-read actual access in
+    // either case, including a remove that succeeded without changing it.
+  }
+  changingSite = false;
+  const current = await renderPermissionLists();
+  if (!current) return;
+  const granted = current.origins.includes(origin);
+  const broader = coveringPattern(origin, current.origins, true);
+  if (revoke && granted) {
+    publisherNotice(`Access to ${origin} is still active. Check site access in your browser.`);
+  } else if (broader) {
+    publisherNotice(`${origin} stays accessible through ${broader}.`);
+  } else if (!revoke && !granted) {
+    publisherNotice(`The browser did not allow ${origin}. Try again or check site access in your browser.`);
+  } else {
+    publisherNotice(revoke ? `Removed access to ${origin}` : `Allowed ${origin}`, false);
+    if (!revoke && publisherHost(publisherInput.value) === new URL(origin).hostname) {
+      publisherInput.value = "";
+      previewPublisher();
+    }
+  }
+  if (document.activeElement === document.body) {
+    const next = Array.from(publisherList.querySelectorAll("button")).find((button) => button.dataset.origin === origin);
+    (next ?? publisherInput).focus({ preventScroll: true });
+  }
+}
+
+publisherInput.addEventListener("input", () => {
+  publisherNotice();
+  previewPublisher();
+});
+publisherForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const origin = previewPublisher();
+  if (origin) void changeSite(origin, false);
+});
 
 async function renderPermissionLists(
   reportAllSitesStillActive = false,
   libraryKept = true,
-): Promise<void> {
-  let origins: readonly string[];
-  try {
-    const permissions = await chrome.permissions.getAll();
-    origins = permissions.origins ?? [];
-  } catch {
-    if (reportAllSitesStillActive) {
-      setProviderPermissionNotice(
-        "papio could not confirm that all-sites access was revoked. Turn it off with the All-sites access control above.",
-      );
-    }
+): Promise<PermissionSnapshot | undefined> {
+  const generation = ++permissionGeneration;
+  const [permissions, store] = await Promise.all([
+    chrome.permissions.getAll().catch(() => undefined),
+    readOptionsStore().catch(() => undefined),
+  ]);
+  if (generation !== permissionGeneration) return;
+  for (const button of document.querySelectorAll<HTMLButtonElement>("#provider-bulk button")) {
+    button.disabled = !permissions || (!store && button.id === "revoke-all");
+  }
+  if (!permissions) {
+    snapshot = undefined;
+    publisherList.replaceChildren();
+    sourceList?.replaceChildren();
+    allSitesList?.replaceChildren();
+    libraryResolverList?.replaceChildren();
+    document.getElementById("configured-resolvers")?.replaceChildren();
+    previewPublisher();
+    publisherNotice("Could not check site access. Reload settings to try again.");
     return;
   }
 
+  const origins = permissions.origins ?? [];
   const permissionSnapshot: PermissionSnapshot = {
     origins,
     allSitesGranted: origins.includes(ALL_SITES_ORIGIN),
+    libraries: store ? libraryPatterns(store) : [],
   };
+  snapshot = store ? permissionSnapshot : undefined;
+  renderPublisherSites(permissionSnapshot, store);
+  if (!store) publisherNotice("Could not load individual sites. Reload settings to try again.");
   if (allSitesList instanceof HTMLUListElement) {
     render(allSitesList, ALL_SITES_SOURCES, permissionSnapshot);
   }
@@ -859,7 +1045,7 @@ async function renderPermissionLists(
   if (libraryResolverList instanceof HTMLUListElement) {
     render(libraryResolverList, LIBRARY_RESOLVERS, permissionSnapshot);
   }
-  void renderConfiguredResolvers(permissionSnapshot);
+  renderConfiguredResolvers(permissionSnapshot, store);
   // Gated on the all-sites grant this function just read, so every grant and
   // revoke path applies it here rather than each call site remembering to.
   void applyInPageToastGrant(permissionSnapshot.allSitesGranted);
@@ -870,11 +1056,34 @@ async function renderPermissionLists(
         ? null
         : "Library access also ended. Allow your library resolver again, or reload the extension.",
   );
+  return snapshot;
 }
 
 if (sourceList instanceof HTMLUListElement) {
   wireProviderBulk(PROVIDER_SOURCES);
 }
+function refreshPermissions(): void {
+  // A request in progress always re-reads the full snapshot when it settles.
+  if (changingSite) return;
+  publisherNotice();
+  void renderPermissionLists();
+}
+chrome.permissions.onAdded.addListener(refreshPermissions);
+chrome.permissions.onRemoved.addListener(refreshPermissions);
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (changingSite || area !== (chrome.storage.session ? "session" : "local")) return;
+  const change = changes[STORAGE_KEY];
+  if (!change) return;
+  // Most writes are job progress. Do not replace focused controls for those.
+  for (const key of ["blockedProviderHosts", "resolverOrigins"] as const) {
+    const before = (change.oldValue as Partial<StoreShape> | undefined)?.[key];
+    const after = (change.newValue as Partial<StoreShape> | undefined)?.[key];
+    if (before === after || (Array.isArray(before) && Array.isArray(after) &&
+        before.length === after.length && before.every((value, index) => value === after[index]))) continue;
+    void renderPermissionLists();
+    return;
+  }
+});
 void renderPermissionLists();
 wireTermsConsent();
 void renderTermsConsent();

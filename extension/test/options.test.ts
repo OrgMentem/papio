@@ -7,7 +7,7 @@ import { Window } from "happy-dom";
 
 import { adapters, adapterSupportsHost } from "../src/adapters/types";
 import type { Source } from "../src/options";
-import { PAGE_CAPTURE_CONSENT_KEY } from "../src/state";
+import { MANAGED_STATE_VERSION, PAGE_CAPTURE_CONSENT_KEY, STORAGE_KEY } from "../src/state";
 
 const ALL_SITES_ORIGIN = "https://*/*";
 let importSerial = 0;
@@ -19,6 +19,9 @@ interface OptionsPage {
   permissionRemovals: string[][];
   containsCalls: string[][];
   grantedOrigins: Set<string>;
+  notifyAdded(): void;
+  notifyRemoved(): void;
+  setBlockedHosts(hosts: string[]): void;
   storageValues: Record<string, unknown>;
   runtimeMessages: Array<{ type: string; request: Record<string, unknown> }>;
   storageGetKeys: string[];
@@ -36,6 +39,8 @@ interface OptionsPageOptions {
   firefox?: boolean;
   /** `permissions.request` fails, as without a user gesture. */
   requestFails?: boolean;
+  requestDenied?: boolean;
+  permissionReadFails?: boolean;
   pageCaptureConsent?: boolean;
   storageSetFails?: Set<string>;
   storageGetFails?: Set<string>;
@@ -83,6 +88,9 @@ async function optionsDocument(options: OptionsPageOptions = {}): Promise<Option
   const containsCalls: string[][] = [];
   const grantedOrigins = new Set(options.origins ?? []);
   const removeTakesEffect = options.removeTakesEffect ?? true;
+  let notifyAdded: () => void;
+  let notifyRemoved: () => void;
+  let storageChanged: (changes: Record<string, chrome.storage.StorageChange>, area: string) => void;
   const runtimeMessages: Array<{ type: string; request: Record<string, unknown> }> = [];
   const storageGetKeys: string[] = [];
   const storageSetKeys: string[] = [];
@@ -104,10 +112,16 @@ async function optionsDocument(options: OptionsPageOptions = {}): Promise<Option
           containsCalls.push([...origins]);
           return containsRequestedOrigins(origins, grantedOrigins);
         },
-        getAll: async () => ({ origins: [...grantedOrigins] }),
+        onAdded: { addListener: (callback: () => void) => { notifyAdded = callback; } },
+        onRemoved: { addListener: (callback: () => void) => { notifyRemoved = callback; } },
+        getAll: async () => {
+          if (options.permissionReadFails) throw new Error("permissions unavailable");
+          return { origins: [...grantedOrigins] };
+        },
         request: async ({ origins }: { origins: string[] }) => {
           permissionRequests.push([...origins]);
           if (options.requestFails) throw new Error("This function must be called during a user gesture");
+          if (options.requestDenied) return false;
           for (const origin of origins) grantedOrigins.add(origin);
           return true;
         },
@@ -132,6 +146,7 @@ async function optionsDocument(options: OptionsPageOptions = {}): Promise<Option
         },
       },
       storage: {
+        onChanged: { addListener: (callback: typeof storageChanged) => { storageChanged = callback; } },
         session: {
           get: async (key?: unknown) => {
             if (options.storageGetFails?.has("__any__") || options.storageGetFails?.has("papio_state_v1")) throw new Error("storage unavailable");
@@ -182,6 +197,14 @@ async function optionsDocument(options: OptionsPageOptions = {}): Promise<Option
     permissionRemovals,
     containsCalls,
     grantedOrigins,
+    notifyAdded: () => notifyAdded(),
+    notifyRemoved: () => notifyRemoved(),
+    setBlockedHosts(hosts) {
+      const oldValue = storageValues[STORAGE_KEY];
+      const newValue = { version: MANAGED_STATE_VERSION, activeJobs: [], blockedProviderHosts: hosts };
+      storageValues[STORAGE_KEY] = newValue;
+      storageChanged({ [STORAGE_KEY]: { oldValue, newValue } }, "session");
+    },
     runtimeMessages,
     storageGetKeys,
     storageSetKeys,
@@ -204,44 +227,136 @@ test("renders an ungranted switch for every registered adapter host", async () =
   }
 });
 
-test("a permission row spends one visible line and keeps the exact pattern reachable", async () => {
+function enterHost(page: OptionsPage, value: string): HTMLButtonElement {
+  const input = page.document.querySelector<HTMLInputElement>("#publisher-host")!;
+  input.value = value;
+  input.dispatchEvent(new Event("input"));
+  return page.document.querySelector<HTMLButtonElement>("#allow-site")!;
+}
+
+function siteAction(page: OptionsPage, host: string): HTMLButtonElement | null {
+  return page.document.querySelector(`#publisher-sites button[data-origin="https://${host}/*"]`);
+}
+
+test("sets up a single unlisted publisher before a job and revokes it after reopening settings", async () => {
   const page = await optionsDocument();
-  const origin = "https://*.journals.sagepub.com/*";
-  const row = sourceRow(page.document, "sources", origin);
-  expect(row).toBeDefined();
-
-  // Hover and keyboard focus both read the pattern off the row itself.
-  expect(row?.getAttribute("data-tip")).toBe(origin);
-
-  // The friendly label is the only line that costs pixels.
-  const label = row?.querySelector(".source-label") as HTMLElement;
-  expect(label.textContent).toBe("SAGE Journals");
-  const host = row?.querySelector(".source-host") as HTMLElement;
-  expect(host.textContent).toBe(origin);
-  const hostStyle = page.document.defaultView!.getComputedStyle(host);
-  expect(hostStyle.position).toBe("absolute");
-  expect(hostStyle.height).toBe("1px");
-  expect(hostStyle.clipPath).toBe("inset(50%)");
-
-  // Off-screen, never out of the accessibility tree.
-  expect(host.getAttribute("aria-hidden")).toBeNull();
-  expect(host.hidden).toBe(false);
-
-  // The switch's accessible name still carries friendly name and pattern.
-  const name = row?.querySelector("button[role='switch']")?.getAttribute("aria-label");
-  expect(name).toBe(`Access to SAGE Journals (${origin})`);
+  const origin = "https://papers.press.example/*";
+  const allow = enterHost(page, " Papers.PRESS.example ");
+  expect(page.permissionRequests).toEqual([]);
+  expect(page.document.querySelector("#publisher-scope")?.textContent).toContain(origin);
+  allow.click();
+  // Chrome loses the gesture even after a single await.
+  expect(page.permissionRequests).toEqual([[origin]]);
+  await settle();
+  expect(page.document.querySelector("#publisher-sites")?.textContent).toContain("Allowed");
+  expect(enterHost(page, "papers.press.example").disabled).toBe(true);
+  const reopened = await optionsDocument({ origins: [...page.grantedOrigins] });
+  siteAction(reopened, "papers.press.example")!.click();
+  await settle();
+  expect(reopened.permissionRemovals).toEqual([[origin]]);
+  expect(siteAction(reopened, "papers.press.example")).toBeNull();
+  expect(reopened.grantedOrigins.has(origin)).toBe(false);
 });
 
-test("a row with no switch still exposes its pattern to hover and assistive tech", async () => {
-  const page = await optionsDocument({ origins: [ALL_SITES_ORIGIN] });
-  const origin = "https://*.journals.sagepub.com/*";
-  const row = sourceRow(page.document, "sources", origin);
+test("never expands a typed site into a wildcard, URL, port, credential or delivery grant", async () => {
+  const page = await optionsDocument();
+  for (const value of ["*", "*.example.org", "https://*/*", "http://example.org", "example.org:443", "user@example.org", "example.org/path", "example.org?x", "example..org", "127.0.0.1", "localhost"]) {
+    expect(enterHost(page, value).disabled).toBe(true);
+    page.document.querySelector("#publisher-form")!.dispatchEvent(new Event("submit", { cancelable: true }));
+  }
+  expect(page.permissionRequests).toEqual([]);
+  enterHost(page, "www.sciencedirect.com").click();
+  expect(page.permissionRequests).toEqual([["https://www.sciencedirect.com/*"]]);
+  await settle();
+});
 
-  expect(row?.querySelector("button[role='switch']")).toBeNull();
-  expect(row?.getAttribute("data-tip")).toBe(origin);
-  expect(row?.querySelector(".source-host")?.getAttribute("aria-hidden")).toBeNull();
-  // The consequence copy is not a pattern restatement, so it stays visible.
-  expect(row?.querySelector(".hint")?.textContent).toContain("Covered by all-sites access");
+test("lists every stored blocker once and follows worker and browser changes without another prompt", async () => {
+  const host = "waiting.example";
+  const origin = `https://${host}/*`;
+  const page = await optionsDocument({ storageSeed: {
+    [STORAGE_KEY]: { version: MANAGED_STATE_VERSION, activeJobs: [], blockedProviderHosts: [host, host, "*.example", "a.example", "b.example", "c.example", "d.example"] },
+  } });
+  expect(page.document.querySelectorAll("#publisher-sites li")).toHaveLength(5);
+  expect(siteAction(page, host)?.textContent).toBe("Allow");
+  siteAction(page, host)!.click();
+  expect(page.permissionRequests).toEqual([[origin]]);
+  await settle();
+  expect(siteAction(page, host)?.textContent).toBe("Revoke");
+  page.setBlockedHosts(["next.example"]);
+  await settle();
+  expect(siteAction(page, "next.example")?.textContent).toBe("Allow");
+  page.grantedOrigins.delete(origin);
+  page.notifyRemoved();
+  await settle();
+  expect(siteAction(page, host)).toBeNull();
+  page.grantedOrigins.add("https://next.example/*");
+  page.notifyAdded();
+  await settle();
+  expect(siteAction(page, "next.example")?.textContent).toBe("Revoke");
+  expect(page.permissionRequests).toEqual([[origin]]);
+  expect(page.runtimeMessages).toEqual([]);
+});
+
+for (const requestFails of [false, true])
+  test(`a ${requestFails ? "rejected" : "declined"} site request keeps the blocker actionable`, async () => {
+    const page = await optionsDocument({ requestFails, requestDenied: true });
+    page.setBlockedHosts(["waiting.example"]);
+    await settle();
+    siteAction(page, "waiting.example")!.click();
+    await settle();
+    expect(page.document.querySelector("#publisher-message")?.textContent).toContain("did not allow https://waiting.example/*");
+    expect(siteAction(page, "waiting.example")?.disabled).toBe(false);
+    expect(siteAction(page, "waiting.example")?.textContent).toBe("Allow");
+    expect(page.grantedOrigins.size).toBe(0);
+  });
+
+test("removing an overlapping single-site grant explains the wider access that remains", async () => {
+  const wildcard = "https://*.press.example/*";
+  const site = "https://papers.press.example/*";
+  const page = await optionsDocument({ origins: [site, wildcard] });
+  siteAction(page, "papers.press.example")!.click();
+  await settle();
+  expect(page.permissionRemovals).toEqual([[site]]);
+  expect([...page.grantedOrigins]).toEqual([wildcard]);
+  expect(page.document.querySelector("#publisher-message")?.textContent).toContain(wildcard);
+});
+
+test("a browser refusal to revoke keeps the active site visible", async () => {
+  const page = await optionsDocument({ origins: ["https://press.example/*"], removeTakesEffect: false });
+  siteAction(page, "press.example")!.click();
+  await settle();
+  expect(siteAction(page, "press.example")?.textContent).toBe("Revoke");
+  expect(page.document.querySelector("#publisher-message")?.textContent).toContain("still active");
+});
+
+test("a failed browser permission check does not present unknown access as denied", async () => {
+  const page = await optionsDocument({ permissionReadFails: true });
+  expect(page.document.querySelector("#publisher-message")?.textContent).toContain("Could not check site access");
+  expect(enterHost(page, "press.example").disabled).toBe(true);
+  expect(page.permissionRequests).toEqual([]);
+});
+
+for (const grant of ["https://*.press.example/*", ALL_SITES_ORIGIN])
+  test(`shows coverage by ${grant} without offering to revoke the wider permission`, async () => {
+    const page = await optionsDocument({ origins: [grant] });
+    page.setBlockedHosts(["papers.press.example"]);
+    await settle();
+    expect(page.document.querySelector("#publisher-sites")?.textContent).toContain(`Allowed by ${grant}`);
+    expect(siteAction(page, "papers.press.example")).toBeNull();
+    expect(enterHost(page, "papers.press.example").disabled).toBe(true);
+    expect(page.document.querySelector("#publisher-scope")?.textContent).toContain(grant);
+    expect(page.permissionRequests).toEqual([]);
+    expect(page.permissionRemovals).toEqual([]);
+  });
+
+test("a provider switch shows its domain and delivery scope before the prompt", async () => {
+  const page = await optionsDocument();
+  const row = sourceRow(page.document, "sources", SCIENCEDIRECT)!;
+  const name = row.querySelector("button")!.getAttribute("aria-label");
+  for (const pattern of [SCIENCEDIRECT, SCIENCEDIRECT_DELIVERY]) {
+    expect(row.textContent).toContain(pattern);
+    expect(name).toContain(pattern);
+  }
 });
 
 test("derives unique origins and retains every PsycNet host", async () => {
@@ -280,6 +395,7 @@ test("granting ScienceDirect also grants its PDF delivery host from the same row
 
 test("a ScienceDirect grant from before its delivery host reads as off and completes on click", async () => {
   const page = await optionsDocument({ origins: [SCIENCEDIRECT] });
+  expect(sourceRow(page.document, "sources", SCIENCEDIRECT)?.textContent).toContain(`Already allowed: ${SCIENCEDIRECT}`);
   const toggle = sourceRow(page.document, "sources", SCIENCEDIRECT)?.querySelector("button[role='switch']") as HTMLButtonElement;
   expect(toggle.getAttribute("aria-checked")).toBe("false");
   toggle.click();
@@ -603,6 +719,20 @@ test("revoking all-sites access clears the stored opt-in", async () => {
 
 const requiredHosts = (): string[] =>
   JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8")).host_permissions;
+
+for (const firefox of [false, true])
+  test(`revoke all includes an unlisted site and keeps resolver access on ${firefox ? "Firefox" : "Chrome"}`, async () => {
+    const kept = [...requiredHosts(), "https://library.example/*"];
+    const page = await optionsDocument({
+      firefox, manifestHosts: requiredHosts(), resolverOrigins: ["https://library.example"],
+      origins: [...kept, "https://unlisted.example/*"],
+    });
+    expect(page.document.querySelectorAll("#publisher-sites li")).toHaveLength(1);
+    page.document.querySelector<HTMLButtonElement>("#revoke-all")!.click();
+    await settle();
+    expect([...page.grantedOrigins].sort()).toEqual([...kept].sort());
+    expect(page.permissionRequests).toEqual([]);
+  });
 
 for (const allSites of [false, true])
   test(`revoke all in Chrome keeps the required hosts and the library, all-sites ${allSites ? "on" : "off"}`, async () => {

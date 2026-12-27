@@ -34,7 +34,7 @@ func TestDownloadSpoolFollowsHolderAndPreservesOriginal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.HostHello(other, protocol.HostRelayedFeatures, spool, "")
+	b.HostHello(other, protocol.HostRelayedFeatures, spool, nil)
 	runSyncAs(t, b, other, hello())
 	if _, _, err := b.RequestDevReload(other); err == nil {
 		t.Fatal("runtime reload would disable the launcher-managed extension")

@@ -290,9 +290,9 @@ type browserDownloadKey struct {
 }
 
 type hostDeclaration struct {
-	features        []string
-	spool           *downloadSpool
-	resolverProfile string
+	features []string
+	spool    *downloadSpool
+	affinity resolverAffinity
 }
 
 type pendingBrowserDownload struct {
@@ -1697,8 +1697,8 @@ func (b *Bridge) finishReloadRelease(departed *browserSession) {
 
 // HostHello records the native host's decoder capabilities and optional
 // launcher settings. Only the host supplies these, before the extension's
-// hello. A resolver label selects a browser; it never authenticates one.
-func (b *Bridge) HostHello(sessionID string, features []string, spoolPath, resolverProfile string) {
+// hello. Resolve the opaque profile ID once, then discard it.
+func (b *Bridge) HostHello(sessionID string, features []string, spoolPath string, profileID *string) {
 	// Only the local host can declare a spool. Never accept a directory from
 	// an extension frame or do filesystem work under the session lock.
 	spool := privateDownloadSpool(spoolPath)
@@ -1707,14 +1707,24 @@ func (b *Bridge) HostHello(sessionID string, features []string, spoolPath, resol
 	if _, declared := b.hostDeclared[sessionID]; declared || b.knownSession(sessionID) {
 		return
 	}
-	resolverProfile = strings.TrimSpace(resolverProfile)
-	if resolverProfile != "" {
-		if _, ok := b.cfg.InstitutionFor(resolverProfile); !ok {
-			log.Printf("papio: ignoring unknown resolver profile for browser session %s", shortSession(sessionID))
-			resolverProfile = ""
+	var affinity resolverAffinity
+	if profileID != nil {
+		// Only validated config keys can match. Never treat the ID itself
+		// as a resolver, even when it happens to spell one.
+		affinity = resolverAffinity{declared: true, resolver: b.cfg.Browser.ProfileResolvers[*profileID]}
+		if affinity.resolver == "" {
+			log.Printf("papio: browser session %s has no profile mapping; use 'papio browser use' for manual selection", shortSession(sessionID))
 		}
 	}
-	b.hostDeclared[sessionID] = hostDeclaration{features: features, spool: spool, resolverProfile: resolverProfile}
+	b.hostDeclared[sessionID] = hostDeclaration{features: features, spool: spool, affinity: affinity}
+}
+
+// HasProfileDeclaration lets a profiled host detect a daemon restart between
+// its declaration and the first extension hello. Only goodbye removes it.
+func (b *Bridge) HasProfileDeclaration(sessionID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.hostDeclared[sessionID].affinity.declared
 }
 
 // helloAck builds the capability acknowledgement frame for the role this
@@ -5203,7 +5213,7 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 		HelloAt:                     now,
 		LastSyncAt:                  now,
 		Outdated:                    compareVersion(p.ExtensionVersion, MinExtensionVersion) < 0,
-		resolverProfile:             b.hostDeclared[sessionID].resolverProfile,
+		affinity:                    b.hostDeclared[sessionID].affinity,
 		adapterUpgradeRepairPending: len(p.AdapterVersions) != 0,
 	}
 	decision := b.arbitration.hello(session, now, b.materializationGenerationUnavailable.Load())
@@ -8211,8 +8221,8 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 	}
 	now := b.now()
 	if p.Evidence != "signed_out" && b.hasResolverAffinity() {
-		// Keep origin and claim attribution above authoritative. A launcher
-		// label can never turn an ambiguous probe into evidence, nor can a
+		// Keep origin and claim attribution above authoritative. A profile
+		// mapping can never turn an ambiguous probe into evidence, nor can a
 		// shared browser's probe release a different browser's queue.
 		wantedProfiles = slices.DeleteFunc(wantedProfiles, func(profile string) bool {
 			return b.resolverSession(profile, false, now) != b.arbitration.holderSession()

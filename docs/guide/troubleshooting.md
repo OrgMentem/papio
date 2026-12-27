@@ -222,7 +222,7 @@ toolbar icon shows a grey `!`. That is not a daemon problem: `papio daemon
 status` answers *ok*. Check the browser that accepted the job before
 switching. In the `browser.job_accept` event, `browser_session` gives the
 session ID prefix. `browser_route` identifies a matching resolver, a shared
-browser or a manual selection. A resolver label does not prove sign-in.
+browser or a manual selection. A profile ID does not prove sign-in.
 
 ```sh
 papio browser sessions          # holder + pending, versions, last contact
@@ -233,7 +233,11 @@ papio browser use <session-id>  # or pick one explicitly
 A manual selection overrides resolver matching for the life of that
 connection. To restore automatic routing, close the selected browser
 and reopen it. For a dedicated profile, check that the launcher passes
-the job's resolver name as `BROWSER_RESOLVER_PROFILE` to the native host.
+`BROWSER_PROFILE_ID` to the native host. Map that ID to the job's resolver
+in `[browser.profile_resolvers]`. An unknown ID does not count as a shared
+browser. Restart the daemon and reopen the browser after a mapping change.
+If sign-in succeeds but the publisher page waits, check **Options → Provider
+access** in that same browser profile.
 
 Quitting the holding browser releases the session immediately; a crashed
 holder yields within about ten seconds. If you never want a browser to hold

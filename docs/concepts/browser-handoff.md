@@ -168,10 +168,16 @@ browser receives automatic handoffs at a time. The first connection holds
 that slot initially. For new work, *papio* prefers an idle browser that
 matches the job's resolver.
 
-A launcher can set `BROWSER_RESOLVER_PROFILE` for the native host of a
-dedicated browser. Use the exact name from `[browser.resolvers.<name>]`,
-or `default` for `[browser]`. Leave it unset for a shared browser. The label
-does not sign you in or grant access to a publisher.
+For a dedicated browser, give its launcher a profile ID such as `work-2`.
+The launcher passes `BROWSER_PROFILE_ID=work-2` to the native host.
+Map that ID to a resolver in
+[`[browser.profile_resolvers]`](../reference/config-reference.md#browserprofile_resolvers).
+Only *papio* needs the resolver name. Restart the daemon and reopen the
+browser after you change the mapping.
+
+Leave the variable unset for a shared browser. An empty, invalid or
+unmapped ID requires manual selection. A profile ID does not sign you in
+or grant access to a publisher.
 
 If no matching browser has polled in the last ten seconds, *papio* can
 use a shared browser. It will not automatically send the job to a browser
@@ -340,6 +346,17 @@ and it requests no host permission for Example University's or any other
 institution's own login domain; the `cookies` removal above therefore runs
 only where you granted access to that domain, for example with **All sites**.
 Selecting delegated mode does not grant a browser permission.
+
+To set up one site before you request a paper, open *papio*'s **Options**
+in the browser profile you will use. Under **Provider access**, enter the
+publisher hostname, for example `journals.example.org`. Select **Allow site**
+and review the browser prompt. This covers HTTPS pages on that exact host.
+A separate PDF delivery host needs its own grant.
+
+If a page is already waiting for access, select **Allow** next to its host.
+*papio* retries the waiting page if its tab is still open. **Revoke** removes
+an individual grant. Check the provider switches and **All sites** if a
+broader grant still covers the host.
 
 The link to the browser carries metadata for ordinary download and handoff frames,
 plus bounded, sanitized HTML page-capture frames for diagnostics, within *papio*'s fixed message-size limit.

@@ -1549,6 +1549,8 @@ test("provider grant requests the exact normalized https origin and rejects path
 
   expect(await grantProviderAccess(" Journals.SAGEPUB.COM ")).toBe(true);
   expect(await grantProviderAccess("journals.sagepub.com/redirect")).toBe(false);
+  expect(await grantProviderAccess("*")).toBe(false);
+  expect(await grantProviderAccess("*.example.org")).toBe(false);
   expect(requested).toEqual([{ origins: ["https://journals.sagepub.com/*"] }]);
 });
 

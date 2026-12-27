@@ -35,8 +35,7 @@ type Field struct {
 }
 
 // The tables below are keyed by pattern: a dotted TOML path in which "*"
-// stands for the name in [sources.<name>], [browser.resolvers.<name>] and
-// [notify.categories.<name>].
+// stands for a map key, such as an institution name or a browser profile ID.
 
 // secretFields hold literal credentials. TestSecretLookingFieldsAreMarked
 // fails when a new credential-like key is missing here.
@@ -179,8 +178,8 @@ func (c Config) Fields() []Field {
 	return fields
 }
 
-// FieldTemplates lists the keys a new [browser.resolvers.<name>] or
-// [notify.categories.<name>] table accepts, with "*" for the name.
+// FieldTemplates describes settings under user-defined map keys, with "*"
+// for the key.
 func FieldTemplates() []Field {
 	var fields []Field
 	add := func(prefix string, zero any) {
@@ -189,6 +188,7 @@ func FieldTemplates() []Field {
 		})
 	}
 	add("browser.resolvers.*", Institution{})
+	add("browser.profile_resolvers.*", "")
 	add("notify.categories.*", NotifyCategory{})
 	return fields
 }
