@@ -25,13 +25,7 @@ func newBatchCommand(opt *options) *cobra.Command {
 		Annotations: map[string]string{"mcp:read-only": "true"},
 		Args:        cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if markdown && opt.jsonOutput {
-				return usagef("--markdown cannot be combined with --json")
-			}
-			if markdown && format != "" {
-				return usagef("--markdown cannot be combined with --format")
-			}
-			asCSV, err := wantsCSVReport(opt, format)
+			asCSV, err := wantsCSVReport(opt, format, markdown)
 			if err != nil {
 				return err
 			}
@@ -55,7 +49,7 @@ func newBatchCommand(opt *options) *cobra.Command {
 			return printBatchReport(opt, &result)
 		},
 	}
-	report.Flags().BoolVar(&markdown, "markdown", false, "emit an agent-ready Markdown digest")
+	report.Flags().BoolVar(&markdown, "markdown", false, "emit a Markdown digest with the PRISMA retrieval flow")
 	report.Flags().StringVar(&format, "format", "", "report format: text (default) or csv, one row per original record")
 	command.AddCommand(report)
 	return command

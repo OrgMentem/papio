@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"papio/internal/app"
+	"papio/internal/batch"
 	"papio/internal/bootstrap"
 	"papio/internal/ipc"
 	"papio/internal/job"
@@ -52,6 +53,13 @@ type BulkParams struct {
 	Limit    int        `json:"limit,omitempty"`
 	DryRun   bool       `json:"dry_run,omitempty"`
 	Approval string     `json:"approval,omitempty"`
+}
+
+// LabeledBulkParams uses a separate method so an old daemon can never
+// interpret a scoped recovery as a request for every matching job.
+type LabeledBulkParams struct {
+	BulkParams
+	Label string `json:"label"`
 }
 
 // BulkRow is one matched job. State is the state it was matched in.
@@ -194,9 +202,17 @@ func nonterminalStates() []string {
 // limit counts the jobs acted on, not the rows examined: jobs the verb refuses
 // stay matched, and counting them would let the oldest refusals fill every
 // page. truncated means matching jobs, or skipped rows, were left out.
-func bulkJobs(ctx context.Context, raw json.RawMessage, system *bootstrap.System, approvals *bulkApprovals) ([]byte, *ipc.RPCError) {
-	var params BulkParams
-	if err := ipc.DecodeParams(raw, &params); err != nil {
+func bulkJobs(ctx context.Context, raw json.RawMessage, system *bootstrap.System, approvals *bulkApprovals, byLabel bool) ([]byte, *ipc.RPCError) {
+	var params LabeledBulkParams
+	if byLabel {
+		if err := ipc.DecodeParams(raw, &params); err != nil {
+			return badParams(err)
+		}
+		params.Label = strings.TrimSpace(params.Label)
+		if params.Label == "" || params.Approval != "" {
+			return badParams(errors.New("a nonempty label is required and cannot be combined with approval"))
+		}
+	} else if err := ipc.DecodeParams(raw, &params.BulkParams); err != nil {
 		return badParams(err)
 	}
 	op, ok := bulkOps[params.Op]
@@ -219,9 +235,19 @@ func bulkJobs(ctx context.Context, raw json.RawMessage, system *bootstrap.System
 		}
 		return cancelApproved(ctx, system, approved)
 	}
-	filter, err := params.Filter.resolve(params.Op, op)
+	filter, err := params.Filter.resolve(params.Op, op, byLabel)
 	if err != nil {
 		return badParams(err)
+	}
+	var members map[string]bool
+	if byLabel {
+		members, err = batch.JobsByLabel(ctx, system.Jobs.S, system.Config.DataDir, params.Label)
+		if err != nil {
+			return failure(err)
+		}
+		if len(members) == 0 {
+			return marshal(BulkPage{Jobs: []BulkRow{}})
+		}
 	}
 	preview := params.DryRun || params.Op == BulkCancel
 	limit := job.EffectiveListLimit(params.Limit)
@@ -234,6 +260,9 @@ func bulkJobs(ctx context.Context, raw json.RawMessage, system *bootstrap.System
 	var approvable []job.RecoveryCandidate
 	acted, skipped := 0, 0
 	for _, row := range matched {
+		if byLabel && !members[row.JobID] {
+			continue
+		}
 		if op.eligible != nil && !op.eligible(row) {
 			continue
 		}
@@ -325,7 +354,7 @@ func cancelApproved(ctx context.Context, system *bootstrap.System, approved []jo
 	return marshal(page)
 }
 
-func (f BulkFilter) resolve(name string, op bulkOp) (job.RecoveryFilter, error) {
+func (f BulkFilter) resolve(name string, op bulkOp, byLabel bool) (job.RecoveryFilter, error) {
 	out := job.RecoveryFilter{
 		States: op.defaults, Reason: strings.TrimSpace(f.Reason),
 		TerminalReason: strings.TrimSpace(f.TerminalReason), Consumer: strings.TrimSpace(f.Consumer),
@@ -336,7 +365,7 @@ func (f BulkFilter) resolve(name string, op bulkOp) (job.RecoveryFilter, error) 
 		return out, err
 	}
 	state, since := strings.TrimSpace(f.State), strings.TrimSpace(f.Since)
-	if state == "" && out.Reason == "" && out.TerminalReason == "" && out.Provider == "" && since == "" && out.Consumer == "" {
+	if !byLabel && state == "" && out.Reason == "" && out.TerminalReason == "" && out.Provider == "" && since == "" && out.Consumer == "" {
 		return out, errors.New("at least one filter (state, reason, terminal_reason, provider, since, or consumer) is required")
 	}
 	// The failure reports print "multiple" for a column that spans several

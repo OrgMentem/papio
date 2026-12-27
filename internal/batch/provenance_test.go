@@ -65,7 +65,11 @@ func TestBuildReportCountsProvenanceForEveryWork(t *testing.T) {
 	}
 
 	text := Markdown(report)
-	for _, want := range []string{"- By source: 1 browser, 3 none, 1 unknown, 1 unpaywall\n", "source `browser`; access `institutional`; provider `journals.example.com`"} {
+	for _, want := range []string{
+		"- By source: 1 browser, 3 none, 1 unknown, 1 unpaywall\n", "source `browser`; access `institutional`; provider `journals.example.com`",
+		"Records identified: 6", "Already owned: 1", "Not started or missing a job: 1",
+		"Retrieval attempted: 4", "Retrieved: 3 (1 institutional, 1 open_access, 1 unknown)", "Not retrieved: 1 (1 no_identifier)",
+	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("markdown lacks %q:\n%s", want, text)
 		}

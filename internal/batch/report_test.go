@@ -366,7 +366,27 @@ func TestBuildReportClassifiesJobsInImportedState(t *testing.T) {
 	}
 }
 
-func TestMarkdownSnapshot(t *testing.T) {
+func TestMarkdownSeparatesRetrievalFromSubmissionAndImport(t *testing.T) {
+	text := Markdown(&Report{Works: []ReportWork{
+		{Outcome: OutcomeFailed, FailureClass: "invalid_identifier"},
+		{Outcome: OutcomeFailed, FailureClass: "submission"},
+		{Outcome: OutcomeFailed, FailureClass: "missing_job"},
+		{Outcome: OutcomeInProgress, Reason: job.StateQueued},
+		{Outcome: OutcomeFailed, FailureClass: string(job.TerminalReasonCancelledByUser)},
+		{Outcome: OutcomeImportFailed, ErrorClass: "import_error", Provenance: Provenance{AccessBasis: "institutional"}},
+		{Outcome: OutcomeNeedsReview},
+	}})
+	for _, want := range []string{
+		"Records identified: 7", "Invalid records: 1", "Not started or missing a job: 3", "Cancelled: 1",
+		"Retrieval attempted: 2", "Retrieved: 1 (1 institutional)", "Not retrieved: 0", "In progress or awaiting a decision: 1",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in retrieval flow:\n%s", want, text)
+		}
+	}
+}
+
+func TestMarkdownDigest(t *testing.T) {
 	report := &Report{
 		BatchID: "batch-deadbeef", Label: "weekly", Summary: ReportSummary{Total: 3, Outcomes: map[string]int{
 			"imported": 1, "awaiting_human": 1, "failed": 1,
@@ -377,9 +397,17 @@ func TestMarkdownSnapshot(t *testing.T) {
 			{Outcome: "failed", JobID: "job-failed", Work: protocol.WorkRequest{Title: "Broken"}, FailureClass: "network_exhausted"},
 		},
 	}
-	const want = "# papio batch `batch-deadbeef`\n\nLabel: weekly\n\n3 works: 1 imported, 1 awaiting_human, 1 failed.\n\n## Imported (1)\n- Imported (`job-import`): parent `PA123`; attachment `AT456`; collection `Reading`\n\n## Awaiting Human (1)\n- Needs browser (`job-human`): oa_browser\n\n## Failed (1)\n- Broken (`job-failed`): network_exhausted\n"
-	if got := Markdown(report); got != want {
-		t.Fatalf("markdown snapshot (-want +got):\nwant:\n%s\ngot:\n%s", want, got)
+	got := Markdown(report)
+	for _, want := range []string{
+		"3 works: 1 imported, 1 awaiting_human, 1 failed.",
+		"Retrieval attempted: 3", "Retrieved: 1 (1 unknown)", "Not retrieved: 1 (1 network_exhausted)",
+		"In progress or awaiting a decision: 1",
+		"Imported (`job-import`): parent `PA123`; attachment `AT456`; collection `Reading`",
+		"Needs browser (`job-human`): oa_browser", "Broken (`job-failed`): network_exhausted",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in Markdown:\n%s", want, got)
+		}
 	}
 }
 

@@ -38,7 +38,13 @@ type reportCSVRow struct {
 var errProvenanceNeedsCurrentDaemon = errors.New("the running daemon does not report where a PDF came from, so a CSV report would be incomplete; run 'papio daemon stop' and retry with this papio version")
 
 // wantsCSVReport validates a report command's --format before any daemon call.
-func wantsCSVReport(opt *options, format string) (bool, error) {
+func wantsCSVReport(opt *options, format string, markdown bool) (bool, error) {
+	if markdown && opt.jsonOutput {
+		return false, usagef("--markdown cannot be combined with --json")
+	}
+	if markdown && format != "" {
+		return false, usagef("--markdown cannot be combined with --format")
+	}
 	switch format {
 	case "":
 		return false, nil

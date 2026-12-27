@@ -293,29 +293,15 @@ func Write(dataDir string, manifest *Manifest) error {
 func Load(dataDir, requested string) (*Manifest, error) {
 	requested = strings.TrimSpace(requested)
 	if requested == "latest" {
-		entries, err := os.ReadDir(directory(dataDir))
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, fmt.Errorf("no batch manifests found: %w", ErrManifestNotFound)
-			}
-			return nil, fmt.Errorf("listing batch manifests: %w", err)
-		}
 		var latest *Manifest
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-				continue
-			}
-			id := strings.TrimSuffix(entry.Name(), ".json")
-			if !readableIDPattern.MatchString(id) {
-				continue
-			}
-			manifest, err := loadPath(path(dataDir, id))
-			if err != nil {
-				return nil, err
-			}
+		err := eachManifest(dataDir, func(manifest *Manifest) error {
 			if latest == nil || manifest.CreatedAt > latest.CreatedAt || (manifest.CreatedAt == latest.CreatedAt && manifest.ID > latest.ID) {
 				latest = manifest
 			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		if latest == nil {
 			return nil, fmt.Errorf("no batch manifests found: %w", ErrManifestNotFound)
@@ -326,6 +312,66 @@ func Load(dataDir, requested string) (*Manifest, error) {
 		return nil, fmt.Errorf("%w %q", ErrInvalidBatchID, requested)
 	}
 	return loadPath(path(dataDir, requested))
+}
+
+func eachManifest(dataDir string, visit func(*Manifest) error) error {
+	entries, err := os.ReadDir(directory(dataDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("listing batch manifests: %w", err)
+	}
+	for _, entry := range entries {
+		id, ok := strings.CutSuffix(entry.Name(), ".json")
+		if entry.IsDir() || !ok || !readableIDPattern.MatchString(id) {
+			continue
+		}
+		manifest, err := loadPath(path(dataDir, id))
+		if err != nil {
+			return err
+		}
+		if err := visit(manifest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// JobsByLabel combines the file receipts used by batches and campaigns with
+// the browser's database cohorts. A job may belong to more than one receipt.
+func JobsByLabel(ctx context.Context, s *store.Store, dataDir, label string) (map[string]bool, error) {
+	ids := make(map[string]bool)
+	err := eachManifest(dataDir, func(m *Manifest) error {
+		if m.Label == label {
+			for _, item := range m.Works {
+				if item.JobID != "" {
+					ids[item.JobID] = true
+				}
+			}
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.DB().QueryContext(ctx, `
+		SELECT m.job_id FROM acquisition_batch_members m
+		JOIN acquisition_batches b ON b.id = m.batch_id
+		WHERE b.source_label = ? AND m.job_id IS NOT NULL
+		  AND m.submission_outcome IN ('submitted', 'joined')`, label)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids[id] = true
+	}
+	return ids, rows.Err()
 }
 
 func loadPath(manifestPath string) (*Manifest, error) {
@@ -638,10 +684,13 @@ func Markdown(report *Report) string {
 	if lines := report.Summary.Lines(); len(lines) != 0 {
 		fmt.Fprintf(&out, "\n- %s\n", strings.Join(lines, "\n- "))
 	}
+	var flow RetrievalFlow
 	groups := make(map[string][]ReportWork)
 	for _, item := range report.Works {
+		flow.Add(item.Outcome, item.PrimaryReason(), item.AccessBasis)
 		groups[item.Outcome] = append(groups[item.Outcome], item)
 	}
+	out.WriteString(flow.Markdown(0))
 	for _, outcome := range []string{"imported", "browser_fetched_then_imported", "existing_item_attached", "acquired", "import_failed", "awaiting_human", "needs_review", "failed", "skipped_owned", "in_progress"} {
 		items := groups[outcome]
 		if len(items) == 0 {

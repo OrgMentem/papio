@@ -552,7 +552,10 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return cancelJob(ctx, raw, system)
 		},
 		"jobs.bulk_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return bulkJobs(ctx, raw, system, approvals)
+			return bulkJobs(ctx, raw, system, approvals, false)
+		},
+		"jobs.bulk_by_label_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return bulkJobs(ctx, raw, system, approvals, true)
 		},
 		"jobs.retry": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return retryJob(ctx, raw, system)
