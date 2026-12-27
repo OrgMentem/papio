@@ -811,6 +811,7 @@ func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, 
 				row.ElapsedSeconds = int64(now.Sub(row.submittedAt).Seconds())
 				if detail != nil && detail.Job != nil {
 					row.StopDetail = "still " + detail.Job.State + " at the budget"
+					row.observeBrowser(detail)
 					row.FinalState = detail.Job.State
 					row.SpentUSD = row.originalSpend + detail.Job.SpentUSD
 					row.Resolver = detail.Job.Policy.Resolver

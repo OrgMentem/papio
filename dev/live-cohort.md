@@ -50,9 +50,25 @@ Two numbers, in a fixed order, and the order is the discipline:
    said it should not have. This is the primary, unconditional gate. A change
    that raises it does not ship whatever it did to throughput. A wrong paper
    under the right citation is the worst outcome papio has.
-2. **autonomous ready** — works that finished with no human asked at all. This
-   is the throughput number, and it is compared **only after** wrong accepts are
-   flat or down.
+2. **ready no action** (`autonomous_ready`) counts jobs that reached `ready`
+   or `imported` without a human action record. Compare this count only after
+   wrong accepts stay flat or fall. **Ready with action** (`assisted_ready`)
+   means the job or its predecessor had an action record. Neither count tells
+   you whether a person intervened.
+
+Read the evidence for each work separately:
+
+- `browser_adoption` means *papio* accepted a browser download after
+  `adopt_browser_download`. The `producer` and `producer_basis` fields come
+  from the producer record for the same PDF digest. `unknown` means the
+  record does not identify who started the download.
+- `auth_returns` counts `browser.auth_returned` events in the current attempt
+  through readiness or observation. `last_auth_return_to_ready_seconds`
+  measures the gap from the last return to acceptance. A return alone does
+  not prove access, successful sign-in, or human help.
+- For a stalled job, `provider_permission_error` reports the last missing
+  or lost permission in this attempt. Check the extension's site access for
+  the provider. The event does not prove that the permission still blocks it.
 
 Same discipline as `dev/identity-corpus.md`, one layer up, for the same reason:
 the thresholds it protects were once tuned against a measurement nobody saved.
@@ -348,9 +364,9 @@ afterwards, so a 60-second confirmation scores a later browser completion as
 a human boundary (the MDPI work above). One work here parked on
 `open_access_browser_handoff`, was driven 42 seconds later, and reached
 `ready` with no intervention recorded. The report calls it `assisted_ready`
-because an action was opened. In an unattended run nobody answers an action,
-so `autonomous_ready + assisted_ready` is the count of papers acquired with
-nobody present; `autonomous ready` alone is the stricter "never asked" count.
+because the job opened an action. `autonomous_ready + assisted_ready`
+counts completions during observation. The runner never answers an action,
+but the report cannot establish whether someone else did.
 
 The job events give the first missed step for each of the 30 works:
 

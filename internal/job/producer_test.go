@@ -246,17 +246,42 @@ func TestPDFGrabDoesNotOutrankDownloadNamingThePromotedBytes(t *testing.T) {
 	}
 }
 
-func TestDownloadAfterAdapterGaveUpRecordsManual(t *testing.T) {
+func TestBrowserAdoptionBindsSourceBytesNotAuthOrPublishedDigest(t *testing.T) {
+	source, published := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, match := range []bool{false, true} {
+		js := testStore(t)
+		events := []producerFixtureEvent{
+			{"browser.auth_returned", nil},
+			{"browser.download_complete", map[string]any{"sha256": published, "producer": genericTuple("other")}},
+		}
+		if match {
+			events = append(events, producerFixtureEvent{"browser.download_complete", map[string]any{"sha256": source, "producer": genericTuple("winner")}})
+		}
+		jobID, candidateID := producerJob(t, js, "wr_producer_adoption", "browser", events)
+		if _, err := js.S.DB().Exec(`UPDATE candidates SET url_key = ? WHERE id = ?`, "browser-adopt:sha256:"+source, candidateID); err != nil {
+			t.Fatal(err)
+		}
+		got := promoteForProducer(t, js, jobID, candidateID, published)
+		want, basis := ProducerUnknown, "adopt_browser_download"
+		if match {
+			want, basis = ProducerAdapter, "download_digest"
+		}
+		assertProducer(t, got, want, InterventionSignIn)
+		if got.AdoptionSHA256 != source || got.SHA256 != published || got.Basis != basis {
+			t.Fatalf("match=%v: %+v", match, got)
+		}
+	}
+}
+
+func TestDownloadAfterAdapterGaveUpDoesNotIdentifyActor(t *testing.T) {
 	js := testStore(t)
-	// The adapter reported ui_changed on the delivering visit; no drive or
-	// open followed, so the PDF that then arrived was saved by a person.
 	jobID, candidateID := producerJob(t, js, "wr_producer_ui_changed", "browser", []producerFixtureEvent{
 		{"handoff.opened", map[string]any{"batch_size": 1, "principal": "cli"}},
 		{"browser.provider_outcome", map[string]any{"adapter_id": "psycnet", "adapter_version": "0.2.1", "outcome": "ui_changed"}},
 		{"browser.download_complete", map[string]any{"download_id": 9, "filename": "paper.pdf", "size_bytes": 1}},
 	})
 	got := promoteForProducer(t, js, jobID, candidateID, strings.Repeat("6", 64))
-	assertProducer(t, got, ProducerManual, InterventionOpen, InterventionManualFile)
+	assertProducer(t, got, ProducerUnknown, InterventionOpen)
 	if got.AdapterID != "psycnet" || got.AdapterVersion != "0.2.1" || got.Basis != "adapter_stopped" {
 		t.Fatalf("record = %+v, want the adapter that stopped", got)
 	}
@@ -296,10 +321,8 @@ func TestViewerCaptureRecordAttributesBytesAdoptedBeforeTheirDownloadReport(t *t
 	}
 }
 
-func TestViewerCaptureThatFailedDoesNotClaimALaterManualDownload(t *testing.T) {
+func TestViewerCaptureThatFailedDoesNotClaimALaterDownload(t *testing.T) {
 	js := testStore(t)
-	// The capture was incomplete, so the extension asked for the viewer's
-	// Download button; the file that then arrived was saved by a person.
 	jobID, candidateID := producerJob(t, js, "wr_producer_viewer_capture_failed", "browser", []producerFixtureEvent{
 		{"handoff.opened", map[string]any{"batch_size": 1, "principal": "cli"}},
 		{"browser.viewer_capture", map[string]any{"mechanism": "download_rule", "adapter_id": "sciencedirect", "adapter_version": "sciencedirect/0.4.0"}},
@@ -307,7 +330,7 @@ func TestViewerCaptureThatFailedDoesNotClaimALaterManualDownload(t *testing.T) {
 		{"browser.download_complete", map[string]any{"download_id": 12, "filename": "paper.pdf", "size_bytes": 1}},
 	})
 	got := promoteForProducer(t, js, jobID, candidateID, strings.Repeat("e", 64))
-	assertProducer(t, got, ProducerManual, InterventionOpen, InterventionManualFile)
+	assertProducer(t, got, ProducerUnknown, InterventionOpen)
 	if got.Basis != "adapter_stopped" {
 		t.Fatalf("record = %+v, want the stopped capture, not the capture", got)
 	}

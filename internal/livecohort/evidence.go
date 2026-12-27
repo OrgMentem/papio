@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"papio/internal/api"
 	"papio/internal/artifact"
@@ -70,18 +71,71 @@ func (r *Result) importPending() bool {
 func (r *Result) observeArtifact(detail *api.JobDetailV3) {
 	r.ArtifactSHA256 = detail.Job.ArtifactSHA256
 	r.observeImport(detail)
-	for _, event := range detail.Events {
+	r.observeBrowser(detail)
+}
+
+// Events arrive in sequence order. A return records a round trip, not who
+// signed in. An adoption starts validation; it can still lose to another PDF.
+func (r *Result) observeBrowser(detail *api.JobDetailV3) {
+	r.AuthReturns, r.AuthToReadySecs, r.PermissionError = 0, nil, ""
+	r.Cached, r.BrowserAdoption, r.Producer, r.ProducerBasis = false, false, "", ""
+	events := detail.Events
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i]["kind"] == "job.retry_requested" {
+			events = events[i+1:]
+			break
+		}
+	}
+	var lastReturn string
+	var adopting, ready bool
+	for _, event := range events {
 		d, _ := event["detail"].(map[string]any)
-		if d["sha256"] != r.ArtifactSHA256 {
+		if event["kind"] == job.ArtifactProducerEvent {
+			if r.ArtifactSHA256 != "" && d["sha256"] == r.ArtifactSHA256 {
+				r.Producer, _ = d["producer"].(string)
+				r.ProducerBasis, _ = d["basis"].(string)
+			}
+			continue
+		}
+		if ready {
 			continue
 		}
 		switch event["kind"] {
-		case "job.transition":
-			if d["to"] == job.StateReady && d["source"] == "cache" {
-				r.Cached = true
+		case "browser.auth_returned":
+			r.AuthReturns++
+			lastReturn, _ = event["at"].(string)
+		case "browser.error":
+			if r.ArtifactSHA256 == "" {
+				code, _ := d["code"].(string)
+				if code == "provider_permission_missing" || code == "provider_permission_lost" {
+					r.PermissionError = code
+				}
 			}
-		case job.ArtifactProducerEvent:
-			r.Producer, _ = d["producer"].(string)
+		case "job.transition":
+			switch d["to"] {
+			case job.StateValidating:
+				adopting = d["reason"] == "adopt_browser_download"
+			case job.StateReady:
+				if r.ArtifactSHA256 == "" || d["sha256"] != r.ArtifactSHA256 {
+					continue
+				}
+				ready = true
+				r.Cached = d["source"] == "cache"
+				r.BrowserAdoption = adopting && !r.Cached && d["from"] == job.StateValidating
+				if lastReturn != "" {
+					at, _ := event["at"].(string)
+					start, startErr := time.Parse(time.RFC3339Nano, lastReturn)
+					end, endErr := time.Parse(time.RFC3339Nano, at)
+					if startErr == nil && endErr == nil && !end.Before(start) {
+						seconds := int64(end.Sub(start) / time.Second)
+						r.AuthToReadySecs = &seconds
+					}
+				}
+			default:
+				if d["reason"] != job.ReasonPublicationPresenceUnknown && d["reason"] != job.ReasonPublicationUnsettled {
+					adopting = false
+				}
+			}
 		}
 	}
 }

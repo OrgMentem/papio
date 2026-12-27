@@ -39,6 +39,11 @@ type Result struct {
 	LateCompletion   bool   `json:"late_completion,omitempty"`
 	ArtifactSHA256   string `json:"artifact_sha256,omitempty"`
 	Producer         string `json:"producer,omitempty"`
+	ProducerBasis    string `json:"producer_basis,omitempty"`
+	BrowserAdoption  bool   `json:"browser_adoption,omitempty"`
+	AuthReturns      int    `json:"auth_returns,omitempty"`
+	AuthToReadySecs  *int64 `json:"last_auth_return_to_ready_seconds,omitempty"`
+	PermissionError  string `json:"provider_permission_error,omitempty"`
 	Cached           bool   `json:"cached"`
 	VerifiedFullText bool   `json:"verified_full_text"`
 	VerificationNote string `json:"verification_note,omitempty"`
@@ -89,6 +94,8 @@ func (r *Result) finish(at time.Time, outcome Outcome, detail *api.JobDetailV3) 
 			r.Outcome = AssistedReady
 			r.StopDetail = strings.TrimSuffix(strings.Join(r.originalActions, "+")+"+"+r.StopDetail, "+")
 		}
+	} else {
+		r.observeBrowser(detail)
 	}
 }
 
@@ -280,8 +287,9 @@ func (r Report) Render(w io.Writer) error {
 	fmt.Fprintf(&b, "verified full text %d of %d   fresh %d, cache %d\n", r.VerifiedFullText, r.Measured, r.FreshVerified, r.CachedVerified)
 	fmt.Fprintf(&b, "acquisition misses %d   expected papers without verified full text\n", r.AcquisitionMisses)
 	fmt.Fprintf(&b, "delivered          %d   Zotero %d, managed folder %d; import opt-out %d of %d\n", r.Delivered, r.ZoteroDelivered, r.FolderDelivered, r.ImportOptOut, r.Measured)
-	fmt.Fprintf(&b, "assisted ready     %d   parked %d, missed expectations %d, late completions %d\n", r.AssistedReady, r.Parked, r.Missed, r.LateCompletions)
-	fmt.Fprintf(&b, "autonomous ready   %d of %d   %s\n", r.AutonomousReady, r.Measured, percent(r.AutonomousReady, r.Measured))
+	fmt.Fprintf(&b, "ready with action  %d   parked %d, missed expectations %d, late completions %d\n", r.AssistedReady, r.Parked, r.Missed, r.LateCompletions)
+	fmt.Fprintf(&b, "ready no action    %d of %d   %s\n", r.AutonomousReady, r.Measured, percent(r.AutonomousReady, r.Measured))
+	b.WriteString("assisted_ready means an action record exists; neither outcome identifies who acted.\n")
 	fmt.Fprintf(&b, "expectation met    %d of %d   %s\n", r.Met, r.Measured, percent(r.Met, r.Measured))
 	if r.CandidatesInspected > 0 {
 		fmt.Fprintf(&b, "asked a human while holding an untried candidate   %d of %d inspected\n",
@@ -313,7 +321,25 @@ func (r Report) Render(w io.Writer) error {
 		if row.CorrectionNote != "" {
 			detail += " [" + row.CorrectionNote + "]"
 		}
+		if row.AuthReturns > 0 {
+			detail += fmt.Sprintf(" [auth returns=%d]", row.AuthReturns)
+		}
+		if row.AuthToReadySecs != nil {
+			detail += fmt.Sprintf(" [last return to ready=%ds]", *row.AuthToReadySecs)
+		}
+		if row.PermissionError != "" {
+			detail += " [" + row.PermissionError + ": check extension site access for the provider]"
+		}
 		if row.Outcome.ready() || row.LateCompletion {
+			if row.BrowserAdoption {
+				detail += " [adopt_browser_download]"
+			}
+			if row.Producer != "" {
+				detail += " [producer=" + row.Producer + "]"
+			}
+			if row.ProducerBasis != "" {
+				detail += " [basis=" + row.ProducerBasis + "]"
+			}
 			detail += fmt.Sprintf(" [verified=%t cache=%t import=%s folder=%t delivered=%t]", row.VerifiedFullText, row.Cached, row.ImportStatus, row.FolderReceipt, row.Delivered)
 			if row.LateCompletion {
 				detail += " [completed after observation]"

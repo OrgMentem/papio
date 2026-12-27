@@ -23,6 +23,61 @@ func cohortEvent(kind string, detail map[string]any) map[string]any {
 	return map[string]any{"kind": kind, "detail": detail}
 }
 
+func TestCohortBrowserEvidence(t *testing.T) {
+	d := detail(job.StateReady, "", job.HumanAction{Kind: "openurl_handoff", Status: "resolved"})
+	d.Job.ArtifactSHA256 = "accepted"
+	returned := cohortEvent("browser.auth_returned", nil)
+	returned["at"] = "2026-12-01T01:00:00Z"
+	adopt := cohortEvent("job.transition", map[string]any{"to": job.StateValidating, "reason": "adopt_browser_download"})
+	ready := cohortEvent("job.transition", map[string]any{"from": job.StateValidating, "to": job.StateReady, "sha256": "accepted"})
+	ready["at"] = "2026-12-01T01:01:28.700Z"
+	d.Events = []map[string]any{
+		returned, cohortEvent("job.retry_requested", nil), returned, adopt, ready,
+		cohortEvent(job.ArtifactProducerEvent, map[string]any{"producer": "unknown", "basis": "no_drive", "sha256": "accepted"}),
+		cohortEvent(job.ArtifactProducerEvent, map[string]any{"producer": "manual", "sha256": "other"}),
+		returned,
+	}
+	var row Result
+	row.finish(time.Time{}, AssistedReady, &d)
+	row.finish(time.Time{}, AssistedReady, &d)
+	if !row.BrowserAdoption || row.Producer != "unknown" || row.ProducerBasis != "no_drive" ||
+		row.AuthReturns != 1 || row.AuthToReadySecs == nil || *row.AuthToReadySecs != 88 {
+		t.Fatalf("wrong evidence after repeated observation: %+v", row)
+	}
+	var text strings.Builder
+	report := Report{Results: []Result{row}}
+	if err := report.Render(&text); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"adopt_browser_download", "producer=unknown", "last return to ready=88s", "action record"} {
+		if !strings.Contains(text.String(), want) {
+			t.Fatalf("missing %q in %s", want, text.String())
+		}
+	}
+
+	d.Events = []map[string]any{adopt, cohortEvent("job.transition", map[string]any{"to": job.StateAwaitingHuman}),
+		cohortEvent("job.transition", map[string]any{"to": job.StateValidating}), ready}
+	row.observeArtifact(&d)
+	if row.BrowserAdoption || row.AuthReturns != 0 || row.AuthToReadySecs != nil || row.Producer != "" {
+		t.Fatalf("rejected download attributed to another PDF: %+v", row)
+	}
+}
+
+func TestCohortStalledBrowserEvidence(t *testing.T) {
+	for _, code := range []string{"provider_permission_missing", "provider_permission_lost"} {
+		d := detail(job.StateAwaitingHuman, "", job.HumanAction{Kind: "openurl_handoff", Status: "open"})
+		d.Events = []map[string]any{
+			cohortEvent("browser.auth_returned", nil),
+			cohortEvent("browser.error", map[string]any{"code": code}),
+		}
+		var row Result
+		row.finish(time.Time{}, HumanBoundary, &d)
+		if row.PermissionError != code || row.StopDetail != "openurl_handoff" || row.AuthReturns != 1 || row.AuthToReadySecs != nil {
+			t.Fatalf("permission or return masked the observed stop: %+v", row)
+		}
+	}
+}
+
 func TestCohortScopedImport(t *testing.T) {
 	for _, force := range []bool{false, true} {
 		d := newFakeDaemon()

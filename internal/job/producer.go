@@ -43,8 +43,7 @@ const (
 	// daemon-selected public route.
 	ProducerDaemonFetch Producer = "daemon_fetch"
 	// ProducerManual is bytes a person supplied: a PDF grab of a document the
-	// operator had open, a browser download that arrived after the provider
-	// adapter had declared it could not proceed, or a local file the operator
+	// operator had open, or a local file the operator
 	// supplied with `papio jobs supply-pdf`.
 	ProducerManual Producer = "manual"
 	// ProducerUnknown is a browser download with no durable evidence of who
@@ -107,6 +106,9 @@ type ArtifactProducerRecord struct {
 	Basis  string `json:"basis"`
 	Source string `json:"source"`
 	SHA256 string `json:"sha256"`
+	// AdoptionSHA256 names the browser file before any PDF sanitization.
+	// It identifies the delivery path and bytes, not who clicked.
+	AdoptionSHA256 string `json:"adoption_sha256,omitempty"`
 	// OpenedBy is the principal of the attempt's latest handoff.opened.
 	OpenedBy      string         `json:"opened_by,omitempty"`
 	Interventions []Intervention `json:"interventions"`
@@ -140,11 +142,7 @@ var producerEventKinds = []string{
 	"browser.download_complete", "human_action.resolve", ViewerCaptureEvent,
 }
 
-// adapterStopOutcomes are provider outcomes after which the adapter does not
-// click again on its own. A download that follows one, in the same visit and
-// with no drive, was finished by a person. terms_acceptance_required and
-// human_auth_required are excluded: after the person acts the page reloads and
-// the adapter may well click the PDF itself.
+// A stopped adapter supplies visit context, not proof of a manual download.
 var adapterStopOutcomes = map[string]bool{
 	"ui_changed": true, "native_viewer_download_required": true,
 	"no_entitlement": true, "wrong_work": true,
@@ -178,11 +176,14 @@ func recordArtifactProducerTx(ctx context.Context, tx *sql.Tx, input Publication
 }
 
 func deriveArtifactProducerTx(ctx context.Context, tx *sql.Tx, jobID string, candidateID *int64, sha string) (ArtifactProducerRecord, error) {
-	source := ""
+	var source, key, adoptionSHA string
 	if candidateID != nil {
 		if err := tx.QueryRowContext(ctx,
-			`SELECT source FROM candidates WHERE id = ? AND job_id = ?`, *candidateID, jobID).Scan(&source); err != nil {
+			`SELECT source, url_key FROM candidates WHERE id = ? AND job_id = ?`, *candidateID, jobID).Scan(&source, &key); err != nil {
 			return ArtifactProducerRecord{}, err
+		}
+		if digest, ok := strings.CutPrefix(key, "browser-adopt:sha256:"); ok && source == "browser" {
+			adoptionSHA = digest
 		}
 	}
 	// The attempt begins after the latest retry request: that is the
@@ -242,7 +243,7 @@ func deriveArtifactProducerTx(ctx context.Context, tx *sql.Tx, jobID string, can
 		return attempt.String, ordinal.Int64, true
 	}
 	return deriveArtifactProducer(producerInputs{
-		source: source, sha: sha, windowStart: windowStart, events: events,
+		source: source, sha: sha, adoptionSHA: adoptionSHA, windowStart: windowStart, events: events,
 		grabbed: grabbed > 0, permitDrive: permitDrive,
 	}), nil
 }
@@ -250,6 +251,7 @@ func deriveArtifactProducerTx(ctx context.Context, tx *sql.Tx, jobID string, can
 type producerInputs struct {
 	source      string
 	sha         string
+	adoptionSHA string
 	windowStart int64
 	events      []producerEvent
 	grabbed     bool
@@ -260,7 +262,11 @@ type producerInputs struct {
 // Every branch that lacks evidence lands on unknown; nothing is inferred from
 // a provider host, a filename, or which actions happened to be open.
 func deriveArtifactProducer(in producerInputs) ArtifactProducerRecord {
-	record := ArtifactProducerRecord{Source: in.source, SHA256: in.sha, Producer: ProducerUnknown}
+	record := ArtifactProducerRecord{Source: in.source, SHA256: in.sha, AdoptionSHA256: in.adoptionSHA, Producer: ProducerUnknown}
+	downloadSHA := in.sha
+	if in.adoptionSHA != "" {
+		downloadSHA = in.adoptionSHA
+	}
 	var window []producerEvent
 	if start := slices.IndexFunc(in.events, func(event producerEvent) bool { return event.seq > in.windowStart }); start >= 0 {
 		window = in.events[start:]
@@ -270,12 +276,12 @@ func deriveArtifactProducer(in producerInputs) ArtifactProducerRecord {
 		record.Producer, record.Basis = ProducerManual, "operator_supplied"
 	case in.source != "browser":
 		record.Producer, record.Basis = ProducerDaemonFetch, "resolver_candidate"
-	case in.grabbed && !digestNamesDownload(in.events, in.sha):
+	case in.grabbed && !digestNamesDownload(in.events, downloadSHA):
 		// A grab row stays job_created after its bytes lose, so it only
 		// names the producer when no download record names these exact bytes.
 		record.Producer, record.Basis = ProducerManual, "pdf_grab"
 	default:
-		classifyBrowserDownload(&record, in, window)
+		classifyBrowserDownload(&record, in, window, downloadSHA)
 	}
 	record.OpenedBy, record.Interventions = interventionsFor(record.Producer, window)
 	return record
@@ -292,8 +298,8 @@ func digestNamesDownload(events []producerEvent, sha string) bool {
 	return basis != "no_download_record"
 }
 
-func classifyBrowserDownload(record *ArtifactProducerRecord, in producerInputs, window []producerEvent) {
-	producer, basis := boundArtifactProducer(in.events, window, in.sha)
+func classifyBrowserDownload(record *ArtifactProducerRecord, in producerInputs, window []producerEvent, downloadSHA string) {
+	producer, basis := boundArtifactProducer(in.events, window, downloadSHA)
 	if producer == nil {
 		// Two download tuples for the same bytes stay ambiguous: a capture
 		// record cannot say which of them saved the file.
@@ -303,11 +309,14 @@ func classifyBrowserDownload(record *ArtifactProducerRecord, in producerInputs, 
 			record.AdapterVersion = detailString(capture.detail, "adapter_version")
 			return
 		}
-		if outcome, ok := adapterStoppedBeforeDownload(window); ok {
-			record.Producer, record.Basis = ProducerManual, "adapter_stopped"
+		if outcome, ok := adapterStoppedBeforeDownload(window); ok && basis != "ambiguous_producer" {
+			record.Basis = "adapter_stopped"
 			record.AdapterID = detailString(outcome.detail, "adapter_id")
 			record.AdapterVersion = detailString(outcome.detail, "adapter_version")
 			return
+		}
+		if basis == "no_download_record" && in.adoptionSHA != "" {
+			basis = "adopt_browser_download"
 		}
 		record.Basis = basis
 		return
@@ -371,6 +380,9 @@ func boundArtifactProducer(all, window []producerEvent, sha string) (*ArtifactPr
 		}
 		if event.kind != "browser.download_complete" {
 			continue
+		}
+		if digest := detailString(event.detail, "sha256"); digest != "" && digest != sha {
+			return nil, "no_download_record"
 		}
 		producer, ok := decodeProducerIdentity(event.detail)
 		if !ok {

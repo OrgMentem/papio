@@ -24,13 +24,10 @@ import (
 type Outcome string
 
 const (
-	// AutonomousReady is the only outcome that required no human at all:
-	// the job reached ready or imported and never opened a human action.
+	// AutonomousReady reached ready or imported without a human action record.
 	AutonomousReady Outcome = "autonomous_ready"
-	// AssistedReady reached ready or imported, but opened a human action on
-	// the way. Under an unattended run nobody answered it, so the job
-	// finished despite the prompt — which usually means the prompt was
-	// unnecessary.
+	// AssistedReady reached ready or imported with a human action record.
+	// Neither outcome establishes whether a person intervened.
 	AssistedReady Outcome = "assisted_ready"
 	// HumanBoundary is a job parked in awaiting_human. Correct behaviour for
 	// a work that genuinely needs a person, and the dominant stop in
@@ -82,8 +79,7 @@ const (
 // classify derives the observed outcome from a settled job detail.
 //
 // The human-action test is "was one ever opened", not "is one open now":
-// a resolved action still proves papio stopped and asked, which is the
-// distinction between an autonomous acquisition and an assisted one.
+// a resolved action still counts, even if the daemon resolved it itself.
 func classify(detail *api.JobDetailV3) (Outcome, error) {
 	if detail == nil || detail.Job == nil {
 		return "", fmt.Errorf("livecohort: daemon returned no job row")
