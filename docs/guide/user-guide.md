@@ -104,8 +104,8 @@ adds PubMed's `free full text[sb]` filter: the paper is free to read somewhere,
 which is wider than an open licence. Without `--oa-only`, PubMed results are not
 marked open access, because the records do not say.
 
-Results carry the PMID, and the DOI when PubMed has one. A record with a PMID
-alone is still matched against your library and can be acquired.
+Results carry the PMID and any DOI or PubMed Central ID (PMCID) that PubMed
+supplies. *papio* can check your library and acquire a paper with its PMID alone.
 
 No API key is needed. With one, *papio* searches faster:
 
@@ -115,8 +115,7 @@ papio config credentials set sources.pubmed
 
 ### Grow from a seed paper
 
-The three citation-snowball options take a DOI. Free-text query is optional when
-one of them is present.
+The three citation options take a DOI or a PubMed ID. You can omit the query.
 
 ```sh
 papio search --cites 10.1000/example --limit 20
@@ -124,13 +123,22 @@ papio search --cited-by 10.1000/example --limit 20
 papio search --related-to 10.1000/example --limit 20
 ```
 
-`--cites` finds papers that cite the DOI (forward citations); `--cited-by`
-finds papers cited by the DOI (backward references); and `--related-to` finds
-OpenAlex-related papers.
+`--cites` finds papers that cite the seed. `--cited-by` finds the references
+in the seed paper. `--related-to` finds similar papers in OpenAlex or PubMed.
+arXiv does not support citation searches.
 
-arXiv and PubMed have no citation search in *papio*. When one of them is
-configured, it is reported as failed for that search and the other backends still
-answer.
+A PMID selects PubMed automatically. For a DOI, use `--source pubmed` to search
+only PubMed. Add `pubmed` to `discovery.sources` first. Give PubMed one seed
+per search. If a DOI matches several records, use the PMID of the one you want.
+
+```sh
+papio search --cites PMID:24752654 --year-from 2024
+papio search "asthma[mh]" --related-to PMID:24752654 --oa-only
+```
+
+The query, year limits and `--oa-only` apply to the results, not to the seed.
+PubMed can return only the
+[citation links it knows](https://pmc.ncbi.nlm.nih.gov/tools/cites-citedby/).
 
 `papio search save` takes the same three options, so you can keep a citation
 search as a snapshot and export it or select from it later:
@@ -146,18 +154,35 @@ Give `acquire --batch` a JSONL file of work records, or a RIS (`.ris`), BibTeX
 MEDLINE/NBIB (`.nbib`) file. A plain text file with one identifier per line also
 works: a DOI, a `doi.org` URL, `arXiv:` or an arxiv.org URL, `PMID:` or a
 `pubmed.ncbi.nlm.nih.gov/<pmid>` URL, a PMC ID such as `PMC7000001` or its
-PubMed Central or Europe PMC article URL. Blank lines and lines starting with `#`
-are skipped. One line that *papio* cannot read refuses the whole file and names
-the line. `papio campaign import` takes the same list for DOI, arXiv, PMID and
-PMC ID lines only. A JSONL line may also be a `work-request/1` document, which keeps
-its own `request_id`. *papio* detects file formats by extension and
-content-sniffs standard input (`-`). A batch holds up to 50 works; identifier
-normalization and deduplication are identical for every format. Reruns reuse
-only live jobs. A settled work creates a new job unless zotio or a
-`pdf_present` library source reports an existing PDF. To inspect an existing
-run without re-acquiring it, use `papio batch report latest` or pass its batch
-ID. To filter already-held works before submission, configure zotio or
-`library.sources` ownership.
+PubMed Central or Europe PMC article URL. Use `PMID:` or `ISBN:` before ten
+digits because either scheme can use that number. *papio* detects the format
+from the file extension and contents, or reads standard input with `-`.
+
+```sh
+printf '10.1000/example\n1234567890\narXiv:2601.12345v2\n' | papio acquire --batch - --json
+```
+
+Here *papio* processes lines 1 and 3, reports the ambiguous number on line 2
+and exits with an error. Keep the `batch_id` and `jobs` from stdout. Check
+`line_errors` and submit only the corrected lines. Blank lines and lines that
+start with `#` do not count toward the 50 entries. Invalid identifiers do.
+Duplicates, malformed JSONL and files over the limit stop the entire batch.
+`papio campaign import` requires every line to identify a DOI, arXiv paper,
+PMID or PMC ID.
+
+To track a request from another tool, supply a `work-request/1` document on a
+JSONL line. Give each work its own `request_id`:
+
+```json
+{"schema_version":"work-request/1","request_id":"reading-042","identifiers":{"doi":"10.1000/example"}}
+```
+
+The job and the batch manifest keep `reading-042`. A retry that finds the job
+returns its ID with `existing: true`. Reusing the key for another work fails.
+For ordinary lists and flat works, *papio* derives keys from the work and
+the day's batch. Use `papio batch report latest` or pass a batch ID to inspect
+a run without submitting it again. Configure zotio or `library.sources` to
+skip works that already have a PDF.
 
 ### Acquire exact search keys
 
@@ -223,8 +248,15 @@ resume, and one requested during a submission takes effect after that chunk.
 
 With `--json`, `submission.complete` means that every chunk was submitted.
 `acquisition.complete` means that every submitted job has also finished, with
-or without a paper; `report` gives each outcome. An earlier *papio* version
-cannot read a started campaign: run `stop` before you downgrade.
+or without a paper; `report` gives each outcome. Earlier versions of *papio*
+may not read campaigns that record a start approval or a chunk's submitter.
+
+`papio activity --follow --json` shows `campaign.chunk_submitted` for each
+acknowledgement. The daemon checks manual runs too. It records
+`campaign.completed` once, after the last job finishes. A sign-in or review
+still blocks completion, even when it no longer occupies a place in the window.
+To receive either event or each `job.transition` at your webhook,
+[select the event names](../reference/config-reference.md#subscribe-to-individual-events).
 
 Campaign works run in the background queue. A single paper you request while a
 campaign runs goes ahead of them, and so do batches; the campaign still gets
@@ -518,12 +550,16 @@ To act on a group of failures at once, take a reason and a provider from
 
 ```sh
 papio jobs retry --reason candidates_exhausted --provider publisher.example
+papio jobs retry --label "March review" --provider publisher.example --dry-run
 papio jobs retry --terminal-reason browser_rejected --provider '*.publisher.example' --dry-run
 ```
 
 `--reason` and `--provider` match exactly what the report prints.
 `--terminal-reason` selects by why the job ended, and `*.` adds the subdomains.
 A filtered retry puts one job per paper back to work.
+`--label` limits the operation to jobs in batches with that exact label.
+Use a campaign ID to select its submitted chunks. A job in multiple matching
+batches appears only once. A Zotero collection name alone does not match.
 
 `papio jobs redrive` takes the same filters. So does `papio jobs cancel`, which
 asks for one approval, because a cancelled job cannot be retried:
@@ -769,7 +805,7 @@ it is a different, multi-step action that scans only after you click it.
 
 To decide many papers at once, tick their checkboxes in the inbox, or tick one
 and shift-click another to take every row between them. **x** ticks the current
-row. A bar then offers **Acquire**, **Dismiss** and **Reject**, each with the
+row. A bar then offers **Acquire**, **Retry**, **Dismiss** and **Reject**, each with the
 number of ticked rows it applies to. It covers only the open tab and only rows
 the filter shows. Dismissed rows share the usual undo, which puts all of them
 back; **Reject** asks once first, and **Acquire** starts at once. If an item changed
@@ -781,6 +817,17 @@ window for other rows.
 
 The same works from the terminal: `papio inbox decide <item-id>... --op dismiss`
 and `papio actions dismiss <action-id>@<revision>...`.
+
+**Retry** starts each eligible job at once. It skips rows that do not offer
+**Retry**. In the terminal, find actions with `retry` in `ops` in
+`papio inbox --json`. Use each action's own revision:
+
+```bash
+papio inbox decide action:12@1 action:15@3 --op retry --json
+```
+
+Check `results` for each action. A `conflict` leaves that action alone.
+The command exits with a nonzero status if any decision fails.
 
 The inbox keeps itself current without a manual refresh: it updates as soon
 as you return to the tab, and checks in on its own every so often while the
@@ -1223,6 +1270,11 @@ your original in place. The MCP command tools do not offer `supply-pdf` or
 the supplementary PDFs of ACS and Science papers itself, see
 [`[acquisition]`](../reference/config-reference.md#acquisition).
 
+To copy the main PDF, supplements, and appendices together, run
+`papio bundle export <job-id> --output <dir>`. The
+[bundle manifest](../concepts/validation-and-provenance.md#from-accepted-pdf-to-bundle)
+lists each file and its checksum.
+
 ## 6. Read the batch outcome
 
 Ask for a joined view of the original batch manifest, live job state, events,
@@ -1240,6 +1292,19 @@ without `--auto-import`), import-failed, awaiting-human, needs-review, failed,
 skipped-owned, and in-progress.
 
 ### Report the numbers for a systematic review
+
+Use `papio batch report latest --markdown` or
+`papio campaign report <campaign-id> --markdown` for the PRISMA retrieval
+flow. It starts with the records you supplied. It counts each distinct work
+once after removing duplicates and invalid records. A work you already own
+does not count as a retrieval attempt. Neither does a queued, unsubmitted,
+missing or cancelled job.
+
+The flow separates validated PDFs by access route, unsuccessful retrievals
+by reason, and works still in progress or awaiting a decision. If library
+import fails after validation, the PDF still counts as retrieved. These
+numbers describe acquisition, not screening for eligibility or inclusion
+in your review.
 
 Batch and campaign reports say where each validated PDF came from:
 
@@ -1268,9 +1333,11 @@ papio campaign report <campaign-id> --format csv > campaign.csv
 
 The CSV has one row per original record, in input order. That includes failed
 works, works you already own, and campaign records that *papio* could not read
-or has not submitted yet. A batch refuses input with a duplicate or unreadable
-record, so its works are its records; a campaign keeps every source record and
-is the better choice when you must account for all of them.
+or has not submitted yet. In a batch with invalid identifier lines, each such
+row has `failed` as its outcome and `invalid_identifier` as its reason.
+`detail` gives the original line number and the error. Blank lines and comments
+do not get rows. A duplicate work or a malformed JSONL record stops the whole
+batch before submission.
 
 Both reports have the same columns, in this order. A later version can add
 columns at the end but does not move or rename these:
@@ -1383,12 +1450,18 @@ They list the newest papers first. A first run also reports older papers that
 you do not hold, and later runs work back through them; add `--year-from` to
 skip them. The per-run limit still applies.
 
-A collection watch reads the collection again on each run, so papers you add
-are followed from the next run. It follows at most 500 papers with a DOI; the
-run is marked incomplete when the collection has more. Papers without a DOI,
-and papers that OpenAlex does not know, are skipped. In acquire mode, avoid a
-source that also contains the papers *papio* files: each acquired paper would
-then add its own citations to the watch.
+A collection watch reads the collection again on each run. It checks up to
+500 distinct DOIs per run, in groups of 50. If a group fills the run's limit,
+the next run starts with the next group. After the last group, the watch
+returns to the beginning. It remembers the rotation and each group's place
+in the results across daemon restarts. A paper you add behind the current
+position joins the next sweep.
+
+`papio watch list` shows how many DOIs the watch checked if it did not cover
+the whole collection. The watch skips papers without a DOI. It checks again
+for DOIs that OpenAlex did not recognize. In acquire mode, avoid a source
+that also contains the papers *papio* files: each acquired paper would then
+add its own citations to the watch.
 
 ### Change settings without resetting history
 
@@ -1455,23 +1528,27 @@ of them:
 
 ```sh
 papio watch add "asthma[mh] AND biologics[tiab]" --source pubmed --cadence weekly --mode alert
+papio watch add --cites PMID:24752654 --cadence weekly --mode alert
+papio watch add "asthma[mh]" --source pubmed --related-to PMID:24752654 --mode alert
 ```
 
-*papio* refuses a source that `discovery.sources` does not list, and a citation
-watch on arXiv or PubMed. If you later remove the source from
+PubMed watches accept `--cites`, `--cited-by` or `--related-to`, with an
+optional query. Only PubMed watches accept `--related-to`. *papio* refuses
+a citation watch on arXiv or a source outside `discovery.sources`.
+If you later remove the source from
 `discovery.sources`, the watch's runs fail with an error that names it.
 
 ### How far a watch looks
 
-Each run reads the first page of results, because new papers appear there.
+A search watch reads the first page of results, where new papers appear.
 When that page holds nothing new, the run reads deeper pages, up to four pages
 of at most 25 results for each discovery source. A collection citation watch
-sends one first-page request for every 50 papers in the collection.
+instead alternates between new results and older pages for each group of
+DOIs. It can read three extra pages per run when it finds no new papers.
 A work is new when you do not already hold it and, for an alert watch, when it
 is not in the watch's digest. A digest entry you cleared or acquired still
 counts, so an alert watch never reports the same work twice. An acquire watch
-treats a paper as new until it is in your library, so a paper that is still
-being acquired keeps the run on the first page.
+also skips papers it has already queued.
 
 The watch stores where each source's deeper scan stopped, and the next run
 continues from that position instead of reading the same pages again. When a
@@ -1744,6 +1821,16 @@ fetches for a DOI. Papers that failed before you upgraded show as
 
 ## 8. Resolve identity reviews deliberately
 
+Expand the reason under a PDF in the inbox to compare **Requested** with
+**Found**. For example, the PDF might print another DOI, match only some
+title words, or yield little text even after OCR. The years come from the
+front matter and may include dates other than publication. Open the PDF
+before you accept it.
+
+`papio actions list`, `papio actions show <action-id>` and `papio inbox`
+show the same comparison. Look for `review_evidence` in their JSON output.
+Older reviews may have no comparison.
+
 A PDF can be well-formed yet still land in `needs_review` when *papio* isn't sure
 it's the paper you asked for. `papio actions list --json` shows the open
 `verify_identity` action with the path to the quarantined file
@@ -1887,20 +1974,26 @@ before, because an outage must not terminate fetchable work.
 
 ### Book chapters
 
-Request a chapter by its own DOI. When the DOI has the book's ISBN built into
-it, as in `10.1007/978-3-319-57379-3_20`, *papio* asks Crossref once what the
-DOI names (source `crossref_metadata`). For a chapter, the institutional link
-then asks your library for a part of a book: it carries the chapter title, the
-book title and the book's ISBN. For a whole book with a DOI it asks for the book.
-A LibKey link carries the DOI alone, so it does not change.
+Request a chapter by its own DOI, not the book's DOI or ISBN. The chapter
+DOI need not contain an ISBN. Before a library handoff, *papio* checks the
+Crossref record for the DOI (`crossref_metadata`). For a chapter, the library
+link asks for a part of a book. It includes the chapter title, the book title
+and the book's ISBN when available. A whole-book request asks for the book
+instead. LibKey and publisher links keep the exact DOI you requested.
+
+In delegated mode, *papio* can try a chapter at SpringerLink, Cambridge Core,
+Taylor & Francis eBooks or Oxford Academic before it tries your library.
+The extension checks that the PDF link names the chapter. A preview, a loan
+offer or a link to the full book does not qualify.
 
 Chapter PDFs often print two DOIs, the chapter's and the book's. *papio* accepts
 that pair when Crossref lists the work as a chapter, the chapter's own DOI is on
 the page and the chapter title is printed on the first page. If the page prints
 only the book's DOI, or the DOI of another chapter, the file waits in
 `needs_review`. A file of more than 100 pages also waits there, because it may
-be the whole book. A chapter whose DOI does not contain the ISBN is handled as
-an article, as before.
+be the whole book. The book DOI can come from a Crossref `is-part-of` link
+or from a book DOI that matches the chapter's ISBN. It never replaces the
+chapter DOI.
 
 ### ISBN-only requests
 
