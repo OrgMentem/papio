@@ -311,23 +311,27 @@ func (s *Service) notifyImportsWaiting(ctx context.Context, waiting int, since t
 // maxImportsPerPass papers, so without this the rest kept a durable wait
 // that told doctor, status, activity and batch reports to open a Zotero that
 // was already open. It runs once each time presence becomes ready, costs no
-// zotio process, and spends no attempt. rows is the pass's ready scan.
-func (s *Service) queueWaitingImports(ctx context.Context, rows []job.Row) {
+// zotio process, and spends no attempt.
+func (s *Service) queueWaitingImports(ctx context.Context) {
 	generation, due := s.desktop.queueDue()
 	if !due {
 		return
 	}
+	ids, err := zotio.WaitingAutoImportIDs(ctx, s.Jobs.S, "")
+	if err != nil {
+		return
+	}
 	eventCtx := context.WithoutCancel(ctx)
 	complete := true
-	for i := range rows {
+	for _, id := range ids {
 		if ctx.Err() != nil || !s.desktop.readySince(generation) {
 			return
 		}
-		if !rows[i].Policy.AutoImport || !s.claimImport(rows[i].ID) {
+		if !s.claimImport(id) {
 			continue // an import that holds the job records its own outcome
 		}
-		complete = s.queueWaitingImport(eventCtx, rows[i].ID) && complete
-		s.releaseImport(rows[i].ID)
+		complete = s.queueWaitingImport(eventCtx, id) && complete
+		s.releaseImport(id)
 	}
 	if complete {
 		s.desktop.queueDone(generation)
@@ -361,23 +365,8 @@ func (s *Service) ZoteroWaitNoticeCurrent(ctx context.Context, reason string) (b
 	if s.desktop.current() == desktopReady {
 		return false, nil
 	}
-	rows, err := s.Jobs.List(ctx, job.StateReady, readyImportScanLimit)
-	if err != nil {
-		return false, err
-	}
-	for _, row := range rows {
-		if !row.Policy.AutoImport {
-			continue
-		}
-		events, err := s.Jobs.Events(ctx, row.ID)
-		if err != nil {
-			return false, err
-		}
-		if status, waitReason := latestImportReason(events); status == importStatusWaiting && waitReason == reason {
-			return true, nil
-		}
-	}
-	return false, nil
+	ids, err := zotio.WaitingAutoImportIDs(ctx, s.Jobs.S, reason)
+	return len(ids) != 0, err
 }
 
 // zoteroWaitingMessage names the condition, the number of papers, and the one

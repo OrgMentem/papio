@@ -43,6 +43,8 @@ type fakeDaemon struct {
 	// submittedVia records the RPC method per submitted job id, so tests
 	// can pin force onto submit_v3 and non-force onto submit_v2.
 	submittedVia map[string]string
+	resolvers    map[string]string
+	wantImport   map[string]bool
 	submitErr    map[string]error
 	// submitFails counts remaining submit failures per request id, so a
 	// test can lose the response the daemon's commit already outran.
@@ -75,6 +77,7 @@ func newFakeDaemon() *fakeDaemon {
 		polls:             map[string]int{},
 		existing:          map[string]bool{},
 		submittedVia:      map[string]string{},
+		resolvers:         map[string]string{},
 		submitErr:         map[string]error{},
 		submitFails:       map[string]int{},
 		committed:         map[string]committedJob{},
@@ -110,12 +113,14 @@ func (f *fakeDaemon) Call(ctx context.Context, method string, params, result any
 		if err := roundTrip(params, &decoded); err != nil {
 			return err
 		}
+		f.resolvers[decoded.Request.RequestID] = decoded.Request.Resolver
 		return f.submitWork(decoded.Request.RequestID, "", decoded.Force, decoded.AutoImport, "acquire.submit_v2", result)
 	case "acquire.submit_v3":
 		var decoded submitV3Params
 		if err := roundTrip(params, &decoded); err != nil {
 			return err
 		}
+		f.resolvers[decoded.Request.RequestID] = decoded.Request.Resolver
 		return f.submitWork(decoded.Request.RequestID, decoded.Consumer, decoded.Force, decoded.AutoImport, "acquire.submit_v3", result)
 	case "jobs.get_v3":
 		var getParams map[string]string
@@ -195,8 +200,8 @@ func (f *fakeDaemon) submitWork(key, consumer string, force bool, autoImport *bo
 		commit()
 		return context.DeadlineExceeded
 	}
-	if autoImport == nil || *autoImport {
-		return errors.New("a measurement must submit with auto_import false")
+	if autoImport == nil || *autoImport != f.wantImport[key] {
+		return &ipc.RemoteError{Code: "invalid_argument", Message: "missing or unexpected auto_import"}
 	}
 	f.nextID++
 	id, _ := commit()
@@ -344,6 +349,9 @@ func TestHumanBoundarySatisfiesTheBoundaryExpectationAndNotTheAutonomousOne(t *t
 	}
 	if got := report.Results[1].Verdict; got != VerdictMissed {
 		t.Fatalf("autonomous-expected verdict = %q, want %q", got, VerdictMissed)
+	}
+	if report.Parked != 2 || report.Missed != 1 || report.AcquisitionMisses != 2 {
+		t.Fatalf("a park can meet an expectation but cannot prove acquisition: %+v", report)
 	}
 	if got := report.Results[0].StopDetail; got != "openurl_handoff" {
 		t.Fatalf("stop detail = %q, want the open action kind", got)

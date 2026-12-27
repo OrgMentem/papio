@@ -80,6 +80,29 @@ func (js *Store) FallBackFromPublisherFirstHandoff(ctx context.Context, jobID, i
 	return true, tx.Commit()
 }
 
+// An automatic correction must not retire a browser park in circumstances
+// where even an explicit publisher retry could interrupt another effect.
+// Bind now and the four gate kinds in publisherRetryGateArgs order.
+const publisherRetryGate = `
+		AND NOT EXISTS (SELECT 1 FROM artifact_winners w WHERE w.job_id=j.id)
+		AND NOT EXISTS (SELECT 1 FROM effect_permits p WHERE p.status IN ('held','unknown_completion'))
+		AND NOT EXISTS (SELECT 1 FROM legacy_effect_blockers l WHERE l.status='unresolved')
+		AND NOT EXISTS (SELECT 1 FROM materialization_claims m JOIN browser_candidates c ON c.id=m.candidate_id
+		  WHERE c.job_id=j.id AND m.phase IN ('claimed','bound','route_issued','navigated') AND (m.lease_until IS NULL OR m.lease_until>?))
+		AND NOT EXISTS (SELECT 1 FROM human_gate_observations g JOIN institution_profiles p ON p.id=g.institution_profile_id
+		  WHERE g.status='open' AND g.gate_type IN (?,?,?)
+		  AND p.configured_name=COALESCE(NULLIF(json_extract(j.policy_json,'$.resolver'),''),'default'))
+		AND NOT EXISTS (SELECT 1 FROM human_gate_observations g WHERE g.status='open' AND (
+		  g.scope_class='platform'
+		  OR (g.gate_type<>? AND (
+		    EXISTS (SELECT 1 FROM json_each(g.detail_json,'$.dependent_job_ids') WHERE value=j.id)
+		    OR EXISTS (SELECT 1 FROM json_each(g.detail_json,'$.claim_member_job_ids') WHERE value=j.id)))))
+		AND NOT EXISTS (SELECT 1 FROM route_suppressions s WHERE s.job_id=j.id AND s.active=1 AND s.reason IN ('provider_challenge','rate_limited'))`
+
+func publisherRetryGateArgs(now string, args ...any) []any {
+	return append(args, now, HumanGateLogin, HumanGateMFA, HumanGateCaptchaOrSecurity, HumanGateTermsRequired)
+}
+
 // RetryPublisherHandoff replaces one observed failure with one explicit DOI
 // attempt. After that attempt, a newer refusing adapter can re-offer the
 // original institutional route once. All checks share the write transaction.
@@ -114,22 +137,8 @@ func (js *Store) RetryPublisherHandoff(ctx context.Context, actionID, revision i
 		AND j.artifact_sha256 IS NULL
 		AND NOT EXISTS (SELECT 1 FROM human_actions other WHERE other.job_id=j.id AND other.status='open' AND other.id<>a.id)
 		AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id=j.id AND e.kind='job.retry_requested'
-			AND json_extract(e.detail_json,'$.reason')='adapter_upgraded')
-		AND NOT EXISTS (SELECT 1 FROM artifact_winners w WHERE w.job_id=j.id)
-		AND NOT EXISTS (SELECT 1 FROM effect_permits p WHERE p.status IN ('held','unknown_completion'))
-		AND NOT EXISTS (SELECT 1 FROM legacy_effect_blockers l WHERE l.status='unresolved')
-		AND NOT EXISTS (SELECT 1 FROM materialization_claims m JOIN browser_candidates c ON c.id=m.candidate_id
-		  WHERE c.job_id=j.id AND m.phase IN ('claimed','bound','route_issued','navigated') AND (m.lease_until IS NULL OR m.lease_until>?))
-		AND NOT EXISTS (SELECT 1 FROM human_gate_observations g JOIN institution_profiles p ON p.id=g.institution_profile_id
-		  WHERE g.status='open' AND g.gate_type IN (?,?,?)
-		  AND p.configured_name=COALESCE(NULLIF(json_extract(j.policy_json,'$.resolver'),''),'default'))
-		AND NOT EXISTS (SELECT 1 FROM human_gate_observations g WHERE g.status='open' AND (
-		  g.scope_class='platform'
-		  OR (g.gate_type<>? AND (
-		    EXISTS (SELECT 1 FROM json_each(g.detail_json,'$.dependent_job_ids') WHERE value=j.id)
-		    OR EXISTS (SELECT 1 FROM json_each(g.detail_json,'$.claim_member_job_ids') WHERE value=j.id)))))
-		AND NOT EXISTS (SELECT 1 FROM route_suppressions s WHERE s.job_id=j.id AND s.active=1 AND s.reason IN ('provider_challenge','rate_limited'))`,
-		actionID, now, now, HumanGateLogin, HumanGateMFA, HumanGateCaptchaOrSecurity, HumanGateTermsRequired).
+			AND json_extract(e.detail_json,'$.reason')='adapter_upgraded')`+publisherRetryGate,
+		publisherRetryGateArgs(now, actionID, now)...).
 		Scan(&jobID, &doi, &requiresAuth, &actionDetail, &publisherRetried)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", publisherRetryRefusal(ctx, tx, actionID, now)

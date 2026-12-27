@@ -1769,6 +1769,9 @@ interface AgentJobState {
   /** URL-free attempt latch, persisted on the existing job. Never resume it. */
   agent_fallback_attempt?: string;
   agent_fallback_detail?: string;
+  /** A sign-in cancelled this tuple. Wait for its successor, not a manual
+   * download, if the publisher returns before the daemon re-offers. */
+  agent_sign_in_epoch?: string;
   /** Wait for a page-triggered download across a worker restart, never click. */
   agent_fallback_pending_until?: number;
   /** The tuple whose start met an occupied effect lane, and until when it
@@ -18706,6 +18709,7 @@ export class Bridge {
     // without its durable offer URL cannot represent an in-flight download:
     // discard that stale record so this offer recreates the real browser work.
     let existing = findByJob(this.store, jobID);
+    let returnedBeforeOffer = false;
     if (offeredEpoch !== undefined && existing !== undefined) {
       await this.update((s) => ({
         ...s,
@@ -18730,6 +18734,9 @@ export class Bridge {
               : offeredEpoch,
           } as ActiveJob & Record<string, unknown>;
           if (!sameEpoch) {
+            returnedBeforeOffer = prior !== undefined && entry.status === "awaiting_download" &&
+              next["agent_sign_in_epoch"] === this.genericEpochKey(jobID, prior);
+            delete next["agent_sign_in_epoch"];
             delete next["generic_evaluated"];
             delete next["generic_positive_attempts"];
             delete next["generic_attempted_strategies"];
@@ -19104,9 +19111,7 @@ export class Bridge {
             this.sendJobAccept(jobID);
           }
           if (
-            freshLinks &&
-            requiresAuth === true &&
-            loginEntityRestored &&
+            (returnedBeforeOffer || (freshLinks && requiresAuth === true && loginEntityRestored)) &&
             liveTab !== undefined
           ) {
             // A restored terms gate can request a daemon permit. Its reply
@@ -21330,6 +21335,8 @@ export class Bridge {
     if (this.control.blocksPositiveEffects()) return undefined;
     if (disposition === "apply") {
       if (this.agentLoops.has(jobID)) return undefined;
+      if (job.generic_terminal && job.generic_drive_epoch &&
+        (job as ActiveJob & AgentJobState).agent_sign_in_epoch === this.genericEpochKey(jobID, job.generic_drive_epoch)) return undefined;
       const latch = (job as ActiveJob & AgentJobState).agent_fallback_attempt;
       if (latch !== undefined && job.generic_drive_epoch !== undefined &&
         latch === this.genericEpochKey(jobID, job.generic_drive_epoch)) {
@@ -22997,7 +23004,14 @@ export class Bridge {
     // left it as it was.
     let acted = undefined as { signature: string; view: View } | undefined;
     const stalls = new Map<string, number>();
+    // Click, open and save_pdf can all resolve to the same file. A failed
+    // transfer is evidence for another route, not three more identical GETs.
+    const requestedFiles = new Set<string>();
+    // Only a dispatched click counts. A refused or stale click must not
+    // consume the replacement link, even if just its private query changed.
+    const clickedDownloads = new Set<string>();
     let signInRechecks = 0;
+    let correctedDone = false;
     const record = (line: string): void => {
       history.push(agentV2Text(line, AGENT_V2_LIMITS.historyLineChars));
       if (history.length > AGENT_V2_LIMITS.historyLines) history.shift();
@@ -23045,7 +23059,7 @@ export class Bridge {
       this.within(this.deps.scripting.executeScript({ target: { tabId: bound.tabID }, func, args }), ms, [], () => { pageTimedOut = true; })
         .then(results => results[0]?.result as T | undefined);
     const page = (request: AgentPageRequest, ms = AGENT_V2_CALL_MS): Promise<AgentPageResult | undefined> =>
-      inject(agentPage, [request], ms) as Promise<AgentPageResult | undefined>;
+      inject(agentPage, [request.op === "observe" ? { ...request, doi } : request], ms) as Promise<AgentPageResult | undefined>;
     const liveTab = (): Promise<TabInfo | undefined> => this.within(this.deps.tabs.get(bound.tabID), AGENT_V2_CALL_MS, undefined);
     const permitted = (url: URL): Promise<boolean> => this.within(
       this.deps.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] }), AGENT_V2_CALL_MS, false);
@@ -23216,7 +23230,8 @@ export class Bridge {
     // new download control (a menu opened), a gate, or the grace's end.
     const awaitDownloadGrace = async (before: AgentObservationV2): Promise<boolean> => {
       const until = Math.min(deadline, this.deps.now() + AGENT_V2_DOWNLOAD_GRACE_MS);
-      const seen = new Set(before.controls.map(control => `${control.role}\u0000${control.label}`));
+      const seen = new Map<string, boolean>();
+      for (const control of before.controls) if (!control.disabled && downloadNamed(control)) seen.set(control.id, control.expanded === true);
       await setPendingUntil(until);
       for (;;) {
         if (receipt()) return true;
@@ -23227,7 +23242,7 @@ export class Bridge {
         if (receipt()) return true;
         if (pageTimedOut) return stopAt("page_binding_failed");
         if (live?.ok === true && "revision" in live && (live.gate !== undefined || live.controls.some(control => !control.disabled &&
-          downloadNamed(control) && !seen.has(`${control.role}\u0000${agentV2Scrub(control.label)}`)))) break;
+          downloadNamed(control) && (!seen.has(control.id) || (control.expanded && !seen.get(control.id)))))) break;
         if (this.deps.now() >= until) {
           if (pending !== undefined) record(`${pending.key} -> no download started`);
           pending = undefined;
@@ -23297,9 +23312,22 @@ export class Bridge {
         if (this.deps.now() >= until) return "unchanged";
       }
     };
+    // A permission check, arming or listing tabs can outlive the link.
+    // Check again immediately before the worker acts on a cached address.
+    const stillCurrent = async (step: string, revision: string): Promise<boolean> => {
+      const same = await sameRevision(revision);
+      if (pageTimedOut) return stopAt("page_binding_failed");
+      if (operatorNavigated) return stopAt("authority_lost");
+      if (!authorized() || receipt()) return false;
+      if (!same || openedChild !== undefined) {
+        record(`${step} -> the page changed before the action`);
+        return false;
+      }
+      return true;
+    };
     // `open` and `goto`: load the address in the bound tab, on a host papio
     // may read. The address never goes to the daemon or into history.
-    const navigateTo = async (address: string, step: string): Promise<boolean> => {
+    const navigateTo = async (address: string, step: string, revision: string): Promise<boolean> => {
       let target: URL | undefined;
       try { target = new URL(address); } catch { target = undefined; }
       if (target === undefined || (target.protocol !== "https:" && target.protocol !== "http:")) {
@@ -23320,6 +23348,7 @@ export class Bridge {
       // receipt is armed for this navigation's address.
       if (!(await armDownload())) return false;
       const tabsNow = await openTabs();
+      if (!(await stillCurrent(step, revision))) return !stop && (receipt() || authorized());
       openActionWindow(tabsNow);
       track!.agentSource = { url: bound.url!.href, tabID: bound.tabID, dispatchedAt: this.deps.now(),
         originOnly: originExclusive(tabsNow), navigation: target.href };
@@ -23338,8 +23367,8 @@ export class Bridge {
     // the child. A new tab whose address is a file starts a download and
     // commits no page, so its receipt is armed for that address, as
     // navigateTo arms it.
-    const openChild = async (address: string, step: string): Promise<boolean> => {
-      if (bound.tabID !== job.tab_id) return navigateTo(address, step);
+    const openChild = async (address: string, step: string, revision: string): Promise<boolean> => {
+      if (bound.tabID !== job.tab_id) return navigateTo(address, step, revision);
       let target: URL | undefined;
       try { target = new URL(address); } catch { target = undefined; }
       if (target === undefined || (target.protocol !== "https:" && target.protocol !== "http:")) {
@@ -23355,7 +23384,7 @@ export class Bridge {
       if (!(await armDownload())) return false;
       const tabsNow = await openTabs();
       const opener = await liveTab();
-      if (!authorized()) return false;
+      if (!(await stillCurrent(step, revision))) return !stop && (receipt() || authorized());
       track!.agentSource = { url: bound.url!.href, tabID: bound.tabID, dispatchedAt: this.deps.now(),
         originOnly: originExclusive(tabsNow), navigation: target.href };
       const child = await this.within(this.deps.tabs.create({ url: address, active: false, openerTabId: bound.tabID,
@@ -23411,14 +23440,13 @@ export class Bridge {
       // The reads above took time: the download starts only from the
       // revision the action named, whose fingerprint holds the anchor's
       // address, and only while this attempt still holds the job.
-      const same = await sameRevision(revision);
-      if (pageTimedOut) return stopAt("page_binding_failed");
-      if (!authorized()) return false;
-      if (!same) {
-        record(`${step} -> the page changed before the action`);
+      if (!(await stillCurrent(step, revision))) return !stop && (receipt() || authorized());
+      target.hash = "";
+      if (requestedFiles.has(target.href)) {
+        record(`${step} -> already tried this file; choose another route`);
         return true;
       }
-      target.hash = "";
+      requestedFiles.add(target.href);
       leave(step);
       try {
         const started = await this.startAgentDownload(jobID, track!, target.href);
@@ -23455,7 +23483,7 @@ export class Bridge {
           AGENT_V2_PDF_READ_MS);
         if (pageTimedOut) return stopAt("page_binding_failed");
         if (!authorized()) return false;
-        if (begin?.ok === true && "effect" in begin && begin.effect === "download") return downloadFile(begin.url, "save_pdf", revision);
+        if (begin?.ok === true && "effect" in begin && begin.effect === "download") return await downloadFile(begin.url, "save_pdf", revision);
         if (begin?.ok !== true || !("is_pdf" in begin)) {
           record(`save_pdf -> ${agentV2Refusal(begin)}`);
           return true;
@@ -23490,6 +23518,12 @@ export class Bridge {
         case "click":
         case "type":
         case "select": {
+          const control = observation.controls.find(entry => entry.id === id);
+          const downloadClick = action.kind === "click" && control !== undefined && downloadNamed(control);
+          if (downloadClick && clickedDownloads.has(`${revision}:${id}`)) {
+            record(`click ${id} -> already tried without a change; choose another control or open the link`);
+            return true;
+          }
           const request: AgentPageRequest = action.kind === "click" ? { op: "click", id, revision }
             : action.kind === "select" ? { op: "select", id, revision, option: action.option ?? -1 }
             : { op: "type", id, revision, text: action.text ?? "", ...(action.submit === true ? { submit: true } : {}) };
@@ -23503,6 +23537,9 @@ export class Bridge {
             // dispatch time bind the download this action starts. A click may
             // also open the attempt's child tab.
             const tabsNow = await openTabs();
+            if (operatorNavigated) return stopAt("authority_lost");
+            if (receipt()) return true;
+            if (!authorized()) return false;
             if (action.kind === "click") openActionWindow(tabsNow);
             track!.agentSource = { url: bound.url!.href, tabID: bound.tabID, dispatchedAt: this.deps.now(), originOnly: originExclusive(tabsNow) };
           }
@@ -23518,12 +23555,11 @@ export class Bridge {
             return true;
           }
           if ("effect" in result && result.effect === "download") return downloadFile(result.url, step, revision);
-          if ("effect" in result && result.effect === "new_tab") return openChild(result.url, step);
+          if ("effect" in result && result.effect === "new_tab") return openChild(result.url, step, revision);
+          if (downloadClick) clickedDownloads.add(`${revision}:${id}`);
           leave(step);
           await wait(1000);
-          const control = observation.controls.find(entry => entry.id === id);
-          return action.kind === "click" && control !== undefined && downloadNamed(control)
-            ? awaitDownloadGrace(observation) : receipt() || authorized();
+          return downloadClick ? awaitDownloadGrace(observation) : receipt() || authorized();
         }
         case "scroll": {
           if (!(await sameRevision(revision))) return pageTimedOut ? stopAt("page_binding_failed") : authorized();
@@ -23555,7 +23591,13 @@ export class Bridge {
           await setPendingUntil(until);
           while (!receipt() && authorized() && this.deps.now() < until) await wait(1000);
           if (receipt()) return true;
-          return authorized() && stopAt("download_timeout");
+          if (!authorized()) return false;
+          if (correctedDone) return stopAt("download_timeout");
+          correctedDone = true;
+          pending = undefined;
+          await setPendingUntil(undefined);
+          record("done -> no download started; the browser has no file. Choose a PDF, viewer or download control.");
+          return true;
         }
         case "open": {
           // The link's full address stays in the worker.
@@ -23568,11 +23610,10 @@ export class Bridge {
             record(`${step} -> ${agentV2Refusal(link)}`);
             return true;
           }
-          return link.new_tab ? openChild(link.url, step) : navigateTo(link.url, step);
+          return link.new_tab ? openChild(link.url, step, revision) : navigateTo(link.url, step, revision);
         }
         case "goto":
-          if (!(await sameRevision(revision))) return pageTimedOut ? stopAt("page_binding_failed") : authorized();
-          return navigateTo(action.url ?? "", "goto");
+          return navigateTo(action.url ?? "", "goto", revision);
         case "back": {
           if (!(await sameRevision(revision))) return pageTimedOut ? stopAt("page_binding_failed") : authorized();
           backRequested = true;
@@ -23767,6 +23808,12 @@ export class Bridge {
           const credentialPage = observed.has_password || observed.username_only_form ||
             (observed.has_username && bound.url !== undefined && isSignInPathURL(bound.url.href, job.ezproxy_origin));
           if (blocker === "sign_in" && !credentialPage) {
+            if (signInRechecks === 0 && (observation.page.content_type === "application/pdf" ||
+              observation.controls.some(control => !control.disabled && downloadNamed(control)))) {
+              signInRechecks++;
+              record("blocked sign_in -> no credential form. A PDF or download control is present. Check the article or viewer.");
+              continue;
+            }
             if (signInRechecks < AGENT_V2_SIGN_IN_RECHECKS) {
               signInRechecks++;
               leave("blocked sign_in (no sign-in form on this page)");
@@ -23836,6 +23883,7 @@ export class Bridge {
                 // The tab is the user's now; a later classification must not
                 // report this attempt as lost.
                 if (keepTab) delete next.agent_fallback_attempt;
+                if (started && ending.next === "sign_in") next.agent_sign_in_epoch = key;
                 return next;
               }),
             }));

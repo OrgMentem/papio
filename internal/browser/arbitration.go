@@ -26,6 +26,12 @@ type browserSession struct {
 	needsAck                    bool
 	demotedNotice               bool
 	pendingDevReload            string
+	// A manual claim lasts for this connection, including a repeated hello.
+	manual bool
+	// The launcher names a preferred resolver, not an authenticated identity.
+	resolverProfile string
+	// A parked action can request this connection once, not on every poll.
+	routedActions map[string]int64
 	// control is what this session reported about signed adapter control. A
 	// new hello builds a new session, so it starts unresolved.
 	control sessionControl
@@ -133,6 +139,9 @@ func (a *sessionArbitration) hello(session *browserSession, now time.Time, refre
 	defer a.publishStatus()
 	holderAlive := a.holder != nil && now.Sub(a.holder.LastSyncAt) <= sessionStaleAfter
 	sameSession := a.isHolder(session.ID)
+	if sameSession {
+		session.manual = a.holder.manual
+	}
 	legacyInvolved := session.ID == legacySessionID || (a.holder != nil && a.holder.ID == legacySessionID)
 	reloadDeparture := a.holder != nil &&
 		a.reservedFor == a.holder.ID &&
@@ -240,6 +249,7 @@ func (a *sessionArbitration) promote(session *browserSession, dropPrevious bool)
 	previous := a.holder
 	if previous != nil && previous.ID != session.ID {
 		previous.demotedNotice = !dropPrevious
+		previous.manual = false
 		previous.pendingDevReload = ""
 		if !dropPrevious {
 			a.pending[previous.ID] = previous

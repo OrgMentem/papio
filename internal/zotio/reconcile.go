@@ -147,7 +147,7 @@ func (s *Service) replaceAmbiguousApply(ctx context.Context, key string, result 
 // reopened for one fresh run of the plan, or an error while the outcome is
 // still unconfirmed.
 func (s *Service) settleAmbiguousApply(ctx context.Context, plan *Plan, key string, recorded *ApplyResult) (*ApplyResult, error) {
-	status, itemKey, fresh, err := s.planOwnership(ctx, plan)
+	status, itemKey, err := s.planOwnership(ctx, plan)
 	if err != nil {
 		return nil, unconfirmedApplyError(plan.ID, recorded, "Zotero could not be read just now")
 	}
@@ -170,9 +170,6 @@ func (s *Service) settleAmbiguousApply(ctx context.Context, plan *Plan, key stri
 			return nil, s.supersedeCommittedCreate(ledgerCtx, key, plan, recorded, itemKey)
 		}
 	}
-	if !fresh {
-		return nil, unconfirmedApplyError(plan.ID, recorded, "the Zotio mirror could not be refreshed")
-	}
 	if recordedAt, err := time.Parse(time.RFC3339, recorded.AppliedAt); err == nil && s.now().Before(recordedAt.Add(ambiguousSettleWindow)) {
 		return nil, unconfirmedApplyError(plan.ID, recorded, "Zotero may still be syncing the earlier attempt")
 	}
@@ -194,6 +191,14 @@ func (s *Service) settleAmbiguousApply(ctx context.Context, plan *Plan, key stri
 	}
 	if err := s.replaceAmbiguousApply(ledgerCtx, key, reopened); err != nil {
 		return nil, err
+	}
+	if plan.AttachmentMode != s.attachmentMode() || plan.Route == "manifest_duplicate" {
+		// The original attempt has settled. Do not retry a disabled storage
+		// mode or replay a skip after the parent lost its PDF.
+		if err := s.invalidatePlan(ledgerCtx, plan); err != nil {
+			return nil, err
+		}
+		return nil, errReplanRequired
 	}
 	return nil, nil
 }
@@ -323,38 +328,41 @@ func (s *Service) supersedeCommittedCreate(ctx context.Context, key string, plan
 	return errReplanRequired
 }
 
-// planOwnership asks a freshly synced mirror what the plan's paper looks like
-// in the library. fresh is false when the mirror could not be refreshed, in
-// which case a not-owned answer proves nothing.
-func (s *Service) planOwnership(ctx context.Context, plan *Plan) (status, itemKey string, fresh bool, err error) {
-	if plan.Route == "existing_item" {
-		key := plan.ExpectedParentKey
-		fresh = s.CLI.Sync(ctx) == nil
-		holding, known := s.itemsHoldingPDF(ctx, []string{key})
-		if !known {
-			return "", "", false, errors.New("Zotio could not read the missing-PDF queue")
-		}
-		if holding[key] {
-			// The queue lists only items that exist and lack a PDF, so
-			// absence from it proves a PDF only for an item that still
-			// exists. A deleted parent is absent too.
-			if _, err := s.CLI.GetItem(ctx, key); err != nil {
-				return "", "", false, fmt.Errorf("Zotio could not confirm parent item %s still exists: %w", key, err)
-			}
-			return OwnershipOwnedWithPDF, key, fresh, nil
-		}
-		return OwnershipOwnedMissingPDF, key, fresh, nil
+// planOwnership requires a fresh mirror for both positive and negative answers.
+func (s *Service) planOwnership(ctx context.Context, plan *Plan) (status, itemKey string, err error) {
+	if key := plan.ExpectedParentKey; key != "" {
+		return s.parentOwnership(ctx, key)
 	}
 	row, err := s.Bundle.Jobs.Get(ctx, plan.JobID)
 	if err != nil {
-		return "", "", false, err
+		return "", "", err
 	}
-	lookup, err := s.LookupWorks(ctx, LookupWorksRequest{Works: []LookupWork{LookupWorkFrom(row.Work)}})
+	lookup, err := s.lookupWorks(ctx, LookupWorksRequest{Works: []LookupWork{LookupWorkFrom(row.Work)}}, true)
 	if err != nil {
-		return "", "", false, err
+		return "", "", err
 	}
-	if len(lookup.Works) != 1 {
-		return "", "", false, errors.New("Zotio lookup answered a different number of works")
+	return lookup.Works[0].Status, lookup.Works[0].ItemKey, nil
+}
+
+// A deleted parent is absent from the missing-PDF queue, just like one with
+// a PDF. It is neither a delivery nor a target for a second attachment.
+func (s *Service) parentOwnership(ctx context.Context, key string) (string, string, error) {
+	if err := s.CLI.Sync(ctx); err != nil {
+		return "", "", fmt.Errorf("Zotio mirror sync failed: %w", err)
 	}
-	return lookup.Works[0].Status, lookup.Works[0].ItemKey, lookup.StalenessWarning == "", nil
+	holding, known := s.itemsHoldingPDF(ctx, []string{key})
+	if !known {
+		return "", "", errors.New("Zotio could not read the missing-PDF queue")
+	}
+	if !holding[key] {
+		return OwnershipOwnedMissingPDF, key, nil
+	}
+	item, err := s.CLI.GetItem(ctx, key)
+	if err != nil {
+		return "", "", fmt.Errorf("Zotio could not confirm parent item %s still exists: %w", key, err)
+	}
+	if item == nil || item.Key != key {
+		return "", "", fmt.Errorf("Zotio could not confirm parent item %s still exists", key)
+	}
+	return OwnershipOwnedWithPDF, key, nil
 }

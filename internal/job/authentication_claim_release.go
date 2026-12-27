@@ -173,6 +173,7 @@ func recordAuthenticationClaimReleasedTx(ctx context.Context, q dbtx, l Authenti
 		return err
 	}
 	return insertClaimEventTx(ctx, q, owner, AuthenticationClaimReleasedEvent, map[string]any{
+		"claim_id":         l.AuthenticationClaimID,
 		"reason":           reason,
 		"state":            string(l.State),
 		"bound":            l.OwnerBindingID != "",

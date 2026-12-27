@@ -3498,7 +3498,9 @@ func TestParkNotifiesAfterSuccessfulTransition(t *testing.T) {
 
 func TestImportNeedsRetry(t *testing.T) {
 	ev := func(status string) map[string]any {
-		return map[string]any{"kind": "zotio.auto_import", "detail": map[string]any{"status": status}}
+		return map[string]any{"kind": "zotio.auto_import", "detail": map[string]any{
+			"status": status, "parent_key": "PARENT01", "attachment_key": "ATTACH01",
+		}}
 	}
 	errN := func(n int) []map[string]any {
 		out := make([]map[string]any, n)

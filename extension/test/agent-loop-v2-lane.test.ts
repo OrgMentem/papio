@@ -209,15 +209,30 @@ test("lane: a sign-in page in a child tab the agent opened is waited on there, a
   expect(h.job()?.tab_id).toBe(tabID);
   expect(surfaced).toEqual([child]);
   expect(h.drives().has(jobID)).toBe(false);
-  // The person signs in; the child settles on the article (load complete, no
-  // credential field). The child is now the job's landing; the parent keeps
-  // the claim binding.
-  await h.arrive(child, "https://viewer.example/doc/1");
+  // The publisher returns before the next permit arrives. The spent tuple
+  // cannot run again, but that is not evidence of adapter drift.
+  const landing = "https://viewer.example/doc/1";
+  h.sites[landing] = `<main><h1>Example article</h1><a href="/doc/1.pdf?download=true">Download PDF</a></main>`;
+  await h.arrive(child, landing);
   await until(() => h.of("auth_returned").length === 1);
-  // Classification ran on the child: with this attempt's epoch spent and no
-  // adapter for the host, the job reports the child's page as unsupported.
-  await until(() => h.of("provider_outcome").length === 1);
-  expect(h.of("provider_outcome")[0]!.payload).toMatchObject({ outcome: "ui_changed", host: "viewer.example" });
+  expect(h.job()).toMatchObject({ tab_id: child, claim_tab_id: tabID });
+  expect(h.of("provider_outcome")).toHaveLength(0);
+  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(1);
+  const after = h.frames.length;
+  const successor = { ...epoch, ordinal: 1 };
+  await h.inbound("job_offer", { openurl: landing, provider_hosts: ["viewer.example"], access_mode: "delegated",
+    expires_at: "2030-01-01T00:00:00Z", requires_auth: false, drive_attempt_id: epoch.drive_attempt_id,
+    drive_ordinal: successor.ordinal, drive_strategy: epoch.strategy, drive_revision: epoch.revision });
+  const start = await h.request("provider_drive_epoch_start_request", after);
+  expect(start.payload).toMatchObject(successor);
+  await h.reply(start, "provider_drive_epoch_start_result", { ...successor, outcome: "started" });
+  const second = await h.decision(2);
+  expect(observationOf(second).page.host).toBe("viewer.example");
+  await h.answer(second, { kind: "click", control: controlID(second, "Download PDF") });
+  await until(() => h.downloads.started.length === 1);
+  expect(h.downloads.started[0]?.url).toBe("https://viewer.example/doc/1.pdf?download=true");
+  expect(h.of("provider_outcome")).toHaveLength(0);
+  expect(h.tabs.created).toHaveLength(1);
 });
 
 test("lane: closing the child tab while it shows the sign-in page ends the wait and forgets the paper", async () => {

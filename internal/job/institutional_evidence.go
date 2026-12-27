@@ -1060,6 +1060,10 @@ type AuthenticationEntryLease struct {
 	// observation-protocol.md §4.1).
 	OwnerBindingID string `json:"owner_binding_id,omitempty"`
 	OwnerTabHint   *int64 `json:"owner_tab_hint,omitempty"`
+	// OwnerYielding is a projection, not lease authority. After a failed
+	// grant the previous owner waits for a sibling's turn. Reserve checks
+	// the same condition again inside its transaction.
+	OwnerYielding bool `json:"-"`
 	// EntitledAt is set only by a fenced entitled_landing observation
 	// (claim_observation_apply.go) on the exact live human occupancy that
 	// produced it, and cleared whenever that occupancy ends (a fresh
@@ -1130,13 +1134,15 @@ func (js *Store) ReserveAuthenticationEntryLease(ctx context.Context, in Authent
 	}
 	defer func() { _ = tx.Rollback() }()
 	lease, err := reserveAuthenticationEntryLeaseTx(ctx, tx, in)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrAuthenticationEntryLeaseBusy) {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
+	// A retry can be the first reader past the deadline. Commit the
+	// release even when the old owner must now wait behind a sibling.
+	if commitErr := tx.Commit(); commitErr != nil {
+		return nil, commitErr
 	}
-	return lease, nil
+	return lease, err
 }
 
 // reserveAuthenticationEntryLeaseTx is ReserveAuthenticationEntryLease's core,
@@ -1167,9 +1173,15 @@ func reserveAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, in Authentic
 	if deadline := now.Add(AuthenticationEntryBindDeadline); in.LeaseUntil.After(deadline) {
 		unboundUntil = store.FormatTime(deadline)
 	}
-	row := q.QueryRowContext(ctx, authenticationEntryLeaseSelect+` WHERE authentication_claim_id = ?`, in.AuthenticationClaimID)
-	current, err := scanAuthenticationEntryLease(row.Scan)
-	if err == nil {
+	entry, found, err := getAuthenticationEntryLeaseTx(ctx, q, in.AuthenticationClaimID)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		current := *entry
+		if current.OwnerYielding && current.OwnerID == in.OwnerID {
+			return nil, ErrAuthenticationEntryLeaseBusy
+		}
 		var ownerState string
 		ownerErr := q.QueryRowContext(ctx, `SELECT state FROM jobs WHERE id=?`, current.OwnerID).Scan(&ownerState)
 		if ownerErr != nil && !errors.Is(ownerErr, sql.ErrNoRows) {
@@ -1271,7 +1283,16 @@ func reserveAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, in Authentic
 				current.OwnerID == in.OwnerID {
 				renewedUntil := untilText
 				if current.OwnerBindingID == "" {
+					// Replaying open_new is not progress. Carry the generation
+					// forward, but never restart the grant's bind window.
 					renewedUntil = unboundUntil
+					if current.LeaseUntil != "" && current.LeaseUntil < renewedUntil {
+						renewedUntil = current.LeaseUntil
+					}
+					if current.LeaseID == in.LeaseID && current.BrowserHolderGeneration == in.BrowserHolderGeneration &&
+						current.LeaseUntil == renewedUntil {
+						return &current, nil
+					}
 				}
 				if _, err := q.ExecContext(ctx, `
 					UPDATE authentication_entry_leases
@@ -1315,8 +1336,6 @@ func reserveAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, in Authentic
 			in.AuthenticationClaimID); err != nil {
 			return nil, err
 		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
 	} else {
 		if _, err := q.ExecContext(ctx, `
 			INSERT INTO authentication_entry_leases
@@ -1432,7 +1451,23 @@ func getAuthenticationEntryLeaseTx(ctx context.Context, q dbtx, authenticationCl
 	if err != nil {
 		return nil, false, err
 	}
-	if l.State == AuthenticationEntryLeaseReserved && l.LeaseUntil != "" && l.LeaseUntil <= store.Now() {
+	if l.State == AuthenticationEntryLeaseExpired {
+		l.OwnerYielding, err = unboundEntryYieldsTx(ctx, q, l, time.Now())
+		if err != nil {
+			return nil, false, err
+		}
+	} else if l.LeaseUntil != "" && l.LeaseUntil <= store.Now() {
+		if l.State == AuthenticationEntryLeaseHuman && l.OwnerBindingID == "" {
+			if _, err := releaseEntryLeasesTx(ctx, q,
+				`authentication_claim_id=? AND lease_id=? AND state='human' AND COALESCE(owner_binding_id,'')=''`,
+				[]any{l.AuthenticationClaimID, l.LeaseID}, clearBindingUnlessEffect, ClaimReleaseBindDeadline, store.Now()); err != nil {
+				return nil, false, err
+			}
+			return getAuthenticationEntryLeaseTx(ctx, q, authenticationClaimID)
+		}
+		if l.State != AuthenticationEntryLeaseReserved {
+			return &l, true, nil
+		}
 		occupied, err := institutionalEffectInFlightTx(ctx, q, l.OwnerBindingID)
 		if err != nil {
 			return nil, false, err
@@ -1580,7 +1615,7 @@ func convertAuthenticationEntryLeaseToHumanTx(ctx context.Context, q dbtx, authe
 		UPDATE authentication_entry_leases
 		   SET state='human', human_owner_id=?, evidence_observation_id=?,
 		       lease_until=CASE
-		         WHEN owner_binding_id IS NULL OR owner_binding_id='' THEN ?
+		         WHEN owner_binding_id IS NULL OR owner_binding_id='' THEN COALESCE(lease_until, ?)
 		         ELSE NULL END,
 		       entitled_at=NULL, updated_at=?
 		 WHERE authentication_claim_id=? AND lease_id=? AND owner_id=?
@@ -1786,8 +1821,7 @@ func (js *Store) RetireTerminalAuthenticationEntryLeases(ctx context.Context, no
 func (js *Store) ExpireUnboundAuthenticationEntryLeases(ctx context.Context, now time.Time) (int, error) {
 	nowText := store.FormatTime(now)
 	return js.releaseEntryLeases(ctx, `(owner_binding_id IS NULL OR owner_binding_id='')
-		   AND (lease_until IS NULL OR lease_until <= ?)
-		   AND updated_at <= ?`,
+		   AND (lease_until <= ? OR (lease_until IS NULL AND updated_at <= ?))`,
 		[]any{nowText, store.FormatTime(now.Add(-AuthenticationEntryBindDeadline))},
 		ClaimReleaseBindDeadline, nowText)
 }

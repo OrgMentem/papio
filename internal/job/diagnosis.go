@@ -165,6 +165,19 @@ func Diagnose(row *Row, actions []HumanAction, events []map[string]any) Diagnosi
 		d.Reason = DiagnosisReasonUnavailable
 		d.Why = "papio has no remaining automatic route for this job"
 		d.Next = "run papio jobs get to list the next steps; if you have the PDF, run papio jobs supply-pdf"
+		for i := len(events) - 1; i >= 0; i-- {
+			if events[i]["kind"] != "job.metadata_corrected" && events[i]["kind"] != "job.metadata_conflict" {
+				continue
+			}
+			d.Source, d.Reason, d.CanRetry = "metadata", DiagnosisReasonWrongWork, false
+			d.Why = "the submitted DOI identifies a different title and byline"
+			d.Next = "check the DOI and other identifiers before resubmitting"
+			detail, _ := events[i]["detail"].(map[string]any)
+			if id, _ := detail["new_job_id"].(string); id != "" {
+				d.Next = "follow the corrected request with papio jobs get " + id
+			}
+			break
+		}
 	case StateReady, StateImported:
 		d.Reason = DiagnosisReasonComplete
 		d.Why = "the acquisition reached a terminal successful state"

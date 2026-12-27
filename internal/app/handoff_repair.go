@@ -117,6 +117,7 @@ func (r *HandoffRepairer) RunDue(ctx context.Context) error {
 	// page keeps the fail-open "unknown" verdict without another request.
 	registryDown := false
 	libKeyAsked := false
+	citationChecked := false
 	for i := range rows {
 		row := &rows[i]
 		open := openByJob[row.ID]
@@ -138,6 +139,19 @@ func (r *HandoffRepairer) RunDue(ctx context.Context) error {
 		if len(open) == 0 {
 			record(s.Jobs.RepairAwaitingHuman(ctx, row.ID, nil,
 				map[string]any{"reason": "orphaned_handoff_repair"}))
+			continue
+		}
+		// Rule 7: one attested title/byline with an explicit wrong-work
+		// diagnosis. Re-read the action and effect gates at commit.
+		if !citationChecked && len(open) == 1 && open[0].Kind == "manual_download" &&
+			row.Work.DOI != "" && row.Work.Title != "" && len(row.Work.Authors) != 0 {
+			anchor, err := s.Jobs.SubmittedIdentity(ctx, row.ID)
+			if err != nil {
+				record(err)
+				continue
+			}
+			citationChecked, err = s.checkCitation(ctx, row, anchor, &open[0])
+			record(err)
 			continue
 		}
 		if !allInstitutionalHandoffs(open) {

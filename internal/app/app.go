@@ -203,7 +203,8 @@ type Service struct {
 	desktop zoteroDesktopState
 	// importPassMu keeps the maintenance tick's import-retry pass and the
 	// one the Zotero watcher starts from overlapping.
-	importPassMu sync.Mutex
+	importPassMu    sync.Mutex
+	importScanAfter string // last job inspected, protected by importPassMu
 	// importMu protects importInFlight, which admits one import of a job at
 	// a time: the inline import after `ready` does not take importPassMu.
 	importMu       sync.Mutex
@@ -618,13 +619,27 @@ func (s *Service) Process(ctx context.Context, row *job.Row) (err error) {
 	if err != nil {
 		return err
 	}
+	// An incorrect submitted DOI can hit a perfectly valid cache entry for
+	// another paper. Check the supplied citation before any DOI fast path.
+	if settled, err := s.checkCitation(ctx, row, anchor, nil); err != nil || settled {
+		return err
+	}
 	// Resolver order step 1: verified local content-addressed cache.
 	// Requires a submitted/verified DOI on the immutable anchor — not merely a
 	// DOI row.Work may have picked up from a later resolver pass.
-	if row.Work.DOI != "" && anchor.AnchorAllowsDOICache(row.Work.DOI) {
+	if row.Work.DOI != "" && !correctedDOI(anchor) && anchor.AnchorAllowsDOICache(row.Work.DOI) {
 		cached, source, err := s.Jobs.FindArtifactByDOI(ctx, row.Work.DOI)
 		if err != nil {
 			return err
+		}
+		if cached != nil {
+			needsByline, err := s.requiresByline(ctx, row.ID, anchor)
+			if err != nil {
+				return err
+			}
+			if needsByline {
+				cached = nil
+			}
 		}
 		if cached != nil && s.Artifacts.Verify(cached.SHA256) == nil {
 			// A cache hit skips resolve(), which is where enrichDOIWork normally
@@ -4991,6 +5006,16 @@ func (s *Service) validateCandidateWithConclusiveReview(
 			return false, false, err
 		}
 	}
+	if report.Identity.Result == pdf.IdentityPass {
+		needsByline, err := s.requiresByline(ctx, row.ID, anchor)
+		if err != nil {
+			_ = s.Jobs.FinishAttempt(context.WithoutCancel(ctx), attempt, "error", 0, safeType(err))
+			return false, false, err
+		}
+		if needsByline {
+			report = s.checkCorrectedByline(report, anchor)
+		}
+	}
 	// The override answers an identity doubt only for the bytes the operator
 	// was shown: other bytes, or an unsafe_pdf accept, leave the question open.
 	// The cost is one more review when a source serves a different file after
@@ -5950,7 +5975,7 @@ const (
 // at a time and skips a job whose import another call settled or just tried
 // since its caller looked. A skipped job records nothing and spends nothing.
 func (s *Service) autoImportReady(ctx context.Context, row *job.Row) importOutcome {
-	if s.Config.Zotio.AutoImportPaused || !row.Policy.AutoImport {
+	if s.Config.Zotio.AutoImportPaused || !row.Policy.AutoImport || ctx.Err() != nil || s.Pause.Paused(ctx) {
 		// A pause leaves no import outcome: the ready job remains eligible
 		// for the retry sweep when automatic imports resume.
 		return importNotAttempted
@@ -5970,13 +5995,11 @@ func (s *Service) autoImportReady(ctx context.Context, row *job.Row) importOutco
 	if hook := s.afterClaimImport; hook != nil {
 		hook(row.ID)
 	}
-	// The disposition read moves inside the claim: an archive committed
-	// between an earlier read and the claim would otherwise still import.
-	if disposition, dispositionErr := s.Jobs.Disposition(ctx, row.ID); dispositionErr != nil || disposition.Disposition == job.DispositionArchived {
+	if ok, err := zotio.AutoImportEligible(ctx, s.Jobs.S, row.ID); err != nil || !ok {
 		return importNotAttempted
 	}
-	events, eventsErr := s.Jobs.Events(eventCtx, row.ID)
-	if eventsErr == nil && (!importNeedsRetry(events) || !importRetryDue(events, s.Now())) {
+	events, eventsErr := s.Jobs.Events(ctx, row.ID)
+	if eventsErr != nil || !importNeedsRetry(events) || !importRetryDue(events, s.Now()) {
 		return importNotAttempted
 	}
 	// A connector save cannot succeed while Zotero desktop is closed, so
@@ -5988,7 +6011,13 @@ func (s *Service) autoImportReady(ctx context.Context, row *job.Row) importOutco
 		s.recordImportWaiting(ctx, row)
 		return importWaiting
 	}
+	if ctx.Err() != nil || s.Pause.Paused(ctx) {
+		return importNotAttempted
+	}
 	status, parentKey, attachmentKey, err := s.AutoImporter.PlanAndApply(ctx, row.ID)
+	if err == nil && !deliveryConfirmed(status, parentKey, attachmentKey) {
+		err = errors.New("zotio did not confirm delivery of the PDF")
+	}
 	detail["parent_key"] = parentKey
 	detail["attachment_key"] = attachmentKey
 	if err != nil {

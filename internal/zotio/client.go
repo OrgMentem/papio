@@ -68,6 +68,11 @@ func decodeRows[T any](raw []byte) ([]T, error) {
 	if err := json.Unmarshal(trimmed, &envelope); err != nil {
 		return nil, err
 	}
+	if envelope.Results == nil {
+		// An absent queue is not an empty queue: empty means every queried
+		// parent already has a PDF.
+		return nil, errors.New("Zotio response has no results array")
+	}
 	return envelope.Results, nil
 }
 
@@ -156,6 +161,7 @@ type Item struct {
 
 type itemEnvelope struct {
 	Results struct {
+		Key  string `json:"key"`
 		Data struct {
 			Key         string    `json:"key"`
 			Title       string    `json:"title"`
@@ -348,7 +354,7 @@ func (c *Client) GetItem(ctx context.Context, key string) (*Item, error) {
 		Collections: append([]string(nil), data.Collections...),
 	}
 	if item.Key == "" {
-		item.Key = key
+		item.Key = strings.TrimSpace(envelope.Results.Key)
 	}
 	if item.Key != key {
 		return nil, fmt.Errorf("Zotio returned item key %q for %q", item.Key, key)

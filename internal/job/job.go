@@ -720,8 +720,12 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 		if raw == "" {
 			raw = value
 		}
+		// A recheck reuses the request. Replaying its verified correction
+		// must not turn that DOI into a submission and lose the byline check.
 		if _, err := tx.ExecContext(ctx,
-			`INSERT OR REPLACE INTO identifiers (work_request_id, kind, value, raw, provenance) VALUES (?, ?, ?, ?, ?)`,
+			`INSERT INTO identifiers (work_request_id, kind, value, raw, provenance) VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(work_request_id, kind) DO UPDATE SET value=excluded.value, raw=excluded.raw, provenance=excluded.provenance
+			 WHERE NOT (identifiers.kind='doi' AND identifiers.provenance='verified')`,
 			requestID, kind, value, raw, string(ProvenanceSubmitted)); err != nil {
 			return CreateResult{}, fmt.Errorf("inserting identifier %s: %w", kind, err)
 		}

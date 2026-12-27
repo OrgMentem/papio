@@ -30,6 +30,24 @@ type Result struct {
 	TerminalReason string  `json:"terminal_reason,omitempty"`
 	ElapsedSeconds int64   `json:"elapsed_seconds"`
 	SpentUSD       float64 `json:"spent_usd"`
+	Resolver       string  `json:"resolver,omitempty"`
+	CorrectedJobID string  `json:"corrected_job_id,omitempty"`
+	CorrectedDOI   string  `json:"corrected_doi,omitempty"`
+	CorrectionNote string  `json:"correction_note,omitempty"`
+
+	// Readiness, verified bytes, and destination receipts are distinct facts.
+	LateCompletion   bool   `json:"late_completion,omitempty"`
+	ArtifactSHA256   string `json:"artifact_sha256,omitempty"`
+	Producer         string `json:"producer,omitempty"`
+	Cached           bool   `json:"cached"`
+	VerifiedFullText bool   `json:"verified_full_text"`
+	VerificationNote string `json:"verification_note,omitempty"`
+	AutoImport       bool   `json:"auto_import"`
+	ImportStatus     string `json:"import_status,omitempty"`
+	ImportReason     string `json:"import_reason,omitempty"`
+	ZoteroReceipt    bool   `json:"zotero_receipt"`
+	FolderReceipt    bool   `json:"folder_receipt"`
+	Delivered        bool   `json:"delivered"`
 	// UntriedCandidates is nil when no inspector ran. A pointer, not a zero
 	// int, because "papio had none left" and "nobody looked" are opposite
 	// findings and an int cannot tell them apart.
@@ -45,7 +63,9 @@ type Result struct {
 	// was lost, so an ambiguous submit stays recoverable by hand.
 	RequestID string `json:"request_id,omitempty"`
 
-	submittedAt time.Time
+	originalSpend   float64
+	originalActions []string
+	submittedAt     time.Time
 	// parkedSince is when this job was FIRST seen in a parking state, so a
 	// parked sighting can be confirmed before it is recorded. Zeroed again
 	// if the job leaves that state, which is the case this field exists for.
@@ -54,13 +74,21 @@ type Result struct {
 
 // finish records a settled job on the result.
 func (r *Result) finish(at time.Time, outcome Outcome, detail *api.JobDetailV3) {
+	if !r.Outcome.ready() {
+		r.ElapsedSeconds = int64(at.Sub(r.submittedAt).Seconds())
+	}
 	r.Outcome = outcome
 	r.StopDetail = stopDetail(detail, outcome)
-	r.ElapsedSeconds = int64(at.Sub(r.submittedAt).Seconds())
-	if detail != nil && detail.Job != nil {
-		r.FinalState = detail.Job.State
-		r.TerminalReason = detail.Job.TerminalReason
-		r.SpentUSD = detail.Job.SpentUSD
+	r.FinalState = detail.Job.State
+	r.TerminalReason = detail.Job.TerminalReason
+	r.SpentUSD = r.originalSpend + detail.Job.SpentUSD
+	r.Resolver = detail.Job.Policy.Resolver
+	if outcome.ready() {
+		r.observeArtifact(detail)
+		if len(r.originalActions) != 0 {
+			r.Outcome = AssistedReady
+			r.StopDetail = strings.TrimSuffix(strings.Join(r.originalActions, "+")+"+"+r.StopDetail, "+")
+		}
 	}
 }
 
@@ -83,6 +111,7 @@ type Bucket struct {
 // Report is one complete live-cohort measurement.
 type Report struct {
 	CohortID      string `json:"cohort_id"`
+	Resolver      string `json:"resolver,omitempty"`
 	RunID         string `json:"run_id"`
 	StartedAt     string `json:"started_at"`
 	FinishedAt    string `json:"finished_at"`
@@ -112,7 +141,21 @@ type Report struct {
 	// AutonomousReady is the throughput number, compared only after wrong
 	// accepts are flat or down.
 	AutonomousReady int `json:"autonomous_ready"`
+	AssistedReady   int `json:"assisted_ready"`
+	Parked          int `json:"parked"`
 	Met             int `json:"met"`
+	Missed          int `json:"missed"`
+	// A confirmed park can meet the expectation yet still leave the
+	// researcher without the paper. Count only positive works here.
+	AcquisitionMisses int `json:"acquisition_misses"`
+	VerifiedFullText  int `json:"verified_full_text"`
+	FreshVerified     int `json:"fresh_verified"`
+	CachedVerified    int `json:"cached_verified"`
+	LateCompletions   int `json:"late_completions"`
+	Delivered         int `json:"delivered"`
+	ZoteroDelivered   int `json:"zotero_delivered"`
+	FolderDelivered   int `json:"folder_delivered"`
+	ImportOptOut      int `json:"import_opt_out"`
 
 	Outcomes    []Bucket `json:"outcomes"`
 	StopReasons []Bucket `json:"stop_reasons,omitempty"`
@@ -142,7 +185,7 @@ func (r *Report) summarize() {
 	stops := map[string]int{}
 	r.Measured = len(r.Results)
 	for i := range r.Results {
-		row := r.Results[i]
+		row := &r.Results[i]
 		outcomes[string(row.Outcome)]++
 		if row.StopDetail != "" && !row.Outcome.ready() {
 			stops[string(row.Outcome)+": "+row.StopDetail]++
@@ -152,9 +195,41 @@ func (r *Report) summarize() {
 			r.WrongAccepts++
 		case VerdictMet:
 			r.Met++
+		case VerdictMissed:
+			r.Missed++
 		}
-		if row.Outcome == AutonomousReady {
+		switch row.Outcome {
+		case AutonomousReady:
 			r.AutonomousReady++
+		case AssistedReady:
+			r.AssistedReady++
+		case HumanBoundary, IdentityReview:
+			r.Parked++
+		}
+		if !row.AutoImport || row.ImportStatus == "opt_out" {
+			r.ImportOptOut++
+		}
+		if row.LateCompletion {
+			r.LateCompletions++
+		}
+		if row.VerifiedFullText {
+			r.VerifiedFullText++
+			if row.Cached {
+				r.CachedVerified++
+			} else {
+				r.FreshVerified++
+			}
+		} else if row.Expected == bench.AutonomousReady || row.Expected == bench.ReadyAfterHumanBoundary {
+			r.AcquisitionMisses++
+		}
+		if row.Delivered {
+			r.Delivered++
+			if row.AutoImport && row.ZoteroReceipt {
+				r.ZoteroDelivered++
+			}
+			if row.FolderReceipt {
+				r.FolderDelivered++
+			}
 		}
 		r.TotalSpentUSD += row.SpentUSD
 		if row.UntriedCandidates != nil {
@@ -198,7 +273,14 @@ func (r Report) Render(w io.Writer) error {
 	fmt.Fprintf(&b, "started %s  finished %s\n", r.StartedAt, r.FinishedAt)
 	fmt.Fprintf(&b, "per-work budget %s   parked observations confirmed over %s\n\n", r.PerWorkBudget, r.ParkSettle)
 
-	fmt.Fprintf(&b, "WRONG ACCEPTS      %d   (primary gate — an increase does not ship)\n", r.WrongAccepts)
+	if r.Resolver != "" {
+		fmt.Fprintf(&b, "requested resolver %s\n", r.Resolver)
+	}
+	fmt.Fprintf(&b, "WRONG ACCEPTS      %d   (expectation gate, not an independent identity audit)\n", r.WrongAccepts)
+	fmt.Fprintf(&b, "verified full text %d of %d   fresh %d, cache %d\n", r.VerifiedFullText, r.Measured, r.FreshVerified, r.CachedVerified)
+	fmt.Fprintf(&b, "acquisition misses %d   expected papers without verified full text\n", r.AcquisitionMisses)
+	fmt.Fprintf(&b, "delivered          %d   Zotero %d, managed folder %d; import opt-out %d of %d\n", r.Delivered, r.ZoteroDelivered, r.FolderDelivered, r.ImportOptOut, r.Measured)
+	fmt.Fprintf(&b, "assisted ready     %d   parked %d, missed expectations %d, late completions %d\n", r.AssistedReady, r.Parked, r.Missed, r.LateCompletions)
 	fmt.Fprintf(&b, "autonomous ready   %d of %d   %s\n", r.AutonomousReady, r.Measured, percent(r.AutonomousReady, r.Measured))
 	fmt.Fprintf(&b, "expectation met    %d of %d   %s\n", r.Met, r.Measured, percent(r.Met, r.Measured))
 	if r.CandidatesInspected > 0 {
@@ -225,6 +307,24 @@ func (r Report) Render(w io.Writer) error {
 	fmt.Fprintf(&b, "  %-22s %-26s %-18s %-12s %6s  %s\n", "KEY", "EXPECTED", "OBSERVED", "VERDICT", "SECS", "DETAIL")
 	for _, row := range r.Results {
 		detail := row.StopDetail
+		if row.CorrectedJobID != "" {
+			detail += " [correction " + row.JobID + " -> " + row.CorrectedJobID + "]"
+		}
+		if row.CorrectionNote != "" {
+			detail += " [" + row.CorrectionNote + "]"
+		}
+		if row.Outcome.ready() || row.LateCompletion {
+			detail += fmt.Sprintf(" [verified=%t cache=%t import=%s folder=%t delivered=%t]", row.VerifiedFullText, row.Cached, row.ImportStatus, row.FolderReceipt, row.Delivered)
+			if row.LateCompletion {
+				detail += " [completed after observation]"
+			}
+			if row.VerificationNote != "" {
+				detail += " [" + row.VerificationNote + "]"
+			}
+			if row.ImportReason != "" {
+				detail += " [" + row.ImportReason + "]"
+			}
+		}
 		if row.UntriedCandidates != nil && *row.UntriedCandidates > 0 {
 			detail += fmt.Sprintf(" [%d/%d candidates untried]", *row.UntriedCandidates, deref(row.TotalCandidates))
 		}
@@ -243,15 +343,14 @@ func (r Report) Render(w io.Writer) error {
 	}
 	if len(r.Kept) > 0 {
 		fmt.Fprintf(&b, "cleanup: KEPT %d job(s) that acquired a paper — they are terminal, so cleanup\n", len(r.Kept))
-		fmt.Fprintf(&b, "         cannot remove them and `papio jobs cancel` refuses them. They now sit in\n")
-		fmt.Fprintf(&b, "         your ready queue; review with `papio jobs list --state ready`.\n")
+		fmt.Fprintf(&b, "         cannot remove them. Review ready or imported jobs with `papio jobs list`.\n")
 		fmt.Fprintf(&b, "         %s\n", strings.Join(r.Kept, " "))
 	}
 	if troubled := cleanupFailures(r.Results); len(troubled) > 0 {
 		fmt.Fprintf(&b, "\ncleanup: %d job(s) could NOT be confirmed cancelled, so they may still be running\n", len(troubled))
 		b.WriteString("         cancel each by hand with `papio jobs cancel <job-id>` and check `papio jobs list` for strays\n")
 		for _, row := range troubled {
-			name := row.JobID
+			name := row.measuredJobID()
 			if name == "" {
 				name = row.Key
 			}

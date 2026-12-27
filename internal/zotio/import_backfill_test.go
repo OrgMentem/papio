@@ -70,6 +70,9 @@ func seedImportBackfillJob(t *testing.T, ctx context.Context, db *store.Store, i
 		VALUES (?, ?, 'main', ?, ?)`, id, id+"sha", identity, createdAt); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.DB().ExecContext(ctx, `UPDATE jobs SET artifact_sha256 = ? WHERE id = ?`, id+"sha", id); err != nil {
+		t.Fatal(err)
+	}
 	if importStatus != "" {
 		detail, err := json.Marshal(map[string]any{"status": importStatus})
 		if err != nil {

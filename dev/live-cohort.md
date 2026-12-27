@@ -110,14 +110,33 @@ used beside them for exactly that reason. Windows overlap, because one loop
 drives every job, so confirming every park in a thirty-work cohort costs about
 a minute overall rather than a minute per work.
 
+## Measure acquisition and delivery separately
+
+Use `-resolver NAME` to select a configured resolver for the whole run.
+That selects an institution, not a sign-in. Do not answer prompts or move
+individual jobs during an unattended measurement.
+
+Compare `fresh_verified` with `cached_verified`. Both require a verified
+artifact. Neither proves delivery. `zotero_delivered` counts receipts for
+requested imports with both parent and attachment keys. `folder_delivered`
+counts matching managed-folder receipts. `delivered` counts papers, not
+receipts. A duplicate or a no-op is not a new Zotero delivery.
+
+Inspect `acquisition_misses` even if the expectations pass. A sign-in prompt
+can meet an expectation without yielding a paper. If the daemon corrects
+a request, `job_id` still identifies the original. `corrected_job_id` names
+the replacement. The original budget covers both jobs.
+
 ## Side effects, stated plainly
 
 A run submits **real jobs** to your daemon. It spends real source budget and
 reaches real providers. Two guardrails, both deliberate:
 
-- `auto_import` is always sent and always `false`, so no measurement reaches
-  your library. It is sent explicitly rather than left to the daemon default,
-  so the guarantee is not a configuration question.
+- The runner sends `auto_import: false` for every work unless you select that
+  work by key. The daemon's default cannot opt a work in. To test delivery,
+  first check the destination with `papio zotio preflight`. Then pass
+  `-auto-import-key KEY` once for each paper you want in that library.
+  The daemon can retry an import after the run ends. Cleanup does not undo it.
 - Cleanup cancels every job the run created that produced no artifact. A job
   that reached `ready` is **kept and named in the report**, and that is not a
   courtesy: `ready` is terminal, so `papio jobs cancel` refuses it
@@ -297,7 +316,7 @@ unresolved. The existing expiry rule and its late-result regression correctly
 protect that claim. Changing the rule to protect only occupying permits breaks
 the regression and can allow duplicate work.
 
-No measurement imports into Zotero. This Track 2 run plus the separate PLOS
+Neither run requested a Zotero import. This Track 2 run plus the separate PLOS
 probe leave fourteen additional ready jobs; papio still has no discard verb.
 
 ## Failed-works baseline, 2026-12-10

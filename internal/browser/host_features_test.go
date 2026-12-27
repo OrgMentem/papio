@@ -33,7 +33,7 @@ func TestHostRelayedFeatureReachesOnlyADeclaringHost(t *testing.T) {
 		t.Fatalf("old host features = %v, want %v", got, others)
 	}
 
-	b.HostHello(newHost, []string{feature}, "")
+	b.HostHello(newHost, []string{feature}, "", "")
 	pending, _ := runSyncAs(t, b, newHost, hello())
 	if got := ackFeatures(pending); !slices.Equal(got, b.Features) {
 		t.Fatalf("pending new host features = %v, want %v", got, b.Features)

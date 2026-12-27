@@ -214,7 +214,7 @@ func choiceCriterion(key string) string {
 	case ActionBack:
 		return "Go back in the tab's history."
 	case ActionDone:
-		return "A download of the main article PDF has started; stop choosing actions."
+		return "A download of the main PDF is actually in progress, not just a click, viewer or failed transfer."
 	case ActionScroll:
 		return "Scroll the page one screen " + a.Direction + " to reveal more of it."
 	case ActionGoto:
@@ -224,7 +224,7 @@ func choiceCriterion(key string) string {
 		return "Load the job's library route address again."
 	case ActionSavePDF:
 		if a.Control == "" {
-			return "Save the PDF the tab shows: state.page.content_type is application/pdf, or a download returned a web page."
+			return "Save the PDF the tab shows: state.page.content_type is application/pdf."
 		}
 		return fmt.Sprintf("Read the PDF file of the link with id %q in state.controls from this page.", a.Control)
 	case ActionBlocked:
@@ -253,7 +253,7 @@ var (
 	}
 	blockerCriteria = map[string]string{
 		"no_access": "Blocked: the page says this institution or user has no access to this item.",
-		"sign_in":   "Blocked: signing in is required, which stays with the user.",
+		"sign_in":   "Blocked: the page requires credentials before showing content. A header sign-in link alone does not qualify.",
 		"challenge": "Blocked: a CAPTCHA or bot check must be solved, which stays with the user.",
 		"payment":   "Blocked: the item is offered only for purchase or rental.",
 		"terms":     "Blocked: terms must be accepted, which stays with the user.",

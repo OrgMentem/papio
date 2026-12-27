@@ -287,18 +287,7 @@ func (js *Store) scheduleEligibleKeysetPage(ctx context.Context, after Candidate
 			   AND live.phase IN ('claimed','bound','route_issued','navigated')
 			   AND (live.lease_until IS NULL OR live.lease_until > ?)
 		  )
-		  AND NOT EXISTS (
-			SELECT 1 FROM route_suppressions suppression
-			 WHERE suppression.active=1
-			   AND suppression.job_id=c.job_id
-			   AND suppression.job_attempt_revision=c.job_attempt_revision
-			   AND suppression.institution_profile_id=c.institution_profile_id
-			   AND suppression.institution_profile_revision=c.institution_profile_revision
-			   AND suppression.route_revision=c.route_revision
-			   AND suppression.safety_domain_id=c.safety_domain_id
-			   AND suppression.adapter_revision=c.adapter_revision
-			   AND suppression.identifier_strategy=c.identifier_strategy
-		  )
+		  AND ` + candidateRouteUnsuppressed + `
 		  AND NOT EXISTS (
 			SELECT 1 FROM ` + parkedSiblingSurfaceTables + `
 			 WHERE ` + parkedSiblingSurfaceMatches + `
@@ -335,6 +324,19 @@ func (js *Store) scheduleEligibleKeysetPage(ctx context.Context, after Candidate
 	}
 	return out, rows.Err()
 }
+
+const candidateRouteUnsuppressed = `NOT EXISTS (
+			SELECT 1 FROM route_suppressions suppression
+			 WHERE suppression.active=1
+			   AND suppression.job_id=c.job_id
+			   AND suppression.job_attempt_revision=c.job_attempt_revision
+			   AND suppression.institution_profile_id=c.institution_profile_id
+			   AND suppression.institution_profile_revision=c.institution_profile_revision
+			   AND suppression.route_revision=c.route_revision
+			   AND suppression.safety_domain_id=c.safety_domain_id
+			   AND suppression.adapter_revision=c.adapter_revision
+			   AND suppression.identifier_strategy=c.identifier_strategy
+		  )`
 
 // parkedSiblingSurfaceTables and parkedSiblingSurfaceMatches are the
 // scheduler's park rule for candidate `c` of profile `p`: a bound,

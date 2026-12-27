@@ -363,7 +363,8 @@ func (s *ipcSyncer) hostHello(ctx context.Context) error {
 	return s.client.Call(ctx, job.NewID("rpc"), api.BrowserHostHelloMethod,
 		api.BrowserHostHello{
 			SessionID: s.sessionID, Features: protocol.HostRelayedFeatures,
-			DownloadSpool: os.Getenv("BROWSER_DOWNLOAD_SPOOL"),
+			DownloadSpool:   os.Getenv("BROWSER_DOWNLOAD_SPOOL"),
+			ResolverProfile: os.Getenv("BROWSER_RESOLVER_PROFILE"),
 		}, &resp)
 }
 

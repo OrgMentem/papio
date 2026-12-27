@@ -164,13 +164,25 @@ grants.
 
 With *papio* installed in more than one browser — say the store extension in
 your daily browser and a development build in a second profile — exactly one
-browser receives the offer/handoff flow at a time. The first to connect wins;
-others wait, visibly, instead of silently taking over:
+browser receives automatic handoffs at a time. The first connection holds
+that slot initially. For new work, *papio* prefers an idle browser that
+matches the job's resolver.
+
+A launcher can set `BROWSER_RESOLVER_PROFILE` for the native host of a
+dedicated browser. Use the exact name from `[browser.resolvers.<name>]`,
+or `default` for `[browser]`. Leave it unset for a shared browser. The label
+does not sign you in or grant access to a publisher.
+
+If no matching browser has polled in the last ten seconds, *papio* can
+use a shared browser. It will not automatically send the job to a browser
+dedicated to another resolver. Among equal matches, the current holder
+has priority, then the oldest connection.
 
 - `papio browser sessions` lists the browser currently receiving handoffs and
   every waiting session, with extension versions and last-contact times.
-- `papio browser use <id>` (or `--latest`) moves handoffs to another browser
-  on demand.
+- `papio browser use <id>` (or `--latest`) pins automatic handoffs to that
+  connection, even if it already holds the slot. The pin ends when you
+  select another browser or the connection ends or stops responding.
 - Quitting that browser releases the slot immediately; one that stops
   responding (crashed browser) yields to a live waiting session within about
   ten seconds.

@@ -609,7 +609,7 @@ func TestEnsureCitationMetadataFillsTitlelessReadyJob(t *testing.T) {
 	svc, jobs := newTestService(t)
 	svc.Config.Zotio.AutoImport = true
 	readyPipeline(svc)
-	svc.AutoImporter = &fakeAutoImporter{status: "applied"}
+	svc.AutoImporter = &fakeAutoImporter{status: "applied", parentKey: "PARENT01", attachmentKey: "ATTACH01"}
 	jobID := seedReadyJobWithImportResult(t, svc, jobs, "wr_enrich_gap_001")
 
 	if _, err := jobs.FillWorkMetadata(ctx, jobID, work.Work{}); err != nil {
@@ -809,7 +809,7 @@ func TestCitationStoreReadFailureDoesNotSpendImportAttempts(t *testing.T) {
 	if failures != 7 || !importNeedsRetry(events) {
 		t.Fatalf("store failures spent import attempts: failures=%d retry=%v", failures, importNeedsRetry(events))
 	}
-	svc.AutoImporter = &fakeAutoImporter{status: "applied"}
+	svc.AutoImporter = &fakeAutoImporter{status: "applied", parentKey: "PARENT01", attachmentKey: "ATTACH01"}
 	now = now.Add(24 * time.Hour)
 	if err := svc.ImportRetrier().RunDue(ctx); err != nil {
 		t.Fatal(err)

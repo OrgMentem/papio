@@ -5,6 +5,7 @@ package acquisitionagent
 import (
 	"encoding/json"
 	"errors"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,8 +23,11 @@ const Instructions = "Choose the next safe action to obtain the main article PDF
 	"Read page.text to tell an access refusal page from a sign-in page from an article page. " +
 	"A page that shows the article, its full text, a PDF viewer, or a PDF or download control is not a sign-in page, even when its header offers an account or sign-in link; such a link is not a blocker. " +
 	"If a cookie or consent banner covers a control, dismiss it first with one of the banner's own buttons; dismissing a cookie banner is not accepting terms. " +
-	"Prefer a control the page marks as the article PDF (its pdf field is true). " +
-	"Use save_pdf when page.content_type is application/pdf, or when the history says a download returned a web page; save_pdf:ID reads the file of PDF link ID from this page. " +
+	"Prefer the main article's Download PDF link over a viewer or format switch. Check its label, pdf flag and path against the requested work. " +
+	"After sign-in continue to the file. If no download link is visible, click a PDF/EPUB, full text, formats or viewer menu, then choose Download PDF. " +
+	"Opening a menu, navigating to a viewer or clicking a button does not mean a download started. Look for the new controls. " +
+	"Use save_pdf when page.content_type is application/pdf. Use save_pdf:ID for an embedded PDF or PDF file link, not an HTML viewer. " +
+	"If a click starts no download, try open:ID on the link or another route. If a download returns HTML or fails, try a different file or open the viewer. " +
 	"click:ID clicks control ID. open:ID loads the address of link ID. " +
 	"type:ID:SOURCE replaces the value of text field ID with the institution name, the work's DOI or the work's title, which papio fills in; a key that ends in :submit then presses Enter. " +
 	"select:ID:N chooses option N, counted from 0, of select control ID. " +
@@ -51,7 +55,7 @@ const (
 type Prompt struct {
 	// Actions lists every offered key in pruning priority: the fixed keys
 	// (wait, back, done, scroll:*, goto:*, save_pdf, blocked:*), then
-	// control actions in observation order with links marked pdf first.
+	// control actions in observation order within each article priority.
 	Actions []string
 	// GotoURL reports whether an answer may be {"action":"goto","url":…}.
 	GotoURL bool
@@ -69,11 +73,28 @@ const MaxObservationBytes = 64 << 10
 // access message come first on a page, its download button may come last.
 const keptTextLines = 40
 
+// A format switch is often the only route to a file. Keep it available
+// even when a long navigation bar or many select options precede it.
+var articleRouteLabel = regexp.MustCompile(`(?i)\b(e?pdf|epub|formats?|download|full[ -]?text|viewer|more options)\b`)
+
+func articlePriority(c ControlV2) int {
+	if c.Role == "link" && c.PDF != nil && *c.PDF {
+		return 0
+	}
+	switch c.Role {
+	case "button", "menuitem", "tab", "link", "select":
+		if articleRouteLabel.MatchString(c.Label) {
+			return 1
+		}
+	}
+	return 2
+}
+
 // BoundObservation returns o when its JSON encoding fits MaxObservationBytes,
 // otherwise a trimmed copy that fits. Trimming is deterministic, always from
 // the end, and stops as soon as the observation fits: whole options (every
 // select keeps one); disabled controls that are not PDF links; text lines
-// down to the first 40; enabled controls that are not PDF links; the
+// down to the first 40; ordinary controls; format and viewer controls;
 // remaining text lines; PDF links. The work, page, history and sources are
 // never trimmed and fit alone. Build the prompt from the returned
 // observation, so the offered actions match the controls actually sent; a
@@ -121,10 +142,10 @@ func boundObservation(o ObservationV2, budget int) ObservationV2 {
 			text = text[:len(text)-1]
 		}
 	}
-	isPDFLink := func(c ControlV2) bool { return c.Role == "link" && c.PDF != nil && *c.PDF }
-	dropControls(func(c ControlV2) bool { return c.Disabled && !isPDFLink(c) })
+	dropControls(func(c ControlV2) bool { return c.Disabled && articlePriority(c) != 0 })
 	dropText(keptTextLines)
-	dropControls(func(c ControlV2) bool { return !isPDFLink(c) })
+	dropControls(func(c ControlV2) bool { return articlePriority(c) == 2 })
+	dropControls(func(c ControlV2) bool { return articlePriority(c) == 1 })
 	dropText(0)
 	dropControls(func(ControlV2) bool { return true })
 	o.Text, o.Controls = text, controls
@@ -163,42 +184,42 @@ func NewPrompt(o ObservationV2) Prompt {
 	for _, blocker := range blockers {
 		p.Actions = append(p.Actions, "blocked:"+blocker)
 	}
-	order := make([]int, 0, len(o.Controls))
+	var priorities [MaxControlsV2]int
 	for i, c := range o.Controls {
-		if c.Role == "link" && c.PDF != nil && *c.PDF {
-			order = append(order, i)
+		if !v1 {
+			priorities[i] = articlePriority(c)
 		}
 	}
-	for i, c := range o.Controls {
-		if c.Role != "link" || c.PDF == nil || !*c.PDF {
-			order = append(order, i)
-		}
-	}
-	for _, i := range order {
-		c := o.Controls[i]
-		if c.Disabled {
-			continue
-		}
-		p.Actions = append(p.Actions, "click:"+c.ID)
-		if v1 {
-			continue
-		}
-		switch c.Role {
-		case "link":
-			p.Actions = append(p.Actions, "open:"+c.ID, "save_pdf:"+c.ID)
-		case "textbox", "combobox":
-			for _, source := range textSources {
-				if slices.Contains(o.TextSources, source) {
-					p.Actions = append(p.Actions, "type:"+c.ID+":"+source, "type:"+c.ID+":"+source+":submit")
-				}
+	for priority := 0; priority <= 2; priority++ {
+		for i, c := range o.Controls {
+			if c.Disabled || priorities[i] != priority {
+				continue
 			}
-		case "select":
-			for n := range c.Options {
-				p.Actions = append(p.Actions, "select:"+c.ID+":"+strconv.Itoa(n))
-			}
+			p.offerControl(c, o.TextSources, v1)
 		}
 	}
 	return p
+}
+
+func (p *Prompt) offerControl(c ControlV2, sources []string, v1 bool) {
+	p.Actions = append(p.Actions, "click:"+c.ID)
+	if v1 {
+		return
+	}
+	switch c.Role {
+	case "link":
+		p.Actions = append(p.Actions, "open:"+c.ID, "save_pdf:"+c.ID)
+	case "textbox", "combobox":
+		for _, source := range textSources {
+			if slices.Contains(sources, source) {
+				p.Actions = append(p.Actions, "type:"+c.ID+":"+source, "type:"+c.ID+":"+source+":submit")
+			}
+		}
+	case "select":
+		for n := range c.Options {
+			p.Actions = append(p.Actions, "select:"+c.ID+":"+strconv.Itoa(n))
+		}
+	}
 }
 
 // v1Shaped reports whether o looks like Observation.V2's output.

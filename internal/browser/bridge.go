@@ -290,8 +290,9 @@ type browserDownloadKey struct {
 }
 
 type hostDeclaration struct {
-	features []string
-	spool    *downloadSpool
+	features        []string
+	spool           *downloadSpool
+	resolverProfile string
 }
 
 type pendingBrowserDownload struct {
@@ -515,12 +516,12 @@ type Bridge struct {
 	// explicit-open path several times a second. A new FocusHandoffs request
 	// clears it, so asking again sends it again.
 	focusSent map[string]bool
-	// focusPriorityFrom records when automatic admission first deferred an
-	// institution's freed sign-in to an owed focus request. The deferral lasts
+	// focusPriorityFrom tracks the claim and the end of the first free
+	// window for an owed focus, even across scheduler pages. The deferral lasts
 	// at most job.AuthenticationEntryBindDeadline: a focus that never reaches
 	// the extension, or never turns into a reservation, must not park the
 	// institution's other papers behind it.
-	focusPriorityFrom map[string]time.Time
+	focusPriorityFrom map[string]focusPriority
 	// reconcilePagedGeneration is the holder generation whose reconcile
 	// handshake sent a full page of bindings. That browser's list is longer
 	// than one request, so an omission from any one page proves nothing.
@@ -813,7 +814,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		deliveryContexts:       map[browserDownloadKey]pendingDeliveryContext{},
 		focusPending:           map[string]bool{},
 		focusSent:              map[string]bool{},
-		focusPriorityFrom:      map[string]time.Time{},
+		focusPriorityFrom:      map[string]focusPriority{},
 		pendingCaptures:        map[string]*pendingPageCapture{},
 		materializationOffered: map[string]materializationOffer{},
 		presence:               map[string]presenceLease{},
@@ -855,13 +856,10 @@ func (b *Bridge) FocusHandoffs(ctx context.Context, jobIDs []string) (queued int
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.arbitration.holderSession() == nil ||
-		b.arbitration.holderSession().ID == legacySessionID ||
-		b.now().Sub(b.arbitration.holderSession().LastSyncAt) > sessionStaleAfter ||
-		compareVersion(b.arbitration.holderSession().ExtensionVersion, HandoffFocusMinExtensionVersion) < 0 {
+	sessionLive = focusCompatible(b.arbitration.holderSession(), b.now())
+	if !sessionLive && !b.hasResolverAffinity() {
 		return 0, false, nil
 	}
-	holderID := b.arbitration.holderSession().ID
 	actions, err := b.jobs.ListHumanActions(ctx, true)
 	if err != nil {
 		return 0, true, err
@@ -934,6 +932,21 @@ func (b *Bridge) FocusHandoffs(ctx context.Context, jobIDs []string) (queued int
 				continue
 			}
 		}
+		now := b.now()
+		target := b.resolverSession(row.Policy.Resolver, true, now)
+		if target == nil {
+			sessionLive = false
+			continue
+		}
+		if target != b.arbitration.holderSession() && (!focusCompatible(b.arbitration.holderSession(), now) || !b.holderRoutes(*row, true)) {
+			delete(target.routedActions, jobID)
+			// If the old browser is still driving a paper, its replacement
+			// will take the queued focus on an idle poll after it drains.
+			if b.holderCanYield(ctx, now) {
+				b.routeBrowser(target, focusableAction[jobID], now)
+				b.reconcileMaterializationGeneration(ctx)
+			}
+		}
 		// Materialization is papio driving the provider page. A manual
 		// download is the opposite instruction — the human fetches the file —
 		// so it takes the plain offer path below and never pins a candidate.
@@ -944,6 +957,7 @@ func (b *Bridge) FocusHandoffs(ctx context.Context, jobIDs []string) (queued int
 			return queued, true, controlErr
 		}
 		if kind == handoffActionKind && b.institutionalMaterializationAvailable() && controlReason == "" {
+			holderID := b.arbitration.holderSession().ID
 			epoch := b.arbitration.generation()
 			b.mu.Unlock()
 			// An operator asking again for a paper whose attempt already
@@ -963,6 +977,7 @@ func (b *Bridge) FocusHandoffs(ctx context.Context, jobIDs []string) (queued int
 				if b.arbitration.holderSession() != nil && b.arbitration.holderSession().ID != legacySessionID && b.institutionalMaterializationAvailable() {
 					b.focusPending[row.ID] = true
 					delete(b.focusSent, row.ID)
+					delete(b.focusPriorityFrom, row.ID)
 					b.materializationTracked[row.ID] = false
 					queued++
 					continue
@@ -982,9 +997,10 @@ func (b *Bridge) FocusHandoffs(ctx context.Context, jobIDs []string) (queued int
 		// serves it. Asking again owes the extension a fresh focus frame.
 		b.focusPending[jobID] = true
 		delete(b.focusSent, jobID)
+		delete(b.focusPriorityFrom, jobID)
 		queued++
 	}
-	return queued, true, nil
+	return queued, queued > 0 || sessionLive, nil
 }
 
 // SessionSummary is one connected browser session for status/CLI surfaces.
@@ -1023,8 +1039,12 @@ func (b *Bridge) Claim(sessionID string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	resolved, transition, err := b.arbitration.claim(sessionID)
-	if err != nil || !transition.changed {
+	if err != nil {
 		return resolved, err
+	}
+	b.arbitration.holderSession().manual = true
+	if !transition.changed {
+		return resolved, nil
 	}
 	b.applyPromotion(transition, "claimed via papio browser use")
 	b.reconcileMaterializationGeneration(context.Background())
@@ -1081,6 +1101,7 @@ func (b *Bridge) RequestDevReload(sessionPrefix string) (sessionID string, reloa
 // The caller holds b.mu.
 func (b *Bridge) applyPromotion(transition arbitrationTransition, reason string) {
 	b.retireAgentDecisions("")
+	b.resetSessionEvidence()
 	if previous := transition.previous; previous != nil {
 		if capture := b.pendingCaptures[previous.ID]; capture != nil {
 			delete(b.pendingCaptures, previous.ID)
@@ -1171,7 +1192,16 @@ func (b *Bridge) recoverMaterializationFocus(ctx context.Context) error {
 		if eventErr != nil {
 			return eventErr
 		}
-		if pending, opened := explicitOpenPending(events); opened && !pending {
+		pending, opened := explicitOpenPending(events)
+		if opened && !pending {
+			continue
+		}
+		// A profile switch is not an explicit open. Automatic candidates
+		// stay on the ordinary scheduler, with its pause and sign-in gates.
+		if !pending && !b.focusPending[row.ID] && b.hasResolverAffinity() {
+			continue
+		}
+		if !b.holderRoutes(*row, true) {
 			continue
 		}
 		if attemptErr != nil || attempt < 1 {
@@ -1206,9 +1236,9 @@ func (b *Bridge) recoverMaterializationFocus(ctx context.Context) error {
 		if eventErr != nil {
 			return eventErr
 		}
-		if pending, _ := explicitOpenPending(events); pending {
+		if pending, _ := explicitOpenPending(events); pending || b.focusPending[item.Row.ID] && b.hasResolverAffinity() {
 			b.focusPending[item.Row.ID] = true
-			if b.institutionalMaterializationAvailable() {
+			if b.holderRoutes(item.Row, true) && b.institutionalMaterializationAvailable() {
 				attempt, attemptErr := b.jobs.MaterializationAttemptRevision(ctx, item.Row.ID)
 				if attemptErr != nil {
 					return attemptErr
@@ -1315,6 +1345,11 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 			reason = "holder " + shortSession(pollDecision.transition.previous.ID) + " went silent"
 		}
 		b.applyPromotion(pollDecision.transition, reason)
+	} else if pollDecision.known && !pollDecision.holder && len(frames) == 0 {
+		// Never reinterpret a pending browser's inbound observations as
+		// holder traffic. A promotion on its idle poll gets the ordinary
+		// generation fence and holder ack before receiving any offers.
+		b.routePendingBrowser(ctx, sessionID, now)
 	}
 
 	// The frames below are sent once per latch. An error discards the whole
@@ -1660,17 +1695,26 @@ func (b *Bridge) finishReloadRelease(departed *browserSession) {
 	}
 }
 
-// HostHello records which of protocol.HostRelayedFeatures the native host of
-// sessionID decodes. A host declares once, before it relays the hello. A host
-// that never does is older than the list, so its session gets none of them; a
-// daemon restart makes the extension reconnect, which starts a new host.
-func (b *Bridge) HostHello(sessionID string, features []string, spoolPath string) {
+// HostHello records the native host's decoder capabilities and optional
+// launcher settings. Only the host supplies these, before the extension's
+// hello. A resolver label selects a browser; it never authenticates one.
+func (b *Bridge) HostHello(sessionID string, features []string, spoolPath, resolverProfile string) {
 	// Only the local host can declare a spool. Never accept a directory from
 	// an extension frame or do filesystem work under the session lock.
 	spool := privateDownloadSpool(spoolPath)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.hostDeclared[sessionID] = hostDeclaration{features: features, spool: spool}
+	if _, declared := b.hostDeclared[sessionID]; declared || b.knownSession(sessionID) {
+		return
+	}
+	resolverProfile = strings.TrimSpace(resolverProfile)
+	if resolverProfile != "" {
+		if _, ok := b.cfg.InstitutionFor(resolverProfile); !ok {
+			log.Printf("papio: ignoring unknown resolver profile for browser session %s", shortSession(sessionID))
+			resolverProfile = ""
+		}
+	}
+	b.hostDeclared[sessionID] = hostDeclaration{features: features, spool: spool, resolverProfile: resolverProfile}
 }
 
 // helloAck builds the capability acknowledgement frame for the role this
@@ -2145,7 +2189,18 @@ func (b *Bridge) currentMaterializationEligibility(ctx context.Context, candidat
 	// A manual-download action keeps the operator's Open affordance, but it
 	// does not authorize another automated attempt. A late frame from the
 	// replaced handoff must not claim or bind a new sign-in surface for it.
-	return row, action, action != nil && action.Kind == handoffActionKind, nil
+	if action == nil || action.Kind != handoffActionKind {
+		return row, action, false, nil
+	}
+	// An eligible offer can outlive a wrong-work latch. Recheck before
+	// accepting a delayed claim, without disturbing a surface already bound.
+	if candidate.Status == "eligible" && handoffNeedsSignIn(*action) {
+		latched, err := b.browserOfferLatched(ctx, *row, *action)
+		if err != nil || latched {
+			return row, action, false, err
+		}
+	}
+	return row, action, true, nil
 }
 
 func (b *Bridge) clearMaterializationOffer(jobID string) {
@@ -2418,7 +2473,8 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 			return b.frameInstitutionalBind(jobID, result)
 		}
 		sharedBy = b.sharedSignInEvidence(ctx, profile)
-		ownsEntry := found && (lease.OwnerID == jobID || lease.HumanOwnerID == jobID)
+		ownsEntry := found && lease.State != job.AuthenticationEntryLeaseExpired &&
+			(lease.OwnerID == jobID || lease.HumanOwnerID == jobID)
 		if sharedBy == "" {
 			leaseID := evidenceObservationID("authentication_claim_lease", authenticationClaimID, jobID, strconv.FormatInt(b.arbitration.generation(), 10))
 			if _, reserveErr := b.jobs.ReserveAuthenticationEntryLease(ctx, job.AuthenticationEntryLeaseInput{
@@ -2434,6 +2490,13 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 				// the scaffold and clearing the workflow, which is exactly right
 				// here: no surface, no retry storm, and the scheduler re-offers
 				// this candidate once the institution is free.
+				if claim.Phase == "claimed" && claim.BindingID == p.BindingID {
+					if err := b.jobs.ReleaseUnroutedMaterializationClaim(ctx, claim.ID, candidate.ID); err != nil {
+						log.Printf("papio: releasing refused sign-in claim for %s: %v", jobID, err)
+					} else {
+						b.materializationScheduleVersion++
+					}
+				}
 				result.Outcome, result.Detail = "not_eligible", signInElsewhereDetail
 				return b.frameInstitutionalBind(jobID, result)
 			}
@@ -2706,7 +2769,8 @@ func (b *Bridge) signInHeldAtRoute(ctx context.Context, claim *job.Materializati
 	if err != nil {
 		return false, err
 	}
-	if found && (lease.OwnerID == jobID || lease.HumanOwnerID == jobID) {
+	if found && lease.State != job.AuthenticationEntryLeaseExpired &&
+		(lease.OwnerID == jobID || lease.HumanOwnerID == jobID) {
 		return false, nil
 	}
 	if _, err := b.jobs.ReserveAuthenticationEntryLease(ctx, job.AuthenticationEntryLeaseInput{
@@ -3353,6 +3417,12 @@ func (b *Bridge) authenticationClaim(ctx context.Context, jobID string, p *proto
 	if candidate.Status != "eligible" && candidate.Status != "claimed" && candidate.Status != "materializing" {
 		return response("not_eligible", "candidate is no longer eligible")
 	}
+	// A delayed retry of an old offer must not take a new attempt's turn.
+	if _, _, current, err := b.currentMaterializationEligibility(ctx, candidate); err != nil {
+		return response("error", "handoff state is unavailable")
+	} else if !current {
+		return response("not_eligible", "candidate is not current")
+	}
 	profile, err := b.jobs.GetInstitutionProfile(ctx, candidate.InstitutionProfileID)
 	if err != nil {
 		return response("error", "institution profile state is unavailable")
@@ -3413,7 +3483,7 @@ func (b *Bridge) authenticationClaim(ctx context.Context, jobID string, p *proto
 		// surface yet (a race between its own open_new grant and its
 		// institutional_bind_request) has nothing to focus, so it parks
 		// exactly like the automatic-trigger case regardless of trigger.
-		if p.Trigger == "explicit" && owner.OwnerBindingID != "" {
+		if p.Trigger == "explicit" && owner.State != job.AuthenticationEntryLeaseExpired && owner.OwnerBindingID != "" {
 			return b.authenticationClaimResponse(jobID, protocol.AuthenticationClaimResponsePayload{
 				RequestID: requestID, Outcome: "focus_owner",
 				AuthenticationClaimID: claimID, BrowserHolderGeneration: &generation,
@@ -3923,6 +3993,13 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 			b.queuedOffers[msg.JobID] = true
 		} else {
 			delete(b.queuedOffers, msg.JobID)
+		}
+		if b.hasResolverAffinity() {
+			if detail == nil {
+				detail = make(map[string]any)
+			}
+			detail["browser_session"] = shortSession(sessionID)
+			detail["browser_route"] = session.routeKind()
 		}
 		if err := b.jobs.S.AppendEvent(ctx, msg.JobID, "browser.job_accept", detail); err != nil {
 			log.Printf("papio: recording browser.job_accept: %v", err)
@@ -5126,6 +5203,7 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 		HelloAt:                     now,
 		LastSyncAt:                  now,
 		Outdated:                    compareVersion(p.ExtensionVersion, MinExtensionVersion) < 0,
+		resolverProfile:             b.hostDeclared[sessionID].resolverProfile,
 		adapterUpgradeRepairPending: len(p.AdapterVersions) != 0,
 	}
 	decision := b.arbitration.hello(session, now, b.materializationGenerationUnavailable.Load())
@@ -5168,7 +5246,7 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 		b.materializationGenerationUnavailable.Store(false)
 	}
 	if transition.changed {
-		b.lastSessionEvidenceAt = map[string]time.Time{}
+		b.resetSessionEvidence()
 		b.materializationScheduleCursor = job.CandidateScheduleCursor{}
 		b.scheduleCursorPending = job.CandidateScheduleCursor{}
 		b.scheduleHasMorePending = false
@@ -8132,6 +8210,14 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 		wantedProfiles = profiles
 	}
 	now := b.now()
+	if p.Evidence != "signed_out" && b.hasResolverAffinity() {
+		// Keep origin and claim attribution above authoritative. A launcher
+		// label can never turn an ambiguous probe into evidence, nor can a
+		// shared browser's probe release a different browser's queue.
+		wantedProfiles = slices.DeleteFunc(wantedProfiles, func(profile string) bool {
+			return b.resolverSession(profile, false, now) != b.arbitration.holderSession()
+		})
+	}
 	msgID := ""
 	if len(msgIDs) > 0 {
 		msgID = msgIDs[0]
@@ -8152,6 +8238,7 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 			}
 			delete(b.lastSessionEvidenceAt, profile)
 			delete(b.lastSessionEvidenceAt, profile+probeWindowSuffix)
+			delete(b.reofferSourceJobID, profile)
 		}
 		return nil
 	}
@@ -8168,8 +8255,8 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 		// The resolver probe that confirms a sign-in arrives seconds after the
 		// sign-in's own auth_returned frame, inside that frame's window. It is
 		// recorded on its own window, which each return opens again (recordAuth),
-		// because sharing the sign-in depends on it; it does not release parked
-		// work a second time.
+		// because sharing the sign-in depends on it. Only a paper the browser
+		// parked tabless again after that return needs another release.
 		probeWindow := profile + probeWindowSuffix
 		confirms := false
 		if throttled(profile) {
@@ -8191,6 +8278,11 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 		// A page read before the last return confirms nothing about it, so it
 		// must not hold back the check that does.
 		if p.Evidence == "warm_verified" && observedAt.After(b.lastSignInReturnAt) {
+			if b.lastSessionEvidenceAt[probeWindow].IsZero() {
+				if err := b.resumeConfirmedQueue(ctx, profile); err != nil {
+					return err
+				}
+			}
 			b.lastSessionEvidenceAt[probeWindow] = now
 		}
 		if confirms {
@@ -12102,6 +12194,15 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 		handoff[item.Row.ID] = item.Action
 		present[item.Row.ID] = true
 	}
+	// Keep the one-turn marker only while the action can ask again. Use
+	// the full page, before filtering jobs for the current browser.
+	if holder := b.arbitration.holderSession(); holder != nil {
+		for id := range holder.routedActions {
+			if !present[id] && !b.focusPending[id] {
+				delete(holder.routedActions, id)
+			}
+		}
+	}
 	// adoptOutsideSessionLock releases b.mu; a concurrent claim/takeover in
 	// that window must abort this poll — its offers would go to a demoted
 	// session and its bookkeeping would pollute the new holder's maps.
@@ -12163,7 +12264,7 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 	// for it: a slot, its institution's sign-in, or the reoffer hold.
 	withheld := map[string]bool{}
 	for _, id := range candidateIDs {
-		if b.withholdUnframeableOffer(ctx, rows[id], handoff[id]) {
+		if !b.holderRoutes(rows[id], b.focusPending[id]) || b.withholdUnframeableOffer(ctx, rows[id], handoff[id]) {
 			withheld[id] = true
 			delete(handoff, id)
 			delete(rows, id)
@@ -12257,6 +12358,7 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 	paused := b.pause.Paused(ctx)
 	automaticAdmitted := map[string]bool{}
 	automaticParked := map[string]bool{}
+	automaticModes := make(map[string]string, len(scheduled))
 	if b.claimBoundAutomaticMaterializationEnabled() {
 		automaticCap := maxOutstandingOffers / 2
 		if automaticCap < 1 {
@@ -12271,10 +12373,39 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 		}
 		automaticCandidates := make([]job.BrowserCandidateDescriptor, 0, len(scheduled))
 		for _, candidate := range scheduled {
-			if b.focusPending[candidate.JobID] ||
-				(!termsPending[candidate.JobID] && !operatorClosed[candidate.JobID] && (!deferReoffers || !b.reofferPending[candidate.JobID])) {
-				automaticCandidates = append(automaticCandidates, candidate)
+			id := candidate.JobID
+			if !b.focusPending[id] {
+				if termsPending[id] || operatorClosed[id] || (deferReoffers && b.reofferPending[id]) {
+					continue
+				}
+				// Never reserve a sign-in for an offer the safety latch
+				// forbids. A wrong-work paper used to win every free entry
+				// here and only then discover it could not go on the wire.
+				// Keep maintenance running even with no transport budget.
+				if !b.offered[id] && (inFlight[id] || automaticCap > 0) {
+					row, ok := rows[id]
+					if !ok || hasSettledDownload(b.pendingDownloads, id) {
+						continue
+					}
+					mode, offerable := b.offerableAccessMode(row)
+					if !offerable {
+						continue
+					}
+					latched, err := b.browserOfferLatched(ctx, row, handoff[id])
+					if err != nil {
+						log.Printf("papio: reading automatic browser safety latch for %s: %v", id, err)
+						continue
+					}
+					if latched {
+						if candidate.Status == "eligible" {
+							delete(b.materializationOffered, id)
+						}
+						continue
+					}
+					automaticModes[id] = mode
+				}
 			}
+			automaticCandidates = append(automaticCandidates, candidate)
 		}
 		automaticAdmitted, automaticParked = b.admitAutomaticMaterializationCandidates(ctx, automaticCandidates, handoff, inFlight, automaticCap)
 		for id := range automaticAdmitted {
@@ -12474,6 +12605,7 @@ jobLoop:
 						}
 						delete(b.directRouteAttempts, attemptKey)
 						out = append(out, frame)
+						b.noteBrowserOffer(action, protocol.MsgProviderDirectGetRequest)
 						b.offered[id] = true
 						delete(b.reofferPending, id)
 						slots--
@@ -12498,6 +12630,7 @@ jobLoop:
 			continue
 		}
 		out = append(out, offer)
+		b.noteBrowserOffer(action, protocol.MsgJobOffer)
 		b.offered[row.ID] = true
 		delete(b.reofferPending, row.ID)
 		slots--
@@ -12687,7 +12820,7 @@ jobLoop:
 				continue
 			}
 			// A focused job can lie beyond the handoff page screened above.
-			if b.withholdUnframeableOffer(ctx, *row, handoff[id]) {
+			if !b.holderRoutes(*row, true) || b.withholdUnframeableOffer(ctx, *row, handoff[id]) {
 				continue
 			}
 			accessMode, offerable := b.offerableAccessMode(*row)
@@ -12802,6 +12935,7 @@ jobLoop:
 					continue
 				}
 				out = append(out, offer)
+				b.noteBrowserOffer(action, protocol.MsgJobOffer)
 				b.offered[id] = true
 				delete(b.reofferPending, id)
 				slots--
@@ -12830,27 +12964,8 @@ jobLoop:
 		}
 		sort.Strings(autoIDs)
 		for _, id := range autoIDs {
-			if hasSettledDownload(b.pendingDownloads, id) {
-				continue
-			}
-			row, ok := rows[id]
-			if !ok {
-				continue
-			}
-			action := handoff[id]
-			accessMode, offerable := b.offerableAccessMode(row)
-			if !offerable {
-				continue
-			}
-			latched, latchErr := b.browserOfferLatched(ctx, row, action)
-			if latchErr != nil {
-				log.Printf("papio: reading automatic browser safety latch for %s: %v", id, latchErr)
-				continue
-			}
-			if latched {
-				continue
-			}
-			frame, err := b.serviceMaterializationCandidate(ctx, id, &row, action, accessMode, scheduledByJob, scheduledRawByJob)
+			row := rows[id]
+			frame, err := b.serviceMaterializationCandidate(ctx, id, &row, handoff[id], automaticModes[id], scheduledByJob, scheduledRawByJob)
 			if err != nil {
 				return nil, err
 			}
@@ -13200,6 +13315,9 @@ func (b *Bridge) serviceMaterializationCandidate(
 	if frameErr != nil {
 		return nil, frameErr
 	}
+	if !tracked || offerState.ExpiresAt.IsZero() {
+		b.noteBrowserOffer(action, protocol.MsgInstitutionalCandidateOffer)
+	}
 	b.materializationOffered[id] = materializationOffer{CandidateID: candidate.CandidateID, ExpiresAt: expiresAt}
 	b.materializationTracked[id] = true
 	return offerFrame, nil
@@ -13344,30 +13462,7 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 	// into a reservation within job.AuthenticationEntryBindDeadline (its
 	// handoff_focus frame was lost, or the operator closed the surface it
 	// built) stops parking the institution's other papers.
-	focusedClaims := map[string]bool{}
-	now := b.now()
-	for id := range b.focusPriorityFrom {
-		if !b.focusPending[id] {
-			delete(b.focusPriorityFrom, id)
-		}
-	}
-	for _, descriptor := range scheduled {
-		if !b.focusPending[descriptor.JobID] || !handoffNeedsSignIn(handoff[descriptor.JobID]) {
-			continue
-		}
-		from, seen := b.focusPriorityFrom[descriptor.JobID]
-		if !seen {
-			from = now
-			b.focusPriorityFrom[descriptor.JobID] = now
-		}
-		if now.Sub(from) >= job.AuthenticationEntryBindDeadline {
-			continue
-		}
-		if profile, err := b.jobs.GetInstitutionProfile(ctx, descriptor.InstitutionProfileID); err == nil &&
-			profile != nil && profile.AuthenticationClaimID != "" {
-			focusedClaims[profile.AuthenticationClaimID] = true
-		}
-	}
+	focusedClaims := b.focusedAuthenticationClaims(ctx, scheduled, handoff)
 	for _, descriptor := range scheduled {
 		canAdmit := inFlight[descriptor.JobID] || fresh < limit
 		if descriptor.JobID == "" || b.focusPending[descriptor.JobID] || b.offered[descriptor.JobID] {
@@ -13402,6 +13497,13 @@ func (b *Bridge) admitAutomaticMaterializationCandidates(
 			// Shared (job.SharedSignInPredicate): every eligible dependent
 			// proceeds on its own binding and takes no slot.
 		case !found || lease.State == job.AuthenticationEntryLeaseExpired:
+			if found && lease.OwnerYielding && lease.OwnerID == descriptor.JobID {
+				// This is a refusal of the previous owner, not a busy
+				// institution. The next descriptor may take it in this poll.
+				parked[descriptor.JobID] = true
+				delete(b.materializationOffered, descriptor.JobID)
+				continue
+			}
 			// No occupancy, or the last one has ended: fresh arbitration.
 			// Nothing offered an `expired` row to Reserve once, so an
 			// institution froze the moment one appeared - 129 papers behind a
@@ -13498,8 +13600,17 @@ func (b *Bridge) institutionSignInHeldElsewhere(ctx context.Context, candidate j
 	if leaseErr != nil || !found {
 		return false
 	}
-	if lease.OwnerID == candidate.JobID || lease.HumanOwnerID == candidate.JobID {
+	if lease.State != job.AuthenticationEntryLeaseExpired &&
+		(lease.OwnerID == candidate.JobID || lease.HumanOwnerID == candidate.JobID) {
 		return false
+	}
+	if lease.OwnerYielding && lease.OwnerID == candidate.JobID {
+		// A focused or recovered offer also waits out its failed turn.
+		// Keep the request owed, but do not hold a transport slot for it.
+		if candidate.Status == "eligible" {
+			delete(b.materializationOffered, candidate.JobID)
+		}
+		return true
 	}
 	// Deliberately NO lapse check here. getAuthenticationEntryLeaseTx already
 	// expires a past-deadline reserved lease in place and re-reads authority,
@@ -13519,26 +13630,14 @@ func (b *Bridge) institutionSignInHeldElsewhere(ctx context.Context, candidate j
 		// refuses every replacement, and offering a sibling now would only
 		// build a scaffold the bind then refuses. A read error withholds
 		// nothing.
-		if lease.OwnerBindingID == "" {
-			return false
-		}
-		if lease.LeaseUntil != "" && lease.LeaseUntil > store.Now() {
-			return true
-		}
-		inFlight, err := b.jobs.InstitutionalEffectInFlight(ctx, lease.OwnerBindingID)
-		return err == nil && inFlight
+		return b.expiredEntryOccupied(ctx, lease)
 	case job.AuthenticationEntryLeaseHuman:
 		// The holder's sign-in is over. A paper the operator opened by name
 		// takes the entry at its bind (AuthenticationEntryLeaseInput.Supersede).
 		return !b.explicitlyOpened(ctx, candidate.JobID)
 	case job.AuthenticationEntryLeaseReserved:
-		// A reserved lease is renewed on EVERY same-owner reserve call, so its
-		// deadline is rolling, not absolute: an owner that re-reserves inside
-		// the bind deadline holds the institution forever and never reaches the
-		// getter's expiry path. Honouring that unconditionally is a starvation,
-		// and it was live on the operator's machine — a job with no
-		// browser_candidates row at all re-took the slot every two minutes
-		// while 21 papers that could finish were withheld behind it.
+		// An owner with no usable candidate cannot bind. Do not make
+		// siblings wait even the remainder of its initial bind window.
 		if b.leaseHolderCanConvert(ctx, lease.OwnerID) {
 			return true
 		}

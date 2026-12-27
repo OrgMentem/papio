@@ -219,15 +219,21 @@ With the extension enabled in more than one browser or profile, only one
 browser holds the offer/handoff flow. A browser that is not the holder says so
 in its popup — *another browser is holding your papio session* — and its
 toolbar icon shows a grey `!`. That is not a daemon problem: `papio daemon
-status` answers *ok*, and the remedy is switching the session, not restarting
-anything. Other symptoms: handoff tabs open in the "wrong" browser, or
-`doctor` reports "N other browser(s) waiting".
+status` answers *ok*. Check the browser that accepted the job before
+switching. In the `browser.job_accept` event, `browser_session` gives the
+session ID prefix. `browser_route` identifies a matching resolver, a shared
+browser or a manual selection. A resolver label does not prove sign-in.
 
 ```sh
 papio browser sessions          # holder + pending, versions, last contact
 papio browser use --latest      # hand the session to the newest pending browser
 papio browser use <session-id>  # or pick one explicitly
 ```
+
+A manual selection overrides resolver matching for the life of that
+connection. To restore automatic routing, close the selected browser
+and reopen it. For a dedicated profile, check that the launcher passes
+the job's resolver name as `BROWSER_RESOLVER_PROFILE` to the native host.
 
 Quitting the holding browser releases the session immediately; a crashed
 holder yields within about ten seconds. If you never want a browser to hold

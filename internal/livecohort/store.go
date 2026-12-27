@@ -106,11 +106,17 @@ func (s *StoreInspector) JobForRequest(ctx context.Context, requestID string) (s
 // cannot name that job back. The consumer tag rides on the job row itself
 // and survives the replacement, which is why force submissions carry their
 // run/work tag as the consumer.
+// A corrected successor inherits the tag, but it is never the submitted
+// request. Recover the original and let observation follow its proven link.
 func (s *StoreInspector) JobForConsumer(ctx context.Context, consumer string) (string, string, bool, error) {
 	var jobID, state string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, state FROM jobs
 		WHERE consumer = ?
+		  AND NOT EXISTS (
+		    SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.kind = 'job.created'
+		      AND json_extract(e.detail_json, '$.correction_of') IS NOT NULL
+		  )
 		ORDER BY created_at DESC LIMIT 1`, consumer).Scan(&jobID, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, nil

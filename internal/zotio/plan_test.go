@@ -623,6 +623,7 @@ func TestManifestCreatePlanStagesDOIAndReturnsBothKeys(t *testing.T) {
 func TestManifestDuplicatePlanReturnsNoOpWithoutAttachment(t *testing.T) {
 	cli := &planCLI{
 		manifest: `{"schema_version":2,"entries":[{"classification":"duplicate","action":"skip","matched_key":"AB12CD34","identifier":"10.1002/example","status":"resolved"}]}`,
+		missing:  func() ([]MissingPDFItem, error) { return nil, nil },
 		preview:  `{"ok":true,"mode":"preview","plan":{"summary":{"planned":0,"no_op":1,"invalid":0}},"result":null}`,
 		apply:    `{"ok":true,"mode":"apply","plan":{"summary":{"planned":0,"no_op":1}},"result":{"summary":{"applied":0,"no_op":1,"conflicts":0,"failed":0},"items":[{"key":"AB12CD34","status":"no_op"}]}}`,
 	}
@@ -1705,7 +1706,7 @@ func TestPlanIdempotencyKeyDistinguishesTheExistingItemRoute(t *testing.T) {
 // returned "applied": 1 with an empty item key, and invalidating let PlanJobs
 // derive a fresh manifest whose second create was caught only by zotio's own
 // de-duplication - one missed match away from a duplicate paper in the
-// operator's library. The replay of the identical mutation is the safe retry.
+// operator's library. Reconciliation keeps the plan until the outcome settles.
 func TestAppliedWithoutKeyKeepsPlanForReplay(t *testing.T) {
 	const manifest = `{"schema_version":2,"entries":[{"path":"paper.pdf","classification":"new","action":"create","identifier_type":"doi","identifier":"10.1002/example","status":"resolved","item":{"itemType":"journalArticle","title":"Example Paper","DOI":"10.1002/example"}}]}`
 	for _, tc := range []struct {

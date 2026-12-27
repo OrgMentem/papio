@@ -66,7 +66,16 @@ func TestCitationLookupFailureDoesNotSpendImportAttempts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.DB().ExecContext(ctx, `UPDATE jobs SET state='ready' WHERE id=?`, id); err != nil {
+			sha := strings.Repeat("a", 64)
+			if err := jobs.UpsertArtifact(ctx, job.Artifact{
+				SHA256: sha, MIME: "application/pdf", SizeBytes: 1, IdentityResult: "pass", Path: "paper.pdf",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.DB().ExecContext(ctx, `UPDATE jobs SET state='validating' WHERE id=?`, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := jobs.Transition(ctx, id, job.StateValidating, job.StateReady, nil, job.WithArtifact(sha)); err != nil {
 				t.Fatal(err)
 			}
 			svc := app.New(config.Default(), jobs, nil, nil)

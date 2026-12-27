@@ -68,6 +68,25 @@ func main() {
 	parkSettle := flag.Duration("park-settle", time.Minute, "how long a job seen in awaiting_human or needs_review must stay there before the run believes it; those states are not terminal and the daemon advances out of them")
 	rpcTimeout := flag.Duration("rpc-timeout", 30*time.Second, "per-RPC timeout")
 	force := flag.Bool("force", false, "submit even when the daemon already holds a live job for a work; without it such works are skipped and disclosed")
+	var resolver string
+	flag.Func("resolver", "named institutional OpenURL resolver profile (otherwise the daemon default)", func(name string) error {
+		if name == "" || resolver != "" {
+			return errors.New("specify one nonempty resolver name")
+		}
+		if _, ok := cfg.OpenURLBaseFor(name); !ok {
+			return fmt.Errorf("unknown resolver %q", name)
+		}
+		resolver = name
+		return nil
+	})
+	importKeys := make(map[string]bool)
+	flag.Func("auto-import-key", "request a REAL Zotero import for this exact cohort work key only (repeat for each wanted paper; default none)", func(key string) error {
+		if key == "" || importKeys[key] {
+			return errors.New("specify each nonempty work key once")
+		}
+		importKeys[key] = true
+		return nil
+	})
 	keep := flag.Bool("keep", false, "keep the jobs this run created; by default every created job that produced no artifact is cancelled")
 	noStore := flag.Bool("no-store", false, "skip the read-only store read that fills the untried-candidate column; the safety lookup that names a submitted job stays on")
 	journalPath := flag.String("journal", "", "durable record of the request ids this run submits, so a later run reconciles a lost submission instead of submitting the paper again; defaults to <data-dir>/live-cohort-journal.json")
@@ -75,6 +94,10 @@ func main() {
 	out := flag.String("out", "", "write the report to this path as well as stdout")
 	flag.Parse()
 
+	if flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "live-cohort: unexpected positional arguments")
+		os.Exit(1)
+	}
 	if *cohortPath == "" {
 		fmt.Fprintln(os.Stderr, "live-cohort: -cohort is required; see dev/live-cohort.md")
 		os.Exit(1)
@@ -98,14 +121,16 @@ func main() {
 	defer stop()
 
 	opts := livecohort.Options{
-		Cohort:        cohort,
-		Caller:        caller,
-		RunID:         livecohort.NewRunID(time.Now()),
-		PerWorkBudget: *budget,
-		Poll:          *poll,
-		ParkSettle:    *parkSettle,
-		Force:         *force,
-		Cleanup:       !*keep,
+		Cohort:         cohort,
+		Caller:         caller,
+		RunID:          livecohort.NewRunID(time.Now()),
+		PerWorkBudget:  *budget,
+		Poll:           *poll,
+		ParkSettle:     *parkSettle,
+		Force:          *force,
+		Resolver:       resolver,
+		AutoImportKeys: importKeys,
+		Cleanup:        !*keep,
 	}
 	// The store and the journal are safety dependencies, not evidence. The
 	// lookup names the job a lost submit response committed, and the
@@ -130,6 +155,9 @@ func main() {
 	fmt.Fprintf(os.Stderr, "live-cohort: %d work(s), budget %s each, cleanup %v — this submits REAL jobs to %s\n",
 		len(cohort.Works), *budget, !*keep, socket)
 
+	if len(importKeys) > 0 {
+		fmt.Fprintf(os.Stderr, "live-cohort: requesting REAL Zotero imports for %d selected work(s); the daemon may retry after this run\n", len(importKeys))
+	}
 	report, runErr := livecohort.Run(ctx, opts)
 	os.Exit(finish(os.Stdout, os.Stderr, report, runErr, *jsonOut, *out))
 }
@@ -183,6 +211,7 @@ func wireSafety(opts *livecohort.Options, dataDir, journalPath string, noStore b
 		return nil, fmt.Errorf("no submission journal: %w", err)
 	}
 	opts.Lookup = inspector
+	opts.Evidence = inspector
 	if !noStore {
 		opts.Inspector = inspector
 	}

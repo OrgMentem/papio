@@ -175,7 +175,7 @@ func (s *Service) PlanJobs(ctx context.Context, jobIDs []string) ([]*Plan, error
 			return nil, fmt.Errorf("job IDs must be nonempty and unique")
 		}
 		seen[id] = true
-		plan, err := s.planJob(ctx, id)
+		plan, err := s.planJob(ctx, id, "")
 		if err != nil {
 			return nil, fmt.Errorf("planning job %s: %w", id, err)
 		}
@@ -184,7 +184,7 @@ func (s *Service) PlanJobs(ctx context.Context, jobIDs []string) ([]*Plan, error
 	return plans, nil
 }
 
-func (s *Service) planJob(ctx context.Context, jobID string) (*Plan, error) {
+func (s *Service) planJob(ctx context.Context, jobID, missingParent string) (*Plan, error) {
 	row, err := s.Bundle.Jobs.Get(ctx, jobID)
 	if err != nil {
 		return nil, err
@@ -203,6 +203,11 @@ func (s *Service) planJob(ctx context.Context, jobID string) (*Plan, error) {
 		if itemKey, err = s.committedParentKey(ctx, jobID, row.Work); err != nil {
 			return nil, err
 		}
+	}
+	if itemKey == "" {
+		// An exact ownership match is stronger than the PDF resolver's
+		// guess. In particular, a manifest create would duplicate this item.
+		itemKey = missingParent
 	}
 	// The route belongs in the key, and the two branches below ask for different
 	// ones, so it is resolved before the lookup rather than inside them.
@@ -373,6 +378,9 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 	if disposition.Disposition == job.DispositionArchived {
 		return nil, fmt.Errorf("%w: acquisition is archived; restore it before filing", job.ErrConflict)
 	}
+	if err := s.checkDelivery(ctx, plan.JobID, plan.ArtifactSHA256); err != nil {
+		return nil, err
+	}
 	if confirmation != plan.ConfirmationSHA256 {
 		return nil, fmt.Errorf("confirmation SHA-256 does not match plan %s", plan.ID)
 	}
@@ -525,33 +533,13 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 		AppliedAt: s.now().UTC().Format(time.RFC3339),
 		Zotio:     out,
 	}
-	if envelope.Result.Summary.Applied == 0 {
-		result.Status = "no_op"
-	}
-	for _, item := range envelope.Result.Items {
-		if result.ParentKey == "" {
-			result.ParentKey = stringField(item.Reason, "parent_key")
+	if err := s.confirmDelivery(ctx, plan, envelope, result); err != nil {
+		if envelope.Result.Summary.Applied == 0 && envelope.Result.Summary.NoOp == 0 && len(envelope.Result.Items) == 1 && envelope.Result.Items[0].Status == "skipped" {
+			return nil, s.recordFailedApplyAndInvalidatePlan(ctx, idempotencyKey, plan, out, err)
 		}
-		if result.ParentKey == "" && item.Key != "" && plan.Route != "manifest_create" {
-			result.ParentKey = item.Key
-		}
-		if result.AttachmentKey == "" {
-			result.AttachmentKey = stringField(item.Reason, "attachment_key")
-		}
-		if result.AttachmentKey == "" {
-			result.AttachmentKey = stringField(item.Reason, "item_key")
-		}
-	}
-	if plan.Route != "manifest_duplicate" && result.ParentKey == "" {
-		applyErr := errors.New("Zotio apply succeeded without returning a parent item key")
-		if envelope.Result.Summary.Applied > 0 {
-			return nil, s.recordFailedApplyKeepingPlan(ctx, idempotencyKey, plan, out, applyErr)
-		}
-		return nil, s.recordFailedApplyAndInvalidatePlan(ctx, idempotencyKey, plan, out, applyErr)
-	}
-	if envelope.Result.Summary.Applied > 0 && result.AttachmentKey == "" {
-		applyErr := errors.New("Zotio apply succeeded without returning an attachment key")
-		return nil, s.recordFailedApplyKeepingPlan(ctx, idempotencyKey, plan, out, applyErr)
+		// An incomplete receipt may follow a committed write. Reconcile it
+		// against Zotero, never blindly repeat even the same connector save.
+		return nil, s.recordAmbiguousApply(ctx, idempotencyKey, plan, out, unconfirmedApplyError(plan.ID, nil, err.Error()))
 	}
 	// The write to Zotero has happened; neither the record nor the job's
 	// transition may be lost to a cancelled caller.
@@ -692,19 +680,30 @@ func recordFollowUpFailure(detail map[string]any, err error, out json.RawMessage
 // applies that exact plan. Both steps use the exports-ledger idempotency keys,
 // so replays do not issue a second Zotero mutation.
 func (s *Service) PlanAndApply(ctx context.Context, jobID string) (status, parentKey, attachmentKey string, err error) {
-	if status, parentKey, skip, err := s.skipOwnedReadyImport(ctx, jobID); skip || err != nil {
-		return status, parentKey, "", err
+	if err := s.requirePlanServices(); err != nil {
+		return "failed", "", "", err
 	}
-	plan, result, err := s.planAndApplyOnce(ctx, jobID)
+	plan, err := s.priorDelivery(ctx, jobID)
+	if err != nil {
+		return "failed", "", "", err
+	}
+	if plan == nil {
+		var skip bool
+		status, parentKey, skip, err = s.skipOwnedReadyImport(ctx, jobID)
+		if skip || err != nil {
+			return status, parentKey, "", err
+		}
+	}
+	plan, result, err := s.planAndApplyOnce(ctx, jobID, plan, parentKey)
 	if errors.Is(err, errFilingTargetMissing) {
 		// Zotero desktop could not see the policy collection, so zotio saved
 		// nothing. Apply has dropped that plan and recorded the filing as
 		// deferred, so this plan leaves the collection to the follow-up.
-		plan, result, err = s.planAndApplyOnce(ctx, jobID)
+		plan, result, err = s.planAndApplyOnce(ctx, jobID, nil, "")
 	} else if errors.Is(err, errReplanRequired) {
-		// Reconciliation found the item an interrupted create saved and
-		// dropped that create plan; this plan attaches to the item.
-		plan, result, err = s.planAndApplyOnce(ctx, jobID)
+		// Reconciliation retired a settled plan. Keep the known parent;
+		// supersedeCommittedCreate records it separately for a create.
+		plan, result, err = s.planAndApplyOnce(ctx, jobID, nil, plan.ExpectedParentKey)
 	}
 	if plan == nil {
 		return "failed", "", "", err
@@ -718,16 +717,19 @@ func (s *Service) PlanAndApply(ctx context.Context, jobID string) (status, paren
 	return result.Status, result.ParentKey, result.AttachmentKey, err
 }
 
-func (s *Service) planAndApplyOnce(ctx context.Context, jobID string) (*Plan, *ApplyResult, error) {
-	plans, err := s.PlanJobs(ctx, []string{jobID})
-	if err != nil {
-		return nil, nil, err
+func (s *Service) planAndApplyOnce(ctx context.Context, jobID string, plan *Plan, missingParent string) (*Plan, *ApplyResult, error) {
+	if plan == nil {
+		if _, err := s.CLI.Preflight(ctx); err != nil {
+			return nil, nil, err
+		}
+		var err error
+		plan, err = s.planJob(ctx, jobID, missingParent)
+		if err != nil {
+			return nil, nil, fmt.Errorf("planning job %s: %w", jobID, err)
+		}
 	}
-	if len(plans) != 1 || plans[0] == nil {
-		return nil, nil, errors.New("planning Zotio auto-import returned no plan")
-	}
-	result, err := s.Apply(ctx, plans[0].ID, plans[0].ConfirmationSHA256)
-	return plans[0], result, err
+	result, err := s.Apply(ctx, plan.ID, plan.ConfirmationSHA256)
+	return plan, result, err
 }
 
 // skipOwnedReadyImport short-circuits auto-import when Zotio's mirror already
@@ -735,9 +737,6 @@ func (s *Service) planAndApplyOnce(ctx context.Context, jobID string) (*Plan, *A
 // export for DOI-only requests and records a duplicate outcome instead of an
 // error when the library already has the paper.
 func (s *Service) skipOwnedReadyImport(ctx context.Context, jobID string) (status, parentKey string, skip bool, err error) {
-	if s == nil || s.CLI == nil || s.Bundle == nil {
-		return "", "", false, nil
-	}
 	disposition, dispositionErr := s.Bundle.Jobs.Disposition(ctx, jobID)
 	if dispositionErr != nil {
 		return "", "", false, dispositionErr
@@ -749,46 +748,28 @@ func (s *Service) skipOwnedReadyImport(ctx context.Context, jobID string) (statu
 	if err != nil {
 		return "", "", false, err
 	}
-	// A job that already names a Zotero item was excluded here, on the reading
-	// that the existing-item route would settle it. That route is exactly what
-	// cannot settle it: "zotio attachments add" is Web-API-only, so on a
-	// library whose files live on the operator's own file store Zotero refuses
-	// every stored upload, and an item that ALREADY holds the paper's PDF has
-	// nothing to upload in the first place. Measured on the operator's library:
-	// papers whose item carried papio's own artifact — the attachment filename
-	// byte-equal to the job's artifact SHA-256 — were re-attached and refused
-	// on every pass, indefinitely, because ready is terminal.
-	// A transient `items get` failure on an item that already holds the PDF
-	// must not plan a second `attachments add`: itemsConfirmedHoldingPDF
-	// reports confirmed holders only, so an unknown item defers for the
-	// retrier instead of mutating. A deleted or merged parent reports
-	// definite not-found and the job plans normally.
-	if key := strings.TrimSpace(row.ZotioItemKey); key != "" {
-		holding, known := s.itemsConfirmedHoldingPDF(ctx, []string{key})
-		if !known {
-			return "", "", false, fmt.Errorf("zotio could not confirm item %s still holds its PDF", key)
-		}
-		if !holding[key] {
-			return "", "", false, nil
-		}
-		result := &ApplyResult{JobID: jobID, Status: "duplicate", ParentKey: key}
-		if err := s.markImported(ctx, result); err != nil {
-			return "", key, false, err
-		}
-		return "duplicate", key, true, nil
+	if err := s.checkDelivery(ctx, jobID, row.ArtifactSHA256); err != nil {
+		return "", "", false, err
 	}
-	lookupWork := LookupWorkFrom(row.Work)
-	if lookupWork.DOI == "" && lookupWork.ArXiv == "" && lookupWork.PMID == "" && lookupWork.ISBN == "" {
+	// A committed create can carry an exact parent even before an identifier
+	// search can see it. Check that specific parent before attaching again.
+	key := strings.TrimSpace(row.ZotioItemKey)
+	if key == "" {
+		key, err = s.committedParentKey(ctx, jobID, row.Work)
+		if err != nil {
+			return "failed", "", false, err
+		}
+	}
+	if key == "" && !hasNewItemRoutingIdentifier(row.Work) {
 		return "", "", false, nil
 	}
-	lookup, err := s.LookupWorks(ctx, LookupWorksRequest{Works: []LookupWork{lookupWork}})
+	ownership, parentKey, err := s.planOwnership(ctx, &Plan{JobID: jobID, ExpectedParentKey: key})
 	if err != nil {
 		return "", "", false, fmt.Errorf("zotio could not check library ownership for job %s: %w", jobID, err)
 	}
-	if len(lookup.Works) != 1 || lookup.Works[0].Status != OwnershipOwnedWithPDF {
-		return "", "", false, nil
+	if ownership != OwnershipOwnedWithPDF {
+		return "", parentKey, false, nil
 	}
-	parentKey = lookup.Works[0].ItemKey
 	result := &ApplyResult{JobID: jobID, Status: "duplicate", ParentKey: parentKey}
 	if err := s.markImported(ctx, result); err != nil {
 		return "", parentKey, false, err
@@ -1136,24 +1117,6 @@ func (s *Service) recordPlan(ctx context.Context, key, path string, plan *Plan) 
 	return recorded, nil
 }
 
-// recordFailedApplyKeepingPlan records a replayable failure and deliberately
-// leaves the cached plan in place. It exists for a failure that arrives AFTER
-// zotio reports the mutation applied: the library already changed, so the only
-// safe retry is a replay of the identical mutation, which zotio recognises and
-// answers as a no-op. Invalidating here would let PlanJobs derive a fresh
-// manifest and issue a second create, and zotio's own de-duplication would be
-// the only thing standing between the operator and a duplicate paper.
-//
-// Measured live 2026-08-22: six connector-route creates each reported
-// "applied": 1 with an empty item key, and each replay answered no_op carrying
-// the key, so the retry converges without a second mutation.
-func (s *Service) recordFailedApplyKeepingPlan(ctx context.Context, key string, plan *Plan, zotio json.RawMessage, applyErr error) error {
-	if err := s.recordApply(context.WithoutCancel(ctx), key, failedApplyResult(s, plan, zotio, applyErr)); err != nil {
-		return WithErrorInfo(fmt.Errorf("recording failed Zotio apply: %w", applyErr), zotio)
-	}
-	return WithErrorInfo(applyErr, zotio)
-}
-
 func (s *Service) recordFailedApplyAndInvalidatePlan(ctx context.Context, key string, plan *Plan, zotio json.RawMessage, applyErr error) error {
 	durableCtx := context.WithoutCancel(ctx)
 	if err := s.recordApply(durableCtx, key, failedApplyResult(s, plan, zotio, applyErr)); err != nil {
@@ -1233,8 +1196,13 @@ func (s *Service) invalidatePlan(ctx context.Context, plan *Plan) error {
 
 func (s *Service) recordedApply(ctx context.Context, key string) (*ApplyResult, error) {
 	var raw sql.NullString
-	err := s.Store.DB().QueryRowContext(ctx,
-		`SELECT result_json FROM exports WHERE kind = 'zotio_apply' AND idempotency_key = ?`, key).Scan(&raw)
+	var uncertain bool
+	err := s.Store.DB().QueryRowContext(ctx, `
+		SELECT result_json, EXISTS (
+			SELECT 1 FROM jobs WHERE id = exports.job_id AND state = 'ready'
+			  AND (json_extract(result_json, '$.status') = 'no_op'
+			    OR (json_extract(result_json, '$.status') = 'failed' AND json_extract(result_json, '$.zotio.result.summary.applied') > 0))
+		) FROM exports WHERE kind = 'zotio_apply' AND idempotency_key = ?`, key).Scan(&raw, &uncertain)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1249,6 +1217,27 @@ func (s *Service) recordedApply(ctx context.Context, key string) (*ApplyResult, 
 	var result ApplyResult
 	if err := json.Unmarshal([]byte(raw.String), &result); err != nil {
 		return nil, fmt.Errorf("decoding recorded Zotio apply: %w", err)
+	}
+	// Old builds recorded no_op for zero operations on a known parent, and
+	// failed after an applied mutation that returned no attachment key. If
+	// the job never left ready, recover both through the same ownership
+	// check as an interrupted save. Never reopen a completed import.
+	if uncertain {
+		updated, err := s.Store.DB().ExecContext(ctx, `
+			UPDATE exports SET result_json = json_set(result_json, '$.status', 'ambiguous')
+			WHERE idempotency_key = ? AND kind = 'zotio_apply' AND result_json = ?
+			  AND EXISTS (SELECT 1 FROM jobs WHERE id = exports.job_id AND state = 'ready')`, key, raw.String)
+		if err != nil {
+			return nil, err
+		}
+		changed, err := updated.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if changed != 1 {
+			return nil, WithErrorInfo(fmt.Errorf("Zotio apply reservation changed while reconciling: %w", job.ErrConflict))
+		}
+		result.Status = "ambiguous"
 	}
 	if result.Status == "ambiguous" {
 		// An ambiguous apply (timeout, cancellation, unreadable result, or an
@@ -1294,6 +1283,11 @@ func (s *Service) claimApply(ctx context.Context, key, jobID string) (bool, erro
 }
 
 func (s *Service) recordApply(ctx context.Context, key string, result *ApplyResult) error {
+	// Empty or truncated stdout would prevent json.Marshal from recording
+	// the outcome and leave the claim held until lease expiry.
+	if (result.Status == "ambiguous" || result.Status == "failed") && !json.Valid(result.Zotio) {
+		result.Zotio = nil
+	}
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return err

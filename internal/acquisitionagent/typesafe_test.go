@@ -211,6 +211,7 @@ func TestTypeSafePrunesChoicesDeterministically(t *testing.T) {
 		}
 		o.Controls = append(o.Controls, ControlV2{ID: fmt.Sprintf("s%d", i), Role: "select", Label: "Choose", Options: options})
 	}
+	o.Controls[len(o.Controls)-1] = ControlV2{ID: "formats", Role: "button", Label: "PDF/EPUB"}
 	o.Controls = append(o.Controls, ControlV2{ID: "last_pdf", Role: "link", Label: "PDF", PDF: new(true)})
 	offered := NewPrompt(o).Actions
 	if len(offered) <= MaxChoices {
@@ -239,12 +240,12 @@ func TestTypeSafePrunesChoicesDeterministically(t *testing.T) {
 	}
 	for _, key := range []string{"wait", "back", "done", "scroll:down", "scroll:up", "goto:doi", "goto:route", "save_pdf",
 		"blocked:no_access", "blocked:sign_in", "blocked:challenge", "blocked:payment", "blocked:terms", "blocked:not_found", "blocked:other",
-		"click:last_pdf", "open:last_pdf", "save_pdf:last_pdf", "click:s0", "select:s0:19"} {
+		"click:last_pdf", "open:last_pdf", "save_pdf:last_pdf", "click:formats", "click:s0", "select:s0:19"} {
 		if !slices.Contains(runs[0], key) {
 			t.Errorf("pruning dropped %s", key)
 		}
 	}
-	if slices.Contains(runs[0], "click:s118") {
+	if slices.Contains(runs[0], "click:s117") {
 		t.Error("pruning kept a trailing control action")
 	}
 }

@@ -39,7 +39,10 @@ const (
 
 // errCommittedCreatePending is the refusal while the committed item is not
 // visible in the mirror yet.
-var errCommittedCreatePending = errors.New("an earlier Zotero import saved this paper's item but did not finish; papio waits until Zotio shows that item and then attaches the PDF to it, instead of creating it again")
+var errCommittedCreatePending = &ClassifiedError{
+	cause: errors.New("an earlier Zotero import saved this paper's item but did not finish; papio waits until Zotio shows that item and then attaches the PDF to it, instead of creating it again"),
+	info:  safeErrorInfo(ErrorClassZotioApplyUnconfirmed, "Zotero saved the parent; waiting for it to sync before attaching the PDF", 0),
+}
 
 // committedCreateEvidence returns the reason zotio gave for a create that it
 // committed but did not finish, or nil when the envelope reports none.

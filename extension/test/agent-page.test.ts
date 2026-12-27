@@ -325,6 +325,27 @@ test("an explicit PDF download anchor in a reference list takes no pdf flag from
   expect(find(observation, "PDF")).toMatchObject({ role: "link", pdf: true });
 });
 
+test("the injected reader resolves only a live, enabled format menu and never promotes an ambiguous, secondary or paid file", async () => {
+  const win = setup(`<main><button aria-controls="menu">PDF/EPUB</button>
+    <div hidden id="menu"><a role="menuitem" href="/file?download=true&token=PRIVATE">Download PDF</a>
+    <a aria-disabled="true" href="/disabled.pdf?download=true">Download PDF</a>
+    <div class="supplementary-material"><a href="/extra.pdf?download=true">Download PDF</a></div>
+    <a href="/buy.pdf?download=true">Purchase and download PDF</a></div></main>`);
+  const first = await observe();
+  const pdf = find(first, "Download PDF");
+  expect(pdf).toEqual({ id: expect.any(String), role: "link", label: "Download PDF", disabled: false, pdf: true, href: "publisher.example/file" });
+  expect(JSON.stringify(first)).not.toContain("PRIVATE");
+  const request = { op: "link" as const, id: pdf.id, revision: first.revision };
+  expect(await run(request)).toEqual({ ok: true, effect: "download", url: "https://publisher.example/file?download=true&token=PRIVATE" });
+  const button = win.document.querySelector("button")!;
+  button.disabled = true;
+  expect(await run(request)).toEqual({ ok: false, reason: "stale" });
+  expect((await observe()).controls.some(control => control.pdf)).toBe(false);
+  button.disabled = false;
+  win.document.getElementById("menu")!.insertAdjacentHTML("beforeend", '<a href="/second.pdf?download=true">Download PDF</a>');
+  expect((await observe()).controls.some(control => control.pdf)).toBe(false);
+});
+
 test("a password field sets has_password and the gate, never its value, and is never typed into", async () => {
   const win = setup();
   win.document.querySelector("main")!.insertAdjacentHTML("beforeend", '<form><input type="password" id="pw" value="PWSECRET" aria-label="Your password"></form><input id="flip" aria-label="Flip field">');

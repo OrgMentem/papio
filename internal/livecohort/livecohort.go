@@ -28,10 +28,8 @@
 // "papio asks for too much" from an impression into a count.
 //
 // Side effects on the operator's store are real and deliberate: a run
-// submits real jobs. It submits them with auto_import disabled so no
-// measurement reaches the operator's library, and by default it cancels
-// every job it created that did not produce an artifact, so the queue it
-// measured is the queue it leaves behind.
+// submits real jobs. Only individually selected works request auto_import.
+// By default it cancels every job it created that produced no artifact.
 package livecohort
 
 import (
@@ -93,6 +91,12 @@ type Options struct {
 	Caller Caller
 	// Inspector is optional; nil leaves the untried-candidate column unfilled.
 	Inspector CandidateInspector
+	// Evidence verifies the actual main artifact and reads managed filing receipts.
+	Evidence *StoreInspector
+	// Resolver is the named profile to request. Empty uses the daemon default.
+	Resolver string
+	// AutoImportKeys is explicit import intent, never inferred from a cohort.
+	AutoImportKeys map[string]bool
 	// Lookup resolves a request id to the job the daemon committed for it.
 	// Without one, a submission whose response was lost stays an explicit
 	// ambiguity: this run never resubmits on a guess, because the daemon
@@ -171,6 +175,29 @@ func (o Options) validate() error {
 	if !requestIDSafe(o.RunID) {
 		return fmt.Errorf("livecohort: run id %q is not request-id safe", o.RunID)
 	}
+	if strings.TrimSpace(o.Resolver) != o.Resolver {
+		return errors.New("livecohort: resolver name contains surrounding whitespace")
+	}
+	// A collision would make two works share a journal entry and, on a
+	// lost reply, let one work claim the other's import or cancellation.
+	seen := make(map[string]bool, len(o.Cohort.Works))
+	selected := 0
+	for _, work := range o.Cohort.Works {
+		id := requestID(o.RunID, work.Key)
+		if seen[id] {
+			return fmt.Errorf("livecohort: ambiguous request id for work %q", work.Key)
+		}
+		seen[id] = true
+		if o.AutoImportKeys[work.Key] {
+			if work.ExpectedClass != bench.AutonomousReady && work.ExpectedClass != bench.ReadyAfterHumanBoundary {
+				return fmt.Errorf("livecohort: cannot request an import for %q with expectation %s", work.Key, work.ExpectedClass)
+			}
+			selected++
+		}
+	}
+	if selected != len(o.AutoImportKeys) {
+		return errors.New("livecohort: every -auto-import-key must name a work in the cohort")
+	}
 	return nil
 }
 
@@ -202,6 +229,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	started := opts.now()
 	report := Report{
 		CohortID:      opts.Cohort.ID,
+		Resolver:      opts.Resolver,
 		RunID:         opts.RunID,
 		StartedAt:     started.UTC().Format(time.RFC3339),
 		PerWorkBudget: budget.String(),
@@ -227,6 +255,8 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	for _, work := range opts.Cohort.Works {
 		result := Result{Key: work.Key, Expected: work.ExpectedClass, Request: describeRequest(work.Request)}
 		req := workRequest(work, opts.RunID)
+		req.Resolver = opts.Resolver
+		result.AutoImport = opts.AutoImportKeys[work.Key]
 		result.RequestID = req.RequestID
 		if ctx.Err() != nil {
 			result.Outcome = TimedOut
@@ -299,7 +329,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 				report.Results = append(report.Results, result)
 				continue
 			}
-		case existing && !opts.Force:
+		case existing:
 			// Disclosed, never silently dropped: a skipped work changes what
 			// every rate below it is a rate OF.
 			report.Skipped = append(report.Skipped, Skip{Key: work.Key, Reason: "the daemon already holds a live job for this work; re-run with force to mint a new one", JobID: jobID})
@@ -307,7 +337,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			continue
 		}
 		result.JobID = jobID
-		result.CreatedByRun = !existing || opts.Force
+		result.CreatedByRun = true
 		result.submittedAt = opts.now()
 		completed := JournalEntry{CohortID: opts.Cohort.ID, WorkKey: work.Key, RequestID: req.RequestID, JobID: jobID, RunID: opts.RunID}
 		if opts.Force {
@@ -337,11 +367,15 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	settle(ctx, opts, pending, budget, poll, parkSettle)
 	inspectCandidates(ctx, opts, pending)
 	report.Cancelled, report.Kept = cleanup(ctx, opts, pending)
+	inspectEvidence(ctx, opts, pending)
 
 	for i := range report.Results {
 		row := &report.Results[i]
 		if row.Verdict == "" {
 			row.Verdict = grade(row.Expected, row.Outcome)
+			if row.LateCompletion && grade(row.Expected, AssistedReady) == VerdictWrongAccept {
+				row.Verdict = VerdictWrongAccept
+			}
 		}
 		// An outcome the report NAMES is accounted for: it carries its job
 		// id, so a later run may measure the work again. An unresolved
@@ -371,7 +405,7 @@ func submit(ctx context.Context, opts Options, work bench.Work, req protocol.Wor
 	if opts.Force {
 		params := submitV3Params{
 			Request:    req,
-			AutoImport: new(false),
+			AutoImport: new(opts.AutoImportKeys[work.Key]),
 			Force:      true,
 			Consumer:   forceConsumer(req),
 		}
@@ -389,7 +423,7 @@ func submit(ctx context.Context, opts Options, work bench.Work, req protocol.Wor
 	}
 	params := submitParams{
 		Request:    req,
-		AutoImport: new(false),
+		AutoImport: new(opts.AutoImportKeys[work.Key]),
 	}
 	var result api.SubmitV2Result
 	if err := opts.Caller.Call(ctx, "acquire.submit_v2", params, &result); err != nil {
@@ -633,9 +667,7 @@ func noteJournalResolved(opts Options, requestID string) error {
 }
 
 // submitParams mirrors the ratified acquire.submit_v2 params. auto_import is
-// always sent and always false: a measurement must not write to the
-// operator's library, and relying on the daemon's default would make that
-// guarantee a configuration question.
+// always explicit so a daemon default cannot opt a measurement into import.
 type submitParams struct {
 	Request    protocol.WorkRequest `json:"request"`
 	AutoImport *bool                `json:"auto_import,omitempty"`
@@ -711,7 +743,9 @@ func requestIDSafe(s string) bool {
 // the per-work elapsed times comparable instead of interleaving them with
 // scheduler noise this tool introduced.
 //
-// A TERMINAL state is recorded immediately. A PARKING state is held for
+// Ready settles acquisition, not an explicitly requested import. Observe
+// that import within the original budget without losing the ready result.
+// A PARKING state is held for
 // ParkSettle first, because awaiting_human and needs_review are not
 // terminal: the daemon can advance out of them, and it does. Measured on
 // the first real backlog run, job_d0acd0940b8d3294c0d14281f8 was observed
@@ -726,12 +760,20 @@ func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, 
 	for {
 		remaining := 0
 		for _, row := range pending {
-			if row.Outcome != "" {
+			if row.Outcome != "" && !row.importPending() {
 				continue
 			}
 			now := opts.now()
-			detail, err := jobDetail(ctx, opts, row.JobID)
+			if row.Outcome.ready() && now.Sub(row.submittedAt) >= budget {
+				continue
+			}
+			detail, err := observeJob(ctx, opts, row)
 			switch {
+			case err != nil && row.Outcome.ready():
+				if ctx.Err() == nil && now.Sub(row.submittedAt) < budget {
+					remaining++
+				}
+				continue
 			case err != nil && ctx.Err() != nil:
 				row.Outcome = TimedOut
 				row.StopDetail = "run cancelled before this job settled"
@@ -749,6 +791,9 @@ func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, 
 					remaining++
 				case !parking(detail.Job.State):
 					row.finish(now, outcome, detail)
+					if row.importPending() && now.Sub(row.submittedAt) < budget {
+						remaining++
+					}
 					continue
 				default:
 					if row.parkedSince.IsZero() {
@@ -767,6 +812,8 @@ func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, 
 				if detail != nil && detail.Job != nil {
 					row.StopDetail = "still " + detail.Job.State + " at the budget"
 					row.FinalState = detail.Job.State
+					row.SpentUSD = row.originalSpend + detail.Job.SpentUSD
+					row.Resolver = detail.Job.Policy.Resolver
 				} else {
 					row.StopDetail = "unreadable at the budget: " + errText(err)
 				}
@@ -832,6 +879,9 @@ func jobDetail(ctx context.Context, opts Options, jobID string) (*api.JobDetailV
 	if err := opts.Caller.Call(ctx, "jobs.get_v3", map[string]string{"job_id": jobID}, &detail); err != nil {
 		return nil, err
 	}
+	if detail.Job == nil {
+		return nil, fmt.Errorf("livecohort: no job row for %s", jobID)
+	}
 	return &detail, nil
 }
 
@@ -846,7 +896,7 @@ func inspectCandidates(ctx context.Context, opts Options, pending []*Result) {
 		if row.JobID == "" {
 			continue
 		}
-		untried, total, err := opts.Inspector.UntriedCandidates(ctx, row.JobID)
+		untried, total, err := opts.Inspector.UntriedCandidates(ctx, row.measuredJobID())
 		if err != nil {
 			row.CandidateNote = err.Error()
 			continue
@@ -886,39 +936,53 @@ func cleanup(ctx context.Context, opts Options, pending []*Result) (cancelled, k
 		if !row.CreatedByRun || row.JobID == "" {
 			continue
 		}
+		id := row.measuredJobID()
 		if row.Outcome.ready() {
-			kept = append(kept, row.JobID)
+			kept = append(kept, id)
 			continue
 		}
 		switch row.Outcome {
 		case Unavailable, Failed, Cancelled, SubmitFailed, SubmitAmbiguous:
 			continue
 		}
-		var result map[string]any
-		if err := opts.Caller.Call(cctx, "jobs.cancel", map[string]string{"job_id": row.JobID}, &result); err != nil {
-			row.CleanupNote = "cancellation unconfirmed for " + row.JobID + ": " + err.Error()
-			continue
-		}
-		// Cancel is a successful no-op for terminal jobs. A browser download
-		// can complete after measurement, so read the committed state rather
-		// than reporting the earlier parked observation as a cancellation.
-		detail, err := jobDetail(cctx, opts, row.JobID)
+		detail, err := cancelAndObserve(cctx, opts, row)
+		id = row.measuredJobID()
 		if err != nil {
-			row.CleanupNote = "cancellation of " + row.JobID + " unconfirmed: " + err.Error()
+			row.CleanupNote = "cancellation unconfirmed for " + id + ": " + err.Error()
 			continue
 		}
 		if detail.Job.State == job.StateReady || detail.Job.State == job.StateImported {
-			kept = append(kept, row.JobID)
+			row.LateCompletion = true
+			row.observeArtifact(detail)
+			row.SpentUSD = row.originalSpend + detail.Job.SpentUSD
+			kept = append(kept, id)
 			continue
 		}
 		if detail.Job.State != job.StateCancelled {
-			row.CleanupNote = row.JobID + " is " + detail.Job.State + " after cancellation, so it may still be running"
+			row.CleanupNote = id + " is " + detail.Job.State + " after cancellation, so it may still be running"
 			continue
 		}
 		row.CleanedUp = true
-		cancelled = append(cancelled, row.JobID)
+		cancelled = append(cancelled, id)
 	}
 	return cancelled, kept
+}
+
+// A cancellation can race a publication or an atomic correction. A terminal
+// job acknowledges cancellation without changing state. Only cancel a new
+// target if observeJob proved both directions of the single allowed link.
+func cancelAndObserve(ctx context.Context, opts Options, row *Result) (*api.JobDetailV3, error) {
+	for {
+		id := row.measuredJobID()
+		var result map[string]any
+		if err := opts.Caller.Call(ctx, "jobs.cancel", map[string]string{"job_id": id}, &result); err != nil {
+			return nil, err
+		}
+		detail, err := observeJob(ctx, opts, row)
+		if err != nil || id == row.measuredJobID() || job.Terminal(detail.Job.State) {
+			return detail, err
+		}
+	}
 }
 
 func describeRequest(r bench.Request) string {

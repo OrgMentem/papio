@@ -162,6 +162,12 @@ type LookupWorksResult struct {
 // classifies as not-owned and the warning says ownership was not checked, so
 // batch submit and watches keep working without a Zotero library.
 func (s *Service) LookupWorks(ctx context.Context, request LookupWorksRequest) (*LookupWorksResult, error) {
+	return s.lookupWorks(ctx, request, false)
+}
+
+// A stale mirror is useful for discovery, not for a decision to write a new
+// item or declare delivery complete. Never pick an arbitrary attach target.
+func (s *Service) lookupWorks(ctx context.Context, request LookupWorksRequest, forDelivery bool) (*LookupWorksResult, error) {
 	if len(request.Works) == 0 || len(request.Works) > 50 {
 		return nil, fmt.Errorf("work lookup requires 1..50 works")
 	}
@@ -181,6 +187,9 @@ func (s *Service) LookupWorks(ctx context.Context, request LookupWorksRequest) (
 	}
 	if !request.LocalOnly {
 		if err := s.CLI.Sync(ctx); err != nil {
+			if forDelivery {
+				return nil, fmt.Errorf("Zotio mirror sync failed: %w", err)
+			}
 			result.StalenessWarning = "Zotio mirror sync failed; ownership classification may be stale"
 		}
 	}
@@ -256,6 +265,9 @@ func (s *Service) LookupWorks(ctx context.Context, request LookupWorksRequest) (
 		if result.Works[i].Status == OwnershipOwnedWithPDF {
 			continue
 		}
+		if forDelivery && len(keys) > 1 {
+			return nil, fmt.Errorf("Zotio found %d possible parents without a PDF for work %d", len(keys), i+1)
+		}
 		result.Works[i] = WorkOwnership{Status: OwnershipOwnedMissingPDF, ItemKey: keys[0]}
 	}
 	return result, nil
@@ -325,8 +337,8 @@ func (s *Service) itemsConfirmedHoldingPDF(ctx context.Context, keys []string) (
 			}
 			return nil, false
 		}
-		if item == nil {
-			delete(holding, key)
+		if item == nil || item.Key != key {
+			return nil, false
 		}
 	}
 	return holding, true

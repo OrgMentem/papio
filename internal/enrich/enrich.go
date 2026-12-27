@@ -73,6 +73,10 @@ func NewWithOptions(opts Options) *Enricher {
 // normalized title match with positive, equal publication year and author-family
 // evidence; ISBN work is never promoted by title rescue.
 func (e *Enricher) Enrich(ctx context.Context, requested work.Work) (work.Work, bool, error) {
+	return e.search(ctx, requested, false)
+}
+
+func (e *Enricher) search(ctx context.Context, requested work.Work, correction bool) (work.Work, bool, error) {
 	// A pre-wire decline: no request is made, so the caller must not charge
 	// this as a performed call (resolver.ErrNotApplicable).
 	if strings.TrimSpace(requested.DOI) != "" || strings.TrimSpace(requested.ISBN) != "" || strings.TrimSpace(requested.Title) == "" {
@@ -87,6 +91,11 @@ func (e *Enricher) Enrich(ctx context.Context, requested work.Work) (work.Work, 
 	endpoint, err := e.searchURL(requested.Title)
 	if err != nil {
 		return requested, false, err
+	}
+	if correction {
+		query := endpoint.Query()
+		query.Set("query.author", authorFamily(requested.Authors[0]))
+		endpoint.RawQuery = query.Encode()
 	}
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
@@ -124,6 +133,9 @@ func (e *Enricher) Enrich(ctx context.Context, requested work.Work) (work.Work, 
 			return requested, false, err
 		}
 		return requested, false, fmt.Errorf("enrich: invalid Crossref response: %w", err)
+	}
+	if correction {
+		return uniqueCorrection(requested, payload.Message.Items)
 	}
 	seen := make(map[string]record)
 	for _, candidate := range payload.Message.Items {
@@ -200,12 +212,54 @@ func (e *Enricher) PublicationRelations(ctx context.Context, doi string) ([]Publ
 }
 
 func (e *Enricher) lookupDOIRecord(ctx context.Context, doi string, types []string, verifySource bool, metadata *work.Work) ([]PublicationRelation, error) {
-	if e == nil || e.client == nil {
-		return nil, errors.New("enrich: HTTP client is not configured")
-	}
 	normalized, err := work.NormalizeDOI(doi)
 	if err != nil {
 		return nil, nil
+	}
+	payload, err := e.doiResponse(ctx, normalized, verifySource)
+	if errors.Is(err, ErrPublicationSourceUnsupported) && !verifySource {
+		// The optional work-type question is settled even without a record.
+		if metadata != nil {
+			*metadata = work.Work{DOI: normalized, Book: work.BookContext{Type: work.WorkTypeUnknown}}
+		}
+		return nil, nil
+	}
+	if err != nil || payload == nil {
+		return nil, err
+	}
+	if metadata != nil && payload.Message.DOI != "" {
+		*metadata = payload.workMetadata(normalized)
+	}
+	if len(types) == 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{normalized: true}
+	siblings := make([]PublicationRelation, 0, maxVersionSiblings)
+	for _, relationType := range types {
+		for _, target := range payload.Message.Relation[relationType] {
+			if !strings.EqualFold(strings.TrimSpace(target.IDType), "doi") {
+				continue
+			}
+			sibling, err := work.NormalizeDOI(target.ID)
+			if err != nil || seen[sibling] {
+				continue
+			}
+			seen[sibling] = true
+			siblings = append(siblings, PublicationRelation{SourceDOI: normalized, TargetDOI: sibling, Type: relationType, Provider: "crossref"})
+			if len(siblings) == maxVersionSiblings {
+				return siblings, nil
+			}
+		}
+	}
+	if len(siblings) == 0 {
+		return nil, nil
+	}
+	return siblings, nil
+}
+
+func (e *Enricher) doiResponse(ctx context.Context, normalized string, verifySource bool) (*relationResponse, error) {
+	if e == nil || e.client == nil {
+		return nil, errors.New("enrich: HTTP client is not configured")
 	}
 	// A "." or ".." path segment inside an otherwise-legal DOI would escape
 	// the /works/ prefix when a server resolves the path. No real DOI has
@@ -254,15 +308,7 @@ func (e *Enricher) lookupDOIRecord(ctx context.Context, doi string, types []stri
 
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
-		if verifySource {
-			return nil, ErrPublicationSourceUnsupported
-		}
-		// Absence also answers the optional work-type question. Do not
-		// repeat the same request just because the DOI looks like a chapter.
-		if metadata != nil {
-			*metadata = work.Work{DOI: normalized, Book: work.BookContext{Type: work.WorkTypeUnknown}}
-		}
-		return nil, nil
+		return nil, ErrPublicationSourceUnsupported
 	case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 		return nil, temporaryStatus(resp)
 	case resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices:
@@ -281,45 +327,19 @@ func (e *Enricher) lookupDOIRecord(ctx context.Context, doi string, types []stri
 		if verifySource || payload.Message.DOI != "" {
 			return nil, errors.New("enrich: publication relation source DOI does not match the requested work")
 		}
-	} else if metadata != nil {
-		*metadata = payload.workMetadata(normalized)
+	} else {
+		payload.Message.DOI = normalized
 	}
-	if len(types) == 0 {
-		return nil, nil
-	}
-	seen := map[string]bool{normalized: true}
-	siblings := make([]PublicationRelation, 0, maxVersionSiblings)
-	for _, relationType := range types {
-		for _, target := range payload.Message.Relation[relationType] {
-			if !strings.EqualFold(strings.TrimSpace(target.IDType), "doi") {
-				continue
-			}
-			sibling, err := work.NormalizeDOI(target.ID)
-			if err != nil || seen[sibling] {
-				continue
-			}
-			seen[sibling] = true
-			siblings = append(siblings, PublicationRelation{SourceDOI: normalized, TargetDOI: sibling, Type: relationType, Provider: "crossref"})
-			if len(siblings) == maxVersionSiblings {
-				return siblings, nil
-			}
-		}
-	}
-	if len(siblings) == 0 {
-		return nil, nil
-	}
-	return siblings, nil
+	return &payload, nil
 }
 
 type relationResponse struct {
 	Message struct {
-		DOI            string                      `json:"DOI"`
-		Relation       map[string][]relationTarget `json:"relation"`
-		Type           string                      `json:"type"`
-		Title          []string                    `json:"title"`
-		ContainerTitle []string                    `json:"container-title"`
-		ISBN           []string                    `json:"ISBN"`
-		ISBNType       []struct {
+		record
+		Relation map[string][]relationTarget `json:"relation"`
+		Type     string                      `json:"type"`
+		ISBN     []string                    `json:"ISBN"`
+		ISBNType []struct {
 			Value string `json:"value"`
 			Type  string `json:"type"`
 		} `json:"isbn-type"`
@@ -355,6 +375,7 @@ type response struct {
 type record struct {
 	DOI             string    `json:"DOI"`
 	Title           []string  `json:"title"`
+	Subtitle        []string  `json:"subtitle"`
 	Author          []author  `json:"author"`
 	ContainerTitle  []string  `json:"container-title"`
 	PublishedPrint  dateParts `json:"published-print"`
@@ -364,6 +385,7 @@ type record struct {
 
 type author struct {
 	Family string `json:"family"`
+	Given  string `json:"given"`
 }
 
 type dateParts struct {

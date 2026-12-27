@@ -38,7 +38,7 @@ export interface AgentPageLocation {
 }
 
 export type AgentPageRequest =
-  | { op: "observe"; maxBytes?: number }
+  | { op: "observe"; maxBytes?: number; doi?: string }
   | { op: "click"; id: string; revision: string }
   | { op: "type"; id: string; revision: string; text: string; submit?: boolean }
   | { op: "select"; id: string; revision: string; option: number }
@@ -99,7 +99,7 @@ interface AgentPageState {
   document: string;
   ids: WeakMap<Element, string>;
   next: number;
-  observed?: { revision: string; source: string; maxBytes: number; targets: Map<string, Element> };
+  observed?: { revision: string; source: string; maxBytes: number; doi: string; targets: Map<string, Element> };
   pdf?: Uint8Array[];
 }
 
@@ -258,20 +258,22 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       try { const url = new URL(anchor.href); return url.protocol === "https:" || url.protocol === "http:" ? url : undefined; }
       catch { return undefined; }
     };
-    // An explicit PDF download anchor: the page declares the download with
-    // a download attribute on an https address, and the anchor itself says
-    // the file is a PDF (its download name, a PDF type or path, or its own
-    // name). A label, an address or a nearby link alone declares nothing.
-    // Every action on it is one browser download of its live address that
-    // the worker starts: never a click, never a new tab.
+    // Use only a download the publisher declares on the anchor itself.
+    // Never turn a viewer into a file by adding a download parameter.
     const explicitDownload = (anchor: Element): boolean => {
       const raw = (anchor.getAttribute("href") ?? "").trim();
-      if (!anchor.hasAttribute("download") || raw === "" || raw.startsWith("#") || !/^(?:a|area)$/.test(anchor.localName)) return false;
+      if (raw === "" || raw.startsWith("#") || !/^(?:a|area)$/.test(anchor.localName)) return false;
       const url = webURL(anchor as HTMLAnchorElement);
-      return url !== undefined && url.protocol === "https:" && url.username === "" && url.password === "" &&
-        (/\.pdf$/i.test((anchor.getAttribute("download") ?? "").trim()) || /pdf/i.test(anchor.getAttribute("type") ?? "") ||
-          /(?:\.pdf|\/pdf)$/i.test(url.pathname) ||
-          /\bpdf\b/i.test(`${anchor.getAttribute("aria-label") ?? ""} ${anchor.getAttribute("title") ?? ""} ${(anchor.textContent ?? "").slice(0, 400)}`));
+      if (!url || url.protocol !== "https:" || url.username || url.password) return false;
+      const name = `${anchor.getAttribute("aria-label") ?? ""} ${anchor.getAttribute("title") ?? ""} ${(anchor.textContent ?? "").slice(0, 400)}`;
+      if (/\b(?:buy|purchase|subscribe|rent|checkout|pay|agree|accept|consent|licen[cs]e|terms)\b/i.test(name)) return false;
+      const file = /\.pdf$/i.test((anchor.getAttribute("download") ?? "").trim()) ||
+        /^application\/pdf\b/i.test(anchor.getAttribute("type") ?? "") || /(?:\.pdf|\/pdf)$/i.test(url.pathname);
+      if (anchor.hasAttribute("download")) return file || /\bpdf\b/i.test(name);
+      const flags = url.searchParams.getAll("download");
+      return flags.length === 1 && /^(?:true|1)$/i.test(flags[0]!) &&
+        (file || /\bdownload\s+(?:the\s+)?(?:article\s+|full[ -]?text\s+)?pdf\b/i.test(name) ||
+          (/\/pdf(?:direct)?\//i.test(url.pathname) && /\bpdf\b/i.test(name)));
     };
     const opensNewContext = (anchor: HTMLAnchorElement | HTMLAreaElement) => {
       if (explicitDownload(anchor)) return false;
@@ -349,7 +351,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       }
       const title = clean(element.getAttribute("title") ?? "", 240);
       if (title) return title;
-      return clean(element.getAttribute("alt") ?? "", 240);
+      return clean(element.getAttribute("alt") || element.getAttribute("data-tooltip") || element.getAttribute("data-original-title") || "", 240);
     };
     // An anchor the page marks as a file (a download attribute, a PDF type
     // or a PDF path) is a link whatever widget role it claims: its address
@@ -361,7 +363,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
     const fileLink = (anchor: Element) => {
       const raw = (anchor.getAttribute("href") ?? "").trim();
       const url = raw === "" || raw.startsWith("#") ? undefined : webURL(anchor as HTMLAnchorElement);
-      return url !== undefined && (anchor.hasAttribute("download") || /pdf/i.test(anchor.getAttribute("type") ?? "") ||
+      return url !== undefined && (anchor.hasAttribute("download") || explicitDownload(anchor) || /pdf/i.test(anchor.getAttribute("type") ?? "") ||
         /(?:\.pdf|\/pdf)$/i.test(url.pathname));
     };
     const classify = (element: Element, style: CSSStyleDeclaration, parentCursor: string, inControl: boolean): ControlV2Role | undefined => {
@@ -372,7 +374,13 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         return (claimed === "button" || claimed === "menuitem" || claimed === "tab") && (tag === "a" || tag === "area") &&
           element.hasAttribute("href") && fileLink(element) ? "link" : claimed;
       }
-      if ((tag === "a" || tag === "area") && element.hasAttribute("href")) return "link";
+      if ((tag === "a" || tag === "area") && element.hasAttribute("href")) {
+        // A disclosure with a dummy address needs a click, not open/save.
+        if (/^(?:#|javascript:|$)/i.test((element.getAttribute("href") ?? "").trim()) &&
+          (element.hasAttribute("aria-expanded") || element.hasAttribute("aria-haspopup") ||
+            /\b(?:pdf|epub|download|formats?)\b/i.test(element.textContent ?? ""))) return "button";
+        return "link";
+      }
       if (tag === "button") return "button";
       if (tag === "input") {
         const type = (element as HTMLInputElement).type;
@@ -409,6 +417,8 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       usernameOnlyForm: boolean;
       source: string;
       targets: Map<string, Element>;
+      /** Local only: the full address of a rendered PDF or PDF viewer. */
+      media: Map<Element, { url: URL; file: boolean }>;
       /** Every listed control found, before the limits, in document order. */
       all: Map<Element, ControlV2>;
     }
@@ -437,7 +447,38 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       /** The innermost shown dialog that is in the way: its rendered text. */
       way: { text: string[]; accept: boolean; route: boolean } | undefined;
     }
-    const snapshot = (maxBytes: number): Snapshot => {
+    const secondary = /(?:^|[\s/_.-])(?:supp(?:l|lement(?:al|ary|s)?)?|supporting(?:[-_ ]information)?|appendi(?:x|ces)|figures?|tables?|citation[-_ ]export|related[-_ ]articles?)(?:$|[\s/_.-]|\d)/i;
+    const formatMenu = /\b(?:pdf|epub|download|formats?|full[ -]?text|viewer|more options)\b/i;
+    const secondaryHeading = /^(?:supplement\w*|supporting information|appendix)\b/i;
+    const secondaryRegion = (element: Element) => {
+      const name = `${element.getAttribute("id") ?? ""} ${element.getAttribute("class") ?? ""} ${element.getAttribute("aria-label") ?? ""}`;
+      if (refAttr.test(name) || secondary.test(name)) return true;
+      for (let i = 0; i < 3; i++) {
+        const child = element.children[i];
+        if (!child) break;
+        if (!/^h[1-6]$/.test(child.localName) && ariaRole(child) !== "heading") continue;
+        const heading = (child.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (refHeading.test(heading) || secondaryHeading.test(heading)) return true;
+      }
+      return false;
+    };
+    const snapshot = (maxBytes: number, doi: string): Snapshot => {
+      // Positive conflicts only. A resolver or viewer need not repeat the DOI.
+      const otherDOI = (value: string) => {
+        if (!doi) return false;
+        const named = value.toLowerCase().trim().replace(/^(?:doi:\s*|https?:\/\/(?:dx\.)?doi\.org\/)/, "");
+        return /^10\.\d{4,9}\/\S+$/.test(named) && named !== doi && named !== `${doi}.pdf`;
+      };
+      const otherArticle = Array.from(document.querySelectorAll('meta[name="citation_doi" i]'))
+        .some(meta => otherDOI(meta.getAttribute("content") ?? ""));
+      const wrongFile = (url: URL) => {
+        let path = url.pathname;
+        try { path = decodeURIComponent(path); } catch { /* compare as published */ }
+        const named = /\/(10\.\d{4,9}\/.+)$/.exec(path)?.[1];
+        return secondary.test(path) || (named !== undefined && otherDOI(named) && !named.toLowerCase().startsWith(`${doi}/`)) ||
+          url.searchParams.getAll("doi").some(otherDOI) || /^(?:supplement\w*|supporting|appendix)$/i.test(url.searchParams.get("type") ?? "");
+      };
+      const media = new Map<Element, { url: URL; file: boolean }>();
       const rawLines: { text: string; tier: number; index: number }[] = [];
       let buffer = "";
       let bufferHeading = false;
@@ -496,7 +537,8 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       const intersects = (a: Box, b: Box) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
       const walk = (element: Element, parent: Context) => {
         const tag = element.localName;
-        if (skipTags.has(tag) && !challengeElement(element)) return;
+        const embedded = tag === "iframe" || tag === "object" || tag === "embed";
+        if (skipTags.has(tag) && !embedded && !challengeElement(element)) return;
         if (element.hasAttribute("hidden") || (tag === "dialog" && !element.hasAttribute("open")) ||
           (tag === "input" && (element as HTMLInputElement).type === "hidden")) return;
         const style = view.getComputedStyle(element);
@@ -529,9 +571,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           ((tag === "header" || tag === "footer") && element.parentElement?.closest('article,aside,main,nav,section,[role="main"],[role="article"]') == null);
         const wrapper = tag === "html" || tag === "body" || tag === "main" || tag === "article" || aria === "main";
         const ref = parent.ref || refMarked.has(element) || /^doc-(?:bibliography|endnotes|biblioentry|biblioref|footnotes?)$/.test(aria) ||
-          (!wrapper && (refAttr.test(`${element.getAttribute("id") ?? ""} ${element.getAttribute("class") ?? ""} ${element.getAttribute("aria-label") ?? ""}`) ||
-            Array.from(element.children).slice(0, 3).some(child => (/^h[1-6]$/.test(child.localName) || ariaRole(child) === "heading") &&
-              refHeading.test((child.textContent ?? "").replace(/\s+/g, " ").trim()))));
+          (!wrapper && secondaryRegion(element));
         const dialog = tag === "dialog" || aria === "dialog" || aria === "alertdialog" || element.getAttribute("aria-modal") === "true";
         let way = parent.way;
         let overlay = parent.overlay;
@@ -565,6 +605,28 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           if (shown && !muted && !invisible && (way || (!chrome && !guardsForm))) challenge = true;
           return;
         }
+        if (embedded) {
+          // Read the public source attribute, never a frame's document or a
+          // viewer's private state. Opening an HTML viewer is not a download.
+          if (!shown || muted || ref || otherArticle || document.contentType === "application/pdf" ||
+            element.closest("[inert]") || element.hasAttribute("srcdoc")) return;
+          const raw = element.getAttribute(tag === "object" ? "data" : "src")?.trim();
+          if (!raw || raw.startsWith("#")) return;
+          let url: URL;
+          try { url = new URL(raw, document.baseURI); } catch { return; }
+          const name = `${element.getAttribute("title") ?? ""} ${element.getAttribute("aria-label") ?? ""}`;
+          if (url.protocol !== "https:" || url.username || url.password || wrongFile(url) || secondary.test(name)) return;
+          const file = /^application\/pdf\b/i.test(element.getAttribute("type") ?? "") || /\.pdf$/i.test(url.pathname);
+          if (!file && !/\b(?:pdf|epdf)\b/i.test(name) && !/\/(?:e?pdf|pdfviewer)(?:\/|$)/i.test(url.pathname)) return;
+          let id = current.ids.get(element);
+          if (!id) { id = `c${++current.next}`; current.ids.set(element, id); }
+          media.set(element, { url, file });
+          const control: ControlV2 = { id, role: "link", label: file ? "Download embedded PDF" : "Open PDF viewer",
+            disabled: false, href: cut(`${url.hostname}${url.pathname}`, 300), ...(file ? { pdf: true } : {}) };
+          found.push({ element, control, extra: url.href, tier: -1, index: found.length });
+          if (file) declaredPDF = true;
+          return;
+        }
         if (sensitiveField(element)) {
           // A sign-in box in the page's header, navigation, sidebar or footer
           // does not ask for credentials; one in the content or a dialog does.
@@ -589,7 +651,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
             let formDisabled: boolean;
             try { formDisabled = element.matches(":disabled"); }
             catch { formDisabled = (element as HTMLButtonElement).disabled === true; }
-            control.disabled = formDisabled || element.closest('[aria-disabled="true"]') !== null;
+            control.disabled = formDisabled || element.hasAttribute("disabled") || element.closest('[aria-disabled="true"],[inert]') !== null;
             let extra: unknown = null;
             const input = element as HTMLInputElement;
             if (tag === "input" && (input.type === "checkbox" || input.type === "radio")) control.checked = input.checked;
@@ -604,11 +666,14 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
                 : (element.textContent ?? "").trim() !== "";
             }
             let address = "";
-            const anchor = role === "link" && (tag === "a" || tag === "area") ? element as HTMLAnchorElement : undefined;
+            const link = anchorOf(element);
+            const destination = link && webURL(link);
+            const anchor = role === "link" && link === element ? link : undefined;
+            const declared = !!anchor && explicitDownload(anchor);
             if (anchor) {
-              const url = webURL(anchor);
+              const url = destination;
               if (opensNewContext(anchor)) control.new_tab = true;
-              if (url && (explicitDownload(anchor) || (anchor.getAttribute("type") ?? "").toLowerCase().includes("pdf") || /(?:\.pdf|\/pdf)$/i.test(url.pathname))) control.pdf = true;
+              if (url && (declared || (anchor.getAttribute("type") ?? "").toLowerCase().includes("pdf") || /(?:\.pdf|\/pdf)$/i.test(url.pathname))) control.pdf = true;
               else if (url && /\bpdf\b/i.test(label)) {
                 control.pdf = true;
                 labelledPDF.push(control);
@@ -617,7 +682,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
                 control.href = cut(`${url.hostname.toLowerCase()}${url.pathname}`, 300);
                 address = `${url.hostname} ${url.pathname.replace(/[/._-]+/g, " ")}`;
               }
-              extra = anchor.href;
+              extra = [anchor.href, declared];
             }
             if (tag === "select") {
               const select = element as HTMLSelectElement;
@@ -630,12 +695,17 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
               if (routeLabel.test(label)) way.route = true;
             }
             const field = role === "textbox" || role === "combobox" || role === "select" || role === "checkbox" || role === "radio";
-            // Other works' links in reference and related lists go first,
-            // even when they say PDF: they are not this article.
-            const tier = ref && !overlay ? 5 : overlay || field || control.pdf || useful.test(`${label} ${address}`) ? 0
-              : content(context) ? 1 : 2;
-            if (tier < 5 && anchor !== undefined && explicitDownload(anchor)) declaredPDF = true;
-            found.push({ element, control, extra, tier, index: found.length });
+            const acquisition = !field && (control.pdf || formatMenu.test(label) || link?.hasAttribute("download") ||
+              /(?:\.pdf|\/(?:e?pdf|pdfdirect))(?:\/|$)/i.test(destination?.pathname ?? ""));
+            const unrelated = acquisition && (ref || secondary.test(label) || secondary.test(link?.getAttribute("download") ?? "") ||
+              (destination && wrongFile(destination)) || (otherArticle && (!destination || !doi || !destination.pathname.toLowerCase().includes(doi))));
+            if (!unrelated) {
+              const tier = ref && !overlay ? 5 : acquisition ? -1 : overlay || field || useful.test(`${label} ${address}`) ? 0
+                : content(context) ? 1 : 2;
+              if (!control.disabled && declared) declaredPDF = true;
+              if (link && !anchor) extra = link.href;
+              found.push({ element, control, extra, tier, index: found.length });
+            }
           }
         }
         // Never read the content of a field or an editable region: it is a value.
@@ -665,6 +735,41 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         clip: { left: -view.scrollX, top: -view.scrollY, right: Math.max(scroller?.scrollWidth ?? 0, view.innerWidth) - view.scrollX || Infinity, bottom: Infinity },
       });
       flush();
+      // A collapsed format menu can depend on hover, which an injected
+      // click need not produce. Offer its unambiguous, same-origin declared
+      // PDF alongside the visible opener. Never scan arbitrary hidden links.
+      for (const { element, control, tier } of found) {
+        if (tier !== -1 || control.disabled || media.has(element) || !formatMenu.test(control.label) ||
+          !/^(?:button|menuitem|tab|link)$/.test(control.role) || element.closest('[aria-hidden="true"]')) continue;
+        const root = element.getRootNode() as Document | ShadowRoot;
+        const target = element.getAttribute("aria-controls") || element.getAttribute("aria-owns") ||
+          element.getAttribute("popovertarget") || (element.getAttribute("data-target") || element.getAttribute("href") || "").match(/^#(.+)$/)?.[1];
+        const next = element.nextElementSibling;
+        const menu = target ? root.getElementById(target) : element.localName === "summary" ? element.parentElement :
+          next && (next.matches('[role="menu"],[role="listbox"],ul,[popover]') || /menu|dropdown|popover|flyout/i.test(next.className) ||
+            /\bpdf\s*[/|&]\s*epub\b/i.test(control.label)) ? next : null;
+        if (!menu || otherArticle || menu.matches("main,article,body,form,dialog") ||
+          menu.querySelector("form,input,dialog,[role=dialog]") || secondaryRegion(menu)) continue;
+        let choice: HTMLAnchorElement | undefined;
+        const links = menu.matches("a[href]") ? [menu as HTMLAnchorElement] : menu.querySelectorAll<HTMLAnchorElement>("a[href]");
+        candidates: for (const anchor of links) {
+          if (!explicitDownload(anchor) || anchor.origin !== where.origin || wrongFile(new URL(anchor.href)) ||
+            anchor.closest('[inert],[aria-disabled="true"],[disabled],dialog,[role=dialog]') ||
+            secondary.test(`${anchor.getAttribute("download") ?? ""} ${anchor.getAttribute("title") ?? ""} ${anchor.textContent ?? ""}`)) continue;
+          for (let node: Element | null = anchor; node && !/^(?:main|article|body)$/.test(node.localName); node = node.parentElement) {
+            if (secondaryRegion(node)) continue candidates;
+          }
+          if (choice && anchor.href !== choice.href) { choice = undefined; break; }
+          choice = anchor;
+        }
+        if (!choice || found.some(entry => entry.element === choice)) continue;
+        let id = current.ids.get(choice);
+        if (!id) { id = `c${++current.next}`; current.ids.set(choice, id); }
+        const file: ControlV2 = { id, role: "link", label: "Download PDF", disabled: false, pdf: true,
+          href: cut(`${choice.hostname}${choice.pathname}`, 300) };
+        found.push({ element: choice, control: file, extra: [choice.href, control.id], tier: -2, index: found.length });
+        declaredPDF = true;
+      }
       if (declaredPDF) for (const control of labelledPDF) delete control.pdf;
       let dialogGate: AgentPageGate | undefined;
       for (const way of ways) {
@@ -721,7 +826,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         targets.set(entry.control.id, entry.element);
         extras.push(entry.extra);
       }
-      const source = JSON.stringify([current.document, where.href, document.baseURI, gate ?? "", password, page, text, controls, extras]);
+      const source = JSON.stringify([current.document, where.href, document.baseURI, doi, gate ?? "", password, page, text, controls, extras]);
       const forms = Array.from(document.forms);
       const usernameForms = usernames.map(field => field.closest("form")).filter(signInForm);
       const only = forms.length === 1 ? forms[0]! : undefined;
@@ -731,7 +836,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         Array.from(only.elements).some(field => (field.localName === "button" && !/^(?:button|reset)$/i.test(field.getAttribute("type") ?? "")) ||
           /^(?:submit|image)$/i.test(field.getAttribute("type") ?? ""));
       return {
-        page, text, controls, hasPassword: password, hasUsername: usernameForms.length > 0, usernameOnlyForm, source, targets,
+        page, text, controls, hasPassword: password, hasUsername: usernameForms.length > 0, usernameOnlyForm, source, targets, media,
         all: new Map(found.map(entry => [entry.element, entry.control])),
         ...(gate ? { gate } : {}),
       };
@@ -740,7 +845,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       if (typeof id !== "string" || !idShape.test(id) || typeof revision !== "string" || !revisionShape.test(revision)) return "invalid" as const;
       const observed = current.observed;
       if (!observed || observed.revision !== revision) return undefined;
-      const fresh = snapshot(observed.maxBytes);
+      const fresh = snapshot(observed.maxBytes, observed.doi);
       if (fresh.source !== observed.source) return undefined;
       const element = fresh.targets.get(id);
       const control = fresh.controls.find(entry => entry.id === id);
@@ -760,11 +865,12 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       case "observe": {
         const maxBytes = req.maxBytes === undefined ? 200000 : req.maxBytes;
         if (typeof maxBytes !== "number" || !Number.isSafeInteger(maxBytes) || maxBytes <= 0) return invalid;
-        const snap = snapshot(maxBytes);
+        const doi = typeof req.doi === "string" ? req.doi : "";
+        const snap = snapshot(maxBytes, doi);
         return (async (): Promise<AgentPageResult> => {
           const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(snap.source));
           const revision = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, "0")).join("");
-          current.observed = { revision, source: snap.source, maxBytes, targets: snap.targets };
+          current.observed = { revision, source: snap.source, maxBytes, doi, targets: snap.targets };
           return {
             ok: true, page: snap.page, text: snap.text, controls: snap.controls, revision,
             ...(snap.gate ? { gate: snap.gate } : {}), has_password: snap.hasPassword,
@@ -779,6 +885,8 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         if (hit.fresh.gate) return { ok: false, reason: "gate" };
         if (hit.control.disabled) return { ok: false, reason: "disabled" };
         const { element } = hit;
+        const media = hit.fresh.media.get(element);
+        if (media) return { ok: true, effect: media.file ? "download" : "new_tab", url: media.url.href };
         const anchor = anchorOf(element);
         // An explicit PDF download anchor is not clicked: the worker
         // downloads its live address.
@@ -916,7 +1024,10 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         const hit = resolve(req.id, req.revision);
         if (hit === "invalid") return invalid;
         if (!hit) return stale;
+        if (hit.fresh.gate) return { ok: false, reason: "gate" };
         if (hit.control.disabled) return { ok: false, reason: "disabled" };
+        const media = hit.fresh.media.get(hit.element);
+        if (media) return media.file ? { ok: true, effect: "download", url: media.url.href } : { ok: true, url: media.url.href, new_tab: false };
         const anchor = anchorOf(hit.element);
         if (!anchor || !webURL(anchor)) return { ok: false, reason: "not_link" };
         if (explicitDownload(anchor)) return { ok: true, effect: "download", url: anchor.href };
@@ -928,6 +1039,10 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           const hit = resolve(req.id, req.revision);
           if (hit === "invalid") return invalid;
           if (!hit) return stale;
+          if (hit.fresh.gate) return { ok: false, reason: "gate" };
+          if (hit.control.disabled) return { ok: false, reason: "disabled" };
+          const media = hit.fresh.media.get(hit.element);
+          if (media) return media.file ? { ok: true, effect: "download", url: media.url.href } : { ok: false, reason: "no_pdf" };
           const anchor = anchorOf(hit.element);
           if (!anchor || !webURL(anchor)) return { ok: false, reason: "not_link" };
           // The browser downloads an explicit PDF download anchor with the

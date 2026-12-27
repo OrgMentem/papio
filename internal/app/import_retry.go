@@ -46,10 +46,8 @@ func importErrorIsInterruptedApply(detail map[string]any) bool {
 	return class == zotio.ErrorClassReservationConflict || class == zotio.ErrorClassZotioApplyUnconfirmed
 }
 
-// readyImportScanLimit bounds one retry pass to the newest ready jobs, matching
-// the daemon's other newest-first scans. A failed import ages out of the window
-// only if this many newer ready jobs appear before it succeeds — far more than
-// the bounded retry window admits.
+// Bound the scan independently of the import budget. Each pass resumes after
+// the last inspected job. Opt-outs and archived jobs never occupy a slot.
 const readyImportScanLimit = 200
 
 // maxImportsPerPass bounds how many imports one maintenance pass performs.
@@ -81,7 +79,10 @@ func (e *citationStoreError) Error() string {
 func (e *citationStoreError) Unwrap() error { return e.err }
 
 func importErrorIsDeferred(detail map[string]any) bool {
-	return importErrorIsInterruptedApply(detail) || detail["error_class"] == "citation_store_unavailable"
+	// A failed mirror refresh cannot authorize a mutation. Keep its normal
+	// failure backoff, but do not strand a paper after a prolonged outage.
+	return importErrorIsInterruptedApply(detail) || detail["error_class"] == "citation_store_unavailable" ||
+		detail["error_class"] == zotio.ErrorClassMirrorSyncFailed
 }
 
 // citationRetryAt bounds repeated preparation failures with the import backoff
@@ -179,7 +180,7 @@ func (s *Service) retryPendingImports(ctx context.Context) error {
 	}
 	s.importPassMu.Lock()
 	defer s.importPassMu.Unlock()
-	rows, err := s.Jobs.List(ctx, job.StateReady, readyImportScanLimit)
+	ids, err := zotio.ReadyAutoImportIDs(ctx, s.Jobs.S, s.importScanAfter, readyImportScanLimit)
 	if err != nil {
 		return err
 	}
@@ -197,23 +198,21 @@ func (s *Service) retryPendingImports(ctx context.Context) error {
 			}
 		}
 	}
-	for _, row := range rows {
+	for _, id := range ids {
 		if ctx.Err() != nil || s.Pause.Paused(ctx) {
 			return nil
 		}
-		if !row.Policy.AutoImport {
-			continue
+		if applied >= maxImportsPerPass && s.desktop.current() != desktopClosed {
+			break
 		}
-		events, err := s.Jobs.Events(ctx, row.ID)
+		s.importScanAfter = id
+		events, err := s.Jobs.Events(ctx, id)
 		if err != nil {
 			continue // best-effort per job; the next pass retries this one
 		}
 		if applied >= maxImportsPerPass {
 			// Past the per-pass bound the scan only counts the papers that
 			// wait for a closed Zotero desktop; it changes nothing more.
-			if s.desktop.current() != desktopClosed {
-				break
-			}
 			countWaiting(events)
 			continue
 		}
@@ -227,14 +226,18 @@ func (s *Service) retryPendingImports(ctx context.Context) error {
 			// state is not cosmetic - a later browser download was refused
 			// adoption with "job is not awaiting a human handoff (state
 			// ready)", so the row also blocks work that arrives after it.
-			s.reconcileDeliveredReady(ctx, &row, events)
+			s.reconcileDeliveredReady(ctx, id, events)
 			continue
 		}
 		if !importRetryDue(events, s.Now()) {
 			countWaiting(events)
 			continue
 		}
-		switch s.autoImportReady(ctx, &row) {
+		row, err := s.Jobs.Get(ctx, id)
+		if err != nil {
+			continue
+		}
+		switch s.autoImportReady(ctx, row) {
 		case importAttempted:
 			applied++
 		case importWaiting:
@@ -243,7 +246,7 @@ func (s *Service) retryPendingImports(ctx context.Context) error {
 			}
 		}
 	}
-	s.queueWaitingImports(ctx, rows)
+	s.queueWaitingImports(ctx)
 	s.notifyImportsWaiting(ctx, waiting, waitingSince)
 	return nil
 }
@@ -301,11 +304,13 @@ func importWaitingSince(events []map[string]any) (time.Time, bool) {
 //
 // A conflict means another actor moved the row first, which is the desired end
 // state either way.
-func (s *Service) reconcileDeliveredReady(ctx context.Context, row *job.Row, events []map[string]any) {
+func (s *Service) reconcileDeliveredReady(ctx context.Context, id string, events []map[string]any) {
 	status, parentKey, attachmentKey := settledImport(events)
-	switch status {
-	case "applied", "no_op", "duplicate":
-	default:
+	if !durableDelivery(status, parentKey, attachmentKey) || !s.claimImport(id) {
+		return
+	}
+	defer s.releaseImport(id)
+	if ok, err := zotio.AutoImportEligible(ctx, s.Jobs.S, id); err != nil || !ok {
 		return
 	}
 	detail := map[string]any{
@@ -318,9 +323,9 @@ func (s *Service) reconcileDeliveredReady(ctx context.Context, row *job.Row, eve
 	if attachmentKey != "" {
 		detail["attachment_key"] = attachmentKey
 	}
-	if err := s.Jobs.Transition(ctx, row.ID, job.StateReady, job.StateImported, detail); err != nil {
+	if err := s.Jobs.Transition(ctx, id, job.StateReady, job.StateImported, detail); err != nil {
 		if !errors.Is(err, job.ErrConflict) {
-			log.Printf("papio: reconciling delivered import for job %s: %v", row.ID, err)
+			log.Printf("papio: reconciling delivered import for job %s: %v", id, err)
 		}
 	}
 }
@@ -341,6 +346,28 @@ func settledImport(events []map[string]any) (status, parentKey, attachmentKey st
 	return status, parentKey, attachmentKey
 }
 
+// A write needs both keys. For an existing PDF zotio confirms ownership
+// instead and can report just its parent. A bare status is not a receipt.
+func deliveryConfirmed(status, parentKey, attachmentKey string) bool {
+	if strings.TrimSpace(parentKey) == "" {
+		return false
+	}
+	switch status {
+	case "applied":
+		return strings.TrimSpace(attachmentKey) != "" && attachmentKey != parentKey
+	case "no_op", "duplicate":
+		return true
+	}
+	return false
+}
+
+// Earlier releases also called a zero-operation result a no-op. If the job
+// is still ready, reconcile that parent with Zotero instead of promoting the
+// job from the plan's expected parent alone.
+func durableDelivery(status, parentKey, attachmentKey string) bool {
+	return deliveryConfirmed(status, parentKey, attachmentKey) && (status != "no_op" || attachmentKey != "")
+}
+
 // importNeedsRetry reports whether a ready job's latest durable auto-import
 // outcome warrants another attempt. A successful outcome (applied, no_op, or
 // duplicate) is done. An error outcome retries until maxImportAttempts distinct
@@ -352,21 +379,18 @@ func settledImport(events []map[string]any) (status, parentKey, attachmentKey st
 // Interrupted applies and citation store failures happen outside a new import
 // attempt, so their error outcomes spend no attempt either.
 func importNeedsRetry(events []map[string]any) bool {
-	var status string
+	if durableDelivery(settledImport(events)) {
+		return false
+	}
 	errorCount := 0
 	for _, event := range events {
 		if kind, _ := event["kind"].(string); kind != "zotio.auto_import" {
 			continue
 		}
 		detail, _ := event["detail"].(map[string]any)
-		status, _ = detail["status"].(string)
-		if status == "error" && !importErrorIsDeferred(detail) {
+		if detail["status"] == "error" && !importErrorIsDeferred(detail) {
 			errorCount++
 		}
-	}
-	switch status {
-	case "applied", "no_op", "duplicate":
-		return false
 	}
 	return errorCount < maxImportAttempts
 }

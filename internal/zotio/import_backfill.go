@@ -359,14 +359,7 @@ func (s *Service) listImportBackfillCandidates(ctx context.Context, includeNotRe
 	rows, err := s.Store.DB().QueryContext(ctx, `
 		SELECT j.id, j.created_at
 		FROM jobs j
-		WHERE j.state = 'ready'
-		  AND j.acquisition_disposition = 'active'
-		  AND EXISTS (
-			SELECT 1
-			FROM job_artifacts ja
-			WHERE ja.job_id = j.id
-			  AND ja.identity_result IN ('pass', 'user_confirmed')
-		  )
+		WHERE j.state = 'ready' AND `+verifiedMain+`
 		  AND NOT EXISTS (
 			SELECT 1
 			FROM events e
@@ -423,14 +416,7 @@ func (s *Service) countImportBackfillExcluded(ctx context.Context, includeNotReq
 	err := s.Store.DB().QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM jobs j
-		WHERE j.state = 'ready'
-		  AND j.acquisition_disposition = 'active'
-		  AND EXISTS (
-			SELECT 1
-			FROM job_artifacts ja
-			WHERE ja.job_id = j.id
-			  AND ja.identity_result IN ('pass', 'user_confirmed')
-		  )
+		WHERE j.state = 'ready' AND `+verifiedMain+`
 		  AND COALESCE(json_extract(j.policy_json, '$.auto_import'), 0) != 1
 		  AND NOT EXISTS (
 			SELECT 1
@@ -510,7 +496,7 @@ func (s *Service) resolveImportBackfillOwnership(ctx context.Context, candidates
 		if len(batchWorks) == 0 {
 			return true
 		}
-		result, err := s.LookupWorks(ctx, LookupWorksRequest{Works: batchWorks})
+		result, err := s.lookupWorks(ctx, LookupWorksRequest{Works: batchWorks}, true)
 		if err != nil {
 			flushErr = err
 			return false
@@ -569,6 +555,9 @@ func (s *Service) markKeyedItemsHoldingPDF(ctx context.Context, keyedJobs, owned
 	keys := make([]string, 0, len(keyedJobs))
 	for _, key := range keyedJobs {
 		keys = append(keys, key)
+	}
+	if err := s.CLI.Sync(ctx); err != nil {
+		return fmt.Errorf("Zotio mirror sync failed: %w", err)
 	}
 	holding, known := s.itemsConfirmedHoldingPDF(ctx, keys)
 	if !known {
