@@ -160,9 +160,9 @@ const GenericPublisherFirstAdapter = "generic"
 // single sign-on setup (measured 2026-10-14 for 10.1007 and 10.1287), the
 // offer lands on the plain publisher page and falls back to the resolver
 // after one failed drive. Other jobs still use only the listed prefixes.
-func PublisherFirstAdapter(w work.Work, openAthens, delegated bool) (string, bool) {
+func PublisherFirstAdapter(w work.Work, institutionalLogin, delegated bool) (string, bool) {
 	doi := w.DOI
-	genericEligible := openAthens && delegated
+	genericEligible := institutionalLogin && delegated
 	canonical, err := work.NormalizeDOI(doi)
 	if err != nil || work.HasDotSegment(canonical) {
 		return "", false

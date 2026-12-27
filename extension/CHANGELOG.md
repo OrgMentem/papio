@@ -17,6 +17,10 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Open papers through your library’s EZproxy.** *papio* waits when the
+  proxy asks you to sign in. It tries the next route if the proxy refuses
+  the destination. On supported publisher pages, *papio* follows the PDF
+  link through the proxy.
 - **Open a book chapter from its DOI.** The browser can follow chapter links
   on SpringerLink, Cambridge Core, Taylor & Francis eBooks and Oxford Academic.
 - **Check a PDF before you accept it.** The inbox shows what you requested

@@ -3010,7 +3010,7 @@ func SelectInstitutionalHandoffDetail(ctx context.Context, cfg *config.Config, j
 	inst, _ := cfg.InstitutionFor(row.Policy.Resolver)
 	institutionalLogin := inst.HasInstitutionalLoginRoute()
 	delegated := mode == config.ModeDelegated
-	adapterID, ok := routes.PublisherFirstAdapter(row.Work, openAthens, delegated)
+	adapterID, ok := routes.PublisherFirstAdapter(row.Work, institutionalLogin, delegated)
 	if !ok {
 		return InstitutionalOpenURLHandoffDetail, nil
 	}
