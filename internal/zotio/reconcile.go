@@ -25,8 +25,8 @@ import (
 //
 // The row does not stay ambiguous forever, because a retry that only replays
 // the stale error fails the job's whole import budget without ever asking
-// Zotero. Each Apply of an ambiguous plan reconciles it first, against a
-// freshly synced mirror:
+// Zotero. For stored connector creates with receipt support, only a confirmed
+// receipt can settle the save. Other plans use a freshly synced mirror:
 //
 //   - the library holds the paper with its PDF: the apply is recorded as a
 //     duplicate and the job imports;
@@ -108,7 +108,7 @@ func (s *Service) expireStaleClaim(ctx context.Context, key string, plan *Plan) 
 		return err
 	}
 	_, err = s.Store.DB().ExecContext(ctx,
-		`UPDATE exports SET result_json = ?
+		`UPDATE exports SET result_json = json_set(?, '$.receipt_required', json_extract(result_json, '$.receipt_required'))
 		 WHERE kind = 'zotio_apply' AND idempotency_key = ?
 		   AND json_extract(result_json, '$.status') = 'in_progress'
 		   AND CAST(json_extract(result_json, '$.claimed_at') AS INTEGER) <= ?`,

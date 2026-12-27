@@ -107,14 +107,15 @@ type Plan struct {
 
 // ApplyResult is the durable outcome returned on both first apply and replay.
 type ApplyResult struct {
-	PlanID        string          `json:"plan_id"`
-	JobID         string          `json:"job_id"`
-	Status        string          `json:"status"`
-	ParentKey     string          `json:"parent_key,omitempty"`
-	AttachmentKey string          `json:"attachment_key,omitempty"`
-	AppliedAt     string          `json:"applied_at"`
-	Error         string          `json:"error,omitempty"`
-	Zotio         json.RawMessage `json:"zotio"`
+	PlanID          string          `json:"plan_id"`
+	JobID           string          `json:"job_id"`
+	Status          string          `json:"status"`
+	ParentKey       string          `json:"parent_key,omitempty"`
+	AttachmentKey   string          `json:"attachment_key,omitempty"`
+	AppliedAt       string          `json:"applied_at"`
+	Error           string          `json:"error,omitempty"`
+	Zotio           json.RawMessage `json:"zotio"`
+	receiptRequired bool
 }
 
 type mutationEnvelope struct {
@@ -145,6 +146,7 @@ type mutationEnvelope struct {
 type importManifest struct {
 	SchemaVersion int `json:"schema_version"`
 	Entries       []struct {
+		Path           string `json:"path"`
 		Classification string `json:"classification"`
 		Action         string `json:"action"`
 		MatchedKey     string `json:"matched_key"`
@@ -175,7 +177,11 @@ func (s *Service) PlanJobs(ctx context.Context, jobIDs []string) ([]*Plan, error
 			return nil, fmt.Errorf("job IDs must be nonempty and unique")
 		}
 		seen[id] = true
-		plan, err := s.planJob(ctx, id, "")
+		// A missing or changed manifest cannot retire an outstanding save.
+		plan, err := s.priorDelivery(ctx, id)
+		if err == nil && plan == nil {
+			plan, err = s.planJob(ctx, id, "")
+		}
 		if err != nil {
 			return nil, fmt.Errorf("planning job %s: %w", id, err)
 		}
@@ -335,10 +341,13 @@ func (s *Service) planJob(ctx context.Context, jobID, missingParent string) (*Pl
 	}
 
 	preview, err := s.CLI.RunJSON(ctx, plan.PreviewArgs...)
-	if err != nil {
+	if connectorCreate(plan) && storedImportReplay(preview) {
+		// The preview found a prior save or intent. This plan can only read
+		// its receipt, even if the installed zotio changes before Apply.
+		plan.ApplyArgs = receiptArgs(plan)
+	} else if err != nil {
 		return nil, fmt.Errorf("previewing Zotio mutation: %w", err)
-	}
-	if err := validatePreview(preview); err != nil {
+	} else if err := validatePreview(preview); err != nil {
 		return nil, err
 	}
 	plan.Preview = preview
@@ -364,7 +373,8 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 	if err := s.requirePlanServices(); err != nil {
 		return nil, err
 	}
-	if _, err := s.CLI.Preflight(ctx); err != nil {
+	preflight, err := s.CLI.Preflight(ctx)
+	if err != nil {
 		return nil, err
 	}
 	plan, err := s.LoadPlan(planID)
@@ -388,17 +398,6 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 		return nil, fmt.Errorf("verifying planned artifact: %w", err)
 	}
 	ledgerCtx := context.WithoutCancel(ctx)
-	if stale, err := s.planManifestUnresolved(plan); err != nil {
-		return nil, err
-	} else if stale {
-		// Same nothing-attempted reasoning as the cached-plan path in planJob:
-		// unresolved means Zotio never selected an import operation for this
-		// manifest, so invalidating cannot discard a partial Zotero write.
-		if err := s.invalidatePlan(ledgerCtx, plan); err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("cached Zotio plan %s references an unresolved manifest; replan required", plan.ID)
-	}
 	idempotencyKey := "zotio_apply:" + plan.ID + ":" + confirmation
 	if err := s.expireStaleClaim(ledgerCtx, idempotencyKey, plan); err != nil {
 		return nil, err
@@ -407,24 +406,33 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 	if err != nil {
 		return nil, err
 	}
+	receipts := connectorCreate(plan) && supportsReceipts(preflight)
+	previewRefused := plan.Route == "manifest_create" && storedImportReplay(plan.Preview)
 	if existing != nil && existing.Status == "ambiguous" {
-		// Settled to a result, or nil once the row is reopened for a fresh run.
-		if existing, err = s.settleAmbiguousApply(ctx, plan, idempotencyKey, existing); err != nil {
+		if receipts || previewRefused || existing.receiptRequired || storedImportReplay(existing.Zotio) {
+			existing, err = s.settleConnectorReceipt(ctx, plan, idempotencyKey, existing, receipts)
+		} else {
+			existing, err = s.settleAmbiguousApply(ctx, plan, idempotencyKey, existing)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
 	if existing != nil {
-		if err := s.completeFollowUps(ctx, plan, existing); err != nil {
-			log.Printf("papio: completing Zotio follow-ups of job %s: %v", plan.JobID, err)
-		}
-		if err := s.markImported(ledgerCtx, existing); err != nil {
+		return s.finishRecordedApply(ctx, plan, existing)
+	}
+	if receipts || previewRefused {
+		if err := s.verifyConnectorContent(plan); err != nil {
 			return nil, err
 		}
-		return existing, nil
-	}
-	// Only a real zotio write needs the manifest to be the one the plan was
-	// confirmed against; a replay above writes nothing.
-	if err := verifyPlanManifest(plan); err != nil {
+	} else if stale, err := s.planManifestUnresolved(plan); err != nil {
+		return nil, err
+	} else if stale {
+		if err := s.invalidatePlan(ledgerCtx, plan); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("cached Zotio plan %s references an unresolved manifest; replan required", plan.ID)
+	} else if err := verifyPlanManifest(plan); err != nil {
 		return nil, err
 	}
 	if err := s.refuseCreateAfterCommit(ledgerCtx, plan); err != nil {
@@ -437,7 +445,7 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 	if err := s.ensureFollowUpEpoch(ledgerCtx); err != nil {
 		return nil, fmt.Errorf("recording the Zotio follow-up epoch: %w", err)
 	}
-	claimed, err := s.claimApply(ledgerCtx, idempotencyKey, plan.JobID)
+	claimed, err := s.claimApply(ledgerCtx, idempotencyKey, plan.JobID, receipts || previewRefused)
 	if err != nil {
 		return nil, err
 	}
@@ -450,13 +458,7 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 			if result.Status == "ambiguous" {
 				return nil, unconfirmedApplyError(plan.ID, result, "")
 			}
-			if err := s.completeFollowUps(ctx, plan, result); err != nil {
-				log.Printf("papio: completing Zotio follow-ups of job %s: %v", plan.JobID, err)
-			}
-			if err := s.markImported(ledgerCtx, result); err != nil {
-				return nil, err
-			}
-			return result, nil
+			return s.finishRecordedApply(ctx, plan, result)
 		}
 		// Another worker holds the reservation but has not recorded a result
 		// yet: the mutation is in flight. Returning (nil,nil) would let
@@ -465,7 +467,13 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 		// or contended mutation. Surface an explicit retryable conflict.
 		return nil, WithErrorInfo(fmt.Errorf("Zotio apply reservation for plan %s is in progress: %w", plan.ID, job.ErrConflict))
 	}
+	if previewRefused {
+		return s.recoverRefusedSave(ctx, plan, idempotencyKey, plan.Preview, receipts)
+	}
 	out, commandErr := s.CLI.RunJSON(ctx, plan.ApplyArgs...)
+	if connectorCreate(plan) && storedImportReplay(out) {
+		return s.recoverRefusedSave(ctx, plan, idempotencyKey, out, receipts)
+	}
 	var envelope *mutationEnvelope
 	if commandErr != nil {
 		applyErr := fmt.Errorf("applying Zotio mutation: %w", commandErr)
@@ -553,6 +561,16 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 	// for maintenance instead of failing the apply.
 	if err := s.followUp(ctx, plan, result); err != nil {
 		log.Printf("papio: finishing Zotio follow-ups of job %s: %v", plan.JobID, err)
+	}
+	return result, nil
+}
+
+func (s *Service) finishRecordedApply(ctx context.Context, plan *Plan, result *ApplyResult) (*ApplyResult, error) {
+	if err := s.completeFollowUps(ctx, plan, result); err != nil {
+		log.Printf("papio: completing Zotio follow-ups of job %s: %v", plan.JobID, err)
+	}
+	if err := s.markImported(context.WithoutCancel(ctx), result); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
@@ -1196,13 +1214,13 @@ func (s *Service) invalidatePlan(ctx context.Context, plan *Plan) error {
 
 func (s *Service) recordedApply(ctx context.Context, key string) (*ApplyResult, error) {
 	var raw sql.NullString
-	var uncertain bool
+	var uncertain, receiptRequired bool
 	err := s.Store.DB().QueryRowContext(ctx, `
-		SELECT result_json, EXISTS (
+		SELECT result_json, COALESCE(json_extract(result_json, '$.receipt_required'), 0), EXISTS (
 			SELECT 1 FROM jobs WHERE id = exports.job_id AND state = 'ready'
 			  AND (json_extract(result_json, '$.status') = 'no_op'
 			    OR (json_extract(result_json, '$.status') = 'failed' AND json_extract(result_json, '$.zotio.result.summary.applied') > 0))
-		) FROM exports WHERE kind = 'zotio_apply' AND idempotency_key = ?`, key).Scan(&raw, &uncertain)
+		) FROM exports WHERE kind = 'zotio_apply' AND idempotency_key = ?`, key).Scan(&raw, &receiptRequired, &uncertain)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1218,6 +1236,7 @@ func (s *Service) recordedApply(ctx context.Context, key string) (*ApplyResult, 
 	if err := json.Unmarshal([]byte(raw.String), &result); err != nil {
 		return nil, fmt.Errorf("decoding recorded Zotio apply: %w", err)
 	}
+	result.receiptRequired = receiptRequired
 	// Old builds recorded no_op for zero operations on a known parent, and
 	// failed after an applied mutation that returned no attachment key. If
 	// the job never left ready, recover both through the same ownership
@@ -1254,7 +1273,7 @@ func (s *Service) recordedApply(ctx context.Context, key string) (*ApplyResult, 
 	return &result, nil
 }
 
-func (s *Service) claimApply(ctx context.Context, key, jobID string) (bool, error) {
+func (s *Service) claimApply(ctx context.Context, key, jobID string, receipts bool) (bool, error) {
 	now := s.now().UTC()
 	// Only a recorded failure or a legacy reservation without a status is
 	// reclaimable. An in-progress claim is never reclaimed, however old: its
@@ -1262,7 +1281,7 @@ func (s *Service) claimApply(ctx context.Context, key, jobID string) (bool, erro
 	// an expired one into an ambiguous apply that reconciliation settles.
 	result, err := s.Store.DB().ExecContext(ctx, `
 		INSERT INTO exports (job_id, kind, idempotency_key, result_json, created_at)
-		SELECT ?, 'zotio_apply', ?, json_object('status', 'in_progress', 'claimed_at', ?), ?
+		SELECT ?, 'zotio_apply', ?, json_object('status', 'in_progress', 'claimed_at', ?, 'receipt_required', ?), ?
 		FROM jobs WHERE id = ? AND acquisition_disposition = 'active'
 		ON CONFLICT(idempotency_key) DO UPDATE SET
 			job_id = excluded.job_id,
@@ -1274,7 +1293,7 @@ func (s *Service) claimApply(ctx context.Context, key, jobID string) (bool, erro
 			exports.result_json IS NULL
 			OR json_extract(exports.result_json, '$.status') = 'failed'
 		)`,
-		jobID, key, now.Unix(), store.Now(), jobID)
+		jobID, key, now.Unix(), receipts, store.Now(), jobID)
 	if err != nil {
 		return false, err
 	}
@@ -1293,7 +1312,8 @@ func (s *Service) recordApply(ctx context.Context, key string, result *ApplyResu
 		return err
 	}
 	updated, err := s.Store.DB().ExecContext(ctx,
-		`UPDATE exports SET result_json = ? WHERE kind = 'zotio_apply' AND idempotency_key = ?
+		`UPDATE exports SET result_json = json_set(?, '$.receipt_required', json_extract(result_json, '$.receipt_required'))
+		 WHERE kind = 'zotio_apply' AND idempotency_key = ?
 			AND json_extract(result_json, '$.status') = 'in_progress'`,
 		string(raw), key)
 	if err != nil {

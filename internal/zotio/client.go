@@ -245,7 +245,7 @@ func (c *Client) Preflight(ctx context.Context) (*PreflightResult, error) {
 	return &PreflightResult{
 		Executable:   c.Executable,
 		Version:      version,
-		Capabilities: requiredSubset(seen),
+		Capabilities: importCapabilities(seen),
 	}, nil
 }
 
@@ -618,11 +618,14 @@ func compareVersion(left, right string) int {
 	return 0
 }
 
-func requiredSubset(seen map[string]Capability) []Capability {
+func importCapabilities(seen map[string]Capability) []Capability {
 	paths := []string{"items missing-pdf", "items get", "attachments add", "items add-to-collection", "import scan", "import resolve", "import apply", "sync"}
 	out := make([]Capability, 0, len(paths))
 	for _, path := range paths {
 		out = append(out, seen[path])
+	}
+	if capability, ok := seen["import reconcile"]; ok && capability.Operation == "read" {
+		out = append(out, capability)
 	}
 	return out
 }

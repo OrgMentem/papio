@@ -60,6 +60,7 @@ func TestPreflightAcceptsEnvelopedCapabilities(t *testing.T) {
 				}
 				capabilities = append(capabilities, capability)
 			}
+			capabilities = append(capabilities, Capability{Path: "import reconcile", Operation: "read"})
 			return json.Marshal(map[string]any{
 				"meta":    map[string]string{"resource_type": "capabilities", "source": "local"},
 				"results": capabilities,
@@ -74,7 +75,7 @@ func TestPreflightAcceptsEnvelopedCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Capabilities) != len(RequiredCapabilities) {
+	if !supportsReceipts(result) {
 		t.Fatalf("enveloped preflight = %+v", result)
 	}
 }

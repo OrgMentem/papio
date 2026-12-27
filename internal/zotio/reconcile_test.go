@@ -92,7 +92,7 @@ func TestExpiredApplyClaimSettlesFromClaimTime(t *testing.T) {
 	}
 	plan := plans[0]
 	ctx := context.Background()
-	if claimed, err := service.claimApply(ctx, applyKey(plan), jobID); err != nil || !claimed {
+	if claimed, err := service.claimApply(ctx, applyKey(plan), jobID, false); err != nil || !claimed {
 		t.Fatalf("initial claim = %t, %v", claimed, err)
 	}
 	advance(service, applyClaimLease+time.Minute)
@@ -121,11 +121,11 @@ func TestExpiredApplyClaimIsReconciledNotRerun(t *testing.T) {
 	}
 	plan := plans[0]
 	ctx := context.Background()
-	if claimed, err := service.claimApply(ctx, applyKey(plan), jobID); err != nil || !claimed {
+	if claimed, err := service.claimApply(ctx, applyKey(plan), jobID, false); err != nil || !claimed {
 		t.Fatalf("initial claim = %t, %v", claimed, err)
 	}
 	advance(service, applyClaimLease+time.Minute)
-	if claimed, err := service.claimApply(ctx, applyKey(plan), jobID); err != nil || claimed {
+	if claimed, err := service.claimApply(ctx, applyKey(plan), jobID, false); err != nil || claimed {
 		t.Fatalf("claim of an expired reservation = %t, %v; want it never reclaimed", claimed, err)
 	}
 

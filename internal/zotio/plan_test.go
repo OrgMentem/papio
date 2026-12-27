@@ -292,7 +292,7 @@ func TestClaimApplyReservesInProgressStatus(t *testing.T) {
 	ctx := context.Background()
 	key := "zotio_apply:claim-exclusive"
 
-	claimed, err := service.claimApply(ctx, key, jobID)
+	claimed, err := service.claimApply(ctx, key, jobID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func TestClaimApplyReservesInProgressStatus(t *testing.T) {
 	if claim.Status != "in_progress" || claim.ClaimedAt == 0 {
 		t.Fatalf("claim result_json = %q", raw)
 	}
-	claimed, err = service.claimApply(ctx, key, jobID)
+	claimed, err = service.claimApply(ctx, key, jobID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1073,7 +1073,7 @@ func TestApplyInFlightReservationConflictIsRetryable(t *testing.T) {
 	plan := plans[0]
 	// Take the reservation without recording a result: the state another
 	// worker is in while its Zotero write is still running.
-	claimed, err := service.claimApply(context.Background(), "zotio_apply:"+plan.ID+":"+plan.ConfirmationSHA256, jobID)
+	claimed, err := service.claimApply(context.Background(), "zotio_apply:"+plan.ID+":"+plan.ConfirmationSHA256, jobID, false)
 	if err != nil || !claimed {
 		t.Fatalf("claimApply = %v, %v", claimed, err)
 	}
@@ -1166,10 +1166,10 @@ func TestDeadlineExceededApplyIsAmbiguousAndDistinctFromDefinitiveFailure(t *tes
 		t.Fatalf("ambiguous replay re-issued mutation: applyCalls=%d want 1", deadlineCLI.applyCalls)
 	}
 	// A failed apply is reclaimable by claimApply; an ambiguous one is not.
-	if claimed, _ := service.claimApply(context.Background(), "zotio_apply:"+plan.ID+":"+plan.ConfirmationSHA256, jobID); !claimed {
+	if claimed, _ := service.claimApply(context.Background(), "zotio_apply:"+plan.ID+":"+plan.ConfirmationSHA256, jobID, false); !claimed {
 		t.Fatal("failed apply should be reclaimable")
 	}
-	if claimed, _ := service2.claimApply(context.Background(), "zotio_apply:"+plan2.ID+":"+plan2.ConfirmationSHA256, jobID2); claimed {
+	if claimed, _ := service2.claimApply(context.Background(), "zotio_apply:"+plan2.ID+":"+plan2.ConfirmationSHA256, jobID2, false); claimed {
 		t.Fatal("ambiguous apply should not be reclaimable as failed")
 	}
 }
