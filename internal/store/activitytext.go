@@ -104,6 +104,12 @@ func ActivityText(kind string, detail map[string]any) string {
 		return "Acquisition resumed"
 	case "drive.sign_in_stalled":
 		return "Sign-in for this paper did not return — the paced drive moved on"
+	case "campaign.chunk_submitted":
+		chunk, _ := activityDetailInt64(detail, "chunk")
+		total, _ := activityDetailInt64(detail, "chunks")
+		return clampActivityText(fmt.Sprintf("%s: submitted chunk %d of %d", activityDetailString(detail, "campaign_id"), chunk, total))
+	case "campaign.completed":
+		return clampActivityText(fmt.Sprintf("%s: acquisition finished; check the campaign report for outcomes", activityDetailString(detail, "campaign_id")))
 	case "job.transition":
 		to := strings.ReplaceAll(activityDetailString(detail, "to"), "_", " ")
 		if to == "" {

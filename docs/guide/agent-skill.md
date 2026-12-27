@@ -180,11 +180,15 @@ The server uses a command facade derived from the CLI: `papio_command_search`
 discovers runnable commands and `papio_command_run` runs one, so there is no
 parallel tool layer that can drift. The composite tools `papio_acquire_batch`
 and `papio_batch_wait` have no single-command equivalent and remain first-class.
-Read resources are `papio://jobs`, `papio://artifacts`, `papio://bundles`,
+The list resources are `papio://jobs`, `papio://artifacts`, `papio://bundles`,
 `papio://zotio/plans`, and `papio://exports`; they return the same
 `{"<name>": [...], "truncated": bool}` envelope, capped at 100 rows — when
 `truncated` is true, use the facade (`jobs list` with `--state`/`--limit`) for
 filtered access.
+
+To read a validated paper, open `papio://artifacts/{sha256}/text` with its
+artifact hash. This returns the same JSON record as `artifacts text --json`.
+If `truncated` is true, use `artifacts text` with `--pages` from `last_page`.
 
 Every safety boundary above holds identically over MCP: `papio_command_run` with
 `name="actions resolve"` is the same assertion, and with `name="zotio apply"` it

@@ -181,12 +181,13 @@ func newCampaignCommand(opt *options) *cobra.Command {
 	for _, verb := range []string{"preview", "run", "pause", "resume", "report"} {
 		verb := verb
 		var format string
+		var markdown bool
 		annotations := map[string]string{}
 		if verb == "preview" || verb == "report" {
 			annotations["mcp:read-only"] = "true"
 		}
 		sub := &cobra.Command{Use: verb + " <id>", Short: map[string]string{"preview": "Classify all campaign works without submitting", "run": "Submit at most one chunk within the 50-active-work window", "pause": "Prevent further staged submission", "resume": "Allow staged submission; only a started campaign then continues without another run", "report": "Return one outcome for every original source record"}[verb], Args: cobra.ExactArgs(1), Annotations: annotations, RunE: func(cmd *cobra.Command, args []string) error {
-			asCSV, err := wantsCSVReport(opt, format)
+			asCSV, err := wantsCSVReport(opt, format, markdown)
 			if err != nil {
 				return err
 			}
@@ -240,6 +241,10 @@ func newCampaignCommand(opt *options) *cobra.Command {
 					}
 					return writeReportCSV(opt.out, campaignCSVRows(report.Records))
 				}
+				if markdown {
+					_, err := fmt.Fprintf(opt.out, "# papio campaign `%s`\n%s", manifest.ID, report.retrievalMarkdown())
+					return err
+				}
 				prose := fmt.Sprintf("Campaign %s report covers %d source record(s). Use --json for per-record outcomes.", manifest.ID, len(manifest.Records))
 				return opt.printResult(report, "%s", strings.Join(append([]string{prose}, report.Lines()...), "\n"))
 			case "run":
@@ -271,6 +276,7 @@ func newCampaignCommand(opt *options) *cobra.Command {
 		}}
 		if verb == "report" {
 			sub.Flags().StringVar(&format, "format", "", "report format: text (default) or csv, one row per original record")
+			sub.Flags().BoolVar(&markdown, "markdown", false, "show the PRISMA retrieval flow for distinct campaign works")
 		}
 		command.AddCommand(sub)
 	}
@@ -366,6 +372,7 @@ type campaignOutcome struct {
 	ArtifactSHA256 string          `json:"artifact_sha256,omitempty"`
 	Reason         string          `json:"reason,omitempty"`
 	batch.Provenance
+	archivedState string
 }
 
 // reasonToken splits Reason into the token the summary counts and free text.
@@ -391,6 +398,28 @@ type campaignReportResult struct {
 	// provenance is false when an older daemon could not say where a PDF
 	// came from; the source and access breakdowns are then left out.
 	provenance bool
+}
+
+func (r *campaignReportResult) retrievalMarkdown() string {
+	var flow batch.RetrievalFlow
+	duplicates := 0
+	seen := make(map[int]bool)
+	for _, record := range r.Records {
+		// Invalid source rows all have index -1, but are not duplicates.
+		if record.WorkIndex >= 0 {
+			if seen[record.WorkIndex] {
+				duplicates++
+				continue
+			}
+			seen[record.WorkIndex] = true
+		}
+		outcome := record.Outcome
+		if record.archivedState != "" {
+			outcome = record.archivedState
+		}
+		flow.Add(outcome, record.Reason, record.AccessBasis)
+	}
+	return flow.Markdown(duplicates)
 }
 
 func campaignReport(ctx context.Context, opt *options, cfg config.Config, manifest *campaignManifest) (*campaignReportResult, error) {
@@ -435,6 +464,7 @@ func campaignReport(ctx context.Context, opt *options, cfg config.Config, manife
 					return nil, err
 				}
 				if disposition.Disposition == job.DispositionArchived {
+					outcome.archivedState = outcome.Outcome
 					outcome.Outcome = "archived"
 				}
 				if report.provenance && (detail.Job.State == job.StateReady || detail.Job.State == job.StateImported) {

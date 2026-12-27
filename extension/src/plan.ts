@@ -7,6 +7,7 @@
 
 import type {
   AdapterSpec,
+  ChapterRoute,
   DownloadRule,
   PageKind,
   PageVerdict,
@@ -457,9 +458,26 @@ export function planExecution(
     }
   };
 
-  const classify = (
-    allowDeferred: boolean,
-  ): { verdict: PageVerdict; decisiveRule: string | null } => {
+  // A chapter shares the article effect and settle budget. Keep the matched
+  // route for the final comparison with the actual anchor, not PDF metadata.
+  type Classification = { verdict: PageVerdict; decisiveRule: string | null; chapter?: ChapterRoute };
+  const chapterKey = (pattern: string, path: string): string | undefined => {
+    try {
+      return new RegExp(pattern, "i").exec(decodeURIComponent(path))?.[1]?.toLowerCase();
+    } catch {
+      return undefined;
+    }
+  };
+  const pagePath = root.location?.pathname ?? "";
+  // Determine the route once, not on every mutation in the settle window.
+  const chapterRule = spec.classify.find(rule => rule.kind === "chapter" &&
+    rule.route.bookPaths.some(prefix => pagePath.startsWith(prefix)));
+  const chapterID = chapterRule?.kind === "chapter" ? chapterKey(chapterRule.route.pagePattern, pagePath) : undefined;
+  const matchesPage = (rule: AdapterSpec["classify"][number]): boolean => {
+    if (rule.kind === "chapter") return rule === chapterRule && !!chapterID;
+    return rule.kind !== "article" || !chapterRule;
+  };
+  const classify = (allowDeferred: boolean): Classification => {
     const evidence: string[] = [];
     const adapter_id = spec.id;
     const adapter_version = spec.version;
@@ -470,6 +488,7 @@ export function planExecution(
       const hasText = Array.isArray(rule.textAny) && rule.textAny.length > 0;
       if (!hasAll && !hasAny && !hasText) continue;
       if (rule.deferUntilDeadline === true && !allowDeferred) continue;
+      if (!matchesPage(rule)) continue;
 
       if (hasAll) {
         let ok = true;
@@ -507,7 +526,8 @@ export function planExecution(
 
       const decisiveRule = "rule:" + rule.kind + " matched";
       evidence.push(decisiveRule);
-      if (rule.kind === "article") {
+      const kind = rule.kind === "chapter" ? "article" : rule.kind;
+      if (kind === "article") {
         const expectedTitle = expected.title;
         if (expectedTitle !== undefined && expectedTitle.length > 0) {
           const parts: string[] = [];
@@ -535,8 +555,9 @@ export function planExecution(
         }
       }
       return {
-        verdict: { kind: rule.kind, adapter_id, adapter_version, evidence },
+        verdict: { kind, adapter_id, adapter_version, evidence },
         decisiveRule,
+        ...(rule.kind === "chapter" ? { chapter: rule.route } : {}),
       };
     }
 
@@ -775,8 +796,13 @@ export function planExecution(
   // Every assisted return below is a bare reason. buildPlan attaches the
   // verdict once, at the single boundary where a result leaves this planner.
   const composePlan = (
-    classified: { verdict: PageVerdict; decisiveRule: string | null },
+    classified: Classification,
   ): Plan | AssistedReason => {
+    // A passive unknown would run generic PDF extraction next. Book pages
+    // publish previews and full volumes in those same metadata fields.
+    if (chapterRule && classified.verdict.kind === "unknown") {
+      return { assisted: "no chapter PDF control on this book route" };
+    }
     const page = (() => {
       try {
         return new URL(pageHref);
@@ -791,6 +817,9 @@ export function planExecution(
       return { assisted: "requested work title is empty after normalization" };
     }
     const requestedTitle = normalizedTitle;
+    if (classified.chapter && requestedDOI === null && requestedTitle === null) {
+      return { assisted: "a chapter requires a requested identity" };
+    }
     const expectedWork: ExpectedWorkEvidence = {
       requested_doi: requestedDOI,
       requested_title: requestedTitle,
@@ -836,7 +865,12 @@ export function planExecution(
               requestedTitle !== null)))) &&
       (requestedDOI !== null || requestedTitle !== null)
     ) {
-      const evidence = workEvidenceFor(spec.workEvidence, requestedDOI, requestedTitle);
+      // Oxford also has title-only captures. When the page names a DOI,
+      // a shared title must never override a different chapter identifier.
+      const contract = classified.chapter && requestedDOI && selectorPresent("meta[name='citation_doi']")
+        ? { kind: "doi" as const, selector: "meta[name='citation_doi']", attribute: "content" }
+        : spec.workEvidence;
+      const evidence = workEvidenceFor(contract, requestedDOI, requestedTitle);
       if ("assisted" in evidence) return evidence;
       if ("wrong_work" in evidence) {
         // A different page identity is a passive terminal observation, not
@@ -1147,6 +1181,21 @@ export function planExecution(
     if (download.method !== "click" && url === null) {
       return { assisted: "declared action URL is not a distinct HTTPS URL" };
     }
+    if (classified.chapter) {
+      const route = classified.chapter;
+      const file = url === null ? null : new URL(url);
+      if (!chapterID || !file || file.origin !== page?.origin || download.method !== "href" ||
+          chapterKey(route.pdfPattern, file.pathname) !== chapterID ||
+          (route.key === "doi" && chapterID !== requestedDOI)) {
+        return { assisted: "the PDF route does not name the requested chapter" };
+      }
+      const label = [element.textContent, element.getAttribute("aria-label"), element.getAttribute("title")].join(" ");
+      if (element.closest("[disabled], [aria-disabled='true'], [hidden], [inert]") ||
+          /\b(?:preview|sample|abstract|loan|rent|borrow|purchase|buy|supplement(?:al|ary)?|(?:full|whole|entire|download)\s+book)\b/i.test(label) ||
+          /(?:^|[?&=])(?:preview|sample|abstract|loan|rent|borrow|fullbook)(?:=|&|$)/i.test(file.search)) {
+        return { assisted: "the control does not offer a complete chapter" };
+      }
+    }
     const followupMatches =
       download.followupSelector === undefined
         ? []
@@ -1221,6 +1270,7 @@ export function planExecution(
       const hasText = Array.isArray(rule.textAny) && rule.textAny.length > 0;
       if (!hasAll && !hasAny && !hasText) continue;
       if (rule.deferUntilDeadline === true) continue;
+      if (!matchesPage(rule)) continue;
       let allReady = true;
       if (hasAll) {
         for (const selector of rule.all as string[]) {
@@ -1261,7 +1311,8 @@ export function planExecution(
         }
       }
       if (!allReady || !anyReady || !textReady) continue;
-      if (rule.kind === "article" && spec.download !== undefined && spec.download.requireKind === "article") {
+      const kind = rule.kind === "chapter" ? "article" : rule.kind;
+      if (kind === "article" && spec.download !== undefined && spec.download.requireKind === "article") {
         const action = targetFor(spec.download);
         if ("assisted" in action) continue;
         if (spec.download.followupSelector !== undefined) {
@@ -1274,7 +1325,7 @@ export function planExecution(
           if (existing.length !== 0) continue;
         }
       }
-      return rule.kind;
+      return kind;
     }
     return null;
   };

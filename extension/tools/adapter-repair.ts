@@ -304,15 +304,10 @@ export function candidateSpec(spec: AdapterSpec, ruleIndex: number, replaceSelec
   if (replaceSelector === null) return structuredClone(spec);
   const replace = (values: string[]): string[] =>
     values.map((value) => (value === replaceSelector ? candidate : value));
-  const rule: ClassifyRule = { kind: sourceRule.kind };
+  const trial = structuredClone(spec);
+  const rule = trial.classify[ruleIndex]!;
   if (sourceRule.all !== undefined) rule.all = replace(sourceRule.all);
   if (sourceRule.any !== undefined) rule.any = replace(sourceRule.any);
-  if (sourceRule.textAny !== undefined) rule.textAny = [...sourceRule.textAny];
-  if (sourceRule.textSelector !== undefined) rule.textSelector = sourceRule.textSelector;
-  if (sourceRule.deferUntilDeadline !== undefined) rule.deferUntilDeadline = sourceRule.deferUntilDeadline;
-
-  const trial = structuredClone(spec);
-  trial.classify[ruleIndex] = rule;
   if (trial.download?.selector === replaceSelector) trial.download.selector = candidate;
   if (trial.download?.shadowSelector === replaceSelector) trial.download.shadowSelector = candidate;
   if (trial.download?.postClickWaitFor === replaceSelector) trial.download.postClickWaitFor = candidate;
@@ -383,7 +378,12 @@ export function synthesizeAdapterRepair(
     }
   }
   const doc = parseOfflineCapture(html, base, onFetchAttempt);
-  const ruleIndexes = spec.classify.flatMap((rule, index) => rule.kind === ruleKind ? [index] : []);
+  // Chapter controls share the article download effect, not its journal
+  // selectors. Never propose a repair for a sibling rule on the wrong route.
+  const chapter = ruleKind === "article" && spec.classify.find(rule => rule.kind === "chapter" &&
+    rule.route.bookPaths.some(prefix => doc.location.pathname.startsWith(prefix)));
+  const ruleIndexes = spec.classify.flatMap((rule, index) =>
+    (chapter ? rule === chapter : rule.kind === ruleKind) ? [index] : []);
   if (ruleIndexes.length === 0) throw new Error(`adapter ${spec.id} has no ${ruleKind} rule`);
   const ranked = semanticNodes(doc, ruleKind).flatMap(selectorsFor);
   const bySelector = new Map<string, RankedSelector>();

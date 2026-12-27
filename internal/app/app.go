@@ -1322,7 +1322,7 @@ type SiblingResolver interface {
 // version hop: Crossref's registrant-asserted preprint/version edges name
 // sibling DOIs of the same work, depth one, before any fuzzy search runs.
 type VersionRelations interface {
-	VersionSiblings(ctx context.Context, doi string) ([]string, error)
+	VersionSiblings(ctx context.Context, doi string) ([]string, work.Work, error)
 }
 
 // resolveSiblings runs the one-shot version hop, typed edges first: a
@@ -1598,7 +1598,7 @@ func (s *Service) typedSiblings(ctx context.Context, row *job.Row) ([]resolver.C
 		}
 	}
 	plan.observeSourceCalled()
-	sibs, err := relations.VersionSiblings(ctx, row.Work.DOI)
+	sibs, metadata, err := relations.VersionSiblings(ctx, row.Work.DOI)
 	if err != nil {
 		// A dead context refuses FinishAttempt, so settle on a live context.
 		if ctx.Err() != nil {
@@ -1630,6 +1630,13 @@ func (s *Service) typedSiblings(ctx context.Context, row *job.Row) ([]resolver.C
 	}
 	if err := s.Jobs.FinishAttempt(ctx, attempt, "success", 0, fmt.Sprintf("version_siblings=%d", len(sibs))); err != nil {
 		return nil, plan, err
+	}
+	// Licensed works often reach this lookup before the handoff. Reuse
+	// the exact record even when its DOI has no recognizable book pattern.
+	if metadata.Book.IsChapter() || metadata.Book.IsBook() || row.Work.MayNameBook() {
+		if err := s.recordWorkType(ctx, row, metadata); err != nil {
+			return nil, plan, err
+		}
 	}
 	if len(sibs) == 0 {
 		return nil, plan, nil
@@ -3003,7 +3010,7 @@ func SelectInstitutionalHandoffDetail(ctx context.Context, cfg *config.Config, j
 	inst, _ := cfg.InstitutionFor(row.Policy.Resolver)
 	institutionalLogin := inst.HasInstitutionalLoginRoute()
 	delegated := mode == config.ModeDelegated
-	adapterID, ok := routes.PublisherFirstAdapter(row.Work.DOI, institutionalLogin, delegated)
+	adapterID, ok := routes.PublisherFirstAdapter(row.Work, openAthens, delegated)
 	if !ok {
 		return InstitutionalOpenURLHandoffDetail, nil
 	}
@@ -5060,6 +5067,7 @@ func (s *Service) validateCandidateWithConclusiveReview(
 				uncoveredDetail, identityDetail, result.TempPath, strings.Join(conclusiveVeto.Evidence, "; ")),
 			binding: job.HumanActionBinding{
 				CandidateID: stored.ID, QuarantinePath: result.TempPath, QuarantineSHA256: result.SHA256,
+				ReviewEvidence: pdf.ReviewEvidence(validationTarget(anchor, row), report, conclusiveVeto),
 			},
 		}
 		parked, reviewErr := onConclusiveReview(ctx, row, review)
@@ -5073,6 +5081,7 @@ func (s *Service) validateCandidateWithConclusiveReview(
 			withSuppressionDetail(ctx, map[string]any{"reason": reviewReason}), job.Access(false, ""),
 			job.WithHumanActionBinding(job.HumanActionBinding{
 				CandidateID: stored.ID, QuarantinePath: result.TempPath, QuarantineSHA256: result.SHA256,
+				ReviewEvidence: pdf.ReviewEvidence(validationTarget(anchor, row), report, conclusiveVeto),
 			}),
 		); err != nil {
 			return false, false, err

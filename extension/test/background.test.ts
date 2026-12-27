@@ -16315,6 +16315,39 @@ test("an inbox retry must carry a revision and nothing else", async () => {
   expect(forwarded).toEqual([valid]);
 });
 
+test("review evidence and batch retry negotiate separately from older snapshot and batch support", async () => {
+  for (const current of [false, true]) {
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ features: [
+      "triage_snapshot_v1", "triage_snapshot_schema_v5", "triage_retry_v1", "triage_decide_batch_v1",
+      ...(current ? ["triage_snapshot_schema_v6", "triage_batch_retry_v1"] : []),
+    ] }));
+    const pending = h.bridge.requestTriageSnapshot({ schema_versions: [1] });
+    const request = await h.port.waitForFrame("triage_snapshot_request");
+    expect(request.payload["schema_versions"]).toEqual(current ? [6] : [5, 4]);
+    await h.port.inbound(nativeResult("triage_snapshot_response", {
+      request_id: request.payload["request_id"], schema: current ? 6 : 5,
+      generated_at: "2026-01-01T00:00:00Z", counts: triageCounts(0),
+      items: [], has_more: false, unsupported_items_count: 0,
+    }));
+    await expect(pending).resolves.toMatchObject({ ok: true });
+    const entries = [{ item_id: "action:1", op: "retry" as const, expected_revision: 8 }];
+    const decision = h.bridge.requestTriageDecisionBatch(entries);
+    if (current) {
+      const frame = await h.port.waitForFrame("triage_decide_batch");
+      expect(frame.payload["entries"]).toEqual(entries);
+      await h.port.inbound(nativeResult("triage_decide_batch_result", {
+        request_id: frame.payload["request_id"], results: [{ item_id: "action:1", outcome: "conflict" }],
+      }));
+      await expect(decision).resolves.toMatchObject({ ok: true, results: [{ outcome: "conflict" }] });
+    } else {
+      await expect(decision).resolves.toMatchObject({ ok: false, error: { code: "feature_unavailable" } });
+      expect(h.frames().some((frame) => frame.type === "triage_decide_batch")).toBe(false);
+    }
+  }
+});
+
 test("a connection that cannot carry retry offers none and sends none", async () => {
   const h = makeHarness();
   await h.bridge.start();

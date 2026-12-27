@@ -5,7 +5,7 @@ import { derivePulseDisplay, pulseIsUnmeasured, requestWorkPulse, type PopupPuls
 import { chromeBackend, getSuccessAckMode, type SuccessAckMode } from "./state";
 import { PDF_GRAB_SUGGEST_FEATURE } from "./deliver";
 import { bulkEntry, bulkOps, decideInBatches, type BulkOp, type BulkOutcome } from "./inbox-bulk";
-import { TRIAGE_DECIDE_BATCH_FEATURE, WATCH_MANAGE_FEATURE } from "./protocol";
+import { TRIAGE_BATCH_RETRY_FEATURE, TRIAGE_DECIDE_BATCH_FEATURE, WATCH_MANAGE_FEATURE } from "./protocol";
 import { watchCitationFollow } from "./citation-follow";
 import { createWatchManager, type WatchManager } from "./watch-manage";
 import { REVIEW_FORGET_FEATURE } from "./protocol";
@@ -75,6 +75,7 @@ interface PageElements {
   bulkAcquire: HTMLButtonElement;
   bulkDismiss: HTMLButtonElement;
   bulkReject: HTMLButtonElement;
+  bulkRetry: HTMLButtonElement;
   bulkClear: HTMLButtonElement;
 }
 /** The Manage watches view. It owns its DOM, because render() runs on every
@@ -1947,6 +1948,33 @@ function renderGrabPicker(item: TriageSnapshotItem): HTMLElement | null {
   return container;
 }
 
+type ReviewEvidence = NonNullable<TriageSnapshotItem["review_evidence"]>;
+
+const evidenceLabels: Record<ReviewEvidence["reason"], string> = {
+  foreign_doi: "The PDF shows a different DOI",
+  ambiguous_doi: "The DOI evidence is ambiguous",
+  title_mismatch: "The title does not match the front matter",
+  no_text: "No readable text",
+  low_text: "Too little reliable text",
+  identity_uncertain: "The PDF identity is uncertain",
+};
+
+function appendReviewEvidence(list: HTMLDListElement, e: ReviewEvidence): void {
+  const requested = [e.requested_title, e.requested_year, e.requested_doi].filter(Boolean);
+  const found = [e.title_match, e.found_years, e.found_doi, e.text].filter(Boolean);
+  for (const [label, value] of [
+    ["Requested", requested.join(" · ") || "No title, year or DOI supplied"],
+    ["Found", found.join(" · ")],
+    ["Evidence", e.detail],
+  ] as const) {
+    if (!value) continue;
+    const field = element("div");
+    field.className = "item-debug-field item-mechanism review-comparison";
+    field.append(element("dt", label), element("dd", value));
+    list.append(field);
+  }
+}
+
 // Supporting explanation and backend identifiers share one compact disclosure,
 // preserving native button keyboard semantics and state.
 function renderDebug(
@@ -1958,6 +1986,7 @@ function renderDebug(
   const expanded = state.expandedItemIDs.has(item.id);
   list.hidden = !expanded;
   list.id = `backend-details-${item.id}`;
+  if (item.review_evidence !== undefined) appendReviewEvidence(list, item.review_evidence);
 
   const details = [factText(item, "Detail"), mechanismText(item, blockedByChallenge)]
     .filter((value): value is string => value !== null && value.trim() !== "");
@@ -2063,9 +2092,11 @@ function renderItem(item: TriageSnapshotItem, family: FamilyRender | null = null
   // The hoisted instruction says what to do for the whole block; a row prints
   // its own reason only where that reason differs from its siblings', so the
   // block never degenerates back into one repeated sentence per row.
-  const reasonText = family !== null && family.rowReasons && !working && !blockedByChallenge
-    ? reasonSummary(item, family.instruction)
-    : null;
+  const reasonText = item.review_evidence !== undefined
+    ? evidenceLabels[item.review_evidence.reason]
+    : family !== null && family.rowReasons && !working && !blockedByChallenge
+      ? reasonSummary(item, family.instruction)
+      : null;
   const reason = reasonText === null ? null : element("p", reasonText);
   if (reason !== null) {
     reason.className = "item-instruction item-reason";
@@ -2097,7 +2128,10 @@ function renderItem(item: TriageSnapshotItem, family: FamilyRender | null = null
     body.append(facts);
   }
 
-  if (instruction !== null) {
+  if (reason !== null && item.review_evidence !== undefined) {
+    reason.dataset.reason = item.review_evidence.reason;
+    reason.append(debug.toggle);
+  } else if (instruction !== null) {
     instruction.append(debug.toggle);
   } else if (reason !== null) {
     reason.append(debug.toggle);
@@ -2553,6 +2587,7 @@ function renderBulkBar(): void {
     [elements.bulkAcquire, "acquire", "Acquire"],
     [elements.bulkDismiss, "dismiss", "Dismiss"],
     [elements.bulkReject, "reject", "Reject"],
+    [elements.bulkRetry, "retry", "Retry"],
   ];
   for (const [button, op, label] of buttons) {
     const count = items.filter((item) => bulkEntry(item, op) !== null).length;
@@ -3330,18 +3365,20 @@ function reportBulkFailures(outcomes: BulkOutcome[], verb: string): boolean {
   return failures.some((outcome) => outcome.status === "conflict" || outcome.unknown === true);
 }
 
-/** Give each ownership lookup its own timeout. Older daemons also need single rejects. */
-async function decideOne(item: TriageSnapshotItem, op: "acquire" | "reject"): Promise<BulkOutcome> {
+/** Give each ownership lookup its own timeout. Older hosts need single rejects and retries. */
+async function decideOne(item: TriageSnapshotItem, op: "acquire" | "reject" | "retry"): Promise<BulkOutcome> {
   try {
-    const result = resultForMutation(op === "acquire"
-      ? await runtimeMessage("papio.triage.decide", { item_id: item.id, op })
-      : await runtimeMessage("papio.action.resolve", {
+    const result = resultForMutation(op === "reject"
+      ? await runtimeMessage("papio.action.resolve", {
         action_id: item.action_id,
         verdict: op,
         expected_revision: item.revision,
+      })
+      : await runtimeMessage("papio.triage.decide", {
+        item_id: item.id, op, ...(op === "retry" ? { expected_revision: item.revision } : {}),
       }));
     if (!result.ok) return { item, status: "failed", message: result.message };
-    if (result.outcome === "conflict") return { item, status: "conflict", message: "changed elsewhere — refreshed" };
+    if (result.outcome === "conflict") return { item, status: "conflict", message: result.detail || "changed elsewhere — refreshed" };
     if (result.outcome === "error") {
       return { item, status: "failed", message: result.detail ?? "The daemon could not apply this change." };
     }
@@ -3363,9 +3400,8 @@ function dismissChecked(): void {
   openUndoWindow();
 }
 
-/** Acquire and reject go out at once, like their single-row buttons: only a
- * dismissal has an undo window. */
-async function decideChecked(op: "acquire" | "reject", chosen = checkedItems()): Promise<void> {
+/** Only a dismissal has an undo window. */
+async function decideChecked(op: "acquire" | "reject" | "retry", chosen = checkedItems()): Promise<void> {
   const items = chosen.filter((item) => bulkEntry(item, op) !== null && !state.pending.has(item.id));
   if (items.length === 0 || !state.connected) return;
   for (const item of items) {
@@ -3376,7 +3412,7 @@ async function decideChecked(op: "acquire" | "reject", chosen = checkedItems()):
   state.focusSelectionAfterRender = true;
   render();
   let outcomes: BulkOutcome[] = [];
-  if (op === "reject" && batchDecisionsAvailable()) {
+  if (batchDecisionsAvailable() && (op === "reject" || (op === "retry" && state.daemonFeatures.includes(TRIAGE_BATCH_RETRY_FEATURE)))) {
     outcomes = await decideInBatches(items, op, sendBatch);
   } else {
     for (const item of items) {
@@ -3392,10 +3428,10 @@ async function decideChecked(op: "acquire" | "reject", chosen = checkedItems()):
   for (const item of items) state.pending.delete(item.id);
   const applied = outcomes.filter((outcome) => outcome.status === "applied");
   for (const outcome of applied) removeItem(outcome.item.id);
-  const verb = op === "acquire" ? "queued" : "rejected";
+  const verb = op === "acquire" ? "queued" : op === "retry" ? "retried" : "rejected";
   const refresh = reportBulkFailures(outcomes, verb);
   if (applied.length > 0) {
-    const message = `${applied.length} ${op === "acquire" ? "paper" : "review"}${applied.length === 1 ? "" : "s"} ${verb}.`;
+    const message = `${applied.length} ${op === "reject" ? "review" : "paper"}${applied.length === 1 ? "" : "s"} ${verb}.`;
     if (applied.length === outcomes.length) announce(message);
     showFeedback(message, applied.length);
   }
@@ -4033,6 +4069,7 @@ function bootstrap(): void {
   const bulkAcquire = document.getElementById("bulk-acquire");
   const bulkDismiss = document.getElementById("bulk-dismiss");
   const bulkReject = document.getElementById("bulk-reject");
+  const bulkRetry = document.getElementById("bulk-retry");
   const bulkClear = document.getElementById("bulk-clear");
   if (
     !(connection instanceof HTMLElement) ||
@@ -4069,6 +4106,7 @@ function bootstrap(): void {
     !(bulkAcquire instanceof HTMLButtonElement) ||
     !(bulkDismiss instanceof HTMLButtonElement) ||
     !(bulkReject instanceof HTMLButtonElement) ||
+    !(bulkRetry instanceof HTMLButtonElement) ||
     !(bulkClear instanceof HTMLButtonElement)
   ) {
     return;
@@ -4108,6 +4146,7 @@ function bootstrap(): void {
     bulkAcquire,
     bulkDismiss,
     bulkReject,
+    bulkRetry,
     bulkClear,
   };
   refresh.addEventListener("click", requestRefresh);
@@ -4149,6 +4188,7 @@ function bootstrap(): void {
   bulkAcquire.addEventListener("click", () => void decideChecked("acquire"));
   bulkDismiss.addEventListener("click", dismissChecked);
   bulkReject.addEventListener("click", confirmBulkReject);
+  bulkRetry.addEventListener("click", () => void decideChecked("retry"));
   bulkClear.addEventListener("click", () => {
     state.checked.clear();
     syncChecks();

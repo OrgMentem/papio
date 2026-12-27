@@ -72,8 +72,8 @@ func CheckConclusiveIdentity(excerpt string, bound []string) ConclusiveIdentity 
 // of the book it sits in, which read as two competing works and parked every
 // such file. When the work is an attested chapter, the document prints that
 // chapter's own bound DOI and the document names itself the chapter
-// (identifiesAsChapter), the book's DOI (work.IsContainerDOI) is expected and
-// leaves the comparison.
+// (identifiesAsChapter), its registered parent DOI leaves the comparison.
+// Only in the absence of a registered parent may the ISBN pattern identify it.
 //
 // Neither DOI proves which of the two the file is: the whole book prints its
 // own DOI and may list the chapter's in its contents, so without the chapter's
@@ -92,7 +92,7 @@ func CheckConclusiveIdentityOf(excerpt string, w work.Work, bound []string) Conc
 	}
 	var kept, containers []string
 	for _, doi := range printed {
-		if work.IsContainerDOI(doi, chapter) {
+		if doi != chapter && (doi == w.Book.DOI || (w.Book.DOI == "" && work.IsContainerDOI(doi, chapter))) {
 			containers = append(containers, doi)
 			continue
 		}

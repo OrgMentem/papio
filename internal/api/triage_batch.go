@@ -60,9 +60,9 @@ func triageDecideBatch(ctx context.Context, raw json.RawMessage, system *bootstr
 		}
 		seen[entry.ItemID] = true
 		switch triage.DecisionOperation(entry.Op) {
-		case triage.DecisionAcquire, triage.DecisionDismiss, triage.DecisionReject:
+		case triage.DecisionAcquire, triage.DecisionDismiss, triage.DecisionReject, triage.DecisionRetry:
 		default:
-			return badParams(errors.New("op must be acquire, dismiss or reject"))
+			return badParams(errors.New("op must be acquire, dismiss, reject or retry"))
 		}
 		entries = append(entries, triage.BatchEntry{
 			ItemID: entry.ItemID, Operation: triage.DecisionOperation(entry.Op), ExpectedRevision: entry.ExpectedRevision,

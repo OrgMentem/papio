@@ -237,6 +237,14 @@ papio actions retry-publisher <action-id> [flags]
 | --- | --- | --- | --- |
 | `--revision` | `int64` | `0` | revision the failed action had when you listed it |
 
+### `papio actions show`
+
+Show one human action and any PDF identity evidence
+
+```
+papio actions show <action-id>
+```
+
 ## `papio activity`
 
 Show recent daemon activity
@@ -359,9 +367,10 @@ papio artifacts locate <job-id>
 
 Print the extracted text of a validated artifact, one page range at a time
 
-Print the text of a validated artifact, extracted by the daemon's bounded
-pdftotext (the same tool, timeout and process-tree kill validation uses).
-No OCR runs: ocr_used is always false, so a scanned PDF yields little or no text.
+Read a validated PDF with pdftotext on the daemon host. For sparse pages,
+the daemon also uses pdftoppm and Tesseract when available (up to three pages
+per read). ocr_used reports whether OCR supplied text. The daemon caches text
+privately in the profile and checks access and the PDF hash on every read.
 
 Only the artifact of a job in state ready or imported is served. A job in any
 other state, a quarantined file, a hash held only by jobs that are not ready or
@@ -387,7 +396,7 @@ papio artifacts text <job-id-or-sha256> [flags]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--max-bytes` | `int` | `131072` | lower the per-read byte limit (never above 131072) |
-| `--pages` | `string` |  | page range to read, a-b or a (default: the whole document, up to the byte limit) |
+| `--pages` | `string` |  | page range to read, a-b or a (default: the whole document, up to the byte and OCR limits) |
 | `--sha256` | `bool` | `false` | interpret argument as an artifact hash |
 
 ### `papio artifacts validation`
@@ -430,7 +439,7 @@ papio batch report <batch-id|latest> [flags]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--format` | `string` |  | report format: text (default) or csv, one row per original record |
-| `--markdown` | `bool` | `false` | emit an agent-ready Markdown digest |
+| `--markdown` | `bool` | `false` | emit a Markdown digest with the PRISMA retrieval flow |
 
 ## `papio bench`
 
@@ -596,6 +605,7 @@ papio campaign report <id> [flags]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--format` | `string` |  | report format: text (default) or csv, one row per original record |
+| `--markdown` | `bool` | `false` | show the PRISMA retrieval flow for distinct campaign works |
 
 ### `papio campaign resume`
 
@@ -1253,9 +1263,9 @@ papio inbox counts
 
 ### `papio inbox decide`
 
-Acquire, dismiss or reject inbox items, or retry one action
+Acquire, dismiss, reject or retry inbox items
 
-Acquire, dismiss or reject inbox items, or retry one action. <item-id> is the first column
+Acquire, dismiss, reject or retry inbox items. <item-id> is the first column
 of `papio inbox` (also `id` in `papio inbox --json`).
 
 Dismissing a captured PDF grab (an item id starting with "pdf_grab:")
@@ -1264,7 +1274,8 @@ suggest` and `papio grabs identify` cannot recover it afterwards. That
 dismissal is refused unless --delete-grab confirms it.
 
 Retry applies to a human action whose `ops` in `papio inbox --json` include
-"retry", and needs that item's --revision. It retries a stopped job, or
+"retry". Use --revision for one action, or write each revision separately:
+papio inbox decide action:12@1 action:15@3 --op retry. It retries a stopped job, or
 redrives a job whose action has waited past actions.stale_after_seconds.
 
 A decision that did not apply (conflict or invalid) exits nonzero after
@@ -1272,7 +1283,7 @@ printing its outcome.
 
 Several watch hits and human actions can be decided in one command. Write
 a human action as action:<id>@<revision>, with the revision from
-`papio actions list`; it takes --op dismiss, or --op reject for an
+`papio actions list`; it takes --op dismiss, --op retry, or --op reject for an
 identity or unsafe-PDF review. To accept a review, use `papio actions
 resolve`: each accept is bound to the file you inspected. Each item is
 applied on its own, so a stale one fails alone, and a dismissed watch hit
@@ -1386,6 +1397,7 @@ papio jobs cancel [<job-id>] [flags]
 | `--confirm` | `string` |  | cancel exactly the jobs a preview listed, with the approval it printed |
 | `--consumer` | `string` |  | act on jobs submitted under this consumer name |
 | `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
+| `--label` | `string` |  | act only on members of batches with this exact label or campaign ID |
 | `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
 | `--provider` | `string` |  | act on jobs from this provider host or source; '*.example.com' adds the subdomains |
 | `--reason` | `string` |  | act on jobs with this reason, exactly as 'papio jobs failures' prints it |
@@ -1581,6 +1593,7 @@ papio jobs redrive [<job-id>] [flags]
 | --- | --- | --- | --- |
 | `--consumer` | `string` |  | act on jobs submitted under this consumer name |
 | `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
+| `--label` | `string` |  | act only on members of batches with this exact label or campaign ID |
 | `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
 | `--provider` | `string` |  | act on jobs from this provider host or source; '*.example.com' adds the subdomains |
 | `--reason` | `string` |  | act on jobs with this reason, exactly as 'papio jobs failures' prints it |
@@ -1651,6 +1664,7 @@ papio jobs retry [<job-id>] [flags]
 | --- | --- | --- | --- |
 | `--consumer` | `string` |  | act on jobs submitted under this consumer name |
 | `--dry-run` | `bool` | `false` | list the jobs a filter would act on without changing them |
+| `--label` | `string` |  | act only on members of batches with this exact label or campaign ID |
 | `--limit` | `int` | `100` | maximum jobs to act on (1-500) |
 | `--provider` | `string` |  | act on jobs from this provider host or source; '*.example.com' adds the subdomains |
 | `--reason` | `string` |  | act on jobs with this reason, exactly as 'papio jobs failures' prints it |
@@ -1852,13 +1866,13 @@ papio search [query] [flags]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--cited-by` | `string` |  | DOI to find papers it cites (backward references; OpenAlex cited_by: filter) |
-| `--cites` | `string` |  | DOI to find papers citing it (forward citations; OpenAlex cites: filter) |
+| `--cited-by` | `string` |  | find papers this DOI or PMID cites (backward references; a PMID selects PubMed) |
+| `--cites` | `string` |  | find papers citing this DOI or PMID (forward citations; a PMID selects PubMed) |
 | `--continuation` | `string` |  | resume a new-only search with its exact query and filters |
 | `--limit` | `int` | `20` | maximum results (1-50) |
 | `--new-only` | `bool` | `false` | page until the requested unowned count or a disclosed scan budget |
 | `--oa-only` | `bool` | `false` | return only open-access works |
-| `--related-to` | `string` |  | DOI to find OpenAlex-related papers (related_to: filter) |
+| `--related-to` | `string` |  | find papers similar to this DOI or PMID (PubMed; searches also support OpenAlex) |
 | `--source` | `string` |  | discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured) |
 | `--year-from` | `int` | `0` | minimum publication year |
 | `--year-to` | `int` | `0` | maximum publication year |
@@ -1889,12 +1903,12 @@ papio search save <snapshot> [query] [flags]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--cited-by` | `string` |  | DOI to find papers it cites (backward references; OpenAlex cited_by: filter) |
-| `--cites` | `string` |  | DOI to find papers citing it (forward citations; OpenAlex cites: filter) |
+| `--cited-by` | `string` |  | find papers this DOI or PMID cites (backward references; a PMID selects PubMed) |
+| `--cites` | `string` |  | find papers citing this DOI or PMID (forward citations; a PMID selects PubMed) |
 | `--limit` | `int` | `20` | maximum selected search candidates (1-50) |
 | `--new-only` | `bool` | `false` | fill the bounded snapshot with unowned results |
 | `--oa-only` | `bool` | `false` | open-access results only |
-| `--related-to` | `string` |  | DOI to find OpenAlex-related papers (related_to: filter) |
+| `--related-to` | `string` |  | find papers similar to this DOI or PMID (PubMed; searches also support OpenAlex) |
 | `--source` | `string` |  | configured discovery backend |
 | `--year-from` | `int` | `0` | minimum publication year |
 | `--year-to` | `int` | `0` | maximum publication year |
@@ -2037,6 +2051,10 @@ the newest papers first. A first run also finds older papers; use
 --year-from to skip them.
 `papio search --json` shows the author and venue IDs of each result.
 
+With --source pubmed, use a DOI or PMID with --cites, --cited-by or
+--related-to. A PMID selects PubMed automatically. An optional query
+filters the linked papers, not the seed.
+
 ```
 papio watch add [query] [flags]
 ```
@@ -2045,8 +2063,8 @@ papio watch add [query] [flags]
 | --- | --- | --- | --- |
 | `--author` | `string` |  | follow an author: ORCID iD or OpenAlex author ID (A…) |
 | `--cadence` | `string` | `daily` | daily, weekly, or Nh |
-| `--cited-by` | `string` |  | DOI to find papers it cites (backward references; OpenAlex cited_by: filter); replaces the query and excludes --cites |
-| `--cites` | `string` |  | DOI to find papers citing it (forward citations; OpenAlex cites: filter); replaces the query and excludes --cited-by |
+| `--cited-by` | `string` |  | find papers this DOI or PMID cites (backward references; a PMID selects PubMed) |
+| `--cites` | `string` |  | find papers citing this DOI or PMID (forward citations; a PMID selects PubMed) |
 | `--cites-collection` | `string` |  | follow new citations of every paper in this Zotero collection (8-character key; needs zotio) |
 | `--cites-library` | `string` |  | follow new citations of every paper in this configured library source |
 | `--collection` | `string` |  | zotio collection for queued papers |
@@ -2056,6 +2074,7 @@ papio watch add [query] [flags]
 | `--mode` | `string` | `acquire` | discovery mode: acquire or alert |
 | `--oa-only` | `bool` | `false` | return only open-access works |
 | `--on-change` | `bool` | `false` | backfill only: also run soon after an item is added to Zotero (zotio 0.36.0+) |
+| `--related-to` | `string` |  | find papers similar to this DOI or PMID (PubMed; searches also support OpenAlex) |
 | `--source` | `string` |  | search only this discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured) |
 | `--tag` | `stringArray` | `[]` | Zotero tag to add to the imported item (repeatable; commas are part of the name) |
 | `--venue` | `string` |  | follow a journal or other venue: ISSN or OpenAlex source ID (S…) |

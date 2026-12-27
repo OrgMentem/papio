@@ -47,7 +47,18 @@ import (
 func (js *Store) RedriveInstitutionalHandoff(ctx context.Context, jobID string, revision int64,
 	openURLBaseFor func(string) (string, bool), oaHandoff func(detail string) bool, adoptedFileGone bool,
 	handoffDetail string) (int64, error) {
-	return js.redriveInstitutionalHandoff(ctx, jobID, revision, openURLBaseFor, oaHandoff, adoptedFileGone, handoffDetail, true)
+	return js.redriveInstitutionalHandoff(ctx, jobID, 0, revision, openURLBaseFor, oaHandoff, adoptedFileGone, handoffDetail, true)
+}
+
+// RedriveFromAction checks both the ID and revision. A replacement action on
+// the same job can start again at revision one.
+func (js *Store) RedriveFromAction(ctx context.Context, jobID string, actionID, revision int64,
+	openURLBaseFor func(string) (string, bool), oaHandoff func(detail string) bool, handoffDetail string) error {
+	if actionID <= 0 || revision <= 0 {
+		return ErrConflict
+	}
+	_, err := js.redriveInstitutionalHandoff(ctx, jobID, actionID, revision, openURLBaseFor, oaHandoff, false, handoffDetail, true)
+	return err
 }
 
 // CheckRedriveInstitutionalHandoff answers whether RedriveInstitutionalHandoff
@@ -57,11 +68,11 @@ func (js *Store) RedriveInstitutionalHandoff(ctx context.Context, jobID string, 
 // view never mutates and its eligibility can never drift from the verb's.
 func (js *Store) CheckRedriveInstitutionalHandoff(ctx context.Context, jobID string, revision int64,
 	openURLBaseFor func(string) (string, bool), oaHandoff func(detail string) bool) error {
-	_, err := js.redriveInstitutionalHandoff(ctx, jobID, revision, openURLBaseFor, oaHandoff, false, "", false)
+	_, err := js.redriveInstitutionalHandoff(ctx, jobID, 0, revision, openURLBaseFor, oaHandoff, false, "", false)
 	return err
 }
 
-func (js *Store) redriveInstitutionalHandoff(ctx context.Context, jobID string, revision int64,
+func (js *Store) redriveInstitutionalHandoff(ctx context.Context, jobID string, expectedActionID, revision int64,
 	openURLBaseFor func(string) (string, bool), oaHandoff func(detail string) bool, adoptedFileGone bool,
 	handoffDetail string, apply bool) (int64, error) {
 	if strings.TrimSpace(jobID) == "" || revision < 0 {
@@ -158,6 +169,9 @@ func (js *Store) redriveInstitutionalHandoff(ctx context.Context, jobID string, 
 	_ = rows.Close()
 	if err != nil {
 		return 0, err
+	}
+	if expectedActionID != 0 && actionID != expectedActionID {
+		return 0, fmt.Errorf("%w: retry action changed; refresh the inbox", ErrConflict)
 	}
 	if unquarantined {
 		if count != 1 || actionKind != "manual_download" || actionDiagnosis != DiagnosisReasonAdoptedPDFInvalid || revision != actionRevision {

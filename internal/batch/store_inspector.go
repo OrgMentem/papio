@@ -10,7 +10,10 @@ import (
 	"os"
 	"path/filepath"
 
+	"papio/internal/job"
+	"papio/internal/protocol"
 	"papio/internal/store"
+	"papio/internal/work"
 
 	_ "modernc.org/sqlite" // read-only store access for the submit retry path
 )
@@ -66,8 +69,14 @@ func (s *storeInspector) close() error {
 // request ID, whatever its state, and whether one exists. Absence is a
 // usable answer: nothing was ever committed, so submitting is safe.
 func (s *storeInspector) jobForRequest(ctx context.Context, requestID string) (jobID, state string, found bool, err error) {
+	return latestJob(ctx, s.db, requestID)
+}
+
+func latestJob(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, requestID string) (jobID, state string, found bool, err error) {
 	var id, st string
-	err = s.db.QueryRowContext(ctx, `
+	err = db.QueryRowContext(ctx, `
 		SELECT id, state FROM jobs
 		WHERE work_request_id = ?
 		ORDER BY created_at DESC, id DESC LIMIT 1`, requestID).Scan(&id, &st)
@@ -78,6 +87,29 @@ func (s *storeInspector) jobForRequest(ctx context.Context, requestID string) (j
 		return "", "", false, fmt.Errorf("looking up the job for request %s: %w", requestID, err)
 	}
 	return id, st, true, nil
+}
+
+// A caller ID, unlike a generated key, is not bound to a work. Check it against
+// the same snapshot that supplied the job, using the daemon's conflict rule.
+func (s *storeInspector) jobForCallerRequest(ctx context.Context, request protocol.WorkRequest) (string, string, bool, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", "", false, err
+	}
+	defer tx.Rollback()
+	id, state, found, err := latestJob(ctx, tx, request.RequestID)
+	if err != nil || !found {
+		return "", "", false, err
+	}
+	w := work.Work{Title: request.Title, Year: request.Year, Authors: request.Authors}
+	if ids := request.Identifiers; ids != nil {
+		w.DOI, w.PMID, w.PMCID = ids.DOI, ids.PMID, ids.PMCID
+		w.ArXiv, w.ISBN, w.OpenAlex = ids.ArXiv, ids.ISBN, ids.OpenAlex
+	}
+	if err := job.CheckRequestIdentity(ctx, tx, request.RequestID, w); err != nil {
+		return "", "", false, err
+	}
+	return id, state, true, nil
 }
 
 // jobForScopedRequest includes convergence onto another request's job. A lost

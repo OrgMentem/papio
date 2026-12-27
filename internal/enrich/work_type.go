@@ -4,9 +4,6 @@ package enrich
 import (
 	"context"
 	"errors"
-	"fmt"
-	"net/http"
-	"net/url"
 	"strings"
 	"unicode/utf8"
 
@@ -17,84 +14,77 @@ import (
 // maxBookTitleBytes bounds the container title, which travels in an OpenURL.
 const maxBookTitleBytes = 300
 
-type workTypeResponse struct {
-	Message struct {
-		DOI            string   `json:"DOI"`
-		Type           string   `json:"type"`
-		ContainerTitle []string `json:"container-title"`
-		ISBN           []string `json:"ISBN"`
-	} `json:"message"`
-}
-
-// LookupWorkType reads what kind of work doi's own Crossref record describes.
-// The record must echo doi exactly. A DOI Crossref does not hold is
-// work.WorkTypeUnknown, not an error: the question is answered.
-func (e *Enricher) LookupWorkType(ctx context.Context, doi string) (work.BookContext, error) {
-	unknown := work.BookContext{Type: work.WorkTypeUnknown}
-	if e == nil || e.client == nil {
-		return work.BookContext{}, errors.New("enrich: HTTP client is not configured")
-	}
+// LookupWorkType requires an exact DOI echo before it lends a work its
+// record type, title and containing book. Absence is a completed lookup.
+func (e *Enricher) LookupWorkType(ctx context.Context, doi string) (work.Work, error) {
 	normalized, err := work.NormalizeDOI(doi)
 	if err != nil || work.HasDotSegment(normalized) {
-		return work.BookContext{}, resolver.ErrNotApplicable
+		return work.Work{}, resolver.ErrNotApplicable
 	}
-	endpoint, err := url.Parse(e.baseURL)
-	if err != nil || endpoint.Scheme == "" || endpoint.Host == "" {
-		return work.BookContext{}, errors.New("enrich: invalid configured endpoint")
+	var metadata work.Work
+	_, err = e.lookupDOIRecord(ctx, normalized, nil, true, &metadata)
+	if errors.Is(err, ErrPublicationSourceUnsupported) {
+		return work.Work{DOI: normalized, Book: work.BookContext{Type: work.WorkTypeUnknown}}, nil
 	}
-	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/" + normalized
-	if e.email != "" {
-		query := endpoint.Query()
-		query.Set("mailto", e.email)
-		endpoint.RawQuery = query.Encode()
-	}
+	return metadata, err
+}
 
-	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint.String(), nil)
-	if err != nil {
-		return work.BookContext{}, errors.New("enrich: could not construct request")
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := e.client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return work.BookContext{}, ctx.Err()
-		}
-		return work.BookContext{}, &resolver.TemporaryError{Err: errors.New("enrich: request failed")}
-	}
-	if resp == nil || resp.Body == nil {
-		return work.BookContext{}, &resolver.TemporaryError{Err: errors.New("enrich: empty HTTP response")}
-	}
-	defer func() { _ = resp.Body.Close() }()
-	switch {
-	case resp.StatusCode == http.StatusNotFound:
-		return unknown, nil
-	case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-		return work.BookContext{}, temporaryStatus(resp)
-	case resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices:
-		return work.BookContext{}, fmt.Errorf("enrich: Crossref returned HTTP %d", resp.StatusCode)
-	}
-
-	var payload workTypeResponse
-	if err := decodeBoundedJSON(resp.Body, e.maxBody, &payload); err != nil {
-		if _, temporary := resolver.Temporary(err); temporary {
-			return work.BookContext{}, err
-		}
-		return work.BookContext{}, fmt.Errorf("enrich: invalid Crossref response: %w", err)
-	}
-	record := payload.Message
-	if echoed, err := work.NormalizeDOI(record.DOI); err != nil || echoed != normalized {
-		return work.BookContext{}, errors.New("enrich: Crossref record DOI does not match the requested work")
-	}
+func (r *relationResponse) workMetadata(doi string) work.Work {
+	record := &r.Message
 	book := work.BookContext{Type: work.NormalizeWorkType(record.Type)}
+	if !book.IsChapter() && !book.IsBook() {
+		return work.Work{DOI: doi, Book: book}
+	}
 	if book.IsChapter() {
 		book.Title = bookTitle(record.ContainerTitle)
+		book.DOI = parentDOI(doi, record.Relation["is-part-of"])
 	}
-	if book.IsChapter() || book.IsBook() {
-		book.ISBN = bookISBN(normalized, record.ISBN)
+	book.ISBN = work.DOIBookISBN(doi)
+	if book.ISBN == "" {
+		for _, item := range record.ISBNType {
+			if strings.EqualFold(item.Type, "electronic") {
+				if isbn, err := work.NormalizeISBN(item.Value); err == nil {
+					book.ISBN = isbn
+					break
+				}
+			}
+		}
 	}
-	return book, nil
+	if book.ISBN == "" {
+		for _, raw := range record.ISBN {
+			if isbn, err := work.NormalizeISBN(raw); err == nil {
+				book.ISBN = isbn
+				break
+			}
+		}
+	}
+	metadata := work.Work{DOI: doi, Book: book}
+	if len(record.Title) != 0 {
+		title := strings.Join(strings.Fields(record.Title[0]), " ")
+		// Do not give the identity check a truncated title or the book's
+		// title as the chapter's own.
+		if len(title) <= maxBookTitleBytes && !strings.EqualFold(title, book.Title) {
+			metadata.Title = title
+		}
+	}
+	return metadata
+}
+
+// A series and a book can both be parents. Never choose between two DOIs
+// or infer a parent from a version, a reference, or a shared prefix.
+func parentDOI(chapter string, parents []relationTarget) string {
+	var parent string
+	for _, target := range parents {
+		if !strings.EqualFold(strings.TrimSpace(target.IDType), "doi") {
+			continue
+		}
+		doi, err := work.NormalizeDOI(target.ID)
+		if err != nil || doi == chapter || work.HasDotSegment(doi) || (parent != "" && parent != doi) {
+			return ""
+		}
+		parent = doi
+	}
+	return parent
 }
 
 // bookTitle picks the book out of a chapter's container titles. A book in a
@@ -117,16 +107,3 @@ func bookTitle(titles []string) string {
 	return ""
 }
 
-// bookISBN prefers the edition the DOI itself names, then the first valid ISBN
-// the record lists.
-func bookISBN(doi string, listed []string) string {
-	if embedded := work.DOIBookISBN(doi); embedded != "" {
-		return embedded
-	}
-	for _, raw := range listed {
-		if isbn, err := work.NormalizeISBN(raw); err == nil {
-			return isbn
-		}
-	}
-	return ""
-}

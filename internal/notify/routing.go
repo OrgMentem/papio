@@ -2,6 +2,8 @@
 
 package notify
 
+import "context"
+
 // Routing is the replaceable part of a Router: the policy and the channels
 // built from one configuration.
 type Routing struct {
@@ -21,6 +23,8 @@ func (r *Router) SetRouting(next Routing) {
 	r.routingMu.Lock()
 	defer r.routingMu.Unlock()
 	r.policy, r.desktop, r.webhook = next.Policy, next.Desktop, next.Webhook
+	r.eventSync = eventSync{}
+	r.eventSync.err = r.configureEvents(context.Background())
 }
 
 // pinned returns a router that shares every dependency and keeps the current

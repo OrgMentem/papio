@@ -69,6 +69,8 @@ function fixtureScenarioForRule(kind: AdapterSpec["classify"][number]["kind"]): 
   switch (kind) {
     case "article":
       return "success";
+    case "chapter":
+      return "chapter";
     case "login":
       return "login-return";
     case "terms":

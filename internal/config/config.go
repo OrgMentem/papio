@@ -687,6 +687,9 @@ type Notify struct {
 	// carries a format of its own.
 	WebhookFormat        string `toml:"webhook_format,omitempty"`
 	WebhookCredentialRef string `toml:"webhook_credential_ref,omitempty"`
+	// WebhookEvents opts into individual activity records in addition to
+	// category notifications. It never enables desktop notifications.
+	WebhookEvents []string `toml:"webhook_events,omitempty"`
 }
 
 // Hooks configures best-effort local commands the daemon runs at job
@@ -1340,7 +1343,8 @@ func EffectiveSourcePolicy(name string, s Source) Source {
 		// raising one beside an operator's value for the other could pass it.
 		keyed := strings.TrimSpace(s.APIKey) != ""
 		switch {
-		case keyed && s.RatePerSec == PubMedKeylessRatePerSec && s.Burst == PubMedKeylessBurst:
+		case keyed && ((s.RatePerSec == PubMedKeylessRatePerSec && s.Burst == PubMedKeylessBurst) ||
+			s.RatePerSec <= 0 || s.RatePerSec+float64(max(s.Burst, 1)) > PubMedKeyedRatePerSec+PubMedKeyedBurst):
 			s.RatePerSec, s.Burst = PubMedKeyedRatePerSec, PubMedKeyedBurst
 		case !keyed && (s.RatePerSec <= 0 || s.RatePerSec+float64(max(s.Burst, 1)) > PubMedKeylessRatePerSec+PubMedKeylessBurst):
 			// A pace written for a key must not be sent anonymously when that
@@ -1806,6 +1810,9 @@ func (c *Config) validate() error {
 
 }
 func validateNotify(n Notify) error {
+	if err := n.ValidateWebhookEvents(); err != nil {
+		return err
+	}
 	switch n.Preset {
 	case "", "quiet", "milestones", "verbose":
 	default:
@@ -1852,6 +1859,22 @@ func validateNotify(n Notify) error {
 	}
 	if n.CompletionMaxHoldMinutes > 0 && n.CompletionQuietMinutes > n.CompletionMaxHoldMinutes {
 		return fmt.Errorf("notify.completion_quiet_minutes cannot exceed completion_max_hold_minutes")
+	}
+	return nil
+}
+
+// ValidateWebhookEvents keeps the outbound activity stream closed. In
+// particular, notify.* audit events can never feed back into the webhook.
+func (n Notify) ValidateWebhookEvents() error {
+	for i, kind := range n.WebhookEvents {
+		switch kind {
+		case "job.transition", "campaign.chunk_submitted", "campaign.completed":
+		default:
+			return errors.New("notify.webhook_events accepts only job.transition, campaign.chunk_submitted and campaign.completed")
+		}
+		if slices.Contains(n.WebhookEvents[:i], kind) {
+			return fmt.Errorf("notify.webhook_events lists %q twice", kind)
+		}
 	}
 	return nil
 }

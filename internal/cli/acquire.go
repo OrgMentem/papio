@@ -57,7 +57,7 @@ func newAcquireCommand(opt *options) *cobra.Command {
 			autoImportOverride := boolOverride(cmd, "auto-import", autoImport)
 			if cmd.Flags().Changed("batch") {
 				if batchPath == "" {
-					return usagef("--batch requires a file path (JSONL, RIS, BibTeX, CSL-JSON, or NBIB) or - for standard input")
+					return usagef("--batch requires a file path (identifier list, JSONL, RIS, BibTeX, CSL-JSON, or NBIB) or - for standard input")
 				}
 				if err := validateBatchFlags(cmd, args, fromZotio, wait); err != nil {
 					return err
@@ -336,18 +336,14 @@ type acquireWaitResult struct {
 	Existing bool `json:"existing,omitempty"`
 }
 
-type batchSubmission struct {
-	JobID string `json:"job_id"`
-	State string `json:"state"`
-}
-
 type batchSubmitResult struct {
-	Jobs             []batchSubmission `json:"jobs"`
-	BatchID          string            `json:"batch_id"`
-	Submitted        int               `json:"submitted"`
-	Skipped          int               `json:"skipped"`
-	StalenessWarning string            `json:"staleness_warning,omitempty"`
-	Failed           int               `json:"failed"`
+	Jobs             []batch.Submission `json:"jobs"`
+	BatchID          string             `json:"batch_id"`
+	Submitted        int                `json:"submitted"`
+	Skipped          int                `json:"skipped"`
+	StalenessWarning string             `json:"staleness_warning,omitempty"`
+	Failed           int                `json:"failed"`
+	LineErrors       []batch.LineError  `json:"line_errors,omitempty"`
 }
 
 func boolOverride(cmd *cobra.Command, name string, value bool) *bool {
@@ -367,24 +363,9 @@ func validateBatchFlags(cmd *cobra.Command, args []string, fromZotio, wait bool)
 	if wait {
 		return usagef("--wait is not supported with --batch")
 	}
-	// --request-id names ONE work's convergence key, and a batch has one key per
-	// work, derived from the batch identity and that work's identity
-	// (batch.RequestID). So it is refused with the mechanism that replaces it,
-	// not with the old advice to "put it in JSONL": the JSONL work decoder is
-	// strict and has no request_id field, so following that suggestion produced
-	// `unknown field "request_id"` and left the caller with no working option at
-	// all.
-	//
-	// "convergence key", not "idempotency key" — ADR-0010 is explicit that a
-	// request id converges on a LIVE job and that a terminal job plus the same id
-	// creates a new one. And the reproduction is same-day only: batch.ID mixes in
-	// the local calendar date, so the identical work set submitted tomorrow gets
-	// different keys. Both qualifications are in the message, because a message
-	// that overstates its mechanism is the defect this refusal exists to fix.
 	if cmd.Flags().Changed("request-id") {
 		return usagef("--request-id names a single work's convergence key and cannot key a batch; " +
-			"batch works get deterministic per-work request ids derived from the batch and the work, " +
-			"so resubmitting the same works on the same day reproduces them — see `papio batch report <batch-id>`")
+			"use a work-request/1 document with request_id on each JSONL line, or let papio generate deterministic per-work request ids for the same day")
 	}
 	for _, name := range []string{
 		"doi", "pmid", "pmcid", "arxiv", "isbn", "openalex", "title", "author", "year", "desired-version",
@@ -396,16 +377,12 @@ func validateBatchFlags(cmd *cobra.Command, args []string, fromZotio, wait bool)
 	if cmd.Flags().Changed("limit") {
 		return usagef("--limit caps --from-zotio queueing and has no meaning with --batch")
 	}
-	// These are per-request policy, and a batch work carries only identity and
-	// metadata: the strict JSONL decoder (batch.ParseWork) rejects any other
-	// key. Telling the caller to "put per-work values in JSONL" sent them to an
-	// `unknown field` error, and the likeliest way out of that was to drop the
-	// cost cap or source restriction they meant to keep.
+	// Flat works cannot carry per-request policy.
 	for _, name := range []string{
 		"zotio-item-key", "access-mode", "max-cost", "source", "deny-source", "force",
 	} {
 		if cmd.Flags().Changed(name) {
-			return usagef("--batch cannot be combined with --%s, and batch JSONL has no field for it; "+
+			return usagef("--batch cannot be combined with --%s, and a flat JSONL work has no field for it; "+
 				"submit each work that needs it on its own with `papio acquire <identifier> --%s`", name, name)
 		}
 	}
@@ -425,99 +402,54 @@ func batchWorkField(flag string) string {
 	}
 }
 
-func parseBatch(r io.Reader) ([]protocol.WorkRequest, error) {
+func parseBatch(r io.Reader) (batch.Input, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 4<<10), 1<<20)
-	var requests []protocol.WorkRequest
+	var input batch.Input
 	for line := 1; scanner.Scan(); line++ {
-		data := []byte(strings.TrimSpace(scanner.Text()))
+		data := bytes.TrimSpace(scanner.Bytes())
 		if len(data) == 0 {
 			continue
 		}
 		values := []json.RawMessage{data}
 		if data[0] == '[' {
 			if err := json.Unmarshal(data, &values); err != nil {
-				return nil, fmt.Errorf("batch line %d: decoding JSON array: %w", line, err)
+				return batch.Input{}, fmt.Errorf("batch line %d: decoding JSON array: %w", line, err)
 			}
 		}
 		for _, value := range values {
-			request, err := parseBatchWork(value)
-			if err != nil {
-				return nil, fmt.Errorf("batch line %d: %w", line, err)
-			}
-			requests = append(requests, request)
-			if len(requests) > 50 {
-				return nil, fmt.Errorf("batch exceeds maximum of 50 works")
+			if err := input.AddWork(value); err != nil {
+				return batch.Input{}, fmt.Errorf("batch line %d: %w", line, err)
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("reading batch: %w", err)
+		return batch.Input{}, fmt.Errorf("reading batch: %w", err)
 	}
-	if len(requests) == 0 {
-		return nil, fmt.Errorf("batch contains no works")
-	}
-	return requests, nil
+	return input, input.Validate()
 }
 
-func parseBatchInput(path string, reader io.Reader) ([]protocol.WorkRequest, error) {
+func parseBatchInput(path string, reader io.Reader) (batch.Input, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, 8<<20+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading batch: %w", err)
+		return batch.Input{}, fmt.Errorf("reading batch: %w", err)
 	}
 	if len(data) > 8<<20 {
-		return nil, fmt.Errorf("batch input exceeds 8 MiB")
+		return batch.Input{}, fmt.Errorf("batch input exceeds 8 MiB")
 	}
 	format := ingest.Detect(path, data)
 	if format == ingest.FormatJSONL {
 		if isIdentifierList(data) {
-			return parseIdentifierList(data)
+			return batch.ParseIdentifierList(bytes.NewReader(data))
 		}
 		return parseBatch(bytes.NewReader(bytes.TrimPrefix(data, []byte("\ufeff"))))
 	}
 	requests, err := ingest.Parse(format, data)
 	if err != nil {
-		return nil, err
+		return batch.Input{}, err
 	}
-	if len(requests) > 50 {
-		return nil, fmt.Errorf("batch exceeds maximum of 50 works")
-	}
-	if len(requests) == 0 {
-		return nil, fmt.Errorf("batch contains no works")
-	}
-	return requests, nil
-}
-
-// parseIdentifierList turns a one-identifier-per-line file into work requests
-// through the same batch.ParseWork canonicalization as every other format.
-func parseIdentifierList(data []byte) ([]protocol.WorkRequest, error) {
-	listed, err := parseIdentifierLines(data)
-	if err != nil {
-		return nil, err
-	}
-	if len(listed) == 0 {
-		return nil, fmt.Errorf("batch contains no works")
-	}
-	if len(listed) > 50 {
-		return nil, fmt.Errorf("batch exceeds maximum of 50 works")
-	}
-	requests := make([]protocol.WorkRequest, 0, len(listed))
-	for _, item := range listed {
-		encoded, err := json.Marshal(item.ids)
-		if err != nil {
-			return nil, err
-		}
-		request, err := parseBatchWork(encoded)
-		if err != nil {
-			return nil, fmt.Errorf("identifier list line %d: %w", item.line, err)
-		}
-		requests = append(requests, request)
-	}
-	return requests, nil
-}
-
-func parseBatchWork(data json.RawMessage) (protocol.WorkRequest, error) {
-	return batch.ParseWork(data)
+	input := batch.Input{Requests: requests}
+	return input, input.Validate()
 }
 
 // submitAcquire prefers the narrowest method that can carry the request.
@@ -587,7 +519,7 @@ func acquireBatch(ctx context.Context, cmd *cobra.Command, opt *options, path st
 		defer file.Close()
 		reader = file
 	}
-	requests, err := parseBatchInput(path, reader)
+	input, err := parseBatchInput(path, reader)
 	if err != nil {
 		return err
 	}
@@ -608,7 +540,7 @@ func acquireBatch(ctx context.Context, cmd *cobra.Command, opt *options, path st
 	if useHoldings {
 		libraryFingerprint = cfg.LibraryFingerprint()
 	}
-	output, submitErr := batch.Submit(ctx, socketBatchCaller{opt: opt, socket: socket}, cfg.DataDir, requests, batch.SubmitOptions{
+	output, submitErr := input.Submit(ctx, socketBatchCaller{opt: opt, socket: socket}, cfg.DataDir, batch.SubmitOptions{
 		AutoImport: autoImport, Collection: collection, Tags: tags, Resolver: resolver, Label: label, IncludeOwned: includeOwned,
 		Holdings: useHoldings, LibraryFingerprint: libraryFingerprint, Consumer: consumer,
 	})
@@ -621,15 +553,13 @@ func acquireBatch(ctx context.Context, cmd *cobra.Command, opt *options, path st
 		}
 	}
 	result := batchSubmitResult{
-		Jobs:             make([]batchSubmission, 0, len(output.Submitted)),
+		Jobs:             output.Submitted,
 		BatchID:          output.BatchID,
 		Submitted:        len(output.Submitted),
 		Skipped:          len(output.SkippedOwned),
 		StalenessWarning: output.StalenessWarning,
 		Failed:           output.Failed,
-	}
-	for _, submitted := range output.Submitted {
-		result.Jobs = append(result.Jobs, batchSubmission{JobID: submitted.JobID, State: submitted.State})
+		LineErrors:       output.LineErrors,
 	}
 	if opt.jsonOutput {
 		if err := opt.printJSON(result); err != nil {

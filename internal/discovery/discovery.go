@@ -595,6 +595,11 @@ func (c *Client) openAlexBaseURL() (*url.URL, error) {
 }
 
 func normalizeParams(params SearchParams) SearchParams {
+	// Only PubMed accepts PMID seeds. Do not send them to DOI-only sources
+	// or let a refusal there stop a --new-only scan before it reaches PubMed.
+	if params.Source == "" && params.HasPMIDSeed() {
+		params.Source = "pubmed"
+	}
 	if params.Limit == 0 {
 		params.Limit = defaultLimit
 	} else if params.Limit < 1 {

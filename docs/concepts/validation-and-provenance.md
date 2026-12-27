@@ -92,6 +92,24 @@ detected MIME, page count, and text/OCR metrics; the validation and identity
 decision; the relative file path; and a provenance event digest. It also
 carries the zotio item key when the request originated with zotio.
 
+Use `papio bundle export <job-id> --output <dir>` to copy the PDFs.
+Use `papio bundle document <job-id>` to read the same `bundle.json` without
+writing files.
+
+- With only the main PDF, *papio* keeps the `acquisition-bundle/2` format.
+- With supplements or appendices, *papio* writes `acquisition-bundle/3`.
+  Its `components` list starts with the main PDF, then lists the other PDFs
+  by role and SHA-256. Each entry gives the role, SHA-256, byte count, MIME
+  type, page count, and relative path. Two roles can share one file.
+- The candidate, license, and identity check apply only to the main PDF.
+  *papio* checks the structure of each additional PDF without requiring it
+  to carry the article's title or DOI.
+
+The export includes the components the job holds when the export starts.
+Run the command again to include a later supplement. If a file is missing
+or its bytes have changed, the export fails rather than omitting the file.
+Use `papio jobs receipt <job-id>` to check the job's current inventory.
+
 **Access basis and reuse license are separate facts.** Access basis records the
 basis on which *papio* acquired the candidate under the selected policy; reuse
 license records license information for that candidate. A usable access path is

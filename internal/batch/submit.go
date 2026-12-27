@@ -53,11 +53,12 @@ type SubmitOptions struct {
 	Now      time.Time
 }
 
-// Submission records one successfully created acquisition job.
+// Submission records a created or recovered acquisition job.
 type Submission struct {
 	RequestID string `json:"request_id"`
 	JobID     string `json:"job_id"`
 	State     string `json:"state"`
+	Existing  bool   `json:"existing"`
 }
 
 // SubmitOutput describes one persisted batch submission.
@@ -68,15 +69,11 @@ type SubmitOutput struct {
 	ExistingItem     []protocol.WorkRequest `json:"existing_item"`
 	StalenessWarning string                 `json:"staleness_warning,omitempty"`
 	Failed           int                    `json:"failed"`
+	LineErrors       []LineError            `json:"line_errors,omitempty"`
 }
 
 type workInput struct {
-	DOI            string   `json:"doi,omitempty"`
-	PMID           string   `json:"pmid,omitempty"`
-	PMCID          string   `json:"pmcid,omitempty"`
-	ArXiv          string   `json:"arxiv,omitempty"`
-	ISBN           string   `json:"isbn,omitempty"`
-	OpenAlex       string   `json:"openalex,omitempty"`
+	protocol.Identifiers
 	Title          string   `json:"title,omitempty"`
 	Authors        []string `json:"authors,omitempty"`
 	Year           int      `json:"year,omitempty"`
@@ -104,30 +101,42 @@ type discoveredWorkEnvelope struct {
 	MatchKind    json.RawMessage `json:"match_kind"`
 }
 
-// ParseWork decodes one bare work or discovered-work envelope with the same
-// canonicalization and validation used by acquire --batch.
+// ParseWork decodes a work-request/1, flat work or discovered-work envelope.
+// Batch submitters use Input.AddWork to retain the source of the request ID.
 func ParseWork(data json.RawMessage) (protocol.WorkRequest, error) {
+	request, _, err := parseWork(data)
+	return request, err
+}
+
+func parseWork(data json.RawMessage) (protocol.WorkRequest, bool, error) {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(data, &envelope); err != nil {
-		return protocol.WorkRequest{}, fmt.Errorf("decoding JSON object: %w", err)
+		return protocol.WorkRequest{}, false, fmt.Errorf("decoding JSON object: %w", err)
 	}
 	if envelope == nil {
-		return protocol.WorkRequest{}, fmt.Errorf("work must be a JSON object")
+		return protocol.WorkRequest{}, false, fmt.Errorf("work must be a JSON object")
 	}
-	if raw, ok := envelope["schema_version"]; ok {
-		var version string
-		if err := json.Unmarshal(raw, &version); err != nil || version != protocol.WorkRequestSchemaVersion {
-			return protocol.WorkRequest{}, fmt.Errorf("schema_version %s is not %q", raw, protocol.WorkRequestSchemaVersion)
-		}
-		// A ratified work-request/1 document keeps the caller's request_id; the
-		// strict decode and Validate are the same ones the IPC path applies.
+	if _, ok := envelope["schema_version"]; ok {
 		request, err := protocol.DecodeWorkRequest(data)
 		if err != nil {
-			return protocol.WorkRequest{}, err
+			return protocol.WorkRequest{}, false, err
 		}
-		return *request, nil
+		// Match the daemon's canonical spelling for deduplication and recovery.
+		if request.Identifiers != nil {
+			request.Identifiers, err = identifiers(*request.Identifiers)
+			if err != nil {
+				return protocol.WorkRequest{}, false, err
+			}
+		}
+		return *request, true, nil
 	}
-	if _, ok := envelope["work"]; ok {
+	_, discovered := envelope["work"]
+	request, err := parseFlatWork(data, discovered)
+	return request, false, err
+}
+
+func parseFlatWork(data json.RawMessage, enveloped bool) (protocol.WorkRequest, error) {
+	if enveloped {
 		var discovered discoveredWorkEnvelope
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
@@ -142,7 +151,7 @@ func ParseWork(data json.RawMessage) (protocol.WorkRequest, error) {
 	if err := dec.Decode(&input); err != nil {
 		return protocol.WorkRequest{}, fmt.Errorf("decoding work: %w", err)
 	}
-	identifiers, err := identifiers(input)
+	identifiers, err := identifiers(input.Identifiers)
 	if err != nil {
 		return protocol.WorkRequest{}, err
 	}
@@ -178,7 +187,7 @@ func CheckRequestIDs(requests []protocol.WorkRequest) error {
 	return nil
 }
 
-func identifiers(input workInput) (*protocol.Identifiers, error) {
+func identifiers(input protocol.Identifiers) (*protocol.Identifiers, error) {
 	ids := &protocol.Identifiers{}
 	var err error
 	for _, field := range []struct {
@@ -256,7 +265,9 @@ func ApplyOwnership(requests []protocol.WorkRequest, ownership zotio.LookupWorks
 	pending := make([]protocol.WorkRequest, 0, len(requests))
 	skipped := 0
 	for i, request := range requests {
-		request.Collection = collection
+		if collection != "" {
+			request.Collection = collection
+		}
 		classification := ownership.Works[i]
 		switch classification.Status {
 		case zotio.OwnershipNotOwned:
@@ -302,11 +313,7 @@ func unknownMethod(err error) bool {
 	return errors.As(err, &remote) && remote.Code == "unknown_method"
 }
 
-// submitResult decodes acquire.submit_v2. Existing is declared because it must
-// be, not because batch reports it: internal/ipc decodes results with
-// DisallowUnknownFields, so a struct carrying only job_id would reject every
-// v2 response outright. Surfacing "this work was already in flight" in the
-// batch manifest is a separate, deliberate change.
+// submitResult decodes the daemon's receipt, including live-job convergence.
 type submitResult struct {
 	JobID    string `json:"job_id"`
 	Existing bool   `json:"existing"`
@@ -406,18 +413,22 @@ func (d jobDetail) state() (string, bool) {
 // Submit runs the batch CLI's ownership lookup, asynchronous job submission,
 // state lookup, and manifest write against a daemon caller.
 func Submit(ctx context.Context, caller Caller, dataDir string, requests []protocol.WorkRequest, options SubmitOptions) (*SubmitOutput, error) {
+	return Input{Requests: requests}.Submit(ctx, caller, dataDir, options)
+}
+
+// Submit routes only valid requests. The manifest and result also account for
+// rejected identifiers, without ever sending them to the daemon.
+func (in Input) Submit(ctx context.Context, caller Caller, dataDir string, options SubmitOptions) (*SubmitOutput, error) {
 	if caller == nil {
 		return nil, fmt.Errorf("batch RPC is not configured")
 	}
-	if len(requests) == 0 {
-		return nil, fmt.Errorf("batch contains no works")
+	if err := in.Validate(); err != nil {
+		return nil, err
 	}
 	if options.IdentityScope != "" && options.Consumer != "" {
 		return nil, errors.New("scoped campaigns do not accept a consumer override")
 	}
-	if len(requests) > 50 {
-		return nil, fmt.Errorf("batch exceeds maximum of 50 works")
-	}
+	requests := in.Requests
 	if resolver := strings.TrimSpace(options.Resolver); resolver != "" {
 		for i := range requests {
 			requests[i].Resolver = resolver
@@ -445,27 +456,21 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 	for i, req := range requests {
 		key := workIdentity(req)
 		if prev, ok := seen[key]; ok {
-			return nil, fmt.Errorf("batch contains duplicate work %q at positions %d and %d", key, prev+1, i+1)
+			return nil, fmt.Errorf("batch contains duplicate work %q at positions %d and %d", key, in.position(prev)+1, in.position(i)+1)
 		}
 		seen[key] = i
 	}
-	manifest := NewManifest(requests, options.Label, options.Collection, options.Now)
 	if len(options.IdentityScope) > 128 {
 		return nil, errors.New("batch identity scope exceeds 128 bytes")
 	}
-	if options.IdentityScope != "" {
-		manifest.ID = ScopedID(requests, options.Now, options.IdentityScope)
-		for i := range manifest.Works {
-			manifest.Works[i].RequestID = RequestID(manifest.ID, manifest.Works[i].Work)
-			manifest.Works[i].Work.RequestID = manifest.Works[i].RequestID
-		}
-	}
+	manifest := in.manifest(options.Label, options.Collection, options.Now, options.IdentityScope)
+	requestIndices := make(map[string]int, len(requests))
 	for i := range requests {
-		requests[i].RequestID = manifest.Works[i].RequestID
-	}
-	manifestIndices := make(map[string]int, len(manifest.Works))
-	for i := range manifest.Works {
-		manifestIndices[manifest.Works[i].RequestID] = i
+		requests[i].RequestID = manifest.Works[in.position(i)].RequestID
+		if _, exists := requestIndices[requests[i].RequestID]; exists {
+			return nil, fmt.Errorf("duplicate batch request_id %q", requests[i].RequestID)
+		}
+		requestIndices[requests[i].RequestID] = i
 	}
 	// A killed CLI may have submitted jobs without reaching the manifest
 	// write below. Reuse that durable association, including terminal jobs
@@ -518,8 +523,8 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 	recordJob := func(requestID, jobID string) error {
 		manifestMu.Lock()
 		defer manifestMu.Unlock()
-		if index, ok := manifestIndices[requestID]; ok {
-			manifest.Works[index].JobID = jobID
+		if index, ok := requestIndices[requestID]; ok {
+			manifest.Works[in.position(index)].JobID = jobID
 		}
 		if err := Write(dataDir, manifest); err != nil {
 			return fmt.Errorf("recording batch association for request %q: %w", requestID, err)
@@ -540,7 +545,8 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 		ownership.Works[i].Status = zotio.OwnershipNotOwned
 		priorID := priorJobs[request.RequestID]
 		// Keep even an unconfirmed receipt through other works' incremental writes.
-		manifest.Works[i].JobID = priorID
+		entry := &manifest.Works[in.position(i)]
+		entry.JobID = priorID
 		var found recovery
 		if priorID != "" {
 			var detail jobDetail
@@ -553,17 +559,19 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 		if found.jobID == "" {
 			switch {
 			case inspector != nil:
-				lookup := inspector.jobForRequest
-				if options.IdentityScope != "" {
-					lookup = inspector.jobForScopedRequest
+				var exists bool
+				switch {
+				case options.IdentityScope != "":
+					found.jobID, found.state, exists, found.err = inspector.jobForScopedRequest(ctx, request.RequestID)
+				case in.callerIDs[i]:
+					found.jobID, found.state, exists, found.err = inspector.jobForCallerRequest(ctx, request)
+				default:
+					found.jobID, found.state, exists, found.err = inspector.jobForRequest(ctx, request.RequestID)
 				}
-				jobID, state, exists, err := lookup(ctx, request.RequestID)
-				if err != nil {
-					found.err = fmt.Errorf("verifying prior submission for request %q: %w", request.RequestID, err)
-				} else if exists {
-					found.jobID, found.state = jobID, state
-				} else {
-					manifest.Works[i].JobID = ""
+				if found.err != nil {
+					found.err = fmt.Errorf("verifying prior submission for request %q: %w", request.RequestID, found.err)
+				} else if !exists {
+					entry.JobID = ""
 				}
 			case priorID != "" || (priorWorks[request.RequestID] && !storeAbsent):
 				found.err = fmt.Errorf("cannot prove no prior submission for request %q; refusing to resubmit", request.RequestID)
@@ -572,7 +580,7 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 		if found.jobID != "" || found.err != nil {
 			recovered[request.RequestID] = found
 			if found.jobID != "" {
-				manifest.Works[i].JobID = found.jobID
+				entry.JobID = found.jobID
 			}
 			continue
 		}
@@ -585,21 +593,22 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 		}
 		ownership.StalenessWarning = classified.StalenessWarning
 		for i, request := range unsubmitted {
-			ownership.Works[manifestIndices[request.RequestID]] = classified.Works[i]
+			ownership.Works[requestIndices[request.RequestID]] = classified.Works[i]
 		}
 	}
 	output := &SubmitOutput{BatchID: manifest.ID, Submitted: make([]Submission, 0, len(requests)), StalenessWarning: ownership.StalenessWarning}
 	for i, classification := range ownership.Works {
+		entry := &manifest.Works[in.position(i)]
 		switch classification.Status {
 		case zotio.OwnershipNotOwned:
 		case zotio.OwnershipOwnedWithPDF:
 			if !options.IncludeOwned {
-				manifest.Works[i].Status = "skipped_owned"
-				output.SkippedOwned = append(output.SkippedOwned, manifest.Works[i].Work)
+				entry.Status = "skipped_owned"
+				output.SkippedOwned = append(output.SkippedOwned, entry.Work)
 			}
 		case zotio.OwnershipOwnedMissingPDF:
-			manifest.Works[i].Status = "existing_item_attached"
-			existing := manifest.Works[i].Work
+			entry.Status = "existing_item_attached"
+			existing := entry.Work
 			existing.ZotioItemKey = classification.ItemKey
 			output.ExistingItem = append(output.ExistingItem, existing)
 		default:
@@ -637,6 +646,7 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 					errs[index] = found.err
 					return
 				}
+				results[index].Existing = true
 				adopt(found.jobID, found.state)
 				return
 			}
@@ -653,6 +663,7 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 			}
 			// Durable before the state read: a kill from here on must
 			// leave the association behind for the next retry.
+			results[index].Existing = submitted.Existing
 			adopt(submitted.JobID, "")
 			if errs[index] != nil {
 				return
@@ -676,10 +687,11 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 
 	var firstErr error
 	for index, result := range results {
-		manifestWorkIndex, ok := manifestIndices[requests[index].RequestID]
+		requestIndex, ok := requestIndices[requests[index].RequestID]
 		if !ok {
 			return nil, fmt.Errorf("batch manifest is missing request %q", requests[index].RequestID)
 		}
+		manifestWorkIndex := in.position(requestIndex)
 		manifestWork := &manifest.Works[manifestWorkIndex]
 		if result.JobID == "" {
 			output.Failed++
@@ -708,6 +720,11 @@ func Submit(ctx context.Context, caller Caller, dataDir string, requests []proto
 	}
 	if output.Failed > 1 && firstErr != nil {
 		firstErr = fmt.Errorf("%w; %d works failed — see papio batch report %s", firstErr, output.Failed, manifest.ID)
+	}
+	if len(in.lineErrors) != 0 {
+		output.LineErrors = in.lineErrors
+		output.Failed += len(in.lineErrors)
+		firstErr = errors.Join(firstErr, in.identifierErrors())
 	}
 	return output, firstErr
 }

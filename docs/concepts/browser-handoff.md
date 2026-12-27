@@ -366,6 +366,13 @@ Wiley `10.1002`/`10.1111`, OUP `10.1093`, Cambridge `10.1017`, and Nature
 `10.1038`. PsychiatryOnline `10.1176`, ACS `10.1021`, and Science `10.1126`
 already go before the library route without either setting.
 
+For a chapter that Crossref identifies by DOI, delegated mode also tries
+SpringerLink `10.1007`, Cambridge Core `10.1017`, Oxford Academic `10.1093`
+and Taylor & Francis eBooks `10.4324`/`10.1201` without OpenAthens. The
+publisher and LibKey routes use the chapter DOI, never the book DOI. An
+OpenURL fallback describes the chapter as `bookitem` and names the book
+separately.
+
 With an `openathens_domain`, *papio* wraps all these publisher-first routes in
 `https://go.openathens.net/redirector/<domain>?url=https://doi.org/<doi>`.
 It builds the URL from the configured domain and the job's validated DOI,

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"papio/internal/batch"
 	"papio/internal/bootstrap"
 	"papio/internal/ipc"
 	"papio/internal/job"
@@ -175,6 +176,90 @@ func TestBulkRefusesUnsafeOrMeaninglessRequests(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBulkLabelIntersectsReceiptsBeforeLimit(t *testing.T) {
+	system := testSystem(t)
+	router := Router(system)
+	other := bulkUnavailableJob(t, system, "wr_outside", "selected.example", job.TerminalReasonBrowserRejected)
+	first := bulkUnavailableJob(t, system, "wr_inside", "selected.example", job.TerminalReasonBrowserRejected)
+	second := bulkUnavailableJob(t, system, "wr_cohort", "other.example", job.TerminalReasonBrowserRejected)
+	label := "campaign_march"
+	for n, pair := range []struct{ label, id string }{{label, first}, {"campaign_march_2", other}} {
+		m := &batch.Manifest{SchemaVersion: batch.SchemaVersion, ID: fmt.Sprintf("batch-%032x", n), Label: pair.label,
+			Works: []batch.ManifestWork{{Status: "submitted", JobID: pair.id}}}
+		if err := batch.Write(system.Config.DataDir, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	if _, err := batch.New(system.Store).RecordCLIBatch(ctx, label, []batch.MemberOutcome{
+		{CanonicalKey: "first", JobID: first, Outcome: "joined"},
+		{CanonicalKey: "second", JobID: second, Outcome: "submitted"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	params := LabeledBulkParams{Label: label, BulkParams: BulkParams{Op: BulkRetry, DryRun: true}}
+	var page BulkPage
+	run := func() {
+		t.Helper()
+		if err := callMethod(t, router, "jobs.bulk_by_label_v1", params, &page); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	if len(page.Jobs) != 2 || slices.Contains(bulkIDs(page, "would_retry"), other) {
+		t.Fatalf("preview must match each member once: %+v", page)
+	}
+	params.Filter.Provider, params.Limit, params.DryRun = "selected.example", 1, false
+	params.Label = "missing"
+	run()
+	if len(page.Jobs) != 0 {
+		t.Fatalf("unknown label matched %+v", page)
+	}
+	params.Label = label
+	run()
+	if !slices.Equal(bulkIDs(page, "retried"), []string{first}) || page.Truncated {
+		t.Fatalf("retry = %+v", page)
+	}
+	requireState(t, system, job.StateResolving, first)
+	requireState(t, system, job.StateUnavailable, second, other)
+}
+
+func TestBulkLabelApprovalCannotExpandWhenManifestChanges(t *testing.T) {
+	system := testSystem(t)
+	router := Router(system)
+	first := bulkParkedJob(t, system, "wr_approved")
+	other := bulkParkedJob(t, system, "wr_unapproved")
+	manifest := &batch.Manifest{
+		SchemaVersion: batch.SchemaVersion, ID: "batch-0123456789abcdef0123456789abcdef",
+		Label: "Friday", Works: []batch.ManifestWork{{Status: "submitted", JobID: first}},
+	}
+	if err := batch.Write(system.Config.DataDir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	var page BulkPage
+	params := LabeledBulkParams{BulkParams: BulkParams{Op: BulkCancel, Filter: BulkFilter{Since: "24h"}}}
+	if err := callMethod(t, router, "jobs.bulk_by_label_v1", params, &page); err == nil || err.Code != "invalid_argument" {
+		t.Fatalf("empty label with a valid filter must fail, got %v", err)
+	}
+	params.Label = manifest.Label
+	if err := callMethod(t, router, "jobs.bulk_by_label_v1", params, &page); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(bulkIDs(page, "would_cancel"), []string{first}) || page.Approval == "" {
+		t.Fatalf("labeled preview: %+v", page)
+	}
+	manifest.Works = append(manifest.Works, batch.ManifestWork{Status: "submitted", JobID: other})
+	if err := batch.Write(system.Config.DataDir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	approve := BulkParams{Op: BulkCancel, Approval: page.Approval}
+	if err := callMethod(t, router, "jobs.bulk_v1", approve, &page); err != nil {
+		t.Fatal(err)
+	}
+	requireState(t, system, job.StateCancelled, first)
+	requireState(t, system, job.StateAwaitingHuman, other)
 }
 
 func TestBulkSinceConsumerAndLimit(t *testing.T) {

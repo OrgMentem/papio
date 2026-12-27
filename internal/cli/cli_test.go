@@ -138,9 +138,6 @@ func TestSearchCommandAllowsSnowballWithoutQuery(t *testing.T) {
 			t.Fatalf("missing --%s flag", name)
 		}
 	}
-	if got := command.Flags().Lookup("cited-by").Usage; !strings.Contains(got, "backward references") || !strings.Contains(got, "cited_by:") {
-		t.Fatalf("cited-by help = %q", got)
-	}
 }
 
 func TestSearchCommandRendersConfidentMatchMarker(t *testing.T) {

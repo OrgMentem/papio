@@ -19,7 +19,7 @@ import (
 // that failed. A skipped row is a refusal the output explains, not a failure.
 var errBulkIncomplete = errors.New("some jobs failed")
 
-var bulkFilterFlags = []string{"state", "reason", "terminal-reason", "provider", "since", "consumer"}
+var bulkFilterFlags = []string{"state", "reason", "terminal-reason", "provider", "since", "consumer", "label"}
 
 // addBulkFilter gives a one-job command a second form: filter flags instead of
 // a job id apply the same verb to every matching job. The one-job form keeps
@@ -30,6 +30,7 @@ var bulkFilterFlags = []string{"state", "reason", "terminal-reason", "provider",
 // exactly the jobs that preview listed.
 func addBulkFilter(opt *options, command *cobra.Command, op string) {
 	var filter api.BulkFilter
+	var label string
 	var limit int
 	var dryRun bool
 	var approval string
@@ -53,7 +54,7 @@ func addBulkFilter(opt *options, command *cobra.Command, op string) {
 			params.Approval = approval
 		} else {
 			if !filtered {
-				return usagef("a job id or at least one of --state, --reason, --terminal-reason, --provider, --since, --consumer is required")
+				return usagef("a job id or at least one of --state, --reason, --terminal-reason, --provider, --since, --consumer, --label is required")
 			}
 			if limit < 0 {
 				return usagef("--limit must not be negative")
@@ -68,10 +69,19 @@ func addBulkFilter(opt *options, command *cobra.Command, op string) {
 		if flags.Changed("revision") {
 			return usagef("--revision belongs to one job; the filter form reads each job's current revision")
 		}
+		method := "jobs.bulk_v1"
+		var request any = params
+		if flags.Changed("label") {
+			if strings.TrimSpace(label) == "" {
+				return usagef("--label requires a nonempty batch label")
+			}
+			method = "jobs.bulk_by_label_v1"
+			request = api.LabeledBulkParams{BulkParams: params, Label: strings.TrimSpace(label)}
+		}
 		var page api.BulkPage
-		if err := opt.call(cmd.Context(), "jobs.bulk_v1", params, &page); err != nil {
+		if err := opt.call(cmd.Context(), method, request, &page); err != nil {
 			if isUnknownMethod(err) {
-				return daemonUpgradeRequired("jobs.bulk_v1")
+				return daemonUpgradeRequired(method)
 			}
 			return err
 		}
@@ -95,6 +105,7 @@ func addBulkFilter(opt *options, command *cobra.Command, op string) {
 	flags.StringVar(&filter.Provider, "provider", "", "act on jobs from this provider host or source; '*.example.com' adds the subdomains")
 	flags.StringVar(&filter.Since, "since", "", "act on jobs last updated within a duration (24h, 7d) or since an RFC3339 time")
 	flags.StringVar(&filter.Consumer, "consumer", "", "act on jobs submitted under this consumer name")
+	flags.StringVar(&label, "label", "", "act only on members of batches with this exact label or campaign ID")
 	flags.IntVar(&limit, "limit", job.ListLimitDefault, "maximum jobs to act on (1-500)")
 	flags.BoolVar(&dryRun, "dry-run", false, "list the jobs a filter would act on without changing them")
 	if op == api.BulkCancel {

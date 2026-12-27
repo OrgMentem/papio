@@ -183,12 +183,42 @@ func TestAcquireBatchCreatesReportableCLICompatibleManifest(t *testing.T) {
 		t.Fatalf("batch report = %+v", report)
 	}
 
+	// The same ownership replies must still line up after two unreadable rows.
+	mixed := callTool(t, c, "papio_acquire_batch", map[string]any{
+		"works": []any{"1234567890", "10.1000/newer", "not an identifier", "PMID:1234567890", "arXiv:2601.12345v3"},
+	})
+	var partial batch.SubmitOutput
+	first, ok := mixed.Content[0].(mcplib.TextContent)
+	if !ok || !mixed.IsError || json.Unmarshal([]byte(first.Text), &partial) != nil || len(partial.Submitted) != 2 || partial.Failed != 2 {
+		t.Fatalf("mixed identifier result = %+v", mixed)
+	}
+	if len(partial.LineErrors) != 2 || partial.LineErrors[0].Line != 1 || partial.LineErrors[1].Line != 3 ||
+		len(partial.SkippedOwned) != 1 || partial.SkippedOwned[0].Identifiers.PMID != "1234567890" ||
+		len(partial.ExistingItem) != 1 || partial.ExistingItem[0].Identifiers.ArXiv != "2601.12345v3" {
+		t.Fatalf("misaligned identifier result = %+v", partial)
+	}
+	report, err = api.BatchReport(context.Background(), system, partial.BatchID)
+	if err != nil || len(report.Works) != 5 || report.Works[0].FailureClass != "invalid_identifier" ||
+		report.Works[1].JobID != partial.Submitted[0].JobID || report.Works[2].FailureClass != "invalid_identifier" ||
+		report.Works[3].Outcome != batch.OutcomeSkippedOwned || report.Works[4].JobID != partial.Submitted[1].JobID {
+		t.Fatalf("mixed report = %+v, %v", report, err)
+	}
+
 	if res := callTool(t, c, "papio_acquire_batch", map[string]any{"works": []any{map[string]any{"doi": "10.1000/x"}}, "tags": []any{"papio:x"}}); !res.IsError {
 		t.Fatal("papio_acquire_batch accepted a reserved tag")
 	}
-	capResult := callTool(t, c, "papio_acquire_batch", map[string]any{"works": make([]any, 51)})
-	if !capResult.IsError {
-		t.Fatalf("batch cap result should error: %+v", capResult)
+	before := len(fake.calls)
+	for _, works := range []any{
+		make([]any, 51),
+		"1234567890\n" + strings.Repeat("10.1000/item\n", 50),
+		"1234567890\nbad\n",
+		[]any{"10.1000/valid", map[string]any{"doi": "10.1000/typo", "titel": "Typo"}},
+		[]any{"10.1000/one", "https://doi.org/10.1000/ONE"},
+	} {
+		res := callTool(t, c, "papio_acquire_batch", map[string]any{"works": works})
+		if !res.IsError || len(fake.calls) != before {
+			t.Fatalf("invalid batch reached the daemon or succeeded: %+v", res)
+		}
 	}
 }
 

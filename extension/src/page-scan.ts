@@ -162,6 +162,11 @@ export function scanDocument(root: Document | Element | string = document, tabUR
     // names a supplement or a cited-by list, not the article whose DOI it
     // contains, and trimming the tail would yield that article.
     if (NON_ARTICLE_SEGMENTS.test(path)) return null;
+    // Taylor & Francis chapter URLs put a slug after the chapter DOI.
+    if ((host === "taylorfrancis.com" || host === "www.taylorfrancis.com") && /^\/(?:pdf\/)?chapters\//i.test(path)) {
+      const chapter = /^\/(?:pdf\/)?chapters\/(?:edit|mono)\/(10\.(?:4324|1201)\/[a-z0-9._-]+-\d+)(?:\/[^/]+)?\/?$/i.exec(decodeSafe(path));
+      return chapter?.[1] === undefined ? null : qualifyDOI(chapter[1], false);
+    }
     // Cochrane puts the review's views, languages, sections and PDF file below
     // its DOI, so the generic rules would read `…pub2/full/fr`,
     // `…pub2/information` or `…pub2/pdf/CDSR/CD013850/CD013850` as DOIs.

@@ -81,6 +81,62 @@ func TestInboxRetryRedrivesAStaleParkedJob(t *testing.T) {
 	}
 }
 
+// Snapshot checks run before the recovery write. Simulate a second client
+// replacing the row after that check, including reuse of revision one.
+func TestInboxRetryFencesTheExactActionAtCommit(t *testing.T) {
+	ctx := context.Background()
+	system, stopped, _ := terminalAdvisorySystem(t, "wr_retry_aba_stopped")
+	system.Config.Browser.OpenURLBase = "https://resolver.example.edu/openurl"
+	parked := bulkParkedJob(t, system, "wr_retry_aba_parked")
+	ageActions(t, system, system.Config.Actions.EffectiveActionStaleAfter()+time.Hour)
+	service := recoveryService(system)
+	for _, id := range []string{stopped, parked} {
+		old := *inboxAction(t, system, id).HumanAction
+		if err := system.Jobs.ResolveHumanAction(ctx, old.ActionID, "cancelled"); err != nil {
+			t.Fatal(err)
+		}
+		nextID, err := system.Jobs.OpenHumanAction(ctx, id, old.ActionKind, "replacement", job.Access(false, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := openActionByID(t, system, nextID)
+		if next.ID == old.ActionID || next.Revision != old.Revision {
+			t.Fatalf("expected replacement at the same revision: %+v -> %+v", old, next)
+		}
+		if err := service.RetryAction(ctx, old); !job.IsConflict(err) {
+			t.Fatalf("retry on replaced %s = %v, want conflict", old.JobState, err)
+		}
+		requireState(t, system, old.JobState, id)
+		if got := inboxAction(t, system, id); got.HumanAction.ActionID != nextID {
+			t.Fatalf("replacement no longer open: %+v", got)
+		}
+	}
+}
+
+func TestInboxRetryBatchFencesEachRevision(t *testing.T) {
+	system := testSystem(t)
+	system.Config.Browser.OpenURLBase = "https://resolver.example.edu/openurl"
+	one := bulkParkedJob(t, system, "wr_retry_batch_one")
+	two := bulkParkedJob(t, system, "wr_retry_batch_two")
+	ageActions(t, system, system.Config.Actions.EffectiveActionStaleAfter()+time.Hour)
+	stale, current := inboxAction(t, system, one), inboxAction(t, system, two)
+	var page struct {
+		Results []TriageBatchResult `json:"results"`
+	}
+	if rpcErr := callMethod(t, Router(system), TriageBatchMethod, TriageBatchParams{Entries: []TriageBatchEntry{
+		{ItemID: stale.ID, Op: "retry", ExpectedRevision: stale.HumanAction.Revision + 1},
+		{ItemID: current.ID, Op: "retry", ExpectedRevision: current.HumanAction.Revision},
+	}}, &page); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if len(page.Results) != 2 || page.Results[0].Outcome != "conflict" || page.Results[1].Outcome != "applied" || page.Results[1].JobID != two {
+		t.Fatalf("batch outcomes = %+v", page.Results)
+	}
+	if inboxAction(t, system, one).ID != stale.ID || inboxAction(t, system, two).ID == current.ID {
+		t.Fatal("retry must replace only the action whose revision matched")
+	}
+}
+
 func TestInboxRetryReopensAStoppedJob(t *testing.T) {
 	system, id, _ := terminalAdvisorySystem(t, "wr_inbox_stopped")
 	item := inboxAction(t, system, id)

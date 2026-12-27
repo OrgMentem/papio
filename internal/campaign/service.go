@@ -75,10 +75,12 @@ type Status struct {
 	NextAttemptAt string      `json:"next_attempt_at,omitempty"`
 }
 
-// Service advances started campaigns inside the daemon. All of its durable
-// state is in the campaign manifests, so a restart loses nothing.
+// Service advances started campaigns and reconciles durable milestones from
+// submission receipts, including those written by manual runs.
 type Service struct {
 	Caller batch.Caller
+	Store  *store.Store
+	Paused func(context.Context) bool
 	// Config is the configuration the daemon runs with. Its jobs and
 	// ownership lookups use this one.
 	Config config.Config
@@ -134,6 +136,7 @@ func (s *Service) RunDue(ctx context.Context) error {
 	}
 	var fresh, standing []error
 	logged := map[string]string{}
+	paused := s.Paused != nil && s.Paused(ctx)
 	for _, entry := range entries {
 		id, ok := strings.CutSuffix(entry.Name(), ".json")
 		if !ok || entry.IsDir() || !ValidID(id) {
@@ -142,7 +145,7 @@ func (s *Service) RunDue(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		started, err := s.advance(ctx, id)
+		started, err := s.advance(ctx, id, paused)
 		if err == nil {
 			continue
 		}
@@ -169,14 +172,19 @@ func (s *Service) MaintenanceFailure() error { return s.failure }
 
 // advance runs one campaign's step and reports whether it is a started one.
 // Waiting, paused and policy-changed campaigns are not errors.
-func (s *Service) advance(ctx context.Context, id string) (bool, error) {
+func (s *Service) advance(ctx context.Context, id string, paused bool) (bool, error) {
 	path, err := Path(s.Config.DataDir, id)
 	if err != nil {
 		return false, err
 	}
-	// Look before locking, so a campaign nobody started is never touched.
-	if manifest, err := Load(path, id); err != nil || !manifest.due() {
+	// A pause gates submission only. Receipts are immutable: once there is
+	// nothing to submit we can observe them without taking the writer lock.
+	manifest, err := Load(path, id)
+	if err != nil {
 		return false, err
+	}
+	if paused || !manifest.due() {
+		return manifest.AutoAdvance != nil, s.recordProgress(ctx, manifest)
 	}
 	unlock, locked, err := tryLock(path + ".lock")
 	if err != nil {
@@ -187,27 +195,35 @@ func (s *Service) advance(ctx context.Context, id string) (bool, error) {
 	}
 	defer unlock()
 	// The approval, pause and receipts that count are those read under the lock.
-	manifest, err := Load(path, id)
-	if err != nil || !manifest.due() {
+	manifest, err = Load(path, id)
+	if err != nil {
 		return false, err
 	}
+	if manifest.due() {
+		err = s.submit(ctx, manifest)
+	}
+	// Activity failures must never put an acknowledged chunk back on retry.
+	return manifest.AutoAdvance != nil, errors.Join(err, s.recordProgress(ctx, manifest))
+}
+
+func (s *Service) submit(ctx context.Context, manifest *Manifest) error {
 	if err := s.checkPolicy(manifest); errors.Is(err, ErrPolicyChanged) || errors.Is(err, ErrModeNarrowed) {
-		return true, nil
+		return nil
 	} else if err != nil {
-		return true, err
+		return err
 	}
 	auto := manifest.AutoAdvance
 	if next, err := time.Parse(time.RFC3339Nano, auto.NextAttemptAt); err == nil && s.now().Before(next) {
-		return true, errors.New(auto.LastError)
+		return errors.New(auto.LastError)
 	}
-	step, err := SubmitNext(ctx, s.Caller, s.Config, manifest)
+	step, err := submitNext(ctx, s.Caller, s.Config, manifest, "scheduler")
 	var full *WindowFullError
 	if errors.As(err, &full) {
 		if auto.LastError == "" {
-			return true, nil
+			return nil
 		}
 		auto.ClearFailure() // Reading the jobs works again.
-		return true, Write(s.Config.DataDir, manifest)
+		return Write(s.Config.DataDir, manifest)
 	}
 	if err == nil && step != nil {
 		err = step.Err()
@@ -215,15 +231,15 @@ func (s *Service) advance(ctx context.Context, id string) (bool, error) {
 	// A daemon that is stopping interrupts the chunk; that is not a failure,
 	// and the next start finishes it from its receipts.
 	if err == nil || errors.Is(ctx.Err(), context.Canceled) {
-		return true, err
+		return err
 	}
 	auto.LastError = oneLine(err)
 	auto.NextAttemptAt = store.FormatTime(s.now().Add(retryDelay(auto.Failures)))
 	auto.Failures++
 	if writeErr := Write(s.Config.DataDir, manifest); writeErr != nil {
-		return true, errors.Join(errors.New(auto.LastError), writeErr)
+		return errors.Join(errors.New(auto.LastError), writeErr)
 	}
-	return true, errors.New(auto.LastError)
+	return errors.New(auto.LastError)
 }
 
 // due reports whether the daemon has authority and work left to submit.
@@ -321,11 +337,7 @@ func (s *Service) status(ctx context.Context, manifest *Manifest) (*Status, erro
 	status := &Status{
 		CampaignID: manifest.ID, Paused: manifest.Paused, ActiveWindow: Window,
 		Submission: Submission{Works: len(manifest.Works), Chunks: len(manifest.Chunks), Complete: next < 0},
-		Acquisition: Acquisition{
-			Jobs: progress.Jobs, Active: progress.Active, Waiting: progress.Waiting,
-			Finished: progress.Jobs - progress.Active - progress.Waiting,
-			Complete: next < 0 && progress.Active == 0 && progress.Waiting == 0,
-		},
+		Acquisition: progress.acquisition(next < 0),
 	}
 	for _, chunk := range manifest.Chunks {
 		if chunk.State == ChunkAcknowledged {

@@ -106,18 +106,10 @@ type ArtifactResult struct {
 	Artifact *job.Artifact `json:"artifact"`
 }
 
-// BundleResult is the bundle.export result. Bundle is deliberately nil from
-// bundle.export and populated only by bundle.export_v2.
-//
-// The exported document became acquisition-bundle/2, which adds
-// candidate.entitlement. internal/ipc decodes results with
-// DisallowUnknownFields and encoding/json applies that recursively, so a bundle
-// body carrying an entitlement makes an older papio CLI reject the whole
-// bundle.export response — one binary is CLI, daemon, and native host, so that
-// skew is routine. Returning the body under a new method name is the same rule
-// the ratified list follows: additive evolution gets a new method, never a
-// widened result. The field stays declared so a NEW CLI can still decode an
-// OLD daemon's populated response on the unknown_method fallback path.
+// BundleResult always points at the full export. IPC rejects unknown fields
+// recursively, so older methods withhold a body newer than their decoder:
+// bundle.export returns only the path, bundle.export_v2 includes v2 documents,
+// and bundle.export_v3 includes both v2 and v3 documents.
 type BundleResult struct {
 	Path   string                      `json:"path"`
 	Bundle *protocol.AcquisitionBundle `json:"bundle"`
@@ -420,7 +412,10 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return runWatch(ctx, raw, system)
 		},
 		"triage.snapshot": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return triageSnapshot(ctx, raw, system)
+			return triageSnapshot(ctx, raw, system, false)
+		},
+		"triage.snapshot_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return triageSnapshot(ctx, raw, system, true)
 		},
 		"triage.counts": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return triageCounts(ctx, raw, system)
@@ -552,7 +547,10 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return cancelJob(ctx, raw, system)
 		},
 		"jobs.bulk_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return bulkJobs(ctx, raw, system, approvals)
+			return bulkJobs(ctx, raw, system, approvals, false)
+		},
+		"jobs.bulk_by_label_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return bulkJobs(ctx, raw, system, approvals, true)
 		},
 		"jobs.retry": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return retryJob(ctx, raw, system)
@@ -564,7 +562,13 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return listActionsV2(ctx, raw, system)
 		},
 		"actions.list_v3": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return listActionsV3(ctx, raw, system)
+			return listAttributedActions(ctx, raw, system, false)
+		},
+		"actions.list_v4": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return listAttributedActions(ctx, raw, system, true)
+		},
+		"actions.show_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return showAction(ctx, raw, system)
 		},
 		"actions.open": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return openActions(ctx, raw, system)
@@ -636,7 +640,10 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return exportBundle(ctx, raw, system)
 		},
 		"bundle.export_v2": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return exportBundleV2(ctx, raw, system)
+			return exportBundleWithBody(ctx, raw, system, false)
+		},
+		"bundle.export_v3": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return exportBundleWithBody(ctx, raw, system, true)
 		},
 		"profile.snapshot_v1": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return profileSnapshot(ctx, raw, system)
@@ -2116,10 +2123,13 @@ func exportBundle(ctx context.Context, raw json.RawMessage, system *bootstrap.Sy
 	return marshal(BundleResult{Path: path})
 }
 
-func exportBundleV2(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+func exportBundleWithBody(ctx context.Context, raw json.RawMessage, system *bootstrap.System, supportsComponents bool) ([]byte, *ipc.RPCError) {
 	path, result, rpcErr := exportBundleFile(ctx, raw, system)
 	if rpcErr != nil {
 		return nil, rpcErr
+	}
+	if !supportsComponents && result.SchemaVersion != protocol.AcquisitionBundleSchemaVersionV2 {
+		result = nil
 	}
 	return marshal(BundleResult{Path: path, Bundle: result})
 }
@@ -2428,14 +2438,14 @@ func browserResolveEffectPermit(ctx context.Context, raw json.RawMessage, system
 	return marshal(map[string]any{"resolved": true, "permit_id": params.PermitID})
 }
 
-// searchDiscovery maps strict RPC input to the bounded OpenAlex client.
+// searchDiscovery maps strict RPC input to the configured discovery sources.
 func searchDiscovery(ctx context.Context, raw json.RawMessage, system *bootstrap.System, v2 bool) ([]byte, *ipc.RPCError) {
 	var params discovery.SearchParams
 	if err := ipc.DecodeParams(raw, &params); err != nil {
 		return badParams(err)
 	}
 	if strings.TrimSpace(params.Query) == "" && !params.HasCitationSnowball() {
-		return badParams(errors.New("query is required unless a citation snowball DOI is supplied"))
+		return badParams(errors.New("query is required unless a citation snowball DOI or PMID is supplied"))
 	}
 	if system == nil || system.Discovery == nil {
 		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "discovery is not configured"}
@@ -2550,6 +2560,9 @@ func failure(err error) ([]byte, *ipc.RPCError) {
 	var actionKind *job.ErrHumanActionKind
 	var notCancelled *job.ErrDismissNotCancelled
 	switch {
+	case errors.Is(err, bundle.ErrComponent):
+		log.Printf("rpc bundle component verification: %v", err)
+		return nil, &ipc.RPCError{Code: "precondition_failed", Message: "cannot verify all bundle PDFs; check the components in papio jobs receipt and restore any missing or damaged files before exporting"}
 	case errors.Is(err, app.ErrCompensationIncomplete):
 		// A committed change takes precedence over any wrapped cause that
 		// would otherwise report not_found or conflict and invite a retry.

@@ -2157,6 +2157,10 @@ func testAcceptedIdentityReviewResumes(t *testing.T, candidateSource, wantVersio
 		actions[0].CandidateID <= 0 || actions[0].QuarantinePath == "" || len(actions[0].QuarantineSHA256) != 64 || actions[0].Revision != 1 {
 		t.Fatalf("review action = %+v, %v", actions, err)
 	}
+	reviews, _, err := jobs.ReviewActions(context.Background(), true, "", 1, actions[0].ID)
+	if err != nil || len(reviews) != 1 || reviews[0].ReviewEvidence == nil || reviews[0].ReviewEvidence.Text != "2000 characters" {
+		t.Fatalf("ordinary parked review evidence = %+v, %v", reviews, err)
+	}
 	if candidateSource != "fixture" {
 		if _, err := jobs.S.DB().ExecContext(context.Background(), `UPDATE candidates SET source = ? WHERE id = ?`, candidateSource, actions[0].CandidateID); err != nil {
 			t.Fatal(err)
@@ -2514,6 +2518,13 @@ func TestAcceptedForeignDOIReviewPromotesTheAcceptedBytes(t *testing.T) {
 	if err != nil || parked.State != job.StateNeedsReview || len(actions) != 1 || actions[0].Kind != "verify_identity" ||
 		!strings.Contains(actions[0].Detail, "10.2307/48596942") || len(actions[0].QuarantineSHA256) != 64 {
 		t.Fatalf("unaccepted foreign-DOI bytes: job=%+v actions=%+v err=%v; want needs_review on one verify_identity", parked, actions, err)
+	}
+	reviews, _, err := jobs.ReviewActions(ctx, true, "", 1, actions[0].ID)
+	if err != nil || len(reviews) != 1 || reviews[0].ReviewEvidence == nil {
+		t.Fatalf("missing parked evidence: %+v, %v", reviews, err)
+	}
+	if e := reviews[0].ReviewEvidence; !e.ForeignDOI || e.FoundDOI != "10.2307/48596942" || e.RequestedDOI != parked.Work.DOI {
+		t.Fatalf("parked DOI comparison = %+v", e)
 	}
 	resolution, err := jobs.ResolveReviewCAS(ctx, job.ResolveReviewInput{
 		ActionID: actions[0].ID, Verdict: "accept", ExpectedRevision: actions[0].Revision,

@@ -219,6 +219,7 @@ func TestPubMedPacingStaysWithinTheDocumentedTier(t *testing.T) {
 		{"keyless", shipped, shipped, 3},
 		{"keyed", keyed, Source{APIKey: keyed.APIKey, RatePerSec: PubMedKeyedRatePerSec, Burst: PubMedKeyedBurst}, 10},
 		{"keyed, operator's own rate", custom, custom, 10},
+		{"keyed, excessive burst", Source{APIKey: keyed.APIKey, RatePerSec: 9, Burst: 3}, Source{APIKey: keyed.APIKey, RatePerSec: PubMedKeyedRatePerSec, Burst: PubMedKeyedBurst}, 10},
 		// A rate written for a key, sent while that key is unavailable.
 		{"keyless, operator's keyed rate", Source{RatePerSec: 5, Burst: 1}, shipped, 3},
 		{"keyless, unpaced", Source{}, Source{RatePerSec: PubMedKeylessRatePerSec, Burst: PubMedKeylessBurst}, 3},

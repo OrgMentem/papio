@@ -29,7 +29,8 @@ const batchJSONLFixture = `{"doi":"10.1000/Bare","title":"Bare work","authors":[
 const batchRISFixture = "\ufeff\r\nTY  - JOUR\r\nTI  - First work\r\nAU  - Ada Lovelace\r\nPY  - 2024\r\nDO  - https://doi.org/10.1000/First\r\nER  - \r\n\r\nTY  - JOUR\r\nTI  - Second work\r\nAU  - Grace Hopper\r\nPY  - 2025\r\nDO  - doi:10.1000/Second\r\nER  - \r\n\r\n"
 
 func TestParseBatchAcceptsBareAndDiscoveredWork(t *testing.T) {
-	requests, err := parseBatch(strings.NewReader(batchJSONLFixture))
+	input, err := parseBatch(strings.NewReader(batchJSONLFixture))
+	requests := input.Requests
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,8 +52,9 @@ func TestParseBatchAcceptsBareAndDiscoveredWork(t *testing.T) {
 }
 
 func TestParseBatchAcceptsSearchJSONArray(t *testing.T) {
-	requests, err := parseBatch(strings.NewReader(`[{"work":{"doi":"10.1000/one"}},{"work":{"doi":"10.1000/two"}}]
+	input, err := parseBatch(strings.NewReader(`[{"work":{"doi":"10.1000/one"}},{"work":{"doi":"10.1000/two"}}]
 `))
+	requests := input.Requests
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +79,8 @@ func TestParseBatchRejectsMoreThanFiftyWorks(t *testing.T) {
 }
 
 func TestParseBatchInputRIS(t *testing.T) {
-	requests, err := parseBatchInput("references.ris", strings.NewReader(batchRISFixture))
+	input, err := parseBatchInput("references.ris", strings.NewReader(batchRISFixture))
+	requests := input.Requests
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +373,8 @@ func TestAcquireSubmitFallsBackToLegacyDaemon(t *testing.T) {
 const identifierListFixture = "# reading list\n10.1000/Alpha\n\nhttps://doi.org/10.1000/Beta\narXiv:2601.12345v2\n  PMID: 12345678  \nhttps://pubmed.ncbi.nlm.nih.gov/87654321/\n"
 
 func TestParseBatchInputIdentifierList(t *testing.T) {
-	requests, err := parseBatchInput("dois.txt", strings.NewReader(identifierListFixture))
+	input, err := parseBatchInput("dois.txt", strings.NewReader(identifierListFixture))
+	requests := input.Requests
 	if err != nil {
 		t.Fatalf("parseBatchInput: %v", err)
 	}
@@ -385,22 +389,19 @@ func TestParseBatchInputIdentifierList(t *testing.T) {
 	}
 }
 
-func TestParseBatchInputIdentifierListRefusesWholeFile(t *testing.T) {
-	for name, input := range map[string]string{
-		"bare ten digits": "10.1000/ok\n1234567890\n",
-		"unparseable":     "10.1000/ok\n10.1000/also-ok\nnot an identifier\n",
-	} {
-		_, err := parseBatchInput("list.txt", strings.NewReader(input))
-		lines := strings.Count(strings.TrimSpace(input), "\n") + 1
-		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("line %d", lines)) {
-			t.Fatalf("%s: error = %v, want line %d", name, err, lines)
+func TestParseBatchInputIdentifierListAllInvalid(t *testing.T) {
+	_, err := parseBatchInput("list.txt", strings.NewReader("# list\n1234567890\n\nnot an identifier\n"))
+	for _, want := range []string{"line 2", "PMID:", "ISBN:", "line 4"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want %q", err, want)
 		}
 	}
 }
 
 func TestParseBatchInputIdentifierListRefusesMoreThanFifty(t *testing.T) {
 	var b strings.Builder
-	for i := 0; i < 51; i++ {
+	b.WriteString("1234567890\n")
+	for i := range 50 {
 		fmt.Fprintf(&b, "10.1000/item%d\n", i)
 	}
 	if _, err := parseBatchInput("list.txt", strings.NewReader(b.String())); err == nil || !strings.Contains(err.Error(), "maximum of 50") {
@@ -409,7 +410,8 @@ func TestParseBatchInputIdentifierListRefusesMoreThanFifty(t *testing.T) {
 }
 
 func TestParseBatchInputJSONLStillJSONLWhenFirstByteIsBrace(t *testing.T) {
-	requests, err := parseBatchInput("works.txt", strings.NewReader(batchJSONLFixture))
+	input, err := parseBatchInput("works.txt", strings.NewReader(batchJSONLFixture))
+	requests := input.Requests
 	if err != nil || len(requests) != 2 {
 		t.Fatalf("requests = %d, err = %v; want the 2 JSONL works", len(requests), err)
 	}
@@ -421,7 +423,8 @@ func TestParseBatchInputJSONLStillJSONLWhenFirstByteIsBrace(t *testing.T) {
 // Editors on Windows prefix UTF-8 files with a byte-order mark. Every other
 // batch format reads past it, so JSONL must too.
 func TestParseBatchInputAcceptsJSONLByteOrderMark(t *testing.T) {
-	requests, err := parseBatchInput("works.jsonl", strings.NewReader("\ufeff"+`{"doi":"10.1000/first"}`+"\n"+`{"doi":"10.1000/second"}`+"\n"))
+	input, err := parseBatchInput("works.jsonl", strings.NewReader("\ufeff"+`{"doi":"10.1000/first"}`+"\n"+`{"doi":"10.1000/second"}`+"\n"))
+	requests := input.Requests
 	if err != nil {
 		t.Fatal(err)
 	}

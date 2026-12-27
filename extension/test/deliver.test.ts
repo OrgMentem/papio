@@ -77,6 +77,15 @@ test("doiFromURL reads real provider PDF URLs without absorbing route suffixes",
   expect(doiFromURL("https://doi.org/10.1002/prefer")).toBe("10.1002/prefer");
 });
 
+test("Taylor & Francis chapter links stop before the slug and refuse conflicting evidence", () => {
+  const path = "https://www.taylorfrancis.com/chapters/edit/10.4324/9780306406157-5/streams-flood-plains";
+  expect(doiFromURL(path)).toBe("10.4324/9780306406157-5");
+  expect(doiFromURL(path.replace("/chapters/", "/pdf/chapters/"))).toBe("10.4324/9780306406157-5");
+  expect(doiFromURL(path + "?doi=10.4324/9780306406157")).toBeUndefined();
+  expect(doiFromURL(path + "/supplement/figure.pdf")).toBeUndefined();
+  expect(doiFromURL(path.replace("6157-5", "6157"))).toBeUndefined();
+});
+
 // The cardinal failure this project refuses: a wrong document filed under a
 // right citation. ACM publishes supplements in the ARTICLE's DOI namespace, so
 // "strip the trailing junk" would yield the article's real DOI and file an

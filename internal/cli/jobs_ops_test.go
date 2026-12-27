@@ -179,7 +179,7 @@ func TestJobsListStateFilterRejectsUnknownStatesAndForgivesHyphens(t *testing.T)
 func TestActionsListTextShowsTheRevisionColumn(t *testing.T) {
 	var out, errOut bytes.Buffer
 	root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
-		if method != "actions.list_v3" {
+		if method != "actions.list_v4" {
 			t.Fatalf("unexpected method %q", method)
 		}
 		*result.(*api.ActionsPageV3) = api.ActionsPageV3{Actions: []api.ActionRow{{

@@ -58,10 +58,31 @@ func TestBulkJobCommandsSendTheirFilter(t *testing.T) {
 	}
 }
 
+func TestBulkCommandsScopeToLabelWithoutAnUnfilteredFallback(t *testing.T) {
+	for _, op := range []string{"retry", "cancel", "redrive"} {
+		var out, errOut bytes.Buffer
+		var called bool
+		root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, method string, params, result any) error {
+			p, ok := params.(api.LabeledBulkParams)
+			if !ok || method != "jobs.bulk_by_label_v1" || p.Op != op || p.Label != "March" || !p.DryRun {
+				t.Fatalf("unsafe selection on %s: %+v", method, params)
+			}
+			called = true
+			return nil
+		})
+		root.SetArgs([]string{"jobs", op, "--label", "March", "--dry-run"})
+		if err := root.Execute(); err != nil || !called {
+			t.Fatalf("%s by label: %v: %s", op, err, errOut.String())
+		}
+	}
+}
+
 func TestBulkJobCommandsRefuseAmbiguousUse(t *testing.T) {
 	for _, args := range [][]string{
 		{"jobs", "retry"},
 		{"jobs", "retry", "--dry-run"},
+		{"jobs", "retry", "--label", " ", "--provider", "example.org"},
+		{"jobs", "cancel", "--label", "weekly", "--confirm", "approval_1"},
 		{"jobs", "retry", "job_1", "--reason", "no_route"},
 		{"jobs", "retry", "job_1", "--dry-run"},
 		{"jobs", "cancel", "--provider", "a.example", "--confirm", "approval_1"},

@@ -62,6 +62,7 @@ type ManifestWork struct {
 	Status    string               `json:"status"`
 	Work      protocol.WorkRequest `json:"work"`
 	Error     string               `json:"error,omitempty"`
+	InputLine int                  `json:"input_line,omitempty"`
 }
 
 // Report is a live digest formed by joining a manifest with durable jobs/events.
@@ -148,22 +149,38 @@ type Jobs interface {
 	Candidates
 }
 
-// NewManifest returns a stable batch identity for the date and sorted work
-// identity set. The caller assigns per-work request IDs using RequestID.
+// NewManifest assigns deterministic IDs to a batch of generated requests.
 func NewManifest(requests []protocol.WorkRequest, label, collection string, now time.Time) *Manifest {
-	id := ID(requests, now)
-	works := make([]ManifestWork, len(requests))
-	for i, request := range requests {
-		request.RequestID = RequestID(id, request)
-		request.Collection = strings.TrimSpace(collection)
-		works[i] = ManifestWork{RequestID: request.RequestID, Status: "submitted", Work: request}
+	return Input{Requests: requests}.manifest(label, collection, now, "")
+}
+
+func (in Input) manifest(label, collection string, now time.Time, scope string) *Manifest {
+	var id string
+	if scope == "" {
+		id = in.id(now)
+	} else {
+		id = ScopedID(in.Requests, now, scope)
+	}
+	collection = strings.TrimSpace(collection)
+	works := make([]ManifestWork, len(in.Requests)+len(in.lineErrors))
+	for _, failure := range in.lineErrors {
+		works[failure.position] = ManifestWork{Status: "submission_failed", InputLine: failure.Line, Error: failure.Error()}
+	}
+	for i, request := range in.Requests {
+		if !in.callerIDs[i] {
+			request.RequestID = RequestID(id, request)
+		}
+		if collection != "" {
+			request.Collection = collection
+		}
+		works[in.position(i)] = ManifestWork{RequestID: request.RequestID, Status: "submitted", Work: request}
 	}
 	return &Manifest{
 		SchemaVersion: SchemaVersion,
 		ID:            id,
 		CreatedAt:     now.UTC().Format(time.RFC3339),
 		Label:         strings.TrimSpace(label),
-		Collection:    strings.TrimSpace(collection),
+		Collection:    collection,
 		Works:         works,
 	}
 }
@@ -171,9 +188,18 @@ func NewManifest(requests []protocol.WorkRequest, label, collection string, now 
 // ID derives a deterministic identity from the local calendar date and the
 // sorted set of canonical work identities. Duplicate inputs do not alter it.
 func ID(requests []protocol.WorkRequest, now time.Time) string {
-	identities := make(map[string]struct{}, len(requests))
-	for _, request := range requests {
-		identities[workIdentity(request)] = struct{}{}
+	return Input{Requests: requests}.id(now)
+}
+
+func (in Input) id(now time.Time) string {
+	identities := make(map[string]struct{}, len(in.Requests))
+	for i, request := range in.Requests {
+		key := workIdentity(request)
+		if in.callerIDs[i] {
+			// Swapping two caller IDs must not recover the other paper's receipt.
+			key = "request:" + request.RequestID + ":" + key
+		}
+		identities[key] = struct{}{}
 	}
 	values := make([]string, 0, len(identities))
 	for identity := range identities {
@@ -267,29 +293,15 @@ func Write(dataDir string, manifest *Manifest) error {
 func Load(dataDir, requested string) (*Manifest, error) {
 	requested = strings.TrimSpace(requested)
 	if requested == "latest" {
-		entries, err := os.ReadDir(directory(dataDir))
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, fmt.Errorf("no batch manifests found: %w", ErrManifestNotFound)
-			}
-			return nil, fmt.Errorf("listing batch manifests: %w", err)
-		}
 		var latest *Manifest
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-				continue
-			}
-			id := strings.TrimSuffix(entry.Name(), ".json")
-			if !readableIDPattern.MatchString(id) {
-				continue
-			}
-			manifest, err := loadPath(path(dataDir, id))
-			if err != nil {
-				return nil, err
-			}
+		err := eachManifest(dataDir, func(manifest *Manifest) error {
 			if latest == nil || manifest.CreatedAt > latest.CreatedAt || (manifest.CreatedAt == latest.CreatedAt && manifest.ID > latest.ID) {
 				latest = manifest
 			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		if latest == nil {
 			return nil, fmt.Errorf("no batch manifests found: %w", ErrManifestNotFound)
@@ -300,6 +312,66 @@ func Load(dataDir, requested string) (*Manifest, error) {
 		return nil, fmt.Errorf("%w %q", ErrInvalidBatchID, requested)
 	}
 	return loadPath(path(dataDir, requested))
+}
+
+func eachManifest(dataDir string, visit func(*Manifest) error) error {
+	entries, err := os.ReadDir(directory(dataDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("listing batch manifests: %w", err)
+	}
+	for _, entry := range entries {
+		id, ok := strings.CutSuffix(entry.Name(), ".json")
+		if entry.IsDir() || !ok || !readableIDPattern.MatchString(id) {
+			continue
+		}
+		manifest, err := loadPath(path(dataDir, id))
+		if err != nil {
+			return err
+		}
+		if err := visit(manifest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// JobsByLabel combines the file receipts used by batches and campaigns with
+// the browser's database cohorts. A job may belong to more than one receipt.
+func JobsByLabel(ctx context.Context, s *store.Store, dataDir, label string) (map[string]bool, error) {
+	ids := make(map[string]bool)
+	err := eachManifest(dataDir, func(m *Manifest) error {
+		if m.Label == label {
+			for _, item := range m.Works {
+				if item.JobID != "" {
+					ids[item.JobID] = true
+				}
+			}
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.DB().QueryContext(ctx, `
+		SELECT m.job_id FROM acquisition_batch_members m
+		JOIN acquisition_batches b ON b.id = m.batch_id
+		WHERE b.source_label = ? AND m.job_id IS NOT NULL
+		  AND m.submission_outcome IN ('submitted', 'joined')`, label)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids[id] = true
+	}
+	return ids, rows.Err()
 }
 
 func loadPath(manifestPath string) (*Manifest, error) {
@@ -369,6 +441,9 @@ func buildWorkReport(ctx context.Context, manifestWork ManifestWork, jobs Jobs, 
 		return item, nil
 	case "submission_failed":
 		item.Outcome, item.FailureClass = OutcomeFailed, "submission"
+		if manifestWork.InputLine != 0 {
+			item.FailureClass, item.ErrorHint = "invalid_identifier", manifestWork.Error
+		}
 		return item, nil
 	case "submitted", "existing_item_attached":
 	default:
@@ -609,10 +684,13 @@ func Markdown(report *Report) string {
 	if lines := report.Summary.Lines(); len(lines) != 0 {
 		fmt.Fprintf(&out, "\n- %s\n", strings.Join(lines, "\n- "))
 	}
+	var flow RetrievalFlow
 	groups := make(map[string][]ReportWork)
 	for _, item := range report.Works {
+		flow.Add(item.Outcome, item.PrimaryReason(), item.AccessBasis)
 		groups[item.Outcome] = append(groups[item.Outcome], item)
 	}
+	out.WriteString(flow.Markdown(0))
 	for _, outcome := range []string{"imported", "browser_fetched_then_imported", "existing_item_attached", "acquired", "import_failed", "awaiting_human", "needs_review", "failed", "skipped_owned", "in_progress"} {
 		items := groups[outcome]
 		if len(items) == 0 {

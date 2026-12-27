@@ -2638,7 +2638,7 @@ test("counts schema negotiation accepts only the locked versions", () => {
       ),
     ).toThrow(ProtocolError);
   }
-  for (const schema_versions of [[1], [2], [3], [4], [5], [4, 3], [5, 4]]) {
+  for (const schema_versions of [[1], [2], [3], [4], [5], [6], [4, 3], [5, 4]]) {
     expect(
       parseBrowserMessage(
         protocolFrame("triage_snapshot_request", {
@@ -2651,7 +2651,7 @@ test("counts schema negotiation accepts only the locked versions", () => {
       schema_versions,
     });
   }
-  for (const schema_versions of [[6], [5, 3], [3, 4]]) {
+  for (const schema_versions of [[7], [5, 3], [3, 4]]) {
     expect(() =>
       parseBrowserMessage(
         protocolFrame("triage_snapshot_request", {
@@ -2830,6 +2830,14 @@ test("triage snapshot schema v5 quartet is all-or-none and kind-gated", () => {
       unsupported_items_count: 0,
     });
   expect(parseBrowserMessage(response(5)).payload).toBeDefined();
+  const review_evidence = { reason: "no_text", text: "No readable text", requested_doi: "10.1000/example" };
+  const review = { action_kind: "verify_identity", route_class: "verify_identity", review_evidence };
+  expect(parseBrowserMessage(response(6, review)).payload).toMatchObject({ items: [review] });
+  expect(() => parseBrowserMessage(response(5, review))).toThrow(ProtocolError);
+  expect(() => parseBrowserMessage(response(6, { review_evidence }))).toThrow(ProtocolError);
+  for (const bad of [{ excerpt: "private" }, { reason: "other" }, { text: "" }, { text: "one\ntwo" }, { detail: "x".repeat(201) }, { ocr_used: 1 }]) {
+    expect(() => parseBrowserMessage(response(6, { ...review, review_evidence: { ...review_evidence, ...bad } }))).toThrow(ProtocolError);
+  }
   for (const field of [
     "run_key",
     "next_actor",

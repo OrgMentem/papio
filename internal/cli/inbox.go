@@ -23,7 +23,12 @@ func newInboxCommand(opt *options) *cobra.Command {
 		Args:        cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var snapshot triage.Snapshot
-			if err := opt.call(cmd.Context(), "triage.snapshot", triage.SnapshotRequest{Limit: limit, Cursor: cursor}, &snapshot); err != nil {
+			request := triage.SnapshotRequest{Limit: limit, Cursor: cursor}
+			err := opt.call(cmd.Context(), "triage.snapshot_v2", request, &snapshot)
+			if isUnknownMethod(err) {
+				err = opt.call(cmd.Context(), "triage.snapshot", request, &snapshot)
+			}
+			if err != nil {
 				return err
 			}
 			if opt.jsonOutput {
@@ -71,21 +76,22 @@ func newInboxCommand(opt *options) *cobra.Command {
 	var revision int64
 	decide := &cobra.Command{
 		Use:   "decide <item-id>...",
-		Short: "Acquire, dismiss or reject inbox items, or retry one action",
-		Long: "Acquire, dismiss or reject inbox items, or retry one action. <item-id> is the first column\n" +
+		Short: "Acquire, dismiss, reject or retry inbox items",
+		Long: "Acquire, dismiss, reject or retry inbox items. <item-id> is the first column\n" +
 			"of `papio inbox` (also `id` in `papio inbox --json`).\n\n" +
 			"Dismissing a captured PDF grab (an item id starting with \"" + triage.PdfGrabIDPrefix + "\")\n" +
 			"permanently deletes the captured file and its grab record; `papio grabs\n" +
 			"suggest` and `papio grabs identify` cannot recover it afterwards. That\n" +
 			"dismissal is refused unless --delete-grab confirms it.\n\n" +
 			"Retry applies to a human action whose `ops` in `papio inbox --json` include\n" +
-			"\"retry\", and needs that item's --revision. It retries a stopped job, or\n" +
+			"\"retry\". Use --revision for one action, or write each revision separately:\n" +
+			"papio inbox decide action:12@1 action:15@3 --op retry. It retries a stopped job, or\n" +
 			"redrives a job whose action has waited past actions.stale_after_seconds.\n\n" +
 			"A decision that did not apply (conflict or invalid) exits nonzero after\n" +
 			"printing its outcome.\n\n" +
 			"Several watch hits and human actions can be decided in one command. Write\n" +
 			"a human action as action:<id>@<revision>, with the revision from\n" +
-			"`papio actions list`; it takes --op dismiss, or --op reject for an\n" +
+			"`papio actions list`; it takes --op dismiss, --op retry, or --op reject for an\n" +
 			"identity or unsafe-PDF review. To accept a review, use `papio actions\n" +
 			"resolve`: each accept is bound to the file you inspected. Each item is\n" +
 			"applied on its own, so a stale one fails alone, and a dismissed watch hit\n" +
@@ -96,18 +102,19 @@ func newInboxCommand(opt *options) *cobra.Command {
 			if op != "acquire" && op != "dismiss" && op != "retry" && op != "reject" {
 				return usagef("--op must be acquire, dismiss, reject or retry, got %q", op)
 			}
-			if op == "retry" && revision <= 0 {
+			batch := len(args) > 1 || op == "reject" || (strings.HasPrefix(args[0], triage.HumanActionIDPrefix) && strings.Contains(args[0], "@"))
+			if op == "retry" && !batch && revision <= 0 {
 				return usagef("--op retry requires --revision; take it from `papio inbox --json`")
 			}
 			if op != "retry" && cmd.Flags().Changed("revision") {
 				return usagef("--revision applies only to --op retry")
 			}
-			if op == "retry" && (len(args) != 1 || strings.Contains(args[0], "@")) {
-				return usagef("--op retry takes one action:<id> and --revision")
+			if batch && cmd.Flags().Changed("revision") {
+				return usagef("omit --revision and write each action as action:<id>@<revision>")
 			}
 			// One id without a revision keeps its original path, output shape
 			// and errors.
-			if len(args) > 1 || op == "reject" || (strings.HasPrefix(args[0], triage.HumanActionIDPrefix) && strings.Contains(args[0], "@")) {
+			if batch {
 				if cmd.Flags().Changed("watch-scope") || cmd.Flags().Changed("delete-grab") {
 					return usagef("--watch-scope and --delete-grab apply to a single item")
 				}
@@ -219,8 +226,10 @@ func printInboxItem(opt *options, item triage.Item) error {
 		_, err := fmt.Fprintf(opt.out, "%s\twatch hit\t%s\t[%s]\n", store.StripTerminalControls(item.ID), store.StripTerminalControls(item.Title), strings.Join(labels, ", "))
 		return err
 	case triage.KindHumanAction:
-		_, err := fmt.Fprintf(opt.out, "%s\taction\t%s\t%s\n", item.ID, item.HumanAction.ActionKind, item.HumanAction.JobID)
-		return err
+		if _, err := fmt.Fprintf(opt.out, "%s\taction\t%s\t%s\n", item.ID, item.HumanAction.ActionKind, item.HumanAction.JobID); err != nil {
+			return err
+		}
+		return printReviewEvidence(opt, item.HumanAction.ReviewEvidence)
 	case triage.KindRetraction:
 		// item.Retraction.DOI is third-party bibliographic metadata from a
 		// Retraction Watch feed match (internal/retraction), normalized only by

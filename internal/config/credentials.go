@@ -300,6 +300,7 @@ func (c Config) clone() Config {
 		c.Browser.Resolvers[name] = inst
 	}
 	c.Notify.Categories = maps.Clone(c.Notify.Categories)
+	c.Notify.WebhookEvents = slices.Clone(c.Notify.WebhookEvents)
 	c.Library.Sources = slices.Clone(c.Library.Sources)
 	for i := range c.Library.Sources {
 		c.Library.Sources[i].Argv = slices.Clone(c.Library.Sources[i].Argv)

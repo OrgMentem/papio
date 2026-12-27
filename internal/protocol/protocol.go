@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"papio/internal/acquisitionagent"
+	"papio/internal/review"
 )
 
 // Contract versions locked after live browser, acquisition, bundle-export, and
@@ -36,6 +37,7 @@ const (
 	// additionalProperties:false and DecodeAcquisitionBundle rejects unknown
 	// fields recursively, so a v1 consumer would reject the whole document.
 	AcquisitionBundleSchemaVersionV2 = "acquisition-bundle/2"
+	AcquisitionBundleSchemaVersionV3 = "acquisition-bundle/3"
 	BrowserProtocolVersion           = "papio-browser/1"
 )
 
@@ -350,7 +352,7 @@ func enumOK(field, value string, allowed ...string) error {
 }
 
 // ---------------------------------------------------------------------------
-// AcquisitionBundle (acquisition-bundle/1)
+// AcquisitionBundle
 // ---------------------------------------------------------------------------
 
 // BundleIdentity is the resolved bibliographic identity of the acquired work.
@@ -362,8 +364,7 @@ type BundleIdentity struct {
 	Evidence []string `json:"evidence,omitempty"`
 }
 
-// BundleEntitlement records the route by which access was obtained. It exists
-// only in acquisition-bundle/2.
+// BundleEntitlement records the route by which access was obtained (v2 and later).
 //
 // A route, never an identity: papio never authenticates a human and never holds
 // institutional credentials, so it can report how bytes were reached but not
@@ -413,17 +414,18 @@ type BundleValidation struct {
 
 // AcquisitionBundle is bundle.json for one ready job.
 type AcquisitionBundle struct {
-	SchemaVersion    string           `json:"schema_version"`
-	JobID            string           `json:"job_id"`
-	RequestID        string           `json:"request_id"`
-	Identity         BundleIdentity   `json:"identity"`
-	Candidate        BundleCandidate  `json:"candidate"`
-	RetrievedAt      string           `json:"retrieved_at"`
-	AdapterVersion   string           `json:"adapter_version,omitempty"`
-	Artifact         BundleArtifact   `json:"artifact"`
-	Validation       BundleValidation `json:"validation"`
-	ProvenanceDigest string           `json:"provenance_digest"`
-	ZotioItemKey     string           `json:"zotio_item_key,omitempty"`
+	SchemaVersion    string            `json:"schema_version"`
+	JobID            string            `json:"job_id"`
+	RequestID        string            `json:"request_id"`
+	Identity         BundleIdentity    `json:"identity"`
+	Candidate        BundleCandidate   `json:"candidate"`
+	RetrievedAt      string            `json:"retrieved_at"`
+	AdapterVersion   string            `json:"adapter_version,omitempty"`
+	Artifact         BundleArtifact    `json:"artifact"`
+	Components       []BundleComponent `json:"components,omitempty"`
+	Validation       BundleValidation  `json:"validation"`
+	ProvenanceDigest string            `json:"provenance_digest"`
+	ZotioItemKey     string            `json:"zotio_item_key,omitempty"`
 }
 
 // DecodeAcquisitionBundle strictly parses and validates one bundle.json document.
@@ -432,17 +434,26 @@ func DecodeAcquisitionBundle(data []byte) (*AcquisitionBundle, error) {
 	if err := strictDecode(data, &b); err != nil {
 		return nil, fmt.Errorf("acquisition bundle: %w", err)
 	}
-	if err := checkEntitlementWireShape(data); err != nil {
+	if err := checkBundleWireShape(data, b.SchemaVersion); err != nil {
 		return nil, fmt.Errorf("acquisition bundle: %w", err)
 	}
 	if err := b.Validate(); err != nil {
 		return nil, fmt.Errorf("acquisition bundle: %w", err)
 	}
+	if b.SchemaVersion == AcquisitionBundleSchemaVersionV3 {
+		want, err := b.ComputeProvenanceDigest()
+		if err != nil {
+			return nil, err
+		}
+		if b.ProvenanceDigest != want {
+			return nil, fmt.Errorf("acquisition bundle: provenance_digest does not match the document")
+		}
+	}
 	return &b, nil
 }
 
-// checkEntitlementWireShape closes the holes that declaring optional fields
-// opened. Both are cases where the decoded Go value cannot distinguish "absent"
+// checkBundleWireShape closes the holes that declaring optional fields
+// opened. The decoded Go value cannot distinguish "absent"
 // from "explicitly empty", so Validate is structurally unable to see them and
 // the check has to look at the raw document.
 //
@@ -452,14 +463,25 @@ func DecodeAcquisitionBundle(data []byte) (*AcquisitionBundle, error) {
 // widened a frozen schema. Likewise `"entitlement_ref": ""` decodes to the same
 // empty string as an omitted field, while the published schema requires any
 // present value to match the reference pattern.
-func checkEntitlementWireShape(data []byte) error {
-	var document struct {
-		Candidate map[string]json.RawMessage `json:"candidate"`
-	}
+func checkBundleWireShape(data []byte, version string) error {
+	var document map[string]json.RawMessage
 	if err := json.Unmarshal(data, &document); err != nil {
-		return nil // strictDecode already rejected anything malformed
+		return err
 	}
-	rawEntitlement, present, err := lookupJSONKey(document.Candidate, "entitlement")
+	if _, present, err := lookupJSONKey(document, "components"); err != nil {
+		return err
+	} else if present && (version != AcquisitionBundleSchemaVersionV3 || document["components"] == nil) {
+		return fmt.Errorf("components requires schema_version %q and canonical spelling", AcquisitionBundleSchemaVersionV3)
+	}
+	rawCandidate, _, err := lookupJSONKey(document, "candidate")
+	if err != nil {
+		return err
+	}
+	var candidate map[string]json.RawMessage
+	if err := json.Unmarshal(rawCandidate, &candidate); err != nil {
+		return fmt.Errorf("candidate: %w", err)
+	}
+	rawEntitlement, present, err := lookupJSONKey(candidate, "entitlement")
 	if err != nil {
 		return err
 	}
@@ -520,6 +542,9 @@ func lookupJSONKey(object map[string]json.RawMessage, key string) (json.RawMessa
 // Validate enforces the schema plus the cross-field invariant that the
 // artifact path is exactly its content address.
 func (b *AcquisitionBundle) Validate() error {
+	if b.SchemaVersion != AcquisitionBundleSchemaVersionV3 && b.Components != nil {
+		return fmt.Errorf("components requires schema_version %q", AcquisitionBundleSchemaVersionV3)
+	}
 	switch b.SchemaVersion {
 	case AcquisitionBundleSchemaVersion:
 		// v1 froze its shape with additionalProperties:false. Accepting an
@@ -528,13 +553,17 @@ func (b *AcquisitionBundle) Validate() error {
 		if b.Candidate.Entitlement != nil {
 			return fmt.Errorf("candidate.entitlement requires schema_version %q", AcquisitionBundleSchemaVersionV2)
 		}
-	case AcquisitionBundleSchemaVersionV2:
+	case AcquisitionBundleSchemaVersionV2, AcquisitionBundleSchemaVersionV3:
 		if err := b.Candidate.Entitlement.validate(); err != nil {
 			return err
 		}
+		if b.SchemaVersion == AcquisitionBundleSchemaVersionV3 {
+			if err := b.validateComponents(); err != nil {
+				return err
+			}
+		}
 	default:
-		return fmt.Errorf("schema_version %q, want %q or %q",
-			b.SchemaVersion, AcquisitionBundleSchemaVersion, AcquisitionBundleSchemaVersionV2)
+		return fmt.Errorf("unsupported acquisition bundle schema_version %q", b.SchemaVersion)
 	}
 	if !requestIDRE.MatchString(b.JobID) {
 		return fmt.Errorf("invalid job_id %q", b.JobID)
@@ -1490,6 +1519,8 @@ var HostRelayedFeatures = []string{
 	AcquisitionPauseFeature,
 	SupplementFeature,
 	ReviewForgetFeature,
+	TriageSnapshotSchema6Feature,
+	TriageBatchRetryFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
@@ -2199,6 +2230,7 @@ type TriageWatch struct {
 // TriageSnapshotItem is one inbox item. Its kind-specific fields are flat on
 // the wire to keep each snapshot schema stable.
 type TriageSnapshotItem struct {
+	ReviewEvidence *review.Evidence `json:"review_evidence,omitempty"`
 	Kind  string       `json:"kind"`
 	ID    string       `json:"id"`
 	Rank  int64        `json:"rank"`
@@ -6940,7 +6972,7 @@ func (p *TriageSnapshotRequestPayload) validate() error {
 		return err
 	}
 	validSingle := len(p.SchemaVersions) == 1 &&
-		(p.SchemaVersions[0] == 1 || p.SchemaVersions[0] == 2 || p.SchemaVersions[0] == 3 || p.SchemaVersions[0] == 4 || p.SchemaVersions[0] == 5)
+		p.SchemaVersions[0] >= 1 && p.SchemaVersions[0] <= 6
 	validFallback := len(p.SchemaVersions) == 2 && ((p.SchemaVersions[0] == 4 && p.SchemaVersions[1] == 3) || (p.SchemaVersions[0] == 5 && p.SchemaVersions[1] == 4))
 	if !validSingle && !validFallback {
 		return fmt.Errorf("triage_snapshot_request.schema_versions invalid")
@@ -7102,6 +7134,7 @@ func (item *TriageSnapshotItem) UnmarshalJSON(data []byte) error {
 		RouteClass       string          `json:"route_class"`
 		AuthRequirement  string          `json:"auth_requirement"`
 		Delivery         *TriageDelivery `json:"delivery"`
+		ReviewEvidence   *review.Evidence `json:"review_evidence"`
 		RunKey           string          `json:"run_key"`
 		NextActor        string          `json:"next_actor"`
 		GuidanceVariant  string          `json:"guidance_variant"`
@@ -7141,7 +7174,7 @@ func (item *TriageSnapshotItem) UnmarshalJSON(data []byte) error {
 		}
 	case "human_action":
 		allowed = append(allowed, "action_id", "job_id", "action_kind", "job_state", "revision", "sha256", "size_bytes",
-			"requires_auth", "blocked_by", "route_class", "auth_requirement", "delivery",
+			"requires_auth", "blocked_by", "route_class", "auth_requirement", "delivery", "review_evidence",
 			"run_key", "next_actor", "guidance_variant", "operation_variant")
 		if err := browserRequireFields(fields, append(core, "action_id", "job_id", "action_kind", "job_state", "revision", "sha256", "size_bytes")...); err != nil {
 			return err
@@ -7189,6 +7222,7 @@ func (item *TriageSnapshotItem) UnmarshalJSON(data []byte) error {
 		Revision: wire.Revision, SHA256: wire.SHA256, SizeBytes: wire.SizeBytes,
 		RequiresAuth: wire.RequiresAuth, BlockedBy: wire.BlockedBy,
 		RouteClass: wire.RouteClass, AuthRequirement: wire.AuthRequirement, Delivery: wire.Delivery,
+		ReviewEvidence: wire.ReviewEvidence,
 		RunKey: wire.RunKey, NextActor: wire.NextActor, GuidanceVariant: wire.GuidanceVariant, OperationVariant: wire.OperationVariant,
 		DOI: wire.DOI, Nature: wire.Nature, NoticedAt: wire.NoticedAt, NoticeDOI: wire.NoticeDOI,
 		Label: wire.Label, Grab: wire.Grab,
@@ -7238,6 +7272,9 @@ func (item TriageSnapshotItem) MarshalJSON() ([]byte, error) {
 		if item.Delivery != nil {
 			core["delivery"] = item.Delivery
 		}
+		if item.ReviewEvidence != nil {
+			core["review_evidence"] = item.ReviewEvidence
+		}
 		if item.RunKey != "" || item.NextActor != "" || item.GuidanceVariant != "" || item.OperationVariant != "" {
 			core["run_key"], core["next_actor"], core["guidance_variant"], core["operation_variant"] =
 				item.RunKey, item.NextActor, item.GuidanceVariant, item.OperationVariant
@@ -7252,6 +7289,19 @@ func (item TriageSnapshotItem) MarshalJSON() ([]byte, error) {
 }
 
 func (item TriageSnapshotItem) validate() error {
+	if e := item.ReviewEvidence; e != nil {
+		if item.Kind != "human_action" || item.ActionKind != "verify_identity" || e.Text == "" {
+			return fmt.Errorf("review_evidence requires a verify_identity action and text evidence")
+		}
+		if err := enumRequired("review_evidence.reason", e.Reason, "foreign_doi", "ambiguous_doi", "title_mismatch", "no_text", "low_text", "identity_uncertain"); err != nil {
+			return err
+		}
+		for _, line := range []string{e.RequestedTitle, e.RequestedDOI, e.RequestedYear, e.FoundDOI, e.FoundYears, e.TitleMatch, e.Text, e.Detail} {
+			if utf8.RuneCountInString(line) > 200 || strings.IndexFunc(line, unicode.IsControl) >= 0 {
+				return fmt.Errorf("review_evidence must contain at most 200 characters per field and no control characters")
+			}
+		}
+	}
 	if err := enumRequired("triage item kind", item.Kind, "watch_hit", "human_action", "retraction", "pdf_grab"); err != nil {
 		return err
 	}
@@ -7458,8 +7508,8 @@ func (p *TriageSnapshotResponsePayload) validate() error {
 	if err := validateCorrelationID("triage_snapshot_response.request_id", p.RequestID); err != nil {
 		return err
 	}
-	if p.Schema < 1 || p.Schema > 5 {
-		return fmt.Errorf("triage_snapshot_response.schema must be 1..5")
+	if p.Schema < 1 || p.Schema > 6 {
+		return fmt.Errorf("triage_snapshot_response.schema must be 1..6")
 	}
 	grabCount := 0
 	for _, item := range p.Items {
@@ -7468,7 +7518,7 @@ func (p *TriageSnapshotResponsePayload) validate() error {
 		}
 	}
 	floorFlag := 0
-	if p.Schema == 4 || p.Schema == 5 {
+	if p.Schema >= 4 {
 		floorFlag = 1
 	}
 	if p.Schema < 3 {
@@ -7488,6 +7538,9 @@ func (p *TriageSnapshotResponsePayload) validate() error {
 	for _, item := range p.Items {
 		if err := item.validate(); err != nil {
 			return err
+		}
+		if p.Schema < 6 && item.ReviewEvidence != nil {
+			return fmt.Errorf("review_evidence requires triage snapshot schema 6")
 		}
 		quartetPresent := item.RunKey != "" || item.NextActor != "" || item.GuidanceVariant != "" || item.OperationVariant != ""
 		quartetComplete := item.RunKey != "" && item.NextActor != "" && item.GuidanceVariant != "" && item.OperationVariant != ""
@@ -7530,7 +7583,7 @@ func (p *TriageSnapshotResponsePayload) validate() error {
 			} else if v3Fields {
 				return fmt.Errorf("triage_snapshot_response.schema 3 route_class/auth_requirement/delivery are human_action only")
 			}
-		case 4, 5:
+		case 4, 5, 6:
 			if item.Attention == "" {
 				return fmt.Errorf("triage_snapshot_response schema %d requires attention on every item", p.Schema)
 			}

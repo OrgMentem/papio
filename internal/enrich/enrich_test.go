@@ -248,7 +248,7 @@ func TestVersionSiblingsFollowsTypedEdgesOnly(t *testing.T) {
 		"is-version-of": [{"id-type": "doi", "id": "10.5555/other.version"}],
 		"is-review-of":  [{"id-type": "doi", "id": "10.9999/unrelated"}]
 	}}}`)
-	siblings, err := e.VersionSiblings(context.Background(), "10.1145/3531146.3533202")
+	siblings, _, err := e.VersionSiblings(context.Background(), "10.1145/3531146.3533202")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestVersionSiblingsCapsAndDeduplicates(t *testing.T) {
 			{"id-type": "doi", "id": "10.1234/d"}
 		]
 	}}}`)
-	siblings, err := e.VersionSiblings(context.Background(), "10.1234/self")
+	siblings, _, err := e.VersionSiblings(context.Background(), "10.1234/self")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestVersionSiblingsClassifiesAbsenceAndFailures(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			e, _ := versionServer(t, test.status, test.body)
-			siblings, err := e.VersionSiblings(context.Background(), "10.1234/self")
+			siblings, _, err := e.VersionSiblings(context.Background(), "10.1234/self")
 			if siblings != nil {
 				t.Fatalf("siblings = %v, want nil", siblings)
 			}
@@ -319,7 +319,7 @@ func TestVersionSiblingsRejectsDotSegmentDOIs(t *testing.T) {
 	// doiCoreRE admits any non-whitespace suffix, so this is a "legal" DOI
 	// whose path segments would escape /works/ on a Cleaning server. It must
 	// be treated as absence without any request.
-	siblings, err := e.VersionSiblings(context.Background(), "10.1234/../../../x")
+	siblings, _, err := e.VersionSiblings(context.Background(), "10.1234/../../../x")
 	if siblings != nil || err != nil {
 		t.Fatalf("VersionSiblings = (%v, %v), want (nil, nil)", siblings, err)
 	}

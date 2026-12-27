@@ -56,8 +56,8 @@ type PubMedOptions struct {
 }
 
 // PubMed searches PubMed through NCBI E-utilities without creating acquisition
-// jobs. Each search is one ESearch request for the matching PMIDs, then, unless
-// nothing matched, one ESummary request for that page of records.
+// jobs. ESearch selects a page of PMIDs and ESummary retrieves the records.
+// Citation searches first build a set of linked PMIDs with ELink.
 type PubMed struct {
 	client  HTTPClient
 	email   string
@@ -106,9 +106,6 @@ func (p *PubMed) Search(ctx context.Context, params SearchParams) ([]DiscoveredW
 // which can shift as PubMed grows. Both stop at the first 9,999 results,
 // reported as PageTruncated.
 func (p *PubMed) SearchPage(ctx context.Context, params SearchParams, token string) (Page, error) {
-	if _, err := p.searchTerm(params); err != nil {
-		return Page{}, err
-	}
 	offset := 0
 	if token != "" {
 		decoded, err := decodePageToken(token, p.Name(), params)
@@ -138,9 +135,8 @@ func (p *PubMed) SearchPage(ctx context.Context, params SearchParams, token stri
 	return page, nil
 }
 
-// search runs one ESearch and, when it matched, one ESummary for the same
-// page. It returns the mapped works, how many PMIDs the page held, and how
-// many records the query matched.
+// search returns the mapped works, the number of PMIDs on this page, and
+// the total number of matching records.
 func (p *PubMed) search(ctx context.Context, params SearchParams, offset, size int) ([]DiscoveredWork, int, int, error) {
 	term, err := p.searchTerm(params)
 	if err != nil {
@@ -148,7 +144,17 @@ func (p *PubMed) search(ctx context.Context, params SearchParams, offset, size i
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	ids, total, err := p.findIDs(requestCtx, params, term, offset, size)
+	var webEnv string
+	if params.HasCitationSnowball() {
+		term, webEnv, err = p.linkedTerm(requestCtx, params, term)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if webEnv == "" {
+			return []DiscoveredWork{}, 0, 0, nil
+		}
+	}
+	ids, total, err := p.findIDs(requestCtx, params, term, webEnv, offset, size)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -173,15 +179,18 @@ func (p *PubMed) searchTerm(params SearchParams) (string, error) {
 	if p == nil || p.client == nil {
 		return "", errors.New("pubmed: HTTP client is not configured")
 	}
-	if params.HasCitationSnowball() {
-		return "", fmt.Errorf("pubmed: citation snowball is not supported: %w", ErrUnsupportedParams)
-	}
 	if params.HasFollowTarget() {
 		return "", fmt.Errorf("pubmed: follow targets are not supported: %w", ErrUnsupportedParams)
 	}
 	query := strings.TrimSpace(params.Query)
 	if query == "" {
-		return "", errors.New("pubmed: query is required")
+		if !params.HasCitationSnowball() {
+			return "", errors.New("pubmed: query or citation seed is required")
+		}
+		if params.OAOnly {
+			return "free full text[sb]", nil
+		}
+		return "", nil
 	}
 	if params.OAOnly {
 		return "(" + query + ") AND free full text[sb]", nil
@@ -189,8 +198,12 @@ func (p *PubMed) searchTerm(params SearchParams) (string, error) {
 	return query, nil
 }
 
-func (p *PubMed) findIDs(ctx context.Context, params SearchParams, term string, offset, size int) ([]string, int, error) {
+func (p *PubMed) findIDs(ctx context.Context, params SearchParams, term, webEnv string, offset, size int) ([]string, int, error) {
 	values := url.Values{}
+	if webEnv != "" {
+		values.Set("WebEnv", webEnv)
+		values.Set("usehistory", "y")
+	}
 	values.Set("term", term)
 	values.Set("retmax", strconv.Itoa(size))
 	if offset > 0 {
@@ -383,14 +396,17 @@ func (s pubmedSummary) discovered(pmid string, freeFullText bool) DiscoveredWork
 			authors = append(authors, name)
 		}
 	}
-	doi := ""
+	var doi, pmcid string
 	for _, id := range s.ArticleIDs {
-		if id.IDType != "doi" {
-			continue
-		}
-		if normalized, err := work.NormalizeDOI(html.UnescapeString(id.Value)); err == nil {
-			doi = normalized
-			break
+		switch strings.ToLower(id.IDType) {
+		case "doi":
+			if doi == "" {
+				doi, _ = work.NormalizeDOI(html.UnescapeString(id.Value))
+			}
+		case "pmc", "pmcid":
+			if pmcid == "" {
+				pmcid, _ = work.NormalizePMCID(id.Value)
+			}
 		}
 	}
 	year := pubmedYear(s.PubDate)
@@ -407,7 +423,7 @@ func (s pubmedSummary) discovered(pmid string, freeFullText bool) DiscoveredWork
 	}
 	return DiscoveredWork{
 		Work: work.Work{
-			DOI: doi, PMID: pmid, Title: pubmedText(s.Title), Authors: authors,
+			DOI: doi, PMID: pmid, PMCID: pmcid, Title: pubmedText(s.Title), Authors: authors,
 			Year: year, Container: container,
 		},
 		ISSN: issn,

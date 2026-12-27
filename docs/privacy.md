@@ -39,7 +39,7 @@ column lists anything else sent.
 | --- | --- | --- | --- |
 | The configured agent backend: `api.typesafe.ai`, the `[agent] base_url` endpoint, or the local `[agent] command` | your key for that backend (none for a command); for each decision, the work's DOI and title, the page's host, path and title, up to 120 lines of visible page text, control labels and states with link host and path, and the attempt's action history (a v1-protocol request carries only the DOI, title, and control labels, roles and states). Never query strings, fragments, cookies, password or card fields, or PDF bytes. A typed value (institution name, DOI or title) is sent only where the page shows it back as text | Optional agent acquisition decisions | Off — requires explicit `papio config agent set` enrollment or `PAPIO_TYPESAFE_API_KEY` in the daemon environment |
 | `api.unpaywall.org` | your `email` (required by their terms) | Resolving a DOI | **On** |
-| `api.crossref.org` | your `email`, if set | Adding metadata to a title-only request; checking a DOI's registered version relations when other candidates are exhausted; asking once whether a DOI with an ISBN in it names a book or a chapter | **On** |
+| `api.crossref.org` | your `email`, if set | Adding metadata to a title-only request; checking a DOI's version relations and work type when other candidates run out; checking likely book and chapter DOIs even when a source offers a file | **On** |
 | `api.labs.crossref.org` | your `email`, if configured | Daily retraction checks for papers *papio* acquired (and your wider library when `retraction.scope = "library"`) | **On** |
 | `www.ebi.ac.uk` (Europe PMC) | — | Resolving a DOI, PMID, PMCID, or title | **On** |
 | `europepmc.org` | — | Downloading the PDF of an open-access article you requested by PMCID | **On** |
@@ -61,7 +61,7 @@ column lists anything else sent.
 | Publisher and repository hosts | — | Downloading the PDF | **On** |
 | `api.github.com` | **nothing** | Once a day, checking for a new *papio* or zotio release | **On** if you ran `papio init` (it enables `updates.check` unless you decline or pass `--check-updates=false`); the config key itself defaults to `false`. `updates.check = false` disables it |
 | `raw.githubusercontent.com` | **nothing** | Once a day, fetching the signed adapter control file that can suspend a broken browser adapter | Follows `updates.check`, and only in a build that embeds the *papio* control key. `updates.check = false` disables it |
-| Your webhook URL | job event and message | Job state changes | Off |
+| Your webhook URL | Notification message and event details. Opt-in `webhook_events` also sends job IDs and state changes or campaign and batch IDs and counts. | Notification delivery and any individual events you select | Off |
 
 ### Important details
 

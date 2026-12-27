@@ -111,17 +111,21 @@ func (c Counts) Lines() []string {
 		if len(group.counts) == 0 {
 			continue
 		}
-		keys := make([]string, 0, len(group.counts))
-		for key := range group.counts {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for i, key := range keys {
-			keys[i] = fmt.Sprintf("%d %s", group.counts[key], store.StripTerminalControls(key))
-		}
-		lines = append(lines, group.label+": "+strings.Join(keys, ", "))
+		lines = append(lines, group.label+": "+countLine(group.counts))
 	}
 	return lines
+}
+
+func countLine(counts map[string]int) string {
+	keys := make([]string, 0, len(counts))
+	for key := range counts {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for i, key := range keys {
+		keys[i] = fmt.Sprintf("%d %s", counts[key], store.StripTerminalControls(key))
+	}
+	return strings.Join(keys, ", ")
 }
 
 // PrimaryReason is the one reason token a work is counted under: its failure

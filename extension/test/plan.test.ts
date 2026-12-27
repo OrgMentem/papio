@@ -83,7 +83,15 @@ test("planExecution preserves passive verdicts and fails closed on unbound effec
         // A fixture without requested-work evidence may classify as an article
         // or terms page, but its unbound effect must stay assisted rather than
         // being repaired into a plan.
-        expect(["article", "terms"]).toContain(verdict.kind);
+        if (verdict.kind === "unknown") {
+          // Book pages without the chapter control must not fall through
+          // to the generic extractor, even if they advertise a PDF.
+          expect(spec.classify.some(rule => rule.kind === "chapter" &&
+            rule.route.bookPaths.some(prefix => doc.location.pathname.startsWith(prefix)))).toBe(true);
+          expect(planned.assisted).toBe("no chapter PDF control on this book route");
+        } else {
+          expect(["article", "terms"]).toContain(verdict.kind);
+        }
         expect(planned.assisted.length).toBeGreaterThan(0);
         continue;
       }

@@ -3341,13 +3341,13 @@ func TestTriageSchemaNegotiationAndV3Bounds(t *testing.T) {
 	for _, versions := range [][]int64{{4}, {3, 2}} {
 		expectProtocolReject(t, MsgTriageCountsRequest, &TriageCountsRequestPayload{RequestID: "request-0001", SchemaVersions: versions})
 	}
-	for _, versions := range [][]int64{{1}, {2}, {3}, {4}, {5}, {4, 3}, {5, 4}} {
+	for _, versions := range [][]int64{{1}, {2}, {3}, {4}, {5}, {6}, {4, 3}, {5, 4}} {
 		p := &TriageSnapshotRequestPayload{RequestID: "request-0001", SchemaVersions: versions}
 		if _, err := DecodeBrowserMessage(protocolTestFrame(t, MsgTriageSnapshotRequest, p)); err != nil {
 			t.Fatalf("snapshot versions %v rejected: %v", versions, err)
 		}
 	}
-	for _, versions := range [][]int64{{6}, {5, 3}, {3, 4}} {
+	for _, versions := range [][]int64{{7}, {5, 3}, {3, 4}} {
 		expectProtocolReject(t, MsgTriageSnapshotRequest, &TriageSnapshotRequestPayload{RequestID: "request-0001", SchemaVersions: versions})
 	}
 	counts := protocolPayloadMap(t, &TriageCountsResponsePayload{RequestID: "request-0001", Counts: *fullCountsV3()})
@@ -3459,6 +3459,31 @@ func TestTriageSchemaNegotiationAndV3Bounds(t *testing.T) {
 		m["counts"].(map[string]any)["required_turns"] = required
 		expectProtocolReject(t, MsgTriageCountsResponse, m)
 	})
+}
+
+func TestReviewEvidenceRejectsOutOfScopeAndUnboundedData(t *testing.T) {
+	schema := compileSchema(t, "browser-v1.schema.json")
+	for name, change := range map[string]func(p, i, e map[string]any){
+		"older schema":  func(p, i, e map[string]any) { p["schema"] = 5 },
+		"other action":  func(p, i, e map[string]any) { i["action_kind"] = "manual_download" },
+		"excerpt":       func(p, i, e map[string]any) { e["excerpt"] = "private" },
+		"unknown doubt": func(p, i, e map[string]any) { e["reason"] = "unexpected" },
+		"control":       func(p, i, e map[string]any) { e["text"] = "one\ntwo" },
+		"too long":      func(p, i, e map[string]any) { e["requested_title"] = strings.Repeat("本", 201) },
+		"null":          func(p, i, e map[string]any) { i["review_evidence"] = nil },
+		"null field":    func(p, i, e map[string]any) { e["ocr_used"] = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := readFixture(t, "valid", "browser-triage-snapshot-review-evidence.json")
+			p := doc.(map[string]any)["payload"].(map[string]any)
+			i := p["items"].([]any)[0].(map[string]any)
+			change(p, i, i["review_evidence"].(map[string]any))
+			expectProtocolReject(t, MsgTriageSnapshotResponse, p)
+			if err := schema.Validate(doc); err == nil {
+				t.Fatal("published schema accepted invalid evidence")
+			}
+		})
+	}
 }
 
 func TestTriageSnapshotV5QuartetContract(t *testing.T) {

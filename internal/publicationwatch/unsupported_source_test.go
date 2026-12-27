@@ -47,7 +47,7 @@ func TestPublicationWatchReportsDOIMissingFromCrossref(t *testing.T) {
 	}
 	// Acquisition sibling lookup remains optional: a missing record is not a
 	// source outage and must not cause retries of an otherwise exhausted job.
-	if siblings, err := source.VersionSiblings(ctx, doi); err != nil || len(siblings) != 0 {
+	if siblings, _, err := source.VersionSiblings(ctx, doi); err != nil || len(siblings) != 0 {
 		t.Fatalf("version siblings = %v, %v", siblings, err)
 	}
 }

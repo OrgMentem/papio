@@ -21,8 +21,18 @@ export type PageKind =
   | "wrong_work_check"
   | "unknown";
 
-export interface ClassifyRule {
-  kind: PageKind;
+/** A chapter uses the existing article download effect. Both path expressions
+ * must capture the same work-specific key (not a book id) in group one. */
+export interface ChapterRoute {
+  key: "doi" | "record";
+  pagePattern: string;
+  pdfPattern: string;
+  /** On these book/part paths, do not let a journal rule or generic PDF
+   * metadata substitute another file when the chapter control is absent. */
+  bookPaths: string[];
+}
+
+export type ClassifyRule = ({ kind: PageKind } | { kind: "chapter"; route: ChapterRoute }) & {
   /** Every CSS selector must match for the rule to fire. */
   all?: string[];
   /** At least one CSS selector must match for the rule to fire. */
@@ -46,7 +56,7 @@ export interface ClassifyRule {
    * At the deadline the earlier article rule wins if the source link exists;
    * otherwise the availability control names the not-held state. */
   deferUntilDeadline?: boolean;
-}
+};
 
 export interface WorkEvidenceContract {
   /** Exact packaged page-side identity evidence for the requested work. */
@@ -656,11 +666,21 @@ export const adapters: AdapterSpec[] = [
     // The access panel offers institutional sign-in; its presence does not
     // establish no entitlement. A rendered PDF control takes precedence.
     id: "springer",
-    version: "0.1.2",
+    version: "0.2.0",
     hosts: ["link.springer.com"],
     workEvidence: { kind: "doi", selector: "meta[name='citation_doi']", attribute: "content" },
     settleTimeoutMs: 3000,
     classify: [
+      {
+        kind: "chapter",
+        all: ["meta[name='citation_title']", "a[data-test='pdf-link'][href*='/content/pdf/']"],
+        route: {
+          bookPaths: ["/chapter/", "/book/", "/referenceworkentry/"],
+          key: "doi",
+          pagePattern: "^/(?:chapter|referenceworkentry)/(10\\.1007/[^/]+_[0-9]+(?:-[0-9]+)?)/?$",
+          pdfPattern: "^/content/pdf/(10\\.1007/[^/]+_[0-9]+(?:-[0-9]+)?)\\.pdf$",
+        },
+      },
       {
         kind: "article",
         all: [
@@ -1106,6 +1126,33 @@ export const adapters: AdapterSpec[] = [
     },
   },
   {
+    // Separate eBooks platform. The preview in citation_pdf_url is not an
+    // access signal. See the synthetic chapter and drift fixtures.
+    id: "taylorfrancis",
+    version: "0.1.0",
+    hosts: ["taylorfrancis.com"],
+    workEvidence: { kind: "doi", selector: "meta[name='citation_doi']", attribute: "content" },
+    settleTimeoutMs: 5000,
+    classify: [{
+      kind: "chapter",
+      all: ["meta[name='citation_doi']", "main a[href*='/pdf/chapters/']"],
+      textSelector: "main a[href*='/pdf/chapters/']",
+      textAny: ["download chapter pdf", "download pdf", "view chapter pdf"],
+      route: {
+        bookPaths: ["/chapters/", "/books/"],
+        key: "doi",
+        pagePattern: "^/chapters/(?:edit|mono)/(10\\.(?:4324|1201)/[a-z0-9._-]+-\\d+)(?:/[^/]+)?/?$",
+        pdfPattern: "^/pdf/chapters/(?:edit|mono)/(10\\.(?:4324|1201)/[a-z0-9._-]+-\\d+)(?:/[^/]+)?/?$",
+      },
+    }],
+    download: {
+      selector: "main a[href*='/pdf/chapters/']",
+      requireKind: "article",
+      workTarget: { kind: "opaque" },
+      method: "href",
+    },
+  },
+  {
     // Verified against authentic Emerald publisher captures: the legacy
     // Insight platform archived 2025-01-23 (OA PDF control) and 2024-07-13
     // (No License turnaway), plus the current platform captured live
@@ -1164,10 +1211,10 @@ export const adapters: AdapterSpec[] = [
     // Verified 2026-07-20 against live Cambridge Core journal fixtures for
     // both an OA article and a purchase wall. Denied pages still publish
     // citation_pdf_url, so require the action-bar PDF control and its rendered
-    // content-view anchor. citation_journal_title excludes Cambridge book
-    // chapters, which use the same PDF service under /core/books/.
+    // content-view anchor. Chapters share the service, but the content ID
+    // must be the chapter's, not the book's or a recommended item's.
     id: "cambridge",
-    version: "0.1.0",
+    version: "0.2.0",
     hosts: ["cambridge.org"],
     workEvidence: { kind: "doi", selector: "meta[name='citation_doi']", attribute: "content" },
     settleTimeoutMs: 5000,
@@ -1181,6 +1228,20 @@ export const adapters: AdapterSpec[] = [
         ],
       },
       {
+        kind: "chapter",
+        all: [
+          "meta[name='citation_doi']",
+          ".action-bar [data-test-id='buttonSavePDFOptions']",
+          ".action-bar a[href*='/core/services/aop-cambridge-core/content/view/']",
+        ],
+        route: {
+          bookPaths: ["/core/books/"],
+          key: "record",
+          pagePattern: "^/core/books/(?!abs/)[^/]+/[^/]+/([a-f0-9]{32})/?$",
+          pdfPattern: "^/core/services/aop-cambridge-core/content/view/([a-f0-9]{32})/\\d{13}c\\d+[^/]*\\.pdf(?:/[^/]+\\.pdf)?$",
+        },
+      },
+      {
         kind: "article",
         all: [
           "meta[name='citation_journal_title']",
@@ -1190,7 +1251,7 @@ export const adapters: AdapterSpec[] = [
       },
     ],
     download: {
-      selector: "a[href*='/core/services/aop-cambridge-core/content/view/']",
+      selector: ".action-bar a[href*='/core/services/aop-cambridge-core/content/view/']",
       requireKind: "article",
       workTarget: { kind: "opaque" },
       method: "href",
@@ -1282,7 +1343,7 @@ export const adapters: AdapterSpec[] = [
     // render the js-no-access-jumplink control. Prefer the rendered action over
     // citation_pdf_url so a metadata-only paywall cannot look entitled.
     id: "oup",
-    version: "0.1.2",
+    version: "0.2.0",
     hosts: ["academic.oup.com"],
     workEvidence: { kind: "title", selector: "meta[name='citation_title']", attribute: "content" },
     settleTimeoutMs: 5000,
@@ -1307,13 +1368,18 @@ export const adapters: AdapterSpec[] = [
         ],
       },
       {
+        kind: "chapter",
+        all: ["meta[name='citation_title']", "a.article-pdfLink[href*='/chapter/'][href*='/chapter-ag-pdf/']"],
+        route: {
+          bookPaths: ["/edited-volume/", "/book/"],
+          key: "record",
+          pagePattern: "^/((?:edited-volume|book)/\\d+/chapter/\\d+)/?$",
+          pdfPattern: "^/((?:edited-volume|book)/\\d+/chapter/\\d+)/chapter-ag-pdf/\\d+/[^/]+\\.pdf$",
+        },
+      },
+      {
         kind: "article",
-        all: [
-          "meta[name='citation_title']",
-          // Entitled chapters use chapter-ag-pdf; the same rendered PDF
-          // control carries both routes. Metadata also exists behind walls.
-          "a.article-pdfLink[href*='/article-pdf/'], a.article-pdfLink[href*='/chapter/'][href*='/chapter-ag-pdf/']",
-        ],
+        all: ["meta[name='citation_title']", "a.article-pdfLink[href*='/article-pdf/']"],
       },
     ],
     download: {

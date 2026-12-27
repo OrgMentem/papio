@@ -692,11 +692,12 @@ without its helper is reported by `papio doctor` and does not consume the
 desktop rate budget. Webhooks are not subject to quiet hours, focused-surface
 suppression, or the desktop rate ceiling.
 
-The daemon claims a webhook before it sends the POST. It does not send that
-intent again after a crash or a failed response. A later event that arrives
-after the claim gets a new `delivery_key` and its own POST. Activity attempts
-to record a failed attempt, but a logging failure can leave no Activity row.
-The JSON event carries the key so receivers can check each delivery.
+The daemon claims each POST before sending it. Deduplicate retries by
+`delivery_key`. Connection, DNS and certificate failures before transmission
+and HTTP 429 or 503 trigger retries at least five minutes apart for up to
+24 hours. Other errors and a crash during a send leave the outcome uncertain.
+*papio* does not resend those requests. Check Activity for `notify.webhook_failed`;
+a logging failure can leave no Activity row.
 
 | Key | Type | Default | Effect and constraints |
 | --- | --- | --- | --- |
@@ -713,6 +714,7 @@ The JSON event carries the key so receivers can check each delivery.
 | `webhook_url` | string URL | empty | When set, notification intents are delivered as POSTs to this automation endpoint, in the shape set by `webhook_format` (JSON by default). It is independent of `enabled` and desktop policy; must be an absolute `https` URL (plain `http` is accepted only for a loopback host: `localhost`, `127.0.0.1`, or `[::1]`). A webhook credential record follows the same rule. *papio* does not follow redirects from the endpoint; a `3xx` answer counts as a failed delivery. |
 | `webhook_credential_ref` | string | empty | Reference to a webhook record containing the complete endpoint URL and optional bearer. Set with `papio config credentials set notify.webhook --key-stdin`. Cannot coexist with `webhook_url` or `webhook_secret`. |
 | `webhook_secret` | string | empty | Legacy bearer token for `webhook_url`. Use `papio config credentials migrate` to move both into one record. |
+| `webhook_events` | string array | `[]` | Additional [individual events](#subscribe-to-individual-events) for the webhook only. List each name once. Unknown names and wildcards are invalid. |
 | `webhook_format` | string | `json` | Request shape for the webhook, whether it comes from `webhook_url` or a webhook credential record. Accepted values are `json`, `ntfy`, and `slack`; any other value is rejected. `json` posts `{source, event, message, count, …, sent_at}` with `Content-Type: application/json`. `ntfy` posts `message` as a plain-text body with `Title: papio[: <event>][ (<count>)]`, `Tags: papio[,<event>]`, and `Priority` (`high` for `action.opened` and `action.reminder`, `default` otherwise); a configured bearer is sent as `Authorization: Bearer`, which ntfy accepts. `slack` posts `{"text": "*<title>*\n<message>"}`, the Slack incoming-webhook shape, with `&`, `<`, and `>` escaped. `ntfy` and `slack` also send the stable delivery key in an `X-Papio-Delivery-Key` header, because their bodies have no field for it. An empty value means `json`. |
 
 The `milestones` preset is the default: it sends immediate coalesced
@@ -731,6 +733,34 @@ interruption. The preset treatment is:
 | `discovery_new` | Off | Catch-up or desktop digest | Immediate, coalesced |
 | `integrity_notice` | Immediate, capped | Immediate, capped | Immediate, capped |
 | `system_degraded` | Immediate, state-deduped | Immediate, state-deduped | Immediate, state-deduped |
+
+### Subscribe to individual events
+
+Add any of these names to the existing `[notify]` table:
+
+```toml
+webhook_events = ["job.transition", "campaign.chunk_submitted", "campaign.completed"]
+```
+
+These subscriptions use the same endpoint and format as category notifications.
+They add no desktop notices and do not change category settings. Use `json` for
+structured data. Each POST names the `event` and includes `detail.seq`, the
+Activity sequence number.
+
+| Event | When it occurs | Other `detail` fields |
+| --- | --- | --- |
+| `job.transition` | Each recorded job state change | `job_id`, `from`, `to`, `reason` (empty when absent, `unknown` for unrecognized reasons). *papio* omits free text, provider request details, file paths and titles. |
+| `campaign.chunk_submitted` | A manual run or the scheduler acknowledges a chunk | `campaign_id`, `batch_id`, `chunk` (starts at 1), `chunks`, `chunk_works`, `works`, `submitted_by` (`manual` or `scheduler` when known). Only the last chunk sets `submission_complete` to `true`. |
+| `campaign.completed` | Every chunk has a receipt and every job has finished, including unsuccessful jobs | `campaign_id`, `chunks`, `works`, `jobs`, `submission_complete: true`, `acquisition_complete: true`. Works you already own can have no job. |
+
+`papio config reload` changes the event list for the running endpoint.
+Restart the daemon to change the endpoint or its credentials. A new subscription
+starts at the end of Activity. The daemon queues each event once and resumes
+after a restart. Retries can arrive after later events.
+Removing a name or changing the endpoint URL discards pending deliveries for
+that subscription. Adding it again does not replay history. To recover events
+locally, run `papio activity --follow --json --after-seq N` with the last
+sequence number you processed. Use no job or batch filter for campaign events.
 
 ### `[notify.categories.<name>]`
 
@@ -768,7 +798,7 @@ unknown `[notify]` fields.
 
 | Key | Type | Default | Effect and constraints |
 | --- | --- | --- | --- |
-| `sources` | string array | empty (= `["openalex"]`) | Discovery backends for `papio search` and watches, in merge-preference order. Valid entries: `arxiv`, `openalex`, `pubmed`, `semanticscholar` (each at most once). Results merge with DOI, then PMID, then title deduplication; earlier backends win ties. arXiv and PubMed support text and year searches but not citation snowballs. `pubmed` is searched only when you list it here. Per-backend credentials bind through `sources.<name>.credential_ref` (optional for Semantic Scholar and PubMed, which work keyless at public rate limits); arXiv needs no credential. |
+| `sources` | string array | empty (= `["openalex"]`) | Discovery backends for `papio search` and watches, in merge-preference order. Valid entries: `arxiv`, `openalex`, `pubmed`, `semanticscholar` (each at most once). Results merge with DOI, then PMID, then title deduplication; earlier backends win ties. PubMed accepts a DOI or PMID for citation searches. arXiv supports text and year searches but not citation searches. `pubmed` is searched only when you list it here. Per-backend credentials bind through `sources.<name>.credential_ref` (optional for Semantic Scholar and PubMed, which work keyless at public rate limits); arXiv needs no credential. |
 
 ## `[open_books]`
 
@@ -905,10 +935,14 @@ until you select `libkey_mode = "api"` for an institution.
 `pubmed` is paced from [NCBI's documented limits](https://www.ncbi.nlm.nih.gov/books/NBK25497/):
 **3 requests per second** without an API key and **10** with one. Inside one second a
 budget can release `burst + rate_per_sec` requests, so the keyless default is `2` and `1`.
-With a key, *papio* uses `8` and `2` instead, unless you changed either value yourself.
-Without a key, or while the configured key cannot be read, *papio* never goes above
-3 requests per second: a faster pair of values falls back to `2` and `1`.
-A page of results costs two requests. NCBI counts requests by key or, without a key, by
+With a key, *papio* uses `8` and `2` instead. You can set a slower pace.
+If the settings exceed the limit, *papio* uses the defaults for the available
+key or the keyless defaults if it cannot read the key.
+
+A text search costs up to two requests per page. A PubMed citation search
+adds one [ELink](https://www.ncbi.nlm.nih.gov/books/NBK25499/) request per page.
+A DOI seed adds up to two more requests to find and verify its PMID.
+NCBI counts requests by key or, without a key, by
 IP address, so other tools on your network share the keyless allowance. *papio* also sends
 `tool=papio` and your configured `email`, which NCBI asks for. Create a key in your NCBI
 account settings and save it with `papio config credentials set sources.pubmed`.

@@ -762,6 +762,8 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		protocol.WatchManageFeature,
 		protocol.AcquisitionPauseFeature,
 		protocol.ReviewForgetFeature,
+		protocol.TriageSnapshotSchema6Feature,
+		protocol.TriageBatchRetryFeature,
 	}
 	var grabs *grab.Service
 	var cohorts *batch.Cohorts
@@ -5350,6 +5352,9 @@ func (b *Bridge) triageSnapshotPayload(ctx context.Context, requestID string, sc
 				payload.ActionID, payload.JobID = action.ActionID, action.JobID
 				payload.ActionKind, payload.JobState = action.ActionKind, action.JobState
 				payload.Revision, payload.SHA256, payload.SizeBytes = action.Revision, action.SHA256, action.SizeBytes
+				if schema >= 6 {
+					payload.ReviewEvidence = action.ReviewEvidence
+				}
 				if schema >= 2 && action.BlockedBy != "" {
 					payload.RequiresAuth, payload.BlockedBy = action.RequiresAuth, action.BlockedBy
 				}

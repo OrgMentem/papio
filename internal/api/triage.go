@@ -20,7 +20,7 @@ type triageDecideResult struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
-func triageSnapshot(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+func triageSnapshot(ctx context.Context, raw json.RawMessage, system *bootstrap.System, evidence bool) ([]byte, *ipc.RPCError) {
 	var request triage.SnapshotRequest
 	if err := ipc.DecodeParams(raw, &request); err != nil {
 		return badParams(err)
@@ -31,6 +31,13 @@ func triageSnapshot(ctx context.Context, raw json.RawMessage, system *bootstrap.
 	snapshot, err := system.Triage.Snapshot(ctx, request)
 	if err != nil {
 		return failure(err)
+	}
+	if !evidence {
+		for _, item := range snapshot.Items {
+			if item.HumanAction != nil {
+				item.HumanAction.ReviewEvidence = nil
+			}
+		}
 	}
 	return marshal(snapshot)
 }

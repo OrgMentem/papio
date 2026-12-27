@@ -24,6 +24,12 @@ deliberate selector-drift failure. States that cannot be reached safely or do
 not exist for that provider remain assisted rather than being fabricated as
 automatable.
 
+A `chapter` rule requires `chapter.html`. Run the fixture against its header
+origin so that the planner can compare the chapter page and PDF paths.
+`test/chapters.test.ts` also exercises sibling chapters, whole books and
+preview links. Oxford uses a reduced capture. The other chapter fixtures
+explicitly mark synthetic cases and do not establish live compatibility.
+
 One more scenario, `supplements`, is owed by every adapter with a `supplement`
 rule. It is a synthetic page that copies the supplement markup of the captured
 `success` page and adds the links the rule must refuse: the paper itself, a

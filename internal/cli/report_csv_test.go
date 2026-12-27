@@ -178,6 +178,8 @@ func TestReportCSVNeedsProvenanceAndRejectsConflicts(t *testing.T) {
 		{"batch", "report", "latest", "--format", "csv", "--markdown"},
 		{"--json", "batch", "report", "latest", "--format", "csv"},
 		{"campaign", "report", "campaign_x", "--format", "tsv"},
+		{"campaign", "report", "campaign_x", "--markdown", "--format", "csv"},
+		{"campaign", "report", "campaign_x", "--markdown", "--json"},
 		{"--json", "campaign", "report", "campaign_x", "--format", "csv"},
 	} {
 		if _, _, err := runExport(t, config.Config{}, args...); exitCode(err) != 2 {
@@ -309,6 +311,19 @@ func TestCampaignReportCSVHasOneRowPerSourceRecord(t *testing.T) {
 	requireCountsMatch(t, "source", report.BySource, rows)
 	requireCountsMatch(t, "access_basis", report.ByAccess, rows)
 	requireCountsMatch(t, "reason", report.ByReason, rows)
+
+	out, err = d.run(t, cfg, "campaign", "report", id, "--markdown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Records identified: 53", "Duplicate records: 1", "Invalid records: 1", "Already owned: 1",
+		"Not started or missing a job: 2", "Retrieval attempted: 48", "Retrieved: 48 (48 open_access)", "Not retrieved: 0",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in campaign flow:\n%s", want, out)
+		}
+	}
 
 	// An older daemon cannot say where a PDF came from: JSON leaves the
 	// breakdowns out, and CSV refuses rather than print blanks.

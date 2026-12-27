@@ -18,12 +18,12 @@ import (
 )
 
 const (
-	// openAlexSeedChunk bounds the work IDs OR-joined into one cites filter,
+	// OpenAlexSeedChunk bounds the work IDs OR-joined into one cites filter,
 	// and the DOIs OR-joined into one seed lookup. It stays under OpenAlex's
 	// limit on alternatives in one filter and keeps the request URL short.
-	openAlexSeedChunk = 50
+	OpenAlexSeedChunk = 50
 	// MaxCitesWorks bounds the seeds of one collection citation search, and so
-	// the requests of its first page: one for each chunk of openAlexSeedChunk.
+	// the requests of its first page: one for each chunk of OpenAlexSeedChunk.
 	MaxCitesWorks = 500
 	// followSort lists the newest papers first. A followed author, venue or
 	// collection has no relevance order, and a scheduled scan looks for new
@@ -204,8 +204,8 @@ func citesChunks(ids []string) ([]string, error) {
 	if len(ids) > MaxCitesWorks {
 		return nil, fmt.Errorf("discovery: %d cited works exceed the limit of %d", len(ids), MaxCitesWorks)
 	}
-	filters := make([]string, 0, (len(ids)+openAlexSeedChunk-1)/openAlexSeedChunk)
-	for chunk := range slices.Chunk(ids, openAlexSeedChunk) {
+	filters := make([]string, 0, (len(ids)+OpenAlexSeedChunk-1)/OpenAlexSeedChunk)
+	for chunk := range slices.Chunk(ids, OpenAlexSeedChunk) {
 		for _, id := range chunk {
 			if !validOpenAlexWorkID(id) {
 				return nil, fmt.Errorf("discovery: %q is not an OpenAlex work ID", id)
@@ -296,7 +296,7 @@ func validateCitingToken(token pageToken, chunks int) error {
 	return nil
 }
 
-// ResolveWorkIDs maps DOIs to OpenAlex work IDs, openAlexSeedChunk to a
+// ResolveWorkIDs maps DOIs to OpenAlex work IDs, OpenAlexSeedChunk to a
 // request. A DOI that OpenAlex does not know, or that its filter syntax cannot
 // carry, is absent from the result.
 func (c *Client) ResolveWorkIDs(ctx context.Context, dois []string) (map[string]string, error) {
@@ -318,7 +318,7 @@ func (c *Client) ResolveWorkIDs(ctx context.Context, dois []string) (map[string]
 		wanted = append(wanted, doi)
 	}
 	resolved := make(map[string]string, len(wanted))
-	for chunk := range slices.Chunk(wanted, openAlexSeedChunk) {
+	for chunk := range slices.Chunk(wanted, OpenAlexSeedChunk) {
 		endpoint, err := c.openAlexBaseURL()
 		if err != nil {
 			return nil, err
@@ -326,7 +326,7 @@ func (c *Client) ResolveWorkIDs(ctx context.Context, dois []string) (map[string]
 		values := endpoint.Query()
 		values.Set("filter", "doi:"+strings.Join(chunk, "|"))
 		values.Set("select", "id,doi")
-		values.Set("per-page", strconv.Itoa(openAlexSeedChunk))
+		values.Set("per-page", strconv.Itoa(OpenAlexSeedChunk))
 		values.Set("mailto", c.email)
 		c.authenticate(values)
 		endpoint.RawQuery = values.Encode()

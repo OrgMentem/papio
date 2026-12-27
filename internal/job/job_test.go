@@ -843,6 +843,40 @@ func TestRetryClearsTheConservativeAdvisory(t *testing.T) {
 	}
 }
 
+func TestRetryFromActionGuardsTheLeaseAndRollsBackOnReleaseFailure(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	id := resolvingParkCandidate(t, js, "retry_guard")
+	if err := js.Transition(ctx, id, StateResolving, StateUnavailable, nil); err != nil {
+		t.Fatal(err)
+	}
+	action, err := js.OpenHumanAction(ctx, id, InformationalActionKind, "initial", Access(false, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.OpenHumanAction(ctx, id, InformationalActionKind, "changed", Access(false, "")); err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	failure := errors.New("cannot release capture")
+	release := func(context.Context, string) error {
+		count++
+		return failure
+	}
+	if err := js.RetryFromAction(ctx, id, action, 1, release); !IsConflict(err) || count != 0 {
+		t.Fatalf("stale retry: %v, %d lease releases", err, count)
+	}
+	if err := js.RetryFromAction(ctx, id, action, 2, release); !errors.Is(err, failure) || count != 1 {
+		t.Fatalf("current retry: %v, %d lease releases", err, count)
+	}
+	if row, err := js.Get(ctx, id); err != nil || row.State != StateUnavailable {
+		t.Fatalf("failed retry changed job: %+v, %v", row, err)
+	}
+	if open, err := js.ListHumanActions(ctx, true); err != nil || len(open) != 1 || open[0].ID != action || open[0].Revision != 2 {
+		t.Fatalf("failed retry lost action: %+v, %v", open, err)
+	}
+}
+
 func TestOpenHumanActionRefreshesExistingOpenKind(t *testing.T) {
 	js := testStore(t)
 	ctx := context.Background()

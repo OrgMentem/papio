@@ -67,8 +67,8 @@ type Page struct {
 // is params.Limit, clamped to MaxLimit like Search. Each call makes exactly
 // one bounded search request through the backend's budget-gated HTTP client
 // (OpenAlex adds one seed lookup per citation DOI and a request per extra CitesWorks
-// batch;
-// PubMed adds one summary request for the page's records), so
+// batch; PubMed adds a summary request, plus ELink for a citation search
+// and a search and summary to identify a DOI seed), so
 // a budget refusal surfaces as an error rather than as an empty page.
 //
 // Tokens are serializable strings meant to be persisted by the caller. They
@@ -97,7 +97,7 @@ const (
 	// maxPageTokenBytes bounds the persisted token and what decoding accepts.
 	// At most ten citation batches. Each cursor may expand sixfold in JSON
 	// before base64 encoding. Other backends still carry a single position.
-	maxPageTokenBytes = 2048 + 8*maxOpenAlexCursorBytes*(MaxCitesWorks/openAlexSeedChunk)
+	maxPageTokenBytes = 2048 + 8*maxOpenAlexCursorBytes*(MaxCitesWorks/OpenAlexSeedChunk)
 )
 
 // pageToken is the decoded continuation. Offset-paged backends (arXiv,

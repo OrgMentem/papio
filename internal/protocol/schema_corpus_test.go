@@ -89,6 +89,7 @@ func publishedSchemas(t *testing.T) map[string]*jsonschema.Schema {
 		"work-request-v1.schema.json",
 		"acquisition-bundle-v1.schema.json",
 		"acquisition-bundle-v2.schema.json",
+		"acquisition-bundle-v3.schema.json",
 	} {
 		out[name] = compileSchema(t, name)
 	}
@@ -116,6 +117,8 @@ func schemaForFixture(t *testing.T, name string, doc any, schemas map[string]*js
 			return schemas["acquisition-bundle-v1.schema.json"]
 		case AcquisitionBundleSchemaVersionV2:
 			return schemas["acquisition-bundle-v2.schema.json"]
+		case AcquisitionBundleSchemaVersionV3:
+			return schemas["acquisition-bundle-v3.schema.json"]
 		default:
 			t.Fatalf("fixture %s has schema_version %v with no published schema", name, fields["schema_version"])
 		}
@@ -522,13 +525,13 @@ func schemaGuidanceVariants(t *testing.T) []string {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("parse browser schema: %v", err)
 	}
-	for _, def := range doc.Defs {
-		if def.Properties.GuidanceVariant != nil {
-			return slices.Clone(def.Properties.GuidanceVariant.Enum)
-		}
+	// Other item definitions reference this field with $ref. They have no
+	// inline enum and can appear first in Go's map iteration order.
+	variant := doc.Defs["family_run"].Properties.GuidanceVariant
+	if variant == nil || len(variant.Enum) == 0 {
+		t.Fatal("browser schema declares no family_run guidance_variant enum")
 	}
-	t.Fatal("browser schema declares no guidance_variant enum")
-	return nil
+	return variant.Enum
 }
 
 func describeDiff(have, want []string) string {

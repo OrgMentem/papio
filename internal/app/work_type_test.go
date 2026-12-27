@@ -106,6 +106,40 @@ func TestChapterPDFPrintingItsBookDOIReachesReady(t *testing.T) {
 	}
 }
 
+func TestChapterFirstHandoffKeepsTheExactDOI(t *testing.T) {
+	for _, doi := range []string{
+		"10.1007/978-3-319-57379-3_20",
+		"10.1017/cbo9780306406157.004",
+		"10.1201/b12345-5",
+		"10.1093/oxfordhb/9780306406157.013.5",
+	} {
+		t.Run(doi, func(t *testing.T) {
+			svc, jobs := exhaustionService(t)
+			calls := crossrefFixture(t, svc, http.StatusOK, `{"message":{"DOI":"`+doi+`",
+				"type":"book-chapter","container-title":["Fresh Water"],
+				"relation":{"is-part-of":[{"id-type":"doi","id":"10.5555/volume"}]}}}`)
+			row := processChapter(t, svc, jobs, chapterRequest("wr_first_chapter", doi))
+			actions := handoffActionsForJob(t, jobs, row.ID)
+			if len(actions) != 1 || actions[0].Detail != job.PublisherFirstHandoffDetail || *calls != 1 {
+				t.Fatalf("first handoff = %+v after %d metadata requests", actions, *calls)
+			}
+			link, ok := ResolveHumanActionURL(actions[0], *row, svc.Config.InstitutionFor)
+			if !ok || link != "https://doi.org/"+doi {
+				t.Fatalf("publisher handoff = %q, want %s", link, doi)
+			}
+		})
+	}
+}
+
+func TestChapterLookupReusesMissingVersionRecord(t *testing.T) {
+	svc, jobs := exhaustionService(t)
+	calls := crossrefFixture(t, svc, http.StatusNotFound, "")
+	row := processChapter(t, svc, jobs, chapterRequest("wr_missing_chapter", testChapterDOI))
+	if *calls != 1 || row.Work.Book.Type != work.WorkTypeUnknown || row.State != job.StateAwaitingHuman {
+		t.Fatalf("missing record: calls=%d, type=%q, state=%s", *calls, row.Work.Book.Type, row.State)
+	}
+}
+
 func TestWorkTypeLookupIsBoundedAndOptional(t *testing.T) {
 	ctx := context.Background()
 	for _, test := range []struct {
@@ -113,6 +147,8 @@ func TestWorkTypeLookupIsBoundedAndOptional(t *testing.T) {
 		status, calls         int
 	}{
 		{"an article DOI is never looked up", "10.1002/example.42", "", "", 200, 0},
+		{"a chapter suffix gets an exact lookup", "10.1002/streams.ch7", `{"message":{"DOI":"10.1002/streams.ch7","type":"book-chapter"}}`, "book-chapter", 200, 1},
+		{"a chapter hint cannot overrule a journal record", "10.1007/volume_7", `{"message":{"DOI":"10.1007/volume_7","type":"journal-article"}}`, "journal-article", 200, 1},
 		{"an unregistered DOI is asked about once", testChapterDOI, "", work.WorkTypeUnknown, 404, 1},
 		{"a refused record leaves the type open", testChapterDOI, "{}", "", 200, 2},
 		{"an outage leaves the type open", testChapterDOI, "", "", 503, 2},
@@ -161,11 +197,42 @@ func TestWorkTypeIgnoresAnUnstoredDOI(t *testing.T) {
 	if row.Work.Book.Type != "" || *calls != 0 {
 		t.Fatalf("type = %q after %d requests, want none", row.Work.Book.Type, *calls)
 	}
-	if err := jobs.RecordWorkType(ctx, id, testChapterDOI, work.BookContext{Type: "book-chapter"}); err != nil {
+	if err := jobs.RecordWorkType(ctx, id, testChapterDOI, "", work.BookContext{Type: "book-chapter"}); err != nil {
 		t.Fatal(err)
 	}
 	if stored, _ := jobs.Get(ctx, id); stored.Work.Book.Type != "" {
 		t.Fatalf("stored type %q for a DOI the work does not hold", stored.Work.Book.Type)
+	}
+}
+
+func TestOpaqueChapterHandoffUsesOneCrossrefRecord(t *testing.T) {
+	svc, jobs := exhaustionService(t)
+	const doi = "10.5555/river-system"
+	calls := crossrefFixture(t, svc, 200, `{"message":{"DOI":"10.5555/River-System","type":"book-chapter",
+		"title":["Rivers in flood"],"container-title":["Fresh Water"],"ISBN":["9780306406157"],
+		"relation":{"is-part-of":[{"id-type":"doi","id":"10.5555/water"}]}}}`)
+	request := chapterRequest("wr_opaque_chapter", doi)
+	request.Title, request.Authors, request.Year = "", nil, 0
+	got := processChapter(t, svc, jobs, request)
+	if got.State != job.StateAwaitingHuman || *calls != 1 || got.Work.Book.DOI != "10.5555/water" || got.Work.ISBN != "" {
+		t.Fatalf("after %d lookups: %s %+v", *calls, got.State, got.Work)
+	}
+	open, err := jobs.ListOpenHandoffJobs(context.Background())
+	if err != nil || len(open) != 1 || open[0].Row.Work.Book.DOI != got.Work.Book.DOI {
+		t.Fatalf("open handoffs: %+v, %v", open, err)
+	}
+	link := RouteURL(config.Institution{OpenURLBase: svc.Config.Browser.OpenURLBase}, open[0].Row.Work)
+	u, err := url.Parse(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	if q.Get("rft.genre") != "bookitem" || q.Get("rft_id") != "info:doi/"+doi ||
+		q.Get("rft.atitle") != "Rivers in flood" || q.Get("rft.btitle") != "Fresh Water" || q.Get("rft.isbn") != "9780306406157" {
+		t.Fatalf("chapter handoff: %s", link)
+	}
+	if got := LibKeyURL(config.Institution{LibKeyMode: "link", LibKeyLibraryID: 123}, open[0].Row.Work); got != "https://libkey.io/libraries/123/"+doi {
+		t.Fatalf("LibKey must route the chapter itself: %s", got)
 	}
 }
 
@@ -206,8 +273,8 @@ func TestStoredChapterTypeReachesHandoffAndBindRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := work.BookContext{Type: "book-chapter", Title: "An Example Book", ISBN: "9780306406157"}
-	if err := jobs.RecordWorkType(ctx, id, testChapterDOI, want); err != nil {
+	want := work.BookContext{Type: "book-chapter", Title: "An Example Book", ISBN: "9780306406157", DOI: testBookDOI}
+	if err := jobs.RecordWorkType(ctx, id, testChapterDOI, "", want); err != nil {
 		t.Fatal(err)
 	}
 	if err := jobs.Transition(ctx, id, job.StateQueued, job.StateResolving, nil); err != nil {
@@ -229,7 +296,7 @@ func TestChapterHandoffOpensABookItemRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := jobs.RecordWorkType(ctx, id, testChapterDOI, work.BookContext{Type: "book-chapter", Title: "An Example Book", ISBN: "9780306406157"}); err != nil {
+	if err := jobs.RecordWorkType(ctx, id, testChapterDOI, "", work.BookContext{Type: "book-chapter", Title: "An Example Book", ISBN: "9780306406157"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := jobs.Transition(ctx, id, job.StateQueued, job.StateResolving, nil); err != nil {

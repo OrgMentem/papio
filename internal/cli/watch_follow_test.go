@@ -32,6 +32,8 @@ func TestWatchAddUsesV2OnlyForFollowTargets(t *testing.T) {
 	}{
 		{[]string{"retrieval"}, "watch.add", watch.Filters{}},
 		{[]string{"--cites", "10.1000/a"}, "watch.add", watch.Filters{Cites: "10.1000/a"}},
+		{[]string{"asthma[mh]", "--related-to", "PMID:123"}, "watch.add", watch.Filters{RelatedTo: "PMID:123"}},
+		{[]string{"asthma[mh]", "--cites", "10.1000/a", "--source", "pubmed"}, "watch.add", watch.Filters{Cites: "10.1000/a", Source: "pubmed"}},
 		{[]string{"--author", "A1", "--venue", "2167-8359"}, "watch.add_v2", watch.Filters{AuthorID: "A1", SourceISSN: "2167-8359"}},
 		{[]string{"--cites-library", "group"}, "watch.add_v2", watch.Filters{CitesLibrary: "group"}},
 		{[]string{"--cites-collection", "ABCD2345"}, "watch.add_v2", watch.Filters{CitesCollection: "ABCD2345"}},

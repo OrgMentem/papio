@@ -89,8 +89,8 @@ func TestWatchSourceIsValidated(t *testing.T) {
 		input CreateInput
 		want  string
 	}{
-		"unknown":           {CreateInput{Query: "asthma", CadenceHours: 24, Filters: Filters{Source: "unpaywall"}}, "unknown discovery source"},
-		"citation snowball": {CreateInput{CadenceHours: 24, Filters: Filters{Source: "pubmed", Cites: "10.5555/seed"}}, "does not support citation snowballs"},
+		"unknown":            {CreateInput{Query: "asthma", CadenceHours: 24, Filters: Filters{Source: "unpaywall"}}, "unknown discovery source"},
+		"conflicting source": {CreateInput{CadenceHours: 24, Filters: Filters{Source: "openalex", Cites: "PMID:123"}}, "requires the pubmed"},
 	} {
 		_, err := watches.Create(context.Background(), tc.input)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

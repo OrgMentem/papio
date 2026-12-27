@@ -21,11 +21,16 @@ import (
 // the text it returned.
 func fakePDFToText(t *testing.T) string {
 	t.Helper()
+	return artifactTextTool(t, `printf 'ARGS:%s|' "$*"; printf 'alpha\fbeta\f'`)
+}
+
+func artifactTextTool(t *testing.T, body string) string {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("fake tools are POSIX shell scripts")
 	}
-	path := filepath.Join(t.TempDir(), "pdftotext")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nprintf 'ARGS:%s|' \"$*\"\nprintf 'alpha\\fbeta\\f'\n"), 0o700); err != nil {
+	path := filepath.Join(t.TempDir(), "converter")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return path

@@ -100,7 +100,7 @@ type fakeCollections struct {
 }
 
 func (f *fakeCollections) CollectionDOIs(context.Context, string) ([]string, error) {
-	return f.dois, f.err
+	return append([]string(nil), f.dois...), f.err
 }
 
 func TestCollectionCitationWatchFollowsEverySeed(t *testing.T) {
@@ -162,14 +162,6 @@ func TestCollectionCitationWatchSeedOutcomes(t *testing.T) {
 	collections.err = errors.New("zotio is not running")
 	if _, err := runner.Run(context.Background(), created.ID); err == nil {
 		t.Fatal("an unreadable collection must fail the run")
-	}
-	// Seeds past the bound are named.
-	collections.err = nil
-	for i := range discovery.MaxCitesWorks + 1 {
-		collections.dois = append(collections.dois, fmt.Sprintf("10.1000/x%d", i))
-	}
-	if _, note, err := runner.citationSeeds(context.Background(), *created); err != nil || note == "" {
-		t.Fatalf("oversized collection note = %q, %v", note, err)
 	}
 }
 

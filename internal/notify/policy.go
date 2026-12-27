@@ -4,6 +4,7 @@ package notify
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -85,6 +86,8 @@ type Policy struct {
 	CompletionQuiet   time.Duration
 	CompletionMaxHold time.Duration
 	StallAfter        time.Duration
+	webhookEvents     []string
+	webhookByRef bool
 }
 
 func defaultPolicy(preset string) map[Category]CategoryPolicy {
@@ -122,6 +125,9 @@ func defaultPolicy(preset string) map[Category]CategoryPolicy {
 }
 
 func ResolvePolicy(cfg config.Notify) (Policy, error) {
+	if err := cfg.ValidateWebhookEvents(); err != nil {
+		return Policy{}, err
+	}
 	preset := cfg.Preset
 	if preset == "" {
 		preset = "milestones"
@@ -163,7 +169,12 @@ func ResolvePolicy(cfg config.Notify) (Policy, error) {
 	completionQuiet := time.Duration(cfg.CompletionQuietMinutes) * time.Minute
 	completionMax := time.Duration(cfg.CompletionMaxHoldMinutes) * time.Minute
 	stall := time.Duration(cfg.StallAfterMinutes) * time.Minute
-	return Policy{Preset: preset, Categories: categories, Sources: sources, MaxPerHour: cfg.MaxPerHour, QuietHours: quiet, QuietMode: cfg.QuietMode, DigestEvery: digest, CompletionQuiet: completionQuiet, CompletionMaxHold: completionMax, StallAfter: stall}, nil
+	return Policy{
+		Preset: preset, Categories: categories, Sources: sources, MaxPerHour: cfg.MaxPerHour,
+		QuietHours: quiet, QuietMode: cfg.QuietMode, DigestEvery: digest, CompletionQuiet: completionQuiet,
+		CompletionMaxHold: completionMax, StallAfter: stall, webhookEvents: slices.Clone(cfg.WebhookEvents),
+		webhookByRef: cfg.WebhookCredentialRef != "",
+	}, nil
 }
 
 func (p Policy) For(category Category) CategoryPolicy {

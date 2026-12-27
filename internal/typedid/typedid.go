@@ -5,7 +5,7 @@
 //
 // It is the only bare-string identifier classifier in the tree. It serves the
 // surfaces where a person types: the positional argument of `papio acquire`,
-// the identifier-list file, and the browser's entry box and address-bar
+// identifier lists in files or MCP, and the browser's entry box and address-bar
 // keyword (work_acquire.input). Every other entry point receives named fields
 // and normalizes each with the matching work.Normalize* function. It is not
 // part of internal/work because a guess about what someone typed is an input

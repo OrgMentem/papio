@@ -134,6 +134,19 @@ var openAthensFirstTable = []struct {
 	{doiPrefix: "10.1038", adapterID: "nature"},
 }
 
+// The chapter rules are narrower than a publisher's journal platform. Offer
+// these DOIs directly only for a registered chapter in delegated mode.
+var chapterFirstTable = []struct {
+	doiPrefix string
+	adapterID string
+}{
+	{doiPrefix: "10.1007", adapterID: "springer"},
+	{doiPrefix: "10.1017", adapterID: "cambridge"},
+	{doiPrefix: "10.1093", adapterID: "oup"},
+	{doiPrefix: "10.4324", adapterID: "taylorfrancis"},
+	{doiPrefix: "10.1201", adapterID: "taylorfrancis"},
+}
+
 // GenericPublisherFirstAdapter labels a publisher-first offer with no prefix
 // in either table. It is not the ID of a packaged adapter.
 const GenericPublisherFirstAdapter = "generic"
@@ -147,8 +160,9 @@ const GenericPublisherFirstAdapter = "generic"
 // single sign-on setup (measured 2026-10-14 for 10.1007 and 10.1287), the
 // offer lands on the plain publisher page and falls back to the resolver
 // after one failed drive. Other jobs still use only the listed prefixes.
-func PublisherFirstAdapter(doi string, institutionalLogin, delegated bool) (string, bool) {
-	genericEligible := institutionalLogin && delegated
+func PublisherFirstAdapter(w work.Work, openAthens, delegated bool) (string, bool) {
+	doi := w.DOI
+	genericEligible := openAthens && delegated
 	canonical, err := work.NormalizeDOI(doi)
 	if err != nil || work.HasDotSegment(canonical) {
 		return "", false
@@ -159,6 +173,13 @@ func PublisherFirstAdapter(doi string, institutionalLogin, delegated bool) (stri
 		return "", false
 	}
 	prefix, _, _ := strings.Cut(canonical, "/")
+	if delegated && w.Book.IsChapter() {
+		for _, route := range chapterFirstTable {
+			if prefix == route.doiPrefix {
+				return route.adapterID, true
+			}
+		}
+	}
 	for _, route := range publisherFirstTable {
 		if prefix == route.doiPrefix {
 			return route.adapterID, true

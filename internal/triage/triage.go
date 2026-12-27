@@ -24,6 +24,7 @@ import (
 	"papio/internal/job"
 	"papio/internal/protocol"
 	"papio/internal/resolver"
+	"papio/internal/review"
 	"papio/internal/store"
 	"papio/internal/watch"
 	"papio/internal/work"
@@ -146,6 +147,7 @@ const (
 type DecisionResult struct {
 	Outcome DecisionOutcome
 	Detail  string
+	JobID   string
 }
 
 // WatchMutationError identifies an unexpected failure from the watch runner.
@@ -171,6 +173,7 @@ type HumanAction struct {
 	DiagnosisReason string `json:"-"`
 	CreatedAt       string `json:"-"`
 	DeliveryState   string `json:"-"`
+	ReviewEvidence  *review.Evidence `json:"review_evidence,omitempty"`
 }
 
 // Retraction carries the retraction-specific portion of an Item.
@@ -266,6 +269,7 @@ func (item *Item) UnmarshalJSON(data []byte) error {
 		SizeBytes    int64  `json:"size_bytes"`
 		RequiresAuth *bool  `json:"requires_auth"`
 		BlockedBy    string `json:"blocked_by"`
+		ReviewEvidence *review.Evidence `json:"review_evidence"`
 
 		DOI       string    `json:"doi"`
 		Nature    string    `json:"nature"`
@@ -280,6 +284,9 @@ func (item *Item) UnmarshalJSON(data []byte) error {
 	var extra json.RawMessage
 	if err := decoder.Decode(&extra); err != io.EOF {
 		return errors.New("triage item has trailing data")
+	}
+	if wire.ReviewEvidence != nil && (wire.Kind != KindHumanAction || wire.ActionKind != "verify_identity") {
+		return errors.New("review evidence requires an identity review")
 	}
 	*item = Item{Kind: wire.Kind, ID: wire.ID, Rank: wire.Rank, Title: wire.Title, Facts: wire.Facts, Links: wire.Links, Ops: wire.Ops}
 	if wire.Kind == KindPdfGrab {
@@ -305,7 +312,7 @@ func (item *Item) UnmarshalJSON(data []byte) error {
 		item.HumanAction = &HumanAction{
 			ActionID: wire.ActionID, JobID: wire.JobID, ActionKind: wire.ActionKind, JobState: wire.JobState,
 			Revision: wire.Revision, SHA256: wire.SHA256, SizeBytes: wire.SizeBytes,
-			RequiresAuth: wire.RequiresAuth, BlockedBy: wire.BlockedBy,
+			RequiresAuth: wire.RequiresAuth, BlockedBy: wire.BlockedBy, ReviewEvidence: wire.ReviewEvidence,
 		}
 	case KindRetraction:
 		if wire.DOI == "" || wire.Nature == "" || wire.NoticedAt.IsZero() {
@@ -1686,7 +1693,7 @@ func humanActionItems(ctx context.Context, tx *sql.Tx) ([]Item, error) {
 		SELECT a.id, a.job_id, a.kind, j.state, COALESCE(a.detail, ''),
 			a.revision, a.quarantine_sha256, a.requires_auth, a.blocked_by, j.work_request_id,
 			COALESCE(w.title, ''), COALESCE(w.authors_json, '[]'), COALESCE(w.year, 0),
-			COALESCE(a.diagnosis, ''), a.created_at
+			COALESCE(a.diagnosis, ''), a.created_at, COALESCE(a.review_evidence, '')
 		FROM human_actions a
 		JOIN jobs j ON j.id = a.job_id
 		JOIN work_requests w ON w.id = j.work_request_id
@@ -1710,11 +1717,15 @@ func humanActionItems(ctx context.Context, tx *sql.Tx) ([]Item, error) {
 	workRequestIDs := make([]string, 0)
 	for rows.Next() {
 		var r row
+		var summary string
 		if err := rows.Scan(&r.action.ActionID, &r.action.JobID, &r.action.ActionKind, &r.action.JobState, &r.detail,
-			&r.action.Revision, &r.action.SHA256, &r.requiresAuth, &r.blockedBy, &r.workRequestID, &r.title, &r.authorsJSON, &r.year, &r.diagnosisReason, &r.action.CreatedAt); err != nil {
+			&r.action.Revision, &r.action.SHA256, &r.requiresAuth, &r.blockedBy, &r.workRequestID, &r.title, &r.authorsJSON, &r.year, &r.diagnosisReason, &r.action.CreatedAt, &summary); err != nil {
 			return nil, err
 		}
 		r.action.DiagnosisReason = r.diagnosisReason
+		if r.action.ActionKind == "verify_identity" {
+			r.action.ReviewEvidence = review.Read(summary)
+		}
 		if r.action.ActionID <= 0 || r.action.JobID == "" || r.action.ActionKind == "" || r.action.Revision <= 0 {
 			return nil, errors.New("invalid open human action")
 		}

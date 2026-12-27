@@ -123,7 +123,8 @@ func ExtractText(ctx context.Context, path string, cap Capability, opt SemanticO
 		report.Evidence = append(report.Evidence, "capability: pdftoppm and/or tesseract unavailable")
 		return report, nil
 	}
-	ocr, err := extractOCR(ctx, path, cap, opt)
+	var budget ocrBudget
+	ocr, err := budget.extractOCR(ctx, path, cap, opt, 1, opt.OCRPages)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return TextReport{}, ctxErr
@@ -235,7 +236,8 @@ type PageTextRequest struct {
 	MaxBytes   int
 }
 
-// PageText is one bounded page-range read. OCR is never used.
+// PageText is one bounded page-range read. OCRUsed describes the extraction
+// of the range, before a caller lowers the response byte cap.
 type PageText struct {
 	Text       string
 	FirstPage  int
@@ -243,12 +245,11 @@ type PageText struct {
 	PagesTotal int
 	Chars      int64
 	Truncated  bool
+	OCRUsed    bool
 }
 
-// ExtractPageText runs pdftotext over a page range through runTextTool, so it
-// keeps the same timeout and process-tree kill as validation. When the text
-// exceeds the byte cap it is cut on a rune boundary, Truncated is set, and
-// LastPage names the page the cut fell in so the caller can resume there.
+// ExtractPageText uses the same bounded converters as validation. When the
+// byte or OCR budget cuts a range short, LastPage names the page to resume.
 func ExtractPageText(ctx context.Context, path string, cap Capability, opt SemanticOptions, req PageTextRequest) (PageText, error) {
 	if cap.PDFToText == "" {
 		return PageText{}, ErrToolUnavailable
@@ -291,31 +292,43 @@ func ExtractPageText(ctx context.Context, path string, cap Capability, opt Seman
 		}
 		return PageText{}, err
 	}
-	result := PageText{FirstPage: first, PagesTotal: req.PagesTotal}
-	if len(text) > maxBytes {
-		cut := maxBytes
-		for cut > 0 && !utf8.RuneStart(text[cut]) {
-			cut--
-		}
-		text = text[:cut]
-		result.Truncated = true
-		result.LastPage = first + strings.Count(text, "\f")
-	} else {
-		pages := strings.Count(text, "\f")
-		if text != "" && !strings.HasSuffix(text, "\f") {
-			pages++
-		}
-		result.LastPage = last
-		if result.LastPage == 0 {
-			result.LastPage = first + max(pages, 1) - 1
-		}
-		if result.PagesTotal == 0 && first == 1 && req.LastPage == 0 {
-			result.PagesTotal = result.LastPage
+	if last == 0 {
+		pages := strings.Count(strings.TrimSuffix(text, "\f"), "\f") + 1
+		last = first + pages - 1
+		if first == 1 {
+			req.PagesTotal = last
 		}
 	}
-	result.Text = text
-	result.Chars = int64(utf8.RuneCountInString(text))
-	return result, nil
+	result := PageText{Text: text, FirstPage: first, LastPage: last, PagesTotal: req.PagesTotal}
+	if cap.OCR() {
+		if err := result.fillSparsePages(ctx, path, cap, opt, maxBytes); err != nil {
+			return PageText{}, err
+		}
+	}
+	return result.LimitedTo(maxBytes), nil
+}
+
+// LimitedTo applies the caller's byte budget equally to fresh and cached text.
+func (r PageText) LimitedTo(maxBytes int) PageText {
+	if maxBytes <= 0 || maxBytes > MaxTextBytes {
+		maxBytes = MaxTextBytes
+	}
+	// json.Marshal replaces invalid bytes with U+FFFD. Do that before the
+	// cut, so decoding the wire result cannot inflate it past the byte cap.
+	if !utf8.ValidString(r.Text) {
+		r.Text = strings.ToValidUTF8(r.Text, "\uFFFD")
+	}
+	if len(r.Text) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(r.Text[cut]) {
+			cut--
+		}
+		r.Text = r.Text[:cut]
+		r.Truncated = true
+		r.LastPage = min(r.LastPage, r.FirstPage+strings.Count(r.Text, "\f"))
+	}
+	r.Chars = int64(utf8.RuneCountInString(r.Text))
+	return r
 }
 
 func textReport(text string, ocr bool, opt SemanticOptions) TextReport {
@@ -347,7 +360,20 @@ func uniqueTextChars(text string) int64 {
 	return n
 }
 
-func extractOCR(parent context.Context, path string, cap Capability, opt SemanticOptions) (string, error) {
+// The validation pass renders its whole window together. A text read may
+// instead render disjoint pages. Both spend one budget across all renders.
+type ocrBudget struct {
+	pages       int
+	rasterBytes int64
+	outputBytes int64
+}
+
+func (b *ocrBudget) extractOCR(parent context.Context, path string, cap Capability, opt SemanticOptions, first, last int) (string, error) {
+	count := last - first + 1
+	if count < 1 || count > opt.OCRPages-b.pages {
+		return "", errors.New("OCR page count exceeds cap")
+	}
+	b.pages += count
 	dir, err := os.MkdirTemp("", "papio-ocr-")
 	if err != nil {
 		return "", err
@@ -358,7 +384,7 @@ func extractOCR(parent context.Context, path string, cap Capability, opt Semanti
 	ctx, cancel := context.WithTimeout(parent, opt.OCRTimeout)
 	defer cancel()
 	cmd := func() *exec.Cmd {
-		cmd := exec.CommandContext(ctx, cap.PDFToPPM, "-f", "1", "-l", fmt.Sprint(opt.OCRPages), "-scale-to", "2000", "-png", path, prefix) //nolint:gosec // G204: PDFToPPM is a discovered trusted binary path; path/prefix are internal quarantine paths, not user shell input.
+		cmd := exec.CommandContext(ctx, cap.PDFToPPM, "-f", strconv.Itoa(first), "-l", strconv.Itoa(last), "-scale-to", "2000", "-png", path, prefix) //nolint:gosec // G204: trusted converter, internal paths and integer page bounds; no shell.
 		configureProcessTree(cmd)
 		return cmd
 	}()
@@ -379,21 +405,23 @@ func extractOCR(parent context.Context, path string, cap Capability, opt Semanti
 	if len(pages) == 0 {
 		return "", errors.New("pdftoppm produced no pages")
 	}
-	if len(pages) > opt.OCRPages {
-		pages = pages[:opt.OCRPages]
+	if len(pages) > count {
+		return "", errors.New("pdftoppm produced too many pages")
 	}
 	var all strings.Builder
-	var rasterBytes int64
 	for _, page := range pages {
-		info, err := os.Stat(page)
+		info, err := os.Lstat(page)
 		if err != nil {
 			return "", err
 		}
-		rasterBytes += info.Size()
-		if rasterBytes > opt.MaxRasterBytes {
-			return "", errors.New("OCR raster output exceeds cap")
+		if !info.Mode().IsRegular() || info.Size() > opt.MaxRasterBytes-b.rasterBytes {
+			return "", errors.New("OCR raster output exceeds cap or is not a regular file")
 		}
-		remaining := opt.OCRMaxOutput - int64(all.Len())
+		b.rasterBytes += info.Size()
+		remaining := opt.OCRMaxOutput - b.outputBytes - int64(all.Len())
+		if all.Len() > 0 {
+			remaining-- // appendOCRPage adds a separator.
+		}
 		if remaining <= 0 {
 			return "", errors.New("OCR output exceeds cap")
 		}
@@ -403,6 +431,7 @@ func extractOCR(parent context.Context, path string, cap Capability, opt Semanti
 		}
 		appendOCRPage(&all, text)
 	}
+	b.outputBytes += int64(all.Len())
 	return all.String(), nil
 }
 

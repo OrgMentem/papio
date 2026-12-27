@@ -5,10 +5,12 @@ package browser
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"papio/internal/job"
 	"papio/internal/protocol"
+	"papio/internal/review"
 	"papio/internal/triage"
 	"papio/internal/watch"
 )
@@ -140,6 +142,60 @@ func TestTriageBatchStaleRevisionFailsOnlyThatItem(t *testing.T) {
 	}
 	if !stillOpen[stale.ID] || stillOpen[fresh.ID] {
 		t.Fatalf("open actions = %v, want %d open and %d closed", stillOpen, stale.ID, fresh.ID)
+	}
+}
+
+func TestReviewEvidenceRequiresSnapshotSix(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	ctx := context.Background()
+	id := park(t, jobs, "wr_review_snapshot", handoffWork())
+	evidence := &review.Evidence{Reason: "no_text", RequestedTitle: "River sediment", Text: "No readable text"}
+	actionID, err := jobs.OpenHumanAction(ctx, id, "verify_identity", "check", job.Access(false, ""), job.WithHumanActionBinding(job.HumanActionBinding{
+		CandidateID: 1, QuarantinePath: "review.pdf", QuarantineSHA256: strings.Repeat("a", 64), ReviewEvidence: evidence,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runSync(t, b, hello())
+	for _, schema := range []int64{5, 6} {
+		msgs, _ := runSync(t, b, inFrame(t, protocol.MsgTriageSnapshotRequest, "", protocol.TriageSnapshotRequestPayload{
+			RequestID: fmt.Sprintf("review-snapshot-%d", schema), SchemaVersions: []int64{schema}, Limit: 50,
+		}))
+		msg := firstOfType(msgs, protocol.MsgTriageSnapshotResponse)
+		if msg == nil {
+			t.Fatalf("missing snapshot %d: %+v", schema, msgs)
+		}
+		page := msg.Payload.(*protocol.TriageSnapshotResponsePayload)
+		found := false
+		for _, item := range page.Items {
+			if item.ID != fmt.Sprintf("action:%d", actionID) {
+				continue
+			}
+			found = true
+			e := item.ReviewEvidence
+			if page.Schema != schema || schema == 5 && e != nil || schema == 6 && (e == nil || *e != *evidence) {
+				t.Fatalf("schema %d decoded %+v", schema, item)
+			}
+		}
+		if !found {
+			t.Fatalf("missing action in snapshot %d: %+v", schema, page)
+		}
+	}
+}
+
+func TestTriageBatchRetryChecksTheRenderedRevision(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	retrier := &recordingRetrier{}
+	b.triage.Retrier = retrier
+	stale := openBatchAction(t, jobs, "wr_retry_stale", "manual_download")
+	fresh := openBatchAction(t, jobs, "wr_retry_fresh", "manual_download")
+	stale.Revision++
+	results := sendBatch(t, b, []protocol.TriageDecideBatchEntry{
+		{ItemID: fmt.Sprintf("action:%d", stale.ID), Op: "retry", ExpectedRevision: &stale.Revision},
+		{ItemID: fmt.Sprintf("action:%d", fresh.ID), Op: "retry", ExpectedRevision: &fresh.Revision},
+	})
+	if results[0].Outcome != "conflict" || results[1].Outcome != "applied" || len(retrier.retried) != 1 || retrier.retried[0].ActionID != fresh.ID {
+		t.Fatalf("outcomes = %+v, retried = %+v", results, retrier.retried)
 	}
 }
 

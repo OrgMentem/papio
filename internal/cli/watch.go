@@ -38,7 +38,7 @@ func newWatchCommand(opt *options) *cobra.Command {
 func newWatchAddCommand(opt *options) *cobra.Command {
 	var label, collection, cadence, kind, mode string
 	var tagValues []string
-	var cites, citedBy string
+	var seeds discovery.SearchParams
 	var follow watchFollowFlags
 	var perRunCap, yearFrom, yearTo int
 	var oaOnly, onChange bool
@@ -68,7 +68,10 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 			"venue and collection watches need the openalex discovery source and list\n" +
 			"the newest papers first. A first run also finds older papers; use\n" +
 			"--year-from to skip them.\n" +
-			"`papio search --json` shows the author and venue IDs of each result.",
+			"`papio search --json` shows the author and venue IDs of each result.\n\n" +
+			"With --source pubmed, use a DOI or PMID with --cites, --cited-by or\n" +
+			"--related-to. A PMID selects PubMed automatically. An optional query\n" +
+			"filters the linked papers, not the seed.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.MaximumNArgs(1)(cmd, args); err != nil {
 				return err
@@ -82,15 +85,12 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 					return usagef("backfill watches take no query")
 				}
 			case watch.KindDiscovery:
-				if (len(args) == 0 || strings.TrimSpace(args[0]) == "") &&
-					strings.TrimSpace(cites) == "" &&
-					strings.TrimSpace(citedBy) == "" && !follow.hasTarget() {
-					return usagef("query is required unless a citation snowball DOI is supplied")
+				if (len(args) == 0 || strings.TrimSpace(args[0]) == "") && !seeds.HasCitationSnowball() && !follow.hasTarget() {
+					return usagef("query is required unless a citation snowball seed or follow target is supplied")
 				}
-				if len(args) == 1 && strings.TrimSpace(args[0]) != "" &&
-					(strings.TrimSpace(cites) != "" || strings.TrimSpace(citedBy) != "") &&
-					!follow.hasTarget() && strings.TrimSpace(source) != discovery.SourceOpenAlex {
-					return usagef("a query cannot be combined with --cites or --cited-by unless --source openalex pins the watch")
+				if len(args) == 1 && strings.TrimSpace(args[0]) != "" && seeds.HasCitationSnowball() && !follow.hasTarget() &&
+					strings.TrimSpace(source) != discovery.SourceOpenAlex && strings.TrimSpace(source) != "pubmed" && !seeds.HasPMIDSeed() {
+					return usagef("a query with a citation seed requires --source openalex, --source pubmed or a PMID")
 				}
 			default:
 				return usagef("unknown watch kind %q", kind)
@@ -110,7 +110,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 				Label: label, Kind: kind, Mode: mode, Query: query, Collection: collection,
 				Filters: watch.Filters{
 					YearFrom: yearFrom, YearTo: yearTo, OAOnly: oaOnly,
-					Cites: cites, CitedBy: citedBy, Source: source,
+					Cites: seeds.Cites, CitedBy: seeds.CitedBy, RelatedTo: seeds.RelatedTo, Source: source,
 				},
 				CadenceHours: cadenceHours, PerRunCap: perRunCap, OnChange: onChange,
 			}
@@ -149,8 +149,7 @@ func newWatchAddCommand(opt *options) *cobra.Command {
 	flags.IntVar(&yearTo, "year-to", 0, "maximum publication year")
 	flags.BoolVar(&oaOnly, "oa-only", false, "return only open-access works")
 	flags.StringVar(&source, "source", "", "search only this discovery backend: arxiv, openalex, pubmed, or semanticscholar; must be listed in discovery.sources (default: all configured)")
-	flags.StringVar(&cites, "cites", "", "DOI to find papers citing it (forward citations; OpenAlex cites: filter); replaces the query and excludes --cited-by")
-	flags.StringVar(&citedBy, "cited-by", "", "DOI to find papers it cites (backward references; OpenAlex cited_by: filter); replaces the query and excludes --cites")
+	addCitationSeedFlags(command, &seeds)
 	follow.register(command)
 	return command
 }

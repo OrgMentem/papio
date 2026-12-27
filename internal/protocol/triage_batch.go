@@ -11,6 +11,10 @@ import (
 const (
 	// TriageDecideBatchFeature gates the triage_decide_batch message pair.
 	TriageDecideBatchFeature = "triage_decide_batch_v1"
+	// A host can understand batches and single retries without understanding
+	// the new batch op or snapshot request version.
+	TriageBatchRetryFeature      = "triage_batch_retry_v1"
+	TriageSnapshotSchema6Feature = "triage_snapshot_schema_v6"
 
 	// MaxTriageDecideBatch, MaxTriageBatchItemIDChars and
 	// MaxTriageBatchDetailChars bound one batch so that the largest legal
@@ -37,7 +41,7 @@ type TriageDecideBatchPayload struct {
 // TriageDecideBatchEntry is one decision. A watch hit ("hit:") takes acquire or
 // dismiss and has no revision: its pending digest rows are the guard, and a
 // dismiss answers every watch that found the work. A human action ("action:")
-// takes dismiss or reject and must carry the revision the user saw. Accept is
+// takes dismiss, retry or reject with the revision the user saw. Accept is
 // absent on purpose: each accept is bound to the SHA-256 of a viewed file.
 type TriageDecideBatchEntry struct {
 	ItemID           string `json:"item_id"`
@@ -100,7 +104,7 @@ func (p *TriageDecideBatchPayload) validate() error {
 			}
 			continue
 		}
-		if err := enumRequired(what+".op", entry.Op, "dismiss", "reject"); err != nil {
+		if err := enumRequired(what+".op", entry.Op, "dismiss", "reject", "retry"); err != nil {
 			return err
 		}
 		if entry.ExpectedRevision == nil || *entry.ExpectedRevision <= 0 || *entry.ExpectedRevision > MaxBrowserInteger {

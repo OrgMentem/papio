@@ -76,7 +76,7 @@ func (s *Service) retryAction(ctx context.Context, input DecisionInput) (Decisio
 	} else if err != nil {
 		return DecisionResult{}, fmt.Errorf("retrying action %d: %w", id, err)
 	}
-	return DecisionResult{Outcome: DecisionApplied}, nil
+	return DecisionResult{Outcome: DecisionApplied, JobID: action.JobID}, nil
 }
 
 // openAction reads one open human action, or nil when it is gone.

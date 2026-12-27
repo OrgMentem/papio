@@ -282,13 +282,12 @@ func newSearchAcquireCommand(opt *options) *cobra.Command {
 	return command
 }
 
-// addCitationSeedFlags registers the citation-snowball seeds on search and
-// search save, so both take the same options.
+// addCitationSeedFlags keeps search, search save and watch add in sync.
 func addCitationSeedFlags(command *cobra.Command, params *discovery.SearchParams) {
 	flags := command.Flags()
-	flags.StringVar(&params.Cites, "cites", "", "DOI to find papers citing it (forward citations; OpenAlex cites: filter)")
-	flags.StringVar(&params.CitedBy, "cited-by", "", "DOI to find papers it cites (backward references; OpenAlex cited_by: filter)")
-	flags.StringVar(&params.RelatedTo, "related-to", "", "DOI to find OpenAlex-related papers (related_to: filter)")
+	flags.StringVar(&params.Cites, "cites", "", "find papers citing this DOI or PMID (forward citations; a PMID selects PubMed)")
+	flags.StringVar(&params.CitedBy, "cited-by", "", "find papers this DOI or PMID cites (backward references; a PMID selects PubMed)")
+	flags.StringVar(&params.RelatedTo, "related-to", "", "find papers similar to this DOI or PMID (PubMed; searches also support OpenAlex)")
 }
 
 func newSearchSaveCommand(opt *options) *cobra.Command {
@@ -300,7 +299,7 @@ func newSearchSaveCommand(opt *options) *cobra.Command {
 				params.Query = strings.TrimSpace(args[1])
 			}
 			if params.Query == "" && !params.HasCitationSnowball() {
-				return usagef("query is required unless a citation snowball DOI is supplied")
+				return usagef("query is required unless a citation snowball DOI or PMID is supplied")
 			}
 			// Fail before the (possibly paid) discovery call: writeSearchSnapshot
 			// refuses an existing path with O_EXCL, but only after the search.
