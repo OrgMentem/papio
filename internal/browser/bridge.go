@@ -289,8 +289,15 @@ type browserDownloadKey struct {
 	DownloadID int64
 }
 
+type hostDeclaration struct {
+	features []string
+	spool    *downloadSpool
+}
+
 type pendingBrowserDownload struct {
 	Filename    string
+	Spool       *downloadSpool
+	SizeBytes   int64
 	CandidateID int64
 	// Adopting is true while CandidateID is not yet known and ingestion runs without b.mu.
 	Adopting   bool
@@ -387,7 +394,7 @@ type Bridge struct {
 	// hostRelayed is protocol.HostRelayedFeatures; hostDeclared is what each
 	// session's native host said it relays. See HostHello.
 	hostRelayed  []string
-	hostDeclared map[string][]string
+	hostDeclared map[string]hostDeclaration
 
 	mu             sync.Mutex
 	agentBackend   acquisitionagent.Backend
@@ -788,7 +795,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		Version:                version,
 		Features:               required,
 		hostRelayed:            protocol.HostRelayedFeatures,
-		hostDeclared:           map[string][]string{},
+		hostDeclared:           map[string]hostDeclaration{},
 		arbitration:            newSessionArbitration(nextEpoch),
 		offered:                map[string]bool{},
 		cancelSent:             map[string]bool{},
@@ -1326,7 +1333,7 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 			}
 			out = append(out, outdated...)
 		} else {
-			ack, err := b.helloAck(sessionRoleHolder, promoted.ExtensionVersion, promoted.Features, b.hostDeclared[promoted.ID]...)
+			ack, err := b.helloAck(sessionRoleHolder, promoted.ExtensionVersion, promoted.Features, b.hostDeclared[promoted.ID].features...)
 			if err != nil {
 				return nil, err
 			}
@@ -1651,10 +1658,13 @@ func (b *Bridge) finishReloadRelease(departed *browserSession) {
 // sessionID decodes. A host declares once, before it relays the hello. A host
 // that never does is older than the list, so its session gets none of them; a
 // daemon restart makes the extension reconnect, which starts a new host.
-func (b *Bridge) HostHello(sessionID string, features []string) {
+func (b *Bridge) HostHello(sessionID string, features []string, spoolPath string) {
+	// Only the local host can declare a spool. Never accept a directory from
+	// an extension frame or do filesystem work under the session lock.
+	spool := privateDownloadSpool(spoolPath)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.hostDeclared[sessionID] = features
+	b.hostDeclared[sessionID] = hostDeclaration{features: features, spool: spool}
 }
 
 // helloAck builds the capability acknowledgement frame for the role this
@@ -4004,13 +4014,14 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		b.pruneDeliveryMetadata(b.now())
 		pendingDownload := pendingBrowserDownload{
 			Filename: p.Filename, Adopting: true, Producer: producer, ReceivedAt: b.now(),
+			Spool: b.hostDeclared[sessionID].spool, SizeBytes: p.SizeBytes,
 		}
 		b.pendingDownloads[key] = pendingDownload
 		var context *app.BrowserDeliveryContext
 		if pending, ok := b.deliveryContexts[key]; ok {
 			context = browserDeliveryContext(&pending.Payload)
 		}
-		candidateID, err := b.adoptOutsideSessionLock(ctx, msg.JobID, p.Filename, context, producer)
+		candidateID, err := b.adoptOutsideSessionLock(ctx, msg.JobID, pendingDownload, context)
 		pendingDownload.Adopting = false
 		if current, ok := b.pendingDownloads[key]; ok {
 			current.Adopting = false
@@ -5128,7 +5139,7 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 		}
 		// Ack first, then refuse holdership. A pending browser still serves
 		// user-initiated, holder-independent requests.
-		ack, err := b.helloAck(sessionRolePending, session.ExtensionVersion, session.Features, b.hostDeclared[sessionID]...)
+		ack, err := b.helloAck(sessionRolePending, session.ExtensionVersion, session.Features, b.hostDeclared[sessionID].features...)
 		if err != nil {
 			return nil, err
 		}
@@ -5197,7 +5208,7 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 	if session.Outdated {
 		return b.extensionOutdatedError()
 	}
-	ack, err := b.helloAck(sessionRoleHolder, session.ExtensionVersion, session.Features, b.hostDeclared[sessionID]...)
+	ack, err := b.helloAck(sessionRoleHolder, session.ExtensionVersion, session.Features, b.hostDeclared[sessionID].features...)
 	if err != nil {
 		return nil, err
 	}
@@ -7366,7 +7377,7 @@ func (b *Bridge) deliveryContext(ctx context.Context, jobID string, payload *pro
 	}
 	pending.Adopting = true
 	b.pendingDownloads[key] = pending
-	candidateID, err := b.adoptOutsideSessionLock(ctx, jobID, pending.Filename, provenance, pending.Producer)
+	candidateID, err := b.adoptOutsideSessionLock(ctx, jobID, pending, provenance)
 	if current, ok := b.pendingDownloads[key]; ok {
 		current.Adopting = false
 		b.pendingDownloads[key] = current
@@ -7812,13 +7823,18 @@ func (b *Bridge) ingestAdoptedFile(
 // The caller must hold b.mu; it is held again before this method returns.
 func (b *Bridge) adoptOutsideSessionLock(
 	ctx context.Context,
-	jobID, filename string,
+	jobID string,
+	download pendingBrowserDownload,
 	provenance *app.BrowserDeliveryContext,
-	producer *job.ArtifactProducerIdentity,
 ) (int64, error) {
 	b.mu.Unlock()
 	defer b.mu.Lock()
-	return b.ingestAdoptedFile(ctx, jobID, filename, provenance, producer)
+	if download.Spool != nil {
+		if err := b.landSpooledDownload(ctx, jobID, download); err != nil {
+			return 0, err
+		}
+	}
+	return b.ingestAdoptedFile(ctx, jobID, download.Filename, provenance, download.Producer)
 }
 
 // helloRequired tells a still-connected extension that the daemon lost its
@@ -12093,7 +12109,7 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 		// adopts; zero or several (or an in-progress .crdownload) waits —
 		// ambiguity stays with the user, per the fail-closed rule.
 		if name, ok := b.scanAdoptionDir(ctx, row.ID); ok {
-			_, err := b.adoptOutsideSessionLock(ctx, row.ID, name, nil, nil)
+			_, err := b.adoptOutsideSessionLock(ctx, row.ID, pendingBrowserDownload{Filename: name}, nil)
 			if b.arbitration.generation() != epoch {
 				return out, nil
 			}

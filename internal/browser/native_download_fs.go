@@ -242,6 +242,20 @@ func (r *nativeDownloadRoot) stage(ctx context.Context, observed, reservation st
 }
 
 func (r *nativeDownloadRoot) publish(ctx context.Context, jobID, filename string, staged nativeStagedFile) error {
+	in, err := r.landing.Open(staged.name)
+	if err != nil {
+		return errNativeSource
+	}
+	defer func() { _ = in.Close() }()
+	h := sha256.New()
+	return r.publishFrom(ctx, jobID, filename, staged.size, io.TeeReader(in, h), func() bool {
+		return hex.EncodeToString(h.Sum(nil)) == staged.digest
+	})
+}
+
+// publishFrom makes the finished name visible only after the source-specific
+// check succeeds. Both native staging and private browser spools use this path.
+func (r *nativeDownloadRoot) publishFrom(ctx context.Context, jobID, filename string, size int64, in io.Reader, verified func() bool) error {
 	if !r.unchanged() || !filepath.IsLocal(jobID) || filepath.Base(jobID) != jobID {
 		return errNativeSource
 	}
@@ -274,12 +288,6 @@ func (r *nativeDownloadRoot) publish(ctx context.Context, jobID, filename string
 		return errNativeSource
 	}
 	defer func() { _ = out.Close(); _ = jobRoot.Remove(part) }()
-	in, err := r.landing.Open(staged.name)
-	if err != nil {
-		return errNativeSource
-	}
-	defer func() { _ = in.Close() }()
-	h := sha256.New()
 	buffer := make([]byte, 64*1024)
 	var total int64
 	for {
@@ -289,13 +297,12 @@ func (r *nativeDownloadRoot) publish(ctx context.Context, jobID, filename string
 		n, readErr := in.Read(buffer)
 		if n > 0 {
 			total += int64(n)
-			if total > staged.size {
+			if total > size {
 				return errNativeSource
 			}
 			if _, err := out.Write(buffer[:n]); err != nil {
 				return errNativeSource
 			}
-			_, _ = h.Write(buffer[:n])
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
@@ -304,7 +311,7 @@ func (r *nativeDownloadRoot) publish(ctx context.Context, jobID, filename string
 			return errNativeSource
 		}
 	}
-	if total != staged.size || hex.EncodeToString(h.Sum(nil)) != staged.digest {
+	if total != size || !verified() {
 		return errNativeSource
 	}
 	if err := out.Sync(); err != nil {

@@ -361,7 +361,10 @@ func (s *ipcSyncer) Sync(ctx context.Context, messages []json.RawMessage) ([]jso
 func (s *ipcSyncer) hostHello(ctx context.Context) error {
 	var resp struct{}
 	return s.client.Call(ctx, job.NewID("rpc"), api.BrowserHostHelloMethod,
-		api.BrowserHostHello{SessionID: s.sessionID, Features: protocol.HostRelayedFeatures}, &resp)
+		api.BrowserHostHello{
+			SessionID: s.sessionID, Features: protocol.HostRelayedFeatures,
+			DownloadSpool: os.Getenv("BROWSER_DOWNLOAD_SPOOL"),
+		}, &resp)
 }
 
 // goodbye tells the daemon this browser session is gone. Fire-and-forget.

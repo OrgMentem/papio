@@ -67,7 +67,7 @@ func TestZoteroAutoFetchIsOfferedOnlyThroughADeclaringHost(t *testing.T) {
 		b, _, _, _ := newBridge(t)
 		b.hostRelayed = protocol.HostRelayedFeatures
 		if declare {
-			b.HostHello(testSessionID, protocol.HostRelayedFeatures)
+			b.HostHello(testSessionID, protocol.HostRelayedFeatures, "")
 		}
 		msgs, _ := runSync(t, b, helloAs("1.2.3"))
 		ack := firstOfType(msgs, protocol.MsgHelloAck)

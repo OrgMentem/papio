@@ -53,8 +53,9 @@ const BrowserHostHelloMethod = "browser.host_hello"
 
 // BrowserHostHello is the BrowserHostHelloMethod request body.
 type BrowserHostHello struct {
-	SessionID string   `json:"session_id"`
-	Features  []string `json:"features"`
+	SessionID     string   `json:"session_id"`
+	Features      []string `json:"features"`
+	DownloadSpool string   `json:"download_spool,omitempty"`
 }
 
 type SubmitResult struct {
@@ -2309,7 +2310,7 @@ func browserHostHello(raw json.RawMessage, system *bootstrap.System) ([]byte, *i
 	if err := ipc.DecodeParams(raw, &params); err != nil {
 		return badParams(err)
 	}
-	system.Browser.HostHello(params.SessionID, params.Features)
+	system.Browser.HostHello(params.SessionID, params.Features, params.DownloadSpool)
 	return marshal(struct{}{})
 }
 
