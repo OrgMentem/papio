@@ -1048,6 +1048,12 @@ func (b *Bridge) RequestDevReload(sessionPrefix string) (sessionID string, reloa
 	if holder == nil {
 		return "", "", errors.New("no browser session holds the bridge")
 	}
+	// A launcher loads the unpacked extension for this process only.
+	// runtime.reload() drops that installation in Chrome with developer
+	// mode off. Refuse before promoting a pending session.
+	if b.hostDeclared[holder.ID].spool != nil {
+		return "", "", errors.New("launcher-managed browser: restart its browser process to reload the extension")
+	}
 	if compareVersion(holder.ExtensionVersion, DevReloadMinExtensionVersion) < 0 {
 		return "", "", fmt.Errorf("browser extension v%s does not support dev_reload (needs v%s)", holder.ExtensionVersion, DevReloadMinExtensionVersion)
 	}

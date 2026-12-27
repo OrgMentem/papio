@@ -36,6 +36,12 @@ func TestDownloadSpoolFollowsHolderAndPreservesOriginal(t *testing.T) {
 	}
 	b.HostHello(other, protocol.HostRelayedFeatures, spool)
 	runSyncAs(t, b, other, hello())
+	if _, _, err := b.RequestDevReload(other); err == nil {
+		t.Fatal("runtime reload would disable the launcher-managed extension")
+	}
+	if sessions, _, _ := b.Sessions(); sessions[0].ID != testSessionID || !sessions[0].Holder {
+		t.Fatal("refused reload took over the regular browser")
+	}
 	complete := inFrame(t, protocol.MsgDownloadComplete, id, protocol.DownloadCompletePayload{
 		DownloadID: 7, Filename: spoolGUID, SizeBytes: int64(len(body)),
 	})
