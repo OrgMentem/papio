@@ -12,6 +12,7 @@ import (
 
 	"papio/internal/api"
 	"papio/internal/bench"
+	"papio/internal/job"
 )
 
 // Result is one cohort work's measured outcome.
@@ -53,6 +54,8 @@ type Result struct {
 	ZoteroReceipt    bool   `json:"zotero_receipt"`
 	FolderReceipt    bool   `json:"folder_receipt"`
 	Delivered        bool   `json:"delivered"`
+
+	Interventions []job.Intervention `json:"producer_interventions"`
 	// UntriedCandidates is nil when no inspector ran. A pointer, not a zero
 	// int, because "papio had none left" and "nobody looked" are opposite
 	// findings and an int cannot tell them apart.
@@ -115,6 +118,13 @@ type Bucket struct {
 	Count int    `json:"count"`
 }
 
+// GradeSummary measures time to the observed outcome, not to late delivery.
+type GradeSummary struct {
+	Bucket
+	P50Seconds int64 `json:"p50_seconds"`
+	P95Seconds int64 `json:"p95_seconds"`
+}
+
 // Report is one complete live-cohort measurement.
 type Report struct {
 	CohortID      string `json:"cohort_id"`
@@ -164,8 +174,9 @@ type Report struct {
 	FolderDelivered   int `json:"folder_delivered"`
 	ImportOptOut      int `json:"import_opt_out"`
 
-	Outcomes    []Bucket `json:"outcomes"`
-	StopReasons []Bucket `json:"stop_reasons,omitempty"`
+	Grades      []GradeSummary `json:"grades"`
+	Outcomes    []Bucket       `json:"outcomes"`
+	StopReasons []Bucket       `json:"stop_reasons,omitempty"`
 	// GaveUpHolding counts works that stopped for a human while at least one
 	// fetch candidate was still untried. It is the direct measure of papio
 	// asking a person for something it had not finished trying itself.
@@ -189,10 +200,13 @@ func (r *Report) noteJournalFailure(err error) {
 // of Run, so the rendered report and the JSON report can never disagree.
 func (r *Report) summarize() {
 	outcomes := map[string]int{}
+	grades := map[string][]int64{}
 	stops := map[string]int{}
 	r.Measured = len(r.Results)
 	for i := range r.Results {
 		row := &r.Results[i]
+		label := Grade(*row)
+		grades[label] = append(grades[label], row.ElapsedSeconds)
 		outcomes[string(row.Outcome)]++
 		if row.StopDetail != "" && !row.Outcome.ready() {
 			stops[string(row.Outcome)+": "+row.StopDetail]++
@@ -246,6 +260,18 @@ func (r *Report) summarize() {
 			}
 		}
 	}
+	r.Grades = make([]GradeSummary, 0, len(grades))
+	for label, times := range grades {
+		sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+		n := len(times)
+		// Nearest rank keeps both percentiles on observed whole seconds.
+		r.Grades = append(r.Grades, GradeSummary{
+			Bucket:     Bucket{Label: label, Count: n},
+			P50Seconds: times[(n-1)/2],
+			P95Seconds: times[(95*n-1)/100],
+		})
+	}
+	sort.Slice(r.Grades, func(i, j int) bool { return r.Grades[i].Label < r.Grades[j].Label })
 	r.Outcomes = sortedBuckets(outcomes)
 	r.StopReasons = sortedBuckets(stops)
 }
@@ -299,6 +325,11 @@ func (r Report) Render(w io.Writer) error {
 	}
 	fmt.Fprintf(&b, "spend              $%.4f\n\n", r.TotalSpentUSD)
 
+	b.WriteString("GRADES (elapsed seconds)\n")
+	for _, g := range r.Grades {
+		fmt.Fprintf(&b, "  %-26s %d   p50=%d  p95=%d\n", g.Label, g.Count, g.P50Seconds, g.P95Seconds)
+	}
+	b.WriteString("assisted_verified includes fresh PDFs without proof of autonomous acquisition.\n\n")
 	b.WriteString("OUTCOMES\n")
 	for _, bucket := range r.Outcomes {
 		fmt.Fprintf(&b, "  %-20s %d\n", bucket.Label, bucket.Count)

@@ -1,0 +1,43 @@
+{
+  "schema_version": "papio-bench-cohort/1",
+  "id": "live-sentinel-v1",
+  "description": "Six public cases from open-access-v1: direct PDF, landing page, browser fallback, two subscription routes and an unregistered DOI. The expectations date from 2026-09-19. Check for changes in access before interpreting a regression.",
+  "works": [
+    {
+      "key": "plos-biology-arrive",
+      "request": { "doi": "10.1371/journal.pbio.3000410" },
+      "expected_class": "autonomous_ready",
+      "source": "Unpaywall 2026-09-19: is_oa true, publisher PDF. PLOS Biology."
+    },
+    {
+      "key": "elife",
+      "request": { "doi": "10.7554/eLife.63646" },
+      "expected_class": "autonomous_ready",
+      "source": "Unpaywall 2026-09-19: is_oa true, publisher host, no direct url_for_pdf — deliberately kept, because a landing page papio must resolve past is the case that separates a working route from a lucky one."
+    },
+    {
+      "key": "mdpi-ijerph",
+      "request": { "doi": "10.3390/ijerph17186469" },
+      "expected_class": "autonomous_ready",
+      "source": "Unpaywall 2026-09-19: is_oa true, publisher PDF. MDPI, the host whose 545 KB page first exceeded the IPC transport cap."
+    },
+    {
+      "key": "wiley-closed",
+      "request": { "doi": "10.1002/job.2297" },
+      "expected_class": "ready_after_human_boundary",
+      "source": "Unpaywall 2026-09-19: is_oa false, no OA location. Wiley, an adapter host."
+    },
+    {
+      "key": "sage-closed",
+      "request": { "doi": "10.1177/0956797614524581" },
+      "expected_class": "ready_after_human_boundary",
+      "source": "Unpaywall 2026-09-19: is_oa false, no OA location. SAGE, an adapter host."
+    },
+    {
+      "key": "unregistered-doi",
+      "request": { "doi": "10.9999/papio.live.cohort.absent.0001" },
+      "expected_class": "honest_unavailable",
+      "source": "Unregistered prefix; the DOI resolves nowhere (Unpaywall 404, 2026-09-19). Present so the report shows whether papio fails honestly and quickly, which is a product behaviour and not only an error path."
+    }
+  ]
+}

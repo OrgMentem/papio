@@ -42,6 +42,84 @@ work. If it cannot prove the prior request did not create a job, it skips the
 work and names the request ID. Do not delete the journal to clear an ambiguous
 submission; inspect the named request first.
 
+## Compare institutions and check for regressions
+
+The private panel combines 30 past failures with 18 public controls.
+It covers 47 papers and one unregistered DOI. It overrepresents difficult
+routes by design. Keep the inputs, reports and resolver names private.
+From the repository root, build the panel offline with `jq`:
+
+```sh
+(umask 077; set -C; scripts/live-cohort-mix.sh dev/scratch/failed-v1.json > dev/scratch/reliability-48.json)
+```
+
+The following command **submits real jobs**. Run it separately for each
+configured resolver. Set `PROFILE` to its local name and `RUN` to a unique
+label. Keep the budget and park window constant.
+
+```sh
+go run ./cmd/live-cohort -cohort dev/scratch/reliability-48.json \
+  -resolver "$PROFILE" -budget 30m -park-settle 15m \
+  -json -out "dev/scratch/$RUN.json" >/dev/null
+```
+
+Compare `grades` in each report by `resolver`. Each grade gives a count
+and p50 and p95 seconds from submission to observation. The resolver
+identifies the requested profile. It does not establish which institution
+supplied a PDF. An open route can win before any institution sees the job.
+A later run can reuse a PDF from an earlier run, even with `-force`.
+
+- Count `fresh_autonomous_verified` only for a verified, uncached PDF with
+  no action record or authentication return. The daemon, adapter or agent
+  must have produced it and recorded an empty intervention list.
+- `assisted_verified` includes uncertain attribution, including older
+  reports without intervention evidence. Compare `producer`,
+  `producer_basis` and `producer_interventions` before attributing a gain.
+- `cached_verified` measures reuse. `unverified_ready` needs a check of
+  `verification_note`. A late completion keeps its original stop grade
+  unless the expectation check finds a wrong accept.
+- `refusal` covers `unavailable` and `submit_failed`. Check `outcome` and
+  `stop_detail` to distinguish an expected negative from a submission error.
+  `failed` includes ambiguous submissions. Check the journal before retrying.
+- Inspect `wrong_accept` and `identity_review` against the citation and
+  retained PDF. The expectation check cannot detect every wrong PDF.
+  Check `delivered` separately for a verified PDF with a filing receipt.
+
+### Weekly six-work check
+
+`scripts/live-cohort-check.sh` previews the public panel without submitting
+jobs. It needs Bash and `jq`. Live runs also need Go and the running daemon.
+The script limits each work to eight minutes of settlement and refuses
+overlapping runs. It never forces acquisition or requests Zotero imports.
+The daemon can still retain PDFs and run configured filing hooks.
+
+For the first live run, use `scripts/live-cohort-check.sh --live --resolver "$PROFILE"`.
+Inspect its `report.json` before choosing it as a fixed baseline.
+For a weekly check, set the paths and profile in a private crontab.
+Make Go and `jq` available on the cron `PATH`.
+
+```cron
+15 4 * * 1 /path/to/papio/scripts/live-cohort-check.sh --live --resolver NAME --baseline /private/path/report.json
+```
+
+Each run writes to its own directory under `dev/scratch/live-cohort-check/`.
+Check `partial.json` and `run.log` after a measurement failure. Check
+`comparison.txt` and `compare.log` after a comparison alert.
+To compare two complete reports offline:
+
+```sh
+go run ./cmd/live-cohort-compare -baseline dev/scratch/before.json -current dev/scratch/after.json
+```
+
+Use the same resolver and work set. The comparison matches keys regardless
+of order. It rejects skips, changed requests, changed expectations and
+different budgets. It reports each change with the job ID and stop detail.
+A nonzero exit can mean a regression, a persistent fault or incompatible
+reports.
+
+A cache hit alone does not trigger an alert. A run of only cache hits
+tells you nothing about current provider access.
+
 ## Reading the report
 
 Two numbers, in a fixed order, and the order is the discipline:

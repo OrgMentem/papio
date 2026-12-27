@@ -79,6 +79,7 @@ func (r *Result) observeArtifact(detail *api.JobDetailV3) {
 func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 	r.AuthReturns, r.AuthToReadySecs, r.PermissionError = 0, nil, ""
 	r.Cached, r.BrowserAdoption, r.Producer, r.ProducerBasis = false, false, "", ""
+	r.Interventions = nil
 	events := detail.Events
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i]["kind"] == "job.retry_requested" {
@@ -94,6 +95,14 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 			if r.ArtifactSHA256 != "" && d["sha256"] == r.ArtifactSHA256 {
 				r.Producer, _ = d["producer"].(string)
 				r.ProducerBasis, _ = d["basis"].(string)
+				r.Interventions = nil
+				if values, ok := d["interventions"].([]any); ok {
+					r.Interventions = make([]job.Intervention, len(values))
+					for i, value := range values {
+						name, _ := value.(string)
+						r.Interventions[i] = job.Intervention(name)
+					}
+				}
 			}
 			continue
 		}

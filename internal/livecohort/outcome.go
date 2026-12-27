@@ -76,6 +76,40 @@ const (
 	VerdictWrongAccept Verdict = "wrong_accept"
 )
 
+// Grade assigns one acquisition grade per measured work. Late completions
+// retain the observed stop unless the expectation gate reports a wrong accept.
+// Assisted includes uncertain attribution: a viewer capture, for example,
+// identifies the saver but not who clicked.
+func Grade(r Result) string {
+	if r.Verdict == VerdictWrongAccept {
+		return string(VerdictWrongAccept)
+	}
+	switch r.Outcome {
+	case AutonomousReady, AssistedReady:
+		if !r.VerifiedFullText {
+			return "unverified_ready"
+		}
+		if r.Cached {
+			return "cached_verified"
+		}
+		// Older reports omit interventions. Only an explicit empty list
+		// establishes that the producer recorded none.
+		if r.Outcome == AutonomousReady && r.Interventions != nil && len(r.Interventions) == 0 && r.AuthReturns == 0 {
+			switch job.Producer(r.Producer) {
+			case job.ProducerAdapter, job.ProducerAgent, job.ProducerDaemonFetch:
+				return "fresh_autonomous_verified"
+			}
+		}
+		return "assisted_verified"
+	case Unavailable, SubmitFailed:
+		return "refusal"
+	case IdentityReview, HumanBoundary, TimedOut, Cancelled:
+		return string(r.Outcome)
+	default:
+		return string(Failed)
+	}
+}
+
 // classify derives the observed outcome from a settled job detail.
 //
 // The human-action test is "was one ever opened", not "is one open now":
