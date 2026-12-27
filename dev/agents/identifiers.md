@@ -24,9 +24,9 @@ Read this reference before work in this area. Paths in code spans and commands a
   not add a second equivalence axis to this split without checking both.
 - **`internal/typedid` is the ONLY bare-string identifier classifier in the tree**
   (`typedid.Classify`). It serves only the places where a person types: `papio acquire <arg>`,
-  the identifier-list file, and the browser's entry box and address-bar keyword, whose text
-  the daemon classifies from `work_acquire.input`. Every other entry point — the
-  identifier flags, `papio batch`/MCP via `batch.ParseWork`, the daemon's
+  identifier lists in files or `papio_acquire_batch`, and the browser's entry box and
+  address-bar keyword, whose text the daemon classifies from `work_acquire.input`.
+  Every other entry point — the identifier flags, JSON objects via `batch.ParseWork`, the daemon's
   `protocol.Identifiers` ingress, and `ownership.QueryFor` — takes **named fields**. Do not
   add a second guesser (a TypeScript port in the extension included) or promote this one into
   `internal/work`: guessing what someone typed is an input affordance, not a domain rule.

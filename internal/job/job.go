@@ -608,7 +608,7 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 		}
 	}
 
-	if err := checkRequestIdentity(ctx, tx, requestID, w); err != nil {
+	if err := CheckRequestIdentity(ctx, tx, requestID, w); err != nil {
 		return CreateResult{}, err
 	}
 
@@ -820,11 +820,11 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 	return CreateResult{JobID: jobID}, nil
 }
 
-// checkRequestIdentity refuses w under a request_id that already names other
+// CheckRequestIdentity refuses w under a request_id that already names other
 // work. The work_request row and its identifiers are shared by every job under
 // that id, so writing another work into them changes what finished jobs say they
 // acquired, and reusing them gives the new job the old paper.
-func checkRequestIdentity(ctx context.Context, tx *sql.Tx, requestID string, w work.Work) error {
+func CheckRequestIdentity(ctx context.Context, tx *sql.Tx, requestID string, w work.Work) error {
 	var stored work.Work
 	var title sql.NullString
 	var year sql.NullInt64

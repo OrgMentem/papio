@@ -405,10 +405,7 @@ func TestListingsStateTruncationOnTheTextSurface(t *testing.T) {
 	})
 }
 
-// TestBatchRefusesRequestIDWithTheRealMechanism: the flag used to be refused
-// with advice ("put per-work values in JSONL") that could not work — the JSONL
-// work decoder is strict and has no request_id field — so the caller was left
-// with no option at all.
+// A caller ID belongs to one work-request/1, never the entire batch.
 func TestBatchRefusesRequestIDWithTheRealMechanism(t *testing.T) {
 	var out, errOut bytes.Buffer
 	root := NewInProcessRoot(&out, &errOut, config.Config{AccessMode: config.ModeConservative},
@@ -421,23 +418,18 @@ func TestBatchRefusesRequestIDWithTheRealMechanism(t *testing.T) {
 	if err == nil {
 		t.Fatal("--batch --request-id succeeded; it cannot, one key cannot name many works")
 	}
-	if strings.Contains(err.Error(), "put per-work values in JSONL") {
-		t.Fatalf("error still promises a JSONL request_id field that the strict work decoder rejects: %v", err)
-	}
-	for _, want := range []string{"single work", "deterministic per-work request ids"} {
+	for _, want := range []string{"single work", "work-request/1", "request_id", "deterministic per-work request ids"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error = %q, want it to name the real mechanism (%q)", err, want)
 		}
 	}
 }
 
-// TestBatchWorkDecoderStillRejectsRequestID is the other half of the pair above:
-// it pins WHY the old advice was wrong, so nobody restores it without also
-// giving JSONL a request_id field.
+// A flat work cannot opt into caller IDs without the strict document schema.
 func TestBatchWorkDecoderStillRejectsRequestID(t *testing.T) {
 	_, err := parseBatch(strings.NewReader(`{"doi":"10.1000/x","request_id":"wr_manual"}`))
 	if err == nil {
-		t.Fatal("JSONL accepted request_id; if that is now intended, batch.NewManifest must stop overwriting it and the flag refusal must be revisited")
+		t.Fatal("flat JSONL work accepted request_id without work-request/1")
 	}
 	if !strings.Contains(err.Error(), "request_id") {
 		t.Fatalf("error = %v, want it to name the unknown field", err)

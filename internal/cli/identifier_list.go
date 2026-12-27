@@ -1,11 +1,10 @@
 package cli
 
 import (
-	"bufio"
 	"bytes"
 	"fmt"
-	"strings"
 
+	"papio/internal/batch"
 	"papio/internal/protocol"
 	"papio/internal/typedid"
 )
@@ -29,22 +28,14 @@ func isIdentifierList(data []byte) bool {
 // positional classifier of `papio acquire <arg>`. Blank and `#` lines are
 // skipped. Any unclassifiable line refuses the whole file, naming its number.
 func parseIdentifierLines(data []byte) ([]listedIdentifier, error) {
-	scanner := bufio.NewScanner(bytes.NewReader(bytes.TrimPrefix(data, []byte("\ufeff"))))
-	scanner.Buffer(make([]byte, 4<<10), 1<<20)
 	var listed []listedIdentifier
-	for line := 1; scanner.Scan(); line++ {
-		text := strings.TrimSpace(scanner.Text())
-		if text == "" || strings.HasPrefix(text, "#") {
-			continue
-		}
+	err := batch.ScanIdentifiers(bytes.NewReader(data), func(line int, text string) error {
 		ids, err := typedid.Classify(text)
 		if err != nil {
-			return nil, fmt.Errorf("identifier list line %d: %w", line, withSchemeFlags(err))
+			return fmt.Errorf("identifier list line %d: %w", line, withSchemeFlags(err))
 		}
 		listed = append(listed, listedIdentifier{line: line, text: text, ids: ids})
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("reading identifier list: %w", err)
-	}
-	return listed, nil
+		return nil
+	})
+	return listed, err
 }

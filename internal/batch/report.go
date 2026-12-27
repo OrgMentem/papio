@@ -62,6 +62,7 @@ type ManifestWork struct {
 	Status    string               `json:"status"`
 	Work      protocol.WorkRequest `json:"work"`
 	Error     string               `json:"error,omitempty"`
+	InputLine int                  `json:"input_line,omitempty"`
 }
 
 // Report is a live digest formed by joining a manifest with durable jobs/events.
@@ -148,22 +149,38 @@ type Jobs interface {
 	Candidates
 }
 
-// NewManifest returns a stable batch identity for the date and sorted work
-// identity set. The caller assigns per-work request IDs using RequestID.
+// NewManifest assigns deterministic IDs to a batch of generated requests.
 func NewManifest(requests []protocol.WorkRequest, label, collection string, now time.Time) *Manifest {
-	id := ID(requests, now)
-	works := make([]ManifestWork, len(requests))
-	for i, request := range requests {
-		request.RequestID = RequestID(id, request)
-		request.Collection = strings.TrimSpace(collection)
-		works[i] = ManifestWork{RequestID: request.RequestID, Status: "submitted", Work: request}
+	return Input{Requests: requests}.manifest(label, collection, now, "")
+}
+
+func (in Input) manifest(label, collection string, now time.Time, scope string) *Manifest {
+	var id string
+	if scope == "" {
+		id = in.id(now)
+	} else {
+		id = ScopedID(in.Requests, now, scope)
+	}
+	collection = strings.TrimSpace(collection)
+	works := make([]ManifestWork, len(in.Requests)+len(in.lineErrors))
+	for _, failure := range in.lineErrors {
+		works[failure.position] = ManifestWork{Status: "submission_failed", InputLine: failure.Line, Error: failure.Error()}
+	}
+	for i, request := range in.Requests {
+		if !in.callerIDs[i] {
+			request.RequestID = RequestID(id, request)
+		}
+		if collection != "" {
+			request.Collection = collection
+		}
+		works[in.position(i)] = ManifestWork{RequestID: request.RequestID, Status: "submitted", Work: request}
 	}
 	return &Manifest{
 		SchemaVersion: SchemaVersion,
 		ID:            id,
 		CreatedAt:     now.UTC().Format(time.RFC3339),
 		Label:         strings.TrimSpace(label),
-		Collection:    strings.TrimSpace(collection),
+		Collection:    collection,
 		Works:         works,
 	}
 }
@@ -171,9 +188,18 @@ func NewManifest(requests []protocol.WorkRequest, label, collection string, now 
 // ID derives a deterministic identity from the local calendar date and the
 // sorted set of canonical work identities. Duplicate inputs do not alter it.
 func ID(requests []protocol.WorkRequest, now time.Time) string {
-	identities := make(map[string]struct{}, len(requests))
-	for _, request := range requests {
-		identities[workIdentity(request)] = struct{}{}
+	return Input{Requests: requests}.id(now)
+}
+
+func (in Input) id(now time.Time) string {
+	identities := make(map[string]struct{}, len(in.Requests))
+	for i, request := range in.Requests {
+		key := workIdentity(request)
+		if in.callerIDs[i] {
+			// Swapping two caller IDs must not recover the other paper's receipt.
+			key = "request:" + request.RequestID + ":" + key
+		}
+		identities[key] = struct{}{}
 	}
 	values := make([]string, 0, len(identities))
 	for identity := range identities {
@@ -369,6 +395,9 @@ func buildWorkReport(ctx context.Context, manifestWork ManifestWork, jobs Jobs, 
 		return item, nil
 	case "submission_failed":
 		item.Outcome, item.FailureClass = OutcomeFailed, "submission"
+		if manifestWork.InputLine != 0 {
+			item.FailureClass, item.ErrorHint = "invalid_identifier", manifestWork.Error
+		}
 		return item, nil
 	case "submitted", "existing_item_attached":
 	default:

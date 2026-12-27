@@ -32,7 +32,7 @@ const (
 // ArtifactTextResult is the artifacts.text_v1 result: extracted text for one
 // page range of a validated artifact. Text never exceeds pdf.MaxTextBytes, which
 // is sized to fit ipc.MaxResultBytes after JSON escaping; page ranges are the
-// paging mechanism. OCRUsed is always false: this method never runs OCR.
+// paging mechanism. OCRUsed reports whether OCR supplied text for this range.
 type ArtifactTextResult struct {
 	Text       string `json:"text"`
 	FirstPage  int    `json:"first_page"`
@@ -43,8 +43,8 @@ type ArtifactTextResult struct {
 	OCRUsed    bool   `json:"ocr_used"`
 }
 
-// artifactText is artifacts.text_v1: a pure read of an artifact's text through
-// the same bounded pdftotext path validation uses. Only the artifact of a job
+// artifactText is artifacts.text_v1: a read of an artifact's text through
+// the same bounded converters validation uses. Only the artifact of a job
 // in state ready or imported qualifies; quarantined bytes, adoption in flight
 // and unknown hashes are refused, each with its own error class.
 func artifactText(ctx context.Context, raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
@@ -65,6 +65,9 @@ func artifactText(ctx context.Context, raw json.RawMessage, system *bootstrap.Sy
 	}
 	if (params.JobID == "") == (params.SHA256 == "") {
 		return badParams(errors.New("exactly one of job_id or sha256 is required"))
+	}
+	if params.SHA256 != "" && !ValidArtifactSHA256(params.SHA256) {
+		return badParams(errors.New("sha256 must be 64 lowercase hexadecimal digits"))
 	}
 	if params.FirstPage < 0 || params.LastPage < 0 || (params.LastPage != 0 && params.FirstPage > params.LastPage) {
 		return badParams(fmt.Errorf("invalid page range %d-%d", params.FirstPage, params.LastPage))
@@ -93,7 +96,15 @@ func artifactText(ctx context.Context, raw json.RawMessage, system *bootstrap.Sy
 	if artifact.MIME != "application/pdf" {
 		return nil, textRefusal("precondition_failed", ArtifactTextNotEligibleClass, "artifact is not a PDF; text extraction needs a PDF")
 	}
-	result, err := pdf.ExtractPageText(ctx, artifact.Path, system.PDFCapability, pdf.DefaultSemanticOptions(), pdf.PageTextRequest{
+	if artifact.PageCount > 0 && params.FirstPage > artifact.PageCount {
+		return badParams(fmt.Errorf("invalid page range: page %d is past the last page (%d)", params.FirstPage, artifact.PageCount))
+	}
+	path, ok := verifiedTextPath(system, sha)
+	if !ok {
+		return nil, textRefusal("precondition_failed", ArtifactTextNotEligibleClass,
+			"the validated PDF is missing or no longer matches its artifact hash")
+	}
+	result, err := cachedPageText(ctx, system, sha, path, pdf.PageTextRequest{
 		FirstPage: params.FirstPage, LastPage: params.LastPage, PagesTotal: artifact.PageCount, MaxBytes: maxBytes,
 	})
 	switch {
@@ -110,7 +121,7 @@ func artifactText(ctx context.Context, raw json.RawMessage, system *bootstrap.Sy
 	}
 	return marshal(ArtifactTextResult{
 		Text: result.Text, FirstPage: result.FirstPage, LastPage: result.LastPage,
-		PagesTotal: result.PagesTotal, Chars: result.Chars, Truncated: result.Truncated, OCRUsed: false,
+		PagesTotal: result.PagesTotal, Chars: result.Chars, Truncated: result.Truncated, OCRUsed: result.OCRUsed,
 	})
 }
 
