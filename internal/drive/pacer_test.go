@@ -483,6 +483,51 @@ func TestAnOldSignInPauseClearsAndAnOperatorResumeHolds(t *testing.T) {
 	}
 }
 
+func TestPacerLostSignInSurface(t *testing.T) {
+	for _, tc := range []struct {
+		name, claim                    string
+		effect, renewed, busy, advance bool
+	}{
+		{name: "lost", claim: "claim-institution", advance: true},
+		{name: "other claim", claim: "other"},
+		{name: "unresolved effect", claim: "claim-institution", effect: true},
+		{name: "new wall", claim: "claim-institution", renewed: true},
+		{name: "busy until lease expires", claim: "claim-institution", busy: true, advance: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, true)
+			first := h.park("wr_lost", "10.1000/lost", handoffKind)
+			second := h.park("wr_next", "10.2000/next", handoffKind)
+			h.run()
+			h.stallSignIn(first)
+			if err := h.jobs.RecordEvent(context.Background(), first, job.AuthenticationClaimReleasedEvent, map[string]any{
+				"reason": job.ClaimReleaseBindDeadline, "claim_id": tc.claim, "effect_in_flight": tc.effect,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.renewed {
+				h.appendEventAt(first, "browser.auth_pending", h.clock.Add(time.Second))
+			}
+			if tc.busy {
+				seedBusyClaim(t, h, first, h.clock.Add(time.Minute))
+				h.run()
+				if !slices.Contains(h.status().Blockers, BlockBrowserBusy) || len(h.browser.openedJobs()) != 1 {
+					t.Fatal("surface loss bypassed a live claim")
+				}
+			}
+			h.clock = h.clock.Add(2 * time.Minute)
+			h.run()
+			want := []string{first}
+			if tc.advance {
+				want = append(want, second)
+			}
+			if got := h.browser.openedJobs(); !slices.Equal(got, want) {
+				t.Fatalf("opened %v, want %v, status %+v", got, want, h.status())
+			}
+		})
+	}
+}
+
 // A sign-in inside its wait bound is somebody at the identity provider: the
 // pacer waits without pausing or notifying.
 func TestPacerWaitsOnAFreshSignIn(t *testing.T) {

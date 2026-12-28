@@ -1844,6 +1844,7 @@ test("institutional_candidate_offer is URL-free, browser-tab-only, job-scoped, a
     expected: { doi: "10.1234/example", title: "Example work" },
     access_mode: "delegated",
     login_entity_id: "https://idp.example/entity",
+    institution_name: "Example University",
     proquest_account_id: "12345",
     requires_auth: true,
     drive_attempt_id: "attempt-001",
@@ -1859,6 +1860,9 @@ test("institutional_candidate_offer is URL-free, browser-tab-only, job-scoped, a
   for (const payload of [
     { ...valid, url: "https://resolver.example.edu/open" },
     { ...valid, materialization_kind: "direct_download" },
+    { ...valid, institution_name: "x".repeat(201) },
+    { ...valid, institution_name: "Example\nUniversity" },
+    { ...valid, institution_name: null },
     { ...valid, candidate_id: "short" },
     { ...valid, candidate_id: "x".repeat(129) },
     { ...valid, expires_at: "not-a-time" },

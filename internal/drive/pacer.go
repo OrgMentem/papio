@@ -95,10 +95,26 @@ var settleKinds = map[string]bool{
 	"browser.download_complete":           true,
 	"browser.institutional_effect_result": true,
 	"browser.job_reject":                  true,
+	"browser.handoff_quiesced":            true,
 	"browser.error":                       true,
 	job.ProviderCooldownEvent:             true,
 	OpenDeclinedEvent:                     true,
 	SignInStalledEvent:                    true,
+}
+
+// A lost surface cannot answer the paced open. A lease transfer, on the
+// other hand, need not end the drive. Never infer settlement from age alone.
+func interruptedSurface(event job.EventRecord) bool {
+	if event.Kind != job.AuthenticationClaimReleasedEvent || event.Detail["effect_in_flight"] != false {
+		return false
+	}
+	switch event.Detail["reason"] {
+	case job.ClaimReleaseOwnerClosed, job.ClaimReleaseSurfaceLost, job.ClaimReleaseSurfaceRetired,
+		job.ClaimReleaseSurfaceStranded, job.ClaimReleaseBindDeadline, job.ClaimReleaseClaimExpired,
+		job.ClaimReleaseHolderCannotBind:
+		return true
+	}
+	return false
 }
 
 // Pacer is the paced drive: a maintenance runner that opens at most one parked
@@ -371,7 +387,7 @@ func (p *Pacer) signInStalled(ctx context.Context, now time.Time, open job.Event
 	returned := false
 	for _, event := range after {
 		switch {
-		case settleKinds[event.Kind]:
+		case settleKinds[event.Kind] || interruptedSurface(event):
 			return false, nil
 		case event.Kind == "browser.auth_pending":
 			if firstPending.IsZero() {
@@ -681,9 +697,23 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 			continue
 		}
 		since, parseErr := time.Parse(time.RFC3339Nano, gate.UpdatedAt)
-		if parseErr == nil && now.Sub(since) < cfg.EffectiveSignInWait() {
-			signInPending = true
+		if parseErr != nil || now.Sub(since) >= cfg.EffectiveSignInWait() {
+			continue
 		}
+		// A login gate can outlive the tab that opened it. Only an exact
+		// release after this observation can end its pacing hold. MFA and
+		// security challenges retain their independent wait.
+		if gate.GateType == job.HumanGateLogin && gate.ScopeClass == string(job.HumanGateScopeAuthenticationClaim) {
+			lost, err := p.loginSurfaceLost(ctx, gate, since)
+			if err != nil {
+				return eval, err
+			}
+			if lost {
+				continue
+			}
+		}
+		signInPending = true
+		break
 	}
 
 	if quiet, err := notify.ParseQuietHours(p.config().Notify.QuietHours, time.Local); err == nil && quiet.Contains(now) {
@@ -749,6 +779,25 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 	return eval, nil
 }
 
+func (p *Pacer) loginSurfaceLost(ctx context.Context, gate job.HumanGateObservation, since time.Time) (bool, error) {
+	if len(gate.ClaimMemberJobIDs) != 1 {
+		return false, nil
+	}
+	events, err := p.Jobs.JobEventsAfter(ctx, gate.ClaimMemberJobIDs[0], 0)
+	if err != nil {
+		return false, err
+	}
+	for _, event := range slices.Backward(events) {
+		switch event.Kind {
+		case job.AuthenticationClaimReservedEvent, "browser.auth_pending":
+			return false, nil
+		case job.AuthenticationClaimReleasedEvent:
+			return event.At.After(since) && event.Detail["claim_id"] == gate.ScopeKey && interruptedSurface(event), nil
+		}
+	}
+	return false, nil
+}
+
 // inFlight reports whether the newest paced open still occupies the browser:
 // it queued a surface, the browser has not answered it, the job is still
 // parked on the action that was opened, and the settle bound has not passed.
@@ -762,7 +811,7 @@ func (p *Pacer) inFlight(ctx context.Context, now time.Time, open job.EventRecor
 		return nil, err
 	}
 	for _, event := range after {
-		if settleKinds[event.Kind] {
+		if settleKinds[event.Kind] || interruptedSurface(event) {
 			return nil, nil
 		}
 	}
