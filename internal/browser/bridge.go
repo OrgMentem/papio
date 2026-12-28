@@ -1087,11 +1087,11 @@ func (b *Bridge) RequestDevReload(sessionPrefix string) (sessionID string, reloa
 	if holder == nil {
 		return "", "", errors.New("no browser session holds the bridge")
 	}
-	// A launcher loads the unpacked extension for this process only.
-	// runtime.reload() drops that installation in Chrome with developer
-	// mode off. Refuse before promoting a pending session.
+	// A launcher may load a temporary extension or use a persistent install.
+	// runtime.reload() can disable the former; restart alone can leave the
+	// latter running cached code. Refuse before promoting a pending session.
 	if host := b.hostDeclared[holder.ID]; host.spool != nil || host.affinity.declared {
-		return "", "", errors.New("launcher-managed browser: restart its browser process to reload the extension")
+		return "", "", errors.New("launcher-managed browser: use Reload on the installed extension in that profile, or restart the launcher for a temporary extension; check `papio browser sessions --json` for the running adapter versions")
 	}
 	if compareVersion(holder.ExtensionVersion, DevReloadMinExtensionVersion) < 0 {
 		return "", "", fmt.Errorf("browser extension v%s does not support dev_reload (needs v%s)", holder.ExtensionVersion, DevReloadMinExtensionVersion)

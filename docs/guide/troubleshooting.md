@@ -31,16 +31,20 @@ killing the process, or reloading the extension's folder alone is not enough.
    cover only the publisher sites you intend to use.
 5. Open the popup or run `papio actions list` to give the worker a reason to
    reconnect.
+6. Run `papio browser sessions --json`. Check `adapter_versions` and `features`
+   for that profile. A new session ID alone does not prove Chrome loaded the fix.
 
 ### Automated Chrome reload
 
 Prefer `papio browser reload`: it reloads the connected development-mode
 extension from disk and then waits for the new session to reconnect. It
 refuses store-installed extensions by design, so use it only with an
-unpacked development install. Where local Chrome automation is already
-authorized, Chrome's `developerPrivate.reload` operation for the *papio*
-extension is the programmatic equivalent of the reload arrow and must target
-the installed *papio* extension, not an arbitrary extension.
+unpacked development install.
+
+For a browser that a launcher manages, `papio browser reload` refuses the
+request. If you installed the extension in the profile, open that profile
+and follow **Preferred UI reload** above. If the launcher loads a temporary
+extension for each run, restart that browser through the launcher.
 
 ### Last resort: purge the service-worker cache
 
