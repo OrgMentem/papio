@@ -19,6 +19,19 @@ import (
 	"papio/internal/store"
 )
 
+func TestPanelDigestMatchesFullRequests(t *testing.T) {
+	a := work("a", bench.AutonomousReady)
+	b := work("b", bench.HonestUnavailable)
+	want := panelDigest([]bench.Work{a, b})
+	if panelDigest([]bench.Work{b, a}) != want {
+		t.Fatal("row order changed the panel")
+	}
+	a.Request.Authors = []string{"different author"}
+	if panelDigest([]bench.Work{a, b}) == want {
+		t.Fatal("same display request masked different metadata")
+	}
+}
+
 func cohortEvent(kind string, detail map[string]any) map[string]any {
 	return map[string]any{"kind": kind, "detail": detail}
 }
@@ -184,6 +197,7 @@ func TestCohortVerifiedDelivery(t *testing.T) {
 		now := store.Now()
 		exec(`INSERT INTO candidates (id,job_id,source,url_redacted,url_key,version,access_basis,reuse_license,status,created_at)
 		      VALUES (1,?,'fixture','https://example.test/file','file','published','open_access','','accepted',?)`, fresh, now)
+		exec(`UPDATE candidates SET browser_route='resolver', session_evidence='warm', access_basis='institutional' WHERE id=1`)
 		exec(`INSERT INTO validation_reports (job_id,candidate_id,sha256,outcome,recorded_at,document) VALUES (?,1,?,'pass',?,'{}')`, fresh, sha, now)
 		for _, id := range []string{fresh, cached, rejected} {
 			exec(`UPDATE jobs SET state='ready',artifact_sha256=?,selected_candidate_id=1 WHERE id=?`, sha, id)
@@ -223,6 +237,9 @@ func TestCohortVerifiedDelivery(t *testing.T) {
 	r.summarize()
 	if r.VerifiedFullText != 2 || r.CachedVerified != 1 || r.FreshVerified != 1 || r.Delivered != 2 || r.ZoteroDelivered != 1 || r.FolderDelivered != 1 || rows[2].VerifiedFullText {
 		t.Fatalf("wrong evidence or provenance: %+v", r)
+	}
+	if !rows[0].Institutional() || rows[1].Institutional() || rows[2].Institutional() {
+		t.Fatalf("only the fresh validated candidate proves access: %+v", r.Results)
 	}
 	body[20] = 'x'
 	if err := os.WriteFile(path, body, 0o600); err != nil {

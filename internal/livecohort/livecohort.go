@@ -34,8 +34,11 @@ package livecohort
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -229,6 +232,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	started := opts.now()
 	report := Report{
 		CohortID:      opts.Cohort.ID,
+		PanelSHA256:   panelDigest(opts.Cohort.Works),
+		Force:         opts.Force,
+		Poll:          poll.String(),
 		Resolver:      opts.Resolver,
 		RunID:         opts.RunID,
 		StartedAt:     started.UTC().Format(time.RFC3339),
@@ -372,16 +378,24 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	for i := range report.Results {
 		row := &report.Results[i]
 		if row.Verdict == "" {
-			row.Verdict = grade(row.Expected, row.Outcome)
-			if row.LateCompletion && grade(row.Expected, AssistedReady) == VerdictWrongAccept {
-				row.Verdict = VerdictWrongAccept
-			}
+			row.Verdict = row.ExpectedVerdict()
 		}
 		// An outcome the report NAMES is accounted for: it carries its job
 		// id, so a later run may measure the work again. An unresolved
 		// ambiguity deliberately stays in the journal.
 		if row.Outcome != SubmitAmbiguous && row.RequestID != "" {
 			report.noteJournalFailure(noteJournalResolved(opts, row.RequestID))
+		}
+	}
+	if opts.Evidence != nil {
+		requests := make(map[string]bench.Request, len(opts.Cohort.Works))
+		for _, work := range opts.Cohort.Works {
+			requests[work.Key] = work.Request
+		}
+		for _, row := range pending {
+			if row.ArtifactSHA256 != "" {
+				row.Audit = opts.Evidence.AuditRetained(ctx, row.ArtifactSHA256, requests[row.Key])
+			}
 		}
 	}
 	report.FinishedAt = opts.now().UTC().Format(time.RFC3339)
@@ -984,6 +998,18 @@ func cancelAndObserve(ctx context.Context, opts Options, row *Result) (*api.JobD
 			return detail, err
 		}
 	}
+}
+
+func panelDigest(works []bench.Work) string {
+	// The display request omits secondary identifiers and authors.
+	ordered := slices.Clone(works)
+	slices.SortFunc(ordered, func(a, b bench.Work) int { return strings.Compare(a.Key, b.Key) })
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	for _, w := range ordered {
+		_ = enc.Encode(w) // JSON-native fields and a hash writer cannot fail.
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
 func describeRequest(r bench.Request) string {

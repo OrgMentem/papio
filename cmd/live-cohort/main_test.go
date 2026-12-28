@@ -13,10 +13,38 @@ import (
 	"testing"
 
 	"papio/internal/bench"
+	"papio/internal/doctor"
 	"papio/internal/ipc"
 	"papio/internal/livecohort"
 	"papio/internal/store/storetest"
 )
+
+type readiness []doctor.Check
+
+func (checks readiness) Call(_ context.Context, method string, _, out any) error {
+	if method != "doctor.unattended_v1" {
+		return errors.New("unexpected RPC")
+	}
+	out.(*doctor.Report).Checks = checks
+	return nil
+}
+
+func TestSignInEvidence(t *testing.T) {
+	ok := doctor.Check{Name: "library (wanted)", Status: doctor.Pass, Detail: "signed in"}
+	other := doctor.Check{Name: "library (other)", Status: doctor.Pass, Detail: "signed in"}
+	warn := doctor.Check{Name: ok.Name, Status: doctor.Warn, Detail: "signed out"}
+	for _, checks := range []readiness{
+		{other}, {other, warn}, {ok, ok}, {ok, {Name: "drive", Status: doctor.Fail}},
+	} {
+		if _, err := signInEvidence(t.Context(), checks, "wanted"); err == nil {
+			t.Errorf("accepted %+v", checks)
+		}
+	}
+	checks := readiness{other, ok, {Name: "automatic delivery", Status: doctor.Fail}}
+	if got, err := signInEvidence(t.Context(), checks, "wanted"); err != nil || got != ok.Detail {
+		t.Fatalf("unrelated delivery failure blocked sign-in evidence: %q, %v", got, err)
+	}
+}
 
 func writeStore(t *testing.T, dir string) {
 	t.Helper()

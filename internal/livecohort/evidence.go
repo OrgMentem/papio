@@ -182,6 +182,7 @@ func (s *StoreInspector) verify(ctx context.Context, r *Result) error {
 	var identity, source, verdict string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT a.size_bytes, COALESCE(ja.identity_result, ''), COALESCE(c.job_id, ''), COALESCE(v.outcome, ''),
+		       COALESCE(c.browser_route, ''), COALESCE(c.session_evidence, ''),
 		       EXISTS (SELECT 1 FROM managed_filings f WHERE f.job_id = j.id AND f.artifact_sha256 = a.sha256
 		               AND f.state = 'filed' AND f.receipt_path <> '')
 		  FROM jobs j
@@ -193,7 +194,8 @@ func (s *StoreInspector) verify(ctx context.Context, r *Result) error {
 		  LEFT JOIN validation_reports v ON v.job_id = origin.job_id AND v.candidate_id = c.id AND v.sha256 = a.sha256
 		 WHERE j.id = ? AND j.state IN ('ready','imported') AND j.artifact_sha256 = ?
 		   AND a.page_count > 0 AND a.text_chars > 0 AND a.encrypted = 0 AND a.has_active_content = 0`,
-		job.CandidateAccepted, r.measuredJobID(), r.ArtifactSHA256).Scan(&size, &identity, &source, &verdict, &r.FolderReceipt)
+		job.CandidateAccepted, r.measuredJobID(), r.ArtifactSHA256).Scan(
+		&size, &identity, &source, &verdict, &r.BrowserRoute, &r.SessionEvidence, &r.FolderReceipt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errors.New("no matching readable main PDF record")
 	}

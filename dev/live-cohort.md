@@ -85,21 +85,37 @@ A later run can reuse a PDF from an earlier run, even with `-force`.
   retained PDF. The expectation check cannot detect every wrong PDF.
   Check `delivered` separately for a verified PDF with a filing receipt.
 
-### Weekly six-work check
+### Opt-in checks
 
 `scripts/live-cohort-check.sh` previews the public panel without submitting
 jobs. It needs Bash and `jq`. Live runs also need Go and the running daemon.
-The script limits each work to eight minutes of settlement and refuses
+The public check allows eight minutes per work. The script refuses
 overlapping runs. It never forces acquisition or requests Zotero imports.
 The daemon can still retain PDFs and run configured filing hooks.
 
-For the first live run, use `scripts/live-cohort-check.sh --live --resolver "$PROFILE"`.
-Inspect its `report.json` before choosing it as a fixed baseline.
-For a weekly check, set the paths and profile in a private crontab.
-Make Go and `jq` available on the cron `PATH`.
+Use `--authenticated PANEL` for a private panel of 1 to 48 works.
+Include subscription papers that require a browser and some open controls.
+This mode allows 30 minutes per work and 15 minutes to confirm a park.
+It does not sign in. Before submission, the runner asks the daemon for
+recent sign-in evidence from the active browser for the exact resolver.
+A passing check for a different library does not count. A failed drive or
+delegation check stops this measurement, not ordinary acquisition.
 
-```cron
-15 4 * * 1 /path/to/papio/scripts/live-cohort-check.sh --live --resolver NAME --baseline /private/path/report.json
+Preview either panel offline:
+
+```sh
+scripts/live-cohort-check.sh
+scripts/live-cohort-check.sh --authenticated dev/scratch/reliability-48.json
+```
+
+Only `--live` submits jobs through this script. The following example
+**submits real jobs**. Omit `--baseline` for the first measurement.
+Inspect that run before you choose a fixed baseline. Do not replace it
+automatically after a comparison.
+
+```sh
+scripts/live-cohort-check.sh --live --resolver "$PROFILE" \
+  --authenticated dev/scratch/reliability-48.json --baseline "$BASELINE"
 ```
 
 Each run writes to its own directory under `dev/scratch/live-cohort-check/`.
@@ -111,14 +127,25 @@ To compare two complete reports offline:
 go run ./cmd/live-cohort-compare -baseline dev/scratch/before.json -current dev/scratch/after.json
 ```
 
-Use the same resolver and work set. The comparison matches keys regardless
-of order. It rejects skips, changed requests, changed expectations and
-different budgets. It reports each change with the job ID and stop detail.
-A nonzero exit can mean a regression, a persistent fault or incompatible
-reports.
+Use distinct runs with the same resolver, panel, timing and submission
+policy. The panel digest covers each full request, expectation, key and
+source in key order. Older reports without the digest and timing fields
+cannot establish a match. Keep them for diagnosis only. The script checks
+settings and work keys before submission. The full comparison runs
+**after** acquisition. A bad baseline does not undo jobs.
 
-A cache hit alone does not trigger an alert. A run of only cache hits
-tells you nothing about current provider access.
+For authenticated runs, compare the same sign-in evidence at the start.
+`fresh_institutional_verified` counts on-time, uncached, verified PDFs
+whose accepted candidate records a direct or resolver browser route and
+a warm session or fresh authentication. This evidence does not identify
+the institution that paid for access. A cache hit can carry the original
+candidate's route. It cannot demonstrate that the route still works.
+A comparison needs institutional evidence and an independent PDF match
+for a common work. It flags each loss of institutional evidence, even
+when a cached or open PDF replaces the browser download.
+
+A nonzero exit can mean a regression, a persistent fault, insufficient
+evidence or incompatible reports. Inspect the individual work records.
 
 ## Reading the report
 
@@ -135,6 +162,18 @@ Two numbers, in a fixed order, and the order is the discipline:
    you whether a person intervened.
 
 Read the evidence for each work separately:
+
+- `independent_audit` checks retained bytes against the digest and PDF
+  identity against the original panel request, even after a DOI correction.
+  Install `pdftotext` for text extraction. Optional tools `pdftoppm` and
+  `tesseract` can read a scanned first page. Read `bytes` and `identity`
+  separately. The comparison flags a missing audit, damaged or unreadable
+  bytes and any identity other than `match` in either run.
+  An inconclusive result cannot establish a match. The audit does not
+  change the daemon's validation, acquisition grade or filing decision.
+  Include titles and authors when possible. A DOI alone can match an
+  unmarked citation. Without a title, the audit reports uncertainty
+  rather than a mismatch when it finds a different DOI.
 
 - `browser_adoption` means *papio* accepted a browser download after
   `adopt_browser_download`. The `producer` and `producer_basis` fields come

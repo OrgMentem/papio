@@ -1,26 +1,30 @@
 #!/usr/bin/env bash
-# Schedule only after reviewing the real-job side effects in dev/live-cohort.md.
+# See dev/live-cohort.md for real-job side effects.
 set -euo pipefail
 umask 077
 
 usage() {
-    echo 'Usage: live-cohort-check.sh [--live --resolver NAME] [--baseline FILE]'
+    echo 'Usage: live-cohort-check.sh [--live --resolver NAME] [--authenticated PANEL] [--baseline FILE]'
     echo 'Default: dry run. --live submits real jobs and retains acquired PDFs.'
 }
 
 live=false
 resolver=
 baseline=
+panel=
 while (($#)); do
     case $1 in
         --live) live=true ;;
-        --resolver|--baseline)
+        --resolver|--baseline|--authenticated)
             if [[ ! ${2-} =~ [^[:space:]] || $2 == -* ]]; then
                 usage >&2
                 exit 2
             fi
             if [[ $1 == --resolver ]]; then
                 resolver=$2
+            elif [[ $1 == --authenticated ]]; then
+                panel=$2
+                [[ $panel == /* ]] || panel=$PWD/$panel
             else
                 baseline=$2
             fi
@@ -46,13 +50,43 @@ cd "$(dirname "$0")/.."
 cohort=dev/cohorts/sentinel-v1.json
 output=dev/scratch/live-cohort-check
 budget=8m
-# A larger replacement file must not turn a scheduled check into a bulk run.
-jq -e '.id == "live-sentinel-v1" and (.works | length == 6)' "$cohort" >/dev/null || {
+set --
+if [[ -n $panel ]]; then
+    cohort=$panel
+    budget=30m
+    set -- -authenticated -park-settle 15m
+    jq -e '(.works | type == "array" and length > 0 and length <= 48)' "$cohort" >/dev/null 2>&1 || {
+        echo 'Supply an authenticated panel of 1 to 48 works.' >&2
+        exit 2
+    }
+elif ! jq -e '.id == "live-sentinel-v1" and (.works | length == 6)' "$cohort" >/dev/null; then
     echo 'Expected the six-work sentinel cohort. Check the file and jq installation.' >&2
     exit 1
-}
+fi
+if [[ -n $baseline ]]; then
+    # Reject obvious mismatches before spending a provider request. The Go
+    # comparator checks the full request digest and observed evidence later.
+    if ! jq -es --slurpfile panel "$cohort" --arg resolver "$resolver" \
+        --arg mode "$panel" --arg budget "${budget}0s" '
+        length == 1 and (.[0] |
+            .cohort_id == $panel[0].id and
+            (.panel_sha256 | test("^[0-9a-f]{64}$")) and
+            ($resolver == "" or .resolver == $resolver) and
+            .authenticated == ($mode != "") and .force == false and
+            .per_work_budget == $budget and .poll == "2s" and .rpc_timeout == "30s" and
+            .park_settle == (if $mode == "" then "1m0s" else "15m0s" end) and
+            (.skipped | length) == 0 and (.journal_failures | length) == 0 and
+            .measured == ($panel[0].works | length) and
+            all(.results[]; .auto_import == false) and
+            ([.results[] | [.key, .expected_class]] | sort) ==
+                ([$panel[0].works[] | [.key, .expected_class]] | sort))
+    ' "$baseline" >/dev/null 2>&1; then
+        echo 'Baseline does not match this check. No jobs submitted.' >&2
+        exit 2
+    fi
+fi
 if ! $live; then
-    echo "Dry run: $cohort (6 works, $budget per work), output under $output."
+    echo "Dry run: $(jq '.works | length' "$cohort") works, $budget per work, output under $output."
     if [[ -n $baseline ]]; then echo 'Compare with the baseline after success.'; fi
     echo 'No jobs submitted. Supply --live --resolver NAME to run.'
     exit 0
@@ -71,8 +105,8 @@ trap 'exit 129' HUP
 
 run=$(mktemp -d "$output/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
 echo "Sentinel results: $run"
-# Keep job details and resolver diagnostics out of cron mail. Preserve partial reports.
-go run ./cmd/live-cohort -cohort "$cohort" -resolver "$resolver" -budget "$budget" -json \
+# Keep job details and resolver diagnostics in private files. Preserve partial reports.
+go run ./cmd/live-cohort -cohort "$cohort" -resolver "$resolver" -budget "$budget" -json "$@" \
     >"$run/partial.json" 2>"$run/run.log" || {
     echo "Measurement failed. See $run/run.log" >&2
     exit 1
@@ -85,6 +119,14 @@ if ! jq -e --slurpfile panel "$cohort" '
     exit 1
 fi
 mv "$run/partial.json" "$run/report.json"
+if [[ -n $panel && -z $baseline ]] && ! jq -e '
+    .authenticated and .fresh_institutional_verified > 0 and .wrong_accepts == 0 and
+    all(.results[] | select(.outcome == "autonomous_ready" or .outcome == "assisted_ready" or .late_completion);
+        .verified_full_text and .independent_audit.bytes == "intact" and .independent_audit.identity == "match")
+' "$run/report.json" >/dev/null; then
+    echo "Inconclusive institutional access or PDF evidence. Inspect $run/report.json." >&2
+    exit 1
+fi
 if [[ -n $baseline ]]; then
     go run ./cmd/live-cohort-compare -baseline "$baseline" -current "$run/report.json" \
         >"$run/comparison.txt" 2>"$run/compare.log" || {

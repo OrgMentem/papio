@@ -12,43 +12,153 @@ import (
 	"papio/internal/livecohort"
 )
 
-func TestCompare(t *testing.T) {
-	row := livecohort.Result{
-		Key: "article", Request: "doi:example", Expected: bench.AutonomousReady,
-		Outcome: livecohort.AutonomousReady, Verdict: livecohort.VerdictMet,
-		VerifiedFullText: true, CreatedByRun: true, ElapsedSeconds: 4,
-		Producer: "daemon_fetch", Interventions: []job.Intervention{},
+func testReport(run, started, finished string) livecohort.Report {
+	return livecohort.Report{
+		RunID: run, CohortID: "panel", Resolver: "A", StartedAt: started, FinishedAt: finished,
+		PanelSHA256: strings.Repeat("a", 64), PerWorkBudget: "8m0s", ParkSettle: "1m0s", Poll: "2s", RPCTimeout: "30s",
+		Measured: 2,
+		Results: []livecohort.Result{
+			{
+				Key: "negative", Request: "doi:absent", Expected: bench.HonestUnavailable,
+				Outcome: livecohort.Unavailable, Verdict: livecohort.VerdictMet,
+				JobID: run + "-negative", CreatedByRun: true, Resolver: "A",
+			},
+			{
+				Key: "article", Request: "doi:example", Expected: bench.AutonomousReady,
+				Outcome: livecohort.AutonomousReady, Verdict: livecohort.VerdictMet,
+				JobID: run + "-article", CreatedByRun: true, Resolver: "A", ElapsedSeconds: 4,
+				VerifiedFullText: true, ArtifactSHA256: strings.Repeat("b", 64),
+				Audit:    &livecohort.PDFAudit{Bytes: livecohort.AuditIntact, Identity: livecohort.AuditMatch},
+				Producer: "adapter", Interventions: []job.Intervention{},
+			},
+		},
 	}
-	control := livecohort.Result{Key: "negative", Request: "doi:absent", Expected: bench.HonestUnavailable, Outcome: livecohort.Unavailable, Verdict: livecohort.VerdictMet}
-	base := livecohort.Report{RunID: "before", CohortID: "panel", FinishedAt: "done", Resolver: "A", Measured: 2, Results: []livecohort.Result{row, control}}
+}
+
+func authenticate(reports ...*livecohort.Report) {
+	for _, r := range reports {
+		r.Authenticated = true
+		r.AuthEvidence = "library A"
+		r.Results[1].BrowserRoute = "resolver"
+		r.Results[1].SessionEvidence = "warm"
+	}
+}
+
+func TestCompare(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		change func(*livecohort.Report)
+		change func(before, after *livecohort.Report)
 		want   string
 		pass   bool
 	}{
-		{"cache is not fresh", func(r *livecohort.Report) { r.Results[1].Cached = true }, "cached_verified", true},
-		{"review", func(r *livecohort.Report) {
+		{"same result in another order", func(_, r *livecohort.Report) {
+			r.Results[0], r.Results[1] = r.Results[1], r.Results[0]
+		}, "measured=2", true},
+		{"cache is not fresh", func(_, r *livecohort.Report) { r.Results[1].Cached = true }, "note: cached PDF", true},
+		{"cache does not hide an action", func(_, r *livecohort.Report) {
+			r.Results[1].Cached = true
+			r.Results[1].Outcome = livecohort.AssistedReady
+			r.Results[1].Verdict = livecohort.VerdictMissed
+		}, "lost autonomous acquisition", false},
+		{"cache does not hide lateness", func(_, r *livecohort.Report) {
+			r.Results[1].Cached = true
+			r.Results[1].LateCompletion = true
+			r.Results[1].Outcome = livecohort.HumanBoundary
+			r.Results[1].Verdict = livecohort.VerdictMissed
+		}, "lost autonomous acquisition", false},
+		{"late after assisted", func(b, r *livecohort.Report) {
+			b.Results[1].Outcome = livecohort.AssistedReady
+			b.Results[1].Verdict = livecohort.VerdictMissed
+			r.Results[1].Verdict = livecohort.VerdictMissed
+			r.Results[1].LateCompletion = true
+			r.Results[1].Outcome = livecohort.HumanBoundary
+		}, "after the measured stop", false},
+		{"review", func(_, r *livecohort.Report) {
 			r.Results[1].Outcome = livecohort.IdentityReview
+			r.Results[1].Verdict = livecohort.VerdictMissed
 			r.Results[1].VerifiedFullText = false
 		}, "inspect identity evidence", false},
-		{"safety", func(r *livecohort.Report) {
+		{"safety", func(_, r *livecohort.Report) {
 			r.Results[0].Outcome = livecohort.AutonomousReady
 			r.Results[0].Verdict = livecohort.VerdictWrongAccept
 		}, "check accepted PDF", false},
-		{"assisted", func(r *livecohort.Report) { r.Results[1].Outcome = livecohort.AssistedReady }, "lost autonomous acquisition", false},
-		{"same key different DOI", func(r *livecohort.Report) { r.Results[1].Request = "doi:other" }, "changed key", false},
-		{"different profile", func(r *livecohort.Report) { r.Resolver = "B" }, "same cohort", false},
-		{"skip", func(r *livecohort.Report) { r.Skipped = []livecohort.Skip{{Key: "extra", Reason: "existing job"}} }, "existing job", false},
-		{"duplicate", func(r *livecohort.Report) { r.Results[1] = control }, "duplicate", false},
+		{"hidden wrong accept", func(_, r *livecohort.Report) {
+			r.Results[0].Outcome = livecohort.AutonomousReady
+		}, "verdict conflicts", false},
+		{"assisted", func(_, r *livecohort.Report) {
+			r.Results[1].Outcome = livecohort.AssistedReady
+			r.Results[1].Verdict = livecohort.VerdictMissed
+		}, "lost autonomous acquisition", false},
+		{"false success", func(_, r *livecohort.Report) {
+			r.Results[1].Outcome = livecohort.AssistedReady
+		}, "verdict conflicts", false},
+		{"same key different DOI", func(_, r *livecohort.Report) { r.Results[1].Request = "doi:other" }, "changed key", false},
+		{"different resolver", func(_, r *livecohort.Report) {
+			r.Resolver = "B"
+			r.Results[0].Resolver, r.Results[1].Resolver = "B", "B"
+		}, "resolver changed", false},
+		{"job on another resolver", func(_, r *livecohort.Report) { r.Results[1].Resolver = "B" }, "job used resolver", false},
+		{"different panel", func(_, r *livecohort.Report) { r.PanelSHA256 = strings.Repeat("c", 64) }, "panel_sha256 changed", false},
+		{"different force", func(_, r *livecohort.Report) { r.Force = true }, "force changed", false},
+		{"different poll", func(_, r *livecohort.Report) { r.Poll = "5s" }, "poll changed", false},
+		{"different RPC timeout", func(_, r *livecohort.Report) { r.RPCTimeout = "5s" }, "rpc_timeout changed", false},
+		{"old baseline", func(b, _ *livecohort.Report) { b.PanelSHA256 = "" }, "panel_sha256", false},
+		{"settings missing from both", func(b, r *livecohort.Report) { b.RPCTimeout, r.RPCTimeout = "", "" }, "rpc_timeout", false},
+		{"reports swapped", func(b, r *livecohort.Report) { *b, *r = *r, *b }, "report order", false},
+		{"interrupted baseline", func(b, _ *livecohort.Report) {
+			b.Results[1].Outcome = livecohort.TimedOut
+			b.Results[1].Verdict = livecohort.VerdictMissed
+			b.Results[1].VerifiedFullText = false
+		}, "before the work used its budget", false},
+		{"unsubmitted baseline", func(b, _ *livecohort.Report) {
+			b.Results[1] = livecohort.Result{
+				Key: "article", Request: "doi:example", Expected: bench.AutonomousReady,
+				Outcome: livecohort.SubmitFailed, Verdict: livecohort.VerdictMissed,
+			}
+		}, "complete baseline", false},
+		{"reused job", func(b, r *livecohort.Report) { r.Results[1].JobID = b.Results[1].JobID }, "reuses measured job", false},
+		{"verified without digest", func(_, r *livecohort.Report) { r.Results[1].ArtifactSHA256 = "" }, "artifact digest", false},
+		{"delivered without receipt", func(_, r *livecohort.Report) { r.Results[1].Delivered = true }, "delivery conflicts", false},
+		{"skip", func(_, r *livecohort.Report) { r.Skipped = []livecohort.Skip{{Key: "extra", Reason: "existing job"}} }, "existing job", false},
+		{"duplicate", func(_, r *livecohort.Report) { r.Results[1] = r.Results[0] }, "duplicate", false},
+		{"authenticated", func(b, r *livecohort.Report) { authenticate(b, r) }, "paired_institutional=1", true},
+		{"unexamined baseline", func(b, _ *livecohort.Report) {
+			b.Results[1].Audit = nil
+		}, "baseline: missing independent PDF audit", false},
+		{"wrong paper despite daemon pass", func(b, r *livecohort.Report) {
+			authenticate(b, r)
+			r.Results[1].Audit.Identity = livecohort.AuditMismatch
+		}, `identity="mismatch"`, false},
+		{"uncertain identity", func(_, r *livecohort.Report) {
+			r.Results[1].Audit.Identity = livecohort.AuditInconclusive
+		}, `identity="inconclusive"`, false},
+		{"corrupt artifact", func(_, r *livecohort.Report) {
+			r.Results[1].Audit.Bytes = livecohort.AuditCorrupt
+		}, `bytes="corrupt"`, false},
+		{"authenticated against public", func(_, r *livecohort.Report) { authenticate(r) }, "authenticated changed", false},
+		{"authenticated without resolver", func(b, r *livecohort.Report) {
+			authenticate(b, r)
+			b.Resolver, r.Resolver = "", ""
+		}, "named resolver", false},
+		{"different library access", func(b, r *livecohort.Report) {
+			authenticate(b, r)
+			r.AuthEvidence = "library B"
+		}, "auth_evidence changed", false},
+		{"institutional route lost", func(b, r *livecohort.Report) {
+			authenticate(b, r)
+			r.Results[1].BrowserRoute = ""
+		}, "lost institutional browser evidence", false},
+		{"no institutional evidence", func(b, r *livecohort.Report) {
+			authenticate(b, r)
+			b.Results[1].SessionEvidence, r.Results[1].SessionEvidence = "", ""
+		}, "inconclusive", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			current := base
-			current.RunID = "after"
-			current.Results = []livecohort.Result{control, row}
-			tc.change(&current)
+			before := testReport("before", "2026-12-01T10:00:00Z", "2026-12-01T10:10:00Z")
+			after := testReport("after", "2026-12-08T10:00:00Z", "2026-12-08T10:10:00Z")
+			tc.change(&before, &after)
 			var out bytes.Buffer
-			err := compare(&out, base, current)
+			err := compare(&out, before, after)
 			if err != nil {
 				out.WriteString(err.Error())
 			}

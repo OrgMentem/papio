@@ -32,6 +32,7 @@ import (
 
 	"papio/internal/bench"
 	"papio/internal/config"
+	"papio/internal/doctor"
 	"papio/internal/ipc"
 	"papio/internal/livecohort"
 )
@@ -79,6 +80,7 @@ func main() {
 		resolver = name
 		return nil
 	})
+	authenticated := flag.Bool("authenticated", false, "require recent sign-in evidence for -resolver before submitting; no imports or forced submissions")
 	importKeys := make(map[string]bool)
 	flag.Func("auto-import-key", "request a REAL Zotero import for this exact cohort work key only (repeat for each wanted paper; default none)", func(key string) error {
 		if key == "" || importKeys[key] {
@@ -105,6 +107,11 @@ func main() {
 	cohort, err := bench.LoadCohort(*cohortPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "live-cohort:", err)
+		os.Exit(1)
+	}
+
+	if *rpcTimeout <= 0 || (*authenticated && (resolver == "" || *force || len(importKeys) > 0)) {
+		fmt.Fprintln(os.Stderr, "live-cohort: require a positive RPC timeout; -authenticated requires -resolver and excludes -force and -auto-import-key")
 		os.Exit(1)
 	}
 
@@ -152,6 +159,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	var evidence string
+	if *authenticated {
+		evidence, err = signInEvidence(ctx, caller, resolver)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "live-cohort: authenticated run not started:", err)
+			os.Exit(1)
+		}
+	}
+
 	fmt.Fprintf(os.Stderr, "live-cohort: %d work(s), budget %s each, cleanup %v — this submits REAL jobs to %s\n",
 		len(cohort.Works), *budget, !*keep, socket)
 
@@ -159,7 +175,36 @@ func main() {
 		fmt.Fprintf(os.Stderr, "live-cohort: requesting REAL Zotero imports for %d selected work(s); the daemon may retry after this run\n", len(importKeys))
 	}
 	report, runErr := livecohort.Run(ctx, opts)
+	report.RPCTimeout = rpcTimeout.String()
+	report.Authenticated = *authenticated
+	report.AuthEvidence = evidence
 	os.Exit(finish(os.Stdout, os.Stderr, report, runErr, *jsonOut, *out))
+}
+
+func signInEvidence(ctx context.Context, caller livecohort.Caller, resolver string) (string, error) {
+	var report doctor.Report
+	if err := caller.Call(ctx, "doctor.unattended_v1", struct{}{}, &report); err != nil {
+		return "", err
+	}
+	// Do not substitute a passing sibling library or depend on Zotero readiness.
+	var evidence string
+	for _, check := range report.Checks {
+		switch check.Name {
+		case "library (" + resolver + ")":
+			if check.Status != doctor.Pass || check.Detail == "" || evidence != "" {
+				return "", fmt.Errorf("cannot confirm active library sign-in: %s", check.Detail)
+			}
+			evidence = check.Detail
+		case "delegation", "drive", "acquisition":
+			if check.Status == doctor.Fail {
+				return "", fmt.Errorf("%s: %s", check.Name, check.Detail)
+			}
+		}
+	}
+	if evidence == "" {
+		return "", errors.New("no sign-in evidence for the requested resolver")
+	}
+	return evidence, nil
 }
 
 // finish emits whatever the run measured even when the run reports an

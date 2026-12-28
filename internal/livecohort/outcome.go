@@ -160,6 +160,14 @@ func satisfies(expected bench.ExpectedClass, observed Outcome) bool {
 	return false
 }
 
+// ExpectedVerdict keeps the measured stop unless a late PDF violates a negative control.
+func (r Result) ExpectedVerdict() Verdict {
+	if r.LateCompletion && grade(r.Expected, AssistedReady) == VerdictWrongAccept {
+		return VerdictWrongAccept
+	}
+	return grade(r.Expected, r.Outcome)
+}
+
 // grade returns the verdict for one work.
 //
 // A wrong accept is scored ahead of a plain miss: filing an artifact for a

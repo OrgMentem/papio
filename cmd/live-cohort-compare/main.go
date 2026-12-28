@@ -11,7 +11,9 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
+	"papio/internal/bench"
 	"papio/internal/livecohort"
 )
 
@@ -43,56 +45,205 @@ func main() {
 	}
 }
 
-func index(r livecohort.Report) (map[string]livecohort.Result, error) {
+// index checks one report. jobs spans both reports: a job measured twice is
+// not a second observation.
+func index(r livecohort.Report, jobs map[string]bool) (map[string]livecohort.Result, error) {
 	if len(r.Skipped) > 0 {
 		return nil, fmt.Errorf("run %q skipped %q: %s; resolve skipped work before comparing", r.RunID, r.Skipped[0].Key, r.Skipped[0].Reason)
 	}
-	if r.RunID == "" || r.CohortID == "" || r.FinishedAt == "" || r.Measured == 0 || r.Measured != len(r.Results) || len(r.JournalFailures) != 0 {
+	if r.RunID == "" || r.CohortID == "" || r.Measured == 0 || r.Measured != len(r.Results) || len(r.JournalFailures) != 0 {
 		return nil, fmt.Errorf("run %q: incomplete report or journal failure; inspect the run and submission journal", r.RunID)
 	}
+	started, startErr := time.Parse(time.RFC3339, r.StartedAt)
+	finished, finishErr := time.Parse(time.RFC3339, r.FinishedAt)
+	if startErr != nil || finishErr != nil || finished.Before(started) {
+		return nil, fmt.Errorf("run %q: invalid start or finish time", r.RunID)
+	}
+	if !isSHA256(r.PanelSHA256) {
+		return nil, fmt.Errorf("run %q: missing or invalid panel_sha256; take a new report", r.RunID)
+	}
+	for _, setting := range []struct{ name, value string }{
+		{"per_work_budget", r.PerWorkBudget}, {"park_settle", r.ParkSettle}, {"poll", r.Poll}, {"rpc_timeout", r.RPCTimeout},
+	} {
+		if d, err := time.ParseDuration(setting.value); err != nil || d <= 0 {
+			return nil, fmt.Errorf("run %q: missing or invalid %s %q; take a new report", r.RunID, setting.name, setting.value)
+		}
+	}
+	if r.Authenticated && (strings.TrimSpace(r.Resolver) == "" || strings.TrimSpace(r.AuthEvidence) == "") {
+		return nil, fmt.Errorf("run %q: an authenticated report needs a named resolver and auth evidence", r.RunID)
+	}
+	budget, _ := time.ParseDuration(r.PerWorkBudget)
 	rows := make(map[string]livecohort.Result, r.Measured)
 	for _, row := range r.Results {
-		if _, exists := rows[row.Key]; exists || row.Key == "" || row.Request == "" || row.Expected == "" || row.Outcome == "" || row.Verdict == "" {
-			return nil, fmt.Errorf("run %q: duplicate or incomplete work %q", r.RunID, row.Key)
+		if _, exists := rows[row.Key]; exists {
+			return nil, fmt.Errorf("run %q: duplicate work %q", r.RunID, row.Key)
+		}
+		if problem := rowProblem(row, r.Resolver, budget); problem != "" {
+			return nil, fmt.Errorf("run %q: invalid work %q: %s", r.RunID, row.Key, problem)
+		}
+		for _, id := range []string{row.JobID, row.CorrectedJobID} {
+			if id == "" {
+				continue
+			}
+			if jobs[id] {
+				return nil, fmt.Errorf("run %q: work %q reuses measured job %q", r.RunID, row.Key, id)
+			}
+			jobs[id] = true
 		}
 		rows[row.Key] = row
 	}
 	return rows, nil
 }
 
+// rowProblem names the first contradiction that makes a row unusable. A bad
+// result is not a contradiction; compare alerts on those.
+func rowProblem(row livecohort.Result, resolver string, budget time.Duration) string {
+	if row.Key == "" || row.Request == "" {
+		return "missing key or request"
+	}
+	switch row.Expected {
+	case bench.AutonomousReady, bench.ReadyAfterHumanBoundary, bench.HonestUnavailable, bench.IdentityReview:
+	default:
+		return fmt.Sprintf("unknown expectation %q", row.Expected)
+	}
+	submitted := true
+	switch row.Outcome {
+	case livecohort.AutonomousReady, livecohort.AssistedReady, livecohort.HumanBoundary, livecohort.IdentityReview,
+		livecohort.Unavailable, livecohort.Failed, livecohort.Cancelled:
+	case livecohort.TimedOut:
+		// Interruption also records timed_out, but never a spent budget.
+		if row.ElapsedSeconds < int64(budget.Seconds()) {
+			return "the run stopped before the work used its budget"
+		}
+	case livecohort.SubmitFailed, livecohort.SubmitAmbiguous:
+		submitted = false
+	default:
+		return fmt.Sprintf("unknown outcome %q", row.Outcome)
+	}
+	accepted := isReady(row.Outcome) || row.LateCompletion
+	switch {
+	case submitted != (row.JobID != "") || submitted != row.CreatedByRun:
+		return "job ownership conflicts with the outcome"
+	case row.ElapsedSeconds < 0:
+		return "negative elapsed time"
+	case isReady(row.Outcome) && row.LateCompletion:
+		return "ready work marked as a late completion"
+	case row.ExpectedVerdict() != row.Verdict:
+		return "verdict conflicts with the expectation and outcome"
+	case row.VerifiedFullText && (!accepted || !isSHA256(row.ArtifactSHA256)):
+		return "verified PDF without an accepted artifact digest"
+	case row.Cached && (!accepted || row.ArtifactSHA256 == ""):
+		return "cache hit without an accepted artifact"
+	case row.Delivered != (row.VerifiedFullText && (row.FolderReceipt || row.AutoImport && row.ZoteroReceipt)):
+		return "delivery conflicts with the PDF evidence and receipts"
+	case resolver != "" && row.Resolver != resolver && (row.Resolver != "" || accepted):
+		return fmt.Sprintf("job used resolver %q, not %q", row.Resolver, resolver)
+	}
+	return ""
+}
+
+func isReady(o livecohort.Outcome) bool {
+	return o == livecohort.AutonomousReady || o == livecohort.AssistedReady
+}
+
+func isSHA256(s string) bool {
+	return len(s) == 64 && strings.Trim(s, "0123456789abcdef") == ""
+}
+
+func auditProblem(r livecohort.Result) string {
+	if !isReady(r.Outcome) && !r.LateCompletion {
+		return ""
+	}
+	if r.Audit == nil {
+		return "missing independent PDF audit"
+	}
+	if r.Audit.Bytes != livecohort.AuditIntact || r.Audit.Identity != livecohort.AuditMatch {
+		return fmt.Sprintf("independent PDF audit bytes=%q identity=%q", r.Audit.Bytes, r.Audit.Identity)
+	}
+	return ""
+}
+
 func compare(w io.Writer, before, after livecohort.Report) error {
-	old, err := index(before)
+	jobs := make(map[string]bool, len(before.Results)+len(after.Results))
+	if before.RunID == after.RunID {
+		return fmt.Errorf("both reports are run %q; use distinct runs", before.RunID)
+	}
+	old, err := index(before, jobs)
 	if err != nil {
 		return err
 	}
-	if _, err := index(after); err != nil {
+	if _, err := index(after, jobs); err != nil {
 		return err
 	}
-	if before.RunID == after.RunID || before.CohortID != after.CohortID || before.Resolver != after.Resolver || before.PerWorkBudget != after.PerWorkBudget || before.ParkSettle != after.ParkSettle || before.Measured != after.Measured {
-		return errors.New("use distinct runs with the same cohort, resolver, work count, budget and park window")
+	// index validated both timestamps.
+	baselineEnd, _ := time.Parse(time.RFC3339, before.FinishedAt)
+	currentStart, _ := time.Parse(time.RFC3339, after.StartedAt)
+	if currentStart.Before(baselineEnd) {
+		return errors.New("the baseline must finish before the current run starts; check the report order")
 	}
+	for _, setting := range []struct {
+		name          string
+		before, after any
+	}{
+		{"cohort", before.CohortID, after.CohortID},
+		{"panel_sha256", before.PanelSHA256, after.PanelSHA256},
+		{"work count", before.Measured, after.Measured},
+		{"resolver", before.Resolver, after.Resolver},
+		{"authenticated", before.Authenticated, after.Authenticated},
+		{"force", before.Force, after.Force},
+		{"per_work_budget", before.PerWorkBudget, after.PerWorkBudget},
+		{"park_settle", before.ParkSettle, after.ParkSettle},
+		{"poll", before.Poll, after.Poll},
+		{"rpc_timeout", before.RPCTimeout, after.RPCTimeout},
+	} {
+		if setting.before != setting.after {
+			return fmt.Errorf("%s changed from %v to %v; use runs with the same settings", setting.name, setting.before, setting.after)
+		}
+	}
+	if after.Authenticated && before.AuthEvidence != after.AuthEvidence {
+		return errors.New("auth_evidence changed; use runs with the same library access")
+	}
+	paired := 0
 	for _, row := range after.Results {
 		prev, ok := old[row.Key]
 		if !ok || prev.Request != row.Request || prev.Expected != row.Expected || prev.AutoImport != row.AutoImport || prev.Resolver != "" && row.Resolver != "" && prev.Resolver != row.Resolver {
 			return fmt.Errorf("work %q changed key, request, expectation, resolver or import policy", row.Key)
 		}
+		if prev.JobID == "" {
+			return fmt.Errorf("baseline work %q has no job (%s); take a complete baseline", row.Key, prev.Outcome)
+		}
+		if prev.Institutional() && row.Institutional() && auditProblem(prev) == "" && auditProblem(row) == "" {
+			paired++
+		}
 	}
-	fmt.Fprintf(w, "cohort=%q resolver=%q runs=%s -> %s measured=%d\n", after.CohortID, after.Resolver, before.RunID, after.RunID, after.Measured)
+	fmt.Fprintf(w, "cohort=%q resolver=%q runs=%s -> %s measured=%d authenticated=%t paired_institutional=%d\n", after.CohortID, after.Resolver, before.RunID, after.RunID, after.Measured, after.Authenticated, paired)
 	alerts := 0
 	for _, row := range after.Results {
 		prev := old[row.Key]
 		from, to := livecohort.Grade(prev), livecohort.Grade(row)
 		var reasons []string
+		if problem := auditProblem(prev); problem != "" {
+			reasons = append(reasons, "baseline: "+problem)
+		}
+		if problem := auditProblem(row); problem != "" {
+			reasons = append(reasons, "current: "+problem)
+		}
 		if row.Verdict == livecohort.VerdictWrongAccept {
 			reasons = append(reasons, "check accepted PDF against citation")
 		}
-		if !row.VerifiedFullText && (row.Outcome == livecohort.AutonomousReady || row.Outcome == livecohort.AssistedReady || row.LateCompletion) {
+		if !row.VerifiedFullText && (isReady(row.Outcome) || row.LateCompletion) {
 			reasons = append(reasons, "check PDF validation and digest")
 		}
 		if prev.VerifiedFullText && !row.VerifiedFullText {
 			reasons = append(reasons, "lost verified PDF")
-		} else if from == "fresh_autonomous_verified" && to != from && !row.Cached {
+		} else if from == "fresh_autonomous_verified" && to != from && (to != "cached_verified" || row.Outcome != livecohort.AutonomousReady) {
+			// Only a cache hit without an action leaves fresh access unmeasured.
 			reasons = append(reasons, "lost autonomous acquisition")
+		} else if prev.VerifiedFullText && isReady(prev.Outcome) && row.LateCompletion {
+			reasons = append(reasons, "PDF arrived after the measured stop")
+		}
+		if after.Authenticated && prev.Institutional() && !row.Institutional() {
+			reasons = append(reasons, "lost institutional browser evidence")
 		}
 		if prev.Delivered && !row.Delivered {
 			reasons = append(reasons, "check filing receipts")
@@ -108,11 +259,18 @@ func compare(w io.Writer, before, after livecohort.Report) error {
 		if len(reasons) > 0 {
 			alerts++
 		}
+		if prev.VerifiedFullText && row.VerifiedFullText && (prev.Cached || row.Cached) {
+			reasons = append(reasons, "note: cached PDF, fresh access not compared")
+		}
 		fmt.Fprintf(w, "%q %s -> %s %ds -> %ds job=%q outcome=%s stop=%q producer=%q basis=%q permission=%q verification=%q delivered=%t -> %t import=%q %q %s\n",
 			row.Key, from, to, prev.ElapsedSeconds, row.ElapsedSeconds, row.JobID, row.Outcome, row.StopDetail, row.Producer, row.ProducerBasis, row.PermissionError, row.VerificationNote, prev.Delivered, row.Delivered, row.ImportStatus, row.ImportReason, strings.Join(reasons, "; "))
 	}
+	var problems []error
 	if alerts > 0 {
-		return fmt.Errorf("%d work(s) need investigation", alerts)
+		problems = append(problems, fmt.Errorf("%d work(s) need investigation", alerts))
 	}
-	return nil
+	if after.Authenticated && paired == 0 {
+		problems = append(problems, errors.New("inconclusive: no work has institutional browser evidence in both runs"))
+	}
+	return errors.Join(problems...)
 }

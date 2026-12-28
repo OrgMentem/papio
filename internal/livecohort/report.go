@@ -42,6 +42,8 @@ type Result struct {
 	Producer         string `json:"producer,omitempty"`
 	ProducerBasis    string `json:"producer_basis,omitempty"`
 	BrowserAdoption  bool   `json:"browser_adoption,omitempty"`
+	BrowserRoute     string `json:"browser_route,omitempty"`
+	SessionEvidence  string `json:"session_evidence,omitempty"`
 	AuthReturns      int    `json:"auth_returns,omitempty"`
 	AuthToReadySecs  *int64 `json:"last_auth_return_to_ready_seconds,omitempty"`
 	PermissionError  string `json:"provider_permission_error,omitempty"`
@@ -54,6 +56,10 @@ type Result struct {
 	ZoteroReceipt    bool   `json:"zotero_receipt"`
 	FolderReceipt    bool   `json:"folder_receipt"`
 	Delivered        bool   `json:"delivered"`
+
+	// Audit is an independent check of the retained PDF against the cohort's
+	// own citation. Nil means that no audit ran, not that it passed.
+	Audit *PDFAudit `json:"independent_audit,omitempty"`
 
 	Interventions []job.Intervention `json:"producer_interventions"`
 	// UntriedCandidates is nil when no inspector ran. A pointer, not a zero
@@ -78,6 +84,12 @@ type Result struct {
 	// parked sighting can be confirmed before it is recorded. Zeroed again
 	// if the job leaves that state, which is the case this field exists for.
 	parkedSince time.Time
+}
+
+// Institutional excludes original-candidate provenance carried by cache hits.
+func (r Result) Institutional() bool {
+	basis, err := job.BrowserAccessBasis(r.BrowserRoute, r.SessionEvidence)
+	return err == nil && basis == "institutional" && r.VerifiedFullText && !r.Cached && !r.LateCompletion
 }
 
 // finish records a settled job on the result.
@@ -127,6 +139,12 @@ type GradeSummary struct {
 
 // Report is one complete live-cohort measurement.
 type Report struct {
+	Authenticated bool   `json:"authenticated"`
+	AuthEvidence  string `json:"auth_evidence,omitempty"`
+	PanelSHA256   string `json:"panel_sha256"`
+	Force         bool   `json:"force"`
+	Poll          string `json:"poll"`
+	RPCTimeout    string `json:"rpc_timeout"`
 	CohortID      string `json:"cohort_id"`
 	Resolver      string `json:"resolver,omitempty"`
 	RunID         string `json:"run_id"`
@@ -167,6 +185,7 @@ type Report struct {
 	AcquisitionMisses int `json:"acquisition_misses"`
 	VerifiedFullText  int `json:"verified_full_text"`
 	FreshVerified     int `json:"fresh_verified"`
+	InstitutionalPDFs int `json:"fresh_institutional_verified"`
 	CachedVerified    int `json:"cached_verified"`
 	LateCompletions   int `json:"late_completions"`
 	Delivered         int `json:"delivered"`
@@ -205,6 +224,9 @@ func (r *Report) summarize() {
 	r.Measured = len(r.Results)
 	for i := range r.Results {
 		row := &r.Results[i]
+		if row.Institutional() {
+			r.InstitutionalPDFs++
+		}
 		label := Grade(*row)
 		grades[label] = append(grades[label], row.ElapsedSeconds)
 		outcomes[string(row.Outcome)]++
@@ -303,6 +325,10 @@ func sortedBuckets(counts map[string]int) []Bucket {
 func (r Report) Render(w io.Writer) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "live-cohort %s  run %s\n", r.CohortID, r.RunID)
+	if r.Authenticated {
+		fmt.Fprintf(&b, "sign-in at start: %s\n", r.AuthEvidence)
+		fmt.Fprintf(&b, "fresh verified institutional PDFs: %d\n", r.InstitutionalPDFs)
+	}
 	fmt.Fprintf(&b, "started %s  finished %s\n", r.StartedAt, r.FinishedAt)
 	fmt.Fprintf(&b, "per-work budget %s   parked observations confirmed over %s\n\n", r.PerWorkBudget, r.ParkSettle)
 
@@ -346,6 +372,12 @@ func (r Report) Render(w io.Writer) error {
 	fmt.Fprintf(&b, "  %-22s %-26s %-18s %-12s %6s  %s\n", "KEY", "EXPECTED", "OBSERVED", "VERDICT", "SECS", "DETAIL")
 	for _, row := range r.Results {
 		detail := row.StopDetail
+		if row.Audit != nil {
+			detail += fmt.Sprintf(" [independent bytes=%s identity=%s]", row.Audit.Bytes, row.Audit.Identity)
+		}
+		if row.BrowserRoute != "" {
+			detail += fmt.Sprintf(" [candidate route=%s session=%s]", row.BrowserRoute, row.SessionEvidence)
+		}
 		if row.CorrectedJobID != "" {
 			detail += " [correction " + row.JobID + " -> " + row.CorrectedJobID + "]"
 		}
