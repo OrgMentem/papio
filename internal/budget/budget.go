@@ -310,7 +310,7 @@ func (m *Manager) Acquire(ctx context.Context, source string, policy config.Sour
 			return err
 		}
 	}
-	if err := m.takeToken(ctx, source, identity, policy.RatePerSec, policy.Burst); err != nil {
+	if err := m.takeToken(ctx, source, identity, policy.RatePerSec, policy.Burst, deadline); err != nil {
 		return err
 	}
 	if err := m.reserve(ctx, source, identity, policy.MaxCostUSD, estimatedCost); err != nil {
@@ -468,7 +468,7 @@ func pacingIdentity() string { return identityFor(config.Source{}) }
 // its claim while the heartbeat renews the lease. Contention makes the bound
 // necessary rather than decorative — a waiter can lose each refilled token to
 // another goroutine and never converge on its own.
-func (m *Manager) takeToken(ctx context.Context, source, identity string, rate float64, burst int) error {
+func (m *Manager) takeToken(ctx context.Context, source, identity string, rate float64, burst int, deadline time.Time) error {
 	if rate <= 0 {
 		return nil
 	}
@@ -483,7 +483,7 @@ func (m *Manager) takeToken(ctx context.Context, source, identity string, rate f
 	}
 	m.mu.Unlock()
 
-	deadline := m.now().Add(MaxInlineWait)
+	// The durable gate and the bucket share one inline wait allowance.
 	for {
 		b.mu.Lock()
 		now := m.now()
@@ -505,7 +505,7 @@ func (m *Manager) takeToken(ctx context.Context, source, identity string, rate f
 			wait = time.Duration(math.Ceil(seconds * float64(time.Second)))
 		}
 		b.mu.Unlock()
-		if next := m.now().Add(wait); next.After(deadline) {
+		if next := now.Add(wait); seconds > MaxInlineWait.Seconds() || next.After(deadline) {
 			// Same verdict as a durable gate from the caller's side: this source
 			// cannot serve you now, release the worker and park. Deliberately
 			// never persisted through Defer — a token is process-local and

@@ -2772,6 +2772,24 @@ func (s *Service) parkForRetry(ctx context.Context, row *job.Row, from string, p
 	if schedule.exhausted {
 		return s.exhaustedCandidates(ctx, row, from, "retry_budget_exhausted", exhaustedReason, oaBrowserURL)
 	}
+	// A local throttle on one discovery source need not stall a delegated
+	// browser route after other sources answered. Keep the retry if there
+	// is no usable route, or if a provider or candidate needs another try.
+	if plan.advisoryBackoffs > 0 && plan.sourcesCalled > 0 && plan.temporary().IsZero() &&
+		!plan.hasClosedSourceGate() && s.Config.EffectiveAccessMode(row.Policy.AccessMode) == config.ModeDelegated {
+		if oaBrowserURL != "" {
+			return s.exhaustedCandidates(ctx, row, from, "candidates_exhausted", exhaustedReason, oaBrowserURL)
+		}
+		if base, ok := s.Config.OpenURLBaseFor(row.Policy.Resolver); ok && base != "" &&
+			row.Work.HasInstitutionalIdentifier() && !s.institutionalRouteExhausted(ctx, row.ID) {
+			if err := s.Pause.Check(ctx); err != nil {
+				return err
+			}
+			if routeable, _, _ := s.handoffGate(ctx, row.Work, row.Policy.Resolver); routeable {
+				return s.parkInstitutional(ctx, row, from, config.ModeDelegated)
+			}
+		}
+	}
 	detail["retry_kind"] = schedule.kind
 	detail = withSuppressionDetail(ctx, job.WithCutoverDecision(detail, schedule.cutover))
 	return s.Jobs.Transition(ctx, row.ID, from, job.StateRetryWait, detail, job.WithRetryAt(schedule.at))
@@ -3131,6 +3149,34 @@ func (s *Service) handoffGateWithProbe(ctx context.Context, w work.Work, resolve
 	return false, false, "doi_not_registered", job.TerminalReasonDOINotRegistered
 }
 
+func (s *Service) parkInstitutional(ctx context.Context, row *job.Row, from, mode string) error {
+	var detail string
+	if !row.Work.HasInstitutionalIdentifier() && row.Work.ISBN != "" {
+		// Persist the assisted-only ceiling before a restarted bridge can
+		// advertise delegated automation for a catalogue handoff.
+		if err := s.Jobs.NarrowPolicyAccessMode(ctx, row.ID, config.ModeAssisted); err != nil {
+			return err
+		}
+		row.Policy.AccessMode = config.ModeAssisted
+		detail = InstitutionalBookOpenURLHandoffDetail
+	} else {
+		var err error
+		detail, err = SelectInstitutionalHandoffDetail(ctx, &s.Config, s.Jobs, row, mode)
+		if err != nil {
+			return err
+		}
+	}
+	if detail == InstitutionalOpenURLHandoffDetail {
+		s.lookUpLibKey(ctx, row)
+		detail = s.LibraryHandoffDetail(*row)
+	}
+	return s.parkWithAction(ctx, row.ID, from, "openurl_handoff", detail,
+		job.WithCutoverDecision(
+			map[string]any{"reason": "institutional_handoff"},
+			job.InstitutionCutoverDecision{Blocker: job.InstitutionCutoverBlockerNone},
+		), job.HandoffAccess(detail))
+}
+
 // exhaustedCandidates handles the terminal "no direct candidate" boundary —
 // either resolving produced zero legal candidates or fetching exhausted them
 // all without an artifact. A bot-blocked open-access candidate gets one
@@ -3180,34 +3226,7 @@ func (s *Service) exhaustedCandidates(ctx context.Context, row *job.Row, from, r
 				decision.Blocker = job.InstitutionCutoverBlockerNoLegalRoute
 			}
 		case hasBase && base != "" && !institutionalExhausted:
-			var detail string
-			if !row.Work.HasInstitutionalIdentifier() && row.Work.ISBN != "" {
-				// ISBN is an assisted-only rescue: persist the narrower
-				// ceiling before opening the action so a restarted bridge
-				// cannot advertise delegated automation for a catalogue/ebook
-				// handoff. NarrowPolicyAccessMode is monotone, and the row
-				// copy is updated for this pass's offer construction.
-				if err := s.Jobs.NarrowPolicyAccessMode(ctx, row.ID, config.ModeAssisted); err != nil {
-					return err
-				}
-				row.Policy.AccessMode = config.ModeAssisted
-				detail = InstitutionalBookOpenURLHandoffDetail
-			} else {
-				var err error
-				detail, err = SelectInstitutionalHandoffDetail(ctx, &s.Config, s.Jobs, row, mode)
-				if err != nil {
-					return err
-				}
-			}
-			if detail == InstitutionalOpenURLHandoffDetail {
-				s.lookUpLibKey(ctx, row)
-				detail = s.LibraryHandoffDetail(*row)
-			}
-			return s.parkWithAction(ctx, row.ID, from, "openurl_handoff", detail,
-				job.WithCutoverDecision(
-					map[string]any{"reason": "institutional_handoff"},
-					decision,
-				), job.HandoffAccess(detail))
+			return s.parkInstitutional(ctx, row, from, mode)
 		default:
 			// institutionalExhausted, or no institutional OpenURL route was
 			// ever configured for this profile: the plain-OpenURL handoff has

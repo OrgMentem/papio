@@ -51,6 +51,22 @@ func TestAcquireReservesMonthlyBudgetAtomically(t *testing.T) {
 	}
 }
 
+func TestSlowRefillDefersEvenWithFixedClock(t *testing.T) {
+	m := testManager(t)
+	now := time.Now().UTC()
+	m.now = func() time.Time { return now }
+	policy := config.Source{Enabled: true, RatePerSec: 0.016, Burst: 1}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := m.Acquire(ctx, "openaire", policy, 0); err != nil {
+		t.Fatal(err)
+	}
+	var deferred *ErrDeferred
+	if err := m.Acquire(ctx, "openaire", policy, 0); !errors.As(err, &deferred) || !deferred.Advisory {
+		t.Fatalf("slow refill = %v, want immediate advisory deferral", err)
+	}
+}
+
 func TestAcquireTokenBucketHonorsBurstAndCancellation(t *testing.T) {
 	m := testManager(t)
 	p := config.Source{Enabled: true, RatePerSec: 1, Burst: 2}

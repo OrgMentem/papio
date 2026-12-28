@@ -17,6 +17,73 @@ import (
 	"papio/internal/sourcegate"
 )
 
+func TestMixedAdvisoryUsesAvailableDelegatedRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"institution", job.StateAwaitingHuman},
+		{"oa", job.StateAwaitingHuman},
+		{"no_route", job.StateRetryWait},
+		{"temporary", job.StateRetryWait},
+		{"durable", job.StateRetryWait},
+		{"assisted", job.StateRetryWait},
+		{"all_throttled", job.StateRetryWait},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			svc, jobs := newTestService(t)
+			svc.Config.AccessMode = config.ModeDelegated
+			if tc.name == "assisted" {
+				svc.Config.AccessMode = config.ModeAssisted
+			}
+			if tc.name != "no_route" {
+				svc.Config.Browser.OpenURLBase = "https://resolver.example.edu/openurl"
+			}
+			id, err := svc.Submit(ctx, doiRequest("wr_mixed_advisory"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := jobs.Transition(ctx, id, job.StateQueued, job.StateResolving, nil); err != nil {
+				t.Fatal(err)
+			}
+			row, err := jobs.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var plan retryPlan
+			plan.observeBudgetRefusal(&budget.ErrDeferred{Source: "openaire", Advisory: true, Until: svc.Now().Add(time.Second)})
+			if tc.name != "all_throttled" {
+				plan.observeSourceCalled()
+			}
+			var oa string
+			switch tc.name {
+			case "temporary":
+				plan.observeCandidateTemporary(svc.Now(), time.Minute, time.Minute)
+			case "durable":
+				plan.observeBudgetRefusal(&budget.ErrDeferred{Until: svc.Now().Add(time.Hour)})
+			case "oa":
+				oa = "https://example.test/open"
+			}
+			if err := svc.parkForRetry(ctx, row, job.StateResolving, plan, map[string]any{},
+				job.TerminalReasonTemporarySourceFailuresDidNotClear, oa); err != nil {
+				t.Fatal(err)
+			}
+			got, err := jobs.Get(ctx, id)
+			if err != nil || got.State != tc.want {
+				t.Fatalf("job = %+v, %v, want %s", got, err, tc.want)
+			}
+			if tc.want == job.StateAwaitingHuman {
+				actions, err := jobs.ListHumanActions(ctx, true)
+				if err != nil || len(actions) != 1 || actions[0].Kind != "openurl_handoff" ||
+					(oa != "" && actions[0].Detail != OABrowserHandoffActionDetail(oa)) {
+					t.Fatalf("handoff = %+v, %v", actions, err)
+				}
+			}
+		})
+	}
+}
+
 func TestRetryPolicyBudgetBoundaryKeepsOnlyPendingGate(t *testing.T) {
 	now := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC)
 
