@@ -349,7 +349,7 @@ func TestCancelBeforeDeferredIdentityReviewIsAccepted(t *testing.T) {
 	if err := jobs.Cancel(ctx, row.ID, job.TerminalReasonCancelledByUser); err != nil {
 		t.Fatal(err)
 	}
-	err := svc.materializeDeferredIdentityReview(ctx, row.ID, &conclusiveIdentityReview{
+	err := svc.materializeDeferredIdentityReview(ctx, row.ID, &candidateIdentityReview{
 		binding: job.HumanActionBinding{CandidateID: candidate.ID, QuarantinePath: path, QuarantineSHA256: digest},
 	})
 	if err := svc.settleCancelledPass(ctx, row.ID, err); err != nil {

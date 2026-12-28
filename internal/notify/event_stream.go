@@ -232,6 +232,7 @@ func publicTransitionReason(reason string) string {
 		"offered_delivery_recovery", "offered_delivery_recovery_hold", "adopted_download_rejected",
 		"adopted_download_rejected_unquarantined", "adoption_validation_error", "conclusive_doi_mismatch",
 		"conclusive_doi_mismatch_deferred", "conclusive_doi_mismatch_evidence_invalid", "encrypted_or_active_content",
+		"semantic_or_identity_review_deferred", "semantic_or_identity_review_evidence_invalid",
 		"invalid_pdf", "validation_error", "wrong_work", "human_identity_override", "review_accepted",
 		"review_accepted_resume", "review_accepted_reuse", "import_reconciled", "crash_recovery", "stale_after_restart",
 		"explicit_retry", "operator_redrive", "operator_supplied_pdf_failed", "operator_supplied_pdf_interrupted",

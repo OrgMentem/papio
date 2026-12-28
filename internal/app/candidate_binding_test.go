@@ -195,6 +195,15 @@ func TestMultipleFrontMatterDOIsExplainAmbiguityWithoutPromoting(t *testing.T) {
 }
 
 func TestProcessTriesCorrectCandidateAfterConclusiveMismatch(t *testing.T) {
+	testProcessTriesCorrectCandidate(t, false)
+}
+
+func TestProcessTriesCorrectCandidateAfterIdentityDoubt(t *testing.T) {
+	testProcessTriesCorrectCandidate(t, true)
+}
+
+func testProcessTriesCorrectCandidate(t *testing.T, uncertain bool) {
+	t.Helper()
 	const (
 		wrongURL   = "https://example.test/conclusive-wrong.pdf"
 		correctURL = "https://example.test/conclusive-correct.pdf"
@@ -243,14 +252,20 @@ func TestProcessTriesCorrectCandidateAfterConclusiveMismatch(t *testing.T) {
 	}
 	svc.Validate = func(_ context.Context, path, _ string, target work.Work) (pdf.ValidationReport, error) {
 		excerpt := target.Title + "\n" + strings.Join(target.Authors, ", ")
+		decision := pdf.IdentityDecision{Result: pdf.IdentityPass}
 		if fetchedByPath[path] == wrongURL {
-			excerpt = foreignDOIFrontMatter(foreignDOI, target)
+			if uncertain {
+				decision.Result = pdf.IdentityReview
+				excerpt = "Title unavailable"
+			} else {
+				excerpt = foreignDOIFrontMatter(foreignDOI, target)
+			}
 		}
 		return pdf.ValidationReport{
 			Payload:    pdf.PayloadReport{OK: true},
 			Structural: pdf.StructuralReport{Valid: true, Pages: 8},
 			Text:       pdf.TextReport{Chars: 2000, Excerpt: excerpt},
-			Identity:   pdf.IdentityDecision{Result: pdf.IdentityPass},
+			Identity:   decision,
 		}, nil
 	}
 
@@ -294,6 +309,15 @@ func TestProcessTriesCorrectCandidateAfterConclusiveMismatch(t *testing.T) {
 }
 
 func TestConclusiveMismatchExhaustionRetainsFirstBoundReview(t *testing.T) {
+	testReviewExhaustion(t, false)
+}
+
+func TestReviewExhaustionPrefersUncertainTextToConflictingDOI(t *testing.T) {
+	testReviewExhaustion(t, true)
+}
+
+func testReviewExhaustion(t *testing.T, uncertainSecond bool) {
+	t.Helper()
 	const (
 		firstURL  = "https://example.test/conclusive-first.pdf"
 		secondURL = "https://example.test/conclusive-second.pdf"
@@ -333,11 +357,14 @@ func TestConclusiveMismatchExhaustionRetainsFirstBoundReview(t *testing.T) {
 		if fetchedByPath[path] == secondURL {
 			foreignDOI = "10.9999/second-mismatch"
 		}
-		excerpt := foreignDOIFrontMatter(foreignDOI, target)
+		text := pdf.TextReport{Chars: 2000, Excerpt: foreignDOIFrontMatter(foreignDOI, target)}
+		if uncertainSecond && fetchedByPath[path] == secondURL {
+			text = pdf.TextReport{NeedsReview: true}
+		}
 		return pdf.ValidationReport{
 			Payload:    pdf.PayloadReport{OK: true},
 			Structural: pdf.StructuralReport{Valid: true, Pages: 8},
-			Text:       pdf.TextReport{Chars: 2000, Excerpt: excerpt},
+			Text:       text,
 			Identity:   pdf.IdentityDecision{Result: pdf.IdentityPass},
 		}, nil
 	}
@@ -369,18 +396,22 @@ func TestConclusiveMismatchExhaustionRetainsFirstBoundReview(t *testing.T) {
 		t.Fatalf("open actions = %+v, want one identity review", actions)
 	}
 	review := actions[0]
-	if review.QuarantinePath != fetchedPaths[firstURL] ||
-		review.QuarantineSHA256 != fetchedDigests[firstURL] ||
+	keep, discard, detail := firstURL, secondURL, "10.9999/first-mismatch"
+	if uncertainSecond {
+		keep, discard, detail = secondURL, firstURL, "PDF text or identity"
+	}
+	if review.QuarantinePath != fetchedPaths[keep] ||
+		review.QuarantineSHA256 != fetchedDigests[keep] ||
 		review.CandidateID <= 0 ||
-		!strings.Contains(review.Detail, "10.9999/first-mismatch") {
-		t.Fatalf("retained review = %+v, want first candidate path, digest and veto evidence", review)
+		!strings.Contains(review.Detail, detail) {
+		t.Fatalf("retained review = %+v, want path, digest and review evidence for %s", review, keep)
 	}
 	actual, err := fileSHA256(review.QuarantinePath)
 	if err != nil || actual != review.QuarantineSHA256 {
 		t.Fatalf("retained review bytes digest = %q, %v; want %q", actual, err, review.QuarantineSHA256)
 	}
-	if _, err := os.Stat(fetchedPaths[secondURL]); !os.IsNotExist(err) {
-		t.Fatalf("non-retained mismatch file remains at %s: %v", fetchedPaths[secondURL], err)
+	if _, err := os.Stat(fetchedPaths[discard]); !os.IsNotExist(err) {
+		t.Fatalf("non-retained mismatch file remains at %s: %v", fetchedPaths[discard], err)
 	}
 	for _, digest := range fetchedDigests {
 		if artifact, err := jobs.GetArtifact(ctx, digest); err != nil || artifact != nil {
@@ -529,7 +560,7 @@ func TestDeferredIdentityReviewRollsBackActionWhenParkFails(t *testing.T) {
 	`); err != nil {
 		t.Fatal(err)
 	}
-	review := &conclusiveIdentityReview{
+	review := &candidateIdentityReview{
 		detail: "conclusive DOI mismatch",
 		binding: job.HumanActionBinding{
 			CandidateID: candidate.ID, QuarantinePath: path, QuarantineSHA256: digest,

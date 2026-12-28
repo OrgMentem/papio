@@ -17,6 +17,9 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Stay on the article after library sign-in.** If the publisher confirms
+  access to the requested article, *papio* looks for the PDF there instead
+  of opening the library link again.
 - **Resume a paper after the browser worker wakes.** The extension checks
   queued papers, interrupted browser steps and unfinished sign-in checks when
   it reconnects. It does not repeat a step with an uncertain result.

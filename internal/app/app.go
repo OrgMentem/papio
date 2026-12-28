@@ -2249,7 +2249,7 @@ func (s *Service) settleCancelledPass(ctx context.Context, jobID string, err err
 
 func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[string]resolver.Candidate, plan retryPlan) (err error) {
 	var lastAttempt int64
-	var deferredReview *conclusiveIdentityReview
+	var deferredReview *candidateIdentityReview
 	defer func() {
 		conflict := errors.Is(err, job.ErrConflict)
 		err = s.settleFetchConflict(ctx, row.ID, lastAttempt, err)
@@ -2683,11 +2683,15 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 		accepted, parked, candidateReview, err := s.validateFetchCandidate(ctx, row, stored, result, candidate.BoundISBN())
 		if candidateReview != nil {
 			if deferredReview == nil {
-				// NextPendingCandidate is ordered by rank and durable ID. Keep
-				// the first conclusive mismatch as the deterministic fallback.
 				deferredReview = candidateReview
 			} else if candidateReview.binding.QuarantinePath != deferredReview.binding.QuarantinePath {
-				if err := s.discardDeferredIdentityReview(ctx, candidateReview); err != nil {
+				// Prefer an uncertain match to a contradictory DOI. Within each
+				// class, keep the first file in rank and durable ID order.
+				discard := candidateReview
+				if candidateReview.uncertain && !deferredReview.uncertain {
+					discard, deferredReview = deferredReview, candidateReview
+				}
+				if err := s.discardDeferredIdentityReview(ctx, discard); err != nil {
 					return err
 				}
 			}
@@ -2711,7 +2715,7 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 		}
 		// Rejection returned the job to fetching to try the next candidate.
 	}
-	// A conclusive mismatch outranks manual, retry, browser-handoff and
+	// A retained identity review outranks manual, retry, browser-handoff and
 	// exhaustion outcomes only after every immediate queue expansion has run.
 	// Materialize it before this pass can release its lease or clean quarantine
 	// on a later Process call.
@@ -4837,18 +4841,25 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(sum.Sum(nil)), nil
 }
 
-type conclusiveIdentityReview struct {
-	// reason overrides the parked transition's "conclusive_doi_mismatch".
-	reason  string
-	detail  string
-	binding job.HumanActionBinding
+type candidateIdentityReview struct {
+	uncertain bool // Text or identity needs review without a conclusive DOI veto.
+	reason    string
+	detail    string
+	binding   job.HumanActionBinding
 }
 
-type conclusiveIdentityReviewHandler func(context.Context, *job.Row, *conclusiveIdentityReview) (parked bool, err error)
+func (r *candidateIdentityReview) classification() string {
+	if r.uncertain {
+		return "semantic_or_identity_review"
+	}
+	return "conclusive_doi_mismatch"
+}
 
-func (s *Service) openConclusiveIdentityReview(ctx context.Context, jobID, from string, review *conclusiveIdentityReview) error {
+type identityReviewHandler func(context.Context, *job.Row, *candidateIdentityReview) (parked bool, err error)
+
+func (s *Service) openIdentityReview(ctx context.Context, jobID, from string, review *candidateIdentityReview) error {
 	if err := s.Jobs.ParkWithHumanAction(ctx, jobID, from, job.StateNeedsReview,
-		"verify_identity", review.detail, withSuppressionDetail(ctx, map[string]any{"reason": cmp.Or(review.reason, "conclusive_doi_mismatch")}),
+		"verify_identity", review.detail, withSuppressionDetail(ctx, map[string]any{"reason": cmp.Or(review.reason, review.classification())}),
 		job.Access(false, ""), job.WithHumanActionBinding(review.binding)); err != nil {
 		return err
 	}
@@ -4856,7 +4867,7 @@ func (s *Service) openConclusiveIdentityReview(ctx context.Context, jobID, from 
 	return nil
 }
 
-func (s *Service) discardDeferredIdentityReview(ctx context.Context, review *conclusiveIdentityReview) error {
+func (s *Service) discardDeferredIdentityReview(ctx context.Context, review *candidateIdentityReview) error {
 	if review == nil {
 		return nil
 	}
@@ -4871,10 +4882,10 @@ func (s *Service) discardDeferredIdentityReview(ctx context.Context, review *con
 }
 
 // materializeDeferredIdentityReview converts the fetch pass's retained
-// conclusive mismatch into durable review ownership before Process can return.
+// candidate into durable review ownership before Process can return.
 // The digest check prevents missing or altered quarantine bytes from acquiring
 // a review override for content the operator never saw.
-func (s *Service) materializeDeferredIdentityReview(ctx context.Context, jobID string, review *conclusiveIdentityReview) error {
+func (s *Service) materializeDeferredIdentityReview(ctx context.Context, jobID string, review *candidateIdentityReview) error {
 	row, err := s.Jobs.Get(ctx, jobID)
 	if err != nil {
 		return err
@@ -4887,7 +4898,7 @@ func (s *Service) materializeDeferredIdentityReview(ctx context.Context, jobID s
 
 	actualSHA, hashErr := fileSHA256(review.binding.QuarantinePath)
 	if hashErr == nil && strings.EqualFold(actualSHA, review.binding.QuarantineSHA256) {
-		reviewErr := s.openConclusiveIdentityReview(ctx, row.ID, row.State, review)
+		reviewErr := s.openIdentityReview(ctx, row.ID, row.State, review)
 		if reviewErr != nil {
 			return reviewErr
 		}
@@ -4904,7 +4915,7 @@ func (s *Service) materializeDeferredIdentityReview(ctx context.Context, jobID s
 	detail := fmt.Sprintf("%s; deferred review evidence for candidate %d is unavailable or changed at %s (expected SHA-256 %s)",
 		review.detail, review.binding.CandidateID, review.binding.QuarantinePath, review.binding.QuarantineSHA256)
 	if err := s.Jobs.ParkWithHumanAction(ctx, jobID, row.State, job.StateNeedsReview,
-		"validation_error", detail, withSuppressionDetail(ctx, map[string]any{"reason": "conclusive_doi_mismatch_evidence_invalid"}),
+		"validation_error", detail, withSuppressionDetail(ctx, map[string]any{"reason": review.classification() + "_evidence_invalid"}),
 		job.Access(false, "")); err != nil {
 		return errors.Join(integrityErr, err)
 	}
@@ -4914,41 +4925,41 @@ func (s *Service) materializeDeferredIdentityReview(ctx context.Context, jobID s
 }
 
 func (s *Service) validateCandidate(ctx context.Context, row *job.Row, stored *job.Candidate, result fetch.Result, leaseOwners ...*string) (accepted, parked bool, err error) {
-	return s.validateCandidateWithConclusiveReview(ctx, row, stored, result, nil,
-		func(ctx context.Context, row *job.Row, review *conclusiveIdentityReview) (bool, error) {
+	return s.validateCandidateWithReview(ctx, row, stored, result, nil,
+		func(ctx context.Context, row *job.Row, review *candidateIdentityReview) (bool, error) {
 			markErr := s.Jobs.MarkCandidate(ctx, review.binding.CandidateID, "skipped")
-			reviewErr := s.openConclusiveIdentityReview(ctx, row.ID, job.StateValidating, review)
+			reviewErr := s.openIdentityReview(ctx, row.ID, job.StateValidating, review)
 			return true, errors.Join(markErr, reviewErr)
 		}, leaseOwners...)
 }
 
-// validateFetchCandidate is the only validator entry point allowed to defer a
-// conclusive mismatch. Its caller owns the remaining candidate queue and must
+// validateFetchCandidate is the only validator entry point allowed to defer an
+// identity review. Its caller owns the remaining candidate queue and must
 // materialize the returned review before any non-success exit. binding is the
 // live candidate's repository ISBN binding, nil for any source that has none.
 func (s *Service) validateFetchCandidate(
 	ctx context.Context, row *job.Row, stored *job.Candidate, result fetch.Result, binding *resolver.ISBNBinding,
-) (accepted, parked bool, deferred *conclusiveIdentityReview, err error) {
-	accepted, parked, err = s.validateCandidateWithConclusiveReview(ctx, row, stored, result, binding,
-		func(ctx context.Context, row *job.Row, review *conclusiveIdentityReview) (bool, error) {
+) (accepted, parked bool, deferred *candidateIdentityReview, err error) {
+	accepted, parked, err = s.validateCandidateWithReview(ctx, row, stored, result, binding,
+		func(ctx context.Context, row *job.Row, review *candidateIdentityReview) (bool, error) {
 			// Keep the candidate in its durable fetching status until this pass
 			// either binds the review or discards it for a later outcome.
 			// Crash recovery resets fetching candidates to pending, so a lost
-			// pass re-fetches this mismatch instead of losing its only fallback.
+			// pass re-fetches this file instead of losing its only fallback.
 			deferred = review
 			return false, s.Jobs.Transition(ctx, row.ID, job.StateValidating, job.StateFetching,
-				map[string]any{"reason": "conclusive_doi_mismatch_deferred"})
+				map[string]any{"reason": review.classification() + "_deferred"})
 		})
 	return accepted, parked, deferred, err
 }
 
-func (s *Service) validateCandidateWithConclusiveReview(
+func (s *Service) validateCandidateWithReview(
 	ctx context.Context,
 	row *job.Row,
 	stored *job.Candidate,
 	result fetch.Result,
 	binding *resolver.ISBNBinding,
-	onConclusiveReview conclusiveIdentityReviewHandler,
+	onIdentityReview identityReviewHandler,
 	leaseOwners ...*string,
 ) (accepted, parked bool, err error) {
 	attempt, err := s.Jobs.StartAttempt(ctx, row.ID, stored.ID, "validate", stored.Source)
@@ -5105,44 +5116,35 @@ func (s *Service) validateCandidateWithConclusiveReview(
 		_ = os.Remove(result.TempPath)
 		return false, false, s.Jobs.Transition(ctx, row.ID, job.StateValidating, job.StateFetching,
 			map[string]any{"reason": "invalid_pdf"})
-	case conclusiveVeto.Blocks() && !identityOverride:
+	case (conclusiveVeto.Blocks() || needsIdentityReview) && !identityOverride:
 		// The operator's accept still wins: it comes only from an explicit
 		// human review of the quarantined preview (ADR-0002), and without
 		// that escape a legitimately mismatched document (a chapter DOI
 		// against a book job) could never be accepted at all. A job selection
 		// never sets ReviewOverride, so picks stay gated.
-		s.settleRejectedValidationAttempt(context.WithoutCancel(ctx), row.ID, attempt, "needs_review", "conclusive_doi_mismatch")
-		identityDetail := fmt.Sprintf("Document front matter DOI %s does not match this job", strings.Join(conclusiveVeto.DOIs, ", "))
-		if conclusiveVeto.Verdict == pdf.VetoAmbiguous {
-			identityDetail = fmt.Sprintf("Document front matter DOI evidence is ambiguous (%s); check which DOI identifies the requested work", strings.Join(conclusiveVeto.DOIs, ", "))
-		}
-		review := &conclusiveIdentityReview{
-			reason: uncoveredReason,
-			detail: fmt.Sprintf("%s%s; local quarantine file: %s — %s",
-				uncoveredDetail, identityDetail, result.TempPath, strings.Join(conclusiveVeto.Evidence, "; ")),
+		review := &candidateIdentityReview{
+			uncertain: !conclusiveVeto.Blocks(),
+			reason:    uncoveredReason,
 			binding: job.HumanActionBinding{
 				CandidateID: stored.ID, QuarantinePath: result.TempPath, QuarantineSHA256: result.SHA256,
 				ReviewEvidence: pdf.ReviewEvidence(validationTarget(anchor, row), report, conclusiveVeto),
 			},
 		}
-		parked, reviewErr := onConclusiveReview(ctx, row, review)
-		return false, parked, reviewErr
-	case needsIdentityReview && !identityOverride:
-		reviewReason := cmp.Or(uncoveredReason, "semantic_or_identity_review")
-		s.settleRejectedValidationAttempt(ctx, row.ID, attempt, "needs_review", reviewReason)
-		_ = s.Jobs.MarkCandidate(ctx, stored.ID, "skipped")
-		if err := s.Jobs.ParkWithHumanAction(ctx, row.ID, job.StateValidating, job.StateNeedsReview, "verify_identity",
-			fmt.Sprintf("%sPDF text or identity requires human verification; local quarantine file: %s", uncoveredDetail, result.TempPath),
-			withSuppressionDetail(ctx, map[string]any{"reason": reviewReason}), job.Access(false, ""),
-			job.WithHumanActionBinding(job.HumanActionBinding{
-				CandidateID: stored.ID, QuarantinePath: result.TempPath, QuarantineSHA256: result.SHA256,
-				ReviewEvidence: pdf.ReviewEvidence(validationTarget(anchor, row), report, conclusiveVeto),
-			}),
-		); err != nil {
-			return false, false, err
+		reason := review.classification()
+		if review.uncertain {
+			reason = cmp.Or(uncoveredReason, reason)
+			review.detail = fmt.Sprintf("%sPDF text or identity requires human verification; local quarantine file: %s", uncoveredDetail, result.TempPath)
+		} else {
+			identityDetail := fmt.Sprintf("Document front matter DOI %s does not match this job", strings.Join(conclusiveVeto.DOIs, ", "))
+			if conclusiveVeto.Verdict == pdf.VetoAmbiguous {
+				identityDetail = fmt.Sprintf("Document front matter DOI evidence is ambiguous (%s); check which DOI identifies the requested work", strings.Join(conclusiveVeto.DOIs, ", "))
+			}
+			review.detail = fmt.Sprintf("%s%s; local quarantine file: %s — %s",
+				uncoveredDetail, identityDetail, result.TempPath, strings.Join(conclusiveVeto.Evidence, "; "))
 		}
-		s.notifyParked(ctx, row.ID, job.StateNeedsReview)
-		return false, true, nil
+		s.settleRejectedValidationAttempt(context.WithoutCancel(ctx), row.ID, attempt, "needs_review", reason)
+		parked, reviewErr := onIdentityReview(ctx, row, review)
+		return false, parked, reviewErr
 	case !foreignDOIOverride && report.Identity.Result != pdf.IdentityPass && report.Identity.Result != pdf.IdentityReview:
 		s.settleRejectedValidationAttempt(ctx, row.ID, attempt, "invalid", "identity_rejected")
 		_ = s.Jobs.MarkCandidate(ctx, stored.ID, "invalid")
