@@ -265,4 +265,27 @@ func TestConfirmedSignInReleasesRequeuedLegacyHandoffOnce(t *testing.T) {
 	if msgs := evidence("warm_verified", time.Now()); firstOfType(msgs, protocol.MsgJobOffer) != nil {
 		t.Fatal("duplicate confirmation retried the same offer")
 	}
+
+	// A redirect loop reports another return before every fresh probe.
+	// The probe still counts for readiness, but the queue has not changed.
+	returned := func(ms int) {
+		msgs, _ := runSyncAs(t, b, sessB, inFrame(t, protocol.MsgAuthReturned, owner, map[string]any{"elapsed_ms": ms}))
+		if firstOfType(msgs, protocol.MsgJobOffer) != nil {
+			t.Fatal("replayed return retried the same offer")
+		}
+	}
+	for ms := 101; ms <= 103; ms++ {
+		returned(ms)
+		if msgs := evidence("warm_verified", time.Now()); firstOfType(msgs, protocol.MsgJobOffer) != nil {
+			t.Fatal("return and confirmation loop retried the same queued paper")
+		}
+	}
+	if msgs := evidence("signed_out", time.Now()); firstOfType(msgs, protocol.MsgJobOffer) != nil {
+		t.Fatal("sign-out released a paper")
+	}
+	returned(104)
+	msgs = evidence("warm_verified", time.Now())
+	if offer := firstOfType(msgs, protocol.MsgJobOffer); offer == nil || offer.JobID != waiting || countType(msgs, protocol.MsgJobOffer) != 1 {
+		t.Fatalf("fresh sign-in did not resume the queued paper: %+v", msgs)
+	}
 }

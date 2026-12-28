@@ -305,10 +305,21 @@ func (b *Bridge) resumeConfirmedQueue(ctx context.Context, profile string) error
 	if err != nil {
 		return err
 	}
+	confirmed := b.confirmedQueue[profile]
 	for _, item := range page {
-		if b.queuedOffers[item.Row.ID] && resolverProfileKey(item.Row.Policy.Resolver) == profile {
-			delete(b.authReleased, item.Action.ID)
+		id := item.Action.ID
+		if !b.authReleased[id] || confirmed[id] || !b.queuedOffers[item.Row.ID] || resolverProfileKey(item.Row.Policy.Resolver) != profile {
+			continue
 		}
+		if confirmed == nil {
+			if b.confirmedQueue == nil {
+				b.confirmedQueue = make(map[string]map[int64]bool)
+			}
+			confirmed = make(map[int64]bool)
+			b.confirmedQueue[profile] = confirmed
+		}
+		confirmed[id] = true
+		delete(b.authReleased, id)
 	}
 	// poll drains the existing profile pin, also when the confirmation
 	// arrives inside the evidence throttle window.

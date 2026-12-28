@@ -437,6 +437,9 @@ type Bridge struct {
 	cancelAnnounced map[string]bool
 	// A replayed auth return must not make the same holder open duplicate tabs.
 	authReleased map[int64]bool
+	// A return can reopen the probe window many times during one sign-in.
+	// Only the first confirmation may retry each tabless action.
+	confirmedQueue map[string]map[int64]bool
 	// reofferPending prioritizes jobs released by the institutional-session
 	// sweep when poll turns them back into job_offer frames. It is read and
 	// pruned under b.mu; commit-side additions arrive through reofferQueued.
@@ -1145,6 +1148,7 @@ func (b *Bridge) applyPromotion(transition arbitrationTransition, reason string)
 	b.cancelSent = map[string]bool{}
 	b.cancelAnnounced = map[string]bool{}
 	b.authReleased = map[int64]bool{}
+	b.confirmedQueue = nil
 	b.reofferPending = map[string]bool{}
 	b.discardQueuedReoffers()
 	b.materializationOffered = map[string]materializationOffer{}
@@ -5331,6 +5335,7 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 	// The owed focus frame goes to this new holder too; see applyPromotion.
 	b.focusSent = map[string]bool{}
 	b.authReleased = map[int64]bool{}
+	b.confirmedQueue = nil
 	b.reofferPending = map[string]bool{}
 	b.discardQueuedReoffers()
 	b.reofferSourceJobID = map[string]string{}
@@ -8319,6 +8324,7 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 			delete(b.lastSessionEvidenceAt, profile+probeWindowSuffix)
 			delete(b.lastSessionEvidenceAt, profile+returnWindowSuffix)
 			delete(b.reofferSourceJobID, profile)
+			delete(b.confirmedQueue, profile)
 		}
 		return nil
 	}
