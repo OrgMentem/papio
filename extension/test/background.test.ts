@@ -6027,6 +6027,7 @@ test("a sign-in the operator walks away from is never closed, and a push approve
   });
 
   // The push is approved on the phone: the tab navigates with nobody here.
+  h.deps.permissions.contains = async ({ origins }) => origins[0] === `https://${PROVIDER_HOST}/*`;
   const signedIn = `https://${PROVIDER_HOST}/stable/sign-in?approved=1`;
   await h.webNavigation.onCommitted.emit({ tabId: tabID, frameId: 0, url: signedIn });
   await h.tabs.completeNavigation(tabID, signedIn);
@@ -12188,6 +12189,46 @@ for (const access of ["entitled", "signed_in"]) {
     if (access === "entitled") expect(planned).toContain(tabID);
   });
 }
+
+test("a blocked publisher keeps the sign-in landing instead of restarting the resolver", async () => {
+  const h = makeHarness();
+  const jobID = "job_blocked_return";
+  h.deps.adapterSpecs.push(PROVIDER_ADAPTER);
+  h.deps.permissions.contains = async () => false;
+  await h.bridge.start();
+  await h.port.inbound(jobOffer(jobID));
+  const tabID = h.backend.store.activeJobs[0]!.tab_id;
+  // Simulate the route papio issued before the sign-in.
+  const internals = h.bridge as unknown as { federatedLoginRouted: Set<string> };
+  internals.federatedLoginRouted.add(jobID);
+  const wall = "https://idp.example.edu/sso";
+  const article = `https://${PROVIDER_HOST}/article`;
+  await h.tabs.userNavigate(tabID, wall);
+  await h.tabs.completeNavigation(tabID, wall);
+  await h.tabs.completeNavigation(tabID, article);
+  expect(h.tabs.snapshot(tabID)?.url).toBe(article);
+  expect(h.backend.store.activeJobs[0]?.blocked_provider_host).toBe(PROVIDER_HOST);
+  expect(h.frames().filter(f => f.type === "auth_returned")).toHaveLength(1);
+});
+
+test("late tab events cannot reopen or finish another sign-in, but real reauthentication can", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(jobOffer("job_auth_navigation"));
+  const tabID = h.backend.store.activeJobs[0]!.tab_id;
+  const wall = "https://idp.example.edu/sso";
+  const article = `https://${PROVIDER_HOST}/article`;
+  const oldWall = await h.tabs.completeNavigation(tabID, wall);
+  const oldArticle = await h.tabs.completeNavigation(tabID, article);
+  await h.tabs.onUpdated.emit(tabID, { status: "complete" }, oldWall);
+  expect(h.frames().filter(f => f.type === "auth_pending")).toHaveLength(1);
+  await h.tabs.completeNavigation(tabID, wall);
+  await h.tabs.onUpdated.emit(tabID, { status: "complete" }, oldArticle);
+  expect(h.frames().filter(f => f.type === "auth_returned")).toHaveLength(1);
+  await h.tabs.completeNavigation(tabID, article);
+  expect(h.frames().filter(f => f.type === "auth_pending")).toHaveLength(2);
+  expect(h.frames().filter(f => f.type === "auth_returned")).toHaveLength(2);
+});
 
 test("a provider landing that completes an institutional route still classifies when the redrive is a no-op navigation", async () => {
   const h = makeHarness();
@@ -26656,9 +26697,7 @@ test("materialization scaffold loading never reports an authentication wall", as
 
   // The exemption names only this job's local scaffold. A real IdP hop
   // still parks the same job for the operator.
-  await internals.onTabUpdated(tabID, { status: "loading" }, {
-    id: tabID, url: "https://idp.example.edu/idp/profile/SAML2/Redirect/SSO",
-  });
+  await h.tabs.userNavigate(tabID, "https://idp.example.edu/idp/profile/SAML2/Redirect/SSO");
   expect(h.backend.store.activeJobs[0]?.status).toBe("auth_pending");
 });
 

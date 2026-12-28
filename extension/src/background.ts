@@ -5709,7 +5709,7 @@ export class Bridge {
    * records no wall and holds no institution's latch (`signin_unconfirmed`),
    * so the institution's next papers are woken now, not when this tab moves.
    * Its page asking for credentials later confirms it (confirmSignInWait). */
-  private async enterSignInWait(jobID: string, pageTabID: number, confirmed = true): Promise<void> {
+  private async enterSignInWait(jobID: string, pageTabID: number, confirmed = true, observedURL?: string): Promise<void> {
     const job = findByJob(this.store, jobID);
     if (job === undefined) return;
     // First, before any step that can fail: a sign-in page proves that this
@@ -5724,14 +5724,19 @@ export class Bridge {
       this.signInPageTabs.set(jobID, pageTabID);
       await this.signIn.notePageTab(jobID, pageTabID);
     }
-    if (job.status !== "auth_pending") {
+    // Loading, title and complete can all await the same wall write. Only
+    // the first handler still on that page starts the wait and charges it.
+    if (observedURL !== undefined && (await this.deps.tabs.get(pageTabID).catch(() => undefined))?.url !== observedURL) return;
+    const live = findByJob(this.store, jobID);
+    if (!live || live.tab_id !== job.tab_id || live.offered_at !== job.offered_at) return;
+    if (live.status !== "auth_pending") {
       const unconfirmed: SignInRouteState = { signin_unconfirmed: confirmed ? undefined : true };
       await this.update((s) => patchJob(s, jobID, { status: "auth_pending", auth_started_ms: this.deps.now(), ...unconfirmed } as Partial<ActiveJob>));
       this.send("auth_pending", {}, jobID);
       await this.noteAuthAttempt(jobID, job.tab_id);
       await this.surfaceWorkTab(pageTabID);
       if (!confirmed) await this.wakeSignInSiblings(origin, jobID, false);
-    } else if (confirmed) await this.confirmSignInWait(job);
+    } else if (confirmed) await this.confirmSignInWait(live);
     await this.yieldDriveForSignIn(jobID);
   }
 
@@ -20322,6 +20327,8 @@ export class Bridge {
     const page = change.status === "complete" && !nonLanding && (proxyLogin || loginPath || job.status === "auth_pending")
       ? await this.signInPage(tabID) : undefined;
     const credentialSignIn = this.pageShowsCredentialField(page, loginPath);
+    // Do not record a durable wall for a page the tab already left.
+    if ((authURL || credentialSignIn) && (await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url) return;
     if (proxyLogin && change.status === "complete" && !credentialSignIn &&
       await this.handleProxyLogin(job, tabID, url, page)) return;
     const successfulLanding = change.status === "complete" && !nonLanding && !credentialSignIn && !proxyLogin;
@@ -20347,6 +20354,10 @@ export class Bridge {
       return;
     }
     if (successfulLanding) {
+      // A delayed completion must not settle the next sign-in or release
+      // its durable latch. A child sign-in owns the return, not its opener.
+      if (job.status === "auth_pending" && (this.signInPageTabs.has(job.job_id) ||
+        (await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url)) return;
       // A sign-in surface yielded its drive slot for the human wait; the
       // landing on the provider takes a slot back (or queues for one) whatever
       // path reports the return.
@@ -20469,7 +20480,7 @@ export class Bridge {
         // A waiting tab that settled here (loaded, no credential field) is
         // back from sign-in, whatever this page turns out to be; a return the
         // settle already ended has nothing left to finalize off the provider.
-        if (findByJob(this.store, job.job_id)?.status === "auth_pending") await this.endSignInWait(job.job_id, tabID);
+        if (job.status === "auth_pending") await this.endSignInWait(job.job_id, tabID, url);
         this.signInReturnLandings.delete(job.job_id);
         await this.maybeClassify(job.job_id, host);
         return;
@@ -20477,14 +20488,14 @@ export class Bridge {
       // Only an identity-provider page, or a page that shows a credential
       // field, starts a sign-in wait. Loading an unregistered provider is
       // ordinary navigation, not an IdP visit.
-      if (authURL || credentialSignIn) await this.enterSignInWait(job.job_id, tabID);
+      if (authURL || credentialSignIn) await this.enterSignInWait(job.job_id, tabID, true, url);
       return;
     }
     // The offer names its EZproxy as a provider host, so the proxy's own login
     // form is "on the provider". It is still a sign-in: wait for the person. A
     // rejected password posts back to `/login` without the destination.
     if (job.ezproxy_origin && (authURL || credentialSignIn)) {
-      await this.enterSignInWait(job.job_id, tabID);
+      await this.enterSignInWait(job.job_id, tabID, true, url);
       return;
     }
     let currentFederatedClassification = false;
@@ -20665,7 +20676,7 @@ export class Bridge {
       await this.noteSignInSettleOwed(job.job_id, false);
       return;
     }
-    if (!(await this.endSignInWait(job.job_id, tabID))) return;
+    if (!(await this.endSignInWait(job.job_id, tabID, tab.url))) return;
     // Replay the landing so it is classified here: a page that has not
     // loaded is replayed as the URL change it is.
     await this.onTabUpdated(tabID, tab.status === "complete" ? { status: "complete" } : { url: tab.url }, tab);
@@ -20706,11 +20717,11 @@ export class Bridge {
    * the child the job's landing, where classification and the article agent
    * continue; the parent keeps the claim binding (`claim_tab_id`). False when
    * this is not that wait any more. */
-  private async endSignInWait(jobID: string, tabID: number): Promise<boolean> {
+  private async endSignInWait(jobID: string, tabID: number, url: string): Promise<boolean> {
+    if ((await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url) return false;
     const job = findByJob(this.store, jobID);
-    if (!job || job.status !== "auth_pending") return false;
+    if (!job || job.status !== "auth_pending" || (this.signInPageTabs.get(jobID) ?? job.tab_id) !== tabID) return false;
     const childLanding = job.tab_id !== tabID;
-    if (childLanding && this.signInPageTabs.get(jobID) !== tabID) return false;
     this.classifyRetries.delete(jobID);
     this.signInSettles.delete(tabID);
     const started = job.auth_started_ms ?? this.deps.now();
@@ -20763,7 +20774,7 @@ export class Bridge {
   ): Promise<boolean> {
     // The wait ends here unless a commit already ended it; either way the
     // landing on this tab finishes the return.
-    if (!(await this.endSignInWait(jobID, tabID)) && this.signInReturnLandings.get(jobID) !== tabID) return false;
+    if (!(await this.endSignInWait(jobID, tabID, url)) && this.signInReturnLandings.get(jobID) !== tabID) return false;
     this.signInReturnLandings.delete(jobID);
     const job = findByJob(this.store, jobID);
     if (job === undefined || job.tab_id !== tabID) return false;
@@ -20789,7 +20800,10 @@ export class Bridge {
     ) {
       // The resolver can send us back to sign-in even though the publisher
       // already shows the requested work. A session banner alone is not enough.
-      if (access !== "entitled") return this.redriveResolver(jobID, tabID, openurl);
+      // A resolver round trip cannot grant site access. Keep the publisher
+      // tab for the existing permission-resume path instead.
+      if (access !== "entitled" && !(this.deps.adapterSpecs.some(spec => adapterSupportsHost(host, spec)) &&
+        await this.hasEffectiveProviderAccess(host) === false)) return this.redriveResolver(jobID, tabID, openurl);
       this.federatedLoginOperatorNavigated.delete(jobID);
       this.federatedReDriven.add(jobID);
     }

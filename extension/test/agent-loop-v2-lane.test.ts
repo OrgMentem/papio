@@ -209,6 +209,9 @@ test("lane: a sign-in page in a child tab the agent opened is waited on there, a
   expect(h.job()?.tab_id).toBe(tabID);
   expect(surfaced).toEqual([child]);
   expect(h.drives().has(jobID)).toBe(false);
+  await h.tabs.completeNavigation(tabID);
+  expect(h.job()?.status).toBe("auth_pending");
+  expect(h.of("auth_returned")).toHaveLength(0);
   // The publisher returns before the next permit arrives. The spent tuple
   // cannot run again, but that is not evidence of adapter drift.
   const landing = "https://viewer.example/doc/1";
