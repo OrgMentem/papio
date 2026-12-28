@@ -85,7 +85,61 @@ papis, a plain folder, or your own script through a best-effort
 
     Requires Poppler (and Tesseract for OCR) on your `PATH` — see the macOS / Linux / Windows tabs above.
 
-Install `zotio` and put it on your `PATH` when you want *papio* to import finished PDFs into Zotero. **Not a Zotero user?** Skip it — answer `none` at the zotio prompt (or pass `--zotio-path ""`) and use a best-effort [`on_ready` hook](hooks.md) handoff instead; hook failures never fail or retry the acquisition job.
+### zotio, for Zotero users
+
+Install `zotio` if you want *papio* to import finished PDFs into Zotero. The two
+programs are separate installs with separate version numbers. Install and set up
+`zotio` before you run `papio init`, so that *papio* can find it.
+
+**Not a Zotero user?** Skip this part — answer `none` at the zotio prompt (or pass `--zotio-path ""`) and use a best-effort [`on_ready` hook](hooks.md) handoff instead; hook failures never fail or retry the acquisition job.
+
+1. Install `zotio`:
+
+    === "macOS"
+
+        ```bash
+        brew install orgmentem/tap/zotio
+        ```
+
+    === "Linux"
+
+        Install the `.deb`, `.rpm`, or `.apk` for your architecture from the
+        [zotio releases](https://github.com/OrgMentem/zotio/releases). The
+        [zotio install guide](https://orgmentem.github.io/zotio/guide/install/)
+        gives the commands for each package.
+
+    === "Windows"
+
+        With the Scoop bucket that you added for *papio*:
+
+        ```powershell
+        scoop install zotio
+        ```
+
+        Or with WinGet:
+
+        ```powershell
+        winget install OrgMentem.zotio
+        ```
+
+    === "Prebuilt binary or source"
+
+        Follow the [zotio install guide](https://orgmentem.github.io/zotio/guide/install/),
+        and put `zotio` on your `PATH`.
+
+2. Open Zotero desktop. In **Settings → Advanced**, turn on **Allow other
+   applications to communicate with Zotero**.
+3. Set up `zotio` and check it:
+
+    ```sh
+    zotio init
+    zotio doctor
+    ```
+
+    Give any Zotero API key to `zotio`, not to *papio*. *papio* does not store
+    Zotero credentials.
+
+After `papio init`, [check the pairing](#check-the-zotio-pairing).
 
 ### The browser extension
 
@@ -120,17 +174,7 @@ Install `zotio` and put it on your `PATH` when you want *papio* to import finish
 
     Manually loaded builds do not auto-update; reload after each rebuild.
 
-    **Separate Chrome data directory (macOS and Linux).** Install the extension once with **Load unpacked** in that browser. Chrome discards [DevTools installations and their permissions](https://github.com/chromium/chromium/blob/main/extensions/browser/extension_prefs.cc#L2707-L2715) at the next start. Keep the extension folder in place. A new path can change the ID.
-
-    After `papio init`, set `CHROME_DATA` to the browser's user data directory, not its `Default` subdirectory. From the checkout root, run:
-
-    ```sh
-    hosts="${CHROME_DATA:?Set the Chrome user data directory}/NativeMessagingHosts"
-    papio native-host install --manifest-dir "$hosts" --extension-id ./extension
-    papio native-host status --manifest-dir "$hosts" --extension-id ./extension --json
-    ```
-
-    This reuses the installed host and permits only the specified extension. Its ID must already appear in `browser.extension_id` or `browser.extension_ids`. Check for `manifest_matches: true`. This checks the registration, not site access. Grant access to the publisher in *papio* settings. Quit that browser, reopen it, and check site access again. To disconnect only that browser, run `papio native-host uninstall --manifest-dir "$hosts"`.
+    **In a separate data directory.** Install the extension once with **Load unpacked** in that browser. Chrome discards [DevTools installations and their permissions](https://github.com/chromium/chromium/blob/main/extensions/browser/extension_prefs.cc#L2707-L2715) at the next start. Keep the extension folder in place. A new path can change the ID. Then follow [Use a separate browser profile](#use-a-separate-browser-profile) from the checkout root, with `extension_id=./extension`.
 
 !!! note "Windows connector refresh"
     On Windows the connector is registered under the current-user registry (`HKCU\Software\{Google\Chrome,Mozilla}\NativeMessagingHosts`) and runs from a copy of the `papio` binary — rerun `papio init` after upgrading *papio* so that copy is refreshed. On macOS and Linux the connector is a symlink and needs no refresh.
@@ -235,6 +279,34 @@ These flags set the corresponding setup values:
 | `--non-interactive` | Do not prompt; retain existing values unless a flag overrides them. |
 | `--skip-browser` | Skip Chrome extension and connector setup. |
 
+### Check the zotio pairing
+
+Zotero users: run these commands after `papio init`:
+
+```sh
+papio zotio preflight              # version and required commands
+papio zotio preflight --delivery   # PDF route; does not write to Zotero
+```
+
+The first command fails if `zotio` is missing, too old, or lacks a command that
+*papio* needs. For a version problem, the error names the program to update.
+In `stored` mode, the second command also needs Zotero desktop to be open. In
+`linked-file` mode it skips the desktop check. Neither command tests Web API access.
+
+If you installed `zotio` after `papio init`, or moved it:
+
+1. Run `papio init` again. At the zotio prompt, check the path. If the prompt
+   shows an old path, enter the new one. For scripts, use
+   `papio init --non-interactive --skip-browser --zotio-path /path/to/zotio`.
+2. Run `papio daemon stop`. The next command starts the service with the new path.
+3. Run both checks again.
+
+Update *papio* and `zotio` separately, then run `papio zotio preflight` after
+either update. Some optional features need a newer `zotio` than the basic import
+does; the [`[zotio]` settings](../reference/config-reference.md#zotio) give those versions.
+
+### Add another library
+
 To add another library, run `papio init --resolver second` and enter its resolver URL.
 Use the same profile name when you request a paper. For example, to set up
 keyless links after the first run:
@@ -252,6 +324,96 @@ It selects a single match and asks you to choose among multiple matches.
 For scripts, use `--libkey-mode api` to request discovery. Supply `--libkey-library-id` if the search cannot identify one library.
 A new ID selects `api` when a key exists and `link` otherwise. An explicit mode overrides this choice.
 If a daemon already runs, use `papio daemon stop` so the next start reads the new settings.
+
+### Use a separate browser profile
+
+Optional. Use this when you want one browser profile for library work, or one
+for each library. For a single everyday browser, `papio init` is enough.
+Library work in the browser also needs the `assisted` or `delegated`
+[access mode](../concepts/access-modes.md).
+
+Profiles that you switch between inside one running Chromium browser share its
+environment, so they cannot have different profile IDs. Give each dedicated
+Chromium browser its own user data directory. Firefox needs a separate Firefox
+profile instead.
+
+1. **Register the connector.** Do this only for a Chromium browser with its own
+   data directory on macOS or Linux. On Windows, and in Firefox, the registration
+   from `papio init` covers every profile. Set `CHROME_DATA` to the absolute path
+   of the user data directory, not its `Default` subdirectory:
+
+    ```sh
+    CHROME_DATA="$HOME/browser-profiles/work-2"
+    extension_id=npccengdhjmpojpjmjoeeclpdhcjelhf   # Chrome Web Store build
+    hosts="${CHROME_DATA:?Set the user data directory}/NativeMessagingHosts"
+    papio native-host install --manifest-dir "$hosts" --extension-id "$extension_id"
+    papio native-host status --manifest-dir "$hosts" --extension-id "$extension_id" --json
+    ```
+
+    Check that `manifest_matches` is `true`. The command reuses the connector from
+    `papio init` and leaves other browsers alone. The extension ID must already
+    be in `browser.extension_id` or `browser.extension_ids`.
+
+2. **Map the profile to a library.** Choose an ID such as `work-2`: lowercase
+   letters, digits, hyphens or underscores, starting with a letter or digit. Add
+   it to `config.toml`, with the name of a library that you already set up:
+
+    ```toml
+    [browser.profile_resolvers]
+    work-2 = "default"
+    ```
+
+    `default` is the library from the first `papio init`. For another library, use
+    its `--resolver` name. Then run `papio daemon stop` to load the change on the
+    next start. Skip this step, and leave `BROWSER_PROFILE_ID` unset in the next
+    one, if the browser can serve any library.
+
+3. **Start the browser with that ID.** Quit any copy that already uses the
+   profile, because a running browser keeps its old environment. Set `BROWSER` to
+   the browser program, for example
+   `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` on macOS:
+
+    === "Chromium on macOS or Linux"
+
+        ```sh
+        BROWSER_PROFILE_ID=work-2 "$BROWSER" --user-data-dir="$CHROME_DATA"
+        ```
+
+    === "Firefox on macOS or Linux"
+
+        Set `FIREFOX_PROFILE` to the directory of an existing Firefox profile:
+
+        ```sh
+        BROWSER_PROFILE_ID=work-2 "$BROWSER" --profile "$FIREFOX_PROFILE"
+        ```
+
+    === "Chromium on Windows"
+
+        Set `$browser` to the full path of the browser program. In a new
+        PowerShell window:
+
+        ```powershell
+        $env:BROWSER_PROFILE_ID = "work-2"
+        & $browser --user-data-dir="$HOME\browser-profiles\work-2"
+        ```
+
+    Start the browser this way each time, for example from a small script. If you
+    open it from its usual icon, it does not get the ID.
+
+4. **Install the extension in that profile.** Extensions and site permissions
+   belong to one profile. Follow [The browser extension](#the-browser-extension)
+   in this browser, and allow the sites that you need. Then sign in to your library.
+5. **Check the connection.** Run `papio browser sessions`. The list shows each
+   connected browser, but not its profile ID. Then run
+   `papio doctor --unattended` to check the library route.
+   [Check readiness](#3-check-readiness) explains what that check needs.
+
+An ID that is empty, invalid or not in the table gets no automatic library work.
+The ID does not sign you in or grant site access. See
+[how *papio* chooses a browser](../concepts/browser-handoff.md#one-browser-receives-handoffs-every-browser-can-still-act).
+
+To disconnect only the browser from step 1, run
+`papio native-host uninstall --manifest-dir "$hosts"`.
 
 ## 3. Check readiness
 

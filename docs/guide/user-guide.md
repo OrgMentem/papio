@@ -35,6 +35,10 @@ Use `--zotio-path` to select the executable and `--attachment-mode` with either
 `stored` or `linked-file` when those values need changing. Run `papio doctor`
 after any manual configuration change.
 
+Zotero users can then [check the zotio pairing](getting-started.md#check-the-zotio-pairing).
+To keep library work in its own browser, see
+[Use a separate browser profile](getting-started.md#use-a-separate-browser-profile).
+
 ## 2. Discover a research set
 
 Start with a discovery search (OpenAlex by default; add arXiv, PubMed or Semantic

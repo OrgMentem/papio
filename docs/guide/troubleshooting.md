@@ -236,6 +236,8 @@ and reopen it. For a dedicated profile, check that the launcher passes
 `BROWSER_PROFILE_ID` to the native host. Map that ID to the job's resolver
 in `[browser.profile_resolvers]`. An unknown ID does not count as a shared
 browser. Restart the daemon and reopen the browser after a mapping change.
+[Use a separate browser profile](getting-started.md#use-a-separate-browser-profile)
+gives the full setup.
 If sign-in succeeds but the publisher page waits, check **Options → Provider
 access** in that same browser profile.
 
