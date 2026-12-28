@@ -810,10 +810,23 @@ func (p *Pacer) inFlight(ctx context.Context, now time.Time, open job.EventRecor
 	if err != nil {
 		return nil, err
 	}
+	// A queued acknowledgement holds no drive slot. A later offer, drive
+	// or sign-in supersedes it. Live claims, effects and human gates still
+	// block independently in evaluate.
+	queued := false
 	for _, event := range after {
 		if settleKinds[event.Kind] || interruptedSurface(event) {
 			return nil, nil
 		}
+		switch event.Kind {
+		case "browser.job_accept":
+			queued = event.Detail["disposition"] == job.JobAcceptDispositionQueued
+		case "browser.handoff_offered", "browser.auth_pending", "browser.auth_returned", "browser.download_started":
+			queued = false
+		}
+	}
+	if queued {
+		return nil, nil
 	}
 	row, err := p.Jobs.Get(ctx, open.JobID)
 	if err != nil || row.State != job.StateAwaitingHuman {

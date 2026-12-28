@@ -438,7 +438,7 @@ type Bridge struct {
 	// A replayed auth return must not make the same holder open duplicate tabs.
 	authReleased map[int64]bool
 	// A return can reopen the probe window many times during one sign-in.
-	// Only the first confirmation may retry each tabless action.
+	// Absent: no confirmation. False: awaiting a queued reply. True: spent.
 	confirmedQueue map[string]map[int64]bool
 	// reofferPending prioritizes jobs released by the institutional-session
 	// sweep when poll turns them back into job_offer frames. It is read and
@@ -8623,6 +8623,9 @@ func (b *Bridge) recordAuth(ctx context.Context, msg *protocol.BrowserMessage) e
 	if job.Terminal(row.State) {
 		return nil
 	}
+	// A queued paper can start driving without another offer or accept.
+	// Its own sign-in frame, unlike profile evidence, names a real surface.
+	delete(b.queuedOffers, msg.JobID)
 	// Authentication traffic proves the human is still on this job, so the
 	// materialization lease must not expire underneath them.
 	b.renewMaterializationLease(ctx, msg.JobID)
@@ -8834,8 +8837,8 @@ func (b *Bridge) reofferInstitutionalSiblings(ctx context.Context, sourceJobID s
 		rows[item.Row.ID] = item.Row
 	}
 
-	outstanding := len(outstandingOffers(b.offered, b.materializationOffered, b.queuedOffers, handoff, rows, b.pendingDownloads))
-	available := maxOutstandingOffers - outstanding
+	inFlight := outstandingOffers(b.offered, b.materializationOffered, b.queuedOffers, handoff, rows, b.pendingDownloads)
+	available := maxOutstandingOffers - len(inFlight)
 	if available < 0 {
 		available = 0
 	}
@@ -8852,11 +8855,18 @@ func (b *Bridge) reofferInstitutionalSiblings(ctx context.Context, sourceJobID s
 		// completed. An explicit `papio actions open` still does. Both
 		// quiescence rules apply — the cheap age one here, the evidence one
 		// below once the cheap filters have narrowed the set.
+		// Never replace a working tab or an unanswered offer. The pinned
+		// sweep sees a later queued acknowledgement on the next poll.
 		if (item.Row.ID == sourceJobID && !sourceQueued) ||
-			!action.RequiresAuth ||
-			action.Quiesced(b.now()) ||
-			b.authReleased[action.ID] {
+			inFlight[item.Row.ID] ||
+			!action.RequiresAuth || action.Quiesced(b.now()) {
 			continue
+		}
+		if b.authReleased[action.ID] {
+			spent, confirmed := b.confirmedQueue[profile][action.ID]
+			if !confirmed || spent || !b.offered[item.Row.ID] || !b.queuedOffers[item.Row.ID] {
+				continue
+			}
 		}
 		row := item.Row
 		if resolverProfileKey(row.Policy.Resolver) != profile ||
@@ -8913,8 +8923,21 @@ func (b *Bridge) reofferInstitutionalSiblings(ctx context.Context, sourceJobID s
 			b.now().Sub(b.arbitration.holderSession().LastSyncAt) > sessionStaleAfter {
 			break
 		}
-		if !b.offered[candidate.row.ID] && available <= 0 {
+		if available <= 0 {
 			break
+		}
+		// Legacy offers can acquire a claim after dispatch. Tracking alone
+		// survives a reload, so check the current attempt and generation.
+		attempt, err := b.jobs.MaterializationAttemptRevision(ctx, candidate.row.ID)
+		if err != nil {
+			return err
+		}
+		claim, _, err := b.jobs.LiveMaterializationClaimForJob(ctx, candidate.row.ID, attempt, b.arbitration.generation())
+		if err != nil {
+			return err
+		}
+		if claim != nil {
+			continue
 		}
 		wasOffered := b.offered[candidate.row.ID]
 		if err := b.jobs.RecordEvent(ctx, candidate.row.ID, "browser.handoff_reoffered",
@@ -8926,8 +8949,12 @@ func (b *Bridge) reofferInstitutionalSiblings(ctx context.Context, sourceJobID s
 			delete(b.queuedOffers, candidate.row.ID)
 			delete(b.cancelSent, candidate.row.ID)
 			delete(b.cancelAnnounced, candidate.row.ID)
-		} else {
-			available--
+		}
+		available--
+		// An action first released after confirmation already gets the
+		// confirmed turn. A repeated return must not buy it another one.
+		if confirmed := b.confirmedQueue[profile]; confirmed != nil {
+			confirmed[candidate.action.ID] = true
 		}
 		b.reofferPending[candidate.row.ID] = true
 		b.authReleased[candidate.action.ID] = true
@@ -8968,17 +8995,17 @@ func outstandingOffers(
 		if !ok || action.Kind != handoffActionKind || hasSettledDownload(settled, jobID) {
 			return
 		}
-		// The extension said it is holding this one, not driving it.
-		if queued[jobID] {
-			return
-		}
 		row, ok := rows[jobID]
 		if ok && row.State == job.StateAwaitingHuman {
 			inFlight[jobID] = true
 		}
 	}
 	for jobID := range offered {
-		count(jobID)
+		// A queued legacy acknowledgement cannot release a separate
+		// candidate reservation or claim for the same paper.
+		if !queued[jobID] {
+			count(jobID)
+		}
 	}
 	for jobID := range materializationOffered {
 		count(jobID)

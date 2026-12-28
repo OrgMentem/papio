@@ -774,6 +774,7 @@ func TestClaimObservationEntitledLandingReoffersParkedSibling(t *testing.T) {
 	source := parkInstitutional(t, jobs, "wr_entitled_source", handoffWork(), "")
 	sibling := parkInstitutional(t, jobs, "wr_entitled_sibling", handoffWork(), "")
 	runSync(t, b, authClaimHello(t))
+	runSync(t, b, inFrame(t, protocol.MsgJobAccept, sibling, protocol.JobAcceptPayload{Disposition: job.JobAcceptDispositionQueued}))
 	seedAuthenticationClaimProfile(t, jobs, "auth-observation-entitled")
 	candidateID := explicitMaterializationCandidate(t, jobs, source, "domain-entitled")
 
@@ -1609,11 +1610,17 @@ func TestOutstandingMaterializationOffersSpendTheTransportBudget(t *testing.T) {
 
 	// Both first-poll candidates were claimed, so the scheduler no longer
 	// returns them, but their surfaces are still being driven.
+	// A late queued acknowledgement for a legacy offer cannot free either.
+	var queued []json.RawMessage
+	for _, candidate := range scheduled {
+		queued = append(queued, inFrame(t, protocol.MsgJobAccept, candidate.JobID,
+			protocol.JobAcceptPayload{Disposition: job.JobAcceptDispositionQueued}))
+	}
 	scheduled = []job.BrowserCandidateDescriptor{automatic("offer-budget-second-0"), automatic("offer-budget-second-1")}
 	for i := range 4 {
 		park(t, jobs, fmt.Sprintf("offer-budget-legacy-%d", i), handoffWork())
 	}
-	second, _ := runSync(t, b)
+	second, _ := runSync(t, b, queued...)
 	emitted := countType(second, protocol.MsgInstitutionalCandidateOffer) + countType(second, protocol.MsgJobOffer)
 	if inFlight+emitted > maxOutstandingOffers {
 		t.Fatalf("second poll emitted %d offers on top of %d outstanding candidate offers, want at most %d in flight: %v",
@@ -2003,6 +2010,7 @@ func TestAutomaticCandidateOfferGatesOnEntitledLandingAndOwnerCloseRetiresClaim(
 	owner := parkInstitutional(t, jobs, "auto-claim-gate-owner", handoffWork(), "")
 	dependent := parkInstitutional(t, jobs, "auto-claim-gate-dependent", handoffWork(), "")
 	runSync(t, b, authClaimHello(t))
+	runSync(t, b, inFrame(t, protocol.MsgJobAccept, dependent, protocol.JobAcceptPayload{Disposition: job.JobAcceptDispositionQueued}))
 	seedAuthenticationClaimProfile(t, jobs, "auto-claim-gate-shared")
 	ownerCandidate := explicitMaterializationCandidate(t, jobs, owner, "domain-gate-owner")
 	dependentCandidate := explicitMaterializationCandidate(t, jobs, dependent, "domain-gate-dependent")

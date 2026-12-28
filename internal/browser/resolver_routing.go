@@ -290,7 +290,7 @@ func (b *Bridge) noteBrowserOffer(action job.HumanAction, kind string) {
 // the subsequent confirmation. Reuse the existing paced sweep and every one of
 // its eligibility gates. In particular, never redrive a working tab.
 func (b *Bridge) resumeConfirmedQueue(ctx context.Context, profile string) error {
-	if len(b.queuedOffers) == 0 || b.reofferSourceJobID[profile] == "" {
+	if len(b.offered) == 0 || b.reofferSourceJobID[profile] == "" {
 		return nil
 	}
 	inst, err := b.jobs.InstitutionProfileByConfiguredName(ctx, profile)
@@ -308,7 +308,7 @@ func (b *Bridge) resumeConfirmedQueue(ctx context.Context, profile string) error
 	confirmed := b.confirmedQueue[profile]
 	for _, item := range page {
 		id := item.Action.ID
-		if !b.authReleased[id] || confirmed[id] || !b.queuedOffers[item.Row.ID] || resolverProfileKey(item.Row.Policy.Resolver) != profile {
+		if !b.authReleased[id] || confirmed[id] || !b.offered[item.Row.ID] || resolverProfileKey(item.Row.Policy.Resolver) != profile {
 			continue
 		}
 		if confirmed == nil {
@@ -318,8 +318,9 @@ func (b *Bridge) resumeConfirmedQueue(ctx context.Context, profile string) error
 			confirmed = make(map[int64]bool)
 			b.confirmedQueue[profile] = confirmed
 		}
-		confirmed[id] = true
-		delete(b.authReleased, id)
+		// The probe can beat the acknowledgement. Remember which offers
+		// predate it; only a queued reply can spend this confirmation.
+		confirmed[id] = false
 	}
 	// poll drains the existing profile pin, also when the confirmation
 	// arrives inside the evidence throttle window.

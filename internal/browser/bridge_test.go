@@ -3834,7 +3834,9 @@ func TestAuthReturnedReoffersEligibleInstitutionalSiblingsOnce(t *testing.T) {
 	if got := countType(initial, protocol.MsgJobOffer); got != 4 {
 		t.Fatalf("initial job offers = %d, want 4", got)
 	}
-	msgs, _ := runSync(t, b, inFrame(t, protocol.MsgAuthReturned, source, map[string]any{"elapsed_ms": 10}))
+	msgs, _ := runSync(t, b,
+		inFrame(t, protocol.MsgJobAccept, sibling, protocol.JobAcceptPayload{Disposition: job.JobAcceptDispositionQueued}),
+		inFrame(t, protocol.MsgAuthReturned, source, map[string]any{"elapsed_ms": 10}))
 	if got := countType(msgs, protocol.MsgJobOffer); got != 1 {
 		t.Fatalf("post-auth job offers = %d, want exactly one sibling", got)
 	}
@@ -16823,6 +16825,7 @@ func TestInstitutionalReofferSkipsFruitlessSiblings(t *testing.T) {
 	// The fruitless sibling is already suppressed by the ordinary gate here;
 	// what follows measures whether the sign-in release resurrects it.
 	msgs, _ := runSync(t, b,
+		inFrame(t, protocol.MsgJobAccept, healthy, protocol.JobAcceptPayload{Disposition: job.JobAcceptDispositionQueued}),
 		inFrame(t, protocol.MsgAuthReturned, source, map[string]any{"elapsed_ms": 10}))
 
 	reoffered := func(id string) int {
@@ -16930,6 +16933,90 @@ func TestQueuedAcceptsAreNotFruitlessDrives(t *testing.T) {
 	if !state.Quiesced {
 		t.Fatalf("dispositionless acks did not quiesce (epochs=%d); an older extension's ack means a drive",
 			state.FruitlessEpochs)
+	}
+}
+
+func TestQueuedBatchKeepsWorkingSurfacesAndLateConfirmation(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	connectResolverBrowsers(t, b)
+	const batch = 30
+	owner := parkInstitutional(t, jobs, "batch-owner", handoffWork(), "east")
+	blocked := parkInstitutional(t, jobs, "batch-blocked", handoffWork(), "east")
+	msgs, _ := runSyncAs(t, b, sessB)
+	if countType(msgs, protocol.MsgJobOffer) != 2 {
+		t.Fatalf("initial offers: %v", msgs)
+	}
+	queued := func(id string) json.RawMessage {
+		return inFrame(t, protocol.MsgJobAccept, id, protocol.JobAcceptPayload{Disposition: job.JobAcceptDispositionQueued})
+	}
+	runSyncAs(t, b, sessB, queued(owner), inFrame(t, protocol.MsgAuthPending, owner, protocol.AuthPayload{}),
+		inFrame(t, protocol.MsgJobAccept, blocked, protocol.JobAcceptPayload{}),
+		inFrame(t, protocol.MsgError, blocked, map[string]any{"code": "provider_permission_missing", "message": "blocked"}))
+	for i := range batch - 2 {
+		parkInstitutional(t, jobs, fmt.Sprintf("batch-%d", i), handoffWork(), "east")
+	}
+	offers := map[string]int{}
+	ack := func(msgs []*protocol.BrowserMessage) []json.RawMessage {
+		t.Helper()
+		var frames []json.RawMessage
+		for _, msg := range msgs {
+			if msg.Type != protocol.MsgJobOffer {
+				continue
+			}
+			id := msg.JobID
+			offers[id]++
+			if id == owner || id == blocked || offers[id] > 3 {
+				t.Fatalf("unexpected repeat for %s: %v", id, offers)
+			}
+			frames = append(frames, queued(id))
+		}
+		if len(frames) > maxOutstandingOffers-2 {
+			t.Fatalf("overspent the two free slots: %v", msgs)
+		}
+		return frames
+	}
+	drain := func(frames []json.RawMessage) {
+		for {
+			msgs, _ := runSyncAs(t, b, sessB, frames...)
+			frames = ack(msgs)
+			if len(frames) == 0 {
+				return
+			}
+		}
+	}
+	drain(nil)
+	if len(offers) != batch-2 {
+		t.Fatalf("only %d siblings reached the worker", len(offers))
+	}
+	returned := inFrame(t, protocol.MsgAuthReturned, owner, map[string]any{"elapsed_ms": 100})
+	msgs, _ = runSyncAs(t, b, sessB, returned)
+	late := ack(msgs)
+	if len(late) != 2 {
+		t.Fatalf("return did not fill both free slots: %v", msgs)
+	}
+	probe := func() json.RawMessage {
+		return inFrame(t, protocol.MsgSessionEvidence, "", map[string]any{
+			"evidence": "warm_verified", "at": time.Now().UTC().Format(time.RFC3339Nano), "origin_hint": "https://east.example.edu",
+		})
+	}
+	msgs, _ = runSyncAs(t, b, sessB, probe())
+	if len(ack(msgs)) != 0 {
+		t.Fatal("probe replaced an unanswered offer")
+	}
+	drain(late)
+	drain([]json.RawMessage{returned, probe()})
+	retried := 0
+	for id, n := range offers {
+		switch n {
+		case 3:
+			retried++
+		case 2:
+		default:
+			t.Fatalf("sibling %s received %d offers", id, n)
+		}
+	}
+	if retried != len(late) {
+		t.Fatalf("confirmed retries = %d, want %d late replies", retried, len(late))
 	}
 }
 

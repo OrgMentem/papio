@@ -200,6 +200,39 @@ func TestPacerOpensOldestFirstAndOneAtATime(t *testing.T) {
 	}
 }
 
+func TestPacerQueuedReplyReleasesOnlyTheTablessWait(t *testing.T) {
+	for _, mode := range []string{"queued", "driving", "sign-in", "claim", "new offer"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t, true)
+			first := h.park("wr_first", "10.1000/first", handoffKind)
+			second := h.park("wr_second", "10.2000/second", handoffKind)
+			h.run()
+			if err := h.jobs.RecordEvent(context.Background(), first, "browser.job_accept",
+				map[string]any{"disposition": job.JobAcceptDispositionQueued}); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "driving":
+				h.appendEventAt(first, "browser.job_accept", h.clock)
+			case "sign-in":
+				h.stallSignIn(first)
+			case "claim":
+				seedBusyClaim(t, h, first, h.clock.Add(time.Minute))
+			case "new offer":
+				h.appendEventAt(first, "browser.handoff_offered", h.clock)
+			}
+			h.run()
+			want := []string{first}
+			if mode == "queued" {
+				want = append(want, second)
+			}
+			if got := h.browser.openedJobs(); !slices.Equal(got, want) {
+				t.Fatalf("opened %v, want %v; status %+v", got, want, h.status())
+			}
+		})
+	}
+}
+
 func TestPacerRespectsTheHourlyBound(t *testing.T) {
 	h := newHarness(t, true)
 	h.pacer.Config.Drive.MaxOpensPerHour = 2
