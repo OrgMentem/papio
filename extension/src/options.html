@@ -273,11 +273,29 @@
         overflow-wrap: anywhere;
       }
 
+      #publisher-sites li > div {
+        flex: 1;
+        min-width: 0;
+      }
+
+      #publisher-review:not([hidden]) {
+        align-items: center;
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-3);
+        padding: var(--space-3) var(--space-4);
+      }
+
+      #publisher-review > div {
+        flex: 1 1 16em;
+      }
+
       #publisher-sites .btn {
         flex: none;
         min-width: 6em;
       }
 
+      #allow-selected:not(:disabled),
       #publisher-sites .btn[data-action="allow"],
       #publisher-form .btn:not(:disabled) {
         background: var(--color-primary-surface);
@@ -753,11 +771,11 @@
     </section>
 
 
-    <section>
+    <section id="provider-access">
       <h2>Provider access</h2>
       <p class="lede">
-        Allow one publisher site before you request a paper, even if the provider is not on the list.
-        <em>papio</em> retries waiting pages when you allow access. You still handle sign-in and CAPTCHAs.
+        Check access before you retry a batch. <em>papio</em> resumes waiting pages when you allow access.
+        For cancelled papers, start a new request.
       </p>
       <div class="card">
         <form id="publisher-form">
@@ -770,6 +788,13 @@
           <span id="publisher-scope" class="hint" role="status">All HTTPS pages on this host only. Subdomains need separate access.</span>
         </form>
         <p id="publisher-message" class="inline-feedback-message hint" role="status" hidden></p>
+        <div id="publisher-review" hidden>
+          <div>
+            <span class="source-label" id="missing-count"></span>
+            <span class="hint">Select sites to allow HTTPS access. This browser remembers blocked hostnames, not paper details.</span>
+          </div>
+          <button id="allow-selected" class="btn" type="button" disabled>Allow selected</button>
+        </div>
         <ul id="publisher-sites" class="rows" aria-label="Publisher site access"></ul>
         <div class="card-toolbar" id="provider-bulk">
           <span class="hint">Each switch covers the listed domains and their subdomains. Revoke all also removes individual sites and all-sites access.</span>

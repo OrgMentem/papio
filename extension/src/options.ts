@@ -20,6 +20,7 @@ import {
 } from "./state";
 import { renderPapio } from "./dom";
 import {
+  BLOCKED_PUBLISHERS, blockedPublishers, missingPublishers,
   coveredByManifest, coveringPattern, individualSites, observedPublisherHosts, rememberPublisherSites,
 } from "./publisher-grants";
 import { adapters, deliveryOrigins, type AdapterSpec } from "./adapters/types";
@@ -875,19 +876,65 @@ function previewPublisher(): string | undefined {
   return origin;
 }
 
-function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | undefined, observed: Set<string>): void {
+const review = document.getElementById("publisher-review")!;
+const allowSelected = document.querySelector<HTMLButtonElement>("#allow-selected")!;
+const selections = new Map<string, HTMLInputElement>();
+
+function selectedOrigins(): string[] {
+  return [...selections].filter(([, box]) => box.checked).map(([origin]) => origin);
+}
+
+function updateSelection(): void {
+  const count = selectedOrigins().length;
+  allowSelected.disabled = changingSite || !count;
+  allowSelected.textContent = count ? `Allow selected (${count})` : "Allow selected";
+}
+
+allowSelected.addEventListener("click", async () => {
+  const origins = selectedOrigins();
+  if (!origins.length || changingSite) return;
+  changingSite = true;
+  publisherSubmit.disabled = true;
+  allowSelected.disabled = true;
+  for (const control of publisherList.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button")) control.disabled = true;
+  publisherNotice("Waiting for the browser to confirm access…", false);
+  try {
+    await chrome.permissions.request({ origins });
+  } catch {
+    // Check actual coverage even when the browser rejects the request.
+  }
+  changingSite = false;
+  const current = await renderPermissionLists();
+  if (!current) return;
+  const missing = origins.filter((origin) => !coveringPattern(origin, current.origins));
+  if (missing.length) publisherNotice(`Access is still missing for ${missing.length} of ${origins.length} selected sites. Check browser settings or try again.`);
+  else publisherNotice("The browser allows all selected sites.", false);
+});
+
+function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | undefined, observed: Set<string>, history: string[]): void {
   const focused = document.activeElement;
   const focusOrigin = focused instanceof HTMLButtonElement ? focused.dataset.origin : undefined;
+  const selected = new Set(selectedOrigins());
+  selections.clear();
   publisherList.replaceChildren();
-  const sites = new Set<string>();
-  for (const host of store?.blockedProviderHosts ?? []) {
-    const normalized = publisherHost(host);
-    if (normalized) sites.add(`https://${normalized}/*`);
+  const papers = new Map<string, string[]>();
+  for (const job of store?.activeJobs ?? []) {
+    const host = publisherHost(job.blocked_provider_host ?? "");
+    if (!host) continue;
+    const labels = papers.get(host) ?? [];
+    labels.push(job.expected?.title?.trim() || job.expected?.doi?.trim() || job.job_id);
+    papers.set(host, labels);
   }
+  const live = store?.blockedProviderHosts ?? [];
+  const missing = store ? missingPublishers([...papers.keys(), ...live, ...history, ...observed], current.origins, current.libraries) : [];
+  review.hidden = missing.length === 0;
+  document.getElementById("missing-count")!.textContent = `Missing access to ${missing.length} ${missing.length === 1 ? "site" : "sites"}`;
+  const sites = new Set(missing);
   if (store) {
     const allowed = individualSites(current.origins, current.libraries);
-    for (const origin of individualSites([...observed].map((host) => `https://${host}/*`), current.libraries)) {
-      if (!coveringPattern(origin, current.origins)) sites.add(origin);
+    for (const host of live) {
+      const normalized = publisherHost(host);
+      if (normalized && coveringPattern(`https://${normalized}/*`, current.origins)) sites.add(`https://${normalized}/*`);
     }
     for (const origin of allowed) sites.add(origin);
     void rememberPublisherSites(observed, allowed);
@@ -908,7 +955,18 @@ function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | u
     else if (granted) status.textContent = "Allowed";
     else {
       status.classList.add("waiting");
-      status.textContent = restore ? "Previously allowed. Access is now missing." : "Waiting for access";
+      status.textContent = restore ? "Previously allowed. Access is now missing." : "No previous grant recorded.";
+      const labels = papers.get(host);
+      if (labels) status.textContent += ` Needed for ${labels.length} ${labels.length === 1 ? "paper" : "papers"}: ${labels.join("; ")}`;
+      else if (history.includes(host) || live.includes(host)) status.textContent += " Previously blocked.";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = selected.has(origin);
+      box.disabled = changingSite;
+      box.setAttribute("aria-label", `Select ${host}`);
+      box.addEventListener("change", updateSelection);
+      selections.set(origin, box);
+      item.append(box);
     }
     meta.append(label, status);
     item.append(meta);
@@ -926,6 +984,7 @@ function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | u
     item.append(button);
     if (origin === focusOrigin) button.focus({ preventScroll: true });
   }
+  updateSelection();
   previewPublisher();
 }
 
@@ -936,7 +995,8 @@ async function changeSite(origin: string, revoke: boolean): Promise<void> {
   changingSite = true;
   publisherNotice(revoke ? `Removing ${origin}…` : `Waiting for the browser to allow ${origin}…`, false);
   publisherSubmit.disabled = true;
-  for (const button of publisherList.querySelectorAll("button")) button.disabled = true;
+  allowSelected.disabled = true;
+  for (const control of publisherList.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button")) control.disabled = true;
   const request = { origins: [origin] };
   try {
     if (revoke) await chrome.permissions.remove(request);
@@ -997,10 +1057,11 @@ async function renderPermissionLists(
   libraryKept = true,
 ): Promise<PermissionSnapshot | undefined> {
   const generation = ++permissionGeneration;
-  const [permissions, store, observed] = await Promise.all([
+  const [permissions, store, observed, history] = await Promise.all([
     chrome.permissions.getAll().catch(() => undefined),
     readOptionsStore().catch(() => undefined),
     observedPublisherHosts(),
+    blockedPublishers(),
   ]);
   if (generation !== permissionGeneration) return;
   for (const button of document.querySelectorAll<HTMLButtonElement>("#provider-bulk button")) {
@@ -1009,6 +1070,9 @@ async function renderPermissionLists(
   if (!permissions) {
     snapshot = undefined;
     publisherList.replaceChildren();
+    selections.clear();
+    review.hidden = true;
+    updateSelection();
     sourceList?.replaceChildren();
     allSitesList?.replaceChildren();
     libraryResolverList?.replaceChildren();
@@ -1025,7 +1089,7 @@ async function renderPermissionLists(
     libraries: store ? libraryPatterns(store) : [],
   };
   snapshot = store ? permissionSnapshot : undefined;
-  renderPublisherSites(permissionSnapshot, store, observed);
+  renderPublisherSites(permissionSnapshot, store, observed, history);
   if (!store) publisherNotice("Could not load individual sites. Reload settings to try again.");
   if (allSitesList instanceof HTMLUListElement) {
     render(allSitesList, ALL_SITES_SOURCES, permissionSnapshot);
@@ -1062,10 +1126,27 @@ function refreshPermissions(): void {
 chrome.permissions.onAdded.addListener(refreshPermissions);
 chrome.permissions.onRemoved.addListener(refreshPermissions);
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (changingSite || area !== (chrome.storage.session ? "session" : "local")) return;
+  if (changingSite) return;
+  if (area === "local" && changes[BLOCKED_PUBLISHERS]) {
+    void renderPermissionLists();
+    return;
+  }
+  if (area !== (chrome.storage.session ? "session" : "local")) return;
   const change = changes[STORAGE_KEY];
   if (!change) return;
   // Most writes are job progress. Do not replace focused controls for those.
+  const beforeJobs = (change.oldValue as Partial<StoreShape> | undefined)?.activeJobs ?? [];
+  const afterJobs = (change.newValue as Partial<StoreShape> | undefined)?.activeJobs ?? [];
+  if (beforeJobs.some((job) => job.blocked_provider_host) || afterJobs.some((job) => job.blocked_provider_host)) {
+    const before = beforeJobs.filter((job) => job.blocked_provider_host);
+    const after = afterJobs.filter((job) => job.blocked_provider_host);
+    if (before.length !== after.length || before.some((job, i) =>
+      job.job_id !== after[i]?.job_id || job.blocked_provider_host !== after[i]?.blocked_provider_host ||
+      job.expected?.title !== after[i]?.expected?.title || job.expected?.doi !== after[i]?.expected?.doi)) {
+      void renderPermissionLists();
+      return;
+    }
+  }
   for (const key of ["blockedProviderHosts", "resolverOrigins"] as const) {
     const before = (change.oldValue as Partial<StoreShape> | undefined)?.[key];
     const after = (change.newValue as Partial<StoreShape> | undefined)?.[key];

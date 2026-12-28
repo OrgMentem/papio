@@ -1469,16 +1469,13 @@ test("surfaces each blocked provider host once with a one-click grant", async ()
   const section = doc.getElementById("needs-you-section");
   expect(section?.hidden).toBe(false);
   expect(doc.getElementById("needs-you-heading")?.textContent).toBe("Do this in the browser");
-  // Two rows of possibly different kinds: the message summarises, it does not
-  // instruct, and it no longer names a Settings route this section never
-  // carried — the header's Settings control is that route.
   expect(doc.getElementById("needs-you-message")?.textContent).toBe("2 things to clear here");
-  expect(doc.getElementById("needs-you-section")?.textContent).not.toContain("Settings");
+  expect(doc.getElementById("needs-you-more-sites")?.textContent).toContain("Review access for 2 sites");
   expect(Array.from(section?.querySelectorAll(".needs-you-paper") ?? []).map((item) => item.textContent)).toEqual([
     "journals.sagepub.com",
     "www.sciencedirect.com",
   ]);
-  const buttons = Array.from(section?.querySelectorAll("button") ?? []) as HTMLButtonElement[];
+  const buttons = Array.from(section?.querySelectorAll(".needs-you-item button") ?? []) as HTMLButtonElement[];
   expect(buttons.map((button) => button.textContent)).toEqual(["Allow", "Allow"]);
   buttons[0]?.click();
   await Promise.resolve();
@@ -1561,7 +1558,7 @@ test("a popup restore requests only the lost host during the click and checks ef
     undefined, [], undefined, undefined, [], {
       observed: new Set([host, "covered.press.example"]), origins: ["https://*.press.example/*"],
     });
-  const buttons = Array.from(doc.querySelectorAll<HTMLButtonElement>("#needs-you-list button"));
+  const buttons = Array.from(doc.querySelectorAll<HTMLButtonElement>("#needs-you-list .needs-you-item button"));
   expect(buttons.map((button) => button.textContent)).toEqual(["Restore", "Allow"]);
   expect(buttons[0]!.title).toContain("Previously allowed");
   expect(requested).toEqual([]);
@@ -4848,10 +4845,20 @@ test("browser blockers keep their three row classes in order and invent no Downl
   // The overflow route is stated once, by the control that carries it. Sites
   // go to Settings: the inbox has no way to allow one.
   const overflow = Array.from(doc.querySelectorAll("#needs-you-list > button"));
-  expect(overflow.map((node) => node.textContent)).toEqual(["2 more sites in Settings"]);
+  expect(overflow.map((node) => node.textContent)).toEqual(["Review access for 3 sites in Settings"]);
   expect(doc.getElementById("needs-you-message")?.textContent).not.toContain("more in inbox");
   // No Downloads projection exists in the store, so no Downloads row may appear.
   expect(doc.getElementById("needs-you-section")?.textContent).not.toMatch(/download/i);
+});
+
+test("previously blocked sites offer one review without reviving a cancelled paper", () => {
+  const doc = popupDocument();
+  renderNeedsAttention(doc, [], [], undefined, [], undefined, undefined, [], {
+    origins: [], observed: new Set(), missing: 2,
+  });
+  expect(doc.getElementById("needs-you-section")?.hidden).toBe(false);
+  expect(doc.getElementById("needs-you-more-sites")?.textContent).toContain("Review access for 2 sites");
+  expect(doc.querySelector("#needs-you-list .needs-you-item")).toBeNull();
 });
 
 test("a blocker's pending state survives a rerender instead of reverting", async () => {

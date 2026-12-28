@@ -7,7 +7,7 @@ import { Window } from "happy-dom";
 
 import { adapters, adapterSupportsHost } from "../src/adapters/types";
 import type { Source } from "../src/options";
-import { observePublisherGrants, observedPublisherHosts } from "../src/publisher-grants";
+import { BLOCKED_PUBLISHERS, observePublisherGrants, observedPublisherHosts, rememberBlockedPublisher } from "../src/publisher-grants";
 import { MANAGED_STATE_VERSION, PAGE_CAPTURE_CONSENT_KEY, STORAGE_KEY } from "../src/state";
 
 const ALL_SITES_ORIGIN = "https://*/*";
@@ -348,6 +348,47 @@ test("never expands a typed site into a wildcard, URL, port, credential or deliv
   enterHost(page, "www.sciencedirect.com").click();
   expect(page.permissionRequests).toEqual([["https://www.sciencedirect.com/*"]]);
   await settle();
+});
+
+test("a batch survives cancellation and restart without retaining papers or asking for covered sites", async () => {
+  const first = await optionsDocument({ origins: ["https://lost.example/*"] });
+  await Promise.all(["lost.example", "new.example", "skip.example", "covered.press.example", "new.example",
+    "*.example", "https://bad.example/private"].map(rememberBlockedPublisher));
+  expect(first.storageValues[BLOCKED_PUBLISHERS]).toEqual(["lost.example", "new.example", "skip.example", "covered.press.example"]);
+  const page = await optionsDocument({ storageSeed: first.storageValues, origins: ["https://*.press.example/*"] });
+  const doc = page.document;
+  const submit = doc.querySelector<HTMLButtonElement>("#allow-selected")!;
+  expect(doc.getElementById("missing-count")?.textContent).toBe("Missing access to 3 sites");
+  expect(siteAction(page, "lost.example")?.textContent).toBe("Restore");
+  expect(siteAction(page, "new.example")?.textContent).toBe("Allow");
+  expect(submit.disabled).toBe(true);
+  for (const name of ["lost.example", "new.example"]) doc.querySelector<HTMLInputElement>(`[aria-label="Select ${name}"]`)!.click();
+  expect(page.permissionRequests).toEqual([]);
+  submit.click();
+  expect(page.permissionRequests).toEqual([["https://lost.example/*", "https://new.example/*"]]);
+  await settle();
+  expect(doc.querySelectorAll("#publisher-sites input")).toHaveLength(1);
+  expect(doc.querySelector("#publisher-sites input")?.getAttribute("aria-label")).toBe("Select skip.example");
+  expect(submit.disabled).toBe(true);
+});
+
+test("one host groups live papers and keeps the selection after a refusal", async () => {
+  const host = "waiting.example";
+  const activeJobs = ["First paper", "Second paper"].map((title, i) => ({
+    job_id: `job-${i}`, tab_id: i + 1, status: "accepted", offered_at: 1, expires_at: 2,
+    provider_hosts: [host], blocked_provider_host: host, expected: { title },
+  }));
+  const page = await optionsDocument({ requestDenied: true, storageSeed: {
+    [STORAGE_KEY]: { version: MANAGED_STATE_VERSION, activeJobs, blockedProviderHosts: [host] },
+    [BLOCKED_PUBLISHERS]: [host],
+  } });
+  expect(page.document.getElementById("publisher-sites")?.textContent).toContain("2 papers: First paper; Second paper");
+  page.document.querySelector<HTMLInputElement>("#publisher-sites input")!.click();
+  page.document.querySelector<HTMLButtonElement>("#allow-selected")!.click();
+  await settle();
+  expect(page.permissionRequests).toEqual([["https://waiting.example/*"]]);
+  expect(page.document.querySelector<HTMLInputElement>("#publisher-sites input")?.checked).toBe(true);
+  expect(page.document.getElementById("publisher-message")?.textContent).toContain("still missing");
 });
 
 test("lists every stored blocker once and follows worker and browser changes without another prompt", async () => {

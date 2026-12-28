@@ -6,6 +6,45 @@ import { ALL_SITES_ORIGIN, migrateManagedState, publisherHost, STORAGE_KEY } fro
 // evidence for the Restore label, not authority to access or request a site.
 const HISTORY = "papio_publisher_grants_v1";
 
+// Only the worker writes this bounded list. Do not retain URLs, paper
+// identifiers or job counts after the session ends.
+export const BLOCKED_PUBLISHERS = "papio_blocked_publishers_v1";
+let pendingWrite = Promise.resolve();
+
+async function readBlocked(): Promise<string[]> {
+  const values: unknown = (await chrome.storage.local.get(BLOCKED_PUBLISHERS))[BLOCKED_PUBLISHERS];
+  return Array.isArray(values)
+    ? values.filter((host): host is string => typeof host === "string" && publisherHost(host) === host)
+    : [];
+}
+
+export function rememberBlockedPublisher(value: string): Promise<void> {
+  const host = publisherHost(value);
+  if (!host) return Promise.resolve();
+  pendingWrite = pendingWrite.then(async () => {
+    const hosts = await readBlocked();
+    if (!hosts.includes(host)) await chrome.storage.local.set({ [BLOCKED_PUBLISHERS]: [...hosts.slice(-255), host] });
+  }).catch(() => {
+    // A storage failure must not delay handoff recovery or replace unread history.
+  });
+  return pendingWrite;
+}
+
+export async function blockedPublishers(): Promise<string[]> {
+  return readBlocked().catch(() => []);
+}
+
+export function missingPublishers(
+  hosts: Iterable<string>, origins: readonly string[], libraries: readonly string[],
+): string[] {
+  const candidates = new Set<string>();
+  for (const value of hosts) {
+    const host = publisherHost(value);
+    if (host) candidates.add(`https://${host}/*`);
+  }
+  return individualSites([...candidates], libraries).filter((origin) => !coveringPattern(origin, origins));
+}
+
 export function coveringPattern(origin: string, patterns: readonly string[], broaderOnly = false): string | undefined {
   let host: string;
   try {

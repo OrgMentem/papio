@@ -57,7 +57,7 @@ import type { AdapterControlNotice } from "./control";
 import { formatShare, parseStatsReply, type AcquisitionStats } from "./stats";
 import { renderZoteroAutoFetch, requestZoteroAutoFetch } from "./zotero-auto-fetch";
 import { deliveryOriginsForHost, providerViewerPDFURL } from "./adapters/types";
-import { coveringPattern, observedPublisherHosts } from "./publisher-grants";
+import { blockedPublishers, coveringPattern, missingPublishers, observedPublisherHosts } from "./publisher-grants";
 
 export { collectPageMetadata, renderInPageAcknowledgement };
 export type { InPageAcknowledgementKind, PageProbeResult };
@@ -2066,9 +2066,7 @@ const CHALLENGE_REASSURANCE = "Solve the check in the open tab — papio resumes
  *
  * One ask renders as one row: the row's title and its button already say what
  * is wanted and where, so a section message above a lone row can only restate
- * it. Settings is not named here either — the header's own Settings control is
- * the route, and copy that named a route this section does not carry was the
- * inversion of the rule it was written under. */
+ * it. Offer a single settings review for multiple or historical blockers. */
 export function renderNeedsAttention(
   doc: Document,
   jobs: ActiveJob[],
@@ -2078,7 +2076,7 @@ export function renderNeedsAttention(
   onRetry: (jobID: string) => Promise<void> = retryAuthStalled,
   onGrantProvider: (host: string, restore: boolean) => Promise<boolean> = grantProviderAccess,
   authDemand: readonly SessionAuthDemand[] = [],
-  publisherAccess?: { origins: readonly string[]; observed: ReadonlySet<string> } | null,
+  publisherAccess?: { origins: readonly string[]; observed: ReadonlySet<string>; missing?: number } | null,
 ): void {
   const section = doc.getElementById("needs-you-section");
   const heading = doc.getElementById("needs-you-heading");
@@ -2135,11 +2133,11 @@ export function renderNeedsAttention(
     0,
     Math.max(0, 3 - visibleChallenges.length - visibleStalled.length),
   );
-  const siteOverflow = blocked.length - visibleBlocked.length;
+  const reviewCount = publisherAccess?.missing ?? blocked.length;
   const paperOverflow =
     challengeJobs.length - visibleChallenges.length +
     stalled.length - visibleStalled.length;
-  section.hidden = challengeJobs.length === 0 && blocked.length === 0 && stalled.length === 0;
+  section.hidden = challengeJobs.length === 0 && blocked.length === 0 && stalled.length === 0 && !reviewCount;
   list.replaceChildren();
   if (section.hidden) return;
 
@@ -2250,11 +2248,17 @@ export function renderNeedsAttention(
     list.append(more);
   };
   if (paperOverflow > 0) appendOverflow("needs-you-more-papers", `${paperOverflow} more in inbox`, openInbox);
-  if (siteOverflow > 0) {
+  if (reviewCount > 1 || reviewCount > visibleBlocked.length) {
     appendOverflow(
       "needs-you-more-sites",
-      `${siteOverflow} more ${siteOverflow === 1 ? "site" : "sites"} in Settings`,
-      openOptions,
+      `Review access for ${reviewCount} ${reviewCount === 1 ? "site" : "sites"} in Settings`,
+      async () => {
+        const manifest = chrome.runtime.getManifest();
+        const path = manifest.options_ui?.page ?? manifest.options_page;
+        if (!path) return openOptions();
+        await chrome.tabs.create({ url: chrome.runtime.getURL(`${path}#provider-access`) });
+        window.close();
+      },
     );
   }
 }
@@ -4508,7 +4512,7 @@ export async function refresh(): Promise<void> {
         return pending;
       })(),
       requestZoteroAutoFetch(),
-      store.blockedProviderHosts?.length ? readPublisherAccess() : undefined,
+      readPublisherAccess(store),
     ]);
   if (generation !== popupRefreshGeneration) return;
   renderZoteroAutoFetch(document, zoteroAutoFetch, (message) => announcePopupOperation(document, message));
@@ -4721,10 +4725,15 @@ export function wireCapture(doc: Document = document, daemonFeatures?: string[])
   populateCaptureOptions(doc, daemonFeatures);
 }
 
-async function readPublisherAccess() {
+async function readPublisherAccess(store: StoreShape) {
   try {
-    const [permissions, observed] = await Promise.all([chrome.permissions.getAll(), observedPublisherHosts()]);
-    return { origins: permissions.origins ?? [], observed };
+    const [permissions, observed, history] = await Promise.all([
+      chrome.permissions.getAll(), observedPublisherHosts(), blockedPublishers(),
+    ]);
+    const origins = permissions.origins ?? [];
+    const libraries = (store.resolverOrigins ?? []).map((origin) => `${origin}/*`);
+    const missing = missingPublishers([...(store.blockedProviderHosts ?? []), ...history, ...observed], origins, libraries);
+    return { origins, observed, missing: missing.length };
   } catch {
     return null;
   }

@@ -888,10 +888,20 @@ one. Pin a tab, or move it out of *papio*'s window or tab group, to keep it. A
 toast with **Reopen** gives back the tabs of filed papers. See
 [When papio closes its tabs](../concepts/browser-handoff.md#when-papio-closes-its-tabs).
 
-Grant optional extension host permissions only for publisher sites you use.
-The friendly publisher name is the only visible row label; hover the row or
-focus its switch to reveal the exact host pattern being granted. The full
-pattern remains in the control's accessible name.
+Before you retry a batch, open **Settings → Provider access** or choose
+**Review access** in the popup. Each missing site appears once, with the papers
+that still need it. The browser remembers blocked hostnames after a restart or
+cancellation. It keeps no paper details in that list. **Restore** means the
+browser previously allowed that site.
+
+Select the sites you use, then choose **Allow selected**. This requests HTTPS
+access only for those exact hosts. To add one site, enter its hostname or paste
+an HTTPS link and choose **Allow site**. *papio* resumes waiting pages.
+Submit cancelled papers again.
+
+The provider switches below the list can also cover subdomains. Hover over a
+row or focus its switch to see the full pattern.
+
 While handoff jobs are still open, the extension keeps one pinned, muted tab and
 reloads it now and then to keep your session alive. If it detects that your
 institution's login page has taken over, it stops reloading, brings the tab
