@@ -1012,6 +1012,11 @@ type SessionSummary struct {
 	Holder           bool   `json:"holder"`
 	HelloAt          string `json:"hello_at"`
 	LastSyncAt       string `json:"last_sync_at"`
+
+	// Only sessions_v3 includes the capabilities from this worker's hello.
+	// An unpacked extension can change without changing its manifest version.
+	AdapterVersions map[string]string `json:"adapter_versions,omitempty"`
+	Features        []string          `json:"features,omitempty"`
 }
 
 // Sessions lists the holder and every pending session, holder first, plus the
@@ -1019,11 +1024,19 @@ type SessionSummary struct {
 func (b *Bridge) Sessions() (sessions []SessionSummary, deniedHellos, takeovers int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.arbitration.summaries()
+	return b.arbitration.summaries(false)
 }
 
-func summarize(session *browserSession, holder bool) SessionSummary {
-	return SessionSummary{
+// SessionsWithCapabilities snapshots each worker's advertised capabilities,
+// not the capabilities of the daemon or the files currently on disk.
+func (b *Bridge) SessionsWithCapabilities() ([]SessionSummary, int, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.arbitration.summaries(true)
+}
+
+func summarize(session *browserSession, holder, capabilities bool) SessionSummary {
+	summary := SessionSummary{
 		ID:               session.ID,
 		ExtensionVersion: session.ExtensionVersion,
 		Browser:          session.Browser,
@@ -1031,6 +1044,11 @@ func summarize(session *browserSession, holder bool) SessionSummary {
 		HelloAt:          session.HelloAt.UTC().Format(time.RFC3339),
 		LastSyncAt:       session.LastSyncAt.UTC().Format(time.RFC3339),
 	}
+	if capabilities {
+		summary.AdapterVersions = maps.Clone(session.AdapterVersions)
+		summary.Features = slices.Clone(session.Features)
+	}
+	return summary
 }
 
 // Claim promotes a pending session to holder (the `papio browser use` path)

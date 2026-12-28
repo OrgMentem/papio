@@ -389,10 +389,10 @@ func (a *sessionArbitration) prune(now time.Time) {
 	}
 }
 
-func (a *sessionArbitration) summaries() ([]SessionSummary, int, int) {
+func (a *sessionArbitration) summaries(capabilities bool) ([]SessionSummary, int, int) {
 	sessions := make([]SessionSummary, 0, len(a.pending)+1)
 	if a.holder != nil {
-		sessions = append(sessions, summarize(a.holder, true))
+		sessions = append(sessions, summarize(a.holder, true, capabilities))
 	}
 	rest := make([]*browserSession, 0, len(a.pending))
 	for _, session := range a.pending {
@@ -400,7 +400,7 @@ func (a *sessionArbitration) summaries() ([]SessionSummary, int, int) {
 	}
 	sort.Slice(rest, func(i, j int) bool { return rest[i].LastSyncAt.After(rest[j].LastSyncAt) })
 	for _, session := range rest {
-		sessions = append(sessions, summarize(session, false))
+		sessions = append(sessions, summarize(session, false, capabilities))
 	}
 	return sessions, a.deniedHellos, a.takeovers
 }

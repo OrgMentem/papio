@@ -68,6 +68,27 @@ func TestSecondBrowserHelloIsDeniedNotStolen(t *testing.T) {
 	_ = id
 }
 
+func TestSessionCapabilitiesFollowWorkerAcrossPromotion(t *testing.T) {
+	b, _, _, _ := newBridge(t)
+	for _, peer := range []struct{ id, version string }{{sessA, "0.2.0"}, {sessB, "0.4.0"}} {
+		runSyncAs(t, b, peer.id, inFrame(t, protocol.MsgHello, "", map[string]any{
+			"extension_version": "0.16.0", "adapter_versions": map[string]string{"sage": peer.version},
+		}))
+	}
+	before, _, _ := b.SessionsWithCapabilities()
+	if len(before) != 2 || before[0].AdapterVersions["sage"] != "0.2.0" || before[1].AdapterVersions["sage"] != "0.4.0" {
+		t.Fatalf("same manifest, different workers: %+v", before)
+	}
+	before[1].AdapterVersions["sage"] = "0.0.0"
+	if _, err := b.Claim(sessB); err != nil {
+		t.Fatal(err)
+	}
+	after, _, _ := b.SessionsWithCapabilities()
+	if len(after) != 2 || after[0].ID != sessB || !after[0].Holder || after[0].AdapterVersions["sage"] != "0.4.0" {
+		t.Fatalf("wrong adapter after promotion: %+v", after)
+	}
+}
+
 func TestSessionBrowserIdentityAndTargetedReload(t *testing.T) {
 	b, _, _, _ := newBridge(t)
 	runSyncAs(t, b, sessA, inFrame(t, protocol.MsgHello, "",

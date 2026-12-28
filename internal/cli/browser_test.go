@@ -13,6 +13,7 @@ import (
 
 	"papio/internal/browser"
 	"papio/internal/config"
+	"papio/internal/ipc"
 )
 
 func TestBrowserSessionsRendersBrowserFamily(t *testing.T) {
@@ -36,6 +37,31 @@ func TestBrowserSessionsRendersBrowserFamily(t *testing.T) {
 		if !strings.Contains(stdout.String(), line) {
 			t.Fatalf("sessions output = %q, missing %q", stdout.String(), line)
 		}
+	}
+}
+
+func TestBrowserSessionsJSONWithOlderDaemon(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	root := NewInProcessRoot(&stdout, &stderr, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
+		if method == "browser.sessions_v3" {
+			return &ipc.RemoteError{Code: "unknown_method"}
+		}
+		if method != "browser.sessions_v2" {
+			t.Fatalf("unexpected fallback to %s", method)
+		}
+		*result.(*browserSessionsResult) = browserSessionsResult{Sessions: []browser.SessionSummary{
+			{ID: "original", Browser: "chrome", Holder: true},
+		}}
+		return nil
+	})
+	root.SetArgs([]string{"browser", "sessions", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var result browserSessionsResult
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil || len(result.Sessions) != 1 ||
+		result.Sessions[0].ID != "original" || result.Sessions[0].AdapterVersions != nil {
+		t.Fatalf("older daemon: %s, %v", stdout.String(), err)
 	}
 }
 

@@ -230,6 +230,12 @@ papio browser use --latest      # hand the session to the newest pending browser
 papio browser use <session-id>  # or pick one explicitly
 ```
 
+If a publisher fix seems to have no effect, run `papio browser sessions --json`.
+Check `adapter_versions` and `features` on the session that accepted the job.
+These fields show what the running extension reported when it connected.
+Two profiles can report the same extension version but run different adapters.
+An older daemon may omit both fields.
+
 A manual selection overrides resolver matching for the life of that
 connection. To restore automatic routing, close the selected browser
 and reopen it. For a dedicated profile, check that the launcher passes

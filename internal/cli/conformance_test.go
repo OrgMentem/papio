@@ -228,7 +228,7 @@ var commandClassification = map[string]commandClass{
 	"papio pause":                      {kind: kindStructured, rpcMethods: []string{"system.pause"}},
 	"papio resume":                     {kind: kindStructured, rpcMethods: []string{"system.resume"}},
 	"papio browser":                    {kind: kindNone},
-	"papio browser sessions":           {kind: kindStructured, rpcMethods: []string{"browser.sessions_v2"}},
+	"papio browser sessions":           {kind: kindStructured, rpcMethods: []string{"browser.sessions_v3", "browser.sessions_v2"}},
 	"papio browser use":                {kind: kindStructured, rpcMethods: []string{"browser.sessions", "browser.claim"}},
 	"papio browser reload":             {kind: kindStructured, args: []string{"--timeout", "0"}, rpcMethods: []string{"browser.sessions", "browser.dev_reload"}},
 	"papio browser permit":             {kind: kindNone},

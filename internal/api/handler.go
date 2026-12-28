@@ -703,7 +703,10 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 			return browserSessions(raw, system)
 		},
 		"browser.sessions_v2": func(_ context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
-			return browserSessionsV2(raw, system)
+			return browserSessionList(raw, system.Browser.Sessions)
+		},
+		"browser.sessions_v3": func(_ context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			return browserSessionList(raw, system.Browser.SessionsWithCapabilities)
 		},
 		"browser.claim": func(_ context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return browserClaim(raw, system)
@@ -2386,13 +2389,13 @@ func browserSessions(raw json.RawMessage, system *bootstrap.System) ([]byte, *ip
 	return marshal(map[string]any{"sessions": legacy, "denied_hellos": denied, "takeovers": takeovers})
 }
 
-// browserSessionsV2 carries browser identity without changing the strict v1 result.
-func browserSessionsV2(raw json.RawMessage, system *bootstrap.System) ([]byte, *ipc.RPCError) {
+// Older clients reject unknown result fields, so only v3 requests capabilities.
+func browserSessionList(raw json.RawMessage, list func() ([]browser.SessionSummary, int, int)) ([]byte, *ipc.RPCError) {
 	var params struct{}
 	if err := ipc.DecodeParams(raw, &params); err != nil {
 		return badParams(err)
 	}
-	sessions, denied, takeovers := system.Browser.Sessions()
+	sessions, denied, takeovers := list()
 	if sessions == nil {
 		sessions = []browser.SessionSummary{}
 	}

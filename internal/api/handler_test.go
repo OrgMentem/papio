@@ -1292,7 +1292,7 @@ func TestRouterBrowserSessionsAndClaim(t *testing.T) {
 	system := testSystem(t)
 	router := Router(system)
 
-	hello := json.RawMessage(`{"protocol":"papio-browser/1","type":"hello","msg_id":"client-hello-2","seq":0,"payload":{"extension_version":"1.2.3","browser":"firefox"}}`)
+	hello := json.RawMessage(`{"protocol":"papio-browser/1","type":"hello","msg_id":"client-hello-2","seq":0,"payload":{"extension_version":"1.2.3","browser":"firefox","adapter_versions":{"sage":"0.2.0"},"features":["institution_name_v1"]}}`)
 	if rpcErr := callMethod(t, router, "browser.sync",
 		map[string]any{"session_id": "aaaabbbbccccddddeeeeffff00001111", "messages": []json.RawMessage{hello}}, nil); rpcErr != nil {
 		t.Fatal(rpcErr)
@@ -1325,6 +1325,28 @@ func TestRouterBrowserSessionsAndClaim(t *testing.T) {
 	}
 	if len(v2.Sessions) != 1 || v2.Sessions[0].Browser != "firefox" {
 		t.Fatalf("v2 sessions = %+v", v2)
+	}
+	for _, method := range []string{"browser.sessions_v2", "browser.sessions_v3"} {
+		var data struct {
+			Sessions []struct {
+				Adapters map[string]string `json:"adapter_versions"`
+				Features []string          `json:"features"`
+			} `json:"sessions"`
+		}
+		if rpcErr := callMethod(t, router, method, struct{}{}, &data); rpcErr != nil {
+			t.Fatal(rpcErr)
+		}
+		if len(data.Sessions) != 1 {
+			t.Fatalf("%s: %+v", method, data)
+		}
+		s := data.Sessions[0]
+		if method == "browser.sessions_v2" {
+			if s.Adapters != nil || s.Features != nil {
+				t.Fatalf("strict v2 client received capabilities: %+v", s)
+			}
+		} else if s.Adapters["sage"] != "0.2.0" || len(s.Features) != 1 || s.Features[0] != "institution_name_v1" {
+			t.Fatalf("v3 lost worker capabilities: %+v", s)
+		}
 	}
 	rpcErr = callMethod(t, router, "browser.claim", map[string]string{"session_id": "nonexistent"}, nil)
 	if rpcErr == nil || rpcErr.Code != "invalid_argument" {

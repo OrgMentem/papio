@@ -14,7 +14,7 @@ import (
 	"papio/internal/browser"
 )
 
-// browserSessionsResult mirrors browser.sessions_v2 (and the old result without browser).
+// browserSessionsResult accepts all three versions of the session list.
 type browserSessionsResult struct {
 	Sessions     []browser.SessionSummary `json:"sessions"`
 	DeniedHellos int                      `json:"denied_hellos"`
@@ -31,6 +31,15 @@ func newBrowserCommand(opt *options) *cobra.Command {
 		Args:        cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var result browserSessionsResult
+			if opt.jsonOutput {
+				err := opt.call(cmd.Context(), "browser.sessions_v3", map[string]any{}, &result)
+				if err == nil {
+					return opt.printJSON(result)
+				}
+				if !isUnknownMethod(err) {
+					return err
+				}
+			}
 			if err := opt.call(cmd.Context(), "browser.sessions_v2", map[string]any{}, &result); err != nil {
 				return err
 			}
