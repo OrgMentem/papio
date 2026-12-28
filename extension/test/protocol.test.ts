@@ -219,6 +219,21 @@ test("counts schema negotiation and session evidence round-trip", () => {
   ).toThrow(ProtocolError);
 });
 
+test("permission yields require a queued accept and an exact offer ID", () => {
+  const accept = (payload: unknown) =>
+    parseBrowserMessage({
+      protocol: "papio-browser/1", type: "job_accept", msg_id: "accept_001",
+      job_id: "job_yield_001", seq: 1, payload,
+    });
+  const yield_offer_id = "offer_001";
+  const disposition = "queued";
+  expect(accept({ disposition, yield_offer_id }).payload).toEqual({ disposition, yield_offer_id });
+  for (const invalid of [
+    { yield_offer_id }, { disposition: "driving", yield_offer_id },
+    { disposition, yield_offer_id: null }, { disposition, yield_offer_id: "short" },
+  ]) expect(() => accept(invalid)).toThrow(ProtocolError);
+});
+
 test("handoff_focus is an empty job-scoped frame listed by the shared schema", () => {
   const text = readFileSync(
     join(corpusRoot, "valid", "browser-handoff-focus.json"),

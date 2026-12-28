@@ -1,0 +1,199 @@
+// Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+
+package browser
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"testing"
+
+	"papio/internal/app"
+	"papio/internal/protocol"
+)
+
+func permissionYield(t *testing.T, offer *protocol.BrowserMessage) json.RawMessage {
+	t.Helper()
+	return inFrame(t, protocol.MsgJobAccept, offer.JobID, protocol.JobAcceptPayload{
+		Disposition: protocol.JobAcceptDispositionQueued, YieldOfferID: offer.MsgID,
+	})
+}
+
+func TestPermissionYieldDrainsThirtyWithoutAuthReoffer(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	for i := range 30 {
+		parkInstitutional(t, jobs, fmt.Sprintf("yield-%d", i), handoffWork(), "")
+	}
+	msgs, _ := runSync(t, b, helloWithFeatures(t, "1.2.3", protocol.HandoffPermissionYieldFeature))
+	seen := map[string]bool{}
+	for round := 0; ; round++ {
+		var replies []json.RawMessage
+		for _, offer := range msgs {
+			if offer.Type != protocol.MsgJobOffer {
+				continue
+			}
+			id := offer.JobID
+			if seen[id] {
+				t.Fatalf("permission park reoffered: %s", id)
+			}
+			seen[id] = true
+			replies = append(replies, inFrame(t, protocol.MsgJobAccept, id, protocol.JobAcceptPayload{}))
+			if len(seen)%3 == 0 {
+				replies = append(replies, inFrame(t, protocol.MsgAuthReturned, id, map[string]any{"elapsed_ms": 100}))
+			}
+			replies = append(replies, inFrame(t, protocol.MsgError, id, map[string]any{
+				"code": "provider_permission_missing", "message": "blocked",
+			}), permissionYield(t, offer))
+		}
+		if len(replies) == 0 {
+			break
+		}
+		if countType(msgs, protocol.MsgJobOffer) > maxOutstandingOffers {
+			t.Fatalf("round %d exceeded the offer budget", round)
+		}
+		msgs, _ = runSync(t, b, replies...)
+	}
+	if len(seen) != 30 {
+		t.Fatalf("only %d papers reached the worker", len(seen))
+	}
+	for range 3 {
+		if msgs, _ := runSync(t, b); countType(msgs, protocol.MsgJobOffer) != 0 {
+			t.Fatal("idle poll revived a permission park")
+		}
+	}
+}
+
+func TestPermissionYieldNegotiationAndResume(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		feature string
+		host    []string
+	}{
+		{"old worker", "handoff_queue_yield_v1", protocol.HostRelayedFeatures},
+		{"old host", protocol.HandoffPermissionYieldFeature, nil},
+		{"supported", protocol.HandoffPermissionYieldFeature, protocol.HostRelayedFeatures},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, jobs, _, _ := newBridge(t)
+			b.hostRelayed = protocol.HostRelayedFeatures
+			b.HostHello(testSessionID, tc.host, "", nil)
+			for i := range maxOutstandingOffers + 3 {
+				park(t, jobs, fmt.Sprintf("control-%d", i), handoffWork())
+			}
+			msgs, _ := runSync(t, b, helloWithFeatures(t, "1.2.3", tc.feature))
+			ack := firstOfType(msgs, protocol.MsgHelloAck).Payload.(*protocol.HelloAckPayload)
+			negotiated := tc.feature == protocol.HandoffPermissionYieldFeature && tc.host != nil
+			if slices.Contains(ack.Features, protocol.HandoffPermissionYieldFeature) != negotiated || countType(msgs, protocol.MsgJobOffer) != maxOutstandingOffers {
+				t.Fatalf("unexpected hello: %v", msgs)
+			}
+			check := func(want int, frames ...json.RawMessage) *protocol.BrowserMessage {
+				t.Helper()
+				out, _ := runSync(t, b, frames...)
+				if got := countType(out, protocol.MsgJobOffer); got != want {
+					t.Fatalf("got %d offers, want %d", got, want)
+				}
+				return firstOfType(out, protocol.MsgJobOffer)
+			}
+			offer := firstOfType(msgs, protocol.MsgJobOffer)
+			check(0, inFrame(t, protocol.MsgError, offer.JobID, map[string]any{"code": "provider_permission_missing", "message": "blocked"}))
+			wrong := *offer
+			wrong.MsgID = "other_offer"
+			check(0, permissionYield(t, &wrong))
+			yield := permissionYield(t, offer)
+			if !negotiated {
+				check(0, yield)
+				return
+			}
+			next := check(1, yield)
+			check(0, yield)
+			check(0, inFrame(t, protocol.MsgJobAccept, offer.JobID, protocol.JobAcceptPayload{Disposition: "driving"}))
+			check(0, yield, permissionYield(t, next))
+			check(1, permissionYield(t, offer))
+		})
+	}
+}
+
+func TestPermissionYieldRespectsIndependentOwners(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	id := park(t, jobs, "yield-owners", handoffWork())
+	msgs, _ := runSync(t, b, helloWithFeatures(t, "1.2.3", protocol.HandoffPermissionYieldFeature))
+	offer := firstOfType(msgs, protocol.MsgJobOffer)
+	checkBusy := func() {
+		t.Helper()
+		msg, err := protocol.DecodeBrowserMessage(permissionYield(t, offer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.yieldPermissionOffer(t.Context(), msg, offer.MsgID) {
+			t.Fatal("yield credited an occupied slot")
+		}
+	}
+	b.materializationOffered[id] = materializationOffer{CandidateID: "reserved"}
+	checkBusy()
+	delete(b.materializationOffered, id)
+	key := browserDownloadKey{JobID: id, DownloadID: 11}
+	b.pendingDownloads[key] = pendingBrowserDownload{Adopting: true}
+	checkBusy()
+	delete(b.pendingDownloads, key)
+	b.nativeDownloads = map[string]*nativeDownloadReservation{id: {}}
+	checkBusy()
+	delete(b.nativeDownloads, id)
+	claim := seedSurfaceCloseClaim(t, b, jobs, "yield-owner", "bound")
+	candidate, err := jobs.GetBrowserCandidate(t.Context(), claim.CandidateID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if busy, err := b.permissionOfferBusy(t.Context(), candidate.JobID); err != nil || !busy {
+		t.Fatalf("live claim: busy=%v err=%v", busy, err)
+	}
+}
+
+func TestPermissionYieldFencesFallbackRestartAndCancellation(t *testing.T) {
+	b, jobs, cfg, _ := newBridge(t)
+	id := park(t, jobs, "yield-fallback", handoffWork())
+	if _, err := jobs.S.DB().ExecContext(t.Context(), `UPDATE human_actions SET detail = ?, requires_auth = 0 WHERE job_id = ?`,
+		app.OABrowserHandoffActionDetail("https://oa.example.org/report.pdf"), id); err != nil {
+		t.Fatal(err)
+	}
+	connect := func(b *Bridge) *protocol.BrowserMessage {
+		t.Helper()
+		b.HostHello(testSessionID, protocol.HostRelayedFeatures, "", nil)
+		msgs, _ := runSync(t, b, helloWithFeatures(t, "1.2.3", protocol.HandoffPermissionYieldFeature))
+		return firstOfType(msgs, protocol.MsgJobOffer)
+	}
+	original := connect(b)
+	msgs, _ := runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "no_entitlement"}))
+	fallback := firstOfType(msgs, protocol.MsgJobOffer)
+	if fallback == nil || !fallback.Payload.(*protocol.JobOfferPayload).RequiresAuth {
+		t.Fatal("no institutional fallback")
+	}
+	runSync(t, b, permissionYield(t, original))
+	if b.permissionOffers[id].yielded {
+		t.Fatal("late OA reply released the fallback")
+	}
+	runSync(t, b, permissionYield(t, fallback))
+	if !b.permissionOffers[id].yielded {
+		t.Fatal("current fallback did not yield")
+	}
+	restarted := NewBridge(jobs, b.svc, b.triage, b.watchRunner, b.preview, b.captureStore, b.holdings, b.zotio, cfg, b.Version)
+	fresh := connect(restarted)
+	if fresh == nil || fresh.MsgID == fallback.MsgID {
+		t.Fatal("restart did not issue a fresh offer")
+	}
+	runSync(t, restarted, permissionYield(t, fallback))
+	if restarted.permissionOffers[id].yielded {
+		t.Fatal("old holder released the fresh offer")
+	}
+	runSync(t, restarted, permissionYield(t, fresh))
+	if err := jobs.Cancel(t.Context(), id, "user request"); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ = runSync(t, restarted, permissionYield(t, fresh))
+	if countType(msgs, protocol.MsgCancel) != 1 {
+		t.Fatal("yield lost cancellation")
+	}
+	msgs, _ = runSync(t, restarted, permissionYield(t, fresh))
+	if countType(msgs, protocol.MsgCancel)+countType(msgs, protocol.MsgJobOffer) != 0 {
+		t.Fatal("late yield revived cancelled work")
+	}
+}

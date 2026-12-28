@@ -1579,6 +1579,7 @@ export interface PdfGrabRequestPayload {
  * driving, which is what every ack meant before this field existed. */
 export interface JobAcceptPayload {
   disposition?: "driving" | "queued";
+  yield_offer_id?: string;
 }
 
 export interface PdfGrabStatusRequestPayload {
@@ -7562,7 +7563,13 @@ function validatePayload(
     case "job_accept": {
       requireFields<JobAcceptPayload>(p, "job_accept", {
         disposition: "optional",
+        yield_offer_id: "optional",
       });
+      if ("yield_offer_id" in p) {
+        if (p.disposition !== "queued")
+          fail(`${type}.yield_offer_id requires queued disposition`);
+        correlationID(p, "yield_offer_id", type);
+      }
       if ("disposition" in p) {
         const disposition = str(p, "disposition", type, 16);
         if (disposition !== "driving" && disposition !== "queued")

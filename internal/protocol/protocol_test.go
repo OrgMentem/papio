@@ -1813,6 +1813,24 @@ func TestBareRouteIsNeverLaxerThanThePublishedSchema(t *testing.T) {
 	}
 }
 
+func TestJobAcceptPermissionYield(t *testing.T) {
+	for _, tc := range []struct {
+		payload string
+		valid   bool
+	}{
+		{`{"disposition":"queued","yield_offer_id":"offer_001"}`, true},
+		{`{"yield_offer_id":"offer_001"}`, false},
+		{`{"disposition":"driving","yield_offer_id":"offer_001"}`, false},
+		{`{"disposition":"queued","yield_offer_id":null}`, false},
+		{`{"disposition":"queued","yield_offer_id":"short"}`, false},
+	} {
+		raw := `{"protocol":"papio-browser/1","type":"job_accept","msg_id":"accept_001","job_id":"job_yield_001","seq":1,"payload":` + tc.payload + `}`
+		if _, err := DecodeBrowserMessage([]byte(raw)); (err == nil) != tc.valid {
+			t.Errorf("%s: valid = %v, err = %v", tc.payload, tc.valid, err)
+		}
+	}
+}
+
 func TestJobAcceptDispositionPresenceValidation(t *testing.T) {
 	tests := []struct {
 		name      string

@@ -23,8 +23,9 @@ func TestBlockedLinkFallback(t *testing.T) {
 			if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, job.LibKeyHandoffDetail, job.HandoffAccess(job.LibKeyHandoffDetail)); err != nil {
 				t.Fatal(err)
 			}
-			msgs, _ := runSync(t, b, hello())
-			if offer := firstOfType(msgs, protocol.MsgJobOffer); offer == nil || !strings.HasPrefix(offer.Payload.(*protocol.JobOfferPayload).OpenURL, "https://libkey.io/") {
+			msgs, _ := runSync(t, b, helloWithFeatures(t, "1.2.3", protocol.HandoffPermissionYieldFeature))
+			link := firstOfType(msgs, protocol.MsgJobOffer)
+			if link == nil || !strings.HasPrefix(link.Payload.(*protocol.JobOfferPayload).OpenURL, "https://libkey.io/") {
 				t.Fatal("missing initial link")
 			}
 			code := "provider_permission_missing"
@@ -50,7 +51,10 @@ func TestBlockedLinkFallback(t *testing.T) {
 			}
 			frame := inFrame(t, protocol.MsgError, id, map[string]any{"code": code, "message": "blocked"})
 			msgs, _ = runSync(t, b, frame)
-			runSync(t, b, frame)
+			runSync(t, b, frame, permissionYield(t, link))
+			if (tc == "missing" || tc == "lost" || tc == "held" || tc == "unknown_completion") && b.permissionOffers[id].yielded {
+				t.Fatal("late link yield released a replacement offer or an open effect")
+			}
 			if tc != "missing" && tc != "lost" {
 				if countEvents(t, jobs, id, "job.retry_requested") != 0 {
 					t.Fatal("blocked attempt changed route")

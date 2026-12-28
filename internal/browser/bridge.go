@@ -424,7 +424,10 @@ type Bridge struct {
 	// own queue and is NOT driving it. They are still offered; they are just
 	// not in flight, so they must not consume the outstanding-offer budget.
 	queuedOffers map[string]bool
-	cancelSent   map[string]bool // jobs a daemon-side cancel frame need not be emitted for
+	// Only negotiated job_offer frames can yield. A permission park retains
+	// its surface and must not enter the tabless sign-in reoffer queue.
+	permissionOffers map[string]permissionOffer
+	cancelSent       map[string]bool // jobs a daemon-side cancel frame need not be emitted for
 	// cancelAnnounced is the strictly narrower fact that AUTHORIZES retiring a
 	// terminal job's materialization claim: the browser either received this
 	// session's cancel frame, or reported the closure itself. cancelSent is not
@@ -1145,6 +1148,7 @@ func (b *Bridge) applyPromotion(transition arbitrationTransition, reason string)
 	}
 	b.offered = map[string]bool{}
 	b.queuedOffers = map[string]bool{}
+	b.permissionOffers = nil
 	b.cancelSent = map[string]bool{}
 	b.cancelAnnounced = map[string]bool{}
 	b.authReleased = map[int64]bool{}
@@ -1534,6 +1538,7 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 	b.materializationScheduleBlocked = false
 	b.materializationScheduleProcessed = false
 	offeredBefore := maps.Clone(b.offered)
+	permissionOffersBefore := maps.Clone(b.permissionOffers)
 	materializationOfferedBefore := maps.Clone(b.materializationOffered)
 	materializationTrackedBefore := maps.Clone(b.materializationTracked)
 	focusPendingBefore := maps.Clone(b.focusPending)
@@ -1551,6 +1556,7 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 		// failures as non-fatal and discards this reply, so roll back all
 		// in-memory staging that the browser never observed.
 		b.offered = offeredBefore
+		b.permissionOffers = permissionOffersBefore
 		b.materializationOffered = materializationOfferedBefore
 		b.materializationTracked = materializationTrackedBefore
 		b.focusPending, b.focusSent = focusPendingBefore, focusSentBefore
@@ -1832,6 +1838,9 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && slices.Contains(peerFeatures, sessionSignOutFeature) {
 		features = append(features, sessionSignOutFeature)
 	}
+	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && slices.Contains(peerFeatures, protocol.HandoffPermissionYieldFeature) {
+		features = append(features, protocol.HandoffPermissionYieldFeature)
+	}
 	if institutionNameNegotiated(peerVersion, peerFeatures) {
 		features = append(features, institutionNameFeature)
 	}
@@ -1861,6 +1870,9 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 			generation := b.arbitration.generation()
 			payload.BrowserHolderGeneration = &generation
 		}
+	}
+	if role == sessionRoleHolder && slices.Contains(features, protocol.HandoffPermissionYieldFeature) {
+		b.permissionOffers = make(map[string]permissionOffer)
 	}
 	return b.frame(protocol.MsgHelloAck, "", payload)
 }
@@ -4037,6 +4049,12 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		if p, ok := msg.Payload.(*protocol.JobAcceptPayload); ok && p.Disposition != "" {
 			detail = map[string]any{"disposition": p.Disposition}
 			queued = p.Disposition == protocol.JobAcceptDispositionQueued
+			if p.YieldOfferID != "" {
+				if !b.yieldPermissionOffer(ctx, msg, p.YieldOfferID) {
+					return nil, nil
+				}
+				detail["yield_offer_id"] = p.YieldOfferID
+			}
 		}
 		// The same signal the fruitless-epoch fold already respects, applied to
 		// the transport budget it never reached. Measured on the operator's
@@ -4045,13 +4063,16 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		// answering "queued" while 128 papers waited behind them. Charging a
 		// paper for waiting its turn is the mistake job.HandoffAcceptedLease's
 		// comment already names one layer down.
-		if queued {
+		if queued && !b.permissionOffers[msg.JobID].yielded {
 			if b.queuedOffers == nil {
 				b.queuedOffers = map[string]bool{}
 			}
 			b.queuedOffers[msg.JobID] = true
 		} else {
 			delete(b.queuedOffers, msg.JobID)
+		}
+		if !queued {
+			b.resumePermissionOffer(msg)
 		}
 		if b.hasResolverAffinity() {
 			if detail == nil {
@@ -5329,6 +5350,7 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 	b.materializationRecoveryPending = true
 	b.offered = map[string]bool{}
 	b.queuedOffers = map[string]bool{}
+	b.permissionOffers = nil
 	b.cancelSent = map[string]bool{}
 	b.cancelAnnounced = map[string]bool{}
 	// Offers made to the departed browser no longer occupy the offer budget.
@@ -8632,6 +8654,7 @@ func (b *Bridge) recordAuth(ctx context.Context, msg *protocol.BrowserMessage) e
 	// A queued paper can start driving without another offer or accept.
 	// Its own sign-in frame, unlike profile evidence, names a real surface.
 	delete(b.queuedOffers, msg.JobID)
+	b.resumePermissionOffer(msg)
 	// Authentication traffic proves the human is still on this job, so the
 	// materialization lease must not expire underneath them.
 	b.renewMaterializationLease(ctx, msg.JobID)
@@ -8843,7 +8866,7 @@ func (b *Bridge) reofferInstitutionalSiblings(ctx context.Context, sourceJobID s
 		rows[item.Row.ID] = item.Row
 	}
 
-	inFlight := outstandingOffers(b.offered, b.materializationOffered, b.queuedOffers, handoff, rows, b.pendingDownloads)
+	inFlight := outstandingOffers(b.offered, b.materializationOffered, b.queuedOffers, b.permissionOffers, handoff, rows, b.pendingDownloads)
 	available := maxOutstandingOffers - len(inFlight)
 	if available < 0 {
 		available = 0
@@ -8864,7 +8887,7 @@ func (b *Bridge) reofferInstitutionalSiblings(ctx context.Context, sourceJobID s
 		// Never replace a working tab or an unanswered offer. The pinned
 		// sweep sees a later queued acknowledgement on the next poll.
 		if (item.Row.ID == sourceJobID && !sourceQueued) ||
-			inFlight[item.Row.ID] ||
+			inFlight[item.Row.ID] || (b.offered[item.Row.ID] && b.permissionOffers[item.Row.ID].yielded) ||
 			!action.RequiresAuth || action.Quiesced(b.now()) {
 			continue
 		}
@@ -8991,6 +9014,7 @@ func outstandingOffers(
 	offered map[string]bool,
 	materializationOffered map[string]materializationOffer,
 	queued map[string]bool,
+	permissions map[string]permissionOffer,
 	actions map[string]job.HumanAction,
 	rows map[string]job.Row,
 	settled map[browserDownloadKey]pendingBrowserDownload,
@@ -9009,7 +9033,7 @@ func outstandingOffers(
 	for jobID := range offered {
 		// A queued legacy acknowledgement cannot release a separate
 		// candidate reservation or claim for the same paper.
-		if !queued[jobID] {
+		if !queued[jobID] && !permissions[jobID].yielded {
 			count(jobID)
 		}
 	}
@@ -12438,7 +12462,7 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 		}
 		return candidateIDs[i] < candidateIDs[j]
 	})
-	inFlight := outstandingOffers(b.offered, b.materializationOffered, b.queuedOffers, handoff, rows, b.pendingDownloads)
+	inFlight := outstandingOffers(b.offered, b.materializationOffered, b.queuedOffers, b.permissionOffers, handoff, rows, b.pendingDownloads)
 	outstanding := len(inFlight)
 	slots := maxOutstandingOffers - outstanding
 	if slots < 0 {
@@ -12744,6 +12768,7 @@ jobLoop:
 						out = append(out, frame)
 						b.noteBrowserOffer(action, protocol.MsgProviderDirectGetRequest)
 						b.offered[id] = true
+						delete(b.permissionOffers, id)
 						delete(b.reofferPending, id)
 						slots--
 						continue jobLoop
@@ -12838,6 +12863,7 @@ jobLoop:
 				out = append(out, frame)
 				announced[id] = true
 			}
+			delete(b.permissionOffers, id)
 			b.clearMaterializationTracking(id)
 			continue
 		}
@@ -15050,8 +15076,12 @@ func (b *Bridge) frame(msgType, jobID string, payload any) (json.RawMessage, err
 	if err != nil {
 		return nil, err
 	}
-	if _, err := protocol.DecodeBrowserMessage(raw); err != nil {
+	msg, err := protocol.DecodeBrowserMessage(raw)
+	if err != nil {
 		return nil, fmt.Errorf("%w: outbound %s failed self-validation: %w", ErrOutboundFrame, msgType, err)
+	}
+	if msgType == protocol.MsgJobOffer && b.permissionOffers != nil {
+		b.permissionOffers[jobID] = permissionOffer{id: msg.MsgID}
 	}
 	return raw, nil
 }

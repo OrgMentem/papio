@@ -2567,7 +2567,13 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-              "disposition": { "enum": ["driving", "queued"] }
+              "disposition": { "enum": ["driving", "queued"] },
+              "yield_offer_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" }
+            },
+            "if": { "required": ["yield_offer_id"] },
+            "then": {
+              "required": ["disposition"],
+              "properties": { "disposition": { "const": "queued" } }
             }
           }
         }

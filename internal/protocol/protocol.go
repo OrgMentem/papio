@@ -1506,6 +1506,9 @@ const SessionSignOutFeature = "session_sign_out_v1"
 // AdapterDownloadReceiptFeature gates download_complete.adapter_receipt.
 const AdapterDownloadReceiptFeature = "adapter_download_receipt_v1"
 
+// HandoffPermissionYieldFeature gates job_accept.yield_offer_id.
+const HandoffPermissionYieldFeature = "handoff_permission_yield_v1"
+
 // HostRelayedFeatures names each hello_ack feature that needs the native host:
 // the extension answers it with a new frame type, field or enum value, and the
 // host strictly decodes every inbound frame. A browser can run a host older
@@ -1528,6 +1531,7 @@ var HostRelayedFeatures = []string{
 	TriageSnapshotSchema6Feature,
 	TriageBatchRetryFeature,
 	AdapterDownloadReceiptFeature,
+	HandoffPermissionYieldFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
@@ -2188,7 +2192,8 @@ const (
 // driving: an older extension cannot say, and its acks have always been
 // counted as drives, so the accounting for a shipped peer is unchanged.
 type JobAcceptPayload struct {
-	Disposition string `json:"disposition,omitempty"`
+	Disposition  string `json:"disposition,omitempty"`
+	YieldOfferID string `json:"yield_offer_id,omitempty"`
 }
 
 func (p *JobAcceptPayload) validate() error {
@@ -4308,13 +4313,20 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 		msg.Payload = p
 	case MsgJobAccept:
 		p := &JobAcceptPayload{}
-		err = browserRejectNoncanonicalFields(payloadFields, "disposition")
+		err = browserRejectNoncanonicalFields(payloadFields, "disposition", "yield_offer_id")
 		if err == nil {
 			err = strictDecode(env.Payload, p)
 		}
 		if err == nil {
 			if _, present := payloadFields["disposition"]; present {
 				err = p.validate()
+			}
+			if _, present := payloadFields["yield_offer_id"]; present {
+				if p.Disposition != JobAcceptDispositionQueued {
+					err = fmt.Errorf("job_accept yield_offer_id requires queued disposition")
+				} else {
+					err = validateCorrelationID("job_accept.yield_offer_id", p.YieldOfferID)
+				}
 			}
 		}
 		msg.Payload = p
