@@ -56,6 +56,12 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 	// may name local paths. Only project the matcher's own final explanation.
 	if lines := report.Identity.Evidence; !text.NeedsReview && len(lines) > 0 {
 		e.Detail = reviewLine(lines[len(lines)-1])
+		if report.Identity.Result == IdentityReview && !text.OCRUsed && strings.Contains(text.Excerpt, "\f") &&
+			correctionMarkerIn(strings.Split(typographicFolder.Replace(byline), "\n")) != "" {
+			if page := laterTitleAndDOIPage(text.Excerpt, target); page != 0 {
+				e.Detail = reviewLine(fmt.Sprintf("%s. Page %d also shows the requested title and DOI. Check whether the full article follows the notice.", e.Detail, page))
+			}
+		}
 	}
 	switch {
 	case veto.Verdict == VetoAmbiguous:
@@ -64,6 +70,40 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 		e.Reason = "foreign_doi"
 	}
 	return e
+}
+
+// A publisher can prepend a notice to the original article. Give the reviewer
+// a page to inspect, never a second chance to pass the identity gate.
+func laterTitleAndDOIPage(excerpt string, target work.Work) int {
+	doi, title := normalizeDOI(target.DOI), identityTitlePhrase(target.Title)
+	if doi == "" || title == "" {
+		return 0
+	}
+	seenFront := false
+	for page := 1; excerpt != ""; page++ {
+		leaf, rest, complete := strings.Cut(excerpt, "\f")
+		excerpt = rest
+		if !seenFront {
+			seenFront = strings.Trim(leaf, " \t\r\n\ufeff") != ""
+			continue
+		}
+		front, truncated := identityFrontMatter(leaf)
+		// Count possible competitors even at the cut. The requested DOI
+		// itself must have an observed end before we point to this page.
+		_, ids := documentDOIs(front, false)
+		if len(ids) != 1 || ids[0] != doi {
+			continue
+		}
+		if truncated || !complete {
+			if _, whole := documentDOIs(front, true); len(whole) == 0 {
+				continue
+			}
+		}
+		if _, printed := printedTitleLine(bylineSegments(identityByline(leaf)), title); printed {
+			return page
+		}
+	}
+	return 0
 }
 
 func reviewLine(value string) string {

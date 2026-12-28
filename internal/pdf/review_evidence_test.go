@@ -11,6 +11,35 @@ import (
 	"papio/internal/work"
 )
 
+func TestReviewEvidenceCompoundNotice(t *testing.T) {
+	target := work.Work{Title: "River sediment transport in spring", DOI: "10.1000/request"}
+	const notice = "Corrigendum\nDOI: 10.1000/notice\nOriginal article: 10.1000/request\n"
+	const article = "Research Article\nRiver sediment transport in spring\nDOI: 10.1000/request\nprivate body"
+	for _, tc := range []struct {
+		name, tail, hint string
+	}{
+		{"article after notice", "\fCorrigendum\fCorrigendum\fCorrigendum\f" + article, "Page 5"},
+		{"blank leaf counts", "\f\f" + article, "Page 3"},
+		{"notice only", "", ""},
+		{"different article", "\f" + article + "\n10.1000/other", ""},
+		{"different pages", "\f" + target.Title + "\f" + target.DOI, ""},
+		{"different slash run", "\f" + strings.Replace(article, "/request", "//request", 1), ""},
+		{"cut DOI", "\f" + target.Title + "\n" + target.DOI, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := notice + tc.tail
+			report := ValidationReport{Text: TextReport{Excerpt: text}, Identity: MatchIdentity(text, target)}
+			veto := CheckConclusiveIdentityOf(text, target, []string{target.DOI})
+			got := ReviewEvidence(target, report, veto)
+			if report.Identity.Result != IdentityReview || got.Reason != "ambiguous_doi" ||
+				!strings.Contains(got.Detail, "corrigendum") || strings.Contains(got.Detail, "private") ||
+				strings.Contains(got.Detail, "Page ") != (tc.hint != "") || !strings.Contains(got.Detail, tc.hint) {
+				t.Fatalf("identity %s, evidence %+v", report.Identity.Result, got)
+			}
+		})
+	}
+}
+
 func TestReviewEvidenceDescribesTheDoubtWithoutTheExcerpt(t *testing.T) {
 	target := work.Work{DOI: "10.1000/request", Title: "River sediment transport in spring", Year: 2024}
 	for _, tc := range []struct {
