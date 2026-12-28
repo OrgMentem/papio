@@ -17,6 +17,9 @@ import (
 
 // Result is one cohort work's measured outcome.
 type Result struct {
+	BrowserQueue      queueProgress  `json:"browser_queue"`
+	AgentGateRefusals map[string]int `json:"agent_gate_refusals,omitempty"`
+
 	Key      string              `json:"key"`
 	Request  string              `json:"request"`
 	Expected bench.ExpectedClass `json:"expected_class"`
@@ -141,6 +144,9 @@ type GradeSummary struct {
 
 // Report is one complete live-cohort measurement.
 type Report struct {
+	BrowserQueue      queueSummary   `json:"browser_queue"`
+	AgentGateRefusals map[string]int `json:"agent_gate_refusals,omitempty"`
+
 	Authenticated bool   `json:"authenticated"`
 	AuthEvidence  string `json:"auth_evidence,omitempty"`
 	PanelSHA256   string `json:"panel_sha256"`
@@ -226,6 +232,13 @@ func (r *Report) summarize() {
 	r.Measured = len(r.Results)
 	for i := range r.Results {
 		row := &r.Results[i]
+		r.BrowserQueue.add(row)
+		for gate, count := range row.AgentGateRefusals {
+			if r.AgentGateRefusals == nil {
+				r.AgentGateRefusals = make(map[string]int)
+			}
+			r.AgentGateRefusals[gate] += count
+		}
 		if row.Institutional() {
 			r.InstitutionalPDFs++
 		}
@@ -370,6 +383,19 @@ func (r Report) Render(w io.Writer) error {
 		}
 	}
 
+	if q := r.BrowserQueue; q != (queueSummary{}) {
+		fmt.Fprintf(&b, "\nBROWSER QUEUE (works)\n  queued only=%d (reoffered=%d) promoted=%d reoffered=%d repeated returns=%d permission stops=%d page captures=%d completed downloads=%d\n",
+			q.QueuedOnly, q.QueuedOnlyReoffered, q.Promoted, q.Reoffered, q.RepeatedReturns, q.PermissionStops, q.WithPageCapture, q.WithDownload)
+		fmt.Fprintf(&b, "  events: offers=%d reoffers=%d queued=%d driving=%d auth pending=%d returns=%d\n",
+			q.Offers, q.Reoffers, q.QueuedAccepts, q.DrivingAccepts, q.AuthPending, q.AuthReturns)
+	}
+	if q := r.BrowserQueue; q.ModelRequests > 0 || q.ModelDecisions > 0 {
+		fmt.Fprintf(&b, "  model: requests=%d decisions=%d works with a decision=%d\n", q.ModelRequests, q.ModelDecisions, q.WithModelDecision)
+	}
+	for _, gate := range sortedBuckets(r.AgentGateRefusals) {
+		fmt.Fprintf(&b, "  agent gate refusals: %s=%d\n", gate.Label, gate.Count)
+	}
+
 	b.WriteString("\nPER WORK\n")
 	fmt.Fprintf(&b, "  %-22s %-26s %-18s %-12s %6s  %s\n", "KEY", "EXPECTED", "OBSERVED", "VERDICT", "SECS", "DETAIL")
 	for _, row := range r.Results {
@@ -385,6 +411,16 @@ func (r Report) Render(w io.Writer) error {
 		}
 		if row.CorrectionNote != "" {
 			detail += " [" + row.CorrectionNote + "]"
+		}
+		if q := row.BrowserQueue; q != (queueProgress{}) {
+			detail += fmt.Sprintf(" [offers=%d reoffers=%d queued=%d driving=%d promoted=%t auth pending=%d captures=%d downloads started=%d complete=%d permission errors=%d]",
+				q.Offers, q.Reoffers, q.QueuedAccepts, q.DrivingAccepts, q.Promoted, q.AuthPending, q.PageCaptures, q.DownloadStarts, q.DownloadCompletions, q.PermissionErrors)
+		}
+		if q := row.BrowserQueue; q.ModelRequests > 0 || q.ModelDecisions > 0 {
+			detail += fmt.Sprintf(" [model requests=%d decisions=%d]", q.ModelRequests, q.ModelDecisions)
+		}
+		for _, gate := range sortedBuckets(row.AgentGateRefusals) {
+			detail += fmt.Sprintf(" [gate %s=%d]", gate.Label, gate.Count)
 		}
 		if row.AuthReturns > 0 {
 			detail += fmt.Sprintf(" [auth returns=%d]", row.AuthReturns)

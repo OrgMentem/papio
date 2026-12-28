@@ -15,6 +15,7 @@ import (
 	"papio/internal/artifact"
 	"papio/internal/job"
 	"papio/internal/pdf"
+	"papio/internal/protocol"
 )
 
 // The imported transition can precede the auto-import event. Read the
@@ -78,6 +79,9 @@ func (r *Result) observeArtifact(detail *api.JobDetailV3) {
 // signed in. An adoption starts validation; it can still lose to another PDF.
 func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 	r.AuthReturns, r.AuthToReadySecs, r.PermissionError = 0, nil, ""
+	r.BrowserQueue = queueProgress{}
+	r.AgentGateRefusals = nil
+	q := &r.BrowserQueue
 	r.Cached, r.BrowserAdoption = false, false
 	r.Producer, r.ProducerBasis, r.AdapterID, r.AdapterVersion = "", "", "", ""
 	r.Interventions = nil
@@ -115,13 +119,52 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 			continue
 		}
 		switch event["kind"] {
+		case "browser.handoff_offered":
+			q.Offers++
+		case "browser.handoff_reoffered":
+			q.Reoffers++
+		case "browser.job_accept":
+			switch d["disposition"] {
+			case "queued":
+				q.QueuedAccepts++
+			case "driving", nil, "": // Legacy peers omit the driving disposition.
+				q.DrivingAccepts++
+				q.Promoted = q.QueuedAccepts > 0
+			}
+		case "browser.agent_decision_requested":
+			q.ModelRequests++
+		case "browser.agent_decision_completed":
+			if d["outcome"] == "decision" {
+				q.ModelDecisions++
+			}
+		case "browser.agent_gate_refused":
+			gate, _ := d["gate"].(string)
+			if !protocol.IsAgentGate(gate) {
+				gate = "unknown"
+			}
+			if r.AgentGateRefusals == nil {
+				r.AgentGateRefusals = make(map[string]int)
+			}
+			r.AgentGateRefusals[gate]++
+		case "browser.page_capture":
+			q.PageCaptures++
+		case "browser.download_started":
+			q.DownloadStarts++
+		case "browser.download_complete":
+			// Adoption can append a second, digest-only producer receipt.
+			if d["download_id"] != nil {
+				q.DownloadCompletions++
+			}
+		case "browser.auth_pending":
+			q.AuthPending++
 		case "browser.auth_returned":
 			r.AuthReturns++
 			lastReturn, _ = event["at"].(string)
 		case "browser.error":
-			if r.ArtifactSHA256 == "" {
-				code, _ := d["code"].(string)
-				if code == "provider_permission_missing" || code == "provider_permission_lost" {
+			code, _ := d["code"].(string)
+			if code == "provider_permission_missing" || code == "provider_permission_lost" {
+				q.PermissionErrors++
+				if r.ArtifactSHA256 == "" {
 					r.PermissionError = code
 				}
 			}
@@ -152,6 +195,7 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 			}
 		}
 	}
+	q.QueuedOnly = q.QueuedAccepts > 0 && q.DrivingAccepts == 0
 }
 
 // Read only after settlement, so large PDFs are hashed once, not per poll.

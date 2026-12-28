@@ -1,0 +1,62 @@
+// Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+
+package livecohort
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"papio/internal/api"
+	"papio/internal/job"
+)
+
+func TestBrowserQueueProgress(t *testing.T) {
+	e := func(name string) map[string]any { return cohortEvent("browser."+name, nil) }
+	queued := cohortEvent("browser.job_accept", map[string]any{"disposition": "queued"})
+	driving := cohortEvent("browser.job_accept", map[string]any{"disposition": "driving"})
+	permission := cohortEvent("browser.error", map[string]any{"code": "provider_permission_missing"})
+	gate := cohortEvent("browser.agent_gate_refused", map[string]any{"gate": "permission_missing", "request_id": "private"})
+	decision := cohortEvent("browser.agent_decision_completed", map[string]any{"outcome": "decision"})
+	var r Report
+	add := func(hash string, events ...map[string]any) queueProgress {
+		row := Result{ArtifactSHA256: hash}
+		row.observeBrowser(&api.JobDetailV3{Events: events})
+		r.Results = append(r.Results, row)
+		return row.BrowserQueue
+	}
+	if got := add("", e("handoff_offered")); got != (queueProgress{Offers: 1}) {
+		t.Fatalf("offer implied progress: %+v", got)
+	}
+	if got := add("", driving, decision, gate, cohortEvent("job.retry_requested", nil), queued, e("handoff_reoffered"), queued, e("handoff_reoffered")); got != (queueProgress{QueuedOnly: true, QueuedAccepts: 2, Reoffers: 2}) {
+		t.Fatalf("queued attempt: %+v", got)
+	}
+	if got := add("", e("job_accept"), queued); got.Promoted || got.QueuedOnly || got.DrivingAccepts != 1 {
+		t.Fatalf("legacy driving before queue: %+v", got)
+	}
+	add("", e("auth_pending"), e("auth_pending"), e("auth_returned"), e("auth_returned"), permission, permission, gate, gate,
+		cohortEvent("browser.agent_gate_refused", map[string]any{"gate": "private"}), e("agent_decision_requested"),
+		cohortEvent("browser.agent_decision_completed", map[string]any{"outcome": "stale"}))
+	got := add("accepted", queued, driving, permission, e("page_capture"), e("agent_decision_requested"), decision, e("agent_decision_requested"), decision,
+		e("download_started"), cohortEvent("browser.download_complete", map[string]any{"download_id": 5}),
+		cohortEvent("browser.download_complete", map[string]any{"sha256": "accepted"}),
+		cohortEvent("job.transition", map[string]any{"to": job.StateReady, "sha256": "accepted"}), gate, decision, e("handoff_reoffered"))
+	if !got.Promoted || got.QueuedOnly || got.DownloadStarts != 1 || got.DownloadCompletions != 1 || got.PermissionErrors != 1 {
+		t.Fatalf("promoted attempt: %+v", got)
+	}
+	r.summarize()
+	want := queueSummary{Offers: 1, Reoffers: 2, Reoffered: 1, QueuedAccepts: 4, DrivingAccepts: 2, WithQueuedAccept: 3,
+		QueuedOnly: 1, QueuedOnlyReoffered: 1, Promoted: 1, AuthPending: 2, AuthReturns: 2, RepeatedReturns: 1,
+		PermissionStops: 1, WithPageCapture: 1, WithDownload: 1, ModelRequests: 3, ModelDecisions: 2, WithModelDecision: 1}
+	if r.BrowserQueue != want || r.AgentGateRefusals["permission_missing"] != 2 || r.AgentGateRefusals["unknown"] != 1 {
+		t.Fatalf("summary: %+v gates: %v", r.BrowserQueue, r.AgentGateRefusals)
+	}
+	data, err := json.Marshal(r)
+	if err != nil || strings.Contains(string(data), "private") || !strings.Contains(string(data), `"with_model_decision":1`) {
+		t.Fatalf("unexpected JSON: %s, %v", data, err)
+	}
+	var text strings.Builder
+	if err := r.Render(&text); err != nil || !strings.Contains(text.String(), "queued only=1 (reoffered=1) promoted=1") || !strings.Contains(text.String(), "works with a decision=1") {
+		t.Fatalf("render: %s, %v", text.String(), err)
+	}
+}

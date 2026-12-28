@@ -208,6 +208,28 @@ Read the evidence for each work separately:
   ID can identify an adapter that stopped, not who started the download.
   The comparison shows both runs. Older reports can omit the adapter fields.
   A `sign_in` intervention still rules out `fresh_autonomous_verified`.
+- `browser_queue` summarizes the current attempt through readiness or
+  observation. Compare `queued_only`, `queued_only_reoffered`, `promoted`,
+  `reoffered`, `repeated_returns` (two or more), and `permission_stops`
+  as counts of works. A permission stop means a work without an artifact
+  recorded a missing or lost permission. It does not establish the cause.
+  `with_queued_accept`, `with_page_capture`, `with_model_decision`,
+  and `with_download` also count works.
+  The other totals count events. `offers` and `reoffers` count
+  `handoff_offered` and `handoff_reoffered` separately.
+- Inspect `results[].browser_queue` for each work. `queued_only` means
+  the browser acknowledged a queue position but never acknowledged driving.
+  `promoted` means a driving acknowledgement followed a queued one,
+  possibly on a later offer. Neither an offer nor an acknowledgement proves
+  page activity. Check `page_captures`, `download_starts`, and
+  `download_completions` separately. Completions count browser reports
+  with a download ID, not unique files or verified PDFs.
+  Older reports lack these diagnostics.
+- `model_requests` counts reservations. `model_decisions` counts only
+  `browser.agent_decision_completed` events with `outcome=decision`.
+  A decision does not prove the browser executed it. At the report and
+  work levels, `agent_gate_refusals` counts refusal events by gate name.
+  The report omits empty maps and groups unfamiliar names under `unknown`.
 - `auth_returns` counts `browser.auth_returned` events in the current attempt
   through readiness or observation. `last_auth_return_to_ready_seconds`
   measures the gap from the last return to acceptance. A return alone does
