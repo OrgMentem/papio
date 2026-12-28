@@ -12480,7 +12480,9 @@ export class Bridge {
     if (boundSurfaceTabID >= 0 && existing?.route_issuance_ordinal !== undefined && existingJob?.requires_auth !== undefined)
       candidateJob.requires_auth = existingJob.requires_auth;
     await this.upsertJobWithoutOffer(candidateJob);
-    this.rememberInstitutionName(jobID, payload["institution_name"]);
+    const nameRestored = this.rememberInstitutionName(jobID, payload["institution_name"]);
+    if (nameRestored && boundSurfaceTabID >= 0)
+      void this.recheckSageAccess(candidateJob).catch(() => console.error("papio: publisher access check failed"));
     if (loginEntityID !== undefined && loginEntityID.length > 0)
       this.loginEntityIDs.set(jobID, loginEntityID);
     if (proquestAccountID !== undefined && proquestAccountID.length > 0)
@@ -16863,10 +16865,28 @@ export class Bridge {
     });
   }
 
-  private rememberInstitutionName(jobID: string, name: unknown): void {
-    if (this.store.daemonFeatures?.includes(INSTITUTION_NAME_FEATURE) && typeof name === "string" && name.trim())
-      this.institutionNames.set(jobID, name.trim());
-    else this.institutionNames.delete(jobID);
+  private rememberInstitutionName(jobID: string, name: unknown): boolean {
+    if (!this.store.daemonFeatures?.includes(INSTITUTION_NAME_FEATURE) || typeof name !== "string" || !name.trim()) {
+      this.institutionNames.delete(jobID);
+      return false;
+    }
+    const restored = !this.institutionNames.has(jobID);
+    this.institutionNames.set(jobID, name.trim());
+    return restored;
+  }
+
+  /** A settled article may predate the offer that restores the worker's
+   * institution name. Re-read that tab without replaying any page effect. */
+  private async recheckSageAccess(job: ActiveJob): Promise<void> {
+    if (!this.institutionNames.has(job.job_id) || !this.hasDelegatedAuthority(job) ||
+      this.hasLatchedObservation(job.job_id, job.tab_id, "entitled_landing")) return;
+    const tab = await this.deps.tabs.get(job.tab_id).catch(() => undefined);
+    const live = findByJob(this.store, job.job_id);
+    if (tab?.status !== "complete" || !tab.url || !URL.canParse(tab.url) ||
+      new URL(tab.url).hostname !== "journals.sagepub.com" || live?.tab_id !== job.tab_id ||
+      (live.status !== "accepted" && live.status !== "awaiting_download") ||
+      live.expected?.doi !== job.expected?.doi) return;
+    await this.observePublisherAccess(live, tab.url);
   }
 
   /** A named publisher access banner is independent of both the IdP return
@@ -16882,15 +16902,23 @@ export class Bridge {
     const origin = this.jobInstitutionOrigin(job);
     const spec = this.deps.adapterSpecs.find(candidate => adapterSupportsHost(landing.hostname, candidate));
     if (!origin || !this.knownResolverOrigins().includes(origin) || !isBareHTTPSOrigin(origin) ||
-      landing.protocol !== "https:" || landing.port || isNonLandingURL(url, job.ezproxy_origin) ||
-      !spec || this.control.isSuspended(spec)) return;
+      landing.protocol !== "https:" || landing.port || landing.username || landing.password ||
+      isNonLandingURL(url, job.ezproxy_origin) || !spec || this.control.isSuspended(spec)) return;
+    // A DOI-first offer names doi.org and its resolver, not necessarily
+    // the publisher. Bind SAGE's site-wide banner to the requested article,
+    // not to another page on the same host.
+    const doi = agentDecisionDOI(job.expected?.doi);
+    if (spec.id === "sage") {
+      const pattern = spec.download?.idPattern;
+      if (!doi || !pattern || new RegExp(pattern).exec(url)?.[1]?.toLowerCase() !== doi) return;
+    }
     const generation = this.portGeneration;
     const grant = this.claimGrants.get(job.job_id);
     const observedAt = this.deps.now();
     const results = await this.within(this.deps.scripting.executeScript({
       target: { tabId: job.tab_id },
       func: publisherAccess,
-      args: [url, name, job.expected?.doi ?? ""],
+      args: [url, name, doi ?? ""],
     }), AGENT_V2_CALL_MS, []).catch(() => []);
     const access = results[0]?.result;
     if (access !== "signed_in" && access !== "entitled") return;
@@ -19071,7 +19099,7 @@ export class Bridge {
             attempt_count: 0,
           }
         : undefined;
-    this.rememberInstitutionName(jobID, p["institution_name"]);
+    const nameRestored = this.rememberInstitutionName(jobID, p["institution_name"]);
     const loginEntityID = p["login_entity_id"];
     const previousLoginEntityID = this.loginEntityIDs.get(jobID);
     const loginEntityRestored =
@@ -19528,6 +19556,8 @@ export class Bridge {
             ).catch((e: unknown) => {
               console.error("papio: restored job classification failed", e);
             });
+          } else if (nameRestored && existing.expected?.doi === expected?.doi) {
+            void this.recheckSageAccess(existing).catch(() => console.error("papio: publisher access check failed"));
           }
           return;
         }
@@ -19675,6 +19705,9 @@ export class Bridge {
 
     const now = this.deps.now();
     const expiresMs = Date.parse(expiresAt);
+    // Replacement removed the old job, including its worker-local name.
+    // Restore only the name supplied by this same negotiated offer.
+    if (existing) this.rememberInstitutionName(jobID, p["institution_name"]);
     const makeJob = (
       tabID: number,
       status: ActiveJob["status"] = "accepted",
@@ -22027,6 +22060,14 @@ export class Bridge {
       return;
     }
     if (permitted && !await permitted()) return;
+    // The SAGE header can hydrate after tabs.onUpdated("complete"). Reuse
+    // the planner's bounded settle pass, including when the page has no
+    // PDF section and the adapter hands off to the article agent.
+    const classified = (plan ?? refused)?.verdict?.kind;
+    if (spec.id === "sage" && disposition === "apply" && (classified === "article" || classified === "unknown")) {
+      await this.recheckSageAccess(currentJob);
+      if (permitted && !await permitted()) return;
+    }
     if (refused !== undefined) {
       if (disposition === "evidence_only") return refused.verdict;
       // A classified article is not an executable plan. Keep the planner's
@@ -24166,6 +24207,15 @@ export class Bridge {
         if (observed.gate !== undefined) {
           stopAt(observed.gate, AGENT_V2_PAGE_GATE_FOLLOW_UP[observed.gate]);
           return;
+        }
+        // The agent can see the first settled article after a sign-in.
+        // Inspect only the job's own document, never an adopted child.
+        if (bound.tabID === job.tab_id && bound.url?.hostname === "journals.sagepub.com" &&
+          this.institutionNames.has(jobID) && !this.hasLatchedObservation(jobID, job.tab_id, "entitled_landing") &&
+          observed.text.some(line => /\bi have access via\b/i.test(line))) {
+          await this.observePublisherAccess(job, bound.url.href);
+          if (receipt()) continue;
+          if (!authorized()) return;
         }
         // The repeat bound: the action the model chose last left the bound
         // document as it was (same tab, host and path, and view).
@@ -27418,7 +27468,15 @@ function publisherAccess(url: string, institution: string, doi: string): "signed
   const normalize = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
   const expected = normalize(institution);
   if (!expected) return;
-  const labels = /^(?:i have access via|access provided by|access through your institution provided by|signed in via)\s*:?\s+(.+)$/i;
+  const sage = location.hostname === "journals.sagepub.com";
+  const work = document.querySelector<HTMLMetaElement>(sage
+    ? 'meta[name="publication_doi"]'
+    : 'meta[name="publication_doi"], meta[name="citation_doi"]');
+  const matchesWork = !!doi && normalize(work?.content ?? "") === normalize(doi);
+  if (sage && !matchesWork) return;
+  // Adjacent inline elements can yield "via:Example University" in
+  // innerText. Require either a colon or whitespace, never a prefix match.
+  const labels = /^(?:i have access via|access provided by|access through your institution provided by|signed in via)(?:\s*:\s*|\s+)(.+)$/i;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (!/^\s*(?:i have access via|access provided by|access through your institution provided by|signed in via)\b/i.test(node.nodeValue ?? "")) continue;
@@ -27428,9 +27486,8 @@ function publisherAccess(url: string, institution: string, doi: string): "signed
         !el.getClientRects().length || getComputedStyle(el).visibility !== "visible") continue;
       const match = labels.exec(normalize(el.innerText));
       if (match?.[1] !== expected) continue;
-      const work = document.querySelector<HTMLMetaElement>('meta[name="publication_doi"], meta[name="citation_doi"]');
       const pdf = document.querySelector('section.format--pdf_epub, meta[name="citation_pdf_url"], a[download][href*="pdf"]');
-      if (!doi || normalize(work?.content ?? "") !== normalize(doi) || !pdf ||
+      if (!matchesWork || !pdf ||
         document.querySelector('[data-access-type="open"], [data-open-access="true"], .open-access, .openAccess')) return "signed_in";
       return "entitled";
     }

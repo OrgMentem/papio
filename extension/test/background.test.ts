@@ -5776,13 +5776,13 @@ const CLAIM_SURFACE_FEATURES = [
   "surface_close_v1",
 ];
 
-for (const scenario of ["agent", "adapter", "closed login panel", "visible password", "affiliation", "other institution", "wrong work", "no resolver", "open access"] as const) {
+for (const scenario of ["agent", "adapter", "closed login panel", "visible password", "affiliation", "other institution", "wrong work", "no resolver", "open access", "late banner", "different DOI route", "permission revoked", "name restored after landing"] as const) {
   test(`publisher access evidence: ${scenario}`, async () => {
     const ids = { jobID: "job_access", candidateID: "cand_access", claimID: "claim_access", bindingID: "bind_access" };
     const origin = "https://resolver.example.edu";
     const host = "journals.sagepub.com";
-    const url = `https://${host}/doi/10.1234/example`;
-    const hosts = ["resolver.example.edu", host];
+    const url = `https://${host}/doi/10.1234/example${scenario === "different DOI route" ? "2" : ""}`;
+    const hosts = ["doi.org", "resolver.example.edu"];
     const h = makeHarness();
     h.deps.adapterSpecs.push(adapters.find(spec => spec.id === "sage")!);
     h.deps.permissions.contains = async () => true;
@@ -5793,11 +5793,13 @@ for (const scenario of ["agent", "adapter", "closed login panel", "visible passw
       features: [...CLAIM_SURFACE_FEATURES, "institution_name_v1", "session_evidence_v1"],
       resolver_origins: scenario === "no resolver" ? [] : [origin], browser_holder_generation: 1,
     }));
-    const tabID = await navigatedClaimSurface(h, ids, url, hosts);
+    const tabID = await navigatedClaimSurface(h, ids, "https://doi.org/10.1234/example", hosts);
     const offer = claimSurfaceOffer(ids, hosts, "2030-01-02T00:00:00Z") as { payload: Record<string, unknown> };
     offer.payload["institution_name"] = "Example University";
-    await h.port.inbound(offer);
-    await settle();
+    if (scenario !== "name restored after landing") {
+      await h.port.inbound(offer);
+      await settle();
+    }
     const win = new Window({ url });
     const doc = win.document;
     doc.head.innerHTML = `<meta name="publication_doi" content="10.1234/${scenario === "wrong work" ? "other" : "example"}">`;
@@ -5818,22 +5820,56 @@ for (const scenario of ["agent", "adapter", "closed login panel", "visible passw
     }
     for (const element of doc.querySelectorAll("header, span, .institution, .institution__intro"))
       Object.defineProperty(element, "getClientRects", { value: () => [{}] });
-    h.deps.scripting.executeScript = async ({ func, args }) => {
+    let shipped: string | undefined;
+    const acked = new Set<string>();
+    if (scenario === "late banner") {
+      // The page has a publication DOI but no PDF section. It returns from
+      // SSO, then fills in the institution while the SAGE planner settles.
+      await h.tabs.completeNavigation(tabID, "https://idp.example.edu/sso");
+      expect(await ackClaimObservations(h, acked)).toContain("wall_observed");
+      doc.body.replaceChildren();
+      const built = await Bun.build({
+        entrypoints: [`${import.meta.dir}/../src/background.ts`], target: "browser", format: "esm",
+        define: { __PAPIO_DAEMON_VERSION__: '"0.0.0-dev"', __PAPIO_DEV_CAPTURE__: "false", __PAPIO_PAGE_SPIKE__: "null" },
+      });
+      const code = (await built.outputs[0]!.text()).replace(/export\s*\{[^}]*\};?\s*$/, "");
+      shipped = new Function("chrome", `${code}\nreturn publisherAccess.toString();`)(undefined);
+    }
+    if (scenario === "permission revoked")
+      h.deps.permissions.contains = async ({ origins }) => !origins.includes(`${origin}/*`);
+    h.deps.scripting.executeScript = async (injection) => {
+      const { func, args } = injection;
+      if (scenario === "late banner" && func === planExecution) {
+        h.clock.now += 5000;
+        doc.body.innerHTML = `<div class="institution"><span>I have access via:</span><span>Example University</span></div>`;
+        Object.defineProperty(doc.querySelector(".institution"), "getClientRects", { value: () => [{}] });
+        return plannerResult(injection, { kind: "unknown" });
+      }
       if (func.name !== "publisherAccess") return [];
-      const run = new Function("document", "location", "NodeFilter", "getComputedStyle", "args", `return (${func.toString()})(...args)`);
+      const run = new Function("document", "location", "NodeFilter", "getComputedStyle", "args", `return (${shipped ?? func.toString()})(...args)`);
       const result = run(doc, win.location, win.NodeFilter, () => ({ visibility: "visible" }), args);
       return [{ result }];
     };
     if (scenario === "agent") Reflect.get(h.bridge, "agentLoops").set(ids.jobID, {});
     await h.tabs.completeNavigation(tabID, url);
-    const observations = await ackClaimObservations(h, new Set());
+    if (scenario === "name restored after landing") {
+      expect(h.frames().some(frame => frame.type === "session_evidence")).toBe(false);
+      await h.port.inbound(offer);
+      await settle();
+      expect(h.tabs.created).toHaveLength(1);
+    }
+    const observations = await ackClaimObservations(h, acked);
     const warm = h.frames().filter(frame => frame.type === "session_evidence" && frame.payload["evidence"] === "warm_verified");
-    if (scenario === "affiliation" || scenario === "other institution" || scenario === "no resolver" || scenario === "visible password") {
+    if (scenario === "late banner") {
+      expect(observations).toContain("auth_returned");
+      expect(warm[0]?.payload["at"]).toBe(new Date(h.clock.now).toISOString());
+    }
+    if (["affiliation", "other institution", "no resolver", "visible password", "wrong work", "different DOI route", "permission revoked"].includes(scenario)) {
       expect(warm).toHaveLength(0);
     } else {
       expect(warm.map(frame => frame.payload["origin_hint"])).toEqual([origin]);
     }
-    expect(observations.includes("entitled_landing")).toBe(scenario === "agent" || scenario === "adapter" || scenario === "closed login panel");
+    expect(observations.includes("entitled_landing")).toBe(["agent", "adapter", "closed login panel", "name restored after landing"].includes(scenario));
     await win.happyDOM.close();
   });
 }
@@ -21060,6 +21096,36 @@ test("a DOI-route offer for a job bound to an evidenced institution opens a tab,
   });
   expect(findByJob(h.backend.store, jobID)?.tab_id).toBeGreaterThanOrEqual(0);
   expect(h.frames().find((f) => f.type === "job_accept")?.payload).toEqual({});
+});
+
+test("publisher access evidence: a DOI offer replacing a tabless job keeps the new institution name", async () => {
+  const jobID = "job_doi_route_replacement";
+  const hosts = ["doi.org", "resolver.example.edu"];
+  const h = makeHarness({
+    ...emptyStore(),
+    authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 },
+    activeJobs: [{
+      job_id: jobID, tab_id: -1, offered_at: 1_700_000_000_000, expires_at: 1_900_000_000_000,
+      status: "queued", provider_hosts: hosts, access_mode: "delegated", requires_auth: true,
+    }],
+  });
+  h.deps.adapterSpecs.push(adapters.find(spec => spec.id === "sage")!);
+  h.deps.permissions.contains = async () => true;
+  await h.bridge.start();
+  await h.port.inbound(helloAck({
+    features: ["handoff_link_v1", AUTH_CLAIM, "institution_name_v1", "session_evidence_v1"],
+    resolver_origins: ["https://other.example.edu", EVIDENCED_ORIGIN],
+  }));
+  const offer = jobOfferForHosts(jobID, hosts, DOI_ROUTE_URL) as { payload: Record<string, unknown> };
+  Object.assign(offer.payload, { requires_auth: true, institution_name: "Example University", expected: { doi: "10.1234/example" } });
+  await h.port.inbound(offer);
+  const tabID = findByJob(h.backend.store, jobID)!.tab_id;
+  h.deps.scripting.executeScript = async ({ func, args }) =>
+    func.name === "publisherAccess" && args?.[1] === "Example University" ? [{ result: "signed_in" }] : [];
+  await h.tabs.completeNavigation(tabID, "https://journals.sagepub.com/doi/10.1234/example");
+  const warm = h.frames().filter(frame => frame.type === "session_evidence" && frame.payload["evidence"] === "warm_verified");
+  expect(warm.map(frame => frame.payload["origin_hint"])).toEqual([EVIDENCED_ORIGIN]);
+  expect(h.tabs.created).toHaveLength(1);
 });
 
 test("an untested LibKey handoff never claims open-access delivery after worker restart", async () => {
