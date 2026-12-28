@@ -14537,12 +14537,12 @@ test("Chrome's built-in PDF viewer downloads the memory-only offered URL", async
   ]);
 });
 
-for (const scenario of ["matched", "wrong", "denied"] as const) {
-  test(`SAGE reader checks the requested DOI and access before downloading: ${scenario}`, async () => {
+for (const route of ["reader", "pdf"]) for (const scenario of ["matched", "wrong", "denied"] as const) {
+  test(`SAGE ${route} checks the requested DOI and access before downloading: ${scenario}`, async () => {
     const h = makeHarness();
     h.deps.adapterSpecs.push(adapters.find((spec) => spec.id === "sage")!);
     h.deps.permissions.contains = async () => scenario !== "denied";
-    const url = "https://journals.sagepub.com/doi/reader/10.1177/0146167207301014";
+    const url = `https://journals.sagepub.com/doi/${route}/10.1177/0146167207301014`;
     const offer = jobOfferForHosts("job_sage_reader", ["journals.sagepub.com"], url) as { payload: Record<string, unknown> };
     offer.payload["expected"] = { doi: scenario === "wrong" ? "10.1177/other" : "10.1177/0146167207301014" };
     await h.bridge.start();

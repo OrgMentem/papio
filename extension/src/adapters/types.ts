@@ -1018,7 +1018,7 @@ export const adapters: AdapterSpec[] = [
     // direct route is derived only after its semantic PDF/EPUB section appears,
     // avoiding generic button styling and a viewer-specific href as evidence.
     id: "sage",
-    version: "0.3.0",
+    version: "0.4.0",
     hosts: ["journals.sagepub.com"],
     workEvidence: { kind: "doi", selector: "meta[name='publication_doi']", attribute: "content" },
     settleTimeoutMs: 5000,
@@ -1034,6 +1034,11 @@ export const adapters: AdapterSpec[] = [
       workTarget: { kind: "opaque" },
       method: "url",
       viewerRoutes: [
+        // A direct SAGE PDF landing can expose only an empty document.
+        {
+          pathPrefix: "/doi/pdf/",
+          idPattern: "^https://journals\\.sagepub\\.com/doi/pdf/(10\\.1177/[0-9]+)$",
+        },
         { pathPrefix: "/doi/reader/" },
         { pathPrefix: "/doi/epdf/" },
         { pathPrefix: "/doi/epub/" },

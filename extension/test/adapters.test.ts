@@ -1025,6 +1025,15 @@ test("SAGE maps its captured reader link but refuses a mismatched article route"
   expect(result).toMatchObject({ assisted: "declared route identity does not match page metadata" });
 });
 
+test("SAGE empty PDF landing resolves by route without claiming article evidence", () => {
+  const url = "https://journals.sagepub.com/doi/pdf/10.1177/0146167207301014";
+  const doc = parseHTML(readFileSync(fixturePath("sage", "drift"), "utf8"), url);
+  expect(classifyFixture(doc, adapters.find((a) => a.id === "sage")!).kind).toBe("unknown");
+  expect(providerViewerPDFURL(doc.URL + "?source=resolver")).toBe(url + "?download=true");
+  expect(providerViewerPDFURL(url + "/supplement")).toBeUndefined();
+  expect(providerViewerPDFURL(url.replace("10.1177", "10.1080"))).toBeUndefined();
+});
+
 test("sage stays unknown when its PDF/EPUB marker is absent", () => {
   const spec = adapters.find((a) => a.id === "sage") as AdapterSpec;
   const page = parseHTML(
