@@ -27409,7 +27409,12 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 // Injected into the isolated world. Match the entire visible attribution,
 // never an author affiliation, a login invitation or an arbitrary mention.
 function publisherAccess(url: string, institution: string, doi: string): "signed_in" | "entitled" | undefined {
-  if (location.href !== url || !document.body || document.querySelector('input[type="password"]')) return;
+  if (location.href !== url || !document.body) return;
+  // SAGE includes the closed login panel even on entitled article pages.
+  // A rendered credential prompt still takes precedence over the banner.
+  for (const field of document.querySelectorAll('input[type="password"]')) {
+    if (field.getClientRects().length && getComputedStyle(field).visibility === "visible") return;
+  }
   const normalize = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
   const expected = normalize(institution);
   if (!expected) return;

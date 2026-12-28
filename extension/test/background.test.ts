@@ -5776,7 +5776,7 @@ const CLAIM_SURFACE_FEATURES = [
   "surface_close_v1",
 ];
 
-for (const scenario of ["agent", "adapter", "affiliation", "other institution", "wrong work", "no resolver", "open access"] as const) {
+for (const scenario of ["agent", "adapter", "closed login panel", "visible password", "affiliation", "other institution", "wrong work", "no resolver", "open access"] as const) {
   test(`publisher access evidence: ${scenario}`, async () => {
     const ids = { jobID: "job_access", candidateID: "cand_access", claimID: "claim_access", bindingID: "bind_access" };
     const origin = "https://resolver.example.edu";
@@ -5804,7 +5804,19 @@ for (const scenario of ["agent", "adapter", "affiliation", "other institution", 
     doc.body.innerHTML = `<header><span>${scenario === "affiliation" ? "Author:" : "I have access via:"}</span>
       <span>${scenario === "other institution" ? "Another" : "Example"} University</span></header>
       <section class="format--pdf_epub"></section>${scenario === "open access" ? '<span class="open-access">Open access</span>' : ""}`;
-    for (const element of doc.querySelectorAll("header, span"))
+    if (scenario === "closed login panel" || scenario === "visible password") {
+      const capture = new win.DOMParser().parseFromString(
+        readFileSync(new URL("../fixtures/sage/success.html", import.meta.url), "utf8"),
+        "text/html",
+      );
+      doc.querySelector("header")!.replaceChildren(capture.querySelector(".institution-wrapper")!);
+      const field = capture.querySelector('input[type="password"]')!;
+      doc.body.appendChild(field);
+      Object.defineProperty(field, "getClientRects", {
+        value: () => scenario === "visible password" ? [{}] : [],
+      });
+    }
+    for (const element of doc.querySelectorAll("header, span, .institution, .institution__intro"))
       Object.defineProperty(element, "getClientRects", { value: () => [{}] });
     h.deps.scripting.executeScript = async ({ func, args }) => {
       if (func.name !== "publisherAccess") return [];
@@ -5816,12 +5828,12 @@ for (const scenario of ["agent", "adapter", "affiliation", "other institution", 
     await h.tabs.completeNavigation(tabID, url);
     const observations = await ackClaimObservations(h, new Set());
     const warm = h.frames().filter(frame => frame.type === "session_evidence" && frame.payload["evidence"] === "warm_verified");
-    if (scenario === "affiliation" || scenario === "other institution" || scenario === "no resolver") {
+    if (scenario === "affiliation" || scenario === "other institution" || scenario === "no resolver" || scenario === "visible password") {
       expect(warm).toHaveLength(0);
     } else {
       expect(warm.map(frame => frame.payload["origin_hint"])).toEqual([origin]);
     }
-    expect(observations.includes("entitled_landing")).toBe(scenario === "agent" || scenario === "adapter");
+    expect(observations.includes("entitled_landing")).toBe(scenario === "agent" || scenario === "adapter" || scenario === "closed login panel");
     await win.happyDOM.close();
   });
 }
