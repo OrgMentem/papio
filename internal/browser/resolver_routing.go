@@ -205,7 +205,15 @@ func (b *Bridge) routePendingBrowser(ctx context.Context, sessionID string, now 
 	s := b.arbitration.pending[sessionID]
 	holder := b.arbitration.holderSession()
 	if b.jobs == nil || holder == nil || holder.ID == legacySessionID || s.Outdated ||
-		s.affinity == holder.affinity || s.affinity.declared && s.affinity.resolver == "" || !b.holderCanYield(ctx, now) {
+		s.affinity.declared && s.affinity.resolver == "" {
+		return
+	}
+	// Equal mappings are interchangeable only when the holder can serve
+	// the request. Keep ordinary shared-browser arbitration unchanged.
+	if s.affinity == holder.affinity && (!s.affinity.declared || !holder.Outdated && (len(b.focusPending) == 0 || focusCompatible(holder, now))) {
+		return
+	}
+	if !b.holderCanYield(ctx, now) {
 		return
 	}
 	// Focus can include a manual download or a paper outside the offer page.

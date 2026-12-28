@@ -214,6 +214,30 @@ func TestPublishRefusesReplayTargetChangedAfterStage(t *testing.T) {
 	}
 }
 
+func TestCleanupStagesUsesLiteralFolder(t *testing.T) {
+	root := t.TempDir()
+	folder := filepath.Join(root, "papers[1]")
+	sibling := filepath.Join(root, "papers1")
+	const name = ".papio-key-x.partial"
+	for _, dir := range []string{folder, sibling} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("bytes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := CleanupStages(context.Background(), folder, "key"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(sibling, name)); err != nil {
+		t.Fatalf("sibling partial: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(folder, name)); !os.IsNotExist(err) {
+		t.Fatalf("destination partial remains: %v", err)
+	}
+}
+
 func TestCleanupStagesRemovesOnlyThisReceiptsPartials(t *testing.T) {
 	folder := t.TempDir()
 	key, other := "keyaaaa", "keybbbb"
@@ -228,7 +252,7 @@ func TestCleanupStagesRemovesOnlyThisReceiptsPartials(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A symlink matching the glob is not a regular file and must be skipped.
+	// A matching symlink is not a regular file and must be skipped.
 	link := filepath.Join(folder, ".papio-"+key+"-link.partial")
 	linked := filepath.Join(folder, "linked-target.pdf")
 	if err := os.WriteFile(linked, []byte("bytes"), 0o600); err != nil {

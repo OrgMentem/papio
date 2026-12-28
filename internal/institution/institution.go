@@ -43,11 +43,16 @@ func Discover(raw string) (Discovery, error) {
 	discovery := Discovery{ProquestAccountID: proquestID}
 
 	host := strings.ToLower(parsed.Hostname())
+	sfxPath, sfx := sfxEndpoint(parsed, host)
 	switch {
 	case strings.HasSuffix(host, ".primo.exlibrisgroup.com"):
 		return discoverPrimo(parsed, discovery), nil
-	case isSFX(parsed, host):
-		return discoverSFX(parsed, discovery), nil
+	case sfx:
+		discovery.Kind = KindSFX
+		query := retainedQuery(parsed.Query(), "institution", "vid", "custid")
+		discovery.OpenURLBase = baseURL(parsed, sfxPath, query)
+		discovery.Note = derivedNote("SFX", query)
+		return discovery, nil
 	case strings.HasSuffix(host, ".on.worldcat.org"):
 		discovery.Kind = KindWorldcat
 		discovery.OpenURLBase = "https://" + parsed.Host + "/atoztitles/link"
@@ -59,7 +64,7 @@ func Discover(raw string) (Discovery, error) {
 		discovery.OpenURLBase = baseURL(parsed, "/openurl", query)
 		discovery.Note = derivedNote("EBSCO", query)
 		return discovery, nil
-	case strings.HasSuffix(host, "proquest.com"):
+	case host == "proquest.com" || strings.HasSuffix(host, ".proquest.com"):
 		return discoverProQuest(parsed, discovery), nil
 	case hasPathSegment(parsed.Path, func(segment string) bool { return strings.EqualFold(segment, "openurl") }) || hasOpenURLVersion(parsed.Query()):
 		discovery.Kind = KindOpenURL
@@ -107,22 +112,19 @@ func discoverPrimo(parsed *url.URL, discovery Discovery) Discovery {
 	return discovery
 }
 
-func discoverSFX(parsed *url.URL, discovery Discovery) Discovery {
+func sfxEndpoint(parsed *url.URL, host string) (string, bool) {
 	path := parsed.EscapedPath()
-	segments := strings.Split(parsed.Path, "/")
-	for index, segment := range segments {
-		lower := strings.ToLower(segment)
+	// Split before decoding: an escaped slash belongs to its segment.
+	for rest := path; rest != ""; {
+		segment, tail, _ := strings.Cut(rest, "/")
+		decoded, _ := url.PathUnescape(segment)
+		lower := strings.ToLower(decoded)
 		if lower == "sfx" || strings.HasPrefix(lower, "sfx_") {
-			path = strings.Join(strings.Split(parsed.EscapedPath(), "/")[:index+1], "/")
-			break
+			return path[:len(path)-len(rest)+len(segment)], true
 		}
+		rest = tail
 	}
-
-	discovery.Kind = KindSFX
-	query := retainedQuery(parsed.Query(), "institution", "vid", "custid")
-	discovery.OpenURLBase = baseURL(parsed, path, query)
-	discovery.Note = derivedNote("SFX", query)
-	return discovery
+	return path, strings.HasPrefix(host, "sfx.")
 }
 
 func discoverProQuest(parsed *url.URL, discovery Discovery) Discovery {
@@ -144,13 +146,6 @@ func discoverProQuest(parsed *url.URL, discovery Discovery) Discovery {
 	}
 	discovery.Note += ". Paste your library's OpenURL resolver base to configure a resolver."
 	return discovery
-}
-
-func isSFX(parsed *url.URL, host string) bool {
-	return strings.HasPrefix(host, "sfx.") || hasPathSegment(parsed.Path, func(segment string) bool {
-		lower := strings.ToLower(segment)
-		return lower == "sfx" || strings.HasPrefix(lower, "sfx_")
-	})
 }
 
 func hasPathSegment(path string, matches func(string) bool) bool {
