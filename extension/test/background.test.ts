@@ -1776,6 +1776,7 @@ test("hello is the first outgoing frame with a valid msg_id and seq 0", async ()
     "session_sign_out_v1",
     "supplements_v1",
     "handoff_queue_yield_v1",
+    "handoff_permission_yield_v1",
   ]);
 });
 
@@ -9872,7 +9873,7 @@ test("missing provider access stays actionable and resumes the exact tab after g
   expect(h.backend.store.activeJobs[0]?.blocked_provider_host).toBeUndefined();
 });
 
-async function permissionPark(features: string[] = [], grouped = false, backlog: string[] = []) {
+async function permissionPark(features: string[] = [], grouped = false, backlog: string[] = [], fallbacks: string[] = []) {
   const h = makeHarness(undefined, grouped ? { tabGroups: true, handoffSurface: "tab-group" } : undefined);
   installManagedTabLedger(h, {});
   const id = "job_permission_recovery";
@@ -9900,6 +9901,7 @@ async function permissionPark(features: string[] = [], grouped = false, backlog:
   await h.port.inbound(jobOffer(id));
   const tab = trackedTab(h, id);
   for (const next of backlog) await h.port.inbound(noSignInOffer(next));
+  for (const next of fallbacks) await h.port.inbound(jobOffer(next));
   expect(h.tabs.created).toHaveLength(1);
   await h.tabs.completeNavigation(tab, article);
   expect(findByJob(h.backend.store, id)?.blocked_provider_host).toBe(PROVIDER_HOST);
@@ -9907,6 +9909,81 @@ async function permissionPark(features: string[] = [], grouped = false, backlog:
   access.granted = true;
   return { h, tab, article, access, clicks, origins, id };
 }
+
+test("a permission yield names the offer once and a busy grant reclaims on release without another event", async () => {
+  const { h, tab, article, access, clicks, origins, id } =
+    await permissionPark(["handoff_permission_yield_v1"], false, ["job_busy"]);
+  const accepts = () => h.frames().filter(f => f.type === "job_accept" && f.job_id === id).map(f => f.payload);
+  access.granted = false;
+  await h.tabs.completeNavigation(tab, article);
+  await h.bridge.onPermissionsChanged(origins, "removed");
+  expect(accepts()).toEqual([{}, { disposition: "queued", yield_offer_id: "offer_00000001" }]);
+  access.granted = true;
+  await h.bridge.onPermissionsChanged(origins);
+  expect(clicks).toEqual([]);
+  expect(accepts()).toHaveLength(2);
+  await h.bridge.requestCancel("job_busy");
+  await settle();
+  expect(clicks).toEqual([tab]);
+  expect(accepts()).toEqual([{}, { disposition: "queued", yield_offer_id: "offer_00000001" }, {}]);
+  expect(h.tabs.created).toHaveLength(2);
+});
+
+test("a late permission denial cannot yield a newer offer on the same tab", async () => {
+  const h = makeHarness();
+  const id = "job_late_permission";
+  const started = Promise.withResolvers<void>();
+  const denied = Promise.withResolvers<boolean>();
+  h.deps.adapterSpecs.push(PROVIDER_ADAPTER);
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["handoff_permission_yield_v1"] }));
+  await h.port.inbound(jobOffer(id));
+  const tab = trackedTab(h, id);
+  h.deps.permissions.contains = async () => {
+    started.resolve();
+    return denied.promise;
+  };
+  const landing = h.tabs.completeNavigation(tab, `https://${PROVIDER_HOST}/stable/article`);
+  await started.promise;
+  await h.port.inbound({ ...jobOffer(id) as object, msg_id: "offer_newer" });
+  denied.resolve(false);
+  await landing;
+  expect(findByJob(h.backend.store, id)?.blocked_provider_host).toBeUndefined();
+  expect(h.frames().filter(f => f.type === "job_accept").map(f => f.payload)).toEqual([{}, {}]);
+});
+
+test("a negotiated permission park needs a fresh offer after sleep and ignores the old timeout", async () => {
+  const features = ["handoff_permission_yield_v1"];
+  const { h, tab, id, clicks, origins } = await permissionPark(features);
+  await h.timers.find(t => t.ms === 180_000)!.fn();
+  const w = restartWorker(h);
+  await w.bridge.start();
+  await w.port.inbound(helloAck({ features, browser_holder_generation: 2 }));
+  await w.bridge.onPermissionsChanged(origins);
+  expect(clicks).toEqual([]);
+  await w.port.inbound({ ...jobOffer(id) as object, msg_id: "offer_after_sleep" });
+  await settle();
+  expect(clicks).toEqual([tab]);
+  expect(w.port.posted.map(parseBrowserMessage).filter(f => f.type === "job_accept").map(f => f.payload))
+    .toEqual([{ disposition: "queued", yield_offer_id: "offer_after_sleep" }, {}]);
+});
+
+test("a due fallback takes a turn between FIFO drives and releases its provider lease on denial", async () => {
+  const { h, access, article } = await permissionPark([], false,
+    ["job_fifo_a", "job_fifo_b"], ["job_due_a", "job_due_b"]);
+  access.granted = false;
+  expect(h.timers.filter(t => t.ms === 45_000)).toHaveLength(2);
+  h.clock.now += 45_000;
+  for (const timer of h.timers.filter(t => t.ms === 45_000)) await timer.fn();
+  await h.bridge.requestCancel("job_fifo_a");
+  const due = trackedTab(h, "job_due_a");
+  expect(due).toBeGreaterThanOrEqual(0);
+  await h.tabs.completeNavigation(due, article);
+  expect(trackedTab(h, "job_fifo_b")).toBeGreaterThanOrEqual(0);
+  await h.bridge.requestCancel("job_fifo_b");
+  expect(trackedTab(h, "job_due_b")).toBeGreaterThanOrEqual(0);
+  expect(h.frames().some(f => f.payload["yield_offer_id"] !== undefined)).toBe(false);
+});
 
 test("a permission wait yields immediately and a re-offer after sleep cannot reclaim the slot", async () => {
   const backlog = ["job_slot_first", "job_slot_second", "job_slot_third"];
