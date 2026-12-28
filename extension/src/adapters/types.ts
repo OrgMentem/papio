@@ -1018,18 +1018,34 @@ export const adapters: AdapterSpec[] = [
     // direct route is derived only after its semantic PDF/EPUB section appears,
     // avoiding generic button styling and a viewer-specific href as evidence.
     id: "sage",
-    version: "0.4.0",
+    version: "0.5.0",
     hosts: ["journals.sagepub.com"],
     workEvidence: { kind: "doi", selector: "meta[name='publication_doi']", attribute: "content" },
     settleTimeoutMs: 5000,
     classify: [
       {
+        // SAGE also shows the institution picker on entitled pages, and
+        // #downloadPdfUrl survives on the wall. Only the article's denial
+        // and the SSO control together establish a sign-in opportunity.
+        // The captured link does not establish an IdP parameter.
+        kind: "login",
+        all: [
+          "meta[name='publication_doi'][content]",
+          ".meta-panel[data-article-access='no']",
+          "section.denial-block .denial-block__cta a[href]",
+          ".federated-access-login a.btn--institution-login:is([href='/action/ssostart'],[href^='/action/ssostart?']):not([aria-disabled='true']):not([disabled])",
+        ],
+      },
+      {
         kind: "article",
-        all: ["meta[name='publication_doi']", "section.format--pdf_epub"],
+        all: [
+          "meta[name='publication_doi']",
+          "body:not(:has(.meta-panel[data-article-access='no'])) section.format--pdf_epub",
+        ],
       },
     ],
     download: {
-      selector: "section.format--pdf_epub",
+      selector: "body:not(:has(.meta-panel[data-article-access='no'])) section.format--pdf_epub",
       requireKind: "article",
       workTarget: { kind: "opaque" },
       method: "url",

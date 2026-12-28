@@ -1034,6 +1034,35 @@ test("SAGE empty PDF landing resolves by route without claiming article evidence
   expect(providerViewerPDFURL(url.replace("10.1177", "10.1080"))).toBeUndefined();
 });
 
+test("SAGE offers sign-in, not a PDF or an institutional refusal, on the Get Access page", () => {
+  const spec = adapters.find((a) => a.id === "sage")!;
+  const doc = loadFixture("sage", "login-return")!;
+  const plan = planExecution(doc, spec, { doi: "10.1177/0000000000000001" }, { access_mode: "delegated" });
+  expect(plan).toMatchObject({
+    verdict: { kind: "login" }, method: null, url: null, target_ref: null, required_consequence: "none",
+  });
+  expect(spec.federatedLogin).toBeUndefined();
+  const link = doc.querySelector(".btn--institution-login")!;
+  link.setAttribute("href", "/action/ssostart?source=article");
+  expect(classifyFixture(doc, spec).kind).toBe("login");
+  link.setAttribute("href", "/action/ssostart-other");
+  expect(classifyFixture(doc, spec).kind).toBe("unknown");
+});
+
+test("SAGE requires an article denial and an enabled institutional control", () => {
+  const spec = adapters.find((a) => a.id === "sage")!;
+  for (const selector of ["meta[name='publication_doi']", ".meta-panel", ".denial-block__cta", ".btn--institution-login"]) {
+    const doc = loadFixture("sage", "login-return")!;
+    doc.querySelector(selector)!.remove();
+    expect(classifyFixture(doc, spec).kind).toBe("unknown");
+  }
+  const denied = loadFixture("sage", "login-return")!;
+  denied.body.insertAdjacentHTML("beforeend", '<section class="format--pdf_epub"></section>');
+  expect(classifyFixture(denied, spec).kind).toBe("login");
+  denied.querySelector(".btn--institution-login")!.setAttribute("aria-disabled", "true");
+  expect(classifyFixture(denied, spec).kind).toBe("unknown");
+});
+
 test("sage stays unknown when its PDF/EPUB marker is absent", () => {
   const spec = adapters.find((a) => a.id === "sage") as AdapterSpec;
   const page = parseHTML(
