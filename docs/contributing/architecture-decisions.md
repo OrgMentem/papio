@@ -190,11 +190,15 @@ work, other hosts, and ambiguous institutions fail closed.
 Resolver permission state remains separate from the verdict, and its card
 requests only the affected resolver grant.
 
-**Why:** The resolver's ranked DOM and storage observations remain the only
-source of the popup verdict. Provider correlation makes the trigger useful
-without reading publisher page content, while a restart-safe bare origin keeps
-the institution binding without storing the landing URL or identity-provider
-data.
+For a delegated paper, the extension can also check a visible publisher
+access notice in the paper's own tab. The notice must name the configured
+institution. On SAGE, the article link and publication DOI must both match
+the paper. This check can confirm the session for waiting papers. It does
+not change the resolver's verdict in the popup.
+
+**Why:** An open article alone says nothing about library access. The
+publisher can confirm the institution even when sign-in never returns to a
+resolver tab. The popup still reports only what the resolver shows.
 
 ## Consumer attribution and durable validation evidence
 

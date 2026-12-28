@@ -437,3 +437,30 @@ gate `noteInstitutionalLanding` already applies. No reachable case was found:
 `loadPreferences` records a permission only for a current candidate, so a retired
 origin has no granted entry to satisfy. The guard is belt-and-braces for a
 function whose input is restored state.
+
+## Amendment 2026-12-28: a named access notice on a tracked article
+
+A return from sign-in can leave a publisher article open without opening the
+resolver. The publisher can show the institution that provides access even
+when the resolver has no new observation. Waiting for a resolver check alone
+leaves that queue blocked. Treating every article as confirmation would also
+release the queue for visitors who reached an open copy.
+
+Keep the untracked path and the popup verdict unchanged. For a delegated job,
+the daemon can send the configured institution name in either offer when the
+extension advertises `institution_name_v1`. The holder checks a visible
+publisher access notice in that job's tab. The full institution name must
+match after case and whitespace normalization. A visible password field
+prevents confirmation. On SAGE the article URL and the page's publication
+DOI must both match the request. A later adapter observation can repeat the
+check after the header renders. The check does not navigate or request
+permissions.
+
+The worker must still have the job, the same tab and an active adapter.
+It checks the exact configured resolver origin and current resolver access.
+Only then may it send `warm_verified` for that origin and release waiting
+work. The frame contains no publisher text or user identity. This observation
+does not set the resolver card's verdict. A claim of `entitled_landing`
+also requires the live grant, matching work, PDF evidence and no open-access
+marker. Neither observation identifies who downloaded a file or proves
+that its contents match the request.
