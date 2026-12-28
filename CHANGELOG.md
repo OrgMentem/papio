@@ -13,6 +13,7 @@ execution records kept during the initial build.
 - **Try another copy before asking for a review.** *papio* can try up to three distinct PDF links per record from OpenAlex or Unpaywall. If it cannot verify a copy, it checks the remaining candidates before asking you to review the file. The same identity checks apply to every copy.
 - **Try your library when a browser route fails.** In delegated mode, *papio* can try OpenURL when LibKey lacks site access or an open link leads to an unfamiliar page.
 - **Avoid repeated offers during library sign-in.** If a site keeps redirecting, each queued paper gets one retry after *papio* confirms access. A new sign-in after sign-out can release the paper again.
+- **Resume queued papers after sign-in.** If the browser confirms a paper is waiting after the library confirms access, *papio* can still retry that paper. It leaves active tabs alone and does not wait for a download from a paper without a tab.
 
 - **Check which code the browser runs.** `papio browser sessions --json` lists the adapter versions and features each connected extension reports. Chrome can keep an older version after a restart. For an unpacked extension, use **Reload** in `chrome://extensions` in the affected profile.
 - **Check unattended library access.** `papio doctor --unattended` checks the drive, the browser and recent sign-in evidence for each library. It also reports site permission errors and checks automatic Zotero delivery when you use it.
