@@ -44,6 +44,15 @@ esac`)
 	}
 }
 
+func TestExtractPageTextOCRStopsAtUnknownDocumentEnd(t *testing.T) {
+	tools := pageOCRTools(t, `printf 'native one\f\f'`)
+	got, err := ExtractPageText(t.Context(), writePDFWithPages(t, 2), tools,
+		SemanticOptions{OCRPages: 1, MinChars: 8}, PageTextRequest{LastPage: 10})
+	if err != nil || got.Text != "native one\fscan 2: café\f" || got.LastPage != 2 || got.PagesTotal != 2 || got.Truncated {
+		t.Fatalf("read past EOF = %+v, err=%v", got, err)
+	}
+}
+
 func TestExtractPageTextOCRBudgetsSpanAllPages(t *testing.T) {
 	tools := pageOCRTools(t, `printf '\f\f'`)
 	path := writePDFWithPages(t, 2)

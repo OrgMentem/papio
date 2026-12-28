@@ -346,6 +346,11 @@ func mergeWorks(results [][]DiscoveredWork) []DiscoveredWork {
 				index = len(merged)
 				merged = append(merged, discovered)
 			} else {
+				// A DOI match can carry a conflicting PMID. Do not index a
+				// discarded PMID as an alias or absorb a later PMID-only work.
+				if merged[index].Work.PMID != "" {
+					alias = ""
+				}
 				fillIdentifiers(&merged[index], discovered)
 			}
 			for _, name := range [...]string{key, alias} {

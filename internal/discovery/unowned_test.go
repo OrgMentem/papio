@@ -37,6 +37,35 @@ func (f *unownedFixture) SearchPage(_ context.Context, p SearchParams, token str
 	}
 	return page, nil
 }
+
+func TestUnownedRejectsMissingFingerprint(t *testing.T) {
+	source := &unownedFixture{total: 1}
+	request := UnownedRequest{Search: SearchParams{Query: "fixture"}, Continuation: "du1.e30"} // {}
+	if _, err := SearchUnowned(context.Background(), source, request, nil); !errors.Is(err, ErrInvalidPageToken) || source.calls != 0 {
+		t.Fatalf("missing fingerprint: err=%v, backend calls=%d", err, source.calls)
+	}
+}
+
+func TestUnownedCancellationIsNotARetryablePage(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source := cancellingPageSource{cancel: cancel}
+	result, err := SearchUnowned(ctx, NewMulti(source), UnownedRequest{Search: SearchParams{Query: "fixture"}}, nil)
+	if !errors.Is(err, context.Canceled) || result.Continuation != "" {
+		t.Fatalf("cancelled search: err=%v, result=%+v", err, result)
+	}
+}
+
+type cancellingPageSource struct {
+	onePageSource
+	cancel context.CancelFunc
+}
+
+func (s cancellingPageSource) SearchPage(ctx context.Context, _ SearchParams, _ string) (Page, error) {
+	s.cancel()
+	return Page{}, ctx.Err()
+}
+
 func TestUnownedSearchContinuesPastFiftyOwnedRows(t *testing.T) {
 	source := &unownedFixture{total: 70}
 	classifier := func(_ context.Context, rows []DiscoveredWork) error {
