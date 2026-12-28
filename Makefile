@@ -140,9 +140,8 @@ dev-deploy:
 		codesign --force --sign "$(DEV_CODESIGN_IDENTITY)" \
 			--identifier "$(DEV_CODESIGN_IDENTIFIER)" "$(DEV_BIN).new"; \
 	fi
-	@# macOS SIGKILLs an overwritten signed-binary inode; rm then mv for a fresh one.
-	rm -f $(DEV_BIN)
-	mv $(DEV_BIN).new $(DEV_BIN)
+	@# Rename the fresh inode over the old one without a gap in the host symlink target.
+	mv -f "$(DEV_BIN).new" "$(DEV_BIN)"
 	@# Reinstall a matching service before any client can start an unmanaged daemon.
 	$(DEV_BIN) daemon stop --deploy
 	@# Pins the host symlink to $(DEV_BIN) (this binary) — stable across brew upgrades.

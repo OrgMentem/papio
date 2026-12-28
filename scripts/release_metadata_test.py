@@ -15,6 +15,28 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "release_metadata.py"
 
 
+class ExtensionVersionTest(unittest.TestCase):
+    def test_invalid_bump_leaves_both_versions_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            extension = Path(directory) / "extension"
+            extension.mkdir()
+            files = [extension / name for name in ("manifest.json", "package.json")]
+            original = '{\n  "version": "1.2.3"\n}\n'
+            for path in files:
+                path.write_text(original, encoding="utf-8")
+            for version in ("1.2", "1.2.3.4", "01.2.3", "0.0.0", "1.2.65536"):
+                with self.subTest(version=version):
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), "bump-extension",
+                         "--repo-root", directory, "--version", version],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("bump-extension:", result.stderr)
+                    for path in files:
+                        self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+
 class ReleaseManifestTest(unittest.TestCase):
     def test_records_the_bundled_zotio_version(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -60,7 +82,8 @@ class BundledZotioCompatibilityTest(unittest.TestCase):
     ]
 
     def compat(
-        self, capabilities: object, version: str = "zotio 0.36.0-8-geaf5a5d3"
+        self, capabilities: object, version: str = "zotio 0.36.0-8-geaf5a5d3",
+        papio_version: str = "0.10.1",
     ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -104,7 +127,7 @@ class BundledZotioCompatibilityTest(unittest.TestCase):
                     "--repo-root",
                     str(root),
                     "--papio-version",
-                    "0.10.1",
+                    papio_version,
                     "--zotio-binary",
                     str(binary),
                 ],
@@ -112,6 +135,13 @@ class BundledZotioCompatibilityTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
+
+    def test_daemon_prerelease_at_stable_floor_is_too_old(self) -> None:
+        result = self.compat(self.CAPABILITIES, papio_version="0.1.0-rc.1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL extension daemon floor", result.stdout)
+        result = self.compat(self.CAPABILITIES, papio_version="0.1.0+build-1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_accepts_both_capability_output_shapes(self) -> None:
         for output in (self.CAPABILITIES, {"meta": {}, "results": self.CAPABILITIES}):
