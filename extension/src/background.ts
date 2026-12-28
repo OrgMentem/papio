@@ -15534,8 +15534,8 @@ export class Bridge {
           extension_version: this.deps.manifestVersion,
           adapter_versions: adapterVersions,
           browser: browserFamily,
-          // Every entry here is a capability the DAEMON gates a request on, so
-          // an omission is a silently dead feature rather than a parse error:
+          // The daemon uses these capabilities for request gating and session
+          // diagnostics. An omission can silently disable a feature:
           // `pdfGrabRefusalReason` (internal/browser/bridge.go) refuses a grab
           // with `extension_outdated` unless the SESSION advertised both
           // `pdf_grab_v1` and `effect_permit_v1`. `pdf_grab_v1` was missing
@@ -15564,6 +15564,9 @@ export class Bridge {
             ...(this.isFirefox() ? [] : [AGENT_ACTIONS_V2_FEATURE]),
             SESSION_SIGN_OUT_FEATURE,
             SUPPLEMENT_FEATURE,
+            // Distinguish an older unpacked worker with the same manifest and
+            // adapter versions from one that yields a blocked paper's slot.
+            "handoff_queue_yield_v1",
           ],
         },
         undefined,

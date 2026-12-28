@@ -17,6 +17,12 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Keep other papers moving while a site needs access.** The blocked
+  paper keeps its tab for recovery. It no longer holds a place ahead of
+  papers the browser can fetch. `papio browser sessions --json` shows
+  `handoff_queue_yield_v1` when the running extension supports this.
+- **Ignore late sign-in events from an old tab.** A redirect no longer
+  sends a paper away from a publisher page that needs site access.
 - **Stay on the article after library sign-in.** If the publisher confirms
   access to the requested article, *papio* looks for the PDF there instead
   of opening the library link again.
