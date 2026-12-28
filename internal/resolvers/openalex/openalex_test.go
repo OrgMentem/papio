@@ -48,6 +48,7 @@ func TestResolveVectors(t *testing.T) {
 		body        string
 		headers     map[string]string
 		wantURL     string
+		alternate   string
 		wantVersion string
 		wantLicense string
 		wantDirect  bool
@@ -55,8 +56,8 @@ func TestResolveVectors(t *testing.T) {
 		temporary   bool
 		retry       time.Duration
 	}{
-		{name: "best location", status: 200, body: best, wantURL: "https://best.example/article.pdf", wantVersion: resolver.VersionPublished, wantLicense: "cc-by", wantDirect: true},
-		{name: "null best fallback PDF", status: 200, body: fallback, wantURL: "https://pdf.example/first.pdf", wantVersion: resolver.VersionAccepted, wantLicense: "unknown", wantDirect: true},
+		{name: "best location", status: 200, body: best, wantURL: "https://best.example/article.pdf", alternate: "https://later.example/article.pdf", wantVersion: resolver.VersionPublished, wantLicense: "cc-by", wantDirect: true},
+		{name: "null best fallback PDF", status: 200, body: fallback, wantURL: "https://pdf.example/first.pdf", alternate: "https://pdf.example/second.pdf", wantVersion: resolver.VersionAccepted, wantLicense: "unknown", wantDirect: true},
 		{name: "missing license and version", status: 200, body: missing, wantURL: "https://best.example/article.pdf", wantVersion: resolver.VersionUnknown, wantLicense: "unknown", wantDirect: true},
 		{name: "invalid best PDF falls back", status: 200, body: invalidBest, wantURL: "https://pdf.example/fallback.pdf", wantVersion: resolver.VersionUnknown, wantLicense: "unknown", wantDirect: true},
 		{name: "best legal landing", status: 200, body: bestLanding, wantURL: "https://landing.example/best", wantVersion: resolver.VersionUnknown, wantLicense: "unknown"},
@@ -112,7 +113,13 @@ func TestResolveVectors(t *testing.T) {
 				}
 				return
 			}
-			if len(candidates) != 1 {
+			if tt.alternate != "" {
+				if len(candidates) != 2 || candidates[1].URL != tt.alternate || !candidates[1].Direct ||
+					candidates[1].ReuseLicense != "unknown" || candidates[1].Version != resolver.VersionUnknown ||
+					candidates[1].Authority != resolver.AuthorityExactEcho || candidates[1].Source != "openalex" {
+					t.Fatalf("wrong alternate: %#v", candidates)
+				}
+			} else if len(candidates) != 1 {
 				t.Fatalf("candidates = %#v, want one", candidates)
 			}
 			got := candidates[0]
@@ -123,6 +130,32 @@ func TestResolveVectors(t *testing.T) {
 				t.Fatalf("secret leaked in evidence: %#v", got.Evidence)
 			}
 		})
+	}
+}
+
+func TestResolveDistinctOpenCopies(t *testing.T) {
+	const body = `{"doi":"10.1000/example","open_access":{"is_oa":true},
+		"best_oa_location":{"is_oa":true,"pdf_url":"https://a.example/file"},
+		"locations":[
+			{"is_oa":true,"pdf_url":"https://a.example/file#page=1"},
+			{"is_oa":false,"pdf_url":"https://closed.example/file"},
+			{"is_oa":true,"pdf_url":"file:///bad"},
+			{"is_oa":true,"pdf_url":"https://b.example/file?token=SECRET","landing_page_url":"https://b.example/work","version":"acceptedVersion"},
+			{"is_oa":true,"pdf_url":"https://b.example/file?token=other"},
+			{"is_oa":true,"pdf_url":"https://c.example/file"}
+		]}`
+	client := clientFunc(func(*http.Request) (*http.Response, error) {
+		return responseFor(200, body, nil), nil
+	})
+	r := NewWithOptions(Options{Client: client, ContactEmail: "contact@example.org"})
+	got, err := r.Resolve(context.Background(), work.Work{DOI: "10.1000/example"})
+	if err != nil || len(got) != 3 || got[0].URL != "https://a.example/file" ||
+		got[1].URL != "https://b.example/file?token=SECRET" || got[2].URL != "https://b.example/file?token=other" {
+		t.Fatalf("copies = %#v, err = %v", got, err)
+	}
+	if got[1].Landing != "https://b.example/work" || got[1].Version != resolver.VersionAccepted ||
+		strings.Contains(strings.Join(got[1].Evidence, " "), "SECRET") {
+		t.Fatalf("alternate metadata = %#v", got[1])
 	}
 }
 

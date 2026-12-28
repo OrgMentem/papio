@@ -20,6 +20,7 @@ import (
 	"papio/internal/redact"
 	"papio/internal/resolver"
 	"papio/internal/resolvers/authormatch"
+	"papio/internal/resolvers/oalocation"
 	"papio/internal/sourcegate"
 	"papio/internal/work"
 )
@@ -205,38 +206,21 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 	if !record.isOpenAccess() {
 		return nil, nil
 	}
-	location, source, direct := chooseLocation(record.BestOALocation, record.Locations)
-	if location == nil {
-		return nil, nil
-	}
-	candidateURL := location.PDFURL
-	if !direct {
-		candidateURL = landingURL(location)
-	}
-	landing := landingURL(location)
 	confidence := 1.0
 	authority := resolver.AuthorityExactEcho
 	if search {
 		confidence = 0.75
 		authority = resolver.AuthoritySearch
 	}
-	candidate := resolver.Candidate{
-		Source: "openalex", URL: candidateURL, Landing: landing,
-		Version: mapVersion(location.Version), AccessBasis: resolver.AccessOpen,
-		ReuseLicense: reuseLicense(location.License), ExpectedMIME: expectedMIME(direct),
-		Direct: direct, IdentityConfidence: confidence, ResolvedWork: resolvedWork(record),
-		Authority: authority,
-		Evidence: []string{
-			"openalex lookup=" + lookup,
-			"openalex location=" + source,
-			"openalex oa_status=" + safeEvidenceValue(record.oaStatus()),
-			"openalex url=" + redact.URL(candidateURL),
-		},
+	resolved := resolvedWork(record)
+	var candidates []resolver.Candidate
+	for choice := range oalocation.Select(record.BestOALocation, record.Locations, pdfURL, landingURL) {
+		candidate := locationCandidate(record, resolved, choice, lookup, confidence, authority)
+		if resolver.ValidateCandidate(candidate) == nil {
+			candidates = append(candidates, candidate)
+		}
 	}
-	if err := resolver.ValidateCandidate(candidate); err != nil {
-		return nil, nil
-	}
-	return []resolver.Candidate{candidate}, nil
+	return candidates, nil
 }
 
 // lookupURL builds the works endpoint for whichever identifier the work
@@ -491,31 +475,15 @@ func (r *Resolver) ResolveSiblings(ctx context.Context, requested work.Work) ([]
 		if !record.isOpenAccess() {
 			continue
 		}
-		location, source, direct := chooseLocation(record.BestOALocation, record.Locations)
-		if location == nil {
-			continue
+		// Keep the sibling budget for distinct versions, not mirrors.
+		for choice := range oalocation.Select(record.BestOALocation, record.Locations, pdfURL, landingURL) {
+			candidate := locationCandidate(record, resolved, choice, "sibling", 0.6, resolver.AuthorityTypedRelation)
+			candidate.Evidence = append(candidate.Evidence, "openalex sibling_of="+safeEvidenceValue(canonicalDOI))
+			if resolver.ValidateCandidate(candidate) == nil {
+				candidates = append(candidates, candidate)
+				break
+			}
 		}
-		candidateURL := location.PDFURL
-		if !direct {
-			candidateURL = landingURL(location)
-		}
-		candidate := resolver.Candidate{
-			Source: "openalex", URL: candidateURL, Landing: landingURL(location),
-			Version: mapVersion(location.Version), AccessBasis: resolver.AccessOpen,
-			ReuseLicense: reuseLicense(location.License), ExpectedMIME: expectedMIME(direct),
-			Direct: direct, IdentityConfidence: 0.6, ResolvedWork: resolved, Authority: resolver.AuthorityTypedRelation,
-			Evidence: []string{
-				"openalex lookup=sibling",
-				"openalex sibling_of=" + safeEvidenceValue(canonicalDOI),
-				"openalex location=" + source,
-				"openalex oa_status=" + safeEvidenceValue(record.oaStatus()),
-				"openalex url=" + redact.URL(candidateURL),
-			},
-		}
-		if err := resolver.ValidateCandidate(candidate); err != nil {
-			continue
-		}
-		candidates = append(candidates, candidate)
 	}
 	return candidates, nil
 }
@@ -835,28 +803,32 @@ func identifierTail(raw string) string {
 	return path[strings.LastIndex(path, "/")+1:]
 }
 
-func chooseLocation(best *location, locations []location) (*location, string, bool) {
-	if best != nil && best.IsOA && validHTTPURL(best.PDFURL) {
-		return best, "best", true
+func locationCandidate(record workRecord, resolved work.Work, choice oalocation.Choice[location], lookup string, confidence float64, authority resolver.EvidenceAuthority) resolver.Candidate {
+	loc := choice.Location
+	return resolver.Candidate{
+		Source: "openalex", URL: choice.URL, Landing: landingURL(loc),
+		Version: mapVersion(loc.Version), AccessBasis: resolver.AccessOpen,
+		ReuseLicense: reuseLicense(loc.License), ExpectedMIME: expectedMIME(choice.Direct),
+		Direct: choice.Direct, IdentityConfidence: confidence, ResolvedWork: resolved,
+		Authority: authority,
+		Evidence: []string{
+			"openalex lookup=" + lookup,
+			"openalex location=" + choice.Source,
+			"openalex oa_status=" + safeEvidenceValue(record.oaStatus()),
+			"openalex url=" + redact.URL(choice.URL),
+		},
 	}
-	for i := range locations {
-		if locations[i].IsOA && validHTTPURL(locations[i].PDFURL) {
-			return &locations[i], "fallback_pdf", true
-		}
+}
+
+func pdfURL(loc *location) string {
+	if loc.IsOA && validHTTPURL(loc.PDFURL) {
+		return loc.PDFURL
 	}
-	if best != nil && best.IsOA && landingURL(best) != "" {
-		return best, "best_landing", false
-	}
-	for i := range locations {
-		if locations[i].IsOA && landingURL(&locations[i]) != "" {
-			return &locations[i], "fallback_landing", false
-		}
-	}
-	return nil, "", false
+	return ""
 }
 
 func landingURL(location *location) string {
-	if location == nil {
+	if !location.IsOA {
 		return ""
 	}
 	landing := strings.TrimSpace(location.LandingPageURL)

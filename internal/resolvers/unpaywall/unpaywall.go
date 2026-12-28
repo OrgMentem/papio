@@ -16,6 +16,7 @@ import (
 
 	"papio/internal/redact"
 	"papio/internal/resolver"
+	"papio/internal/resolvers/oalocation"
 	"papio/internal/work"
 )
 
@@ -69,9 +70,7 @@ func NewWithOptions(opts Options) *Resolver {
 // Name identifies this adapter to the resolver registry.
 func (*Resolver) Name() string { return "unpaywall" }
 
-// Resolve returns the best Unpaywall OA location, falling back to the first
-// OA location with a PDF. It keeps a legal landing URL when the chosen
-// location has no direct PDF URL.
+// Resolve returns open PDFs in preference order, or one legal landing page.
 func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver.Candidate, error) {
 	if r.client == nil {
 		return nil, errors.New("unpaywall: HTTP client is not configured")
@@ -143,38 +142,37 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 		return nil, nil
 	}
 
-	location, source, direct, candidateURL := chooseLocation(record.BestOALocation, record.OALocations)
-	if location == nil {
-		return nil, nil
+	resolved := resolvedWork(record)
+	var candidates []resolver.Candidate
+	for choice := range oalocation.Select(record.BestOALocation, record.OALocations, pdfURL, landingURL) {
+		loc := choice.Location
+		landing := choice.URL
+		if choice.Direct {
+			landing = firstValidURL(loc.URLForLandingPage, loc.URL, record.DOIURL)
+		}
+		candidate := resolver.Candidate{
+			Source:             "unpaywall",
+			URL:                choice.URL,
+			Landing:            landing,
+			Version:            mapVersion(loc.Version),
+			AccessBasis:        resolver.AccessOpen,
+			ReuseLicense:       reuseLicense(loc.License),
+			ExpectedMIME:       expectedMIME(choice.URL, choice.Direct),
+			Direct:             choice.Direct,
+			IdentityConfidence: 1,
+			Authority:          resolver.AuthorityExactEcho,
+			ResolvedWork:       resolved,
+			Evidence: []string{
+				"unpaywall location=" + choice.Source,
+				"unpaywall host_type=" + safeEvidenceValue(loc.HostType),
+				"unpaywall url=" + redact.URL(choice.URL),
+			},
+		}
+		if resolver.ValidateCandidate(candidate) == nil {
+			candidates = append(candidates, candidate)
+		}
 	}
-	landing := firstValidURL(location.URLForLandingPage, location.URL, record.DOIURL)
-	if !direct {
-		// A legal landing page is the candidate URL when no PDF is available.
-		landing = candidateURL
-	}
-
-	candidate := resolver.Candidate{
-		Source:             "unpaywall",
-		URL:                candidateURL,
-		Landing:            landing,
-		Version:            mapVersion(location.Version),
-		AccessBasis:        resolver.AccessOpen,
-		ReuseLicense:       reuseLicense(location.License),
-		ExpectedMIME:       expectedMIME(candidateURL, direct),
-		Direct:             direct,
-		IdentityConfidence: 1,
-		Authority:          resolver.AuthorityExactEcho,
-		ResolvedWork:       resolvedWork(record),
-		Evidence: []string{
-			"unpaywall location=" + source,
-			"unpaywall host_type=" + safeEvidenceValue(location.HostType),
-			"unpaywall url=" + redact.URL(candidateURL),
-		},
-	}
-	if err := resolver.ValidateCandidate(candidate); err != nil {
-		return nil, nil
-	}
-	return []resolver.Candidate{candidate}, nil
+	return candidates, nil
 }
 
 func (r *Resolver) endpointURL(doi string) (*url.URL, error) {
@@ -260,26 +258,12 @@ func matchesDOI(record response, requested string) bool {
 	return false
 }
 
-func chooseLocation(best *location, locations []location) (*location, string, bool, string) {
-	if best != nil && validHTTPURL(best.URLForPDF) {
-		return best, "best", true, strings.TrimSpace(best.URLForPDF)
-	}
-	for i := range locations {
-		if validHTTPURL(locations[i].URLForPDF) {
-			return &locations[i], "fallback_pdf", true, strings.TrimSpace(locations[i].URLForPDF)
-		}
-	}
-	if best != nil {
-		if landing := firstValidURL(best.URLForLandingPage, best.URL); landing != "" {
-			return best, "best_landing", false, landing
-		}
-	}
-	for i := range locations {
-		if landing := firstValidURL(locations[i].URLForLandingPage, locations[i].URL); landing != "" {
-			return &locations[i], "fallback_landing", false, landing
-		}
-	}
-	return nil, "", false, ""
+func pdfURL(loc *location) string {
+	return firstValidURL(loc.URLForPDF)
+}
+
+func landingURL(loc *location) string {
+	return firstValidURL(loc.URLForLandingPage, loc.URL)
 }
 
 func firstValidURL(values ...string) string {
