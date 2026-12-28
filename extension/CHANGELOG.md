@@ -17,6 +17,8 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **See which papers need site access.** The popup names the paper or
+  shows how many papers need each site. Open Settings for more sites.
 - **Paste a publisher link in Provider access.** *papio* shows only the
   hostname. Choose **Allow site** to request access to that HTTPS site.
 - **Follow Get PDF from Primo.** *papio* follows a DOI link directly or

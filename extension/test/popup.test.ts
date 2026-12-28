@@ -1581,6 +1581,7 @@ test("provider grant requests the exact normalized https origin and rejects path
           requested.push(permission);
           return true;
         },
+        contains: async () => true,
       },
     },
   });
@@ -1601,12 +1602,86 @@ test("provider grant for ScienceDirect also requests its PDF delivery host", asy
           requested.push(permission);
           return true;
         },
+        contains: async () => true,
       },
     },
   });
 
   expect(await grantProviderAccess("www.sciencedirect.com")).toBe(true);
   expect(requested).toEqual([{ origins: ["https://www.sciencedirect.com/*", "https://*.sciencedirectassets.com/*"] }]);
+});
+
+test("a first grant the browser did not apply is not reported as allowed", async () => {
+  Object.assign(globalThis, {
+    chrome: { permissions: { request: async () => true, contains: async () => false } },
+  });
+  expect(await grantProviderAccess("journals.sagepub.com")).toBe(false);
+});
+
+test("a paper blocked on site access names itself on the grant, not in the sign-in list", () => {
+  const doc = popupDocument();
+  renderNeedsAttention(
+    doc,
+    [
+      job({
+        job_id: "blocked",
+        status: "queued",
+        engagement_required: true,
+        parked_with_tab: true,
+        blocked_provider_host: "journals.sagepub.com",
+        expected: { title: "A blocked paper" },
+      }),
+      // A real sign-in still needs its own row beside the grant.
+      job({
+        job_id: "both",
+        status: "auth_pending",
+        blocked_provider_host: "proxy.example.edu",
+        expected: { title: "A sign-in paper" },
+      }),
+    ],
+    // The first three sites no longer hold up a paper.
+    ["old-a.example", "old-b.example", "old-c.example", "journals.sagepub.com", "proxy.example.edu"],
+  );
+  const rows = Array.from(doc.querySelectorAll("#needs-you-list .needs-you-item"));
+  expect(rows.map((row) => row.querySelector(".needs-you-paper")?.textContent)).toEqual([
+    "journals.sagepub.com", "proxy.example.edu", "old-a.example",
+  ]);
+  expect(rows[0]?.querySelector(".needs-you-detail")?.textContent).toBe("Needed for: A blocked paper");
+  expect(rows[2]?.querySelector(".needs-you-detail")).toBeNull();
+  const signIns = Array.from(doc.querySelectorAll(".institution-session-waiting-title"));
+  expect(signIns.map((node) => node.textContent)).toEqual(["A sign-in paper"]);
+});
+
+test("a refusal after a repaint reaches the visible row and leaves it ready to retry", async () => {
+  const doc = popupDocument();
+  const { promise, resolve } = Promise.withResolvers<boolean>();
+  const render = (): void =>
+    renderNeedsAttention(doc, [], ["a-b.example", "a.b.example"], undefined, [], undefined, () => promise);
+  render();
+  doc.querySelector<HTMLButtonElement>("#needs-you-list button")!.click();
+  render();
+  (doc.activeElement as HTMLElement | null)?.blur();
+  resolve(false);
+  await flushMicrotasks();
+  const rows = Array.from(doc.querySelectorAll("#needs-you-list .needs-you-item"));
+  const button = rows[0]!.querySelector("button")!;
+  expect(button.disabled).toBe(false);
+  expect(button.textContent).toBe("Allow");
+  expect(doc.activeElement).toBe(button);
+  expect(rows[0]!.querySelector(".popup-result")?.textContent).toContain("Not allowed");
+  expect(rows[1]!.querySelector<HTMLElement>(".popup-result")?.hidden).toBe(true);
+});
+
+test("the current paper says it waits for site access only while the site is still blocked", () => {
+  const doc = popupDocument();
+  const page = { ...binding(), doi: "10.1234/blocked" };
+  const blockedJob = job({ blocked_provider_host: "journals.sagepub.com", expected: { doi: "10.1234/blocked" } });
+  const standing = (blockedProviderHosts: string[]): string | null | undefined => {
+    renderPageContext(doc, page, [blockedJob], undefined, [], {}, false, { blockedProviderHosts });
+    return doc.getElementById("page-acquire-live-status")?.textContent;
+  };
+  expect(standing(["journals.sagepub.com"])).toBe("Waiting for access to journals.sagepub.com");
+  expect(standing([])).not.toContain("access to");
 });
 
 test("opens the singleton inbox through the broker when it acknowledges", async () => {
@@ -4770,11 +4845,10 @@ test("browser blockers keep their three row classes in order and invent no Downl
   // Three rows of three different kinds: one instruction cannot honestly
   // describe them, so the message counts instead of instructing.
   expect(doc.getElementById("needs-you-message")?.textContent).toBe("3 things to clear here");
-  // The overflow route is stated once, by the control that carries it.
-  const overflow = Array.from(doc.querySelectorAll("#needs-you-list button")).filter(
-    (node) => node.textContent === "2 more in inbox",
-  );
-  expect(overflow).toHaveLength(1);
+  // The overflow route is stated once, by the control that carries it. Sites
+  // go to Settings: the inbox has no way to allow one.
+  const overflow = Array.from(doc.querySelectorAll("#needs-you-list > button"));
+  expect(overflow.map((node) => node.textContent)).toEqual(["2 more sites in Settings"]);
   expect(doc.getElementById("needs-you-message")?.textContent).not.toContain("more in inbox");
   // No Downloads projection exists in the store, so no Downloads row may appear.
   expect(doc.getElementById("needs-you-section")?.textContent).not.toMatch(/download/i);

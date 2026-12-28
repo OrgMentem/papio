@@ -1917,6 +1917,11 @@ function renderWaitingOnSignIn(
   }
 }
 
+/** The painter of each blocker button now in the document. A repaint can replace
+ * the row while its operation is still in flight, so the settling click must
+ * reach the row the researcher sees, not the detached one it came from. */
+const blockerPainters = new WeakMap<Element, () => void>();
+
 /** One row builder for every Needs-you blocker.
  *
  * All three blocker kinds had the same hand-rolled pending/label/error dance
@@ -1931,6 +1936,9 @@ function appendBlockerRow(
     operationKey: string;
     ownerKey: string;
     title: string;
+    /** A visible fact the title and button cannot carry, such as the paper
+     * that waits on this row. */
+    detail?: string | undefined;
     /** Why this row exists. It rides the control it explains — `title` for
      * hover, a drawn-nowhere companion for `aria-describedby` so keyboard and
      * screen-reader users are not left with hover-only meaning — instead of
@@ -1945,22 +1953,38 @@ function appendBlockerRow(
     run: () => Promise<{ text: string; tone: PopupFeedbackTone } | null>;
   },
 ): void {
+  // One "_" per replaced character keeps `a-b.example` and `a.b.example` apart.
+  const idSuffix = spec.operationKey.replace(/[^A-Za-z0-9_-]/g, "_");
   const row = doc.createElement("div");
   row.className = "needs-you-item";
   const copy = doc.createElement("div");
   copy.className = "needs-you-copy";
   const title = doc.createElement("p");
   title.className = "needs-you-paper";
+  title.id = `needs-you-title-${idSuffix}`;
   title.textContent = spec.title;
   copy.append(title);
+  const describedBy: string[] = [];
+  if (spec.detail !== undefined) {
+    const detail = doc.createElement("p");
+    detail.className = "needs-you-detail";
+    detail.id = `needs-you-detail-${idSuffix}`;
+    detail.textContent = spec.detail;
+    copy.append(detail);
+    describedBy.push(detail.id);
+  }
   const result = doc.createElement("p");
   result.className = "popup-result";
   result.hidden = true;
   const button = doc.createElement("button");
   button.className = "ghost";
   button.type = "button";
+  // The id lets refresh() return keyboard focus to this control after a
+  // repaint. The title joins the name because several rows can say "Allow".
+  button.id = `needs-you-action-${idSuffix}`;
+  button.setAttribute("aria-labelledby", `${button.id} ${title.id}`);
   if (spec.reasonElementID !== undefined) {
-    button.setAttribute("aria-describedby", spec.reasonElementID);
+    describedBy.push(spec.reasonElementID);
   } else if (spec.reason !== undefined) {
     // `hidden`, not `.visually-hidden`: aria-describedby reads a display:none
     // target, so the reason reaches keyboard and screen-reader users exactly
@@ -1968,12 +1992,13 @@ function appendBlockerRow(
     // between the row title and the button.
     const reason = doc.createElement("p");
     reason.hidden = true;
-    reason.id = `needs-you-reason-${spec.operationKey.replace(/[^A-Za-z0-9_-]+/g, "-")}`;
+    reason.id = `needs-you-reason-${idSuffix}`;
     reason.textContent = spec.reason;
     copy.append(reason);
     button.title = spec.reason;
-    button.setAttribute("aria-describedby", reason.id);
+    describedBy.push(reason.id);
   }
+  if (describedBy.length > 0) button.setAttribute("aria-describedby", describedBy.join(" "));
 
   const paint = (): void => {
     const state = popupOperation(doc, spec.operationKey);
@@ -1981,6 +2006,15 @@ function appendBlockerRow(
     button.textContent = pending ? spec.pendingLabel : spec.idleLabel;
     button.disabled = pending;
     paintPopupResult(result, state?.phase === "result" ? state : undefined);
+  };
+  blockerPainters.set(button, paint);
+  const paintLive = (): void => {
+    const live = doc.getElementById(button.id);
+    if (live === null) return;
+    blockerPainters.get(live)?.();
+    // Disabling the clicked button dropped its focus. Give it back for a retry,
+    // unless the researcher has moved on.
+    if (doc.activeElement === doc.body) live.focus({ preventScroll: true });
   };
 
   button.addEventListener("click", () => {
@@ -1993,7 +2027,7 @@ function appendBlockerRow(
         if (!finishPopupOperation(doc, spec.operationKey, generation, outcome === null ? null : { ownerKey: spec.ownerKey, ...outcome })) {
           return;
         }
-        paint();
+        paintLive();
         if (outcome !== null) announcePopupOperation(doc, outcome.text);
       },
       () => {
@@ -2001,7 +2035,7 @@ function appendBlockerRow(
         if (!finishPopupOperation(doc, spec.operationKey, generation, { ownerKey: spec.ownerKey, text, tone: "degraded" })) {
           return;
         }
-        paint();
+        paintLive();
         announcePopupOperation(doc, text);
       },
     );
@@ -2023,8 +2057,9 @@ const CHALLENGE_REASSURANCE = "Solve the check in the open tab — papio resumes
 /** Render durable browser actions that need a user gesture: a security check,
  * provider permission grants, and one auth retry.
  *
- * Exactly three row classes, in that order, capped at three rows plus an
- * overflow link. There is deliberately no Downloads row: no browser-local
+ * Exactly three row classes, in that order, capped at three rows plus overflow
+ * links. Sites overflow to Settings, which lists every waiting site; the inbox
+ * has no site access control. There is deliberately no Downloads row: no browser-local
  * Downloads projection exists in `StoreShape`, and inferring one from daemon
  * prose would put a control here that cannot act. Downloads actions stay in the
  * durable inbox.
@@ -2057,10 +2092,31 @@ export function renderNeedsAttention(
   ) {
     return;
   }
+  const papersByHost = new Map<string, ActiveJob[]>();
+  for (const job of jobs) {
+    const host = publisherHost(job.blocked_provider_host ?? "");
+    if (host === undefined) continue;
+    const papers = papersByHost.get(host);
+    if (papers === undefined) papersByHost.set(host, [job]);
+    else papers.push(job);
+  }
+  // Sites that hold up a paper come first: a site can stay listed after its
+  // paper ends, and must not push a useful grant into the overflow.
+  const blocked = [...new Set(blockedProviderHosts.map(publisherHost))]
+    .filter(
+      (host): host is string => !!host && (!publisherAccess || !coveringPattern(`https://${host}/*`, publisherAccess.origins)),
+    )
+    .sort((a, b) => Number(papersByHost.has(b)) - Number(papersByHost.has(a)));
+  // A paper parked on missing site access is not waiting for a sign-in, and
+  // Focus cannot unblock it. A real `auth_pending` paper needs both.
+  const waitingOnAccess = new Set(
+    blocked.flatMap((host) => papersByHost.get(host) ?? []).filter((job) => job.status !== "auth_pending"),
+  );
   const pending = jobs.filter(
     (job) =>
       (job.status === "auth_pending" || job.engagement_required === true) &&
-      job.challenge_blocked !== true,
+      job.challenge_blocked !== true &&
+      !waitingOnAccess.has(job),
   );
   renderWaitingOnSignIn(doc, pending, onFocus, authDemand);
   const challengeJobs = jobs.filter(
@@ -2069,9 +2125,6 @@ export function renderNeedsAttention(
       typeof job.challenge_host === "string" &&
       job.challenge_host.trim().length > 0 &&
       job.tab_id >= 0,
-  );
-  const blocked = [...new Set(blockedProviderHosts.map(publisherHost))].filter(
-    (host): host is string => !!host && (!publisherAccess || !coveringPattern(`https://${host}/*`, publisherAccess.origins)),
   );
   const stalled = [
     ...new Set(authStalledJobs.filter((jobID) => typeof jobID === "string" && jobID.length > 0)),
@@ -2082,9 +2135,9 @@ export function renderNeedsAttention(
     0,
     Math.max(0, 3 - visibleChallenges.length - visibleStalled.length),
   );
-  const overflowCount =
+  const siteOverflow = blocked.length - visibleBlocked.length;
+  const paperOverflow =
     challengeJobs.length - visibleChallenges.length +
-    blocked.length - visibleBlocked.length +
     stalled.length - visibleStalled.length;
   section.hidden = challengeJobs.length === 0 && blocked.length === 0 && stalled.length === 0;
   list.replaceChildren();
@@ -2144,11 +2197,19 @@ export function renderNeedsAttention(
   }
 
   for (const host of visibleBlocked) {
+    const papers = papersByHost.get(host) ?? [];
+    const detail =
+      papers.length === 0
+        ? undefined
+        : papers.length === 1
+          ? `Needed for: ${handoffPaperLabel(papers[0]!)}`
+          : `Needed for ${papers.length} papers`;
     if (publisherAccess === null) {
       appendBlockerRow(doc, list, {
         operationKey: `provider:${host}`,
         ownerKey: host,
         title: host,
+        detail,
         reason: "Could not check site access. Open settings to check again.",
         idleLabel: "Settings",
         pendingLabel: "Opening…",
@@ -2164,6 +2225,7 @@ export function renderNeedsAttention(
       operationKey: `provider:${host}`,
       ownerKey: host,
       title: host,
+      detail,
       reason: restore
         ? `Previously allowed. Restore HTTPS access to ${host} only.`
         : "papio needs your permission to reach this source.",
@@ -2173,18 +2235,27 @@ export function renderNeedsAttention(
         const granted = await onGrantProvider(host, restore);
         return granted
           ? { text: "Allowed", tone: "success" }
-          : { text: "Not allowed — try again", tone: "degraded" };
+          : { text: "Not allowed — try again, or check site access in Settings", tone: "degraded" };
       },
     });
   }
 
-  if (overflowCount > 0) {
+  const appendOverflow = (id: string, text: string, open: () => Promise<void>): void => {
     const more = doc.createElement("button");
+    more.id = id;
     more.type = "button";
     more.className = "ghost needs-you-more";
-    more.textContent = `${overflowCount} more in inbox`;
-    more.addEventListener("click", () => void openInbox());
+    more.textContent = text;
+    more.addEventListener("click", () => void open());
     list.append(more);
+  };
+  if (paperOverflow > 0) appendOverflow("needs-you-more-papers", `${paperOverflow} more in inbox`, openInbox);
+  if (siteOverflow > 0) {
+    appendOverflow(
+      "needs-you-more-sites",
+      `${siteOverflow} more ${siteOverflow === 1 ? "site" : "sites"} in Settings`,
+      openOptions,
+    );
   }
 }
 
@@ -3019,7 +3090,16 @@ function liveStatusText(
   job: ActiveJob,
   activity: ActivityEntryPayload | undefined,
   pendingDelivery: PendingDelivery | undefined,
+  siteAccessMissing: boolean,
 ): { text: string; detail: string; timestamp: number; stale: boolean } {
+  if (siteAccessMissing) {
+    return {
+      text: `Waiting for access to ${job.blocked_provider_host}`,
+      detail: "",
+      timestamp: job.offered_at,
+      stale: false,
+    };
+  }
   const now = Date.now();
   const activityTimestamp = activity === undefined ? NaN : Date.parse(activity.at);
   const fallbackTimestamp = Number.isFinite(job.offered_at) && job.offered_at > 0 ? job.offered_at : now;
@@ -3125,6 +3205,7 @@ function renderLiveAcquisition(
   actions: PopupLiveActions,
   currentTabID?: number,
   sessionWarm = false,
+  blockedProviderHosts: readonly string[] = [],
 ): void {
   const card = doc.getElementById("page-acquire-live");
   const title = doc.getElementById("page-acquire-live-title");
@@ -3148,11 +3229,18 @@ function renderLiveAcquisition(
   title.hidden = knownTitle === "";
   const onJobTab =
     currentTabID !== undefined && Number.isFinite(job.tab_id) && job.tab_id === currentTabID;
-  const live = liveStatusText(job, latest, delivery);
+  // The worker drops a host from the list on a grant but keeps the job's
+  // marker until it resumes, so only both together mean access is missing.
+  const siteAccessMissing =
+    delivery === undefined &&
+    job.status !== "auth_pending" &&
+    job.blocked_provider_host !== undefined &&
+    blockedProviderHosts.includes(job.blocked_provider_host);
+  const live = liveStatusText(job, latest, delivery, siteAccessMissing);
   // A verified-warm session outranks a stale auth_pending echo, and the user
   // standing ON the job's tab needs page truth, not a Go-to-tab loop.
   const warm =
-    sessionWarm && latest?.kind === "browser.auth_pending"
+    !siteAccessMissing && sessionWarm && latest?.kind === "browser.auth_pending"
       ? onJobTab
         ? "Signed in — a download from this tab is adopted automatically"
         : "Signed in — papio retries this shortly"
@@ -4019,7 +4107,7 @@ export function renderPageContext(
   activityEntries: readonly ActivityEntryPayload[] = [],
   liveActions: PopupLiveActions = {},
   sessionWarm: PopupSessionWarmth = false,
-  daemon: Pick<StoreShape, "connectionStatus" | "daemonFeatures"> = {},
+  daemon: Pick<StoreShape, "connectionStatus" | "daemonFeatures" | "blockedProviderHosts"> = {},
 ): void {
   const rail = doc.getElementById("current-page-actions");
   const section = doc.getElementById("page-acquire");
@@ -4155,6 +4243,7 @@ export function renderPageContext(
             knownJob.status === "auth_pending" ||
             knownJob.waiting_for_session === true,
         ),
+        daemon.blockedProviderHosts,
       );
       section.hidden = false;
     } else if (send.kind === "refused") {
@@ -4229,6 +4318,7 @@ export function renderPageContext(
         inFlightJob.status === "auth_pending" ||
         inFlightJob.waiting_for_session === true,
     ),
+    daemon.blockedProviderHosts,
   );
   section.hidden = false;
   restorePendingRailState(doc, button, page, "doi", section, status);
@@ -4482,7 +4572,9 @@ export async function refresh(): Promise<void> {
     retryAuthStalled,
     async (host, restore) => {
       const granted = await grantProviderAccess(host, restore);
-      if (granted) await refresh();
+      // The repaint must not decide the result: a failed read would report a
+      // completed grant as a failure.
+      if (granted) refresh().catch((e) => console.debug("papio: popup refresh failed", e));
       return granted;
     },
     session?.authDemand ?? [],
@@ -4642,16 +4734,14 @@ export async function grantProviderAccess(host: string, restore = false): Promis
   const normalized = publisherHost(host);
   if (!normalized) return false;
   const origin = `https://${normalized}/*`;
-  if (restore) {
-    // No delivery domains or wildcards on a restore. A prompt result alone
-    // does not prove the browser now allows this site.
-    const request = { origins: [origin] };
-    await chrome.permissions.request(request).catch(() => false);
-    return chrome.permissions.contains(request);
-  }
   // A provider's delivery hosts (ScienceDirect's signed PDF viewer) come with
-  // it, or the browser never shows papio that PDF response.
-  return chrome.permissions.request({ origins: [origin, ...deliveryOriginsForHost(normalized)] });
+  // a first grant, or the browser never shows papio that PDF response. A
+  // restore asks for no delivery domains or wildcards.
+  const origins = restore ? [origin] : [origin, ...deliveryOriginsForHost(normalized)];
+  // Keep the request first, inside the click. Its result alone does not prove
+  // that the browser now allows this site.
+  await chrome.permissions.request({ origins }).catch(() => false);
+  return chrome.permissions.contains({ origins: [origin] });
 }
 
 export async function openOptions(): Promise<void> {
