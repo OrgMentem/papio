@@ -12139,12 +12139,56 @@ test("IdP navigation emits auth_pending once and never leaks the URL/host", asyn
 // The landing that resolves an institutional route arrives as ONE tab-update
 // event, and `finalizeAuthReturn` consumes it. Its last act is the classify
 // that grabs the PDF (`maybeClassify`) — unless the federated redrive branch
-// fires first, which it does whenever a route was issued and the landing
-// completed. That branch re-navigates the SAME tab to the offer URL and
+// fires first, when a route completed without proof of article access.
+// That branch re-navigates the SAME tab to the offer URL and
 // returns, betting the resulting navigation will classify. When the offer URL
 // resolves to the page the tab is already displaying, Chrome fires no
 // tab-update at all, so the bet is lost silently and the drive is left
 // standing on a fully-rendered article until it times out.
+for (const access of ["entitled", "signed_in"]) {
+  test(`a federated return from a DOI route preserves only an entitled article: ${access}`, async () => {
+    const h = makeHarness({
+      ...emptyStore(),
+      authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 },
+    });
+    const jobID = "job_doi_return";
+    const landing = `https://${PROVIDER_HOST}/doi/10.1234/example`;
+    h.deps.adapterSpecs.push(PROVIDER_ADAPTER);
+    h.deps.permissions.contains = async () => true;
+    await h.bridge.start();
+    await h.port.inbound(helloAck({
+      features: ["handoff_link_v1", AUTH_CLAIM, "institution_name_v1", "session_evidence_v1"],
+      resolver_origins: [EVIDENCED_ORIGIN],
+    }));
+    const offer = jobOfferForHosts(jobID, ["doi.org", "resolver.example.edu"], DOI_ROUTE_URL) as { payload: Record<string, unknown> };
+    Object.assign(offer.payload, { requires_auth: true, institution_name: "Example University", expected: { doi: "10.1234/example" } });
+    await h.port.inbound(offer);
+    const tabID = findByJob(h.backend.store, jobID)!.tab_id;
+    Reflect.get(h.bridge, "federatedLoginRouted").add(jobID);
+    await h.tabs.userNavigate(tabID, "https://idp.example.edu/sso");
+    await h.tabs.completeNavigation(tabID, "https://idp.example.edu/sso");
+    const planned: number[] = [];
+    h.deps.scripting.executeScript = async (injection) => {
+      if (injection.func.name === "publisherAccess") return [{ result: access }];
+      if (injection.func === assessDrivenPage) return [{ result: { kind: "normal" } }];
+      if (injection.func === planExecution) {
+        planned.push(injection.target.tabId);
+        return plannerResult(injection, {
+          kind: "article", adapter_id: "provider", adapter_version: "1.0.0", evidence: ["rule:article matched"],
+        });
+      }
+      return [];
+    };
+    h.tabs.updates.splice(0);
+    await h.tabs.completeNavigation(tabID, landing);
+    await settle();
+    expect(h.frames().some(f => f.type === "auth_returned")).toBe(true);
+    expect(h.frames().some(f => f.type === "session_evidence" && f.payload["evidence"] === "warm_verified")).toBe(true);
+    expect(h.tabs.updates.some(u => u.properties.url === DOI_ROUTE_URL)).toBe(access === "signed_in");
+    if (access === "entitled") expect(planned).toContain(tabID);
+  });
+}
+
 test("a provider landing that completes an institutional route still classifies when the redrive is a no-op navigation", async () => {
   const h = makeHarness();
   const jobID = "job_redrive_classify";

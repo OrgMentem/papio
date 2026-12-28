@@ -16905,7 +16905,7 @@ export class Bridge {
   /** A named publisher access banner is independent of both the IdP return
    * and the adapter verdict. The agent can own every effect on this tab;
    * this read-only check must not compete with it for navigation. */
-  private async observePublisherAccess(job: ActiveJob, url: string): Promise<void> {
+  private async observePublisherAccess(job: ActiveJob, url: string): Promise<PublisherAccess | undefined> {
     const name = this.institutionNames.get(job.job_id);
     if (!name || !this.holderRole() || !this.hasDelegatedAuthority(job) ||
       !this.store.daemonFeatures?.includes(INSTITUTION_NAME_FEATURE) ||
@@ -16954,6 +16954,7 @@ export class Bridge {
       generation === this.portGeneration && findByJob(this.store, job.job_id)?.tab_id === job.tab_id)
       void this.emitClaimObservation(job.job_id, job.tab_id, "entitled_landing", true);
     await this.drainQueuedHandoffs(origin, undefined, false);
+    return access;
   }
 
   /** A tracked landing can request a resolver check. It does not prove
@@ -20773,7 +20774,7 @@ export class Bridge {
       now,
     );
     if (!institutionalSession) await this.recordOpenAccessLanding(job);
-    await this.observePublisherAccess(job, url);
+    const access = await this.observePublisherAccess(job, url);
     const completedFederatedSignIn =
       institutionalSession ||
       this.federatedLoginOperatorNavigated.has(jobID) ||
@@ -20786,7 +20787,11 @@ export class Bridge {
       completedFederatedSignIn &&
       !this.federatedReDriven.has(jobID)
     ) {
-      return this.redriveResolver(jobID, tabID, openurl);
+      // The resolver can send us back to sign-in even though the publisher
+      // already shows the requested work. A session banner alone is not enough.
+      if (access !== "entitled") return this.redriveResolver(jobID, tabID, openurl);
+      this.federatedLoginOperatorNavigated.delete(jobID);
+      this.federatedReDriven.add(jobID);
     }
 
     await this.maybeClassify(jobID, host);
@@ -27574,9 +27579,12 @@ type InboxRuntimeReply =
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+type PublisherAccess = "signed_in" | "entitled";
+
 // Injected into the isolated world. Match the entire visible attribution,
 // never an author affiliation, a login invitation or an arbitrary mention.
-function publisherAccess(url: string, institution: string, doi: string): "signed_in" | "entitled" | undefined {
+function publisherAccess(url: string, institution: string, doi: string): PublisherAccess | undefined {
   if (location.href !== url || !document.body) return;
   // SAGE includes the closed login panel even on entitled article pages.
   // A rendered credential prompt still takes precedence over the banner.
