@@ -314,6 +314,30 @@ test("a prior exact grant never overrides current wildcard access or a failed pe
   expect(unknown.permissionRequests).toEqual([]);
 });
 
+test("pasting a publisher link previews just its host and discards private URL details before requesting access", async () => {
+  const page = await optionsDocument();
+  const input = page.document.querySelector<HTMLInputElement>("#publisher-host")!;
+  const submit = enterHost(page, "previous.example");
+  const paste = (text: string) => {
+    const event = new Event("paste", { cancelable: true });
+    Object.assign(event, { clipboardData: { getData: () => text } });
+    input.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  };
+  for (const authority of ["user@press.example", "press.example:443", "*.example", "press.example\\@other.example", "press.example\nhttps://other.example"]) {
+    paste(`https://${authority}/article`);
+    expect(input.value).toBe("");
+    expect(submit.disabled).toBe(true);
+  }
+  paste("https://Journals.Press.example/article?token=private#section");
+  expect(input.value).toBe("journals.press.example");
+  expect(page.document.getElementById("publisher-scope")?.textContent).toContain("https://journals.press.example/*");
+  expect(page.permissionRequests).toEqual([]);
+  submit.click();
+  expect(page.permissionRequests).toEqual([["https://journals.press.example/*"]]);
+  await settle();
+});
+
 test("never expands a typed site into a wildcard, URL, port, credential or delivery grant", async () => {
   const page = await optionsDocument();
   for (const value of ["*", "*.example.org", "https://*/*", "http://example.org", "example.org:443", "user@example.org", "example.org/path", "example.org?x", "example..org", "127.0.0.1", "localhost"]) {

@@ -17,6 +17,8 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Paste a publisher link in Provider access.** *papio* shows only the
+  hostname. Choose **Allow site** to request access to that HTTPS site.
 - **Follow Get PDF from Primo.** *papio* follows a DOI link directly or
   through OpenAthens when the record and link match the requested DOI.
   It keeps the paper in the same tab.

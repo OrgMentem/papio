@@ -969,6 +969,19 @@ async function changeSite(origin: string, revoke: boolean): Promise<void> {
   }
 }
 
+// Reduce a pasted article link before it enters the field. Validate the raw
+// authority so URL normalization cannot hide credentials or a default port.
+publisherInput.addEventListener("paste", (event) => {
+  const text = event.clipboardData?.getData("text/plain").trim();
+  if (!text || !/^https:\/\//i.test(text)) return;
+  event.preventDefault();
+  const authority = /^https:\/\/([^/?#]+)(?:[/?#]|$)/i.exec(text)?.[1];
+  const host = authority && !/[\s\\]/.test(text) && publisherHost(authority);
+  publisherInput.value = host || "";
+  publisherNotice();
+  previewPublisher();
+  if (!host) publisherNotice("Paste one HTTPS link without credentials or a port, or enter the publisher hostname.");
+});
 publisherInput.addEventListener("input", () => {
   publisherNotice();
   previewPublisher();
