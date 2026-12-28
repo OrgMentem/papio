@@ -258,6 +258,20 @@ func (js *Store) CurrentProfileEvidence(ctx context.Context, profileID string, p
 	return o, true, nil
 }
 
+// WarmProbeAfterReturn reports independent page evidence for diagnostics and
+// route preference only. A timing frame cannot authorize sharing a sign-in.
+func (js *Store) WarmProbeAfterReturn(ctx context.Context, returned ProfileEvidenceObservation) (bool, error) {
+	var found bool
+	err := js.S.DB().QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM profile_evidence
+		WHERE institution_profile_id=? AND institution_profile_revision=?
+		  AND browser_holder_generation=? AND verdict='warm_verified' AND source='probe'
+		  AND producer_observed_at > ? AND daemon_received_at > ?)`,
+		returned.InstitutionProfileID, returned.InstitutionProfileRevision,
+		returned.BrowserHolderGeneration, returned.DaemonReceivedAt, returned.DaemonReceivedAt).Scan(&found)
+	return found, err
+}
+
 // HumanGateType is the closed typed attention vocabulary from ADR-0022.
 type HumanGateType string
 

@@ -167,6 +167,52 @@ func TestResolverLateConnection(t *testing.T) {
 	}
 }
 
+func TestResolverReturnNeedsFreshProbeForPreference(t *testing.T) {
+	b := resolverBridge(t)
+	ctx := context.Background()
+	runSync(t, b, hello())
+	observe := func(id string, verdict job.ProfileEvidenceVerdict, at time.Time) {
+		t.Helper()
+		ok, _, err := b.recordProfileEvidence(ctx, id, "b", "", verdict, job.ProfileEvidenceProbe, at.Format(time.RFC3339Nano))
+		if err != nil || !ok {
+			t.Fatalf("record %s: accepted=%v err=%v", id, ok, err)
+		}
+	}
+	check := func(want string, evidence job.ProfileEvidenceVerdict) {
+		t.Helper()
+		r, err := b.ResolverReadiness(ctx, "b")
+		if err != nil || r.Evidence != evidence || r.Shared != "" {
+			t.Fatalf("readiness=%+v err=%v, want %s without sharing", r, err, evidence)
+		}
+		if got := b.svc.PreferredResolver(ctx, handoffWork(), []string{"a", "b"}); got != want {
+			t.Fatalf("preferred %s, want %s", got, want)
+		}
+	}
+	before := time.Now().Add(-time.Minute)
+	observe("return", job.ProfileEvidenceAuthReturned, before)
+	check("a", job.ProfileEvidenceAuthReturned)
+	observe("delayed", job.ProfileEvidenceWarmVerified, before)
+	check("a", job.ProfileEvidenceAuthReturned)
+	observe("fresh", job.ProfileEvidenceWarmVerified, time.Now())
+	check("b", job.ProfileEvidenceWarmVerified)
+	observe("logout", job.ProfileEvidenceSignedOut, time.Now())
+	check("a", job.ProfileEvidenceSignedOut)
+}
+
+func TestResolverFallbackPrefersUntestedOverSignedOut(t *testing.T) {
+	b := resolverBridge(t)
+	id := automaticHandoff(t, b, "")
+	runSync(t, b, hello())
+	runSync(t, b, inFrame(t, protocol.MsgSessionEvidence, "", map[string]any{
+		"evidence": "signed_out", "origin_hint": "https://a.example.edu", "at": time.Now().UTC().Format(time.RFC3339Nano),
+	}))
+	runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "no_entitlement"}))
+	row, err := b.jobs.Get(context.Background(), id)
+	if err != nil || row.Policy.Resolver != "b" {
+		t.Fatalf("fallback ignored sign-out: row=%+v err=%v", row, err)
+	}
+}
+
 func TestResolverWarmEvidenceExpires(t *testing.T) {
 	b := resolverBridge(t)
 	now := time.Now().UTC()

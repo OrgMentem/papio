@@ -4,7 +4,6 @@ package browser
 
 import (
 	"context"
-	"time"
 
 	"papio/internal/app"
 	"papio/internal/config"
@@ -31,29 +30,25 @@ func (b *Bridge) resolverAvailabilityLocked(ctx context.Context, names []string)
 	}
 	now := b.now()
 	for name, rank := range ranks {
+		// Keep a connected, signed-out route above a disconnected one,
+		// but below an untested shared browser.
 		if rank == 3 {
+			ranks[name] = 5
+			continue
+		}
+		ranks[name] = rank + 1
+		s := b.resolverSession(name, false, now)
+		if s == nil || s != b.arbitration.holderSession() || s.affinity.declared && s.affinity.resolver != resolverProfileKey(name) {
+			continue
+		}
+		evidence, shared, err := b.resolverEvidence(ctx, name, b.arbitration.generation(), now)
+		if err != nil {
+			continue
+		}
+		switch {
+		case evidence == job.ProfileEvidenceWarmVerified || shared != "":
 			ranks[name] = 4
-			continue
-		}
-		if b.resolverSession(name, false, now) != b.arbitration.holderSession() {
-			continue
-		}
-		profile, err := b.jobs.InstitutionProfileByConfiguredName(ctx, name)
-		if err != nil || profile == nil {
-			continue
-		}
-		evidence, ok, err := b.jobs.CurrentProfileEvidence(ctx, profile.ID, profile.Revision, int64(b.arbitration.generation()))
-		if err != nil || !ok {
-			continue
-		}
-		expiry, err := time.Parse(time.RFC3339Nano, evidence.ExpiresAt)
-		if err != nil || !expiry.After(now) {
-			continue
-		}
-		switch evidence.Verdict {
-		case job.ProfileEvidenceWarmVerified, job.ProfileEvidenceAuthReturned:
-			ranks[name] = 3
-		case job.ProfileEvidenceSignedOut:
+		case evidence == job.ProfileEvidenceSignedOut:
 			ranks[name] = 1
 		}
 	}

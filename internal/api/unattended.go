@@ -67,7 +67,7 @@ func unattendedReport(ctx context.Context, system *bootstrap.System) doctor.Repo
 	if len(names) == 0 {
 		add("library access", doctor.Fail, "no library resolver configured", "run 'papio init' and enter your library's resolver URL")
 	} else if !verified {
-		add("library access", doctor.Fail, "no route has recent sign-in evidence in the active browser", "check 'papio browser sessions' and test one library paper in the intended browser")
+		add("library access", doctor.Fail, "no route has a recent sign-in confirmation in the active browser", "check 'papio browser sessions' and test one library paper in the intended browser")
 	}
 
 	// A recorded permission error is not evidence of the browser's current grants.
@@ -129,7 +129,7 @@ func signInCheck(r browser.ResolverReadiness, err error) (status, detail, fix st
 	case r.Shared == job.SignInSharedBySessionConfirmed:
 		return doctor.Pass, r.Route + " browser confirmed the library sign-in after return", ""
 	case r.Evidence == job.ProfileEvidenceAuthReturned:
-		return doctor.Warn, r.Route + " browser returned from sign-in without confirmation of access", "check that the library shows you as signed in"
+		return doctor.Warn, r.Route + " browser returned from sign-in; papio has no independent confirmation", "check the signed-in status on the library page in this browser"
 	default:
 		return doctor.Warn, r.Route + " browser connected; no recent sign-in confirmation", "open the library in this browser and check your sign-in"
 	}

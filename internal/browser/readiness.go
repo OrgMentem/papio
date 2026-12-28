@@ -4,6 +4,7 @@ package browser
 
 import (
 	"context"
+	"time"
 
 	"papio/internal/job"
 )
@@ -37,28 +38,44 @@ func (b *Bridge) ResolverReadiness(ctx context.Context, name string) (ResolverRe
 	if !r.Holder || r.Mismatch || b.materializationGenerationUnavailable.Load() {
 		return r, nil
 	}
-	profile, err := b.jobs.InstitutionProfileByConfiguredName(ctx, resolverProfileKey(name))
-	if err != nil || profile == nil || profile.TombstonedAt != "" {
+	evidence, shared, err := b.resolverEvidence(ctx, name, generation, b.now())
+	if err != nil {
 		return r, err
-	}
-	observation, found, err := b.jobs.CurrentProfileEvidence(ctx, profile.ID, profile.Revision, generation)
-	if err != nil || !found {
-		return r, err
-	}
-	// CurrentProfileEvidence deliberately ranks an auth return above a later
-	// probe. A return alone is not a completed sign-in.
-	var shared string
-	if observation.Verdict == job.ProfileEvidenceAuthReturned {
-		shared, err = b.jobs.SharedSignIn(ctx, profile.ID, profile.Revision)
-		if err != nil {
-			return r, err
-		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.arbitration.generation() == generation && b.resolverSession(name, false, b.now()) == s && !b.materializationGenerationUnavailable.Load() {
-		r.Evidence = observation.Verdict
+		r.Evidence = evidence
 		r.Shared = shared
 	}
 	return r, nil
+}
+
+func (b *Bridge) resolverEvidence(ctx context.Context, name string, generation int64, now time.Time) (job.ProfileEvidenceVerdict, string, error) {
+	profile, err := b.jobs.InstitutionProfileByConfiguredName(ctx, resolverProfileKey(name))
+	if err != nil || profile == nil || profile.TombstonedAt != "" {
+		return "", "", err
+	}
+	o, found, err := b.jobs.CurrentProfileEvidence(ctx, profile.ID, profile.Revision, generation)
+	if err != nil || !found {
+		return "", "", err
+	}
+	expiry, err := time.Parse(time.RFC3339Nano, o.ExpiresAt)
+	if err != nil || !expiry.After(now) {
+		return "", "", err
+	}
+	if o.Verdict != job.ProfileEvidenceAuthReturned {
+		return o.Verdict, "", nil
+	}
+	// The lease projection keeps the return above all probes. A later
+	// signed-in page still counts for readiness, even without a shared lease.
+	shared, err := b.jobs.SharedSignIn(ctx, profile.ID, profile.Revision)
+	if err != nil || shared != "" {
+		return o.Verdict, shared, err
+	}
+	warm, err := b.jobs.WarmProbeAfterReturn(ctx, o)
+	if warm {
+		return job.ProfileEvidenceWarmVerified, "", nil
+	}
+	return o.Verdict, "", err
 }
