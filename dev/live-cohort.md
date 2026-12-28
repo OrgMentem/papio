@@ -176,9 +176,15 @@ Read the evidence for each work separately:
   rather than a mismatch when it finds a different DOI.
 
 - `browser_adoption` means *papio* accepted a browser download after
-  `adopt_browser_download`. The `producer` and `producer_basis` fields come
-  from the producer record for the same PDF digest. `unknown` means the
-  record does not identify who started the download.
+  `adopt_browser_download`. The report takes `producer`, `producer_basis`,
+  `adapter_id`, `adapter_version` and `producer_interventions` from the
+  current attempt's producer record for the accepted PDF digest.
+  `producer=adapter` with `producer_basis=adapter_receipt` identifies the
+  packaged adapter that started the download through the browser API.
+  A click alone cannot establish this. With `producer=unknown`, an adapter
+  ID can identify an adapter that stopped, not who started the download.
+  The comparison shows both runs. Older reports can omit the adapter fields.
+  A `sign_in` intervention still rules out `fresh_autonomous_verified`.
 - `auth_returns` counts `browser.auth_returned` events in the current attempt
   through readiness or observation. `last_auth_return_to_ready_seconds`
   measures the gap from the last return to acceptance. A return alone does

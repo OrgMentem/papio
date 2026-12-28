@@ -1,0 +1,20 @@
+{
+  "protocol": "papio-browser/1",
+  "type": "download_complete",
+  "msg_id": "msg_adapter_receipt_001",
+  "job_id": "job_adapter_receipt_001",
+  "seq": 2,
+  "payload": {
+    "download_id": 72,
+    "filename": "adapter-0123456789abcdef0123456789abcdef.pdf",
+    "size_bytes": 4096,
+    "adapter_receipt": {
+      "adapter_id": "publisher-1",
+      "adapter_version": "0.12.3",
+      "drive_attempt_id": "drive_attempt_001",
+      "ordinal": 0,
+      "revision": "rev-1",
+      "browser_holder_generation": 7
+    }
+  }
+}

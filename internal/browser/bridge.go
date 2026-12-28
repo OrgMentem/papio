@@ -304,6 +304,7 @@ type pendingBrowserDownload struct {
 	// Adopting is true while CandidateID is not yet known and ingestion runs without b.mu.
 	Adopting   bool
 	Producer   *job.ArtifactProducerIdentity
+	Receipt    *verifiedAdapterReceipt
 	ReceivedAt time.Time
 }
 type pendingDeliveryContext struct {
@@ -1825,6 +1826,9 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 	}
 	if institutionNameNegotiated(peerVersion, peerFeatures) {
 		features = append(features, institutionNameFeature)
+	}
+	if adapterReceiptNegotiated(peerVersion, peerFeatures) {
+		features = append(features, protocol.AdapterDownloadReceiptFeature)
 	}
 	// Last, so no conditional entry can bring back a feature whose frames this
 	// session's host would reject, and the legacy prefix stays as truncated.
@@ -4104,8 +4108,11 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		return nil, nil
 	case protocol.MsgDownloadStarted:
 		p := msg.Payload.(*protocol.DownloadStartedPayload)
-		if err := b.jobs.S.AppendEvent(ctx, msg.JobID, "browser.download_started",
-			map[string]any{"download_id": p.DownloadID, "filename": p.Filename}); err != nil {
+		detail := map[string]any{"download_id": p.DownloadID, "filename": p.Filename}
+		if b.adapterReceiptCapable(sessionID) {
+			detail["browser_holder_generation"] = b.arbitration.generation()
+		}
+		if err := b.jobs.S.AppendEvent(ctx, msg.JobID, "browser.download_started", detail); err != nil {
 			log.Printf("papio: recording browser.download_started: %v", err)
 		}
 		if row, err := b.jobs.Get(ctx, msg.JobID); err == nil {
@@ -4149,7 +4156,11 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		if pending, ok := b.deliveryContexts[key]; ok {
 			context = browserDeliveryContext(&pending.Payload)
 		}
+		// Only this delivery can claim the receipt. A later sweep or context
+		// retry cannot prove that it saw the same file at completion time.
+		pendingDownload.Receipt = b.verifyAdapterReceipt(ctx, sessionID, msg.JobID, p)
 		candidateID, err := b.adoptOutsideSessionLock(ctx, msg.JobID, pendingDownload, context)
+		pendingDownload.Receipt = nil
 		pendingDownload.Adopting = false
 		if current, ok := b.pendingDownloads[key]; ok {
 			current.Adopting = false
@@ -7601,16 +7612,22 @@ func preferredAdoptionRootError(current, next error) error {
 }
 
 func fileDigest(path string) (string, error) {
+	digest, _, err := fileDigestAndSize(path)
+	return digest, err
+}
+
+func fileDigestAndSize(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer func() { _ = f.Close() }()
 	sum := sha256.New()
-	if _, err := io.Copy(sum, f); err != nil {
-		return "", err
+	size, err := io.Copy(sum, f)
+	if err != nil {
+		return "", 0, err
 	}
-	return hex.EncodeToString(sum.Sum(nil)), nil
+	return hex.EncodeToString(sum.Sum(nil)), size, nil
 }
 
 // artifactFence carries the winner decision for one delivery across
@@ -7619,6 +7636,7 @@ func fileDigest(path string) (string, error) {
 type artifactFence struct {
 	attempt   int64
 	digest    string
+	size      int64
 	claim     *job.MaterializationClaim
 	candidate *job.BrowserCandidate
 	governed  bool // the attempt is institutional; winning is mandatory
@@ -7648,12 +7666,12 @@ func (b *Bridge) weighArtifact(ctx context.Context, jobID, filename string) (*ar
 	if err := artifact.ConfineRegularFile(filepath.Dir(full), full); err != nil {
 		return nil, err
 	}
-	digest, err := fileDigest(full)
+	digest, size, err := fileDigestAndSize(full)
 	if err != nil {
 		return nil, err
 	}
 	if b.materializationGenerationUnavailable.Load() {
-		return &artifactFence{digest: digest}, nil
+		return &artifactFence{digest: digest, size: size}, nil
 	}
 	attempt, err := b.jobs.MaterializationAttemptRevision(ctx, jobID)
 	if err != nil {
@@ -7687,10 +7705,10 @@ func (b *Bridge) weighArtifact(ctx context.Context, jobID, filename string) (*ar
 	// Hashing is intentionally performed before any adoption. The digest is
 	// the only byte-level key that can authorize producer recovery.
 	if !governed {
-		return &artifactFence{attempt: attempt, digest: digest}, nil
+		return &artifactFence{attempt: attempt, digest: digest, size: size}, nil
 	}
 	fence := &artifactFence{
-		attempt: attempt, digest: digest,
+		attempt: attempt, digest: digest, size: size,
 		claim: claim, candidate: candidate, governed: true,
 	}
 	if hasWinner {
@@ -7900,6 +7918,11 @@ func (b *Bridge) ingestAdoptedFile(
 	provenance *app.BrowserDeliveryContext,
 	producer *job.ArtifactProducerIdentity,
 ) (int64, error) {
+	return b.ingestBrowserDownload(ctx, jobID, pendingBrowserDownload{Filename: filename, Producer: producer}, provenance)
+}
+
+func (b *Bridge) ingestBrowserDownload(ctx context.Context, jobID string, download pendingBrowserDownload, provenance *app.BrowserDeliveryContext) (int64, error) {
+	filename, producer := download.Filename, download.Producer
 	if adm := b.nativeAdmissionForFile(ctx, jobID, filename); adm != nil {
 		// Bytes a native admission produced settle only the attempt that
 		// admitted them, however they reach the adoption path.
@@ -7925,6 +7948,10 @@ func (b *Bridge) ingestAdoptedFile(
 	}
 	if err := b.persistArtifactCorrelation(ctx, jobID, filename, fence.digest, producer); err != nil {
 		return 0, err
+	}
+	if r := download.Receipt; r != nil && producer == nil && !fence.replay && r.attempt == fence.attempt &&
+		r.receipt.BrowserHolderGeneration == b.arbitration.generation() && fence.size == download.SizeBytes {
+		ctx = job.WithAdapterDownload(ctx, r.completionSeq, fence.digest, r.receipt.AdapterID, r.receipt.AdapterVersion)
 	}
 	var candidateID int64
 	if provenance != nil {
@@ -7964,7 +7991,7 @@ func (b *Bridge) adoptOutsideSessionLock(
 			return 0, err
 		}
 	}
-	return b.ingestAdoptedFile(ctx, jobID, download.Filename, provenance, download.Producer)
+	return b.ingestBrowserDownload(ctx, jobID, download, provenance)
 }
 
 // helloRequired tells a still-connected extension that the daemon lost its

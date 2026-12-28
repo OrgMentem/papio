@@ -1867,6 +1867,58 @@ func TestJobAcceptDispositionPresenceValidation(t *testing.T) {
 	}
 }
 
+// The extension parser and published schema must agree with the native host
+// about exactly which completions can carry an adapter receipt.
+func TestAdapterDownloadReceipt(t *testing.T) {
+	var cases []struct {
+		Name   string
+		Path   []string
+		Value  any
+		Remove bool
+		Valid  bool
+	}
+	raw, err := os.ReadFile(repoPath(t, "testdata", "protocol", "adapter-download-receipt-cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	schema := compileSchema(t, "browser-v1.schema.json")
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			doc := readFixture(t, "valid", "browser-download-complete-adapter-receipt.json")
+			mutateFixture(t, doc, tc.Path, tc.Value, tc.Remove)
+			if err := schema.Validate(doc); (err == nil) != tc.Valid {
+				t.Errorf("schema accepted=%v, want %v: %v", err == nil, tc.Valid, err)
+			}
+			data, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, err := DecodeBrowserMessage(data)
+			if (err == nil) != tc.Valid {
+				t.Fatalf("Go accepted=%v, want %v: %v", err == nil, tc.Valid, err)
+			}
+			if !tc.Valid {
+				return
+			}
+			// The host relays ordinal zero explicitly and never synthesizes a producer.
+			data, err = json.Marshal(msg.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(data, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(payload, doc.(map[string]any)["payload"]) {
+				t.Errorf("download_complete changed on relay: %s", data)
+			}
+		})
+	}
+}
+
 // TestDownloadIDRejectsZero pins the fail-closed floor introduced for
 // download_id. Delivery provenance correlates on
 // browserDownloadKey{JobID, DownloadID} (internal/browser/bridge.go): two

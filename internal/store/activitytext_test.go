@@ -18,6 +18,8 @@ func TestActivityTextCoversWrittenEventKinds(t *testing.T) {
 		{"job.transition", map[string]any{"to": "awaiting_human", "reason": "login_required"}, "Moved to awaiting human (login required)"},
 		{"job.transition", map[string]any{"to": "resolving"}, "Moved to resolving"},
 		{"job.transition", nil, "Job state changed"},
+		{"artifact.producer", map[string]any{"producer": "adapter", "basis": "adapter_receipt", "adapter_id": "example", "adapter_version": "1.2.3"}, "Artifact produced by adapter example 1.2.3"},
+		{"artifact.producer", map[string]any{"producer": "unknown", "basis": "adapter_stopped", "adapter_id": "example"}, "Artifact produced by unknown"},
 		{"job.superseded", nil, "Superseded by a newer request"},
 		{"action.reminder", map[string]any{"age_seconds": int64(8 * 3600)}, "Still waiting on you (open for 8h)"},
 		{"action.reminder", nil, "Still waiting on you"},

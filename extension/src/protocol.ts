@@ -347,11 +347,24 @@ export interface ArtifactProducerPayload {
   institutional_request_id?: string;
 }
 
+export const ADAPTER_DOWNLOAD_RECEIPT_FEATURE = "adapter_download_receipt_v1";
+
+/** Attribution for a packaged adapter's browser API download, not an effect. */
+export interface AdapterDownloadReceipt {
+  adapter_id: string;
+  adapter_version: string;
+  drive_attempt_id: string;
+  ordinal: number;
+  revision: string;
+  browser_holder_generation: number;
+}
+
 export interface DownloadCompletePayload {
   download_id: number;
   filename: string;
   size_bytes: number;
   producer?: ArtifactProducerPayload;
+  adapter_receipt?: AdapterDownloadReceipt;
 }
 
 export type DeliveryRoute = "resolver" | "direct" | "oa";
@@ -2297,6 +2310,9 @@ const ORIGIN_HOST_RE =
   /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 const ERROR_CODE_RE = /^[a-z0-9_]{2,50}$/;
 const FILENAME_RE = /^[^/\\]{1,255}$/u;
+// A launcher-managed Chrome spool replaces the requested name with a GUID.
+const ADAPTER_DOWNLOAD_FILENAME_RE =
+  /^(adapter-[a-f0-9]{32}\.pdf|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 export function isBareLowercaseHTTPSOrigin(value: string): boolean {
   if (
     typeof value !== "string" ||
@@ -2482,11 +2498,37 @@ function nativeProducer(value: unknown, what: string): void {
     effect_kind: "required", drive_attempt_id: "required", ordinal: "required", strategy: "required", revision: "required",
   });
   if (p["effect_kind"] !== "generic_drive" || p["strategy"] !== "generic") fail(`${what} requires a generic producer`);
+  validateDriveEpochIdentity(p, what);
+}
+
+function validateDriveEpochIdentity(p: Record<string, unknown>, what: string): void {
   nativeIdentifier(p, "drive_attempt_id", what);
   int(p, "ordinal", what, 0);
   const revision = str(p, "revision", what, 128);
   if (!revision || /[\u0000\r\n]/u.test(revision)) fail(`${what}.revision is invalid`);
 }
+
+function validateAdapterDownloadReceipt(value: unknown, filename: string): void {
+  const what = "download_complete.adapter_receipt";
+  if (!ADAPTER_DOWNLOAD_FILENAME_RE.test(filename))
+    fail(`${what} requires an adapter download filename`);
+  const receipt = asRecord(value, what);
+  requireAgentDecideFields<AdapterDownloadReceipt>(receipt, what, {
+    adapter_id: "required",
+    adapter_version: "required",
+    drive_attempt_id: "required",
+    ordinal: "required",
+    revision: "required",
+    browser_holder_generation: "required",
+  });
+  if (!WIRE_ID_RE.test(str(receipt, "adapter_id", what, 64)))
+    fail(`${what}.adapter_id is invalid`);
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(str(receipt, "adapter_version", what, 50)))
+    fail(`${what}.adapter_version must be numeric x.y.z`);
+  validateDriveEpochIdentity(receipt, what);
+  int(receipt, "browser_holder_generation", what, 1);
+}
+
 function nativeReason(p: Record<string, unknown>, what: string): void {
   if ("reason" in p && !["unavailable", "authority_lost", "already_armed", "expired", "source_rejected", "source_busy", "invalid_pdf", "validation_pending"].includes(str(p, "reason", what, 32))) fail(`${what}.reason is invalid`);
 }
@@ -5189,19 +5231,26 @@ function validatePayload(
       break;
     }
     case "download_complete": {
-      requireFields<DownloadCompletePayload>(p, "download_complete", {
+      requireAgentDecideFields<DownloadCompletePayload>(p, "download_complete", {
         download_id: "required",
         filename: "required",
         size_bytes: "required",
         producer: "optional",
+        adapter_receipt: "optional",
       });
       int(p, "download_id", "download_complete", 1);
-      if (!FILENAME_RE.test(str(p, "filename", "download_complete", 255))) {
+      const filename = str(p, "filename", "download_complete", 255);
+      if (!FILENAME_RE.test(filename)) {
         fail(
           "download_complete.filename must be a bare name without path separators",
         );
       }
       int(p, "size_bytes", "download_complete", 1);
+      if ("adapter_receipt" in p) {
+        if ("producer" in p)
+          fail("download_complete.adapter_receipt cannot accompany producer");
+        validateAdapterDownloadReceipt(p["adapter_receipt"], filename);
+      }
       if ("producer" in p) {
         const producer = asRecord(p["producer"], "download_complete.producer");
         requireFields<ArtifactProducerPayload>(

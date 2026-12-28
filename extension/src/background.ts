@@ -62,6 +62,8 @@ import {
   isTriageDecideBatchEntries,
   type TriageDecideBatchEntry,
   type ActivityEntryPayload,
+  ADAPTER_DOWNLOAD_RECEIPT_FEATURE,
+  type AdapterDownloadReceipt,
   type ArtifactProducerPayload,
   type NativeDownloadArmRequestV1Payload,
   type NativeDownloadRebindRequestV1Payload,
@@ -1710,6 +1712,15 @@ interface AgentNavigation {
   stopped: Promise<void>;
   stop: () => void;
 }
+/** Only the returned downloads.download ID can bind a packaged plan. The
+ * offered epoch identifies the attempt; it is not a drive grant. */
+interface AdapterDownload {
+  filename: string;
+  generation: number;
+  tabID: number;
+  receipt: AdapterDownloadReceipt;
+  id?: number;
+}
 interface DownloadTrack {
   ids: Set<number>;
   ambiguous: boolean;
@@ -1728,6 +1739,7 @@ interface DownloadTrack {
   route?: DeliveryRoute;
   sessionEvidence?: DeliverySessionEvidence;
   generic?: GenericDownloadAttempt;
+  adapter?: AdapterDownload;
   native?: NativeDownloadBinding & {
     generation: number;
     holderGeneration: number | undefined;
@@ -3419,11 +3431,11 @@ export class Bridge {
   private offscreenTail: Promise<void> = Promise.resolve();
   /** A saved PDF's download id -> the release of its offscreen blob. */
   private readonly agentPDFSaves = new Map<number, () => Promise<void>>();
-  /** save_pdf downloads whose `downloads.download` has not returned yet, and
+  /** ID-bound downloads whose `downloads.download` has not returned yet, and
    * the terminal events Chrome sent for ids nobody knew yet (with whether the
    * receipt path already owned the id then). */
-  private agentSavesStarting = 0;
-  private readonly agentSaveEarlyTerminals = new Map<number, { state: "complete" | "interrupted"; owned: boolean }>();
+  private apiDownloadsStarting = 0;
+  private readonly apiEarlyTerminals = new Map<number, { state: "complete" | "interrupted"; owned: boolean }>();
   private readonly agentNavigations = new Map<string, AgentNavigation>();
   /** Fresh on every worker life. Persisted numeric download IDs never regain
    * authority through the surface lifecycle's heuristic browser continuity. */
@@ -14985,7 +14997,7 @@ export class Bridge {
       this.agentNavigations.get(job.job_id)?.departed || this.agentNavigations.get(job.job_id)?.verifying ||
       this.agentNavigations.get(job.job_id)?.invalid)) return undefined;
     return {
-      filename: `papio/${job.job_id}/${base}`,
+      filename: agentTrack?.adapter?.filename ?? `papio/${job.job_id}/${base}`,
       conflictAction: "uniquify",
     };
   }
@@ -15521,6 +15533,7 @@ export class Bridge {
             INSTITUTIONAL_MATERIALIZATION_FEATURE,
             "institutional_route_auth_v1",
             INSTITUTION_NAME_FEATURE,
+            ADAPTER_DOWNLOAD_RECEIPT_FEATURE,
             SURFACE_PRESENCE_FEATURE,
             WORK_PULSE_FEATURE,
             "agent_fallback_v1",
@@ -24560,6 +24573,13 @@ export class Bridge {
     return savedID;
   }
 
+  private finishAPIStart(id: number | undefined) {
+    const early = id === undefined ? undefined : this.apiEarlyTerminals.get(id);
+    if (--this.apiDownloadsStarting === 0) this.apiEarlyTerminals.clear();
+    else if (id !== undefined) this.apiEarlyTerminals.delete(id);
+    return early;
+  }
+
   /** The one download an agent save starts: the offscreen blob of the bytes
    * save_pdf read (with its `release`), or the live address of an explicit
    * PDF download anchor. While it starts nothing inferred joins the job. A
@@ -24575,18 +24595,14 @@ export class Bridge {
     if (exactURL) this.pendingDownloadURLs.set(url, jobID);
     let id: number | undefined;
     let early: { state: "complete" | "interrupted"; owned: boolean } | undefined;
-    this.agentSavesStarting++;
+    this.apiDownloadsStarting++;
     try {
       id = await this.within(this.deps.downloads.download({
         url, filename: jobDownloadFilename(jobID), conflictAction: "uniquify", saveAs: false,
       }), AGENT_V2_CALL_MS, undefined);
     } finally {
       if (exactURL) this.pendingDownloadURLs.delete(url);
-      this.agentSavesStarting--;
-      if (id !== undefined) early = this.agentSaveEarlyTerminals.get(id);
-      // Terminal events of other downloads met while saves were starting.
-      if (this.agentSavesStarting === 0) this.agentSaveEarlyTerminals.clear();
-      else if (id !== undefined) this.agentSaveEarlyTerminals.delete(id);
+      early = this.finishAPIStart(id);
     }
     if (id === undefined) return "not_started";
     const savedID = id;
@@ -25361,6 +25377,90 @@ export class Bridge {
     for (const jobID of stale) await this.removeJobWithOffer(jobID);
   }
 
+  private adapterAttemptCurrent(jobID: string, adapter: AdapterDownload): boolean {
+    const job = findByJob(this.store, jobID);
+    const epoch = job?.generic_drive_epoch;
+    const receipt = adapter.receipt;
+    const features = this.store.daemonFeatures;
+    return this.hasCurrentHello() && this.holderRole() &&
+      features?.includes(ADAPTER_DOWNLOAD_RECEIPT_FEATURE) === true &&
+      features.includes(PROVIDER_DRIVE_EPOCH_FEATURE) && features.includes(EFFECT_PERMIT_FEATURE) &&
+      this.portGeneration === adapter.generation &&
+      this.lastKnownBrowserHolderGeneration === receipt.browser_holder_generation &&
+      job !== undefined && job.tab_id === adapter.tabID && this.hasDelegatedAuthority(job) &&
+      !job.generic_terminal && epoch?.strategy === "generic" && epoch.in_flight_download_id === undefined &&
+      epoch.drive_attempt_id === receipt.drive_attempt_id && epoch.ordinal === receipt.ordinal &&
+      epoch.revision === receipt.revision;
+  }
+
+  private adapterDownload(job: ActiveJob, spec: AdapterSpec): AdapterDownload | undefined {
+    const epoch = job.generic_drive_epoch;
+    const holder = this.lastKnownBrowserHolderGeneration;
+    if (!epoch?.revision || !holder || this.downloads.has(job.job_id) ||
+      !this.store.daemonFeatures?.includes(ADAPTER_DOWNLOAD_RECEIPT_FEATURE)) return undefined;
+    const adapter: AdapterDownload = {
+      generation: this.portGeneration,
+      tabID: job.tab_id,
+      filename: `papio/${job.job_id}/adapter-${this.deps.randomUUID().replaceAll("-", "")}.pdf`,
+      receipt: {
+        adapter_id: spec.id, adapter_version: spec.version,
+        drive_attempt_id: epoch.drive_attempt_id, ordinal: epoch.ordinal, revision: epoch.revision,
+        browser_holder_generation: holder,
+      },
+    };
+    return this.adapterAttemptCurrent(job.job_id, adapter) ? adapter : undefined;
+  }
+
+  /** An onCreated match by URL, host or tab is not a receipt. Until the API
+   * returns, keep this job out of inference and retain early terminal events. */
+  private async startAdapterDownload(jobID: string, adapter: AdapterDownload,
+    options: Parameters<BridgeDeps["downloads"]["download"]>[0]): Promise<void> {
+    const track: DownloadTrack = { ids: new Set(), ambiguous: false, directOffer: false, adapter };
+    this.downloads.set(jobID, track);
+    this.apiDownloadsStarting++;
+    let id: number | undefined;
+    let early;
+    try {
+      id = await this.deps.downloads.download(options);
+    } finally {
+      early = this.finishAPIStart(id);
+      if (id === undefined && this.downloads.get(jobID) === track) this.downloads.delete(jobID);
+    }
+    if (this.downloads.get(jobID) !== track) return;
+    if (early?.owned || this.trackedJobFor(id) !== undefined || this.trackedGrabFor(id) !== undefined) {
+      this.downloads.delete(jobID);
+      return;
+    }
+    if (early?.state === "interrupted") {
+      this.downloads.delete(jobID);
+      throw new Error("adapter download interrupted");
+    }
+    adapter.id = id;
+    track.ids.add(id);
+    if (early?.state === "complete") {
+      // Submission succeeded. A failed lookup must not start another route.
+      try {
+        await this.onDownloadChanged({ id, state: { current: "complete" } });
+      } catch (error) {
+        console.error("papio: failed to report an early adapter download", error);
+      }
+    }
+  }
+
+  private adapterReceipt(jobID: string, track: DownloadTrack, item: DownloadItemLike,
+    id: number, size: number): AdapterDownloadReceipt | undefined {
+    const adapter = track.adapter;
+    if (adapter?.id !== id || item.id !== id || item.state !== "complete" || item.exists === false ||
+      !item.filename || !Number.isSafeInteger(size) || size <= 0 || track.ambiguous || track.ids.size !== 1 ||
+      this.downloads.get(jobID) !== track || !this.adapterAttemptCurrent(jobID, adapter)) return undefined;
+    const path = item.filename.replaceAll("\\", "/");
+    // A launcher can replace the entire suggested path with a GUID. Only
+    // the daemon knows whether this holder declared the private spool.
+    if (path !== adapter.filename && !path.endsWith(`/${adapter.filename}`) &&
+      !/(?:^|\/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(path)) return undefined;
+    return adapter.receipt;
+  }
+
   private async applyVerdict(
     jobID: string,
     spec: AdapterSpec,
@@ -25655,19 +25755,25 @@ export class Bridge {
               declineDownload("could not reserve the download with current access");
               return;
             }
+            const adapter = this.adapterDownload(job, spec);
+            const options = {
+              url,
+              ...(dl.method === "post" ? {
+                method: "POST" as const,
+                body: "",
+                headers: [{ name: "Content-Type", value: "application/x-www-form-urlencoded" }],
+              } : {}),
+              filename: adapter?.filename ?? jobDownloadFilename(jobID),
+              conflictAction: "uniquify" as const,
+              saveAs: false as const,
+            };
+            if (adapter !== undefined) {
+              await this.startAdapterDownload(jobID, adapter, options);
+              return;
+            }
             this.pendingDownloadURLs.set(url, jobID);
             try {
-              const id = await this.deps.downloads.download({
-                url,
-                ...(dl.method === "post" ? {
-                  method: "POST" as const,
-                  body: "",
-                  headers: [{ name: "Content-Type", value: "application/x-www-form-urlencoded" }],
-                } : {}),
-                filename: jobDownloadFilename(jobID),
-                conflictAction: "uniquify",
-                saveAs: false,
-              });
+              const id = await this.deps.downloads.download(options);
               this.downloads.set(jobID, {
                 ids: new Set([id]),
                 ambiguous: false,
@@ -26234,14 +26340,13 @@ export class Bridge {
     return matches.length === 1 ? matches[0] : null;
   }
 
-  /** Inferred job for a download no exact binding claims. While a v2 save is
-   * in flight its job takes only its own download. While one starts, no job
-   * infers a download an extension started: it may be that save, whose id
-   * is not known yet. */
+  /** While an ID-bound API call starts, no job infers an extension download.
+   * The requesting job takes only the returned ID, never a similar download. */
   private correlate(item: DownloadItemLike): ActiveJob | undefined {
-    if (this.agentSavesStarting > 0 && item.byExtensionId !== undefined) return undefined;
+    if (this.apiDownloadsStarting > 0 && item.byExtensionId !== undefined) return undefined;
     const job = this.correlateInferred(item);
-    return job !== undefined && this.downloads.get(job.job_id)?.agentSave !== undefined ? undefined : job;
+    const track = job && this.downloads.get(job.job_id);
+    return track?.agentSave !== undefined || track?.adapter !== undefined ? undefined : job;
   }
 
   private correlateInferred(item: DownloadItemLike): ActiveJob | undefined {
@@ -26713,7 +26818,7 @@ export class Bridge {
       directOffer: false,
     };
     const institutional = this.institutionalDownloadAttempt(job, item.tabId);
-    if (track.institutional === undefined && institutional !== undefined)
+    if (track.adapter === undefined && track.institutional === undefined && institutional !== undefined)
       track.institutional = institutional;
     track.ids.add(item.id);
     if (track.ids.size > 1) track.ambiguous = true;
@@ -26793,9 +26898,9 @@ export class Bridge {
       if (release !== undefined) {
         this.agentPDFSaves.delete(delta.id);
         await release();
-      } else if (this.agentSavesStarting > 0) {
-        // A save whose download() has not returned yet settles this itself.
-        this.agentSaveEarlyTerminals.set(delta.id, { state: delta.state.current, owned: this.trackedJobFor(delta.id) !== undefined });
+      } else if (this.apiDownloadsStarting > 0) {
+        // The pending API call settles its own ID once download() returns.
+        this.apiEarlyTerminals.set(delta.id, { state: delta.state.current, owned: this.trackedJobFor(delta.id) !== undefined });
       }
     }
     for (const [jobID, track] of this.downloads) {
@@ -26833,6 +26938,14 @@ export class Bridge {
       if (state === "interrupted") {
         for (const job of this.store.activeJobs) {
           const track = this.downloads.get(job.job_id);
+          if (track?.adapter?.id === delta.id) {
+            this.downloads.delete(job.job_id);
+            if (this.adapterAttemptCurrent(job.job_id, track.adapter)) {
+              await this.update((s) => patchJob(s, job.job_id, { download_initiated: false }));
+              this.startAgentAfterRoute(job.job_id);
+            }
+            return;
+          }
           if (track?.viewerRefetch !== undefined && track.ids.has(delta.id)) {
             const code = delta.error?.current;
             await this.failViewerRefetch(job.job_id, track, delta.id,
@@ -26909,6 +27022,8 @@ export class Bridge {
     const downloadDrive = this.handoffDrives.get(owner.job_id);
     const found = await this.deps.downloads.search({ id: delta.id });
     const item = found[0];
+    if (track.adapter && (found.length !== 1 || item?.id !== delta.id || item.state !== "complete" ||
+      item.exists === false || this.downloads.get(owner.job_id) !== track)) return;
     if (track.agentDocument && (!item || !this.agentNavigationReceiptCurrent(track, item) ||
       !(await this.agentNavigationDownloadFresh(owner.job_id, track)))) return;
     const mime = item?.mime?.split(";", 1)[0]?.trim().toLowerCase();
@@ -27214,6 +27329,7 @@ export class Bridge {
     const route = this.deliveryRouteFor(owner, track);
     const sessionEvidence = this.deliveryEvidenceFor(owner, track, route);
     const pageHost = await this.deliveryPageHost(owner, item, track);
+    if (track.adapter && this.downloads.get(owner.job_id) !== track) return;
     this.send(
       "download_started",
       { download_id: delta.id, filename },
@@ -27224,6 +27340,7 @@ export class Bridge {
     if (track.delivery !== true)
       this.supplements.collect(owner.job_id, owner.tab_id, owner.expected?.doi);
     const producer = this.artifactProducer(track);
+    const receipt = producer === undefined ? this.adapterReceipt(owner.job_id, track, item, delta.id, size) : undefined;
     this.send(
       "download_complete",
       {
@@ -27231,6 +27348,7 @@ export class Bridge {
         filename,
         size_bytes: size,
         ...(producer !== undefined ? { producer } : {}),
+        ...(receipt !== undefined ? { adapter_receipt: receipt } : {}),
       },
       owner.job_id,
     );

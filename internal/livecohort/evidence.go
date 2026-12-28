@@ -78,7 +78,8 @@ func (r *Result) observeArtifact(detail *api.JobDetailV3) {
 // signed in. An adoption starts validation; it can still lose to another PDF.
 func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 	r.AuthReturns, r.AuthToReadySecs, r.PermissionError = 0, nil, ""
-	r.Cached, r.BrowserAdoption, r.Producer, r.ProducerBasis = false, false, "", ""
+	r.Cached, r.BrowserAdoption = false, false
+	r.Producer, r.ProducerBasis, r.AdapterID, r.AdapterVersion = "", "", "", ""
 	r.Interventions = nil
 	events := detail.Events
 	for i := len(events) - 1; i >= 0; i-- {
@@ -95,6 +96,10 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 			if r.ArtifactSHA256 != "" && d["sha256"] == r.ArtifactSHA256 {
 				r.Producer, _ = d["producer"].(string)
 				r.ProducerBasis, _ = d["basis"].(string)
+				// An adapter can also be visit context (e.g. adapter_stopped).
+				// Only the producer record says who started the download.
+				r.AdapterID, _ = d["adapter_id"].(string)
+				r.AdapterVersion, _ = d["adapter_version"].(string)
 				r.Interventions = nil
 				if values, ok := d["interventions"].([]any); ok {
 					r.Interventions = make([]job.Intervention, len(values))

@@ -54,6 +54,18 @@ func TestCompare(t *testing.T) {
 		{"same result in another order", func(_, r *livecohort.Report) {
 			r.Results[0], r.Results[1] = r.Results[1], r.Results[0]
 		}, "measured=2", true},
+		{"older report to adapter after sign-in", func(b, r *livecohort.Report) {
+			b.Results[1].Producer, b.Results[1].Interventions = "unknown", nil
+			r.Results[1].ProducerBasis = "adapter_receipt"
+			r.Results[1].AdapterID, r.Results[1].AdapterVersion = "sage", "1.2.3"
+			r.Results[1].Interventions = []job.Intervention{job.InterventionSignIn}
+		}, `[producer="unknown" basis=""] -> [producer="adapter" basis="adapter_receipt" adapter_id="sage" adapter_version="1.2.3" interventions=["sign_in"]]`, true},
+		{"stopped adapter is not proof of acquisition", func(b, r *livecohort.Report) {
+			b.Results[1].ProducerBasis = "adapter_receipt"
+			b.Results[1].AdapterID, b.Results[1].AdapterVersion = "sage", "1.2.3"
+			r.Results[1].Producer, r.Results[1].ProducerBasis = "unknown", "adapter_stopped"
+			r.Results[1].AdapterID, r.Results[1].AdapterVersion = "sage", "1.2.4"
+		}, `adapter_version="1.2.3" interventions=[]] -> [producer="unknown" basis="adapter_stopped"`, false},
 		{"cache is not fresh", func(_, r *livecohort.Report) { r.Results[1].Cached = true }, "note: cached PDF", true},
 		{"cache does not hide an action", func(_, r *livecohort.Report) {
 			r.Results[1].Cached = true

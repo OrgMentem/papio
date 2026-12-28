@@ -163,6 +163,22 @@ func auditProblem(r livecohort.Result) string {
 	return ""
 }
 
+func producerEvidence(row *livecohort.Result) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "producer=%q basis=%q", row.Producer, row.ProducerBasis)
+	if row.AdapterID != "" {
+		fmt.Fprintf(&b, " adapter_id=%q", row.AdapterID)
+	}
+	if row.AdapterVersion != "" {
+		fmt.Fprintf(&b, " adapter_version=%q", row.AdapterVersion)
+	}
+	// Older reports without intervention evidence cannot establish an empty list.
+	if row.Interventions != nil {
+		fmt.Fprintf(&b, " interventions=%q", row.Interventions)
+	}
+	return b.String()
+}
+
 func compare(w io.Writer, before, after livecohort.Report) error {
 	jobs := make(map[string]bool, len(before.Results)+len(after.Results))
 	if before.RunID == after.RunID {
@@ -238,7 +254,7 @@ func compare(w io.Writer, before, after livecohort.Report) error {
 			reasons = append(reasons, "lost verified PDF")
 		} else if from == "fresh_autonomous_verified" && to != from && (to != "cached_verified" || row.Outcome != livecohort.AutonomousReady) {
 			// Only a cache hit without an action leaves fresh access unmeasured.
-			reasons = append(reasons, "lost autonomous acquisition")
+			reasons = append(reasons, "lost autonomous acquisition evidence")
 		} else if prev.VerifiedFullText && isReady(prev.Outcome) && row.LateCompletion {
 			reasons = append(reasons, "PDF arrived after the measured stop")
 		}
@@ -262,8 +278,10 @@ func compare(w io.Writer, before, after livecohort.Report) error {
 		if prev.VerifiedFullText && row.VerifiedFullText && (prev.Cached || row.Cached) {
 			reasons = append(reasons, "note: cached PDF, fresh access not compared")
 		}
-		fmt.Fprintf(w, "%q %s -> %s %ds -> %ds job=%q outcome=%s stop=%q producer=%q basis=%q permission=%q verification=%q delivered=%t -> %t import=%q %q %s\n",
-			row.Key, from, to, prev.ElapsedSeconds, row.ElapsedSeconds, row.JobID, row.Outcome, row.StopDetail, row.Producer, row.ProducerBasis, row.PermissionError, row.VerificationNote, prev.Delivered, row.Delivered, row.ImportStatus, row.ImportReason, strings.Join(reasons, "; "))
+		fmt.Fprintf(w, "%q %s -> %s %ds -> %ds job=%q outcome=%s stop=%q [%s] -> [%s] permission=%q verification=%q delivered=%t -> %t import=%q %q %s\n",
+			row.Key, from, to, prev.ElapsedSeconds, row.ElapsedSeconds, row.JobID, row.Outcome, row.StopDetail,
+			producerEvidence(&prev), producerEvidence(&row), row.PermissionError, row.VerificationNote,
+			prev.Delivered, row.Delivered, row.ImportStatus, row.ImportReason, strings.Join(reasons, "; "))
 	}
 	var problems []error
 	if alerts > 0 {

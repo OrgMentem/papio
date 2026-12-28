@@ -273,6 +273,61 @@ func TestBrowserAdoptionBindsSourceBytesNotAuthOrPublishedDigest(t *testing.T) {
 	}
 }
 
+func TestAdapterReceiptBindsOneAdoptionBeforeSanitization(t *testing.T) {
+	source, published := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, scenario := range []string{"match", "different_bytes", "another_download", "wrong_completion", "retry", "rejected", "manual_replacement"} {
+		t.Run(scenario, func(t *testing.T) {
+			js := testStore(t)
+			jobID, candidateID := producerJob(t, js, "wr_producer_receipt", "browser", []producerFixtureEvent{
+				{"browser.auth_returned", nil},
+				{"browser.download_complete", map[string]any{"download_id": 12, "filename": "example.pdf", "size_bytes": 123}},
+			})
+			if _, err := js.S.DB().Exec(`UPDATE candidates SET url_key = ? WHERE id = ?`, "browser-adopt:sha256:"+source, candidateID); err != nil {
+				t.Fatal(err)
+			}
+			var seq int64
+			if err := js.S.DB().QueryRow(`SELECT seq FROM events WHERE job_id=? AND kind='browser.download_complete'`, jobID).Scan(&seq); err != nil {
+				t.Fatal(err)
+			}
+			receipt := adapterDownload{seq, source, "example", "1.0.0"}
+			if scenario == "different_bytes" {
+				receipt.SHA256 = published
+			}
+			if scenario == "wrong_completion" {
+				receipt.CompletionSeq++
+			}
+			record := func(kind string, detail map[string]any) {
+				t.Helper()
+				if err := js.RecordEvent(t.Context(), jobID, kind, detail); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record("job.transition", map[string]any{"reason": "adopt_browser_download", "adapter_download": receipt})
+			switch scenario {
+			case "another_download":
+				record("browser.download_complete", map[string]any{"download_id": 13})
+			case "retry":
+				record("job.retry_requested", nil)
+				record("browser.auth_returned", nil)
+			case "rejected":
+				record("job.transition", map[string]any{"from": StateValidating, "to": StateFetching})
+			case "manual_replacement":
+				record("job.transition", map[string]any{"reason": "adopt_browser_download"})
+			}
+			got := promoteForProducer(t, js, jobID, candidateID, published)
+			if scenario != "match" {
+				assertProducer(t, got, ProducerUnknown, InterventionSignIn)
+				return
+			}
+			assertProducer(t, got, ProducerAdapter, InterventionSignIn)
+			if got.AdoptionSHA256 != source || got.SHA256 != published || got.Basis != "adapter_receipt" ||
+				got.AdapterID != "example" || got.AdapterVersion != "1.0.0" || got.EffectKind != "" || got.Attended() {
+				t.Fatalf("receipt = %+v", got)
+			}
+		})
+	}
+}
+
 func TestDownloadAfterAdapterGaveUpDoesNotIdentifyActor(t *testing.T) {
 	js := testStore(t)
 	jobID, candidateID := producerJob(t, js, "wr_producer_ui_changed", "browser", []producerFixtureEvent{

@@ -26,9 +26,8 @@ const ArtifactProducerEvent = "artifact.producer"
 type Producer string
 
 const (
-	// ProducerAdapter is the extension's own generic drive: it downloaded a
-	// page-declared PDF inside a daemon-issued drive epoch and no article
-	// agent decision was taken in that drive.
+	// ProducerAdapter is a packaged adapter's verified API download or a
+	// generic drive that downloaded a PDF without an agent decision.
 	ProducerAdapter Producer = "adapter"
 	// ProducerAgent is a generic drive in which the article agent chose the
 	// control that produced the download.
@@ -46,10 +45,8 @@ const (
 	// operator had open, or a local file the operator
 	// supplied with `papio jobs supply-pdf`.
 	ProducerManual Producer = "manual"
-	// ProducerUnknown is a browser download with no durable evidence of who
-	// clicked. A browser download outside a drive epoch is reported without
-	// the adapter that matched the page, so an adapter click and a human click
-	// look identical to the daemon.
+	// ProducerUnknown includes clicks for which the browser cannot
+	// distinguish an adapter from a person.
 	ProducerUnknown Producer = "unknown"
 )
 
@@ -122,6 +119,23 @@ func (r ArtifactProducerRecord) Attended() bool {
 		}
 	}
 	return false
+}
+
+type adapterDownloadKey struct{}
+
+type adapterDownload struct {
+	CompletionSeq  int64  `json:"completion_seq"`
+	SHA256         string `json:"sha256"`
+	AdapterID      string `json:"adapter_id"`
+	AdapterVersion string `json:"adapter_version"`
+}
+
+// WithAdapterDownload attaches verified observation evidence to this adoption
+// only. It grants no authority. The transition into validation records it in
+// the same transaction as candidate selection, so a lost race, failed copy or
+// late completion cannot label another adoption.
+func WithAdapterDownload(ctx context.Context, completionSeq int64, digest, id, version string) context.Context {
+	return context.WithValue(ctx, adapterDownloadKey{}, adapterDownload{completionSeq, digest, id, version})
 }
 
 // producerEvent is one row of the attempt's event stream, decoded once.
@@ -301,6 +315,13 @@ func digestNamesDownload(events []producerEvent, sha string) bool {
 func classifyBrowserDownload(record *ArtifactProducerRecord, in producerInputs, window []producerEvent, downloadSHA string) {
 	producer, basis := boundArtifactProducer(in.events, window, downloadSHA)
 	if producer == nil {
+		if basis == "no_effect_tuple" && in.adoptionSHA != "" {
+			if id, version, ok := adapterForAdoption(window, in.adoptionSHA); ok {
+				record.Producer, record.Basis = ProducerAdapter, "adapter_receipt"
+				record.AdapterID, record.AdapterVersion = id, version
+				return
+			}
+		}
 		// Two download tuples for the same bytes stay ambiguous: a capture
 		// record cannot say which of them saved the file.
 		if capture, ok := viewerCaptureBeforePromotion(window); ok && basis != "ambiguous_producer" {
@@ -340,6 +361,36 @@ func classifyBrowserDownload(record *ArtifactProducerRecord, in producerInputs, 
 		// papio's claim opened, not whether an adapter or a person clicked.
 		record.Producer = ProducerUnknown
 	}
+}
+
+// The last adoption must carry the receipt for the last completion in this
+// attempt. Match the digest the app copied into quarantine, before a sanitizer
+// can replace the bytes that ultimately reach the artifact store.
+func adapterForAdoption(window []producerEvent, digest string) (string, string, bool) {
+	var receipt map[string]any
+	for i := len(window) - 1; i >= 0; i-- {
+		event := window[i]
+		switch event.kind {
+		case "job.transition":
+			if rejectedByValidation(event) {
+				return "", "", false
+			}
+			if detailString(event.detail, "reason") == "adopt_browser_download" {
+				if receipt != nil {
+					return "", "", false
+				}
+				receipt, _ = event.detail["adapter_download"].(map[string]any)
+				if detailString(receipt, "sha256") != digest {
+					return "", "", false
+				}
+			}
+		case "browser.download_complete":
+			seq, _ := receipt["completion_seq"].(float64)
+			id, version := detailString(receipt, "adapter_id"), detailString(receipt, "adapter_version")
+			return id, version, seq == float64(event.seq) && id != "" && version != ""
+		}
+	}
+	return "", "", false
 }
 
 // rejectedByValidation reports whether a transition event turned bytes down.

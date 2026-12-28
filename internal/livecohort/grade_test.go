@@ -48,6 +48,55 @@ func TestGradeProducerEvidence(t *testing.T) {
 	}
 }
 
+func TestAdapterReceiptForAcceptedAttempt(t *testing.T) {
+	d := detail(job.StateReady, "")
+	d.Job.ArtifactSHA256 = "winner"
+	receipt := func(digest, adapter string) map[string]any {
+		return cohortEvent(job.ArtifactProducerEvent, map[string]any{
+			"sha256": digest, "producer": "adapter", "basis": "adapter_receipt",
+			"adapter_id": adapter, "adapter_version": "1.2.3", "interventions": []any{"sign_in"},
+		})
+	}
+	d.Events = []map[string]any{
+		receipt("winner", "previous"), cohortEvent("job.retry_requested", nil),
+		cohortEvent("job.transition", map[string]any{"to": job.StateReady, "sha256": "winner"}),
+		receipt("winner", "sage"), receipt("other", "rejected"),
+	}
+	row := Result{Outcome: AutonomousReady, VerifiedFullText: true}
+	row.observeArtifact(&d)
+	data, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Result
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Producer != "adapter" || saved.ProducerBasis != "adapter_receipt" ||
+		saved.AdapterID != "sage" || saved.AdapterVersion != "1.2.3" ||
+		len(saved.Interventions) != 1 || saved.Interventions[0] != job.InterventionSignIn ||
+		Grade(saved) != "assisted_verified" {
+		t.Fatalf("wrong adapter attribution or sign-in grade: %s", data)
+	}
+	var text strings.Builder
+	if err := (Report{Results: []Result{saved}}).Render(&text); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"producer=adapter", "basis=adapter_receipt", "adapter_id=sage", "adapter_version=1.2.3", "interventions=[sign_in]"} {
+		if !strings.Contains(text.String(), want) {
+			t.Errorf("missing %q in %s", want, text.String())
+		}
+	}
+
+	// Neither the earlier attempt with identical bytes nor a different
+	// download in this attempt proves who produced the accepted PDF.
+	d.Events = append(d.Events[:3], d.Events[4])
+	row.observeArtifact(&d)
+	if row.Producer != "" || row.ProducerBasis != "" || row.AdapterID != "" || row.AdapterVersion != "" || row.Interventions != nil {
+		t.Fatalf("stale producer evidence: %+v", row)
+	}
+}
+
 func TestGradePrecedence(t *testing.T) {
 	for _, tc := range []struct {
 		r    Result

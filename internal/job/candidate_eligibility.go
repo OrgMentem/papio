@@ -142,6 +142,9 @@ func (js *Store) transitionAwaitingToValidating(ctx context.Context, jobID strin
 	}
 	now := store.Now()
 	detail := map[string]any{"reason": reason, "source": source, "from": StateAwaitingHuman, "to": StateValidating}
+	if receipt, ok := ctx.Value(adapterDownloadKey{}).(adapterDownload); ok && reason == "adopt_browser_download" {
+		detail["adapter_download"] = receipt
+	}
 	detailJSON, err := json.Marshal(detail)
 	if err != nil {
 		return err

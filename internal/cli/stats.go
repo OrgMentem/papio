@@ -122,8 +122,9 @@ func producerEventSummary(event map[string]any) string {
 		value, _ := detail[key].(string)
 		return store.StripTerminalControls(value)
 	}
-	parts := []string{"producer=" + text("producer")}
-	for _, key := range []string{"adapter_id", "adapter_version", "agent_decision_id", "opened_by"} {
+	producer := text("producer")
+	parts := []string{"producer=" + producer}
+	for _, key := range []string{"basis", "adapter_id", "adapter_version", "agent_decision_id", "opened_by"} {
 		if value := text(key); value != "" {
 			parts = append(parts, key+"="+value)
 		}
@@ -135,10 +136,15 @@ func producerEventSummary(event map[string]any) string {
 			names = append(names, store.StripTerminalControls(name))
 		}
 	}
-	if len(names) == 0 {
-		parts = append(parts, "unattended")
-	} else {
+	switch {
+	case interventions == nil || len(names) != len(interventions):
+		parts = append(parts, "interventions=unrecorded")
+	case len(names) > 0:
 		parts = append(parts, "interventions="+strings.Join(names, ","))
+	case producer == string(job.ProducerUnknown) || producer == "":
+		parts = append(parts, "interventions=[]")
+	default:
+		parts = append(parts, "unattended")
 	}
 	return "  " + strings.Join(parts, " ")
 }

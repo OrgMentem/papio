@@ -12621,6 +12621,106 @@ test("Firefox ignores manual downloads from non-click adapters without exact own
   expect(h.backend.store.activeJobs[0]?.download_initiated).not.toBe(true);
 });
 
+const receiptJob = "job_adapter_receipt";
+const receiptFeatures = ["provider_drive_epoch_v1", "effect_permit_v1", "adapter_download_receipt_v1"];
+const receiptGUID = "f4eb28de-0c8f-44a1-bef1-e528a8f851fd";
+
+async function adapterReceiptHarness(features = receiptFeatures, firefox = false) {
+  const h = makeHarness(undefined, { firefox });
+  h.deps.adapterSpecs.push({
+    ...PROVIDER_ADAPTER,
+    download: {
+      selector: "meta[name='citation_pdf_url']", requireKind: "article",
+      method: "api", urlTemplate: `https://${PROVIDER_HOST}/api/article`, jsonField: "pdf_url",
+    },
+  });
+  h.deps.permissions.contains = async () => true;
+  h.deps.scripting.executeScript = async (injection) =>
+    injection.func === planExecution
+      ? plannerResult(injection, { kind: "article" })
+      : injection.func === executePlannedPageEffect
+        ? [{ result: { ok: true, url: `https://${PROVIDER_HOST}/download/article.pdf` } }]
+        : [];
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features, role: "holder", browser_holder_generation: 1 }));
+  const offer = jobOffer(receiptJob) as { payload: Record<string, unknown> };
+  Object.assign(offer.payload, {
+    drive_attempt_id: "attempt-001", drive_ordinal: 0, drive_strategy: "generic", drive_revision: "1",
+  });
+  await h.port.inbound(offer);
+  return h;
+}
+
+function startReceiptPlan(h: Harness) {
+  return h.tabs.completeNavigation(h.backend.store.activeJobs[0]!.tab_id, `https://${PROVIDER_HOST}/stable/article`);
+}
+
+async function finishReceiptDownload(h: Harness, id: number, filename: string) {
+  h.downloads.items.set(id, { id, state: "complete", filename, fileSize: 91, mime: "application/pdf" });
+  await h.downloads.onChanged.emit({ id, state: { current: "complete" } });
+}
+
+for (const timing of ["early", "normal", "spool", "firefox"] as const) {
+  test(`adapter receipt binds only the returned API ID: ${timing}`, async () => {
+    const h = await adapterReceiptHarness(receiptFeatures, timing === "firefox");
+    const otherID = 902;
+    h.downloads.afterCreate = async (id) => {
+      const started = h.downloads.started[0]!;
+      // Same address, tab and file size do not identify the call.
+      await h.downloads.onCreated.emit({ id: otherID, tabId: h.backend.store.activeJobs[0]!.tab_id, url: started.url });
+      await finishReceiptDownload(h, otherID, started.filename);
+      if (timing === "early") await finishReceiptDownload(h, id, started.filename);
+    };
+    await startReceiptPlan(h);
+    const filename = h.downloads.started[0]!.filename;
+    expect(filename).toMatch(/^papio\/job_adapter_receipt\/adapter-[0-9a-f]{32}\.pdf$/u);
+    if (timing !== "early") {
+      await h.downloads.onCreated.emit({ id: 901, state: "in_progress" });
+      await finishReceiptDownload(h, 901, timing === "spool" ? `/spool/${receiptGUID}` : `/downloads/${filename}`);
+    }
+    await h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+    const completions = h.frames().filter((frame) => frame.type === "download_complete");
+    expect(completions.map((frame) => frame.payload)).toEqual([{
+      download_id: 901, size_bytes: 91, filename: timing === "spool" ? receiptGUID : filename.split("/").pop(),
+      adapter_receipt: {
+        adapter_id: "provider", adapter_version: "1.0.0", drive_attempt_id: "attempt-001",
+        ordinal: 0, revision: "1", browser_holder_generation: 1,
+      },
+    }]);
+    expect(h.frames().some((frame) => frame.type === "provider_drive_epoch_start_request")).toBe(false);
+  });
+}
+
+for (const mismatch of ["legacy", "id", "filename", "holder", "interrupted", "early interruption", "rejected"] as const) {
+  test(`adapter receipt does not claim a download after ${mismatch}`, async () => {
+    const features = mismatch === "legacy" ? receiptFeatures.slice(0, 2) : receiptFeatures;
+    const h = await adapterReceiptHarness(features);
+    if (mismatch === "rejected") h.downloads.failDownload = true;
+    if (mismatch === "early interruption") h.downloads.afterCreate = async (id) => {
+      await h.downloads.onChanged.emit({ id, state: { current: "interrupted" } });
+    };
+    await startReceiptPlan(h);
+    const filename = h.downloads.started[0]!.filename;
+    if (mismatch === "interrupted")
+      await h.downloads.onChanged.emit({ id: 901, state: { current: "interrupted" } });
+    if (mismatch === "holder")
+      await h.port.inbound(helloAck({ features, role: "holder", browser_holder_generation: 2 }));
+    if (mismatch === "id")
+      h.deps.downloads.search = async () => [{ id: 902, state: "complete", fileSize: 91, filename }];
+    if (mismatch === "rejected" || mismatch === "interrupted" || mismatch === "early interruption") {
+      expect(h.backend.store.activeJobs[0]?.download_initiated).not.toBe(true);
+      await h.downloads.onCreated.emit({ id: 902, tabId: h.backend.store.activeJobs[0]!.tab_id, url: h.downloads.started[0]!.url });
+      await finishReceiptDownload(h, 902, filename);
+    }
+    await finishReceiptDownload(h, 901, mismatch === "filename" ? `papio/${receiptJob}/paper.pdf` : filename);
+    const reports = h.frames().filter((frame) => frame.type === "download_complete");
+    if (mismatch === "legacy") expect(filename).toBe(`papio/${receiptJob}/paper.pdf`);
+    if (mismatch === "legacy" || mismatch === "filename") expect(reports).toHaveLength(1);
+    if (mismatch === "id") expect(reports).toHaveLength(0);
+    for (const report of reports) expect(report.payload).not.toHaveProperty("adapter_receipt");
+  });
+}
+
 test("Firefox adapter API downloads remain filename-controlled and report normally", async () => {
   const h = makeHarness(undefined, { firefox: true });
   const apiAdapter: AdapterSpec = {

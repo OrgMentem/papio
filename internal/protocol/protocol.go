@@ -1501,6 +1501,9 @@ const LegacyHelloAckFeatures = 32
 // older daemon or native host rejects.
 const SessionSignOutFeature = "session_sign_out_v1"
 
+// AdapterDownloadReceiptFeature gates download_complete.adapter_receipt.
+const AdapterDownloadReceiptFeature = "adapter_download_receipt_v1"
+
 // HostRelayedFeatures names each hello_ack feature that needs the native host:
 // the extension answers it with a new frame type, field or enum value, and the
 // host strictly decodes every inbound frame. A browser can run a host older
@@ -1522,6 +1525,7 @@ var HostRelayedFeatures = []string{
 	ReviewForgetFeature,
 	TriageSnapshotSchema6Feature,
 	TriageBatchRetryFeature,
+	AdapterDownloadReceiptFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
@@ -1911,10 +1915,22 @@ type DownloadStartedPayload struct {
 // effect that produced the file. Old peers omit it; omission is valid but can
 // never settle effect occupancy from the artifact alone.
 type DownloadCompletePayload struct {
-	DownloadID int64                    `json:"download_id"`
-	Filename   string                   `json:"filename"`
-	SizeBytes  int64                    `json:"size_bytes"`
-	Producer   *ArtifactProducerPayload `json:"producer,omitempty"`
+	DownloadID     int64                    `json:"download_id"`
+	Filename       string                   `json:"filename"`
+	SizeBytes      int64                    `json:"size_bytes"`
+	Producer       *ArtifactProducerPayload `json:"producer,omitempty"`
+	AdapterReceipt *AdapterDownloadReceipt  `json:"adapter_receipt,omitempty"`
+}
+
+// AdapterDownloadReceipt attributes one browser API download to a packaged
+// adapter. It is not an effect identity and cannot settle a permit.
+type AdapterDownloadReceipt struct {
+	AdapterID               string `json:"adapter_id"`
+	AdapterVersion          string `json:"adapter_version"`
+	DriveAttemptID          string `json:"drive_attempt_id"`
+	Ordinal                 int64  `json:"ordinal"`
+	Revision                string `json:"revision"`
+	BrowserHolderGeneration int64  `json:"browser_holder_generation"`
 }
 
 // ArtifactProducerPayload is a closed identity union. Generic/direct effects
@@ -3341,7 +3357,10 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 	case MsgDownloadComplete:
 		p := &DownloadCompletePayload{}
 		if err = browserRequireFields(payloadFields, "download_id", "filename", "size_bytes"); err == nil {
-			err = browserRejectNullFields(payloadFields, "producer")
+			err = browserRejectNullFields(payloadFields, "producer", "adapter_receipt")
+		}
+		if err == nil {
+			err = browserRejectNoncanonicalFields(payloadFields, "adapter_receipt")
 		}
 		if err == nil {
 			err = strictDecode(env.Payload, p)
@@ -3351,6 +3370,11 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 		}
 		if err == nil && (p.SizeBytes < 1 || p.SizeBytes > MaxBrowserInteger) {
 			err = fmt.Errorf("size_bytes must be in range 1..%d", MaxBrowserInteger)
+		}
+		if err == nil && p.AdapterReceipt != nil {
+			if err = browserRejectNoncanonicalFields(payloadFields, "download_id", "filename", "size_bytes", "producer"); err == nil {
+				err = p.validateAdapterReceipt(payloadFields["adapter_receipt"])
+			}
 		}
 		if err == nil && p.Producer != nil {
 			var producerFields map[string]json.RawMessage
@@ -5886,14 +5910,21 @@ func (p *AgentGateV2Payload) Validate() error {
 }
 
 func validateDriveEpochTuple(attempt string, ordinal int64, strategy, revision, what string) error {
+	if err := validateDriveEpochIdentity(attempt, ordinal, revision, what); err != nil {
+		return err
+	}
+	if strategy == "" || browserTextLen(strategy) > 128 || strings.ContainsAny(strategy, "\x00\r\n") {
+		return fmt.Errorf("%s.strategy invalid", what)
+	}
+	return nil
+}
+
+func validateDriveEpochIdentity(attempt string, ordinal int64, revision, what string) error {
 	if err := validateCorrelationID(what+".drive_attempt_id", attempt); err != nil {
 		return err
 	}
 	if ordinal < 0 || ordinal > MaxBrowserInteger {
 		return fmt.Errorf("%s.ordinal out of range", what)
-	}
-	if strategy == "" || browserTextLen(strategy) > 128 || strings.ContainsAny(strategy, "\x00\r\n") {
-		return fmt.Errorf("%s.strategy invalid", what)
 	}
 	if revision == "" || browserTextLen(revision) > 128 || strings.ContainsAny(revision, "\x00\r\n") {
 		return fmt.Errorf("%s.revision invalid", what)
@@ -5987,6 +6018,40 @@ func validateDownload(id int64, filename string) error {
 		return fmt.Errorf("filename must be a bare name without path separators")
 	}
 	return nil
+}
+
+var (
+	// A launcher may replace the requested filename with Chrome's GUID.
+	// The bridge verifies that the native host declared a spool in that case.
+	adapterDownloadFilenameRE = regexp.MustCompile(`^(adapter-[a-f0-9]{32}\.pdf|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$`)
+	adapterDownloadVersionRE  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+)
+
+func (p *DownloadCompletePayload) validateAdapterReceipt(raw json.RawMessage) error {
+	const what = "download_complete.adapter_receipt"
+	if p.Producer != nil {
+		return fmt.Errorf("%s cannot accompany producer", what)
+	}
+	if !adapterDownloadFilenameRE.MatchString(p.Filename) {
+		return fmt.Errorf("%s requires an adapter download filename", what)
+	}
+	// Check presence on the wire: ordinal zero is valid but omission is not.
+	if _, err := agentDecideObjectFields(raw, what, []string{
+		"adapter_id", "adapter_version", "drive_attempt_id", "ordinal", "revision", "browser_holder_generation",
+	}); err != nil {
+		return err
+	}
+	r := p.AdapterReceipt
+	if err := validateAdapterID(what+".adapter_id", r.AdapterID); err != nil {
+		return err
+	}
+	if len(r.AdapterVersion) > 50 || !adapterDownloadVersionRE.MatchString(r.AdapterVersion) {
+		return fmt.Errorf("%s.adapter_version must be numeric x.y.z within 50 characters", what)
+	}
+	if r.BrowserHolderGeneration < 1 || r.BrowserHolderGeneration > MaxBrowserInteger {
+		return fmt.Errorf("%s.browser_holder_generation must be in range 1..%d", what, MaxBrowserInteger)
+	}
+	return validateDriveEpochIdentity(r.DriveAttemptID, r.Ordinal, r.Revision, what)
 }
 
 func (p *ArtifactProducerPayload) validate(fields map[string]json.RawMessage) error {

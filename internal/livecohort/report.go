@@ -41,6 +41,8 @@ type Result struct {
 	ArtifactSHA256   string `json:"artifact_sha256,omitempty"`
 	Producer         string `json:"producer,omitempty"`
 	ProducerBasis    string `json:"producer_basis,omitempty"`
+	AdapterID        string `json:"adapter_id,omitempty"`
+	AdapterVersion   string `json:"adapter_version,omitempty"`
 	BrowserAdoption  bool   `json:"browser_adoption,omitempty"`
 	BrowserRoute     string `json:"browser_route,omitempty"`
 	SessionEvidence  string `json:"session_evidence,omitempty"`
@@ -402,6 +404,15 @@ func (r Report) Render(w io.Writer) error {
 			}
 			if row.ProducerBasis != "" {
 				detail += " [basis=" + row.ProducerBasis + "]"
+			}
+			if row.AdapterID != "" {
+				detail += " [adapter_id=" + row.AdapterID + "]"
+			}
+			if row.AdapterVersion != "" {
+				detail += " [adapter_version=" + row.AdapterVersion + "]"
+			}
+			if row.Interventions != nil {
+				detail += fmt.Sprintf(" [interventions=%v]", row.Interventions)
 			}
 			detail += fmt.Sprintf(" [verified=%t cache=%t import=%s folder=%t delivered=%t]", row.VerifiedFullText, row.Cached, row.ImportStatus, row.FolderReceipt, row.Delivered)
 			if row.LateCompletion {

@@ -1949,10 +1949,8 @@ change. The list needs a matching daemon and extension.
 
 ### See who produced each paper
 
-Every paper that reaches `ready` records who produced the file and whether a
-person had to help. Use this to see how much of your work *papio* finishes
-without you, for example after you turn on the paced drive or the article
-agent:
+When *papio* accepts a new PDF, it records what it knows about who produced
+the file. It counts interventions such as sign-in separately:
 
 ```sh
 papio stats producers                 # the last 24 hours
@@ -1965,36 +1963,39 @@ number of days such as `7d`. `--until` takes an
 RFC 3339 time and defaults to now. Add `--json` for the full breakdown, which
 also counts who opened each handoff.
 
-The first line gives the total, split into **unattended** (no person needed),
-**sign-in only** (only an institutional sign-in), and **intervened** (anything
-more). **No producer record** counts papers that reached `ready` without a
+The first line splits papers with a record into **unattended** (no recorded
+intervention), **sign-in only** (only an institutional sign-in), and
+**intervened** (anything more). **No producer record** counts papers that reached `ready` without a
 record: papers from before *papio* 0.22.0, and papers served from a copy
 *papio* already had. The producers are:
 
 | Producer | Meaning |
 | --- | --- |
-| `adapter` | The extension downloaded a PDF that the page declared, inside a drive that *papio* started, with no agent decision. |
+| `adapter` | A packaged adapter started the download through the browser's download API, or the extension downloaded a PDF that the page declared during a generic drive without an agent decision. |
 | `agent` | The article agent chose the control that produced the download. |
 | `viewer_capture` | The extension saved the one response of a signed PDF viewer, such as ScienceDirect's, in a tab that *papio* armed for the paper: Firefox kept a copy of the PDF, or Chrome's download rule saved it. The record names the adapter that matched the paper's page. It does not record who pressed **View PDF**. |
 | `daemon_fetch` | *papio* chose the address: it fetched the file itself, or the browser fetched a public address that *papio* selected. |
-| `manual` | A person supplied the file: a PDF you sent from an open tab, a download that came after the adapter had stopped, or a file you gave with `papio jobs supply-pdf`. |
-| `unknown` | A browser download with no record of who clicked. A paper that the removed macOS helper of *papio* 0.22 saved also counts here. |
+| `manual` | A person supplied the file, for example from an open tab or with `papio jobs supply-pdf`. |
+| `unknown` | The record does not identify who started the download. A paper that the removed macOS helper of *papio* 0.22 saved also counts here. |
 
 The interventions it counts are `open` (someone other than the paced drive
 opened the handoff), `sign_in`, `terms`, `challenge`, `review`, and
 `manual_file`. A handoff that the paced drive opened is not an intervention.
 
-Know one limit: `unknown` often includes downloads that a packaged adapter
-made in a sign-in handoff tab. The extension does not tell *papio* which
-adapter clicked in that tab, so an adapter click and your own click look the
-same, and *papio* does not guess. Read a high `unknown` count as "not
-recorded", not as "done by hand". A signed viewer PDF that the extension saved
-counts as `viewer_capture` only with extension and daemon versions that both
-support the record; with an older extension or daemon it counts as `unknown`.
+For one paper, run `papio jobs get <job-id>`. On the `artifact.producer`
+line, `producer=adapter basis=adapter_receipt` means *papio* matched the
+accepted PDF to a download that a packaged adapter started. The line gives
+the `adapter_id` and `adapter_version`. If you signed in first, the same
+line can show `interventions=sign_in`.
 
-For one paper, `papio jobs get <job-id>` prints the record on its
-`artifact.producer` line, for example
-`producer=adapter … opened_by=pacer unattended`.
+A click alone does not give *papio* a download receipt. With
+`producer=unknown basis=adapter_stopped`, the adapter ID tells you which
+adapter stopped. It does not tell you who downloaded the file. An empty
+intervention list does not prove that nobody helped.
+
+The extension and daemon must both support adapter receipts to report them.
+Older versions can report `unknown` for those downloads. The same limit
+applies to `viewer_capture` if either version lacks support for viewer records.
 
 ## Why a batch parks
 

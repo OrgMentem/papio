@@ -36,6 +36,9 @@ for the full pre-split extension history.
 - **Follow Get PDF from Primo.** *papio* follows a DOI link directly or
   through OpenAthens when the record and link match the requested DOI.
   It keeps the paper in the same tab.
+- **Identify downloads that an adapter starts.** The extension reports the
+  adapter and version for the exact download the browser returns. It does
+  not credit an adapter just because you downloaded a PDF on the same page.
 - **Find more full-text links.** *papio* recognizes renamed ProQuest links,
   EBSCO record pages, SAGE readers and Taylor & Francis ePub viewers.
   It prefers Download over View on Cambridge Core. On Ovid, it can read

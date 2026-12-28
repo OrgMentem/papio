@@ -36,6 +36,39 @@ test("valid browser corpus parses", () => {
     expect(msg.protocol).toBe("papio-browser/1");
   }
 });
+
+const adapterReceiptCases: {
+  name: string;
+  path: string[];
+  value?: unknown;
+  remove?: boolean;
+  valid: boolean;
+}[] = JSON.parse(
+  readFileSync(join(corpusRoot, "adapter-download-receipt-cases.json"), "utf8"),
+);
+const adapterReceiptFrame = readFileSync(
+  join(corpusRoot, "valid", "browser-download-complete-adapter-receipt.json"),
+  "utf8",
+);
+for (const entry of adapterReceiptCases) {
+  test(`adapter download receipt: ${entry.name}`, () => {
+    const frame = JSON.parse(adapterReceiptFrame);
+    let target = frame;
+    for (const key of entry.path.slice(0, -1)) target = target[key];
+    const key = entry.path.at(-1)!;
+    if (entry.remove) delete target[key];
+    else target[key] = entry.value;
+    const raw = JSON.stringify(frame);
+    if (entry.valid) {
+      expect(parseBrowserMessage(frame)).toEqual(frame);
+      expect(parseBrowserMessageBytes(raw)).toEqual(frame);
+    } else {
+      expect(() => parseBrowserMessage(frame)).toThrow(ProtocolError);
+      expect(() => parseBrowserMessageBytes(raw)).toThrow(ProtocolError);
+    }
+  });
+}
+
 test("activity request and response round-trip through the shared corpus", () => {
   const request = parseBrowserMessageBytes(
     readFileSync(

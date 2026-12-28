@@ -241,6 +241,12 @@ func ActivityText(kind string, detail map[string]any) string {
 		if producer == "" {
 			return "Artifact producer recorded"
 		}
+		if producer == "adapter" && activityDetailString(detail, "basis") == "adapter_receipt" {
+			id, version := activityDetailString(detail, "adapter_id"), activityDetailString(detail, "adapter_version")
+			if id != "" && version != "" {
+				return clampActivityText(fmt.Sprintf("Artifact produced by adapter %s %s", id, version))
+			}
+		}
 		return clampActivityText(fmt.Sprintf("Artifact produced by %s", producer))
 	default:
 		return clampActivityText(kind)
