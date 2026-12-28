@@ -11,6 +11,64 @@ import (
 	"papio/internal/protocol"
 )
 
+func TestResolverReadinessRecoversFromProbeSignOutOnly(t *testing.T) {
+	b := resolverBridge(t)
+	ctx := context.Background()
+	runSync(t, b, hello())
+	record := func(id string, verdict job.ProfileEvidenceVerdict, source job.ProfileEvidenceSource, at time.Time) {
+		t.Helper()
+		ok, _, err := b.recordProfileEvidence(ctx, id, "b", "", verdict, source, at.Format(time.RFC3339Nano))
+		if err != nil || !ok {
+			t.Fatalf("%s: accepted=%v err=%v", id, ok, err)
+		}
+	}
+	check := func(want job.ProfileEvidenceVerdict, preferred string) {
+		t.Helper()
+		r, err := b.ResolverReadiness(ctx, "b")
+		if err != nil || r.Evidence != want || r.Shared != "" {
+			t.Fatalf("readiness=%+v err=%v, want %s without sharing", r, err, want)
+		}
+		if got := b.svc.PreferredResolver(ctx, handoffWork(), []string{"a", "b"}); got != preferred {
+			t.Fatalf("preferred %s, want %s", got, preferred)
+		}
+	}
+	const out, warm = job.ProfileEvidenceSignedOut, job.ProfileEvidenceWarmVerified
+	const probe, provider = job.ProfileEvidenceProbe, job.ProfileEvidenceProviderOutcome
+	before := time.Now().Add(-time.Minute)
+	record("logout", out, probe, before)
+	record("delayed", warm, probe, before.Add(time.Second))
+	record("future", warm, probe, time.Now().Add(time.Hour))
+	record("not-probe", warm, provider, time.Now())
+	check(out, "a")
+	record("fresh", warm, probe, time.Now())
+	check(warm, "b")
+
+	profile, err := b.jobs.InstitutionProfileByConfiguredName(ctx, "b")
+	if err != nil || profile == nil {
+		t.Fatalf("profile: %v", err)
+	}
+	o, ok, err := b.jobs.CurrentProfileEvidence(ctx, profile.ID, profile.Revision, b.arbitration.generation())
+	if err != nil || !ok || o.Verdict != out {
+		t.Fatalf("probe changed revocation: %+v %v", o, err)
+	}
+	for _, other := range []job.ProfileEvidenceObservation{
+		{InstitutionProfileID: profile.ID, InstitutionProfileRevision: profile.Revision + 1, BrowserHolderGeneration: o.BrowserHolderGeneration},
+		{InstitutionProfileID: profile.ID, InstitutionProfileRevision: profile.Revision, BrowserHolderGeneration: o.BrowserHolderGeneration + 1},
+		{InstitutionProfileID: "other", InstitutionProfileRevision: profile.Revision, BrowserHolderGeneration: o.BrowserHolderGeneration},
+	} {
+		other.DaemonReceivedAt = o.DaemonReceivedAt
+		if found, err := b.jobs.WarmProbeAfterSignOut(ctx, other); err != nil || found {
+			t.Fatalf("probe crossed fence %+v: found=%v err=%v", other, found, err)
+		}
+	}
+	record("again", out, probe, time.Now())
+	check(out, "a")
+	record("refused", out, provider, time.Now())
+	record("passive", out, probe, time.Now())
+	record("after-refusal", warm, probe, time.Now())
+	check(out, "a")
+}
+
 func TestResolverReadinessFencesSignInToTheServingBrowser(t *testing.T) {
 	b, _, _, _ := newBridge(t)
 	now := time.Now().UTC()

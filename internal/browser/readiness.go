@@ -64,6 +64,13 @@ func (b *Bridge) resolverEvidence(ctx context.Context, name string, generation i
 	if err != nil || !expiry.After(now) {
 		return "", "", err
 	}
+	if o.Verdict == job.ProfileEvidenceSignedOut && o.Source == job.ProfileEvidenceProbe {
+		warm, err := b.jobs.WarmProbeAfterSignOut(ctx, o)
+		if warm {
+			return job.ProfileEvidenceWarmVerified, "", nil
+		}
+		return o.Verdict, "", err
+	}
 	if o.Verdict != job.ProfileEvidenceAuthReturned {
 		return o.Verdict, "", nil
 	}
