@@ -21366,12 +21366,19 @@ export class Bridge {
         ids: new Set<number>(), ambiguous: false, directOffer: false,
         viewerRefetch: { url, tabID, ruled: true, captured: true },
       };
+      const objectURLs = this.deps.objectURLs ?? GLOBAL_OBJECT_URLS;
+      let objectURL: string;
+      try {
+        objectURL = objectURLs.create(capture.body);
+      } catch {
+        this.viewerCapture.settle(jobID, "failed");
+        await this.reportNativeViewerDownloadRequired(jobID, url, tabID, { detail: "the browser could not prepare the captured viewer PDF" });
+        return;
+      }
       this.downloads.set(jobID, track);
       // Before the file exists: the daemon's adoption sweep can promote it
       // before download_complete arrives.
       this.reportViewerCapture(jobID, "stream_capture");
-      const objectURLs = this.deps.objectURLs ?? GLOBAL_OBJECT_URLS;
-      const objectURL = objectURLs.create(capture.body);
       this.pendingDownloadURLs.set(objectURL, jobID);
       let id: number;
       this.viewerCaptureSaving++;

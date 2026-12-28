@@ -563,6 +563,7 @@ export async function renderKeepalive(): Promise<void> {
   mode.dataset.lastPersisted = storedMode;
   mode.disabled = false;
   input.value = String(clampKeepaliveInterval(values[KEEPALIVE_INTERVAL_KEY]));
+  input.dataset.lastPersisted = input.value;
   input.disabled = storedMode === "off";
 }
 
@@ -573,7 +574,9 @@ export function wireKeepalive(): void {
     return;
   }
   const input = inputElement as HTMLInputElement;
+  const notice = document.getElementById("keepalive-message");
   mode.addEventListener("change", () => {
+    if (notice) notice.textContent = "";
     const pendingMode: KeepaliveMode =
       mode.value === "off" || mode.value === "always" ? mode.value : "demand";
     const previous = keepaliveModeFromStorage({ [KEEPALIVE_MODE_KEY]: mode.dataset.lastPersisted });
@@ -592,17 +595,23 @@ export function wireKeepalive(): void {
         mode.value = previous;
         mode.disabled = false;
         input.disabled = previous === "off";
+        if (notice) notice.textContent = "papio could not save the keep-warm mode";
       },
     );
   });
   input.addEventListener("change", () => {
-    const interval = clampKeepaliveInterval(Number.parseInt(input.value, 10));
+    if (notice) notice.textContent = "";
+    const interval = clampKeepaliveInterval(input.valueAsNumber);
+    mode.disabled = true;
     input.value = String(interval);
     input.disabled = true;
     void chrome.storage.local
       .set({ [KEEPALIVE_INTERVAL_KEY]: interval })
       .then(renderKeepalive, () => {
+        input.value = input.dataset.lastPersisted ?? input.defaultValue;
+        mode.disabled = false;
         input.disabled = mode.value === "off";
+        if (notice) notice.textContent = "papio could not save the refresh interval";
       });
   });
 }

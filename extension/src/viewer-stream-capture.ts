@@ -179,6 +179,9 @@ export class ViewerStreamCapture {
     try {
       filter = this.deps.webRequest!.filterResponseData(details.requestId);
     } catch {
+      this.attempts.set(jobID, "failed");
+      this.ctx.armedChanged();
+      this.ctx.miss(jobID, url, tabID, "the browser could not capture the signed viewer response");
       return;
     }
     this.attempts.set(jobID, "streaming");

@@ -2206,8 +2206,8 @@ test("an unchanged counts poll preserves the focused inbox control", async () =>
     return originalSetTimeout(callback, delay);
   }) as typeof globalThis.setTimeout;
   try {
-    const fixture = snapshot([manualAction("action:poll-focus", 1, "Poll focus")], {
-      counts: counts({ pending_total: 1, actions: 1, watch_hits: 0, retractions: 0 }),
+    const fixture = snapshot([manualAction("action:poll-focus", 1, "Poll focus"), verifyIdentity("action:17", 2)], {
+      counts: counts({ pending_total: 2, actions: 2, watch_hits: 0, retractions: 0 }),
     });
     const page = await inboxDocument((message) => snapshotReply(fixture, message));
     const dismiss = page.document.querySelector<HTMLButtonElement>(
@@ -2221,6 +2221,12 @@ test("an unchanged counts poll preserves the focused inbox control", async () =>
     expect(page.document.activeElement?.getAttribute("data-operation")).toBe("dismiss");
     expect(page.document.activeElement?.closest("[data-triage-item-id]")?.getAttribute("data-triage-item-id"))
       .toBe("action:poll-focus");
+    const selector = "[data-triage-item-id='action:17'] .item-check input";
+    page.document.querySelector<HTMLInputElement>(selector)?.focus();
+    expect(polls).toHaveLength(1);
+    polls.shift()?.();
+    await settle();
+    expect(page.document.activeElement?.matches(selector)).toBe(true);
   } finally {
     globalThis.setTimeout = originalSetTimeout;
   }

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -62,7 +61,12 @@ func OpenEdit(path string) (*Edit, error) {
 	if path == "" {
 		return nil, errors.New("this process was not started from a configuration file")
 	}
-	snapshot, err := ReadSnapshot(path)
+	target, err := configTarget(path)
+	if err != nil {
+		return nil, err
+	}
+	var data bytes.Buffer
+	snapshot, err := readSnapshot(target, &data)
 	if err != nil {
 		return nil, err
 	}
@@ -71,14 +75,7 @@ func OpenEdit(path string) (*Edit, error) {
 		cfg.Path = path
 		return &Edit{snapshot: snapshot, config: cfg}, nil
 	}
-	data, err := os.ReadFile(snapshot.path)
-	if err != nil {
-		return nil, err
-	}
-	if sha256.Sum256(data) != snapshot.digest {
-		return nil, ErrConfigChanged
-	}
-	cfg, err := decodeConfig(data, path)
+	cfg, err := decodeConfig(data.Bytes(), path)
 	if err != nil {
 		return nil, err
 	}

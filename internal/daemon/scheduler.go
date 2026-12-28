@@ -390,7 +390,7 @@ func (s *Scheduler) maintenance(ctx context.Context) {
 func (s *Scheduler) runMaintenancePass(ctx context.Context) {
 	multi, ok := s.Config.Maintenance.(MaintenanceRunners)
 	if !ok {
-		err := s.Config.Maintenance.RunDue(ctx)
+		err := runBounded(ctx, s.Config.Maintenance)
 		if err != nil {
 			log.Printf("papio: maintenance failed: %v", err)
 		}
@@ -604,6 +604,11 @@ func (s *Scheduler) processLease(ctx context.Context, row *job.Row, owner string
 	leaseLost := errors.Is(context.Cause(jobCtx), job.ErrLeaseLost)
 	cancelCause(nil)
 	<-stopped
+	// Suppress only the processor's expected stop. An in-flight heartbeat
+	// can still report an independent storage failure during cancellation.
+	if leaseLost || errors.Is(processErr, syspause.ErrPaused) {
+		processErr = nil
+	}
 	select {
 	case err := <-heartbeatErr:
 		// A lost lease is not a daemon failure: after a wall-clock jump the
@@ -617,11 +622,6 @@ func (s *Scheduler) processLease(ctx context.Context, row *job.Row, owner string
 			processErr = fmt.Errorf("heartbeat job %s: %w", row.ID, err)
 		}
 	default:
-	}
-	// A paused processor stopped between two steps. The job keeps its state
-	// and, with the lease released below, is claimed again after resume.
-	if leaseLost || errors.Is(processErr, syspause.ErrPaused) {
-		processErr = nil
 	}
 	if ctx.Err() == nil {
 		releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), time.Second)

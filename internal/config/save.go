@@ -46,10 +46,11 @@ func ReadSnapshot(path string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	return readSnapshot(path)
+	return readSnapshot(path, nil)
 }
 
-func readSnapshot(path string) (Snapshot, error) {
+// When requested, retain the exact bytes hashed through the checked descriptor.
+func readSnapshot(path string, content *bytes.Buffer) (Snapshot, error) {
 	s := Snapshot{path: path}
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -75,7 +76,11 @@ func readSnapshot(path string) (Snapshot, error) {
 	}
 	// Read through the checked file descriptor, not a second path lookup.
 	h := sha256.New()
-	if _, err := io.Copy(h, file); err != nil {
+	var dst io.Writer = h
+	if content != nil {
+		dst = io.MultiWriter(h, content)
+	}
+	if _, err := io.Copy(dst, file); err != nil {
 		return Snapshot{}, err
 	}
 	current, err := os.Lstat(path)
@@ -129,30 +134,26 @@ func SaveIfUnchangedWithBackup(cfg Config, path string, snapshot Snapshot) (stri
 // BackupPath is where a save keeps the previous bytes of the config at path.
 func BackupPath(path string) string { return path + ".bak" }
 
-// writeBackup atomically writes old to dest with mode 0600.
-func writeBackup(dir, dest string, old []byte) error {
-	tmp, err := os.CreateTemp(dir, ".config-bak-*.tmp")
+// stageConfig returns a closed, flushed temporary file for the caller to rename.
+func stageConfig(dir, pattern string, data []byte) (string, error) {
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		return err
+		return "", err
 	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
+	if err = tmp.Chmod(0o600); err == nil {
+		_, err = tmp.Write(data)
 	}
-	if _, err := tmp.Write(old); err != nil {
-		_ = tmp.Close()
-		return err
+	if err == nil {
+		err = tmp.Sync()
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", err
 	}
-	return os.Rename(name, dest)
+	return tmp.Name(), nil
 }
 
 // beforePublish is an internal test seam for interruption and edit oracles.
@@ -199,40 +200,34 @@ func saveBackup(cfg Config, path string, expected *Snapshot, beforePublish func(
 		return "", err
 	}
 	defer lock.Close() // OS releases the lock even if the process exits.
-	initial, err := readSnapshot(path)
+	var old bytes.Buffer
+	initial, err := readSnapshot(path, &old)
 	if err != nil {
 		return "", err
 	}
 	if expected != nil && (initial.exists != expected.exists || initial.digest != expected.digest) {
 		return "", ErrConfigChanged
 	}
-	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	name, err := stageConfig(dir, ".config-*.tmp", data)
 	if err != nil {
 		return "", err
 	}
-	name := tmp.Name()
 	defer os.Remove(name)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
+	// Finish both slow writes before checking for an external edit.
+	var stagedBackup string
+	if initial.exists && !bytes.Equal(old.Bytes(), data) {
+		stagedBackup, err = stageConfig(dir, ".config-bak-*.tmp", old.Bytes())
+		if err != nil {
+			return "", fmt.Errorf("saving previous config to %s: %w", BackupPath(path), err)
+		}
+		defer os.Remove(stagedBackup)
 	}
 	if beforePublish != nil {
 		if err := beforePublish(); err != nil {
 			return "", err
 		}
 	}
-	current, err := readSnapshot(path)
+	current, err := readSnapshot(path, nil)
 	if err != nil {
 		return "", err
 	}
@@ -240,16 +235,12 @@ func saveBackup(cfg Config, path string, expected *Snapshot, beforePublish func(
 		return "", ErrConfigChanged
 	}
 	backup := ""
-	if old, err := os.ReadFile(path); err == nil {
-		if !bytes.Equal(old, data) {
-			dest := BackupPath(path)
-			if err := writeBackup(dir, dest, old); err != nil {
-				return "", fmt.Errorf("saving previous config to %s: %w", dest, err)
-			}
-			backup = dest
+	if stagedBackup != "" {
+		dest := BackupPath(path)
+		if err := os.Rename(stagedBackup, dest); err != nil {
+			return "", fmt.Errorf("saving previous config to %s: %w", dest, err)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
+		backup = dest
 	}
 	if err := os.Rename(name, path); err != nil {
 		return backup, err

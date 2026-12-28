@@ -24,6 +24,32 @@ func (f manifestSubmitterFunc) SubmitOnceWithAutoImport(ctx context.Context, req
 	return f(ctx, request, auto)
 }
 
+func TestWatchReportsPreserveSameDayBatchReceipts(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)
+	works := []protocol.WorkRequest{{Identifiers: &protocol.Identifiers{DOI: "10.1000/shared"}}}
+	reports := []*batch.Manifest{
+		batch.NewManifest(works, "manual", "", now),
+		batch.NewWatchManifest(works, "watch: shared", "", now, 1),
+		batch.NewWatchManifest(works, "watch: shared", "", now, 2),
+	}
+	for i, report := range reports {
+		report.Works[0].JobID = []string{"manual", "first", "second"}[i]
+		if err := batch.Write(dir, report); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, report := range reports {
+		stored, err := batch.Load(dir, report.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.Works[0].JobID != report.Works[0].JobID {
+			t.Fatalf("report %s lost its receipt: got %q, want %q", report.ID, stored.Works[0].JobID, report.Works[0].JobID)
+		}
+	}
+}
+
 func TestRunnerAcquireInitialManifestFailureDoesNotSubmit(t *testing.T) {
 	ctx := context.Background()
 	pager := &fakePager{order: []string{"openalex"}, results: map[string][]discovery.DiscoveredWork{

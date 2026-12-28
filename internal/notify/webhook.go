@@ -105,7 +105,9 @@ func (w *Webhook) SendEventResult(ctx context.Context, event Event) error {
 		return err
 	}
 	if response != nil && response.Body != nil {
-		_, _ = io.Copy(io.Discard, response.Body)
+		// Drain small acknowledgements for connection reuse. Only the status
+		// matters, so do not download a large response on every retry.
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 32<<10))
 		_ = response.Body.Close()
 	}
 	if response == nil {

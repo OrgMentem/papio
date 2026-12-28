@@ -187,9 +187,9 @@ func TestRunInProcessErrorIncludesOutput(t *testing.T) {
 	if !res.IsError {
 		t.Fatalf("expected error result")
 	}
-	got := resultText(res)
-	if !strings.Contains(got, "partial output") || !strings.Contains(got, "boom") {
-		t.Fatalf("error output = %q", got)
+	if len(res.Content) != 2 || res.Content[0].(mcplib.TextContent).Text != "partial output" ||
+		res.Content[1].(mcplib.TextContent).Text != "boom" {
+		t.Fatalf("expected separate stdout and error blocks: %+v", res.Content)
 	}
 }
 
@@ -258,7 +258,7 @@ func TestCliArgsFromMCP(t *testing.T) {
 		"e": []any{"p", "q"},
 		"f": "",
 	})
-	want := []string{"--a", "--b=false", "--c=x", "--d", "2", "--e", "p", "--e", "q"}
+	want := []string{"--a", "--b=false", "--c=x", "--d", "2", "--e=p", "--e=q", "--f="}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("cliArgsFromMCP = %v, want %v", got, want)
 	}

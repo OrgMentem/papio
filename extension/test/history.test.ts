@@ -89,6 +89,9 @@ test("renders every impact metric from a daemon stats reply", async () => {
   const bars = Array.from(document.querySelectorAll("#weekly-chart .chart-bar"));
   expect(bars).toHaveLength(12);
   expect((bars[8] as HTMLElement).style.height).toBe("100%");
+  const chartLabel = document.getElementById("weekly-chart")?.getAttribute("aria-label");
+  expect(chartLabel).toContain("Week of May 4 — 0 papers");
+  expect(chartLabel).toContain("Week of May 11 — 1 paper");
   expect(document.getElementById("chart-peak")?.hidden).toBe(false);
   expect(document.getElementById("chart-peak")?.textContent).toBe("peak 8 / week");
   expect(document.getElementById("chart-empty")?.hidden).toBe(true);

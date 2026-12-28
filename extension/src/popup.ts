@@ -3514,6 +3514,12 @@ function wireHeaderAddMenu(doc: Document): void {
   const menu = doc.getElementById("header-add-menu");
   if (!(menu instanceof HTMLElement) || menu.dataset.wired) return;
   menu.dataset.wired = "1";
+  menu.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || menu.hidden) return;
+    event.preventDefault();
+    collapseHeaderAddMenu(doc);
+    more?.focus();
+  });
   const follow = doc.getElementById("header-follow-citations");
   if (follow instanceof HTMLButtonElement) {
     // Opens a filled-in form in the inbox. Nothing is saved until the

@@ -182,6 +182,10 @@ func TestSaveDetectsExternalEditDuringStaging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.Email = "replacement@example.test"
+	if err := os.WriteFile(BackupPath(path), []byte("prior backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	external := []byte("access_mode='assisted'\n# concurrent edit during staging\n")
 	err = save(cfg, path, &snapshot, func() error { return os.WriteFile(path, external, 0o600) })
 	if !errors.Is(err, ErrConfigChanged) {
@@ -190,6 +194,9 @@ func TestSaveDetectsExternalEditDuringStaging(t *testing.T) {
 	got, _ := os.ReadFile(path)
 	if !bytes.Equal(external, got) {
 		t.Fatal("staged config replaced concurrent edit")
+	}
+	if backup, err := os.ReadFile(BackupPath(path)); err != nil || string(backup) != "prior backup" {
+		t.Fatal("aborted save replaced the prior backup")
 	}
 	assertNoConfigTemporaryFiles(t, filepath.Dir(path))
 }

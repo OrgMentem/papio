@@ -52,6 +52,19 @@ func newFacadeClient(t *testing.T) *client.Client {
 	})
 }
 
+func TestFacadeNeverDropsExplicitActionSelector(t *testing.T) {
+	c := newFacadeClient(t)
+	for _, job := range []any{"", nil, []any{}} {
+		res := runTool(t, c, "papio_command_run", map[string]any{
+			"name":  "actions open",
+			"flags": map[string]any{"job": job, "dry-run": true},
+		})
+		if !res.IsError || !strings.Contains(toolText(res), "--job") {
+			t.Fatalf("job=%#v: expected selector error, got %s", job, toolText(res))
+		}
+	}
+}
+
 // Both --with-files modes must run through MCP, which hands flags to Cobra and
 // reads the whole captured output as one JSON receipt.
 func TestFacadeExportWithFilesLinksPDFs(t *testing.T) {

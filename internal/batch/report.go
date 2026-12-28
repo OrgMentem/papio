@@ -154,6 +154,14 @@ func NewManifest(requests []protocol.WorkRequest, label, collection string, now 
 	return Input{Requests: requests}.manifest(label, collection, now, "")
 }
 
+// NewWatchManifest isolates each watch's daily report from other watches and
+// manual batches. Its request IDs stay stable across days and batch changes.
+func NewWatchManifest(requests []protocol.WorkRequest, label, collection string, now time.Time, watchID int64) *Manifest {
+	scope := fmt.Sprintf("watch-%d", watchID)
+	now = now.UTC()
+	return Input{Requests: requests}.buildManifest(label, collection, now, ScopedID(requests, now, scope), scope)
+}
+
 func (in Input) manifest(label, collection string, now time.Time, scope string) *Manifest {
 	var id string
 	if scope == "" {
@@ -161,6 +169,10 @@ func (in Input) manifest(label, collection string, now time.Time, scope string) 
 	} else {
 		id = ScopedID(in.Requests, now, scope)
 	}
+	return in.buildManifest(label, collection, now, id, id)
+}
+
+func (in Input) buildManifest(label, collection string, now time.Time, id, requestScope string) *Manifest {
 	collection = strings.TrimSpace(collection)
 	works := make([]ManifestWork, len(in.Requests)+len(in.lineErrors))
 	for _, failure := range in.lineErrors {
@@ -168,7 +180,7 @@ func (in Input) manifest(label, collection string, now time.Time, scope string) 
 	}
 	for i, request := range in.Requests {
 		if !in.callerIDs[i] {
-			request.RequestID = RequestID(id, request)
+			request.RequestID = RequestID(requestScope, request)
 		}
 		if collection != "" {
 			request.Collection = collection

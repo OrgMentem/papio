@@ -165,7 +165,10 @@ func commandRunHandler(factory RootFactory) server.ToolHandlerFunc {
 			}
 			flags = obj
 		}
-		argsStr, _ := args["args"].(string)
+		argsStr, ok := args["args"].(string)
+		if _, present := args["args"]; present && !ok {
+			return mcplib.NewToolResultError("args must be a string"), nil
+		}
 
 		if err := validateFlags(flags, safeFlagNames(cmd)); err != nil {
 			return mcplib.NewToolResultError(err.Error()), nil
@@ -216,7 +219,10 @@ func mirrorHandler(factory RootFactory, path []string, allowed map[string]struct
 			}
 			flags[key] = value
 		}
-		argsStr, _ := args["args"].(string)
+		argsStr, ok := args["args"].(string)
+		if _, present := args["args"]; present && !ok {
+			return mcplib.NewToolResultError("args must be a string"), nil
+		}
 		if err := validateFlags(flags, allowed); err != nil {
 			return mcplib.NewToolResultError(err.Error()), nil
 		}
@@ -274,11 +280,17 @@ func runInProcess(ctx context.Context, factory RootFactory, path []string, flags
 	}
 	root.SetArgs(finalArgs)
 	if err := root.ExecuteContext(ctx); err != nil {
-		printed := strings.TrimSpace(strings.TrimSpace(out.String()) + "\n" + strings.TrimSpace(notes.String()))
-		if printed != "" {
-			return mcplib.NewToolResultError(printed + "\n" + err.Error())
+		message := err.Error()
+		if note := strings.TrimSpace(notes.String()); note != "" {
+			message = note + "\n" + message
 		}
-		return mcplib.NewToolResultError(err.Error())
+		if out.Len() == 0 {
+			return mcplib.NewToolResultError(message)
+		}
+		// A failed batch can still return a JSON receipt for submitted jobs.
+		result := mcplib.NewToolResultError(out.String())
+		result.Content = append(result.Content, mcplib.NewTextContent(message))
+		return result
 	}
 	// stdout is the --json document and must parse on its own, so what the
 	// command said on stderr travels as a second text block.
@@ -314,12 +326,11 @@ func cliArgsFromMCP(flags map[string]any) []string {
 			out = append(out, "--"+key, strconv.FormatFloat(value, 'f', -1, 64))
 		case string:
 			// One token: a flag with an optional value reads it only after "=".
-			if value != "" {
-				out = append(out, "--"+key+"="+value)
-			}
+			// Preserve explicit empties: --job= is not an unfiltered queue.
+			out = append(out, "--"+key+"="+value)
 		case []any:
 			for _, item := range value {
-				out = append(out, "--"+key, fmt.Sprintf("%v", item))
+				out = append(out, "--"+key+"="+fmt.Sprint(item))
 			}
 		default:
 			if value != nil {
@@ -386,9 +397,12 @@ func splitShellArgs(s string) ([]string, error) {
 // validateFlags rejects flag keys the command does not expose (inherited
 // globals like --config/--json are never in the allowlist and so are rejected).
 func validateFlags(flags map[string]any, allowed map[string]struct{}) error {
-	for name := range flags {
+	for name, value := range flags {
 		if _, ok := allowed[name]; !ok {
 			return fmt.Errorf("command does not expose --%s", name)
+		}
+		if items, ok := value.([]any); value == nil || (ok && len(items) == 0) {
+			return fmt.Errorf("--%s requires a value", name)
 		}
 	}
 	return nil

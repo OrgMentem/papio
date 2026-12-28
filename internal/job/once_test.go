@@ -56,6 +56,18 @@ func TestOncePublishedRequestDoesNotJoinAnyVersionAcquisition(t *testing.T) {
 	if err != nil || row.Policy.DesiredVersion != "published" {
 		t.Fatalf("published policy: %+v %v", row, err)
 	}
+	// Make the lookup order deterministic even when both inserts share a timestamp.
+	if _, err := js.S.DB().ExecContext(ctx, `UPDATE jobs SET created_at='2000-01-01T00:00:00Z' WHERE id=?`, anyVersion.JobID); err != nil {
+		t.Fatal(err)
+	}
+	pol.DesiredVersion = "any"
+	joined, err := js.CreateOnceRequestForWork(ctx, "another-any", w, "", "", pol, nil, Attribution{})
+	if err != nil || !joined.Existing || joined.JobID != anyVersion.JobID {
+		t.Fatalf("newer published job hid live any-version job: %+v %v", joined, err)
+	}
+	if _, err := js.CreateOnceRequestForWork(ctx, "different-filing", w, "", "other", pol, nil, Attribution{}); !errors.Is(err, ErrOnceConflict) {
+		t.Fatalf("newer published job hid filing conflict: %v", err)
+	}
 }
 
 func TestOnceCanonicalWorkRefusesDifferentFilingIntent(t *testing.T) {

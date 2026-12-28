@@ -719,6 +719,30 @@ func (s *completionHeartbeatFailureStore) RecoverStale(context.Context) ([]strin
 }
 func (s *completionHeartbeatFailureStore) CloseStaleHumanActions(context.Context) error { return nil }
 
+func TestCancelledProcessorPreservesHeartbeatStorageFailure(t *testing.T) {
+	want := errors.New("heartbeat storage failure")
+	store := &completionHeartbeatFailureStore{
+		row:              &job.Row{ID: "job_01"},
+		heartbeatStarted: make(chan struct{}, 1),
+		heartbeat:        want,
+	}
+	var scheduler Scheduler
+	scheduler.Store = store
+	scheduler.Config.HeartbeatInterval = time.Millisecond
+	scheduler.Processor = ProcessorFunc(func(ctx context.Context, row *job.Row) error {
+		select {
+		case <-store.heartbeatStarted:
+			scheduler.stopCancelled(row.ID)
+			return ctx.Err()
+		case <-time.After(time.Second):
+			return errors.New("heartbeat did not start")
+		}
+	})
+	if err := scheduler.processLease(context.Background(), store.row, "worker"); !errors.Is(err, want) {
+		t.Fatalf("processLease error = %v, want %v", err, want)
+	}
+}
+
 func TestSchedulerReportsHeartbeatFailureAfterProcessorCompletion(t *testing.T) {
 	want := errors.New("heartbeat storage failure")
 	store := &completionHeartbeatFailureStore{
@@ -1030,6 +1054,18 @@ func TestMaintenanceRunnersReportEveryOutcomeByName(t *testing.T) {
 	}
 	if _, ok := errs["*daemon.fakeMaintenance#2"]; !ok {
 		t.Fatalf("outcomes = %v, want the repeated runner disambiguated", errs)
+	}
+}
+
+func TestSingleMaintenanceRunnerGetsDeadline(t *testing.T) {
+	var bounded bool
+	s := Scheduler{Config: SchedulerConfig{Maintenance: maintenanceFunc(func(ctx context.Context) error {
+		_, bounded = ctx.Deadline()
+		return nil
+	})}}
+	s.runMaintenancePass(context.Background())
+	if !bounded {
+		t.Fatal("a single maintenance runner can block indefinitely")
 	}
 }
 

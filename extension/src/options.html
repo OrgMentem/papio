@@ -350,7 +350,8 @@
         width: 100%;
       }
 
-      .inline-feedback-message[hidden] {
+      .inline-feedback-message[hidden],
+      .inline-feedback-message:empty {
         display: none;
       }
 
@@ -710,6 +711,7 @@
         continuously between batches, or never. It never reads passwords or cookies.
       </p>
       <div class="card">
+        <p id="keepalive-message" class="inline-feedback-message hint" role="status" data-tone="degraded"></p>
         <div class="row" id="keepalive-mode-row">
           <div>
             <div class="source-label">Keep-warm mode</div>
@@ -727,7 +729,7 @@
             <div class="hint">Choose how often the pinned tab refreshes (2–30 minutes).</div>
           </div>
           <label class="keepalive-interval">
-            <input id="keepalive-interval" type="number" min="2" max="30" step="1" value="4" disabled />
+            <input id="keepalive-interval" aria-label="Refresh interval in minutes" type="number" min="2" max="30" step="1" value="4" disabled />
             <span>minutes</span>
           </label>
         </div>

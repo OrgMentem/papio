@@ -221,6 +221,7 @@ interface PageState {
 
 type FocusTarget =
   | { kind: "item"; itemID: string; control?: string }
+  | { kind: "selection"; itemID: string }
   | { kind: "activity"; jobID: string };
 
 const state: PageState = {
@@ -803,6 +804,9 @@ function captureFocusTarget(): FocusTarget | null {
   if (!(active instanceof HTMLElement)) return null;
   const itemRow = active.closest<HTMLElement>("[data-triage-item-id]");
   if (itemRow !== null && itemRow.dataset.triageItemId !== undefined) {
+    if (active.matches(".item-check input")) {
+      return { kind: "selection", itemID: itemRow.dataset.triageItemId };
+    }
     const control = active instanceof HTMLButtonElement
       ? active.dataset.operation ?? active.dataset.label
       : undefined;
@@ -827,6 +831,10 @@ function restoreFocusTarget(target: FocusTarget | null): void {
   }
   const row = rowForItem(target.itemID);
   if (row === null) return;
+  if (target.kind === "selection") {
+    (row.querySelector<HTMLInputElement>(".item-check input") ?? row).focus();
+    return;
+  }
   if (target.control !== undefined) {
     const control = Array.from(row.querySelectorAll<HTMLButtonElement>("button"))
       .find((candidate) => candidate.dataset.operation === target.control || candidate.dataset.label === target.control);
@@ -2909,10 +2917,11 @@ async function pollCounts(): Promise<void> {
   if (countsSignature(result.value) !== before) {
     await refreshInbox();
   } else {
-    const focused = captureFocusTarget();
     state.counts = result.value;
     if (state.activeTab === "watch" && watchManager?.isOpen()) void watchManager.refresh();
     await refreshActivity();
+    if (!autoRefreshAllowed()) return;
+    const focused = captureFocusTarget();
     render();
     restoreFocusTarget(focused);
   }

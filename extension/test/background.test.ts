@@ -13789,6 +13789,30 @@ for (const failure of ["truncated", "error", "not_pdf"] as const) {
   });
 }
 
+for (const failure of ["filter", "object URL"] as const) {
+  test(`Firefox offers a manual download once when ${failure} creation fails`, async () => {
+    const { h, web, notices } = await captureHarness({ viewerCaptureRecord: true });
+    if (failure === "filter") {
+      web.filterResponseData = () => { throw new Error("filter unavailable"); };
+    } else {
+      h.deps.objectURLs!.create = () => { throw new Error("object URL unavailable"); };
+    }
+    await web.respond({ requestId: "r1", url: SIGNED_VIEWER, tabId: 100 });
+    if (failure === "object URL") {
+      const filter = web.filters.get("r1")!;
+      filter.deliver(SIGNED_PDF);
+      filter.stop();
+    }
+    await settle();
+    await web.respond({ requestId: "r2", url: SIGNED_VIEWER, tabId: 100 });
+    await settle();
+    expect(web.filters.has("r2")).toBe(false);
+    expect(h.downloads.started).toEqual([]);
+    expect(h.frames().filter(f => f.type === "viewer_capture")).toEqual([]);
+    expect(notices().map(f => f.job_id)).toEqual(["job_rule_a"]);
+  });
+}
+
 test("Firefox compares a decoded body with Content-Length only when the response is not encoded", async () => {
   const { h, web, pdfHeaders } = await captureHarness();
   // Firefox hands the filter the decoded body; the header counts wire bytes.
