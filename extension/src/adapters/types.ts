@@ -738,8 +738,11 @@ export const adapters: AdapterSpec[] = [
     // /doi/pdf/<doi>?download=true endpoint from the DOI in the page URL, gated
     // on the eReader control; the privileged downloads API returns %PDF via the
     // session cookie jar. No publisher terms gate.
+    //
+    // The eReader control opens /doi/epdf/<doi>, a viewer without the article
+    // page's metadata. It maps to the same measured endpoint.
     id: "acm",
-    version: "0.2.0",
+    version: "0.3.0",
     hosts: ["dl.acm.org"],
     workEvidence: { kind: "doi", selector: "meta[name='publication_doi']", attribute: "content" },
     settleTimeoutMs: 5000,
@@ -754,6 +757,10 @@ export const adapters: AdapterSpec[] = [
       requireKind: "article",
       workTarget: { kind: "opaque" },
       method: "url",
+      viewerRoutes: [{
+        pathPrefix: "/doi/epdf/",
+        idPattern: "^https://dl\\.acm\\.org/doi/epdf/(10\\.\\d{4,9}/[^/?#]+)$",
+      }],
       idPattern: "/doi/(?:abs/|full/|epdf/|pdf/)?(10\\.[0-9]+/[^?#]+)",
       urlTemplate: "https://dl.acm.org/doi/pdf/{1}?download=true",
     },
@@ -925,13 +932,14 @@ export const adapters: AdapterSpec[] = [
     // the actual file is Wiley's /doi/pdfdirect/<doi>?download=true endpoint
     // (what the viewer's download button builds; confirmed live to return the
     // PDF while /doi/pdf/ returns HTML). The resolver can also land directly
-    // on that endpoint; declaring it as a viewer route lets the tracked-tab
-    // download path adopt the file before blank PDF-viewer DOM is reported as
-    // adapter drift. So classify on the citation metas but build the direct
-    // endpoint from the DOI in the page URL and fetch it through the privileged
-    // downloads API with the session cookies. No publisher terms modal.
+    // on that endpoint or on the /doi/pdf/ wrapper; declaring both as viewer
+    // routes lets the tracked-tab download path adopt the file before blank
+    // viewer DOM is reported as adapter drift. So classify on the citation
+    // metas but build the direct endpoint from the DOI in the page URL and
+    // fetch it through the privileged downloads API with the session cookies.
+    // No publisher terms modal.
     id: "wiley",
-    version: "0.3.0",
+    version: "0.4.0",
     hosts: ["onlinelibrary.wiley.com"],
     workEvidence: { kind: "doi", selector: "meta[name='publication_doi']", attribute: "content" },
     settleTimeoutMs: 5000,
@@ -948,6 +956,7 @@ export const adapters: AdapterSpec[] = [
       method: "url",
       viewerRoutes: [
         { pathPrefix: "/doi/epdf/" },
+        { pathPrefix: "/doi/pdf/" },
         { pathPrefix: "/doi/pdfdirect/" },
       ],
       // Wiley article/abstract/viewer paths all carry the DOI after /doi/[seg/].
@@ -1041,16 +1050,25 @@ export const adapters: AdapterSpec[] = [
     // only after full article content has rendered; denied records replace it
     // with an explicit Get Access control. doi.apa.org is included because APA
     // DOI landings route into the same PsycNet application.
+    //
+    // The full-text page has no citation meta. Both captured page types print
+    // the work's own APA citation, which ends in its DOI link. The pattern
+    // refuses a citation that names a second DOI, such as a correction notice.
+    // The denied rule waits for that citation, so its verdict can bind.
     id: "psycnet",
-    version: "0.1.0",
+    version: "0.2.0",
     hosts: ["psycnet.apa.org", "doi.apa.org"],
-    workEvidence: { kind: "doi", selector: "meta[name='citation_doi']", attribute: "content" },
+    workEvidence: {
+      kind: "doi",
+      selector: "#psycnet_fulltext_article_content .articleCitationText, citation a[href^='/doi/10.']",
+      pattern: "^(?:(?!https://doi\\.org/).)*https://doi\\.org/(10\\.\\d{4,9}/\\S*[^\\s.,;])\\.?$",
+    },
     settleTimeoutMs: 5000,
     classify: [
       {
         kind: "no_entitlement",
         all: [
-          "meta[name='citation_doi']",
+          "citation a[href^='/doi/10.']",
           "a.pdf[aria-label='Get Access']",
         ],
       },
@@ -1063,7 +1081,9 @@ export const adapters: AdapterSpec[] = [
       },
     ],
     download: {
-      selector: "a#pdf[href*='/fulltext/'][href$='.pdf']",
+      // The left navigation renders twice, for desktop and for mobile, with
+      // the same PDF link. Bind the desktop copy so the target is unique.
+      selector: ".d-md-block > ftleftnav a#pdf[href*='/fulltext/'][href$='.pdf']",
       requireKind: "article",
       workTarget: { kind: "opaque" },
       method: "href",
@@ -1117,10 +1137,19 @@ export const adapters: AdapterSpec[] = [
     // which is what separates this rule from clicking whatever looks like a
     // download button. `no_entitlement` stays first — the Access Denial page
     // carries no download control at all, so the two can never both match.
+    //
+    // The Access Denial capture omits publication_doi and names the work only
+    // in dc.Identifier. Without that fallback the planner refuses to bind the
+    // denial to the requested work.
     id: "tandfonline",
-    version: "0.3.0",
+    version: "0.4.0",
     hosts: ["tandfonline.com"],
-    workEvidence: { kind: "doi", selector: "meta[name='publication_doi']", attribute: "content" },
+    workEvidence: {
+      kind: "doi",
+      selector: "meta[name='publication_doi'], " +
+        "head:not(:has(meta[name='publication_doi'])) meta[name='dc.Identifier'][scheme='doi']",
+      attribute: "content",
+    },
     settleTimeoutMs: 5000,
     classify: [
       {
@@ -1201,10 +1230,19 @@ export const adapters: AdapterSpec[] = [
     // Drop the legacy rule, its fixture and its half of the download union
     // once a current Emerald page is confirmed to no longer serve
     // intent_pdf_link anywhere.
+    //
+    // Legacy pages, both the article and the turnaway, have no citation_doi.
+    // They name the work in dc.Identifier with scheme "doi"; the other
+    // dc.Identifier schemes hold the ISSN and the file name.
     id: "emerald",
-    version: "0.2.0",
+    version: "0.3.0",
     hosts: ["emerald.com"],
-    workEvidence: { kind: "doi", selector: "meta[name='citation_doi']", attribute: "content" },
+    workEvidence: {
+      kind: "doi",
+      selector: "meta[name='citation_doi'], " +
+        "head:not(:has(meta[name='citation_doi'])) meta[name='dc.Identifier'][scheme='doi']",
+      attribute: "content",
+    },
     settleTimeoutMs: 5000,
     classify: [
       {
@@ -1562,8 +1600,10 @@ export const adapters: AdapterSpec[] = [
     // site JavaScript checks access using data-article-url before downloading,
     // so click the exact control. Gate on both Free and full-text access;
     // sign-in/purchase controls also appear on free pages and are not verdicts.
+    // The page renders the control twice, in the contents tab and in the
+    // article toolbar. Bind the toolbar copy so the target is unique.
     id: "jamanetwork",
-    version: "0.1.0",
+    version: "0.2.0",
     hosts: ["jamanetwork.com"],
     workEvidence: { kind: "doi", selector: "meta[name='citation_doi']", attribute: "content" },
     classify: [
@@ -1579,7 +1619,7 @@ export const adapters: AdapterSpec[] = [
     ],
     download: {
       selector:
-        "a#pdf-link.pdfaccess[data-article-url$='.pdf'][data-ajax-url='/Content/CheckPdfAccess']",
+        ".toolbar-pdf-wrap > a#pdf-link.pdfaccess[data-article-url$='.pdf'][data-ajax-url='/Content/CheckPdfAccess']",
       requireKind: "article",
       workTarget: { kind: "opaque" },
       method: "click",

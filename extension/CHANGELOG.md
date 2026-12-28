@@ -17,6 +17,10 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Find the PDF on more article pages.** *papio* selects the article
+  toolbar on JAMA Network and the desktop PDF link on APA PsycNet.
+  It recognizes ACM and Wiley viewer links and checks the DOI on older
+  Emerald and Taylor & Francis Online pages.
 - **See which papers need site access.** The popup names the paper or
   shows how many papers need each site. Open Settings for more sites.
 - **Paste a publisher link in Provider access.** *papio* shows only the

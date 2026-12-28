@@ -7,6 +7,28 @@ import { adapters, type AdapterSpec, type PageVerdict } from "../src/adapters/ty
 import { planExecution, planGeneric, type ExpectedWork, type PlanResult } from "../src/plan";
 import { captureOrigin, parseHTML, verdictOf } from "./harness";
 
+test("the title check skips a hidden banner but never borrows a later heading", () => {
+  const spec: AdapterSpec = {
+    id: "banner", version: "1", hosts: ["publisher.example"],
+    classify: [{ kind: "article", all: ["#pdf"] }],
+  };
+  const title = "Empathy and Altruistic Motivation";
+  const kind = (body: string, head = ""): string => verdictOf(planExecution(
+    parseHTML(`<html><head>${head}</head><body>${body}<a id="pdf"></a></body></html>`), spec, { title }, {},
+  )).kind;
+  const banner = '<h1 class="visually-hidden">Publisher Platform</h1>';
+  const own = `<h1>${title}</h1>`;
+  const other = "<h1>Unrelated Sediment Transport</h1>";
+  expect(kind(banner + own)).toBe("article");
+  expect(kind(banner + other)).toBe("wrong_work");
+  expect(kind(banner + other + own)).toBe("wrong_work");
+  expect(kind(other + own)).toBe("wrong_work");
+  // With no visible heading, the hidden one is still the page's evidence.
+  expect(kind(banner)).toBe("wrong_work");
+  // A declared title keeps the first heading, so a later one adds nothing.
+  expect(kind(banner + own, '<meta name="citation_title" content="Unrelated Sediment Transport">')).toBe("wrong_work");
+});
+
 function fixtureHTML(provider: string, scenario: string): string {
   return readFileSync(join(import.meta.dir, "..", "fixtures", provider, `${scenario}.html`), "utf8");
 }

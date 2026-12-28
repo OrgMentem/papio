@@ -532,10 +532,17 @@ export function planExecution(
         const expectedTitle = expected.title;
         if (expectedTitle !== undefined && expectedTitle.length > 0) {
           const parts: string[] = [];
-          const h1 = root.querySelector("h1");
-          if (h1 && h1.textContent) parts.push(h1.textContent);
           const titleMeta = root.querySelector('meta[name="citation_title"]');
           const metaContent = titleMeta ? titleMeta.getAttribute("content") : null;
+          // Without a declared title, a hidden site banner can be the first
+          // heading. Skip only that banner: read one heading, because a later
+          // one can name a related work.
+          const headings = Array.from(root.querySelectorAll("h1"));
+          const h1 = (metaContent
+            ? undefined
+            : headings.find((heading) => heading.closest(".visually-hidden, .sr-only, [hidden]") === null)) ??
+            headings[0];
+          if (h1 && h1.textContent) parts.push(h1.textContent);
           if (metaContent) parts.push(metaContent);
           if (root.title) parts.push(root.title);
           const haystack = normalizeTitle(parts.join(" "));

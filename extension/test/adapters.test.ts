@@ -1287,6 +1287,100 @@ test("Cambridge book-shaped pages stay outside the journal adapter", () => {
   expect(classifyFixture(page, spec).kind).toBe("unknown");
 });
 
+// Classification alone hid these routes: each capture classified as an article
+// or a denial, but no plan for a real job (DOI and title) could bind it.
+const publisherPlan = (provider: string, scenario: string, expected: { doi: string; title?: string }) => {
+  const html = readFileSync(fixturePath(provider, scenario), "utf8");
+  const doc = parseHTML(html, captureOrigin(html)!);
+  const spec = adapters.find((a) => a.id === provider)!;
+  return { doc, spec, plan: planExecution(doc, spec, expected, { access_mode: "delegated" }) };
+};
+for (const { provider, doi, title, method, url } of [
+  {
+    provider: "jamanetwork",
+    doi: "10.1001/archgenpsychiatry.2010.116",
+    title: "Pilot Study of Psilocybin Treatment for Anxiety in Patients With Advanced-Stage Cancer",
+    method: "click",
+    url: null,
+  },
+  {
+    provider: "psycnet",
+    doi: "10.1037/emo0001339",
+    title: "Does empathy promote helping by activating altruistic motivation or concern about social evaluation? A direct replication of Fultz et al. (1986).",
+    method: "href",
+    url: "https://psycnet.apa.org/fulltext/2025-01080-001.pdf",
+  },
+  {
+    provider: "emerald",
+    doi: "10.1108/QEA-07-2024-0055",
+    title: "Enhancing technological sustainability in academia: leveraging ChatGPT for teaching, learning and evaluation",
+    method: "href",
+    url: "https://www.emerald.com/insight/content/doi/10.1108/QEA-07-2024-0055/full/pdf",
+  },
+]) {
+  test(`${provider} full-text capture executes its own PDF and refuses another work`, async () => {
+    const { doc, spec, plan } = publisherPlan(provider, "success", { doi, title });
+    if ("assisted" in plan) throw new Error(plan.assisted);
+    expect(plan.verdict.kind).toBe("article");
+    expect(plan.method as string | null).toBe(method);
+    expect(plan.url?.split("?")[0]?.toLowerCase() ?? null).toBe(url?.toLowerCase() ?? null);
+
+    let clicks = 0;
+    doc.querySelector(spec.download!.selector)!.addEventListener("click", (event) => {
+      event.preventDefault();
+      clicks += 1;
+    });
+    const previous = { document: globalThis.document, location: globalThis.location, HTMLElement: globalThis.HTMLElement };
+    Object.assign(globalThis, { document: doc, location: new URL(doc.URL), HTMLElement: doc.defaultView!.HTMLElement });
+    try {
+      const serialized = JSON.parse(JSON.stringify(plan, (_key, value) => value === null ? undefined : value));
+      expect(await executePlannedPageEffect(serialized, spec.download!)).toMatchObject({ ok: true });
+    } finally {
+      Object.assign(globalThis, previous);
+    }
+    expect(clicks).toBe(method === "click" ? 1 : 0);
+
+    const other = planExecution(doc, spec, { doi: `${doi}9` }, { access_mode: "delegated" });
+    expect(other).toMatchObject({ verdict: { kind: "wrong_work" }, target_ref: null });
+  });
+}
+
+for (const { provider, doi } of [
+  { provider: "tandfonline", doi: "10.1080/0144929X.2019.1578828" },
+  { provider: "emerald", doi: "10.1108/02640470410570802" },
+  { provider: "psycnet", doi: "10.1037/fsh0000811" },
+]) {
+  test(`${provider} denial capture binds to the requested DOI only`, () => {
+    const { doc, spec, plan } = publisherPlan(provider, "no-entitlement", { doi });
+    expect(plan).toMatchObject({ verdict: { kind: "no_entitlement" }, target_ref: null });
+    expect("assisted" in plan).toBe(false);
+    expect(planExecution(doc, spec, { doi: `${doi}9` }, {}).verdict.kind).toBe("wrong_work");
+  });
+}
+
+test("PsycNet refuses a citation that names a second DOI", () => {
+  const { doc, spec } = publisherPlan("psycnet", "success", { doi: "10.1037/emo0001339" });
+  doc.querySelector(".articleCitationText")!.append(" Correction: https://doi.org/10.1037/emo0009999");
+  expect(planExecution(doc, spec, { doi: "10.1037/emo0009999" }, {})).toMatchObject({
+    assisted: "declared work evidence does not match",
+  });
+});
+
+test("ACM eReader and Wiley PDF wrapper landings resolve to the measured file endpoint", () => {
+  const reader = loadFixture("acm", "success")!.querySelector("a.btn--eReader")!.getAttribute("href")!;
+  expect(providerViewerPDFURL(`https://dl.acm.org${reader}`)).toBe(
+    "https://dl.acm.org/doi/pdf/10.1145/3544548.3581058?download=true",
+  );
+  expect(providerViewerPDFURL(`https://dl.acm.org${reader}/supplement`)).toBeUndefined();
+  expect(providerViewerPDFURL("https://dl.acm.org/doi/10.1145/3544548.3581058")).toBeUndefined();
+  const wrapper = loadFixture("wiley", "success")!
+    .querySelector("meta[name='citation_pdf_url']")!.getAttribute("content")!;
+  expect(providerViewerPDFURL(wrapper)).toBe(
+    "https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/mar.21498?download=true",
+  );
+  expect(providerViewerPDFURL("https://onlinelibrary.wiley.com/doi/10.1002/mar.21498")).toBeUndefined();
+});
+
 const emeraldArticle = loadFixture("emerald", "success");
 test.skipIf(emeraldArticle === null)(
   "captured Emerald OA page classifies through its real PDF anchor",
