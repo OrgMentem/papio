@@ -199,6 +199,26 @@ func TestResolverReturnNeedsFreshProbeForPreference(t *testing.T) {
 	check("a", job.ProfileEvidenceSignedOut)
 }
 
+func TestResolverTimingReturnDoesNotLetDelayedProbeThrottleConfirmation(t *testing.T) {
+	b := resolverBridge(t)
+	ctx := context.Background()
+	runSync(t, b, hello())
+	send := func(kind string, observed time.Time, want job.ProfileEvidenceVerdict) {
+		t.Helper()
+		runSync(t, b, inFrame(t, protocol.MsgSessionEvidence, "", map[string]any{
+			"evidence": kind, "origin_hint": "https://b.example.edu", "at": observed.UTC().Format(time.RFC3339Nano),
+		}))
+		r, err := b.ResolverReadiness(ctx, "b")
+		if err != nil || r.Evidence != want || r.Shared != "" {
+			t.Fatalf("readiness=%+v err=%v, want %s without sharing", r, err, want)
+		}
+	}
+	before := time.Now().Add(-time.Second)
+	send("auth_returned", time.Now(), job.ProfileEvidenceAuthReturned)
+	send("warm_verified", before, job.ProfileEvidenceAuthReturned)
+	send("warm_verified", time.Now(), job.ProfileEvidenceWarmVerified)
+}
+
 func TestResolverFallbackPrefersUntestedOverSignedOut(t *testing.T) {
 	b := resolverBridge(t)
 	id := automaticHandoff(t, b, "")

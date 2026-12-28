@@ -17306,7 +17306,7 @@ export class Bridge {
     // A page read before the last return confirms nothing about it, so it must
     // not hold back the check that does.
     const returnedAt = this.sessionEvidenceSentAt.get(returnKey);
-    if (evidence !== "warm_verified" || returnedAt === undefined || (observedAt ?? now) >= returnedAt)
+    if (evidence !== "warm_verified" || returnedAt === undefined || (observedAt ?? now) > returnedAt)
       this.sessionEvidenceSentAt.set(throttleKey, now);
     return true;
   }
@@ -21356,6 +21356,9 @@ export class Bridge {
         patchJob(s, jobID, { download_initiated: true }),
       );
 
+      // Chrome omits tabId on API downloads. Snapshot the viewer's effect
+      // before dispatch, then bind it only to the ID returned by this call.
+      const institutional = this.institutionalDownloadAttempt(job, job.tab_id);
       this.pendingDownloadURLs.set(downloadURL, jobID);
       const id = await this.deps.downloads.download({
         url: downloadURL,
@@ -21370,6 +21373,7 @@ export class Bridge {
       };
       track.ids.add(id);
       if (track.ids.size > 1) track.ambiguous = true;
+      if (!track.ambiguous && institutional) track.institutional = institutional;
       this.downloads.set(jobID, track);
     } catch (e) {
       console.error(
@@ -26275,15 +26279,15 @@ export class Bridge {
   }
   private institutionalDownloadAttempt(
     job: ActiveJob,
-    item: DownloadItemLike,
+    tabID: number | undefined,
   ): InstitutionalDownloadAttempt | undefined {
-    if (item.tabId === undefined) return undefined;
+    if (tabID === undefined || tabID !== job.tab_id) return undefined;
     const correlation = this.materializationCorrelation(job.job_id);
     if (
       correlation === undefined ||
       (correlation.phase !== "navigating" &&
         correlation.phase !== "navigated") ||
-      correlation.tab_id !== item.tabId ||
+      correlation.tab_id !== tabID ||
       typeof correlation.claim_id !== "string" ||
       typeof correlation.binding_id !== "string" ||
       typeof correlation.effect_ordinal !== "number" ||
@@ -26658,7 +26662,7 @@ export class Bridge {
       ambiguous: false,
       directOffer: false,
     };
-    const institutional = this.institutionalDownloadAttempt(job, item);
+    const institutional = this.institutionalDownloadAttempt(job, item.tabId);
     if (track.institutional === undefined && institutional !== undefined)
       track.institutional = institutional;
     track.ids.add(item.id);

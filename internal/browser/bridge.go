@@ -8203,6 +8203,7 @@ func (b *Bridge) profilesSharingOneClaim(ctx context.Context, names []string) ([
 // probeWindowSuffix marks the lastSessionEvidenceAt key of a profile's probe
 // window.
 const probeWindowSuffix = "\x00probe"
+const returnWindowSuffix = "\x00return"
 
 // sessionEvidence records the first attributable profile observation within
 // each throttle window, then applies activity/reoffer side effects. Distinct
@@ -8266,6 +8267,7 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 			}
 			delete(b.lastSessionEvidenceAt, profile)
 			delete(b.lastSessionEvidenceAt, profile+probeWindowSuffix)
+			delete(b.lastSessionEvidenceAt, profile+returnWindowSuffix)
 			delete(b.reofferSourceJobID, profile)
 		}
 		return nil
@@ -8305,7 +8307,14 @@ func (b *Bridge) sessionEvidence(ctx context.Context, p *protocol.SessionEvidenc
 		}
 		// A page read before the last return confirms nothing about it, so it
 		// must not hold back the check that does.
-		if p.Evidence == "warm_verified" && observedAt.After(b.lastSignInReturnAt) {
+		// The uncorrelated return can arrive without a job frame, or later
+		// than it. A probe read before that receipt cannot satisfy readiness
+		// and must not consume this profile's confirmation window.
+		returnWindow := profile + returnWindowSuffix
+		if p.Evidence == "auth_returned" {
+			b.lastSessionEvidenceAt[returnWindow] = b.now()
+		}
+		if p.Evidence == "warm_verified" && observedAt.After(b.lastSignInReturnAt) && observedAt.After(b.lastSessionEvidenceAt[returnWindow]) {
 			if b.lastSessionEvidenceAt[probeWindow].IsZero() {
 				if err := b.resumeConfirmedQueue(ctx, profile); err != nil {
 					return err

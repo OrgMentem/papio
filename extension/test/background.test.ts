@@ -23584,7 +23584,10 @@ test("a sign-out reaches only a daemon that takes it, at once, and a page read b
   h.clock.now += 1_000;
   expect(h.bridge.emitSessionEvidence("auth_returned", origin)).toBe(true);
   expect(h.bridge.emitSessionEvidence("warm_verified", origin, readBefore)).toBe(true);
+  expect(h.bridge.emitSessionEvidence("warm_verified", origin, h.clock.now)).toBe(true);
+  h.clock.now++;
   expect(h.bridge.emitSessionEvidence("warm_verified", origin)).toBe(true);
+  expect(h.bridge.emitSessionEvidence("warm_verified", origin)).toBe(false);
 });
 
 /** Answers one candidate's claim, bind, route and navigation as the daemon does. */
@@ -25423,7 +25426,8 @@ test("direct named DOI route completes a valid PDF without persisting its URL", 
   expect(JSON.stringify(h.backend.store)).not.toContain(directURL);
 });
 
-test("an authorized institutional download carries only its exact producer tuple", async () => {
+for (const source of ["tab", "viewer"] as const) {
+test(`an authorized institutional download carries only its exact producer tuple: ${source}`, async () => {
   const jobID = "job_institutional_download_producer";
   const h = makeHarness({
     ...emptyStore(),
@@ -25467,6 +25471,7 @@ test("an authorized institutional download carries only its exact producer tuple
       features: ["effect_permit_v1", "institutional_materialization_v1"],
     }),
   );
+  if (source === "tab") {
   // A same-job download from another tab may still be correlated by provider
   // host, but it is not the materialization effect and must not inherit its
   // producer tuple.
@@ -25494,27 +25499,35 @@ test("an authorized institutional download carries only its exact producer tuple
         frame.payload["producer"] !== undefined,
     );
   expect(wrongTabProducer).toBeUndefined();
-  await h.downloads.onCreated.emit({
-    id: 905,
-    tabId: 301,
-    url: "https://provider.example.edu/download",
-    state: "in_progress",
-  });
-  h.downloads.items.set(905, {
-    id: 905,
-    tabId: 301,
+  }
+  let id = 905;
+  if (source === "viewer") {
+    h.downloads.afterCreate = async downloadID => {
+      id = downloadID;
+      await h.downloads.onCreated.emit(h.downloads.items.get(id)!);
+    };
+    await h.tabs.completeNavigation(301, "https://provider.example.edu/article.pdf");
+    expect(h.downloads.started).toHaveLength(1);
+  } else {
+    await h.downloads.onCreated.emit({
+      id, tabId: 301, url: "https://provider.example.edu/download", state: "in_progress",
+    });
+  }
+  h.downloads.items.set(id, {
+    id,
+    ...(source === "tab" ? { tabId: 301 } : {}),
     filename: "/tmp/institutional.pdf",
     fileSize: 12,
     mime: "application/pdf",
     state: "complete",
   });
-  await h.downloads.onChanged.emit({ id: 905, state: { current: "complete" } });
+  await h.downloads.onChanged.emit({ id, state: { current: "complete" } });
   const complete = h
     .frames()
     .find(
       (frame) =>
         frame.type === "download_complete" &&
-        frame.payload["download_id"] === 905,
+        frame.payload["download_id"] === id,
     );
   expect(complete?.payload["producer"]).toEqual({
     effect_kind: "institutional",
@@ -25524,6 +25537,7 @@ test("an authorized institutional download carries only its exact producer tuple
     institutional_request_id: "institutional-request-0001",
   });
 });
+}
 test("tabless direct downloads share the single effect governor and release after initiation", async () => {
   const h = makeHarness();
   await h.bridge.start();
