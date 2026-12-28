@@ -7,9 +7,8 @@ This repo is **single-context**: one ADR directory, one shared vocabulary.
 
 ## Before exploring, read these
 
-- **`dev/adr/`**: 29 ADRs, `NNNN-<slug>.md`, from `0001-triage-inbox-surface.md`
-  to `0029-agent-acquisition-decisions.md`. Read the ones that touch the area
-  you are about to work in. Several carry a `ratified-` prefix in the slug;
+- **`dev/adr/`**: Read the `NNNN-<slug>.md` decisions that apply to your work.
+  Several carry a `ratified-` prefix in the slug;
   treat those as settled contracts. This repo does **not** use `docs/adr/`; do
   not create it.
 - **`AGENTS.md`** at the repo root: the working rules and the hard-won
@@ -29,7 +28,7 @@ the ADR titles, and `docs/concepts/`.
 ```
 /
 ├── AGENTS.md
-├── dev/adr/            ← 29 ADRs, 0001 … 0029
+├── dev/adr/            ← numbered architecture decisions
 ├── dev/active/         ← in-flight working notes
 ├── dev/plans/          ← plans, specs, wayfinder maps
 ├── docs/concepts/      ← worked explanations
