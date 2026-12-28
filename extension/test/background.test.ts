@@ -3733,11 +3733,13 @@ test("pre-auth handoffs queue behind one visible tab, then release after auth re
   // The sign-in ends once the returned page settles (spec section 7).
   await h.tabs.completeNavigation(activeTabID, providerURL);
 
-  expect(h.tabs.created).toHaveLength(1);
-  expect(h.tabs.created.filter((tab) => !tab.active)).toHaveLength(0);
+  // The returned page needs site access. It keeps its tab, not the slot.
+  expect(findByJob(h.backend.store, activeJob!.job_id)?.blocked_provider_host).toBe(PROVIDER_HOST);
+  expect(h.tabs.created).toHaveLength(2);
+  expect(h.tabs.created.filter((tab) => !tab.active)).toHaveLength(1);
   expect(
     h.backend.store.activeJobs.filter((job) => job.status === "queued"),
-  ).toHaveLength(4);
+  ).toHaveLength(3);
   expect(h.tabs.reloaded).toEqual([stuckTabID]);
 });
 
@@ -9868,7 +9870,7 @@ test("missing provider access stays actionable and resumes the exact tab after g
   expect(h.backend.store.activeJobs[0]?.blocked_provider_host).toBeUndefined();
 });
 
-async function permissionPark(features: string[] = [], grouped = false) {
+async function permissionPark(features: string[] = [], grouped = false, backlog: string[] = []) {
   const h = makeHarness(undefined, grouped ? { tabGroups: true, handoffSurface: "tab-group" } : undefined);
   installManagedTabLedger(h, {});
   const id = "job_permission_recovery";
@@ -9895,12 +9897,40 @@ async function permissionPark(features: string[] = [], grouped = false) {
   await h.port.inbound(helloAck({ features, browser_holder_generation: 1 }));
   await h.port.inbound(jobOffer(id));
   const tab = trackedTab(h, id);
+  for (const next of backlog) await h.port.inbound(noSignInOffer(next));
+  expect(h.tabs.created).toHaveLength(1);
   await h.tabs.completeNavigation(tab, article);
-  expect(h.backend.store.activeJobs[0]?.blocked_provider_host).toBe(PROVIDER_HOST);
+  expect(findByJob(h.backend.store, id)?.blocked_provider_host).toBe(PROVIDER_HOST);
   expect(clicks).toEqual([]);
   access.granted = true;
   return { h, tab, article, access, clicks, origins, id };
 }
+
+test("a permission wait yields immediately and a re-offer after sleep cannot reclaim the slot", async () => {
+  const backlog = ["job_slot_first", "job_slot_second", "job_slot_third"];
+  const { h, id, tab, access, clicks, origins } = await permissionPark([], false, backlog);
+  access.granted = false;
+  expect(h.tabs.created.map((entry) => entry.url)).toEqual([OPENURL, "https://open.example.org/job_slot_first"]);
+  await h.bridge.requestCancel("job_slot_first");
+  expect(h.tabs.created).toHaveLength(3);
+  expect(trackedTab(h, "job_slot_second")).toBeGreaterThanOrEqual(0);
+  const w = restartWorker(h);
+  await w.bridge.start();
+  await w.port.inbound(helloAck({ browser_holder_generation: 2 }));
+  await w.port.inbound(jobOffer(id));
+  await w.port.inbound(noSignInOffer("job_slot_third"));
+  expect(w.tabs.created).toHaveLength(3);
+  await w.bridge.requestCancel("job_slot_second");
+  expect(w.tabs.created).toHaveLength(4);
+  expect(trackedTab(w, "job_slot_third")).toBeGreaterThanOrEqual(0);
+  expect(trackedTab(w, id)).toBe(tab);
+  expect(clicks).toEqual([]);
+  await w.bridge.requestCancel("job_slot_third");
+  access.granted = true;
+  await w.bridge.onPermissionsChanged(origins);
+  expect(clicks).toEqual([tab]);
+  expect(w.tabs.created).toHaveLength(4);
+});
 
 test("site grant after timeout and worker sleep resumes one click in the original tab only after promotion", async () => {
   const { h, tab, clicks, origins } = await permissionPark();
@@ -11733,8 +11763,9 @@ test("an expired provider lease reclaims its queued handoff without a new offer"
       .filter(
         (frame) =>
           frame.type === "job_accept" && frame.job_id === "job_lease_reclaim",
-      ),
-  ).toHaveLength(1);
+      )
+      .map((frame) => frame.payload),
+  ).toEqual([{ disposition: "queued" }, {}]);
   expect(h.backend.store.providerDrainLeases).toEqual({
     [PROVIDER_HOST]: {
       providerKey: PROVIDER_HOST,
@@ -11925,6 +11956,24 @@ test("concurrent classifications after accepted terms initiate exactly one downl
   expect(consentCalls).toBeGreaterThan(0);
   expect(h.downloads.started).toHaveLength(1);
   expect(h.backend.store.activeJobs[0]?.download_initiated).toBe(true);
+});
+
+test("a cooling fallback does not block a different provider with release evidence", async () => {
+  const h = makeHarness();
+  h.backend.store.challengeCooldowns = { "cool.example": h.clock.now + 600_000 };
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  await h.port.inbound(jobOfferForHosts("job_cooling", ["cool.example"]));
+  const fallback = h.timers.find((timer) => timer.ms === 45_000)!;
+  await h.port.inbound(jobOffer("job_initial"));
+  await h.port.inbound(jobOffer("job_ready"));
+  h.clock.now += 45_000;
+  await fallback.fn();
+  await h.bridge.recordFreshSessionEvidence(freshEvidence(h, "https://resolver.example.edu"));
+  await h.bridge.requestCancel("job_initial");
+  expect(findByJob(h.backend.store, "job_cooling")?.tab_id).toBe(-1);
+  expect(trackedTab(h, "job_ready")).toBeGreaterThanOrEqual(0);
+  expect(h.tabs.created).toHaveLength(2);
 });
 
 test("a queued handoff falls back to a background tab after 45 seconds", async () => {
@@ -20881,16 +20930,7 @@ test("registerHandoffDrive refuses to exceed HANDOFF_DRIVE_LIMIT even when calle
   ).toBe(true);
 });
 
-test("governor-queued handoffs stay stranded after a service-worker restart — offerURLs never persists, so the startup governor scan has nothing to redrive with", async () => {
-  // Pre-Slice-4, this scenario only appeared to work because the test
-  // FakeBackend round-tripped StoreShape.offerURLs verbatim; the real
-  // chromeBackend's serializer has always stripped it before every save
-  // (state.ts's migratedState). So in production this governor-queued
-  // backlog was ALREADY stranded across a genuine restart — Slice 4 (plan
-  // lines 341-360) removes the illusion instead of leaving it in place.
-  // Recovering these jobs needs a daemon-driven resync distinct from a
-  // bare re-offer (which merely re-acks, per the FIFO note below) — out of
-  // this slice's scope; tracked as a follow-up, not fixed here.
+test("a restarted governor waits for re-offered URLs and then opens one paper per free slot", async () => {
   const first = makeHarness({
     ...emptyStore(),
     authEvidenceByOrigin: { "https://resolver.example.edu": 1_700_000_000_000 },
@@ -20906,24 +20946,17 @@ test("governor-queued handoffs stay stranded after a service-worker restart — 
   expect(parked).toHaveLength(4);
   expect(parked.every((job) => job.status === "accepted")).toBe(true);
 
-  // Only the persisted store survives a suspend; the FIFO holding those
-  // accepted-but-undriven jobs is worker memory. A daemon re-offer on the
-  // same URL merely re-acks it, never re-attempts the governor slot.
-  const restarted = makeHarness(
-    JSON.parse(JSON.stringify(first.backend.store)) as StoreShape,
-  );
+  const restarted = restartWorker(first);
   await restarted.bridge.start();
-  const parkedIDs = parked.map((job) => job.job_id);
-  const drivenAfterRestart = restarted.backend.store.activeJobs.filter(
-    (job) => parkedIDs.includes(job.job_id) && job.tab_id >= 0,
-  );
-  expect(drivenAfterRestart).toHaveLength(0);
-  for (const jobID of jobIDs) await restarted.port.inbound(jobOffer(jobID));
-  expect(
-    restarted.backend.store.activeJobs.filter(
-      (job) => parkedIDs.includes(job.job_id) && job.tab_id >= 0,
-    ),
-  ).toHaveLength(0);
+  await restarted.port.inbound(helloAck());
+  await restarted.bridge.requestCancel(jobIDs[0]!);
+  expect(restarted.tabs.created).toHaveLength(1);
+  for (const id of jobIDs.slice(1)) await restarted.port.inbound(jobOffer(id));
+  for (const [index, id] of jobIDs.slice(1).entries()) {
+    expect(restarted.tabs.created).toHaveLength(index + 2);
+    expect(trackedTab(restarted, id)).toBeGreaterThanOrEqual(0);
+    await restarted.bridge.requestCancel(id);
+  }
 });
 
 function driveTimer(h: Harness, from: number): { ms: number; fn: () => void | Promise<void> } | undefined {

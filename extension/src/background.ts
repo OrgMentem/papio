@@ -4915,12 +4915,25 @@ export class Bridge {
     const job = findByJob(this.store, jobID);
     if (!job) return;
     const newHost = !this.currentBlockedProviderHosts().includes(host);
-    if (!newHost && job.blocked_provider_host === host) return;
-    // Publish both markers synchronously before another tab event or grant.
+    const yieldSlot = job.tab_id >= 0 && !job.download_initiated &&
+      (this.handoffDrives.has(jobID) || this.queuedDriveJobIDs.has(jobID));
+    const reported = !newHost && job.blocked_provider_host === host;
+    if (reported && !yieldSlot) return;
+    // Waiting for a grant consumes neither a drive nor a FIFO position.
+    // Keep the original tab for resumeProviderJob's guarded replay.
+    if (yieldSlot) this.releaseHandoffDrive(jobID);
     await this.update((store) => ({
-      ...patchJob(store, jobID, { blocked_provider_host: host }),
+      ...patchJob(store, jobID, {
+        blocked_provider_host: host,
+        ...(yieldSlot ? { parked_with_tab: true } : {}),
+      }),
       ...(newHost ? { blockedProviderHosts: [...(store.blockedProviderHosts ?? []), host] } : {}),
     }));
+    if (yieldSlot) {
+      await this.reduceHandoffGroupState(job.tab_id);
+      await this.releaseQueuedHandoffs();
+    }
+    if (reported) return;
     if (newHost) await this.syncConnectionBadge();
     const prior = await observedPublisherHosts();
     if (findByJob(this.store, jobID)?.blocked_provider_host !== host) return;
@@ -8044,6 +8057,8 @@ export class Bridge {
         governorQueuedAtRestart.push(job.job_id);
         continue;
       }
+      // Older workers kept a blocked page driving until its timeout.
+      if (job.blocked_provider_host && !job.download_initiated) continue;
       if (job.parked_with_tab === true) {
         // Deliberately parked by the handoff-drive timeout with its tab
         // preserved for the operator (see parked_with_tab's doc comment in
@@ -17609,8 +17624,9 @@ export class Bridge {
       while (this.handoffDrives.size < HANDOFF_DRIVE_LIMIT) {
         let selected: ActiveJob | undefined;
         let forcedJobID: string | undefined;
-        let forcedTemporarilyBlocked = false;
         for (const jobID of this.pendingForcedReleases) {
+          // An operator's authority applies only to the requested job.
+          if (forceProvider && jobID !== fallbackJobID) continue;
           const forcedJob = findByJob(this.store, jobID);
           if (forcedJob === undefined) {
             // A removed job is terminal; retire its worker-local marker.
@@ -17622,7 +17638,6 @@ export class Bridge {
               // An offer can be transiently re-materialized during a daemon
               // re-offer. Keep the exact request until it is queued again, but
               // do not let an out-of-scope marker block this profile's work.
-              if (matchesOrigin(forcedJob)) forcedTemporarilyBlocked = true;
               continue;
             }
             // accepted/auth_pending/awaiting_download means this exact job has
@@ -17682,32 +17697,23 @@ export class Bridge {
             await this.signIn.holdOffer(jobID);
             continue;
           }
-          if (this.challengeCooldownActiveForHosts(candidate.provider_hosts)) {
-            forcedTemporarilyBlocked = true;
-            continue;
-          }
-          if (this.hasActiveProviderDrainLease(candidate)) {
-            forcedTemporarilyBlocked = true;
-            continue;
-          }
+          if (this.challengeCooldownActiveForHosts(candidate.provider_hosts) ||
+              this.hasActiveProviderDrainLease(candidate)) continue;
           selected = candidate;
           forcedJobID = jobID;
           break;
         }
-        // An explicit request has priority over opportunistic work. If its
-        // exact job is temporarily blocked, retain the marker and wait rather
-        // than substituting another queued job.
-        const authMayOpen =
-          selected === undefined && !forcedTemporarilyBlocked
-            ? await this.signInMayOpenNow(matchesOrigin)
-            : false;
-        if (selected === undefined && !forcedTemporarilyBlocked) {
+        // A blocked timer keeps its marker but cannot stall other providers.
+        // An explicit open, in contrast, never substitutes a different job.
+        if (selected === undefined) {
+          if (forceProvider) return;
+          const authMayOpen = await this.signInMayOpenNow(matchesOrigin);
           selected = this.store.activeJobs.find(
             (job) =>
               matchesOrigin(job) &&
               job.status === "queued" &&
               job.engagement_required !== true &&
-              (forceProvider || !this.controlWithholds(job)) &&
+              !this.controlWithholds(job) &&
               (job.requires_auth !== true ||
                 (!this.signInLatched(job) &&
                   (authMayOpen ||
@@ -17792,6 +17798,9 @@ export class Bridge {
             }),
           );
           this.registerHandoffDrive(queued.job_id, tabID);
+          // Retire the daemon's queued disposition only after winning a slot.
+          if (this.handoffDrives.has(queued.job_id) && this.hasCurrentHello() && this.holderRole())
+            this.sendJobAccept(queued.job_id);
           if (queued.requires_auth === true) {
             this.authUnblockedCount += 1;
             this.authUnblockedAt = this.deps.now();
@@ -19544,6 +19553,8 @@ export class Bridge {
           }
           if (
             existing.parked_with_tab !== true &&
+            existing.blocked_provider_host === undefined &&
+            !this.signInYieldedDrives.has(jobID) &&
             !this.handoffDrives.has(jobID)
           ) {
             if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT) {
