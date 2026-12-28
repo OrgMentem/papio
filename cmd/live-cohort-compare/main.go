@@ -20,6 +20,7 @@ import (
 func main() {
 	baseline := flag.String("baseline", "", "earlier live-cohort JSON report")
 	current := flag.String("current", "", "new live-cohort JSON report")
+	pairedProfiles := flag.Bool("paired-profiles", false, "compare fresh coverage across two distinct authenticated resolver profiles")
 	flag.Parse()
 	if flag.NArg() != 0 || *baseline == "" || *current == "" {
 		flag.Usage()
@@ -39,7 +40,7 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	if err := compare(os.Stdout, before, after); err != nil {
+	if err := compareReports(os.Stdout, before, after, *pairedProfiles); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -179,7 +180,7 @@ func producerEvidence(row *livecohort.Result) string {
 	return b.String()
 }
 
-func compare(w io.Writer, before, after livecohort.Report) error {
+func compareReports(w io.Writer, before, after livecohort.Report, pairedProfiles bool) error {
 	jobs := make(map[string]bool, len(before.Results)+len(after.Results))
 	if before.RunID == after.RunID {
 		return fmt.Errorf("both reports are run %q; use distinct runs", before.RunID)
@@ -204,7 +205,6 @@ func compare(w io.Writer, before, after livecohort.Report) error {
 		{"cohort", before.CohortID, after.CohortID},
 		{"panel_sha256", before.PanelSHA256, after.PanelSHA256},
 		{"work count", before.Measured, after.Measured},
-		{"resolver", before.Resolver, after.Resolver},
 		{"authenticated", before.Authenticated, after.Authenticated},
 		{"force", before.Force, after.Force},
 		{"per_work_budget", before.PerWorkBudget, after.PerWorkBudget},
@@ -215,6 +215,15 @@ func compare(w io.Writer, before, after livecohort.Report) error {
 		if setting.before != setting.after {
 			return fmt.Errorf("%s changed from %v to %v; use runs with the same settings", setting.name, setting.before, setting.after)
 		}
+	}
+	if pairedProfiles {
+		if !after.Authenticated || strings.TrimSpace(before.Resolver) == strings.TrimSpace(after.Resolver) {
+			return errors.New("paired profiles require distinct authenticated resolvers")
+		}
+		return profileCoverage(w, old, after.Results)
+	}
+	if before.Resolver != after.Resolver {
+		return errors.New("resolver changed; use runs with the same settings")
 	}
 	if after.Authenticated && before.AuthEvidence != after.AuthEvidence {
 		return errors.New("auth_evidence changed; use runs with the same library access")

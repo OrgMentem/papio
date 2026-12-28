@@ -147,6 +147,29 @@ when a cached or open PDF replaces the browser download.
 A nonzero exit can mean a regression, a persistent fault, insufficient
 evidence or incompatible reports. Inspect the individual work records.
 
+### Compare coverage across two resolver profiles
+
+Run the authenticated panel separately for each profile. Finish the first
+run before starting the second. Use the same panel and settings. Compare
+the two complete reports offline, in time order:
+
+```sh
+go run ./cmd/live-cohort-compare -paired-profiles -baseline "$FIRST" -current "$SECOND"
+```
+
+This mode requires distinct profiles. Each run needs its own sign-in
+evidence. The output labels the profiles `baseline` and `current`.
+Keep the output private because it includes work keys.
+
+Each work counts once in `overlap`, `baseline_only`, `current_only` or
+`unresolved`. The union counts the first three groups. Only on-time,
+verified PDFs with a matching independent audit count. A cache hit gives
+no fresh credit. A work in one profile alone does not prove the other
+profile lacks access. Assisted counts include uncertain automation.
+Institutional evidence describes the browser route and session.
+The supplying institution remains unknown. Use the default comparison
+for regression checks within one profile.
+
 ## Reading the report
 
 Two numbers, in a fixed order, and the order is the discipline:

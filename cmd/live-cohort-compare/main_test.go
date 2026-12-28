@@ -170,7 +170,7 @@ func TestCompare(t *testing.T) {
 			after := testReport("after", "2026-12-08T10:00:00Z", "2026-12-08T10:10:00Z")
 			tc.change(&before, &after)
 			var out bytes.Buffer
-			err := compare(&out, before, after)
+			err := compareReports(&out, before, after, false)
 			if err != nil {
 				out.WriteString(err.Error())
 			}
