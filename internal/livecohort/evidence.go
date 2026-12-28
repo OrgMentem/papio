@@ -85,16 +85,10 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 	r.Cached, r.BrowserAdoption = false, false
 	r.Producer, r.ProducerBasis, r.AdapterID, r.AdapterVersion = "", "", "", ""
 	r.Interventions = nil
-	events := detail.Events
-	for i := len(events) - 1; i >= 0; i-- {
-		if events[i]["kind"] == "job.retry_requested" {
-			events = events[i+1:]
-			break
-		}
-	}
+	r.ModelAdmission = detail.ModelAdmission()
 	var lastReturn string
 	var adopting, ready bool
-	for _, event := range events {
+	for _, event := range detail.CurrentAttemptEvents() {
 		d, _ := event["detail"].(map[string]any)
 		if event["kind"] == job.ArtifactProducerEvent {
 			if r.ArtifactSHA256 != "" && d["sha256"] == r.ArtifactSHA256 {
@@ -126,7 +120,11 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 		case "browser.job_accept":
 			switch d["disposition"] {
 			case "queued":
-				q.QueuedAccepts++
+				if id, _ := d["yield_offer_id"].(string); id != "" {
+					q.PermissionYields++
+				} else {
+					q.QueuedAccepts++
+				}
 			case "driving", nil, "": // Legacy peers omit the driving disposition.
 				q.DrivingAccepts++
 				q.Promoted = q.QueuedAccepts > 0

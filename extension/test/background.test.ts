@@ -3701,6 +3701,8 @@ test("pre-auth handoffs queue behind one visible tab, then release after auth re
   );
 
   await h.bridge.start();
+  // Only the current holder can start another paper on a permission yield.
+  await h.port.inbound(helloAck({ role: "holder", browser_holder_generation: 1 }));
   await Promise.all(jobIDs.map((jobID) => h.port.inbound(jobOffer(jobID))));
 
   expect(h.tabs.created.filter((tab) => tab.active)).toHaveLength(1);

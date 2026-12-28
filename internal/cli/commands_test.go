@@ -795,6 +795,37 @@ func TestJobsListFallsBackToOlderDaemonMethods(t *testing.T) {
 	}
 }
 
+func TestJobsGetModelDecisionAndLaterRefusal(t *testing.T) {
+	for _, jsonOutput := range []bool{false, true} {
+		var out, errOut bytes.Buffer
+		root := NewInProcessRoot(&out, &errOut, config.Config{}, func(_ context.Context, _ string, _ any, result any) error {
+			d := jobDetailV3Fixture("job_model", job.StateAwaitingHuman)
+			d.Events = []map[string]any{
+				{"kind": "browser.agent_admission", "detail": map[string]any{"reason": "generic_selected"}},
+				{"kind": "browser.agent_decision_completed", "detail": map[string]any{"outcome": "decision"}},
+				{"kind": "browser.agent_gate_refused", "detail": map[string]any{"gate": "permission_missing"}},
+			}
+			*result.(*api.JobDetailV3) = d
+			return nil
+		})
+		root.SetArgs([]string{"jobs", "get", "job_model", fmt.Sprintf("--json=%t", jsonOutput)})
+		if err := root.ExecuteContext(context.Background()); err != nil {
+			t.Fatalf("jobs get: %v (%s)", err, errOut.String())
+		}
+		if jsonOutput {
+			var got struct {
+				Admission string `json:"model_admission"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Admission != "decision" {
+				t.Fatalf("model admission: %s, %v", out.String(), err)
+			}
+		} else if text := out.String(); !strings.Contains(text, "model admission: decision") ||
+			!strings.Contains(text, "worker:generic_selected") || !strings.Contains(text, "gate:permission_missing") {
+			t.Fatalf("lost decision or downstream refusal: %s", text)
+		}
+	}
+}
+
 // jobs.get_v3 is `jobs get`'s ADR-0017 Decision 5 addition: a delivery
 // section on top of jobs.get_v2's attribution. An older daemon that predates
 // it answers unknown_method, and the CLI must fall back to jobs.get_v2 rather

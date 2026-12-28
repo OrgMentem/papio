@@ -66,6 +66,10 @@ func TestCompare(t *testing.T) {
 			r.Results[1].Producer, r.Results[1].ProducerBasis = "unknown", "adapter_stopped"
 			r.Results[1].AdapterID, r.Results[1].AdapterVersion = "sage", "1.2.4"
 		}, `adapter_version="1.2.3" interventions=[]] -> [producer="unknown" basis="adapter_stopped"`, false},
+		{"admission is not producer credit", func(b, r *livecohort.Report) {
+			b.Results[1].ModelAdmission = "worker:adapter_selected"
+			r.Results[1].ModelAdmission = "decision"
+		}, `producer="adapter" basis="" model_admission="decision"`, true},
 		{"cache is not fresh", func(_, r *livecohort.Report) { r.Results[1].Cached = true }, "note: cached PDF", true},
 		{"cache does not hide an action", func(_, r *livecohort.Report) {
 			r.Results[1].Cached = true

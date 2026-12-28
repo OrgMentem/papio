@@ -17,10 +17,16 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Review missing site access before retrying.** In Settings, select the
+  publisher sites you want to allow. The extension remembers missing sites
+  in this browser even after a job ends.
+- **See where the browser stopped.** With a matching daemon, `papio jobs get`
+  reports the last browser check or model decision without copying page
+  text into the diagnostic.
 - **Keep other papers moving while a site needs access.** The blocked
-  paper keeps its tab for recovery. It no longer holds a place ahead of
-  papers the browser can fetch. `papio browser sessions --json` shows
-  `handoff_queue_yield_v1` when the running extension supports this.
+  paper keeps its tab for recovery. The extension releases its own slot
+  and tells a matching daemon which offer can give up its place.
+  Look for `handoff_permission_yield_v1` in `papio browser sessions --json`.
 - **Ignore late sign-in events from an old tab.** A redirect no longer
   sends a paper away from a publisher page that needs site access.
 - **Stay on the article after library sign-in.** If the publisher confirms

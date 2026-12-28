@@ -1020,6 +1020,12 @@ bindings, and ambiguous institutions do not authorize this publisher-triggered
 check. A same-document sign-in with no completed navigation falls back to the
 normal keep-warm refresh cycle.
 
+After you sign in, `papio doctor --unattended` can use a newer check of
+that library page in the same browser. You do not have to wait for an
+earlier page check to expire. A sign-out from the provider still takes
+priority. A page check alone does not authorize other papers to use the
+sign-in.
+
 If the browser still needs access to the configured resolver, the card says
 **Library page access required** and offers **Allow** for that institution
 only. The permission is separate from the session verdict, so a missing grant
@@ -1188,6 +1194,15 @@ To see what the agent did, run `papio jobs get <job-id>`. When the agent chose
 the control that produced the file, the `artifact.producer` line says
 `producer=agent` and names the decision. `papio stats producers` counts these
 papers (see [See who produced each paper](#see-who-produced-each-paper)).
+
+For a browser handoff, look for **model admission** (`model_admission` in
+JSON). `no_offer` means the job has an open handoff but no record of an
+offer to the browser. `queued_only` means the browser acknowledged the
+queue but never reported starting the paper. A `worker:` label names the
+step the extension reached. A `gate:` label names the check that stopped
+it. `request_without_result` means *papio* reserved a request but has no
+result. `decision` means the model answered, not that the download worked.
+Check the following events for a refusal such as `gate:permission_missing`.
 
 To turn the agent off, run `papio config agent remove` and restart the
 background service. If you set `PAPIO_TYPESAFE_API_KEY` in the daemon's

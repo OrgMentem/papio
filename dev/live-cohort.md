@@ -213,8 +213,11 @@ Read the evidence for each work separately:
   `reoffered`, `repeated_returns` (two or more), and `permission_stops`
   as counts of works. A permission stop means a work without an artifact
   recorded a missing or lost permission. It does not establish the cause.
-  `with_queued_accept`, `with_page_capture`, `with_model_decision`,
-  and `with_download` also count works.
+  `with_queued_accept`, `with_driving_accept`, `with_page_capture`,
+  `with_model_decision`, and `with_download` also count works.
+  `permission_yields` counts events where the browser gives back a
+  slot but keeps the tab for a site grant. These do not count as
+  `queued_accepts` and cannot establish a promotion.
   The other totals count events. `offers` and `reoffers` count
   `handoff_offered` and `handoff_reoffered` separately.
 - Inspect `results[].browser_queue` for each work. `queued_only` means
@@ -225,6 +228,20 @@ Read the evidence for each work separately:
   `download_completions` separately. Completions count browser reports
   with a download ID, not unique files or verified PDFs.
   Older reports lack these diagnostics.
+- `model_admission` counts works by the label in `results[].model_admission`.
+  A work with no browser evidence or open handoff has no label. For the
+  current attempt, `decision` wins even if a later action fails. Otherwise
+  check the last request (`request_without_result`, `request_stale`,
+  `request_exhausted`, `request_unavailable` or `request_unknown`).
+  Without a request, look for a `worker:` reason, a `gate:` refusal or a
+  permission stop. A resumed drive clears earlier blockers.
+  On older peers, or without a specific reason, check the stage:
+  `no_offer` means an open handoff had no recorded offer, `offer_without_ack`
+  means the browser did not acknowledge one, and `queued_only` means it
+  never reported driving. `drive_without_decision` and
+  `download_without_decision` do not establish why the model did not act.
+  The comparison shows the label alongside producer evidence. It does
+  not change the grade.
 - `model_requests` counts reservations. `model_decisions` counts only
   `browser.agent_decision_completed` events with `outcome=decision`.
   A decision does not prove the browser executed it. At the report and

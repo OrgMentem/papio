@@ -11,6 +11,41 @@ import (
 	"papio/internal/job"
 )
 
+func TestPermissionYieldIsNotAQueuePromotion(t *testing.T) {
+	driving := cohortEvent("browser.job_accept", nil)
+	yield := cohortEvent("browser.job_accept", map[string]any{"disposition": "queued", "yield_offer_id": "private-offer"})
+	var report Report
+	for _, events := range [][]map[string]any{
+		nil,
+		{driving, yield},
+		{driving, yield, driving, cohortEvent("browser.agent_admission", map[string]any{"reason": "no_observation"})},
+	} {
+		d := detail(job.StateAwaitingHuman, "", job.HumanAction{Kind: "openurl_handoff", Status: "open"})
+		d.Events = events
+		var r Result
+		r.observeBrowser(&d)
+		report.Results = append(report.Results, r)
+	}
+	report.summarize()
+	q := report.BrowserQueue
+	if q.PermissionYields != 2 || q.WithDrivingAccept != 2 || q.QueuedAccepts != 0 || q.Promoted != 0 || q.QueuedOnly != 0 {
+		t.Fatalf("yield counted as a queue transition: %+v", q)
+	}
+	var text strings.Builder
+	if err := report.Render(&text); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"no_offer", "permission_yielded", "worker:no_observation"} {
+		if report.ModelAdmission[label] != 1 || !strings.Contains(text.String(), "model admission="+label) {
+			t.Fatalf("missing %s: %+v\n%s", label, report.ModelAdmission, text.String())
+		}
+	}
+	data, err := json.Marshal(report)
+	if err != nil || strings.Contains(string(data), "private-offer") || strings.Contains(text.String(), "private-offer") {
+		t.Fatalf("unexpected offer data: %s, %v", data, err)
+	}
+}
+
 func TestBrowserQueueProgress(t *testing.T) {
 	e := func(name string) map[string]any { return cohortEvent("browser."+name, nil) }
 	queued := cohortEvent("browser.job_accept", map[string]any{"disposition": "queued"})
@@ -46,7 +81,7 @@ func TestBrowserQueueProgress(t *testing.T) {
 	}
 	r.summarize()
 	want := queueSummary{Offers: 1, Reoffers: 2, Reoffered: 1, QueuedAccepts: 4, DrivingAccepts: 2, WithQueuedAccept: 3,
-		QueuedOnly: 1, QueuedOnlyReoffered: 1, Promoted: 1, AuthPending: 2, AuthReturns: 2, RepeatedReturns: 1,
+		QueuedOnly: 1, QueuedOnlyReoffered: 1, Promoted: 1, WithDrivingAccept: 2, AuthPending: 2, AuthReturns: 2, RepeatedReturns: 1,
 		PermissionStops: 1, WithPageCapture: 1, WithDownload: 1, ModelRequests: 3, ModelDecisions: 2, WithModelDecision: 1}
 	if r.BrowserQueue != want || r.AgentGateRefusals["permission_missing"] != 2 || r.AgentGateRefusals["unknown"] != 1 {
 		t.Fatalf("summary: %+v gates: %v", r.BrowserQueue, r.AgentGateRefusals)

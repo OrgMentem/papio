@@ -10,6 +10,10 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **See why a paper did not reach the model.** `papio jobs get` and `papio jobs show` distinguish an open handoff, a queued paper, a browser check and a model decision. A decision does not prove that the download succeeded.
+- **Recognize a fresh library sign-in.** A later check in the same browser can clear an earlier signed-out page check for `doctor --unattended` and library selection. It cannot override a provider sign-out or share a sign-in.
+- **Keep fetching other papers while a site needs permission.** With a matching extension, a waiting tab can give its place back to the browser queue without losing the paper.
+
 - **Try another copy before asking for a review.** *papio* can try up to three distinct PDF links per record from OpenAlex or Unpaywall. If it cannot verify a copy, it checks the remaining candidates before asking you to review the file. The same identity checks apply to every copy.
 - **Try your library when a browser route fails.** In delegated mode, *papio* can try OpenURL when LibKey lacks site access or an open link leads to an unfamiliar page.
 - **Avoid repeated offers during library sign-in.** If a site keeps redirecting, each queued paper gets one retry after *papio* confirms access. A new sign-in after sign-out can release the paper again.

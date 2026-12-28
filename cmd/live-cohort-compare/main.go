@@ -167,6 +167,9 @@ func auditProblem(r livecohort.Result) string {
 func producerEvidence(row *livecohort.Result) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "producer=%q basis=%q", row.Producer, row.ProducerBasis)
+	if row.ModelAdmission != "" {
+		fmt.Fprintf(&b, " model_admission=%q", row.ModelAdmission)
+	}
 	if row.AdapterID != "" {
 		fmt.Fprintf(&b, " adapter_id=%q", row.AdapterID)
 	}

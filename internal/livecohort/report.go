@@ -18,6 +18,7 @@ import (
 // Result is one cohort work's measured outcome.
 type Result struct {
 	BrowserQueue      queueProgress  `json:"browser_queue"`
+	ModelAdmission    string         `json:"model_admission,omitempty"`
 	AgentGateRefusals map[string]int `json:"agent_gate_refusals,omitempty"`
 
 	Key      string              `json:"key"`
@@ -145,6 +146,7 @@ type GradeSummary struct {
 // Report is one complete live-cohort measurement.
 type Report struct {
 	BrowserQueue      queueSummary   `json:"browser_queue"`
+	ModelAdmission    map[string]int `json:"model_admission,omitempty"`
 	AgentGateRefusals map[string]int `json:"agent_gate_refusals,omitempty"`
 
 	Authenticated bool   `json:"authenticated"`
@@ -233,6 +235,12 @@ func (r *Report) summarize() {
 	for i := range r.Results {
 		row := &r.Results[i]
 		r.BrowserQueue.add(row)
+		if row.ModelAdmission != "" {
+			if r.ModelAdmission == nil {
+				r.ModelAdmission = make(map[string]int)
+			}
+			r.ModelAdmission[row.ModelAdmission]++
+		}
 		for gate, count := range row.AgentGateRefusals {
 			if r.AgentGateRefusals == nil {
 				r.AgentGateRefusals = make(map[string]int)
@@ -386,11 +394,15 @@ func (r Report) Render(w io.Writer) error {
 	if q := r.BrowserQueue; q != (queueSummary{}) {
 		fmt.Fprintf(&b, "\nBROWSER QUEUE (works)\n  queued only=%d (reoffered=%d) promoted=%d reoffered=%d repeated returns=%d permission stops=%d page captures=%d completed downloads=%d\n",
 			q.QueuedOnly, q.QueuedOnlyReoffered, q.Promoted, q.Reoffered, q.RepeatedReturns, q.PermissionStops, q.WithPageCapture, q.WithDownload)
-		fmt.Fprintf(&b, "  events: offers=%d reoffers=%d queued=%d driving=%d auth pending=%d returns=%d\n",
-			q.Offers, q.Reoffers, q.QueuedAccepts, q.DrivingAccepts, q.AuthPending, q.AuthReturns)
+		fmt.Fprintf(&b, "  works with a driving acknowledgement=%d\n", q.WithDrivingAccept)
+		fmt.Fprintf(&b, "  events: offers=%d reoffers=%d queued=%d driving=%d permission yields=%d auth pending=%d returns=%d\n",
+			q.Offers, q.Reoffers, q.QueuedAccepts, q.DrivingAccepts, q.PermissionYields, q.AuthPending, q.AuthReturns)
 	}
 	if q := r.BrowserQueue; q.ModelRequests > 0 || q.ModelDecisions > 0 {
 		fmt.Fprintf(&b, "  model: requests=%d decisions=%d works with a decision=%d\n", q.ModelRequests, q.ModelDecisions, q.WithModelDecision)
+	}
+	for _, admission := range sortedBuckets(r.ModelAdmission) {
+		fmt.Fprintf(&b, "  model admission (works): %s=%d\n", admission.Label, admission.Count)
 	}
 	for _, gate := range sortedBuckets(r.AgentGateRefusals) {
 		fmt.Fprintf(&b, "  agent gate refusals: %s=%d\n", gate.Label, gate.Count)
@@ -415,6 +427,12 @@ func (r Report) Render(w io.Writer) error {
 		if q := row.BrowserQueue; q != (queueProgress{}) {
 			detail += fmt.Sprintf(" [offers=%d reoffers=%d queued=%d driving=%d promoted=%t auth pending=%d captures=%d downloads started=%d complete=%d permission errors=%d]",
 				q.Offers, q.Reoffers, q.QueuedAccepts, q.DrivingAccepts, q.Promoted, q.AuthPending, q.PageCaptures, q.DownloadStarts, q.DownloadCompletions, q.PermissionErrors)
+		}
+		if row.BrowserQueue.PermissionYields > 0 {
+			detail += fmt.Sprintf(" [permission yields=%d]", row.BrowserQueue.PermissionYields)
+		}
+		if row.ModelAdmission != "" {
+			detail += fmt.Sprintf(" [model admission=%s]", row.ModelAdmission)
 		}
 		if q := row.BrowserQueue; q.ModelRequests > 0 || q.ModelDecisions > 0 {
 			detail += fmt.Sprintf(" [model requests=%d decisions=%d]", q.ModelRequests, q.ModelDecisions)

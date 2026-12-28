@@ -11,11 +11,11 @@ import (
 )
 
 // jobGetResult is what `jobs get --json` prints: the daemon's jobs.get_v3
-// result plus the next steps for an unavailable job. The steps are worked out
-// here from the job and this machine's config, so no RPC result widens.
+// result plus local projections. Neither changes the daemon's RPC contract.
 type jobGetResult struct {
 	*api.JobDetailV3
-	NextSteps []errcat.NextStep `json:"next_steps,omitempty"`
+	NextSteps      []errcat.NextStep `json:"next_steps,omitempty"`
+	ModelAdmission string            `json:"model_admission,omitempty"`
 }
 
 // renderNextSteps renders steps as indented lines, each ending in a newline.

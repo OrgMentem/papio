@@ -548,8 +548,9 @@ func newJobsCommand(opt *options) *cobra.Command {
 					cfg, _ := opt.loadConfig() // best-effort, as in status
 					steps = errcat.NextSteps(&detail.Job.Row, detail.Events, cfg)
 				}
+				admission := detail.ModelAdmission()
 				if opt.jsonOutput {
-					return opt.printJSON(jobGetResult{JobDetailV3: detail, NextSteps: steps})
+					return opt.printJSON(jobGetResult{JobDetailV3: detail, NextSteps: steps, ModelAdmission: admission})
 				}
 				consumerColumn := ""
 				if detail.Job.Consumer != nil {
@@ -561,8 +562,17 @@ func newJobsCommand(opt *options) *cobra.Command {
 				if _, err := fmt.Fprintf(opt.out, "%s\t%s\t%s%s\n", detail.Job.ID, detail.Job.State, store.StripTerminalControls(detail.Job.Work.Describe()), consumerColumn); err != nil {
 					return err
 				}
+				if admission != "" {
+					if _, err := fmt.Fprintf(opt.out, "  model admission: %s\n", admission); err != nil {
+						return err
+					}
+				}
 				for _, event := range detail.Events {
-					if _, err := fmt.Fprintf(opt.out, "  %v  %v%s\n", event["at"], event["kind"], producerEventSummary(event)); err != nil {
+					summary := producerEventSummary(event)
+					if label := api.ModelEventLabel(event); label != "" {
+						summary = "  " + label
+					}
+					if _, err := fmt.Fprintf(opt.out, "  %v  %v%s\n", event["at"], event["kind"], summary); err != nil {
 						return err
 					}
 				}
