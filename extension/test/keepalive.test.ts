@@ -2489,6 +2489,52 @@ test("a completed navigation on a known resolver origin schedules exactly one tr
   expect(h.manager.getOriginSnapshots().find((s) => s.origin === origin)?.lastProbeAt).not.toBeNull();
 });
 
+for (const scenario of ["late sign-out control", "still empty", "permission lost", "navigated away", "newer sign-in prompt", "disabled"] as const) {
+  test(`a late resolver header gets one scoped check: ${scenario}`, async () => {
+    const origin = "https://resolver.example.edu";
+    const grantedOrigins = [`${origin}/*`];
+    const h = makeHarness(4, undefined, { knownOrigins: [origin], grantedOrigins });
+    h.jobs.count = 0;
+    h.configuredReady.value = true;
+    await h.manager.init();
+    const tab = { id: 501, url: `${origin}/discovery` };
+    h.tabs.seed(tab);
+    h.markersByTab.set(tab.id, [{ text: "Open user actions menu", label: "" }]);
+    h.manager.noteResolverNavigation(tab.id, tab.url);
+    await h.timers.runByDelay(1);
+    await flushMicrotasks();
+    expect(h.freshEvidence).toEqual([]);
+
+    if (scenario === "permission lost") {
+      grantedOrigins.length = 0;
+      await h.manager.onPermissionsChanged();
+    } else if (scenario === "navigated away") {
+      const moved = "https://idp.example.edu/auth";
+      h.tabs.patch(tab.id, { url: moved });
+      h.manager.noteResolverNavigation(tab.id, moved);
+    } else if (scenario === "newer sign-in prompt") {
+      h.tabs.resolverTabs.push(tab);
+      h.markersByTab.set(tab.id, [{ text: "Sign in", label: "" }]);
+      h.clock.advanceBy(MIN_FOREGROUND_PROBE_SPACING_MS);
+      await h.manager.probeForeground();
+      expect(h.manager.getOriginSnapshots().find(s => s.origin === origin)?.verdict).toBe("out");
+    } else if (scenario === "disabled") {
+      await h.notifyModeChanged("off");
+    }
+    if (scenario !== "still empty")
+      h.markersByTab.set(tab.id, [{ text: "Sign out", label: "" }]);
+    for (let i = 0; i < 2; i++) {
+      h.clock.advanceBy(MIN_PROBE_START_SPACING_MS);
+      await h.timers.runDue();
+      await flushMicrotasks();
+    }
+    expect(h.freshEvidence.map(e => e.origin)).toEqual(scenario === "late sign-out control" ? [origin] : []);
+    expect(h.scripting.injectionCounts.get(tab.id)).toBe(
+      scenario === "permission lost" || scenario === "navigated away" || scenario === "disabled" ? 1 : 2,
+    );
+  });
+}
+
 test("a navigation to an origin outside the manager's known set creates no origin state and persists nothing", async () => {
   const h = makeHarness();
   await h.manager.init();

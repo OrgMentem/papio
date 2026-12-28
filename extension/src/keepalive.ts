@@ -886,6 +886,7 @@ type ProbeReason =
   | "cycle"
   | "reauth"
   | "navigation"
+  | "late_header"
   | "institutional_landing"
   | "activation"
   | "wake";
@@ -1846,7 +1847,7 @@ export class KeepaliveManager {
 
     if (generation !== this.probeGenerations.get(origin)) return;
     const candidateIDs =
-      reason === "activation" && preferredTabID !== undefined ? [preferredTabID] : ordered;
+      (reason === "activation" || reason === "late_header") && preferredTabID !== undefined ? [preferredTabID] : ordered;
     // "A resolver-origin tab exists" is itself evidence-in-progress, shown
     // to the popup while the individual scans below are still running.
     const likelyAuthenticated = candidateIDs.length > 0;
@@ -1895,6 +1896,10 @@ export class KeepaliveManager {
       const causalTabID = ownershipIncomplete ? undefined : preferredTabID ?? focusedTabID;
       const reduction = this.reduceObservations(observations, causalTabID, truncated);
       const ownedObservation = observations.find((observation) => observation.owned);
+      if (reason === "navigation" && preferredTabID !== undefined && reduction.outcome === "no_markers" &&
+          observations.some(o => o.tabID === preferredTabID && o.kind === "no_markers")) {
+        this.recheckLateHeader(origin, preferredTabID, generation);
+      }
       await this.commitOriginProbe(origin, reduction, ownedObservation, generation);
     } finally {
       for (const tabID of skippedOwnershipTabIDs) {
@@ -2870,6 +2875,24 @@ export class KeepaliveManager {
     } catch {
       return undefined;
     }
+  }
+
+  // A resolver can finish rendering the account menu after the first scan.
+  // Recheck that document once, without opening or reloading a tab. A newer
+  // navigation, explicit probe or permission change takes precedence.
+  private recheckLateHeader(origin: string, tabID: number, generation: number): void {
+    if (this.mode === "off" || !this.isConfiguredMember(origin) ||
+        this.hostPermissions.get(origin) !== "granted" || this.settleTimers.has(origin) ||
+        this.pendingProbes.has(origin) || this.tabResolverOrigins.get(tabID) !== origin) return;
+    const epoch = this.tabDocumentEpochs.get(tabID);
+    const timer = this.api.timers.setTimeout(() => {
+      this.settleTimers.delete(origin);
+      if (this.probeGenerations.get(origin) !== generation || this.pendingProbes.has(origin) ||
+          this.tabDocumentEpochs.get(tabID) !== epoch || this.tabResolverOrigins.get(tabID) !== origin ||
+          !this.isConfiguredMember(origin) || this.hostPermissions.get(origin) !== "granted") return;
+      void this.requestProbe(origin, "late_header", tabID);
+    }, MIN_PROBE_START_SPACING_MS);
+    this.settleTimers.set(origin, timer);
   }
 
   /** Debounced per-origin "let the SPA render" delay: each call for the
