@@ -4348,6 +4348,11 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 			map[string]any{"code": p.Code}); err != nil {
 			log.Printf("papio: recording browser error: %v", err)
 		}
+		if msg.JobID != "" && (p.Code == "provider_permission_missing" || p.Code == "provider_permission_lost") {
+			if _, err := b.fallbackBlockedHandoff(ctx, msg.JobID, p.Code); err != nil {
+				log.Printf("papio: applying permission fallback for %s: %v", msg.JobID, err)
+			}
+		}
 		if p.Code == "download_not_pdf" {
 			if err := b.fallbackOAAfterNotPDF(ctx, msg.JobID); err != nil {
 				log.Printf("papio: applying download_not_pdf fallback for %s: %v", msg.JobID, err)
@@ -9333,6 +9338,11 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 		// A security challenge remains owned by the human gate instead.
 		lowerDetail := strings.ToLower(p.Detail)
 		driveEnded := p.Outcome == "wrong_work" || p.Outcome == "native_viewer_download_required" || (!strings.Contains(lowerDetail, "captcha") && !strings.Contains(lowerDetail, "security"))
+		if driveEnded && p.Outcome != "native_viewer_download_required" {
+			if changed, err := b.fallbackBlockedHandoff(ctx, jobID, p.Outcome); err != nil || changed {
+				return err
+			}
+		}
 		if driveEnded {
 			b.retireFinishedProviderBinding(ctx, jobID, p.Outcome)
 		}
@@ -14614,7 +14624,7 @@ func (b *Bridge) providerDriveEpochForOffer(row job.Row, action job.HumanAction,
 			if event["kind"] == "job.retry_requested" {
 				detail, _ := event["detail"].(map[string]any)
 				switch stringDetail(detail, "reason") {
-				case "adapter_upgraded", "operator_redrive", job.PublisherFirstFallbackReason, job.LibKeyFallbackReason:
+				case "adapter_upgraded", "operator_redrive", job.PublisherFirstFallbackReason, job.LibKeyFallbackReason, job.OAFallbackReason:
 					institutionalRetryPending = true
 				}
 			}

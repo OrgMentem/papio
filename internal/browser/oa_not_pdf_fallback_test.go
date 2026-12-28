@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"papio/internal/app"
+	"papio/internal/config"
 	"papio/internal/job"
 	"papio/internal/protocol"
 )
@@ -110,11 +111,38 @@ func TestOAHandoffDownloadNotPDFFallsBackToInstitutionOnce(t *testing.T) {
 // issued the institutional route under the institution fence, not the OA URL
 // again.
 func TestMaterializedOARouteDownloadNotPDFIssuesInstitutionalRouteNext(t *testing.T) {
-	b, jobs, cfg, _ := newBridge(t)
+	testMaterializedFallback(t, false, downloadNotPDF)
+}
+
+func TestMaterializedOARouteDriftIssuesInstitutionalRouteNext(t *testing.T) {
+	testMaterializedFallback(t, false, func(t *testing.T, id string) []byte {
+		return inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{
+			"outcome": "ui_changed", "adapter_id": "wiley", "adapter_version": "1.0.0",
+		})
+	})
+}
+
+func TestMaterializedLinkPermissionFallback(t *testing.T) {
+	testMaterializedFallback(t, true, func(t *testing.T, id string) []byte {
+		return inFrame(t, protocol.MsgError, id, map[string]any{"code": "provider_permission_missing", "message": "blocked"})
+	})
+}
+
+func testMaterializedFallback(t *testing.T, link bool, failure func(*testing.T, string) []byte) {
+	t.Helper()
+	b, jobs, cfg, _ := newBridgeWithHoldingsAndZotio(t, nil, nil, func(cfg *config.Config) {
+		if link {
+			cfg.Browser.LibKeyMode, cfg.Browser.LibKeyLibraryID = config.LibKeyModeLink, 42
+		}
+	})
 	ctx := context.Background()
 	runSync(t, b, materializationHello(t))
-	id := parkInstitutional(t, jobs, "wr_oa_not_pdf_materialized", handoffWork(), "")
-	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, app.OABrowserHandoffActionDetail(wileyPDFDirect), job.Access(false, "")); err != nil {
+	id := parkInstitutional(t, jobs, "wr_materialized_fallback", handoffWork(), "")
+	detail := app.OABrowserHandoffActionDetail(wileyPDFDirect)
+	if link {
+		detail = job.LibKeyHandoffDetail
+	}
+	if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, detail, job.Access(false, "")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -159,7 +187,11 @@ func TestMaterializedOARouteDownloadNotPDFIssuesInstitutionalRouteNext(t *testin
 	}
 
 	claim, route, candidate := issue("oa-route", 11)
-	if route.URL != wileyPDFDirect || !strings.HasPrefix(candidate.SafetyDomainID, "oa:") {
+	if link {
+		if !strings.HasPrefix(route.URL, "https://libkey.io/") {
+			t.Fatalf("expected LibKey link, got %q", route.URL)
+		}
+	} else if route.URL != wileyPDFDirect || !strings.HasPrefix(candidate.SafetyDomainID, "oa:") {
 		t.Fatalf("fixture must first issue the OA URL under the OA fence, got %q / %q", route.URL, candidate.SafetyDomainID)
 	}
 	if _, err := b.institutionalNavigated(ctx, id, &protocol.InstitutionalNavigatedRequestPayload{
@@ -170,18 +202,13 @@ func TestMaterializedOARouteDownloadNotPDFIssuesInstitutionalRouteNext(t *testin
 		t.Fatal(err)
 	}
 
-	runSync(t, b, downloadNotPDF(t, id))
+	runSync(t, b, failure(t, id))
 
 	retired, err := jobs.GetMaterializationClaim(ctx, claim.ID)
 	if err != nil || retired == nil || retired.Phase != "abandoned" {
-		t.Fatalf("OA claim after download_not_pdf = %+v %v, want abandoned", retired, err)
+		t.Fatalf("claim after fallback = %+v %v, want abandoned", retired, err)
 	}
-	// The next claim - an operator open, a holder promotion, a re-offer - must
-	// be issued the institutional route, never the URL that answered HTML.
 	_, next, nextCandidate := issue("next-route", 12)
-	if next.URL == wileyPDFDirect {
-		t.Fatal("the next claim re-authorized the OA URL that answered HTML")
-	}
 	if !strings.HasPrefix(next.URL, cfg.Browser.OpenURLBase+"?") {
 		t.Fatalf("next route = %q, want institutional OpenURL", next.URL)
 	}

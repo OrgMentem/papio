@@ -14,6 +14,7 @@ const (
 	LibKeyResolverDetail  = "Open the library's LibKey resolver with 'papio actions open'."
 	OpenURLFallbackDetail = "LibKey did not deliver the paper. Open the library resolver with 'papio actions open'."
 	LibKeyFallbackReason  = "libkey_fallback"
+	OAFallbackReason      = "oa_handoff_fallback"
 )
 
 func IsLibKeyHandoff(detail string) bool {
@@ -76,6 +77,20 @@ func bindLibraryRoute(ctx context.Context, db dbtx, action *HumanAction, detail 
 // AdvanceLibKey switches the action and the materialization attempt together.
 // A late outcome cannot replace a newer action or reopen a resolved job.
 func (js *Store) AdvanceLibKey(ctx context.Context, action HumanAction, next, failure string) (bool, error) {
+	return js.advanceLibraryAction(ctx, action, next, failure, LibKeyFallbackReason, "", false)
+}
+
+// AdvanceBlockedHandoff retires the exact surface and replaces its action in
+// one transaction. A failed admission leaves the manual route intact.
+func (js *Store) AdvanceBlockedHandoff(ctx context.Context, action HumanAction, next, failure, binding string) (bool, error) {
+	reason := OAFallbackReason
+	if IsLibKeyHandoff(action.Detail) {
+		reason = LibKeyFallbackReason
+	}
+	return js.advanceLibraryAction(ctx, action, next, failure, reason, binding, true)
+}
+
+func (js *Store) advanceLibraryAction(ctx context.Context, action HumanAction, next, failure, reason, binding string, blocked bool) (bool, error) {
 	tx, err := js.S.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -89,10 +104,39 @@ func (js *Store) AdvanceLibKey(ctx context.Context, action HumanAction, next, fa
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return false, err
 	}
+	if blocked {
+		if binding != "" {
+			if changed, err := abandonMaterializationClaimByBindingTx(ctx, tx, binding, now); err != nil || !changed {
+				return false, err
+			}
+			if err := releaseEntryLeasesForBindingsTx(ctx, tx, []string{binding}, failure, now); err != nil {
+				return false, err
+			}
+		}
+		var eligible bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM jobs j
+			WHERE j.id=? AND j.state='awaiting_human' AND json_extract(j.policy_json,'$.access_mode')='delegated'
+			AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id=j.id AND
+				(e.kind='browser.no_entitlement_requeue' OR
+				(e.kind='job.retry_requested' AND json_extract(e.detail_json,'$.reason')=?)))
+			`+publisherRetryGate+`)`, publisherRetryGateArgs(now, action.JobID, reason)...).Scan(&eligible)
+		if err != nil || !eligible {
+			return false, err
+		}
+		if _, err := releaseEntryLeasesTx(ctx, tx, heldByJobPredicate, []any{action.JobID, action.JobID},
+			clearBindingUnlessEffect, failure, now); err != nil {
+			return false, err
+		}
+		if reason == OAFallbackReason {
+			if err := insertEventTx(ctx, tx, action.JobID, now, "browser.oa_handoff_fallback", map[string]any{"reason": failure}); err != nil {
+				return false, err
+			}
+		}
+	}
 	if _, err := js.OpenHumanActionTx(ctx, tx, action.JobID, "openurl_handoff", next, now, HandoffAccess(next)); err != nil {
 		return false, err
 	}
-	if err := insertEventTx(ctx, tx, action.JobID, now, "job.retry_requested", map[string]any{"reason": LibKeyFallbackReason, "failure": failure}); err != nil {
+	if err := insertEventTx(ctx, tx, action.JobID, now, "job.retry_requested", map[string]any{"reason": reason, "failure": failure}); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
