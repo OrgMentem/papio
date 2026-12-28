@@ -10,7 +10,11 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Check which code the browser runs.** `papio browser sessions --json` lists the adapter versions and features each connected extension reports. Chrome can keep an older version after a restart. For an unpacked extension, use **Reload** in `chrome://extensions` in the affected profile.
 - **Check unattended library access.** `papio doctor --unattended` checks the drive, the browser and recent sign-in evidence for each library. It also reports site permission errors and checks automatic Zotero delivery when you use it.
+- **Distinguish a sign-in return from confirmed access.** With the matching extension, *papio* can use a publisher’s visible access notice that names your configured library. A redirect or an open article alone does not confirm a sign-in.
+- **Check a PDF that starts with a correction.** If a later page shows the requested title and DOI together, the review now tells you where to look. You still decide whether to accept the file.
+- **Start retrieval while another source waits.** In delegated mode, *papio* can use an available route when only local pacing holds up the remaining searches. Source limits still apply.
 - **Let *papio* choose a library.** Delegated requests can use a matching browser and recent successful downloads. After a refusal, *papio* can try another library. Use `--resolver` to keep a request with one library.
 - **Recover interrupted Zotero imports.** With a compatible zotio, *papio* can confirm a stored PDF and its parent without another upload. If the evidence is incomplete, it keeps the import for review.
 

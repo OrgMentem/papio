@@ -17,6 +17,14 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Resume a paper after the browser worker wakes.** The extension checks
+  queued papers, interrupted browser steps and unfinished sign-in checks when
+  it reconnects. It does not repeat a step with an uncertain result.
+- **Recognize access through your library.** With a matching daemon,
+  *papio* can check a publisher’s visible access notice against the library
+  name in your settings. A sign-in link or an author affiliation does not count.
+- **Handle a SAGE PDF that opens without article text.** On supported PDF
+  links, *papio* checks the requested DOI before it starts the download.
 - **Find the PDF on more article pages.** *papio* selects the article
   toolbar on JAMA Network and the desktop PDF link on APA PsycNet.
   It recognizes ACM and Wiley viewer links and checks the DOI on older
