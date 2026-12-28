@@ -94,6 +94,7 @@ const (
 	sessionEvidenceFeature         = "session_evidence_v1"
 	// helloAck adds sessionSignOutFeature for a peer whose hello advertised it.
 	sessionSignOutFeature        = protocol.SessionSignOutFeature
+	institutionNameFeature       = "institution_name_v1"
 	deliveryContextFeature       = "delivery_context_v1"
 	pageCaptureTermsFeature      = "page_capture_terms_v1"
 	triageSnapshotSchema3Feature = "triage_snapshot_schema_v3"
@@ -1727,6 +1728,19 @@ func (b *Bridge) HasProfileDeclaration(sessionID string) bool {
 	return b.hostDeclared[sessionID].affinity.declared
 }
 
+// Only the extension decodes outbound offers. The native host relays them raw.
+func institutionNameNegotiated(version string, features []string) bool {
+	return compareVersion(version, WideHelloAckMinExtensionVersion) >= 0 && slices.Contains(features, institutionNameFeature)
+}
+
+func (b *Bridge) offerInstitutionName(inst config.Institution) string {
+	holder := b.arbitration.holderSession()
+	if holder == nil || !institutionNameNegotiated(holder.ExtensionVersion, holder.Features) {
+		return ""
+	}
+	return inst.InstitutionName
+}
+
 // helloAck builds the capability acknowledgement frame for the role this
 // session was granted: sessionRoleHolder, or sessionRolePending for a hello
 // that lost arbitration. A pending session is acked too — it still drives
@@ -1790,6 +1804,9 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 	}
 	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && slices.Contains(peerFeatures, sessionSignOutFeature) {
 		features = append(features, sessionSignOutFeature)
+	}
+	if institutionNameNegotiated(peerVersion, peerFeatures) {
+		features = append(features, institutionNameFeature)
 	}
 	// Last, so no conditional entry can bring back a feature whose frames this
 	// session's host would reject, and the legacy prefix stays as truncated.
@@ -13316,7 +13333,8 @@ func (b *Bridge) serviceMaterializationCandidate(
 		ExpiresAt:     expiresAt.UTC().Format(time.RFC3339),
 		ProviderHosts: hosts, Expected: expected, AccessMode: accessMode,
 		LoginEntityID: inst.ShibbolethEntityID, ProquestAccountID: inst.ProquestAccountID,
-		RequiresAuth: handoffNeedsSignIn(action),
+		InstitutionName: b.offerInstitutionName(inst),
+		RequiresAuth:    handoffNeedsSignIn(action),
 	}
 	attemptID, ordinal, epochErr := b.providerDriveEpochForOffer(*row, action, events, false)
 	if epochErr != nil {
@@ -14488,6 +14506,7 @@ func (b *Bridge) offerAtURL(row job.Row, action job.HumanAction, accessMode, dir
 	// and ProQuest account id to the extension so it can auto-select the
 	// institution on a provider login wall and unlock ProQuest's link-resolver.
 	payload.LoginEntityID = inst.ShibbolethEntityID
+	payload.InstitutionName = b.offerInstitutionName(inst)
 	payload.ProquestAccountID = inst.ProquestAccountID
 	payload.ProviderHosts = withPublisherRouteInstitutionHost(payload.ProviderHosts, action, inst)
 	return b.frame(protocol.MsgJobOffer, row.ID, payload)

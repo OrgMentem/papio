@@ -3117,6 +3117,11 @@
                 "maxLength": 4000,
                 "pattern": "^https://"
               },
+              "institution_name": {
+                "type": "string",
+                "maxLength": 200,
+                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*$"
+              },
               "proquest_account_id": {
                 "type": "string",
                 "maxLength": 64,
@@ -6537,6 +6542,11 @@
                 "format": "uri",
                 "maxLength": 4000,
                 "pattern": "^https://"
+              },
+              "institution_name": {
+                "type": "string",
+                "maxLength": 200,
+                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*$"
               },
               "proquest_account_id": {
                 "type": "string",

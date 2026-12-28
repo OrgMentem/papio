@@ -881,6 +881,37 @@ func TestAuthPayloadRejectsURLFields(t *testing.T) {
 	}
 }
 
+func TestOfferInstitutionNameBounds(t *testing.T) {
+	for _, typ := range []string{MsgJobOffer, MsgInstitutionalCandidateOffer} {
+		payload := map[string]any{
+			"expires_at":     "2026-08-11T12:00:00Z",
+			"provider_hosts": []string{"resolver.example"},
+		}
+		if typ == MsgJobOffer {
+			payload["openurl"] = "https://resolver.example/openurl"
+		} else {
+			payload["candidate_id"] = "candidate-001"
+			payload["materialization_kind"] = "browser_tab"
+		}
+		for _, tc := range []struct {
+			name any
+			ok   bool
+		}{
+			{strings.Repeat("𐐀", 200), true},
+			{strings.Repeat("x", 201), false},
+			{"Example\nUniversity", false},
+			{"Example\u0085University", false},
+			{nil, false},
+		} {
+			payload["institution_name"] = tc.name
+			_, err := DecodeBrowserMessage(institutionalFrame(t, typ, "job-inst-001", payload))
+			if (err == nil) != tc.ok {
+				t.Fatalf("%s institution_name=%v: %v", typ, tc.name, err)
+			}
+		}
+	}
+}
+
 func TestJobOfferOptionalFieldValidation(t *testing.T) {
 	cases := []struct {
 		field       string

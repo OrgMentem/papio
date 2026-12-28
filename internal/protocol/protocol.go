@@ -1206,6 +1206,7 @@ type InstitutionalCandidateOfferPayload struct {
 	Expected            *JobOfferExpected `json:"expected,omitempty"`
 	AccessMode          string            `json:"access_mode,omitempty"`
 	LoginEntityID       string            `json:"login_entity_id,omitempty"`
+	InstitutionName     string            `json:"institution_name,omitempty"`
 	ProquestAccountID   string            `json:"proquest_account_id,omitempty"`
 	RequiresAuth        bool              `json:"requires_auth"`
 	DriveAttemptID      string            `json:"drive_attempt_id,omitempty"`
@@ -1859,6 +1860,7 @@ type JobOfferPayload struct {
 	Expected          *JobOfferExpected `json:"expected,omitempty"`
 	AccessMode        string            `json:"access_mode,omitempty"`
 	LoginEntityID     string            `json:"login_entity_id,omitempty"`
+	InstitutionName   string            `json:"institution_name,omitempty"`
 	ProquestAccountID string            `json:"proquest_account_id,omitempty"`
 	RequiresAuth      bool              `json:"requires_auth"`
 	DriveAttemptID    string            `json:"drive_attempt_id,omitempty"`
@@ -3263,7 +3265,7 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 	case MsgJobOffer:
 		p := &JobOfferPayload{}
 		if err = browserRequireFields(payloadFields, "openurl", "provider_hosts", "expires_at"); err == nil {
-			err = browserRejectNullFields(payloadFields, "expected", "access_mode", "login_entity_id", "proquest_account_id", "requires_auth", "drive_attempt_id", "drive_ordinal", "drive_strategy", "drive_revision")
+			err = browserRejectNullFields(payloadFields, "expected", "access_mode", "login_entity_id", "institution_name", "proquest_account_id", "requires_auth", "drive_attempt_id", "drive_ordinal", "drive_strategy", "drive_revision")
 		}
 		if raw, ok := payloadFields["expected"]; ok && err == nil {
 			var expectedFields map[string]json.RawMessage
@@ -4865,7 +4867,10 @@ func (p *PageAcquireAckPayload) validate() error {
 	}
 	return nil
 }
-func validateJobContext(providerHosts []string, expected *JobOfferExpected, accessMode, loginEntityID, proquestAccountID string, driveAttemptID string, driveOrdinal *int64, driveStrategy, driveRevision, expiresAt, what string) error {
+func validateJobContext(providerHosts []string, expected *JobOfferExpected, accessMode, loginEntityID, institutionName, proquestAccountID string, driveAttemptID string, driveOrdinal *int64, driveStrategy, driveRevision, expiresAt, what string) error {
+	if !utf8.ValidString(institutionName) || utf8.RuneCountInString(institutionName) > 200 || strings.IndexFunc(institutionName, unicode.IsControl) >= 0 {
+		return fmt.Errorf("%s.institution_name must be at most 200 characters with no control characters", what)
+	}
 	if loginEntityID != "" && (browserTextLen(loginEntityID) > 4000 || !strings.HasPrefix(loginEntityID, "https://")) {
 		return fmt.Errorf("%s.login_entity_id must be a bounded https URL", what)
 	}
@@ -4921,7 +4926,7 @@ func (p *JobOfferPayload) validate() error {
 	if p.OpenURL == "" || browserTextLen(p.OpenURL) > 4000 || !strings.HasPrefix(p.OpenURL, "https://") {
 		return fmt.Errorf("openurl must be a bounded https URL")
 	}
-	return validateJobContext(p.ProviderHosts, p.Expected, p.AccessMode, p.LoginEntityID, p.ProquestAccountID, p.DriveAttemptID, p.DriveOrdinal, p.DriveStrategy, p.DriveRevision, p.ExpiresAt, "job_offer")
+	return validateJobContext(p.ProviderHosts, p.Expected, p.AccessMode, p.LoginEntityID, p.InstitutionName, p.ProquestAccountID, p.DriveAttemptID, p.DriveOrdinal, p.DriveStrategy, p.DriveRevision, p.ExpiresAt, "job_offer")
 }
 
 func (p *HandoffOutcomePayload) validate() error {
@@ -6314,6 +6319,7 @@ func (p *InstitutionalCandidateOfferPayload) validate() error {
 		p.Expected,
 		p.AccessMode,
 		p.LoginEntityID,
+		p.InstitutionName,
 		p.ProquestAccountID,
 		p.DriveAttemptID,
 		p.DriveOrdinal,

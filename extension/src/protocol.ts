@@ -295,6 +295,7 @@ export interface JobOfferPayload {
    * Lets an adapter's federated-login route auto-select the institution on a
    * provider login wall. Optional; an https URL when present. */
   login_entity_id?: string;
+  institution_name?: string;
   /** The institution's ProQuest account id, when the daemon knows it. Lets the
    * ProQuest adapter unlock the openurl link-resolver by appending
    * ?accountid=<id>. Optional; digits when present. */
@@ -1635,6 +1636,7 @@ export interface InstitutionalCandidateOfferPayload {
   expected?: JobOfferExpected;
   access_mode?: "assisted" | "delegated";
   login_entity_id?: string;
+  institution_name?: string;
   proquest_account_id?: string;
   requires_auth?: boolean;
   drive_attempt_id?: string;
@@ -4974,6 +4976,7 @@ function validatePayload(
         access_mode: "optional",
         expires_at: "required",
         login_entity_id: "optional",
+        institution_name: "optional",
         proquest_account_id: "optional",
         requires_auth: "optional",
         drive_attempt_id: "optional",
@@ -5010,6 +5013,8 @@ function validatePayload(
         if ("doi" in ex) str(ex, "doi", "job_offer.expected", 300);
         if ("title" in ex) str(ex, "title", "job_offer.expected", 500);
       }
+      if ("institution_name" in p && /\p{Cc}/u.test(str(p, "institution_name", type, 200)))
+        fail(`${type}.institution_name cannot contain control characters`);
       if ("login_entity_id" in p) {
         const entity = str(p, "login_entity_id", "job_offer", 4000);
         if (!entity.startsWith("https://"))
@@ -7109,6 +7114,7 @@ function validatePayload(
         expected: "optional",
         access_mode: "optional",
         login_entity_id: "optional",
+        institution_name: "optional",
         proquest_account_id: "optional",
         requires_auth: "optional",
         drive_attempt_id: "optional",
@@ -7142,6 +7148,8 @@ function validatePayload(
         if (mode !== "assisted" && mode !== "delegated")
           fail(`${type}.access_mode is invalid`);
       }
+      if ("institution_name" in p && /\p{Cc}/u.test(str(p, "institution_name", type, 200)))
+        fail(`${type}.institution_name cannot contain control characters`);
       if ("login_entity_id" in p) {
         const entity = str(p, "login_entity_id", type, 4000);
         if (!entity.startsWith("https://"))

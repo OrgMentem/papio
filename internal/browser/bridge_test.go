@@ -7193,6 +7193,37 @@ func TestOfferUnknownRouteDoesNotReceiveProviderRegistry(t *testing.T) {
 	}
 }
 
+func TestOfferInstitutionNameNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		version  string
+		features []string
+		want     string
+	}{
+		{"0.14.0", []string{institutionNameFeature}, ""},
+		{"1.2.3", nil, ""},
+		{"1.2.3", []string{institutionNameFeature}, "Named University"},
+	} {
+		b, _, _, _ := newBridge(t)
+		b.cfg.Browser.InstitutionName = "Default University"
+		b.cfg.Browser.Resolvers = map[string]config.Institution{
+			"named": {OpenURLBase: "https://named.example.edu/openurl", InstitutionName: "Named University"},
+		}
+		msgs, _ := runSync(t, b, helloWithFeatures(t, tc.version, tc.features...))
+		ack := firstOfType(msgs, protocol.MsgHelloAck).Payload.(*protocol.HelloAckPayload)
+		if slices.Contains(ack.Features, institutionNameFeature) != (tc.want != "") {
+			t.Fatalf("unexpected negotiation for %+v: %v", tc, ack.Features)
+		}
+		raw, err := b.offer(job.Row{ID: "job-login-route", Work: handoffWork(), Policy: job.Policy{Resolver: "named"}}, job.HumanAction{Kind: handoffActionKind, Detail: "institutional handoff", RequiresAuth: true}, config.ModeDelegated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := protocol.DecodeBrowserMessage(raw)
+		if err != nil || msg.Payload.(*protocol.JobOfferPayload).InstitutionName != tc.want {
+			t.Fatalf("offer for %+v: %s err=%v", tc, raw, err)
+		}
+	}
+}
+
 func TestOfferLoginRoutingIsPerResolverProfile(t *testing.T) {
 	b, _, cfg, _ := newBridge(t)
 	cfg.Browser.ShibbolethEntityID = "https://idp.example.edu/entity"
@@ -7245,6 +7276,7 @@ func TestOfferLoginRoutingIsPerResolverProfile(t *testing.T) {
 func TestCandidateOfferLoginRoutingIsPerResolverProfile(t *testing.T) {
 	b, jobs, cfg, _ := newBridge(t)
 	ctx := context.Background()
+	cfg.Browser.InstitutionName = "Default University"
 	cfg.Browser.ShibbolethEntityID = "https://idp.example.edu/entity"
 	cfg.Browser.ProquestAccountID = "12345"
 	cfg.Browser.Resolvers = map[string]config.Institution{
@@ -7252,10 +7284,12 @@ func TestCandidateOfferLoginRoutingIsPerResolverProfile(t *testing.T) {
 			OpenURLBase:        "https://onesearch.library.example-institute.edu/discovery/openurl",
 			ShibbolethEntityID: "https://idp.example-institute.edu/idp/shibboleth",
 			ProquestAccountID:  "67890",
+			InstitutionName:    "Named University",
 		},
 		"bare": {OpenURLBase: "https://library.example.edu/openurl"},
 	}
 	b = NewBridge(b.jobs, b.svc, b.triage, b.watchRunner, b.preview, b.captureStore, b.holdings, b.zotio, cfg, b.Version)
+	runSync(t, b, helloWithFeatures(t, "1.2.3", institutionNameFeature))
 	for _, test := range []struct {
 		name, resolver, wantEntityID, wantAccountID string
 	}{
@@ -7303,6 +7337,10 @@ func TestCandidateOfferLoginRoutingIsPerResolverProfile(t *testing.T) {
 			payload, ok := message.Payload.(*protocol.InstitutionalCandidateOfferPayload)
 			if !ok {
 				t.Fatalf("payload = %T, want *protocol.InstitutionalCandidateOfferPayload", message.Payload)
+			}
+			wantName := map[string]string{"": "Default University", "institute": "Named University"}[test.resolver]
+			if payload.InstitutionName != wantName {
+				t.Fatalf("institution_name = %q, want %q", payload.InstitutionName, wantName)
 			}
 			if payload.LoginEntityID != test.wantEntityID {
 				t.Fatalf("login_entity_id = %q, want %q", payload.LoginEntityID, test.wantEntityID)
