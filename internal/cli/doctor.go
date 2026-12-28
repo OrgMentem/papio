@@ -211,12 +211,18 @@ func runDoctor(ctx context.Context, deps doctor.IntegrationDependencies, readine
 	}
 }
 
+const browserProfileHint = "Run 'papio browser sessions' to check the active profile. To switch, run 'papio browser use <id>'."
+
 func renderDoctorReport(out io.Writer, report doctor.Report) error {
 	for _, check := range report.Checks {
 		if _, err := fmt.Fprintf(out, "%-4s  %-24s %s\n", strings.ToUpper(check.Status), check.Name, check.Detail); err != nil {
 			return err
 		}
-		if check.Remediation != "" {
+		if check.Name == "extension" && check.Status == doctor.Pass && check.Remediation != "" {
+			if _, err := fmt.Fprintln(out, "      tip:", browserProfileHint); err != nil {
+				return err
+			}
+		} else if check.Remediation != "" {
 			if _, err := fmt.Fprintf(out, "      fix: %s\n", check.Remediation); err != nil {
 				return err
 			}

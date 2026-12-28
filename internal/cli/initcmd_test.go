@@ -497,6 +497,10 @@ func TestInitInteractiveZotioNoneClearsExecutableAndSkipsAttachment(t *testing.T
 	if err := config.Save(cfg, path); err != nil {
 		t.Fatalf("seed existing zotio config: %v", err)
 	}
+	deps.CheckZotio = func(context.Context, string) error {
+		t.Fatal("init must not probe a disabled integration")
+		return nil
+	}
 	// email, zotio exec = none. Answering "none" also drops the attachment-mode
 	// question, so "yes" must land on the browser prompt and the Chrome ID on
 	// the one after it — misalignment here is the regression this guards.
@@ -530,6 +534,36 @@ func TestInitInteractiveZotioNoneClearsExecutableAndSkipsAttachment(t *testing.T
 	}
 	if cfg.Browser.ExtensionID != "abcdefghijklmnopabcdefghijklmnop" {
 		t.Fatalf("extension_id = %q; prompts shifted after skipping attachment mode", cfg.Browser.ExtensionID)
+	}
+	bin := t.TempDir()
+	name := "zotio"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if err := os.WriteFile(filepath.Join(bin, name), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	out, err := runInitStdin(t, path, deps, strings.Replace(answers, "none", "", 1))
+	if err != nil || !strings.Contains(out, "skipped (Zotero import disabled)") {
+		t.Fatalf("rerun with zotio on PATH: %v\n%s", err, out)
+	}
+}
+
+func TestInitAndDoctorShowProfileSwitchForCompetingSessions(t *testing.T) {
+	report := doctor.Report{OK: true, Checks: []doctor.Check{{
+		Name: "extension", Status: doctor.Pass, Detail: "connected; 1 other browser waiting",
+		Remediation: "inspect competing browsers",
+	}}}
+	var summary, table bytes.Buffer
+	writeInitDoctorSummary(&summary, report)
+	if err := renderDoctorReport(&table, report); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{summary.String(), table.String()} {
+		if !strings.Contains(text, "papio browser sessions") || !strings.Contains(text, "papio browser use <id>") || strings.Contains(text, "fix:") {
+			t.Fatalf("expected optional profile switch instructions: %s", text)
+		}
 	}
 }
 

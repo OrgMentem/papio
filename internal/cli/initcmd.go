@@ -264,10 +264,12 @@ func runInit(cmd *cobra.Command, opt *options, deps initDependencies, input init
 
 	writeAdoptionRootLine(opt.out, cfg)
 
-	if err := deps.CheckZotio(cmd.Context(), cfg.Zotio.Executable); err != nil {
-		initLine(opt.out, false, "zotio", fmt.Sprintf("%v; Zotero features are disabled (the on_ready hook still files PDFs)", err))
+	if cfg.Zotio.Executable == "" {
+		initLine(opt.out, true, "zotio", "skipped (Zotero import disabled)")
+	} else if err := deps.CheckZotio(cmd.Context(), cfg.Zotio.Executable); err != nil {
+		initLine(opt.out, false, "zotio", fmt.Sprintf("%v; Zotero features are disabled. Run papio init --zotio-path <path> with the zotio executable.", err))
 	} else {
-		initLine(opt.out, true, "zotio", "available at "+cfg.Zotio.Executable)
+		initLine(opt.out, true, "zotio", "version command succeeded at "+cfg.Zotio.Executable)
 	}
 
 	browserInstalled := false
@@ -396,6 +398,9 @@ func writeInitDoctorSummary(out io.Writer, report doctor.Report) {
 		switch check.Status {
 		case doctor.Pass:
 			passed++
+			if check.Name == "extension" && check.Remediation != "" {
+				fmt.Fprintln(out, "Browser profile:", browserProfileHint)
+			}
 		case doctor.Skip:
 			skipped++
 		default:
@@ -614,12 +619,14 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 	}
 
 	if !input.nonInteractive {
-		sections.header("zotio", "The Zotero boundary: imports are previewed and confirmed there. The stored mode copies PDFs into Zotero; linked-file mode references papio's copy on disk. Not a Zotero user? Answer none — ready PDFs are then filed by your on_ready hook (papis, a plain folder, your own script).")
+		sections.header("zotio", "Use zotio to import papers into Zotero. Choose stored to copy PDFs into Zotero or linked-file to keep them in papio. Enter none to skip Zotero.")
 		if !input.zotioPathSet {
 			zotioDefault, zotioSource := cfg.Zotio.Executable, ""
 			// A bare command name is autodiscovered so the prompt shows the
 			// real binary instead of asking the user to know their PATH.
-			if zotioDefault == "" || !strings.Contains(zotioDefault, string(os.PathSeparator)) {
+			if exists && zotioDefault == "" {
+				zotioDefault = "none"
+			} else if !strings.Contains(zotioDefault, string(os.PathSeparator)) {
 				lookup := zotioDefault
 				if lookup == "" {
 					lookup = "zotio"
@@ -632,27 +639,25 @@ func applyInitConfig(cmd *cobra.Command, out io.Writer, cfg *config.Config, exis
 			if err != nil {
 				return err
 			}
-			// An empty answer means "keep the default" for every init prompt, so
-			// "none" is the only way to decline a discovered zotio.
+			cfg.Zotio.Executable = value
 			if strings.EqualFold(value, "none") {
 				cfg.Zotio.Executable = ""
-				cfg.Zotio.AutoImport = false
-				cfg.Zotio.ExceptionTags = false
-				cfg.Zotio.RetractionTags = false
-			} else {
-				cfg.Zotio.Executable = value
 			}
-		}
-		if !input.attachmentSet && strings.TrimSpace(cfg.Zotio.Executable) != "" {
-			value, err := initPrompt(reader, out, "attachment mode (stored/linked-file)", cfg.Zotio.AttachmentMode)
-			if err != nil {
-				return err
-			}
-			cfg.Zotio.AttachmentMode = value
 		}
 	}
 	if input.zotioPathSet {
 		cfg.Zotio.Executable = strings.TrimSpace(input.zotioPath)
+	}
+	if cfg.Zotio.Executable == "" {
+		cfg.Zotio.AutoImport = false
+		cfg.Zotio.ExceptionTags = false
+		cfg.Zotio.RetractionTags = false
+	} else if !input.nonInteractive && !input.attachmentSet {
+		value, err := initPrompt(reader, out, "attachment mode (stored/linked-file)", cfg.Zotio.AttachmentMode)
+		if err != nil {
+			return err
+		}
+		cfg.Zotio.AttachmentMode = value
 	}
 	if input.attachmentSet {
 		cfg.Zotio.AttachmentMode = input.attachmentMode
@@ -1195,6 +1200,7 @@ const defaultFirefoxExtensionID = "papio@orgmentem.com"
 // enables. Store install is the path; development builds live in the docs.
 func writeBrowserInstructions(out io.Writer, cfg config.Config) {
 	fmt.Fprintln(out, "Browser setup:")
+	fmt.Fprintln(out, "  Use the browser profile where you sign in to your library.", browserProfileHint)
 	if cfg.Browser.ExtensionID == defaultChromeExtensionID {
 		fmt.Fprintf(out, "  Chrome: install papio — https://chromewebstore.google.com/detail/papio/%s — then grant host permissions on its Details page for publisher sites you use.\n", defaultChromeExtensionID)
 	} else if cfg.Browser.ExtensionID != "" {
