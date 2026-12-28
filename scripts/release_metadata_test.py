@@ -53,5 +53,93 @@ class ReleaseManifestTest(unittest.TestCase):
         self.assertEqual(manifest["components"]["zotio"]["version"], "0.13.0")
 
 
+class BundledZotioCompatibilityTest(unittest.TestCase):
+    CAPABILITIES = [
+        {"path": "items get", "operation": "read"},
+        {"path": "attachments add", "operation": "write", "write_target": "web_api"},
+    ]
+
+    def compat(
+        self, capabilities: object, version: str = "zotio 0.36.0-8-geaf5a5d3"
+    ) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sources = {
+                "extension/manifest.json": '{"version": "0.5.0"}',
+                "extension/package.json": '{"version": "0.5.0"}',
+                "extension/src/background.ts": 'export const MIN_DAEMON_VERSION = "0.1.0";\n',
+                "internal/browser/bridge.go": 'const MinExtensionVersion = "0.1.0"\n',
+                "internal/zotio/client.go": (
+                    'const (\n\tMinimumVersion = "0.10.0"\n)\n\n'
+                    "var RequiredCapabilities = map[string]string{\n"
+                    '\t"items get":       "read",\n'
+                    "\t// Uploads the validated PDF.\n"
+                    '\t"attachments add": "write",\n'
+                    "}\n\n"
+                    'var attachmentWriteTargets = []string{"web_api", "connector"}\n'
+                ),
+                "capabilities.json": json.dumps(capabilities),
+                "zotio": (
+                    f"#!{sys.executable}\n"
+                    "import pathlib, sys\n"
+                    'if sys.argv[1:] == ["version", "--agent"]:\n'
+                    f"    print({version!r})\n"
+                    'elif sys.argv[1:] == ["capabilities"]:\n'
+                    '    print(pathlib.Path(__file__).with_name("capabilities.json").read_text())\n'
+                    "else:\n"
+                    "    sys.exit(2)\n"
+                ),
+            }
+            for relative, content in sources.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            binary = root / "zotio"
+            binary.chmod(0o755)
+            return subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "compat",
+                    "--repo-root",
+                    str(root),
+                    "--papio-version",
+                    "0.10.1",
+                    "--zotio-binary",
+                    str(binary),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+
+    def test_accepts_both_capability_output_shapes(self) -> None:
+        for output in (self.CAPABILITIES, {"meta": {}, "results": self.CAPABILITIES}):
+            with self.subTest(shape=type(output).__name__):
+                result = self.compat(output)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_rejects_a_zotio_papio_would_refuse_at_runtime(self) -> None:
+        items_get, attachments_add = self.CAPABILITIES
+        cases = {
+            "missing 'attachments add'": [items_get],
+            "reports operation 'write'": [{**items_get, "operation": "write"}, attachments_add],
+            "reports write target 'ftp'": [items_get, {**attachments_add, "write_target": "ftp"}],
+            "not a capability list": {"meta": {}},
+        }
+        for detail, capabilities in cases.items():
+            with self.subTest(detail=detail):
+                result = self.compat(capabilities)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("PASS bundled zotio floor", result.stdout)
+                self.assertIn("FAIL bundled zotio capabilities", result.stdout)
+                self.assertIn(detail, result.stdout)
+
+    def test_rejects_a_version_line_the_runtime_cannot_parse(self) -> None:
+        result = self.compat(self.CAPABILITIES, version="zotio 0.36.0 (dirty)")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL bundled zotio floor", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

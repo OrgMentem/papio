@@ -131,10 +131,44 @@ def read_const_version(root: Path, relative_path: str, const_name: str) -> str:
     return match.group(1)
 
 
-def bundled_zotio_version(binary: str) -> str:
+def read_zotio_contract(root: Path) -> tuple[dict[str, str], list[str]]:
+    """Read the capabilities and attachment routes papio's preflight requires."""
+    path = root / "internal/zotio/client.go"
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit(f"could not read zotio capability contract {path}: {exc}") from exc
+
+    block = re.search(
+        r"^var RequiredCapabilities = map\[string\]string\{\n(.*?)^\}",
+        source,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    if block is None:
+        raise SystemExit(f"could not find RequiredCapabilities in {path}")
+    required: dict[str, str] = {}
+    for line in block.group(1).splitlines():
+        line = line.strip()
+        if not line or line.startswith("//"):
+            continue
+        entry = re.fullmatch(r'"([^"]+)":\s*"([^"]+)",(?:\s*//.*)?', line)
+        if entry is None:
+            raise SystemExit(f"could not parse RequiredCapabilities entry in {path}: {line}")
+        required[entry.group(1)] = entry.group(2)
+
+    targets = re.search(
+        r"^var attachmentWriteTargets = \[\]string\{([^}]*)\}", source, flags=re.MULTILINE
+    )
+    write_targets = re.findall(r'"([^"]+)"', targets.group(1)) if targets else []
+    if not required or not write_targets:
+        raise SystemExit(f"zotio capability contract in {path} is empty or unreadable")
+    return required, write_targets
+
+
+def run_bundled_zotio(binary: str, *arguments: str) -> str:
     try:
         result = subprocess.run(
-            [binary, "version", "--agent"],
+            [binary, *arguments],
             check=False,
             capture_output=True,
             text=True,
@@ -143,15 +177,55 @@ def bundled_zotio_version(binary: str) -> str:
         raise ValueError(f"could not run bundled zotio binary {binary}: {exc}") from exc
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
-        raise ValueError(f"bundled zotio version command failed: {detail}")
+        raise ValueError(f"bundled zotio {arguments[0]} command failed: {detail}")
+    return result.stdout
+
+
+def zotio_contract_problems(
+    binary: str, required: dict[str, str], write_targets: list[str]
+) -> list[str]:
+    """Apply the capability half of Client.Preflight to the bundled binary."""
+    try:
+        document = json.loads(run_bundled_zotio(binary, "capabilities"))
+    except json.JSONDecodeError as exc:
+        return [f"bundled zotio capabilities output is not JSON: {exc}"]
+    except ValueError as exc:
+        return [str(exc)]
+    # Bare array through zotio 0.16.x, {meta, results} envelope since 0.17.0.
+    rows = document.get("results") if isinstance(document, dict) else document
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return ["bundled zotio capabilities output is not a capability list"]
+
+    seen = {row.get("path"): row for row in rows}
+    problems: list[str] = []
+    for path, operation in required.items():
+        if path not in seen:
+            problems.append(f"missing {path!r}")
+        elif seen[path].get("operation") != operation:
+            problems.append(
+                f"{path!r} reports operation {seen[path].get('operation')!r}, "
+                f"papio requires {operation!r}"
+            )
+    if "attachments add" in seen:
+        target = seen["attachments add"].get("write_target")
+        if target not in write_targets:
+            problems.append(
+                f"'attachments add' reports write target {target!r}, "
+                f"papio understands {' or '.join(write_targets)}"
+            )
+    return problems
+
+
+def bundled_zotio_version(binary: str) -> str:
+    output = run_bundled_zotio(binary, "version", "--agent").strip()
     # Zotio prints a plain "zotio X.Y.Z" line (see papio's own runtime preflight
     # in internal/zotio/client.go), not JSON. Parse the same shape here so the
     # release check matches what the daemon actually validates.
-    match = re.match(r"^zotio (\d+\.\d+\.\d+(?:[-+][^ \n]+)?)", result.stdout.strip())
+    match = re.fullmatch(r"zotio (\d+\.\d+\.\d+(?:[-+][^ \n]+)?)", output)
     if not match:
         raise ValueError(
             "bundled zotio version command did not return a 'zotio X.Y.Z' line: "
-            f"{result.stdout.strip()!r}"
+            f"{output!r}"
         )
     return match.group(1)
 
@@ -169,6 +243,8 @@ def compat(args: argparse.Namespace) -> None:
     minimum_zotio_version = read_const_version(
         root, "internal/zotio/client.go", "MinimumVersion"
     )
+    # Read even with --skip-zotio, so CI catches a contract this cannot parse.
+    required_capabilities, write_targets = read_zotio_contract(root)
 
     versions = {
         "manifest": manifest_version_value,
@@ -259,6 +335,16 @@ def compat(args: argparse.Namespace) -> None:
             if zotio_floor_ready
             else zotio_error or "cannot compare invalid version",
         )
+        if zotio_error is None:
+            problems = zotio_contract_problems(
+                args.zotio_binary, required_capabilities, write_targets
+            )
+            check(
+                "bundled zotio capabilities",
+                not problems,
+                "; ".join(problems)
+                or f"all {len(required_capabilities)} capabilities papio requires are present",
+            )
 
     if failures:
         raise SystemExit(f"compatibility preflight failed: {', '.join(failures)}")
@@ -457,7 +543,7 @@ def parser() -> argparse.ArgumentParser:
     compatibility.add_argument(
         "--skip-zotio",
         action="store_true",
-        help="skip the bundled zotio minimum-version check",
+        help="skip the bundled zotio version and capability checks",
     )
     compatibility.set_defaults(func=compat)
 
