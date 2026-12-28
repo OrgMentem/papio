@@ -1037,6 +1037,34 @@ func TestHelloDecoderAcceptsAgentActionsV2(t *testing.T) {
 	}
 }
 
+func TestAgentAdmissionNegotiatedWithoutBackend(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	msgs, _ := runSync(t, b, helloWithFeatures(t, "1.2.3", protocol.MsgAgentAdmissionV1, providerDriveEpochV1Feature, effectPermitFeature))
+	features := msgs[0].Payload.(*protocol.HelloAckPayload).Features
+	if !slices.Contains(features, protocol.MsgAgentAdmissionV1) || slices.Contains(features, protocol.AgentActionsV2Feature) {
+		t.Fatalf("features: %v", features)
+	}
+	id := park(t, jobs, "agent-admission", handoffWork())
+	effectPermitOffer(t, jobs, id, "agent-drive", "agent-domain")
+	p := protocol.AgentAdmissionV1Payload{DriveAttemptID: "agent-drive", Strategy: "generic", Revision: "1", Reason: "backend_feature_missing"}
+	for range 2 {
+		runSync(t, b, inFrame(t, protocol.MsgAgentAdmissionV1, id, p))
+	}
+	p.Reason = "loop_started"
+	p.Ordinal++
+	runSync(t, b, inFrame(t, protocol.MsgAgentAdmissionV1, id, p))
+	p.Ordinal--
+	effectPermitOffer(t, jobs, id, "next-drive", "agent-domain")
+	runSync(t, b, inFrame(t, protocol.MsgAgentAdmissionV1, id, p))
+	got := agentEvents(t, jobs, id, "browser.agent_admission")
+	if len(got) != 1 || got[0]["reason"] != "backend_feature_missing" || got[0]["backend_available"] != false {
+		t.Fatalf("duplicate or stale diagnostics: %v", got)
+	}
+	if len(agentEvents(t, jobs, id, "browser.agent_decision_requested")) != 0 {
+		t.Fatal("diagnostic reserved a decision")
+	}
+}
+
 func gateNotice(gate string) protocol.AgentGateV2Payload {
 	p := protocol.AgentGateV2Payload{DriveAttemptID: "agent-gate-drive", Ordinal: 0, Strategy: "generic", Revision: "1", Gate: gate}
 	if gate == protocol.AgentGateModelBlocked {

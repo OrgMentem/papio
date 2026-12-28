@@ -10,7 +10,7 @@ import type { BrowserMessage } from "../src/protocol";
 import type { DownloadItemLike } from "../src/background";
 import {
   cleanup, controlID, doi, epoch, firstDecision, flush, gates, harness, host, jobID, observationOf, tabID, until, url, usernameFirstHTML,
-  type Harness,
+  v2Features, type Harness,
 } from "./agent-loop-v2-harness";
 
 afterEach(cleanup);
@@ -326,7 +326,7 @@ test("a worker restart between handing over the bytes and starting the download 
 
 for (const op of ["observe", "click"] as const)
   test(`a page that never answers ${op} ends the attempt at the call's bound and frees every lane`, async () => {
-    const h = await harness();
+    const h = await harness({ features: [...v2Features, "agent_admission_v1"] });
     h.setHangPage(request => request.op === op);
     if (op === "observe") {
       await h.classify();
@@ -340,6 +340,8 @@ for (const op of ["observe", "click"] as const)
     const result = await h.settle();
     expect(result.payload["outcome"]).toBe("unknown");
     expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["page_binding_failed"]);
+    expect(h.of("agent_admission_v1").map(frame => frame.payload["reason"])).toEqual(
+      op === "observe" ? ["loop_started", "no_observation"] : ["loop_started"]);
     await until(() => h.of("provider_outcome").length === 1);
     released(h);
     expect(Reflect.get(h.bridge, "agentLoops").has(jobID)).toBe(false);

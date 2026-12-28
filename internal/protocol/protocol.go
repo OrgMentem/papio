@@ -1017,6 +1017,7 @@ const (
 	MsgAgentDecideRequestV2 = "agent_decide_request_v2"
 	MsgAgentDecideResultV2  = "agent_decide_result_v2"
 	MsgAgentGateV2          = "agent_gate_v2"
+	MsgAgentAdmissionV1     = "agent_admission_v1"
 	// Supplement capture (supplement.go): job-scoped, and none carries a
 	// provider URL. The extension keeps the addresses it read from the page.
 	MsgSupplementRequest             = "supplement_request"
@@ -1459,6 +1460,7 @@ var jobScoped = map[string]bool{
 	MsgProviderDriveEpochResultRequest: true, MsgProviderDriveEpochResult: true,
 	MsgAgentDecideRequestV1: true, MsgAgentDecideResultV1: true,
 	MsgAgentDecideRequestV2: true, MsgAgentDecideResultV2: true, MsgAgentGateV2: true,
+	MsgAgentAdmissionV1: true,
 	MsgSupplementRequest: true, MsgSupplementGrant: true, MsgSupplementComplete: true,
 	MsgNativeDownloadRebindRequestV1: true, MsgNativeDownloadRebindResultV1: true,
 	MsgNativeDownloadArmRequestV1: true, MsgNativeDownloadArmResultV1: true,
@@ -2075,6 +2077,37 @@ type AgentDecideResultV2Payload struct {
 	Outcome             string         `json:"outcome"`
 	Detail              string         `json:"detail,omitempty"`
 	Action              *AgentActionV2 `json:"action,omitempty"`
+}
+
+// AgentAdmissionV1Payload describes one observed branch, not a model call.
+type AgentAdmissionV1Payload struct {
+	DriveAttemptID string `json:"drive_attempt_id"`
+	Ordinal        int64  `json:"ordinal"`
+	Strategy       string `json:"strategy"`
+	Revision       string `json:"revision"`
+	Reason         string `json:"reason"`
+}
+
+func (p *AgentAdmissionV1Payload) Validate() error {
+	if p.Strategy != "generic" || !IsAgentAdmissionReason(p.Reason) {
+		return fmt.Errorf("%s invalid strategy or reason", MsgAgentAdmissionV1)
+	}
+	return validateDriveEpochTuple(p.DriveAttemptID, p.Ordinal, p.Strategy, p.Revision, MsgAgentAdmissionV1)
+}
+
+// IsAgentAdmissionReason excludes page material and unrecognized diagnostics.
+func IsAgentAdmissionReason(reason string) bool {
+	switch reason {
+	case "adapter_selected", "service_selected", "service_no_entitlement", "generic_selected",
+		"loop_started", "no_observation", "no_controls", "permission_missing", "permission_unknown",
+		"control_blocked", "adapter_suspended", "provider_block", "challenge", "redirect_loop",
+		"load_failure", "lane_wait", "epoch_refused", "v2_feature_missing", "backend_feature_missing",
+		"drive_features_missing", "access_mode_not_delegated", "drive_unavailable", "tab_unavailable",
+		"job_state_ineligible", "attempt_terminal", "download_pending", "expected_doi_missing",
+		"native_adoption_unavailable", "attempt_consumed", "budget_exhausted", "backend_unavailable":
+		return true
+	}
+	return false
 }
 
 // AgentGateV2Payload is a job-scoped diagnostic notice, never answered: an
@@ -2973,7 +3006,7 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 		return nil, err
 	}
 	switch env.Type {
-	case MsgAgentDecideRequestV1, MsgAgentDecideResultV1, MsgAgentDecideRequestV2, MsgAgentDecideResultV2, MsgAgentGateV2:
+	case MsgAgentDecideRequestV1, MsgAgentDecideResultV1, MsgAgentDecideRequestV2, MsgAgentDecideResultV2, MsgAgentGateV2, MsgAgentAdmissionV1:
 		if _, err := agentDecideObjectFields(data, "browser message",
 			[]string{"protocol", "type", "msg_id", "job_id", "seq", "payload"}); err != nil {
 			return nil, err
@@ -3488,6 +3521,17 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 	case MsgAgentDecideResultV2:
 		p := &AgentDecideResultV2Payload{}
 		err = decodeAgentDecideResultV2(env.Payload, p)
+		if err == nil {
+			err = p.Validate()
+		}
+		msg.Payload = p
+	case MsgAgentAdmissionV1:
+		p := &AgentAdmissionV1Payload{}
+		_, err = agentDecideObjectFields(env.Payload, MsgAgentAdmissionV1,
+			[]string{"drive_attempt_id", "ordinal", "strategy", "revision", "reason"})
+		if err == nil {
+			err = strictDecode(env.Payload, p)
+		}
 		if err == nil {
 			err = p.Validate()
 		}

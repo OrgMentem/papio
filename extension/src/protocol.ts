@@ -54,6 +54,7 @@ export type BrowserMessageType =
   | "agent_decide_request_v2"
   | "agent_decide_result_v2"
   | "agent_gate_v2"
+  | "agent_admission_v1"
   | "native_download_rebind_request_v1"
   | "native_download_rebind_result_v1"
   | "native_download_arm_request_v1"
@@ -637,6 +638,23 @@ export interface AgentDecideResultV2Payload {
   detail?: string;
   /** Present exactly when outcome is "decision". */
   action?: AgentActionV2;
+}
+const ADMISSION_REASONS = [
+  "adapter_selected", "service_selected", "service_no_entitlement", "generic_selected",
+  "loop_started", "no_observation", "no_controls", "permission_missing", "permission_unknown",
+  "control_blocked", "adapter_suspended", "provider_block", "challenge", "redirect_loop",
+  "load_failure", "lane_wait", "epoch_refused", "v2_feature_missing", "backend_feature_missing",
+  "drive_features_missing", "access_mode_not_delegated", "drive_unavailable", "tab_unavailable",
+  "job_state_ineligible", "attempt_terminal", "download_pending", "expected_doi_missing",
+  "native_adoption_unavailable", "attempt_consumed", "budget_exhausted", "backend_unavailable",
+] as const;
+export type AgentAdmissionReason = typeof ADMISSION_REASONS[number];
+interface AgentAdmissionPayload {
+  drive_attempt_id: string;
+  ordinal: number;
+  strategy: "generic";
+  revision: string;
+  reason: AgentAdmissionReason;
 }
 /** A job-scoped notice with no reply: an agent gate refused the attempt. */
 export interface AgentGateV2Payload {
@@ -2109,6 +2127,7 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   agent_decide_request_v2: true,
   agent_decide_result_v2: true,
   agent_gate_v2: true,
+  agent_admission_v1: true,
   native_download_rebind_request_v1: true,
   native_download_rebind_result_v1: true,
   native_download_arm_request_v1: true,
@@ -2231,6 +2250,7 @@ const JOB_SCOPED: Record<string, true> = {
   agent_decide_request_v2: true,
   agent_decide_result_v2: true,
   agent_gate_v2: true,
+  agent_admission_v1: true,
   native_download_rebind_request_v1: true,
   native_download_rebind_result_v1: true,
   native_download_arm_request_v1: true,
@@ -4036,7 +4056,7 @@ export function parseBrowserMessageWithLegacyInstitutionalNavigation(
     if (!JOB_ID_RE.test(jobID)) fail(`invalid job_id ${JSON.stringify(jobID)}`);
   }
   if (type === "agent_decide_request_v1" || type === "agent_decide_result_v1" ||
-      type === "agent_decide_request_v2" || type === "agent_decide_result_v2" || type === "agent_gate_v2") {
+      type === "agent_decide_request_v2" || type === "agent_decide_result_v2" || type === "agent_gate_v2" || type === "agent_admission_v1") {
     if (!isAgentControlID(msgID) ||
         (jobID !== undefined && /[^A-Za-z0-9_-]/u.test(jobID)))
       fail(`${type} envelope identifiers must contain only ASCII identifier characters`);
@@ -5725,6 +5745,16 @@ function validatePayload(
       if ("action" in p) validateAgentActionV2(p["action"], `${type}.action`);
       if ("detail" in p && AGENT_DETAIL_URL_RE.test(str(p, "detail", type, 500)))
         fail(`${type}.detail must not contain URLs`);
+      break;
+    }
+    case "agent_admission_v1": {
+      requireAgentDecideFields<AgentAdmissionPayload>(p, type, {
+        drive_attempt_id: "required", ordinal: "required", strategy: "required",
+        revision: "required", reason: "required",
+      });
+      agentDriveTuple(p, type);
+      if (p["strategy"] !== "generic" || !(ADMISSION_REASONS as readonly string[]).includes(str(p, "reason", type, 32)))
+        fail(`${type} invalid strategy or reason`);
       break;
     }
     case "agent_gate_v2": {

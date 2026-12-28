@@ -504,6 +504,37 @@ func (b *Bridge) drainAgentDecisions(ctx context.Context, sessionID string) ([]j
 	return out, nil
 }
 
+// Sync holds b.mu. A diagnostic needs an offer, not an effect permit. Check
+// the durable tuple and deduplicate across reconnects and worker restarts.
+func (b *Bridge) agentAdmission(ctx context.Context, sessionID, jobID string, p *protocol.AgentAdmissionV1Payload) error {
+	holder := b.arbitration.holderSession()
+	if holder == nil || holder.ID != sessionID || !slices.Contains(holder.Features, protocol.MsgAgentAdmissionV1) {
+		return nil
+	}
+	events, err := b.jobs.Events(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	tuple := providerDriveEpochKey(p.DriveAttemptID, p.Ordinal, p.Strategy, p.Revision)
+	current, _, applied, superseded, _ := providerDriveEpochState(events, tuple)
+	if current != tuple || applied || superseded {
+		return nil
+	}
+	for _, event := range events {
+		if event["kind"] != "browser.agent_admission" {
+			continue
+		}
+		d, _ := event["detail"].(map[string]any)
+		if stringDetail(d, "drive_attempt_id") == p.DriveAttemptID && int64(intDetail(d, "ordinal")) == p.Ordinal && stringDetail(d, "reason") == p.Reason {
+			return nil
+		}
+	}
+	return b.jobs.S.AppendEvent(ctx, jobID, "browser.agent_admission", map[string]any{
+		"reason": p.Reason, "drive_attempt_id": p.DriveAttemptID, "ordinal": p.Ordinal,
+		"backend_available": b.agentBackend != nil && !b.agentClosed,
+	})
+}
+
 // agentGate records an agent_gate_v2 notice. It needs the current holder,
 // which negotiated agent_actions_v2, and an existing job; it needs no held
 // permit, so authority_lost stays countable. It never changes job state,

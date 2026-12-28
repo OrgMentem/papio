@@ -97,6 +97,8 @@ func assertAgentDecideRoundTrip(t *testing.T, msg *BrowserMessage) {
 		err = p.Validate()
 	case *AgentDecideResultV2Payload:
 		err = p.Validate()
+	case *AgentAdmissionV1Payload:
+		err = p.Validate()
 	case *AgentGateV2Payload:
 		err = p.Validate()
 	default:

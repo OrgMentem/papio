@@ -47,6 +47,7 @@ import {
   type AgentBlocker,
   type AgentControlV2,
   type AgentDecideRequestV2Payload,
+  type AgentAdmissionReason,
   type AgentGateName,
   type AgentGateV2Payload,
   type AgentObservationV2,
@@ -15614,6 +15615,7 @@ export class Bridge {
             SURFACE_PRESENCE_FEATURE,
             WORK_PULSE_FEATURE,
             "agent_fallback_v1",
+            "agent_admission_v1",
             NATIVE_CLICK_ADOPTION_FEATURE,
             AGENT_NAVIGATION_FEATURE,
             // Agent actions v2 crosses documents and saves PDFs itself, so it
@@ -21836,10 +21838,12 @@ export class Bridge {
         result = confirmed[0]?.result as ResolverRoute | undefined;
       }
       if (result?.kind === "routed") {
+        this.noteAgentAdmission(job, "service_selected");
         this.resolverRoutes.add(job.job_id);
         return true;
       }
       if (result?.kind === "no_entitlement") {
+        this.noteAgentAdmission(job, "service_no_entitlement");
         if (!this.resolverNoEntitlementSent.has(job.job_id)) {
           // Deliberately omit adapter metadata and all page/URL data: the
           // resolver's exact zero-holdings marker is sufficient to terminate
@@ -21940,7 +21944,10 @@ export class Bridge {
     // be confirmed the job is left exactly as it is, parked for the human.
     // Checked before the adapter lookup so the generic and agent paths are
     // held too.
-    if (this.control.blocksPositiveEffects()) return undefined;
+    if (this.control.blocksPositiveEffects()) {
+      if (disposition === "apply") this.noteAgentAdmission(job, "control_blocked");
+      return undefined;
+    }
     if (disposition === "apply") {
       if (this.agentLoops.has(jobID)) return undefined;
       if (job.generic_terminal && job.generic_drive_epoch &&
@@ -21981,7 +21988,10 @@ export class Bridge {
     // classification and no effect. The job stays assisted, parked for the
     // human, with no drift/ui_changed outcome reported and nothing latched:
     // the page is not broken, papio is deliberately not touching it.
-    if (spec !== undefined && this.control.isSuspended(spec)) return undefined;
+    if (spec !== undefined && this.control.isSuspended(spec)) {
+      if (disposition === "apply") this.noteAgentAdmission(job, "adapter_suspended");
+      return undefined;
+    }
     // An unsupported landing after sign-in still needs a coverage diagnosis.
     // It proves neither authentication nor permission to execute an effect.
     const missingAdapterAfterAuth =
@@ -22019,6 +22029,7 @@ export class Bridge {
       }
       const access = await this.hasEffectiveProviderAccess(host);
       if (access !== true) {
+        this.noteAgentAdmission(job, access === false ? "permission_missing" : "permission_unknown");
         if (access === false && observedOffer === this.permissionOffers.get(jobID))
           await this.reportBlockedProviderHost(job, host);
         return;
@@ -22044,6 +22055,7 @@ export class Bridge {
       // A host papio has no adapter for can refuse the browser too. That is a
       // provider block, not a coverage gap for the generic path or the agent.
       if ((await this.currentDrivenPageAssessment(currentJob)) === "provider_block") {
+        this.noteAgentAdmission(currentJob, "provider_block");
         await this.confirmThenReportProviderBlock(currentJob, host, live.url);
         return;
       }
@@ -22106,6 +22118,7 @@ export class Bridge {
     }
     const access = await this.hasEffectiveProviderAccess(host);
     if (access !== true) {
+      if (disposition === "apply") this.noteAgentAdmission(job, access === false ? "permission_missing" : "permission_unknown");
       if (disposition === "apply" && access === false && observedOffer === this.permissionOffers.get(jobID)) {
         await this.reportBlockedProviderHost(job, host);
       }
@@ -22146,6 +22159,8 @@ export class Bridge {
         e,
       );
     }
+    if (disposition === "apply" && assessmentKind && assessmentKind !== "normal")
+      this.noteAgentAdmission(currentJob, assessmentKind);
     if (assessmentKind === "load_failure") {
       await this.retryProviderLoadFailure(currentJob);
       return undefined;
@@ -22167,6 +22182,7 @@ export class Bridge {
       if (!(await this.clearChallengeBlock(currentJob))) return undefined;
     }
 
+    if (disposition === "apply") this.noteAgentAdmission(currentJob, "adapter_selected");
     let plan: Plan | undefined;
     let refused: Extract<PlanResult, { assisted: string }> | undefined;
     try {
@@ -22865,6 +22881,28 @@ export class Bridge {
     }
   }
 
+  // A branch is not a decision or a terminal outcome. Never attach a late
+  // callback to a successor's offer, or synthesize a tuple for a missing one.
+  private readonly admissionSent = new WeakMap<ProviderDriveEpoch, Set<AgentAdmissionReason>>();
+
+  private noteAgentAdmission(job: ActiveJob, reason: AgentAdmissionReason): void {
+    if (!this.hasCurrentHello() || !this.holderRole() || !this.store.daemonFeatures?.includes("agent_admission_v1")) return;
+    const epoch = job.generic_drive_epoch;
+    const live = findByJob(this.store, job.job_id);
+    const current = live?.generic_drive_epoch;
+    if (epoch?.strategy !== "generic" || !epoch.revision || !current || live.tab_id !== job.tab_id ||
+        this.genericEpochKey(job.job_id, current) !== this.genericEpochKey(job.job_id, epoch)) return;
+    const seen = this.admissionSent.get(current);
+    if (seen?.has(reason)) return;
+    if (this.send("agent_admission_v1", {
+      drive_attempt_id: epoch.drive_attempt_id, ordinal: epoch.ordinal,
+      strategy: "generic", revision: epoch.revision, reason,
+    }, job.job_id)) {
+      if (seen) seen.add(reason);
+      else this.admissionSent.set(current, new Set([reason]));
+    }
+  }
+
   /** True means started or already running; otherwise return a fixed skip reason.
    * Reserve locally before returning to the inbound FIFO, which must remain
    * available for the daemon reply while this loop waits for it.
@@ -22878,6 +22916,14 @@ export class Bridge {
    * One attempt never mixes the two. */
   private startAgentFallback(job: ActiveJob, held?: GenericHeldResult): true | AgentFallbackSkipReason {
     if (this.agentLoops.has(job.job_id)) return true;
+    const result = this.tryStartAgentFallback(job, held);
+    if (result === true) this.noteAgentAdmission(job, "loop_started");
+    else if (result !== "hello_pending" && result !== "authority_unavailable" && result !== "generic_epoch_missing")
+      this.noteAgentAdmission(job, result);
+    return result;
+  }
+
+  private tryStartAgentFallback(job: ActiveJob, held?: GenericHeldResult): true | AgentFallbackSkipReason {
     const availability = this.agentFallbackAvailability();
     if (availability !== true) return availability;
     const v2 = this.agentActionsV2Negotiated();
@@ -22914,9 +22960,14 @@ export class Bridge {
    * download that returned HTML, hands the drive to the agent. True when the
    * agent took it; otherwise the caller keeps today's behaviour. */
   private startAgentAfterRoute(jobID: string, held?: GenericHeldResult): boolean {
-    if (!this.agentActionsV2Negotiated()) return false;
     const job = findByJob(this.store, jobID);
-    return job !== undefined && this.startAgentFallback(job, held) === true;
+    if (!job) return false;
+    if (!this.agentActionsV2Negotiated()) {
+      this.noteAgentAdmission(job, this.agentFallbackAvailability() === "backend_feature_missing"
+        ? "backend_feature_missing" : "v2_feature_missing");
+      return false;
+    }
+    return this.startAgentFallback(job, held) === true;
   }
 
   /** Spec 3.3: a diagnostic notice with no reply, sent only to a daemon that
@@ -23269,6 +23320,7 @@ export class Bridge {
       if (!started) {
         if (start.kind !== "response") exitDetail = unavailableDetail;
         else laneWait = this.mayWaitForEffectLane(jobID, key, start.payload);
+        if (start.kind === "response") this.noteAgentAdmission(job, laneWait ? "lane_wait" : "epoch_refused");
         return;
       }
       if (!(await awaitPageReady())) return;
@@ -23337,7 +23389,11 @@ export class Bridge {
           continue;
         }
         unchangedRechecks = 0;
-        if (!observation.controls.some(control => !control.disabled)) { exitDetail = noControlDetail; return; }
+        if (!observation.controls.some(control => !control.disabled)) {
+          this.noteAgentAdmission(job, "no_controls");
+          exitDetail = noControlDetail;
+          return;
+        }
         if (sameEpoch()?.status === "auth_pending") {
           // A matching public article identifies the work, not a successful
           // login or entitlement. Advance this local download wait only; the
@@ -23539,6 +23595,12 @@ export class Bridge {
       try {
         if (!downloaded() && !laneWait) {
           if (track !== undefined && this.downloads.get(jobID) === track) this.downloads.delete(jobID);
+          if (sameEpoch()) {
+            if (started && documentID === undefined) this.noteAgentAdmission(job, "no_observation");
+            if (exitDetail === budgetDetail) this.noteAgentAdmission(job, "budget_exhausted");
+            if (exitDetail === unavailableDetail) this.noteAgentAdmission(job, "backend_unavailable");
+            if (providerRefused) this.noteAgentAdmission(job, "provider_block");
+          }
           if (started) await this.sendGenericEpochResult(jobID, epoch, "unknown", reportDetail());
           else if (held !== undefined) await this.sendGenericEpochResult(jobID, epoch, held.outcome, reportDetail());
           if (sameEpoch() !== undefined) {
@@ -24295,6 +24357,7 @@ export class Bridge {
       // waits for the slot. That download owns the job; no epoch starts.
       if (sameEpoch()?.download_initiated === true || this.downloads.has(jobID)) {
         yielded = true;
+        this.noteAgentAdmission(job, "download_pending");
         return;
       }
       // Spec 1.4: start, or replay the start of, the generic epoch and hold
@@ -24313,6 +24376,7 @@ export class Bridge {
         // An occupied lane settles nothing: no gate, no epoch result and no
         // provider outcome; the same tuple is asked again on a later pass.
         else if (this.mayWaitForEffectLane(jobID, key, start.payload)) yielded = laneWait = true;
+        if (start.kind === "response") this.noteAgentAdmission(job, laneWait ? "lane_wait" : "epoch_refused");
         return;
       }
       if (!(await awaitPageReady())) return;
@@ -24499,6 +24563,7 @@ export class Bridge {
       try {
         if (settle) {
           if (track !== undefined && this.downloads.get(jobID) === track) this.downloads.delete(jobID);
+          if (started && !view && sameEpoch()) this.noteAgentAdmission(job, "no_observation");
           this.sendAgentGateV2(jobID, epoch, ending.gate, ending.blocked);
           // The attempt's end is on the job before any await on the daemon:
           // the successor offer that a settled epoch earns must not find this
@@ -24895,6 +24960,7 @@ export class Bridge {
     // handles its controls; ordinary generic URL execution still requires the
     // established accepted/awaiting_download gate.
     if (candidates.length === 0 || job.status === "auth_pending") return false;
+    this.noteAgentAdmission(job, "generic_selected");
     await this.startGenericCandidate(job.job_id, candidates, 0);
     return true;
   }

@@ -360,6 +360,36 @@ test("a worker restart in the middle of an attempt settles its exact epoch, repe
 
 // Admission (spec 1.4).
 
+const admission = "agent_admission_v1";
+const admissions = (h: Harness) => h.of(admission).map(frame => frame.payload);
+
+test("admission: an unknown adapter verdict precedes a loop, not an extra decision", async () => {
+  const h = await harness({ adapters: [adapter], features: [...v2Features, admission] });
+  await firstDecision(h);
+  await h.classify();
+  expect(admissions(h)).toEqual([{ ...epoch, reason: "adapter_selected" }, { ...epoch, reason: "loop_started" }]);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+});
+
+test("admission: no backend or drive capability means no model request", async () => {
+  for (const [feature, reason] of [["provider_drive_epoch_v1", "backend_feature_missing"], ["agent_actions_v2", "drive_features_missing"]] as const) {
+    const h = await harness({ features: [admission, feature] });
+    await h.classify();
+    expect(admissions(h)).toEqual([{ ...epoch, reason }]);
+    expect(h.of("agent_decide_request_v2")).toHaveLength(0);
+    expect(h.of("agent_decide_request_v1")).toHaveLength(0);
+  }
+});
+
+test("admission: only a negotiated current epoch can report a permission refusal", async () => {
+  for (const enabled of [false, true]) {
+    const h = await harness({ denied: [host], features: enabled ? [...v2Features, admission] : v2Features });
+    await h.classify();
+    expect(admissions(h)).toEqual(enabled ? [{ ...epoch, reason: "permission_missing" }] : []);
+    expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+  }
+});
+
 test("admission: an adapter verdict of unknown starts the v2 loop", async () => {
   const h = await harness({ adapters: [adapter] });
   await firstDecision(h);

@@ -1822,6 +1822,10 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && b.agentBackend != nil && !b.agentClosed && slices.Contains(peerFeatures, protocol.AgentActionsV2Feature) {
 		features = append(features, protocol.AgentActionsV2Feature)
 	}
+	// Admission diagnostics also explain attempts without a decision backend.
+	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && slices.Contains(peerFeatures, protocol.MsgAgentAdmissionV1) {
+		features = append(features, protocol.MsgAgentAdmissionV1)
+	}
 	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && b.supplementsNegotiated(peerFeatures) {
 		features = append(features, protocol.SupplementFeature)
 	}
@@ -3903,6 +3907,8 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		return b.agentDecide(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.AgentDecideRequestV1Payload))
 	case protocol.MsgAgentDecideRequestV2:
 		return b.agentDecideV2(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.AgentDecideRequestV2Payload))
+	case protocol.MsgAgentAdmissionV1:
+		return nil, b.agentAdmission(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.AgentAdmissionV1Payload))
 	case protocol.MsgAgentGateV2:
 		return b.agentGate(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.AgentGateV2Payload))
 	case protocol.MsgAdapterControlRequest:

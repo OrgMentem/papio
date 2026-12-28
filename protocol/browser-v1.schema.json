@@ -48,6 +48,7 @@
         "agent_decide_request_v2",
         "agent_decide_result_v2",
         "agent_gate_v2",
+        "agent_admission_v1",
         "native_download_rebind_request_v1",
         "native_download_rebind_result_v1",
         "native_download_arm_request_v1",
@@ -2462,6 +2463,7 @@
               "agent_decide_request_v2",
               "agent_decide_result_v2",
               "agent_gate_v2",
+              "agent_admission_v1",
               "terms_effect_start_request",
               "terms_effect_start_result",
               "terms_effect_result_request",
@@ -3827,6 +3829,29 @@
     {
       "if": { "properties": { "type": { "const": "agent_decide_result_v2" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/agentDecideResultV2" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "agent_admission_v1" } } },
+      "then": { "properties": { "payload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["drive_attempt_id", "ordinal", "strategy", "revision", "reason"],
+        "properties": {
+          "drive_attempt_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+          "ordinal": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+          "strategy": { "const": "generic" },
+          "revision": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\u0000\r\n]+$" },
+          "reason": { "enum": [
+            "adapter_selected", "service_selected", "service_no_entitlement", "generic_selected",
+            "loop_started", "no_observation", "no_controls", "permission_missing", "permission_unknown",
+            "control_blocked", "adapter_suspended", "provider_block", "challenge", "redirect_loop",
+            "load_failure", "lane_wait", "epoch_refused", "v2_feature_missing", "backend_feature_missing",
+            "drive_features_missing", "access_mode_not_delegated", "drive_unavailable", "tab_unavailable",
+            "job_state_ineligible", "attempt_terminal", "download_pending", "expected_doi_missing",
+            "native_adoption_unavailable", "attempt_consumed", "budget_exhausted", "backend_unavailable"
+          ] }
+        }
+      } } }
     },
     {
       "if": { "properties": { "type": { "const": "agent_gate_v2" } } },
