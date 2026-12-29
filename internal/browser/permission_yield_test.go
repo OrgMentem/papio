@@ -41,9 +41,10 @@ func TestPermissionYieldDrainsThirtyWithoutAuthReoffer(t *testing.T) {
 			if len(seen)%3 == 0 {
 				replies = append(replies, inFrame(t, protocol.MsgAuthReturned, id, map[string]any{"elapsed_ms": 100}))
 			}
-			replies = append(replies, inFrame(t, protocol.MsgError, id, map[string]any{
+			// The worker yields synchronously, then reports the missing grant.
+			replies = append(replies, permissionYield(t, offer), inFrame(t, protocol.MsgError, id, map[string]any{
 				"code": "provider_permission_missing", "message": "blocked",
-			}), permissionYield(t, offer))
+			}))
 		}
 		if len(replies) == 0 {
 			break
@@ -99,6 +100,7 @@ func TestPermissionYieldNegotiationAndResume(t *testing.T) {
 			wrong := *offer
 			wrong.MsgID = "other_offer"
 			check(0, permissionYield(t, &wrong))
+			oldQueue := inFrame(t, protocol.MsgJobAccept, offer.JobID, protocol.JobAcceptPayload{Disposition: "queued"})
 			yield := permissionYield(t, offer)
 			if !negotiated {
 				check(0, yield)
@@ -107,7 +109,7 @@ func TestPermissionYieldNegotiationAndResume(t *testing.T) {
 			next := check(1, yield)
 			check(0, yield)
 			check(0, inFrame(t, protocol.MsgJobAccept, offer.JobID, protocol.JobAcceptPayload{Disposition: "driving"}))
-			check(0, yield, permissionYield(t, next))
+			check(0, oldQueue, yield, permissionYield(t, next))
 			check(1, permissionYield(t, offer))
 		})
 	}
@@ -135,9 +137,21 @@ func TestPermissionYieldRespectsIndependentOwners(t *testing.T) {
 	b.pendingDownloads[key] = pendingBrowserDownload{Adopting: true}
 	checkBusy()
 	delete(b.pendingDownloads, key)
-	b.nativeDownloads = map[string]*nativeDownloadReservation{id: {}}
+	r := &nativeDownloadReservation{}
+	b.nativeDownloads = map[string]*nativeDownloadReservation{id: r}
+	r.record.ExpiresAtMS = b.now().UnixMilli() + 60_000
 	checkBusy()
-	delete(b.nativeDownloads, id)
+	r.busy = true
+	r.record.ExpiresAtMS = b.now().UnixMilli() - 1
+	checkBusy()
+	r.busy = false
+	r.observation, r.outcome = "observed", "deferred"
+	checkBusy()
+	r.outcome = "refused"
+	runSync(t, b, permissionYield(t, offer))
+	if !b.permissionOffers[id].yielded || b.nativeDownloads[id] != r {
+		t.Fatal("a cached receipt blocked the yield or lost its replay state")
+	}
 	claim := seedSurfaceCloseClaim(t, b, jobs, "yield-owner", "bound")
 	candidate, err := jobs.GetBrowserCandidate(t.Context(), claim.CandidateID)
 	if err != nil {
@@ -145,6 +159,26 @@ func TestPermissionYieldRespectsIndependentOwners(t *testing.T) {
 	}
 	if busy, err := b.permissionOfferBusy(t.Context(), candidate.JobID); err != nil || !busy {
 		t.Fatalf("live claim: busy=%v err=%v", busy, err)
+	}
+}
+
+func TestPermissionYieldCannotReleaseStartedDownload(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	for i := range maxOutstandingOffers + 1 {
+		park(t, jobs, fmt.Sprintf("download-%d", i), handoffWork())
+	}
+	msgs, _ := runSync(t, b, helloWithFeatures(t, "1.2.3", protocol.HandoffPermissionYieldFeature))
+	offer := firstOfType(msgs, protocol.MsgJobOffer)
+	late := permissionYield(t, offer)
+	msgs, _ = runSync(t, b, inFrame(t, protocol.MsgDownloadStarted, offer.JobID,
+		map[string]any{"download_id": 9, "filename": "paper.pdf"}))
+	if countType(msgs, protocol.MsgJobOffer) != 0 {
+		t.Fatal("the download start released a slot")
+	}
+	msgs, _ = runSync(t, b, late, permissionYield(t, offer),
+		inFrame(t, protocol.MsgJobAccept, offer.JobID, protocol.JobAcceptPayload{Disposition: "queued"}))
+	if countType(msgs, protocol.MsgJobOffer) != 0 || countEvents(t, jobs, offer.JobID, "browser.job_accept") != 0 {
+		t.Fatal("a queue reply released an active download")
 	}
 }
 

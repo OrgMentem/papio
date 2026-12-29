@@ -4046,9 +4046,18 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		// driving — which is what its acks have always meant.
 		var detail map[string]any
 		queued := false
+		if offer, ok := b.permissionOffers[msg.JobID]; ok && msg.Seq <= offer.seq {
+			// A replay cannot undo a later drive, sign-in or permission park.
+			return nil, nil
+		}
 		if p, ok := msg.Payload.(*protocol.JobAcceptPayload); ok && p.Disposition != "" {
 			detail = map[string]any{"disposition": p.Disposition}
 			queued = p.Disposition == protocol.JobAcceptDispositionQueued
+			if queued && b.permissionOffers != nil && (!b.offered[msg.JobID] || b.permissionOffers[msg.JobID].id == "") {
+				// A direct request or download now owns the slot, or the
+				// browser no longer holds an offer for this job.
+				return nil, nil
+			}
 			if p.YieldOfferID != "" {
 				if !b.yieldPermissionOffer(ctx, msg, p.YieldOfferID) {
 					return nil, nil
@@ -4139,6 +4148,10 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		return nil, nil
 	case protocol.MsgDownloadStarted:
 		p := msg.Payload.(*protocol.DownloadStartedPayload)
+		// The worker has committed to delivery. Retire this offer's yield
+		// authority before the separate download_complete frame can arrive.
+		delete(b.permissionOffers, msg.JobID)
+		delete(b.queuedOffers, msg.JobID)
 		detail := map[string]any{"download_id": p.DownloadID, "filename": p.Filename}
 		if b.adapterReceiptCapable(sessionID) {
 			detail["browser_holder_generation"] = b.arbitration.generation()

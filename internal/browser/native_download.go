@@ -40,6 +40,18 @@ type nativeDownloadReservation struct {
 	staged nativeStageResult
 }
 
+// A terminal receipt answers duplicate imports but no longer owns a download.
+func (r *nativeDownloadReservation) receiptOnly() bool {
+	if r.busy || r.root != nil || r.observation == "" {
+		return false
+	}
+	switch r.outcome {
+	case "ready", "review", "rejected", "refused", "stale":
+		return true
+	}
+	return false
+}
+
 func (b *Bridge) currentGenericDriveAuthority(ctx context.Context, sessionID, jobID, attemptID string, ordinal int64, strategy, revision string) (*job.EffectPermit, bool) {
 	holder := b.arbitration.holderSession()
 	if strategy != "generic" || holder == nil || holder.ID != sessionID || holder.Outdated || b.now().Sub(holder.LastSyncAt) > sessionStaleAfter || !b.effectPermitAvailable() || !b.providerDriveEpochAvailable() {
@@ -205,16 +217,10 @@ func (b *Bridge) armNativeDownload(ctx context.Context, sessionID, jobID string,
 	// durable reservation/admission events still prohibit replay.
 	if len(b.nativeDownloads) >= maxOutstandingOffers {
 		for id, r := range b.nativeDownloads {
-			if r.busy || r.root != nil || r.observation == "" {
-				continue
-			}
-			switch r.outcome {
-			case "ready", "review", "rejected", "refused", "stale":
+			if r.receiptOnly() {
 				delete(b.nativeDownloads, id)
-			default:
-				continue
+				break // retain all but the single slot needed by this arm
 			}
-			break // retain all but the single slot needed by this arm
 		}
 	}
 	if len(b.nativeDownloads) >= maxOutstandingOffers {

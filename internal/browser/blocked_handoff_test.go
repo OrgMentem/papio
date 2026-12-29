@@ -50,6 +50,10 @@ func TestBlockedLinkFallback(t *testing.T) {
 				}
 			}
 			frame := inFrame(t, protocol.MsgError, id, map[string]any{"code": code, "message": "blocked"})
+			if tc == "missing" {
+				// A current worker parks first and sends the diagnostic later.
+				runSync(t, b, permissionYield(t, link))
+			}
 			msgs, _ = runSync(t, b, frame)
 			runSync(t, b, frame, permissionYield(t, link))
 			if (tc == "missing" || tc == "lost" || tc == "held" || tc == "unknown_completion") && b.permissionOffers[id].yielded {

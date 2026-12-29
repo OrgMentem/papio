@@ -33,8 +33,12 @@ func (b *Bridge) yieldPermissionOffer(ctx context.Context, msg *protocol.Browser
 	id := msg.JobID
 	offer := b.permissionOffers[id]
 	if !b.offered[id] || offer.id != offerID || offer.yielded || msg.Seq <= offer.seq ||
-		b.cancelSent[id] || b.nativeDownloads[id] != nil || hasSettledDownload(b.pendingDownloads, id) ||
+		b.cancelSent[id] || hasSettledDownload(b.pendingDownloads, id) ||
 		b.materializationGenerationUnavailable.Load() {
+		return false
+	}
+	if r := b.nativeDownloads[id]; r != nil && !r.receiptOnly() &&
+		(r.busy || r.observation != "" || r.record.ExpiresAtMS > b.now().UnixMilli()) {
 		return false
 	}
 	if _, reserved := b.materializationOffered[id]; reserved {
