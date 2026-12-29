@@ -53,6 +53,9 @@ func TestReviewEvidenceCoverCorpus(t *testing.T) {
 		{"wrapped title", article, "Page 2", 2, false, false},
 		{"skip second notice", "Erratum\n" + article + "\f" + article, "Page 3", 3, false, false},
 		{"notice alone", "Erratum\n" + article, "", 2, false, false},
+		{"longer DOI", strings.Replace(article, "REQUEST", "REQUEST+data", 1), "", 2, false, false},
+		{"encoded suffix", strings.Replace(article, "REQUEST", "REQUEST%2Fsupplement", 1), "", 2, false, false},
+		{"prefix beside exact DOI", article + "10.1000/request+data\n", "", 2, false, false},
 		{"wrong subtitle", strings.Replace(article, "spring", "winter", 1), "", 2, false, false},
 		{"inconsistent page count", article, "", 1, false, false},
 		{"OCR", article, "", 2, true, false},
@@ -79,6 +82,9 @@ func TestReviewEvidenceMetadataAndQuality(t *testing.T) {
 	target := work.Work{DOI: "10.1000/request"}
 	for _, tc := range []struct{ value, hint string }{
 		{"https://doi.org/10.1000%2FREQUEST", "lists the requested DOI"},
+		{"https://doi.org/10.1000/request?download=1", "lists the requested DOI"},
+		{"https://dx.doi.org/10.1000/request#page=2", "lists the requested DOI"},
+		{"10.1000/request#2", "lists a different DOI"},
 		{"doi:10.1000//request", "lists a different DOI"},
 		{"10.1000/request2", "lists a different DOI"},
 		{"10.1000/private</id:identifier><id:identifier>10.1000/request", "requested DOI and another DOI"},

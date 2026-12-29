@@ -102,7 +102,16 @@ func metadataDOIHint(fields MetadataFields, requested string) string {
 	}
 	var same, other bool
 	for _, field := range fields {
-		if doi := normalizeDOI(field.Value); doi != "" {
+		value := field.Value
+		// A resolver link can carry tracking parameters or a page anchor.
+		// Only strip URL components from links: a bare DOI can contain '#'.
+		if i := strings.IndexAny(value, "?#"); i >= 0 {
+			prefix := strings.ToLower(value[:i])
+			if strings.HasPrefix(prefix, "https://") || strings.HasPrefix(prefix, "http://") || strings.HasPrefix(prefix, "doi.org/") {
+				value = value[:i]
+			}
+		}
+		if doi := normalizeDOI(value); doi != "" {
 			if doi == want {
 				same = true
 			} else {
@@ -143,7 +152,7 @@ func laterTitleAndDOIPage(excerpt string, target work.Work) int {
 		// Count possible competitors even at the cut. The requested DOI
 		// itself must have an observed end before we point to this page.
 		_, ids := documentDOIs(front, false)
-		if len(ids) != 1 || ids[0] != doi {
+		if len(ids) != 1 || ids[0] != doi || extendedDOIToken(front) {
 			continue
 		}
 		if truncated || !complete {
@@ -160,6 +169,22 @@ func laterTitleAndDOIPage(excerpt string, target work.Work) int {
 		}
 	}
 	return 0
+}
+
+// The front-matter matcher recognizes a narrower alphabet than a DOI
+// suffix can contain. Do not point a reviewer to a prefix of a longer
+// identifier, for example "10.1000/paper" in "10.1000/paper+data".
+func extendedDOIToken(front string) bool {
+	for _, span := range doiPattern.FindAllStringIndex(front, -1) {
+		tail := front[span[1]:]
+		if end := strings.IndexFunc(tail, isIdentitySpace); end >= 0 {
+			tail = tail[:end]
+		}
+		if tail != "" && normalizeDOI(front[span[0]:span[1]+len(tail)]) != normalizeDOI(front[span[0]:span[1]]) {
+			return true
+		}
+	}
+	return false
 }
 
 func reviewLine(value string) string {
