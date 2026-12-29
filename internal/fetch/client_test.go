@@ -43,11 +43,11 @@ func TestSecureHTTPClientHopDeadline(t *testing.T) {
 					t.Fatal(err)
 				}
 				settled := make(chan struct{})
-				client = client.WithHopObserver(func(context.Context) (func(bool, int, http.Header), error) {
-					return func(bool, int, http.Header) {
+				client = client.WithHopObserver(func(context.Context) (Hop, error) {
+					return Hop{Finish: func(bool, int, http.Header) {
 						time.Sleep(delay)
 						close(settled)
-					}, nil
+					}}, nil
 				})
 				req, err := http.NewRequestWithContext(t.Context(), "GET", "https://provider.test/data", nil)
 				if err != nil {

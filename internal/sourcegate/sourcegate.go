@@ -123,16 +123,27 @@ type Deferrer interface {
 	Defer(ctx context.Context, source string, policy config.Source, until time.Time) error
 }
 
+func countSend(m *budget.Manager, source, identity string) func() {
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), quotaDeferTimeout)
+		defer cancel()
+		if err := m.RecordSend(ctx, source, identity); err != nil {
+			log.Printf("papio: %s could not record a physical send: %v", source, err)
+		}
+	}
+}
+
 // HopObserver accounts for physical resolver traffic, even when multiple
 // logical operations share a request.
 func HopObserver(m *budget.Manager, source string, policy config.Source) fetch.HopObserver {
-	return func(ctx context.Context) (func(bool, int, http.Header), error) {
-		day, err := m.RecordRequest(ctx, source, policy)
+	sent := countSend(m, source, budget.IdentityFor(policy))
+	return func(ctx context.Context) (fetch.Hop, error) {
+		day, err := m.ReserveRequest(ctx, source, policy)
 		if err != nil {
-			return nil, err
+			return fetch.Hop{}, err
 		}
-		return func(sent bool, status int, header http.Header) {
-			if !sent {
+		return fetch.Hop{Sent: sent, Finish: func(possible bool, status int, header http.Header) {
+			if !possible {
 				writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaDeferTimeout)
 				defer cancel()
 				if err := m.RefundRequest(writeCtx, source, policy, day); err != nil {
@@ -141,7 +152,7 @@ func HopObserver(m *budget.Manager, source string, policy config.Source) fetch.H
 			} else {
 				observeRetryAfter(ctx, m, source, policy, status, header, time.Now())
 			}
-		}, nil
+		}}, nil
 	}
 }
 

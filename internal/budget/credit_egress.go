@@ -550,7 +550,7 @@ func (m *Manager) CommitEgress(ctx context.Context, req EgressRequest) error {
 		return creditExceeded(req, row.committed, req.Credits, limit, now)
 	}
 	if m.sharedDigest != "" {
-		if _, err := tx.ExecContext(ctx, countRequest, req.Source, req.Identity, day); err != nil {
+		if _, err := tx.ExecContext(ctx, reserveRequest, req.Source, req.Identity, day); err != nil {
 			return err
 		}
 	}

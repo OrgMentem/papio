@@ -71,13 +71,31 @@ func TestProviderBudgetLateResponseRetainsDebitAndCooldown(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer m.Close()
+			db, err := sql.Open("sqlite", store.FileDSN(filepath.Join(dir, "provider-budget.db"), "mode=ro"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			checkCounters := func(want int) {
+				t.Helper()
+				var reserved, sent int
+				if err := db.QueryRowContext(ctx, `SELECT sum(reservations), sum(sent) FROM provider_traffic WHERE source=?`, source).Scan(&reserved, &sent); err != nil || reserved != 1 || sent != want {
+					t.Errorf("reservations=%d, sent=%d, %v; want 1, %d", reserved, sent, err, want)
+				}
+			}
 			beforeWrite := make(chan struct{})
 			release := make(chan struct{})
+			afterWrite := make(chan struct{})
+			respond := make(chan struct{})
 			body := lateProviderBody{closed: make(chan struct{})}
 			rt := providerRoundTrip(func(r *http.Request) (*http.Response, error) {
+				trace := httptrace.ContextClientTrace(r.Context())
+				trace.GotConn(httptrace.GotConnInfo{})
 				close(beforeWrite)
 				<-release
-				httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+				trace.WroteRequest(httptrace.WroteRequestInfo{})
+				close(afterWrite)
+				<-respond
 				return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"120"}}, Body: body}, nil
 			})
 			inner, err := fetch.NewSecureHTTPClientNoRedirect(fetch.DefaultPolicy(), syntheticProvider{}, rt)
@@ -119,14 +137,19 @@ func TestProviderBudgetLateResponseRetainsDebitAndCooldown(t *testing.T) {
 			cancel()
 			select {
 			case err := <-done:
-				close(release)
 				if err == nil {
-					t.Fatal("caller received success after cancellation")
+					t.Error("caller received success after cancellation")
 				}
 			case <-time.After(time.Second):
 				close(release)
+				close(respond)
 				t.Fatal("transport held the cancelled caller")
 			}
+			checkCounters(0) // A reservation and a connection are not a send.
+			close(release)
+			<-afterWrite
+			checkCounters(1) // A write counts before a response arrives.
+			close(respond)
 			select {
 			case <-body.closed:
 			case <-time.After(time.Second):
@@ -142,15 +165,7 @@ func TestProviderBudgetLateResponseRetainsDebitAndCooldown(t *testing.T) {
 					t.Fatalf("late write incorrectly refunded: %+v, %v", status, err)
 				}
 			}
-			db, err := sql.Open("sqlite", store.FileDSN(filepath.Join(dir, "provider-budget.db"), "mode=ro"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			var n int
-			if err := db.QueryRowContext(ctx, `SELECT sum(requests) FROM provider_requests WHERE source=?`, source).Scan(&n); err != nil || n != 1 {
-				t.Fatalf("late request count = %d, %v; want one", n, err)
-			}
+			checkCounters(1) // The response must not count the same send again.
 		})
 	}
 }
@@ -242,7 +257,7 @@ func TestProviderBudgetCountsOnlyPhysicalHops(t *testing.T) {
 	}
 	defer db.Close()
 	var requests int
-	if err := db.QueryRowContext(ctx, `SELECT sum(requests) FROM provider_requests WHERE source='test'`).Scan(&requests); err != nil || requests != 3 {
+	if err := db.QueryRowContext(ctx, `SELECT sum(sent) FROM provider_traffic WHERE source='test'`).Scan(&requests); err != nil || requests != 3 {
 		t.Fatalf("physical requests = %d, %v; want written failure, redirect and 429", requests, err)
 	}
 }

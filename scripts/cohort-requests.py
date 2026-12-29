@@ -13,13 +13,15 @@ def snapshot(directory):
     path = (directory / 'provider-budget.db').resolve(strict=True)
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         identity = path.stat()
-        totals = dict(db.execute('SELECT source, sum(requests) FROM provider_requests GROUP BY source'))
-    return dict(ledger=[identity.st_dev, identity.st_ino], totals=totals)
+        totals = dict(db.execute('SELECT source, sum(sent) FROM provider_traffic GROUP BY source'))
+    return dict(ledger=[identity.st_dev, identity.st_ino], counter='sent', totals=totals)
 
 
 def compare(before, after, report):
     if before['ledger'] != after['ledger']:
         raise ValueError('provider ledger changed during the run')
+    if before.get('counter') != 'sent' or after.get('counter') != 'sent':
+        raise ValueError('provider snapshots must count sends, not reservations')
     old, new = before['totals'], after['totals']
     delta = {key: new.get(key, 0) - old.get(key, 0) for key in sorted(old.keys() | new.keys())}
     if any(value < 0 for value in delta.values()):

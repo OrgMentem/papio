@@ -66,8 +66,9 @@ func TestSharedRestartKeepsLimitsRequestsAndPacingWithoutJobData(t *testing.T) {
 		t.Fatal("shared ledger identity changed")
 	}
 	var count int
-	if err := b.db.QueryRowContext(ctx, `SELECT requests FROM provider_requests WHERE source='openalex'`).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("physical requests after refund = %d, %v", count, err)
+	var sent int
+	if err := b.db.QueryRowContext(ctx, `SELECT reservations, sent FROM provider_traffic WHERE source='openalex'`).Scan(&count, &sent); err != nil || count != 1 || sent != 0 {
+		t.Fatalf("after refund: reservations=%d, sent=%d, %v", count, sent, err)
 	}
 	for _, query := range []string{`SELECT count(*) FROM main.sqlite_schema WHERE name LIKE '%job%'`, `SELECT count(*) FROM local.job_credit_share`} {
 		if err := b.db.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 0 {
@@ -229,12 +230,12 @@ func TestSharedHopRefundAcrossMidnight(t *testing.T) {
 	m := isolatedManager(t, t.TempDir(), &now)
 	p := config.Source{Enabled: true}
 	ctx := t.Context()
-	day, err := m.RecordRequest(ctx, "metadata", p)
+	day, err := m.ReserveRequest(ctx, "metadata", p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Second)
-	if _, err := m.RecordRequest(ctx, "metadata", p); err != nil {
+	if _, err := m.ReserveRequest(ctx, "metadata", p); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.RefundRequest(ctx, "metadata", p, day); err != nil {
@@ -242,8 +243,8 @@ func TestSharedHopRefundAcrossMidnight(t *testing.T) {
 	}
 	for date, want := range map[string]int{day: 0, utcDay(now): 1} {
 		var got int
-		if err := m.db.QueryRowContext(ctx, `SELECT requests FROM provider_requests WHERE utc_day = ?`, date).Scan(&got); err != nil || got != want {
-			t.Fatalf("%s: requests = %d, %v; want %d", date, got, err, want)
+		if err := m.db.QueryRowContext(ctx, `SELECT reservations FROM provider_traffic WHERE utc_day = ?`, date).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s: reservations = %d, %v; want %d", date, got, err, want)
 		}
 	}
 }

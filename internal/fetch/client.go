@@ -57,7 +57,15 @@ func (c *SecureHTTPClient) WithPOST() *SecureHTTPClient {
 
 // HopObserver admits one validated hop. Its completion runs when RoundTrip
 // finishes, even if the caller has already left on a header deadline.
-type HopObserver func(context.Context) (finish func(sent bool, status int, header http.Header), err error)
+type HopObserver func(context.Context) (Hop, error)
+
+// Hop distinguishes a confirmed request write from a possible send. Only
+// confirmed writes or responses count as traffic; a possible send still
+// prevents a refund when the connection fails mid-write.
+type Hop struct {
+	Sent   func()
+	Finish func(possible bool, status int, header http.Header)
+}
 
 // WithHopObserver returns a client with per-transport-attempt accounting.
 func (c *SecureHTTPClient) WithHopObserver(observe HopObserver) *SecureHTTPClient {
@@ -66,19 +74,36 @@ func (c *SecureHTTPClient) WithHopObserver(observe HopObserver) *SecureHTTPClien
 	return &clone
 }
 
-func traceHop(ctx context.Context, finish func(bool, int, http.Header)) (context.Context, func(*http.Response)) {
+func traceHop(ctx context.Context, hop Hop) (context.Context, func(*http.Response)) {
 	// On cancellation net/http can return before its writer reports a
 	// completed write. Once the transport has a connection a send is possible.
-	var sent atomic.Bool
+	var possible atomic.Bool
+	var writes atomic.Uint32
+	var first sync.Once
 	trace := &httptrace.ClientTrace{
-		GotConn:      func(httptrace.GotConnInfo) { sent.Store(true) },
-		WroteRequest: func(httptrace.WroteRequestInfo) { sent.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { possible.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			possible.Store(true)
+			if hop.Sent == nil || info.Err != nil {
+				return
+			}
+			if writes.Add(1) == 1 {
+				first.Do(hop.Sent)
+			} else {
+				// A retry inside the transport is another physical request.
+				hop.Sent()
+			}
+		},
 	}
 	return httptrace.WithClientTrace(ctx, trace), func(resp *http.Response) {
 		if resp != nil {
-			finish(true, resp.StatusCode, resp.Header)
+			// Some transports return a response without a trace callback.
+			if hop.Sent != nil {
+				first.Do(hop.Sent)
+			}
+			hop.Finish(true, resp.StatusCode, resp.Header)
 		} else {
-			finish(sent.Load(), 0, nil)
+			hop.Finish(possible.Load(), 0, nil)
 		}
 	}
 }
@@ -130,13 +155,13 @@ func (c *SecureHTTPClient) DoAdmittingRedirects(request *http.Request, beforeRed
 		hopCtx := overall
 		var complete func(*http.Response)
 		if c.observeHop != nil {
-			finish, err := c.observeHop(overall)
+			hop, err := c.observeHop(overall)
 			if err != nil {
 				closeRequestBody(current)
 				cancelOverall()
 				return nil, err
 			}
-			hopCtx, complete = traceHop(overall, finish)
+			hopCtx, complete = traceHop(overall, hop)
 		}
 		resp, err := d.roundTrip(hopCtx, current, complete)
 		if err != nil {

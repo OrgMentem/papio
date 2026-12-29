@@ -19,11 +19,14 @@ class RequestWindowTest(unittest.TestCase):
             root = Path(directory)
             db = sqlite3.connect(root / 'provider-budget.db')
             with db:
-                db.execute('CREATE TABLE provider_requests(source, identity, requests)')
-                db.execute("INSERT INTO provider_requests VALUES ('one', 'private', 22)")
+                db.execute('CREATE TABLE provider_traffic(source, identity, reservations, sent)')
+                db.execute("INSERT INTO provider_traffic VALUES ('one', 'private', 23, 22)")
             before = requests['snapshot'](root)
             with db:
-                db.execute("INSERT INTO provider_requests VALUES ('one', 'other', 3), ('two', 'private', 5)")
+                # Refund a pending request from the prior run. Leave another
+                # request pending when this run ends. Neither is a send.
+                db.execute("UPDATE provider_traffic SET reservations = 22")
+                db.execute("INSERT INTO provider_traffic VALUES ('one', 'other', 3, 3), ('two', 'private', 6, 5)")
             db.close()
             after = requests['snapshot'](root)
             result = requests['compare'](before, after, {'fresh_verified': 2})
@@ -31,6 +34,8 @@ class RequestWindowTest(unittest.TestCase):
             self.assertEqual(result['requests_per_fresh_verified'], 4)
             self.assertNotIn('private', json.dumps(after))
             self.assertIsNone(requests['compare'](before, after, {'fresh_verified': 0})['requests_per_fresh_verified'])
+            with self.assertRaisesRegex(ValueError, 'must count sends'):
+                requests['compare'](dict(ledger=before['ledger'], totals=before['totals']), after, {'fresh_verified': 2})
             with self.assertRaisesRegex(ValueError, 'decreased'):
                 requests['compare'](after, before, {'fresh_verified': 2})
             with self.assertRaisesRegex(ValueError, 'changed'):

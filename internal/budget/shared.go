@@ -95,16 +95,16 @@ func (m *Manager) Close() error {
 	return m.db.Close()
 }
 
-const countRequest = `INSERT INTO provider_requests(source, identity, utc_day, requests) VALUES(?,?,?,1)
-	ON CONFLICT(source, identity, utc_day) DO UPDATE SET requests=requests+1`
+const reserveRequest = `INSERT INTO provider_traffic(source, identity, utc_day, reservations) VALUES(?,?,?,1)
+	ON CONFLICT(source, identity, utc_day) DO UPDATE SET reservations=reservations+1`
 
-const refundRequest = `UPDATE provider_requests SET requests = MAX(requests-1, 0)
+const refundRequest = `UPDATE provider_traffic SET reservations = MAX(reservations-1, 0)
 	WHERE source = ? AND identity = ? AND utc_day = ?`
 
-// RecordRequest reserves one physical hop for a shared non-credit source.
+// ReserveRequest reserves one physical hop for a shared non-credit source.
 // A cooldown can land after logical admission, including between redirects.
 // Recheck it with the counter write, before the request leaves the machine.
-func (m *Manager) RecordRequest(ctx context.Context, source string, policy config.Source) (string, error) {
+func (m *Manager) ReserveRequest(ctx context.Context, source string, policy config.Source) (string, error) {
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
@@ -116,7 +116,7 @@ func (m *Manager) RecordRequest(ctx context.Context, source string, policy confi
 		return "", err
 	}
 	day := utcDay(now)
-	if _, err := tx.ExecContext(ctx, countRequest, source, req.Identity, day); err != nil {
+	if _, err := tx.ExecContext(ctx, reserveRequest, source, req.Identity, day); err != nil {
 		return "", err
 	}
 	return day, tx.Commit()
@@ -125,6 +125,14 @@ func (m *Manager) RecordRequest(ctx context.Context, source string, policy confi
 // RefundRequest reverses an unsent hop on its original UTC day.
 func (m *Manager) RefundRequest(ctx context.Context, source string, policy config.Source, day string) error {
 	_, err := m.db.ExecContext(ctx, refundRequest, source, identityFor(policy), day)
+	return err
+}
+
+// RecordSend measures physical traffic, independently of refundable quota
+// reservations. A late refund must never subtract traffic from a later run.
+func (m *Manager) RecordSend(ctx context.Context, source, identity string) error {
+	_, err := m.db.ExecContext(ctx, `INSERT INTO provider_traffic(source, identity, utc_day, sent) VALUES(?,?,?,1)
+		ON CONFLICT(source, identity, utc_day) DO UPDATE SET sent=sent+1`, source, identity, utcDay(m.now()))
 	return err
 }
 
@@ -144,9 +152,10 @@ CREATE TABLE IF NOT EXISTS local.job_credit_share (
  PRIMARY KEY(job_id, source, utc_day));
 CREATE TABLE IF NOT EXISTS provider_tokens (
  source TEXT PRIMARY KEY, tokens REAL NOT NULL, updated TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS provider_requests (
+CREATE TABLE IF NOT EXISTS provider_traffic (
  source TEXT NOT NULL, identity TEXT NOT NULL, utc_day TEXT NOT NULL,
- requests INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source, identity, utc_day));`
+ reservations INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(source, identity, utc_day));`
 
 // Keep one bucket across credentials within a provider tier. Only the tiers
 // that EffectiveSourcePolicy promotes have a separate allowance. In particular

@@ -82,26 +82,27 @@ type egressCommitted struct{}
 type creditHop struct {
 	served    config.Source
 	credits   int
+	sent      func()
 	refund    func()
 	handedOff bool
 }
 
 func creditObserver(observer *Observer) fetch.HopObserver {
-	return func(ctx context.Context) (func(bool, int, http.Header), error) {
+	return func(ctx context.Context) (fetch.Hop, error) {
 		hop, _ := ctx.Value(egressCommitted{}).(*creditHop)
 		if hop == nil || hop.handedOff {
-			return nil, ErrUncommittedEgress
+			return fetch.Hop{}, ErrUncommittedEgress
 		}
 		// Runs synchronously before the transport starts. Only the completion
 		// below may refund this commit or observe its response from now on.
 		hop.handedOff = true
-		return func(sent bool, status int, header http.Header) {
-			if !sent {
+		return fetch.Hop{Sent: hop.sent, Finish: func(possible bool, status int, header http.Header) {
+			if !possible {
 				hop.refund()
 			} else if observer != nil && status != 0 {
 				observer.observe(ctx, hop.served, hop.credits, &http.Response{StatusCode: status, Header: header})
 			}
-		}, nil
+		}}, nil
 	}
 }
 
@@ -176,6 +177,9 @@ func (g *GuardedClient) Do(req *http.Request) (*http.Response, error) {
 	// commit is credited back. Any write, even a failed one, stays charged.
 	parent := req.Context()
 	hop := &creditHop{served: served, credits: credits}
+	if m, ok := g.authority.(*budget.Manager); ok && m.SharedDigest() != "" {
+		hop.sent = countSend(m, g.source, identity)
+	}
 	hop.refund = func() {
 		if refunder, ok := g.authority.(EgressRefunder); ok {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), quotaDeferTimeout)
@@ -185,12 +189,21 @@ func (g *GuardedClient) Do(req *http.Request) (*http.Response, error) {
 			}
 		}
 	}
-	var wrote atomic.Bool
-	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) }}
+	var wrote, sent atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		wrote.Store(true)
+		if info.Err == nil {
+			sent.Store(true)
+		}
+	}}
 	ctx := context.WithValue(httptrace.WithClientTrace(parent, trace), egressCommitted{}, hop)
 	resp, err := g.inner.Do(req.WithContext(ctx))
-	if !hop.handedOff && err != nil && resp == nil && !wrote.Load() {
-		hop.refund()
+	if !hop.handedOff {
+		if err != nil && resp == nil && !wrote.Load() {
+			hop.refund()
+		} else if hop.sent != nil && (resp != nil || sent.Load()) {
+			hop.sent()
+		}
 	}
 	return resp, err
 }
