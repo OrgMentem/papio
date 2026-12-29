@@ -2052,6 +2052,8 @@ interface StalledAuthHandoff {
 interface QueuedHandoffDrive {
   jobID: string;
   purpose: ManagedTabPurpose;
+  /** A busy lane allows another observation, never a replacement tab. */
+  laneRetry?: { key: string; tabID: number; generic: boolean };
   surfaceFallback?: boolean;
   focusExisting?: boolean;
   /** An explicit operator gesture (inbox open, popup retry) queued only for
@@ -7520,7 +7522,24 @@ export class Bridge {
         continue;
       }
       let tabID = job.tab_id >= 0 ? job.tab_id : undefined;
-      if (tabID !== undefined) {
+      if (request.laneRetry) {
+        if (!this.hasCurrentHello() || this.controlResolutionPending()) return;
+        // A retry can wait behind other jobs long after its timer fired.
+        // Check ownership at the front of the queue, not only at enqueue.
+        const surface = await this.handoffSurface();
+        const id = request.laneRetry.tabID;
+        const record = this.deps.tabLedger && (await this.surfaces.snapshotTabLedger())[String(id)];
+        const live = await this.deps.tabs.get(id).catch(() => undefined);
+        if (this.port !== port || !this.holderRole()) return;
+        if (live?.id !== id || live.pinned || this.movedOutOfHandoffSurface(live, surface) ||
+            (this.deps.tabLedger && (!record || surfaceIsCeded(record) || record.content ||
+              record.job_id !== request.jobID || record.browser_epoch !== this.surfaces.browserEpoch)) ||
+            !this.laneRetryCurrent(request.jobID, request.laneRetry)) {
+          dequeue();
+          continue;
+        }
+        tabID = id;
+      } else if (tabID !== undefined) {
         try {
           const live = await this.deps.tabs.get(tabID);
           if (live.id !== tabID) tabID = undefined;
@@ -20658,7 +20677,7 @@ export class Bridge {
       if (change.status === "complete" && host === CHROME_PDF_VIEWER_HOST) {
         const offeredURL = this.offerURLs.get(job.job_id);
         if (offeredURL !== undefined) {
-          await this.maybeDownloadPDFViewer(job.job_id, offeredURL, true);
+          await this.maybeDownloadPDFViewer(job.job_id, offeredURL, url);
           return;
         }
       }
@@ -21389,32 +21408,40 @@ export class Bridge {
     await this.reportNativeViewerDownloadRequired(jobID, refetch.url, refetch.tabID, { detail, downloadID });
   }
 
-  /** Start Chrome's one refetch of a signed viewer URL. The caller holds the
-   * job's effect slot and has checked history for an existing file. The track
-   * is registered first so `onDownloadCreated` joins it rather than minting a
-   * second one; filename steering and adoption then run as for any viewer. */
-  private async startViewerRefetch(jobID: string, url: string, tabID: number): Promise<void> {
-    const track: DownloadTrack = { ids: new Set<number>(), ambiguous: false, directOffer: false, viewerRefetch: { url, tabID } };
-    this.downloads.set(jobID, track);
-    this.pendingDownloadURLs.set(url, jobID);
-    let id: number;
+  /** Bind the viewer to the API result, not a concurrent download of the same
+   * path. A signed URL can name a different document on every request. */
+  private async startViewerDownload(job: ActiveJob, url: string, tabID: number, refetch: boolean, viewerURL = url): Promise<void> {
+    const jobID = job.job_id;
+    // A queued retry or history lookup may outlive the viewer. Never use
+    // the old address once the tab has navigated or changed hands.
+    const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
+    const current = findByJob(this.store, jobID);
+    const record = this.surfaces.tabLedgerCache?.[String(tabID)];
+    if (tab?.id !== tabID || tab.url !== viewerURL || tab.pendingUrl || tab.pinned ||
+        (record && (surfaceIsCeded(record) || record.browser_epoch !== this.surfaces.browserEpoch ||
+          (record.job_id && record.job_id !== jobID))) ||
+        current?.tab_id !== job.tab_id || !this.hasDelegatedAuthority(current) ||
+        this.downloads.has(jobID) || this.completedDownloadTabs.has(jobID)) return;
+    if (tabID !== job.tab_id) this.adoptedViewerTabs.set(jobID, tabID);
+    const institutional = !refetch && tabID === job.tab_id
+      ? this.institutionalDownloadAttempt(job, tabID) : undefined;
+    let track: DownloadTrack | undefined;
     try {
-      id = await this.deps.downloads.download({
-        url, filename: jobDownloadFilename(jobID), conflictAction: "uniquify", saveAs: false,
-      });
-    } catch {
-      if (this.downloads.get(jobID) === track) this.downloads.delete(jobID);
+      track = await this.startTrackedDownload(jobID, {
+        ...(refetch ? { viewerRefetch: { url, tabID } } : {}),
+        ...(institutional ? { institutional } : {}),
+      }, { url, filename: jobDownloadFilename(jobID), conflictAction: "uniquify", saveAs: false });
+    } catch (error) {
+      if (!refetch) throw error;
       if (this.adoptedViewerTabs.get(jobID) === tabID) this.adoptedViewerTabs.delete(jobID);
       await this.reportNativeViewerDownloadRequired(jobID, url, tabID, { detail: "the browser refused to download the viewer URL" });
       return;
-    } finally {
-      this.pendingDownloadURLs.delete(url);
     }
-    track.ids.add(id);
-    if (track.ids.size > 1) track.ambiguous = true;
+    if (!track || this.downloads.get(jobID) !== track) return;
     if (findByJob(this.store, jobID)?.download_initiated !== true)
       await this.update(s => patchJob(s, jobID, { download_initiated: true }));
-    await this.reconcileViewerDownload(jobID, track, id);
+    const id = track.ids.values().next().value;
+    if (id !== undefined) await this.reconcileViewerDownload(jobID, track, id);
   }
 
   /** A small viewer file can finish before download() returns its ID.
@@ -21535,7 +21562,7 @@ export class Bridge {
   private async maybeDownloadPDFViewer(
     jobID: string,
     url: string,
-    knownPDFViewer = false,
+    chromeViewerURL?: string,
   ): Promise<void> {
     let job = findByJob(this.store, jobID);
     if (!this.hasDelegatedAuthority(job)) return;
@@ -21546,7 +21573,7 @@ export class Bridge {
     if (this.downloads.has(jobID)) return;
 
     let downloadURL = url;
-    let viewer = knownPDFViewer;
+    let viewer = chromeViewerURL !== undefined;
     if (!viewer) {
       const providerPDFURL = providerViewerPDFURL(url, this.deps.adapterSpecs);
       if (providerPDFURL !== undefined) {
@@ -21608,7 +21635,7 @@ export class Bridge {
     const effectToken = this.claimEffectGovernor(jobID);
     if (effectToken === undefined) {
       this.deps.setTimeout(
-        () => void this.maybeDownloadPDFViewer(jobID, url, knownPDFViewer),
+        () => void this.maybeDownloadPDFViewer(jobID, url, chromeViewerURL),
         CLASSIFY_RETRY_MS,
       );
       return;
@@ -21621,41 +21648,14 @@ export class Bridge {
           this.downloads.has(jobID) || this.completedDownloadTabs.has(jobID) ||
           !this.hasDelegatedAuthority(findByJob(this.store, jobID))
         ) return;
-        await this.startViewerRefetch(jobID, downloadURL, job.tab_id);
-        return;
       }
-      await this.update((s) =>
-        patchJob(s, jobID, { download_initiated: true }),
-      );
-
-      // Chrome omits tabId on API downloads. Snapshot the viewer's effect
-      // before dispatch, then bind it only to the ID returned by this call.
-      const institutional = this.institutionalDownloadAttempt(job, job.tab_id);
-      this.pendingDownloadURLs.set(downloadURL, jobID);
-      const id = await this.deps.downloads.download({
-        url: downloadURL,
-        filename: jobDownloadFilename(jobID),
-        conflictAction: "uniquify",
-        saveAs: false,
-      });
-      if (this.completedDownloadTabs.has(jobID)) return;
-      const track = this.downloads.get(jobID) ?? {
-        ids: new Set<number>(),
-        ambiguous: false,
-        directOffer: false,
-      };
-      track.ids.add(id);
-      if (track.ids.size > 1) track.ambiguous = true;
-      if (!track.ambiguous && institutional) track.institutional = institutional;
-      this.downloads.set(jobID, track);
-      await this.reconcileViewerDownload(jobID, track, id);
+      await this.startViewerDownload(job, downloadURL, job.tab_id, refetch, chromeViewerURL ?? url);
     } catch (e) {
       console.error(
         "papio: PDF-viewer download initiation failed; staying assisted",
         e,
       );
     } finally {
-      this.pendingDownloadURLs.delete(downloadURL);
       this.releaseEffectGovernor(jobID, effectToken);
     }
   }
@@ -21754,40 +21754,13 @@ export class Bridge {
         await this.reportNativeViewerDownloadRequired(job.job_id, url, viewerTabId);
         return;
       }
-      this.adoptedViewerTabs.set(job.job_id, viewerTabId);
-      if (refetch) {
-        await this.startViewerRefetch(job.job_id, url, viewerTabId);
-        return;
-      }
-      this.pendingDownloadURLs.set(url, job.job_id);
-      const id = await this.deps.downloads.download({
-        url,
-        filename: `papio/${job.job_id}/paper.pdf`,
-        conflictAction: "uniquify",
-        saveAs: false,
-      });
-      if (this.completedDownloadTabs.has(job.job_id)) return;
-      const track = this.downloads.get(job.job_id) ?? {
-        ids: new Set<number>(),
-        ambiguous: false,
-        directOffer: false,
-      };
-      track.ids.add(id);
-      if (track.ids.size > 1) track.ambiguous = true;
-      this.downloads.set(job.job_id, track);
-      if (job.download_initiated !== true) {
-        await this.update((s) =>
-          patchJob(s, job.job_id, { download_initiated: true }),
-        );
-      }
-      await this.reconcileViewerDownload(job.job_id, track, id);
+      await this.startViewerDownload(job, url, viewerTabId, refetch);
     } catch (e) {
       console.error(
         "papio: viewer-tab PDF adoption failed; staying assisted",
         e,
       );
     } finally {
-      this.pendingDownloadURLs.delete(url);
       this.releaseEffectGovernor(job.job_id, effectToken);
     }
   }
@@ -24772,24 +24745,30 @@ export class Bridge {
     }));
     if (this.handoffDrives.get(jobID) === drive) this.releaseHandoffDrive(jobID);
     this.deps.setTimeout(() => {
-      void this.retryAfterEffectLane(jobID, key, generic ? job.tab_id : undefined);
+      void this.retryAfterEffectLane(jobID, { key, tabID: job.tab_id, generic });
     }, AGENT_LANE_RETRY_MS);
     await this.releaseQueuedHandoffs();
   }
 
-  private async retryAfterEffectLane(jobID: string, key: string, genericTab?: number): Promise<void> {
+  private laneRetryCurrent(jobID: string, retry: NonNullable<QueuedHandoffDrive["laneRetry"]>): boolean {
+    const job = findByJob(this.store, jobID);
+    return job !== undefined && job.tab_id >= 0 && job.tab_id === retry.tabID &&
+      job.generic_drive_epoch !== undefined && this.genericEpochKey(jobID, job.generic_drive_epoch) === retry.key &&
+      (job.status === "accepted" || job.status === "awaiting_download") &&
+      (!retry.generic || !job.generic_evaluated) && !job.generic_terminal && !job.download_initiated &&
+      !this.downloads.has(jobID) && job.access_mode === "delegated" && !job.challenge_blocked &&
+      !job.blocked_provider_host && !job.parked_with_tab && !job.engagement_required &&
+      !job.manual_delivery_required && job.expires_at > this.deps.now();
+  }
+
+  private async retryAfterEffectLane(jobID: string, laneRetry: NonNullable<QueuedHandoffDrive["laneRetry"]>): Promise<void> {
     try {
       await this.ready;
-      const job = findByJob(this.store, jobID);
-      if (job === undefined || job.tab_id < 0 || job.generic_drive_epoch === undefined ||
-        this.genericEpochKey(jobID, job.generic_drive_epoch) !== key ||
-        (job.status !== "accepted" && job.status !== "awaiting_download")) return;
-      if (genericTab !== undefined && (job.tab_id !== genericTab || job.generic_evaluated ||
-          job.generic_terminal || job.download_initiated || this.downloads.has(jobID) ||
-          !this.hasDelegatedAuthority(job) || job.challenge_blocked || job.blocked_provider_host ||
-          job.parked_with_tab || !this.hasCurrentHello() || !this.holderRole())) return;
-      this.enqueueHandoffDrive({ jobID, purpose: "handoff", focusExisting: false });
-      await this.drainHandoffDriveQueue();
+      if (!this.laneRetryCurrent(jobID, laneRetry)) return;
+      // If the timer fired offline, the next holder handshake resumes this
+      // queue. Never lose the only wake, or drive before the pause check.
+      this.enqueueHandoffDrive({ jobID, purpose: "handoff", focusExisting: false, laneRetry });
+      await this.resumeInterruptedWork();
     } catch (error) {
       console.error("papio: effect-lane retry failed", error);
     }
@@ -25729,8 +25708,8 @@ export class Bridge {
   /** An onCreated match by URL, host or tab is not a receipt. Until the API
    * returns, keep this job out of inference and retain early terminal events. */
   private async startTrackedDownload(jobID: string,
-    source: { adapter: AdapterDownload } | { generic: GenericDownloadAttempt },
-    options: Parameters<BridgeDeps["downloads"]["download"]>[0]): Promise<void> {
+    source: Pick<DownloadTrack, "adapter" | "generic" | "viewerRefetch" | "institutional">,
+    options: Parameters<BridgeDeps["downloads"]["download"]>[0]): Promise<DownloadTrack | undefined> {
     const track: DownloadTrack = { ids: new Set(), ambiguous: false, directOffer: false, apiBound: true, ...source };
     this.downloads.set(jobID, track);
     this.apiDownloadsStarting++;
@@ -25755,6 +25734,7 @@ export class Bridge {
       track.adapter.id = id;
     }
     track.ids.add(id);
+    void this.settleSignInRoute(jobID);
     // The browser has already started the download. A storage or reporting
     // failure here must not send the job down another acquisition route.
     if (track.generic) {
@@ -25769,6 +25749,7 @@ export class Bridge {
       await this.onDownloadChanged({ id, state: { current: early.state } })
         .catch(error => console.error("papio: failed to report an early download", error));
     }
+    return track;
   }
 
   private adapterReceipt(jobID: string, track: DownloadTrack, item: DownloadItemLike,
@@ -26113,21 +26094,8 @@ export class Bridge {
               conflictAction: "uniquify" as const,
               saveAs: false as const,
             };
-            if (adapter !== undefined) {
-              await this.startTrackedDownload(jobID, { adapter }, options);
-              return;
-            }
-            this.pendingDownloadURLs.set(url, jobID);
-            try {
-              const id = await this.deps.downloads.download(options);
-              this.downloads.set(jobID, {
-                ids: new Set([id]),
-                ambiguous: false,
-                directOffer: false,
-              });
-            } finally {
-              this.pendingDownloadURLs.delete(url);
-            }
+            // Receipt negotiation controls attribution, not download ownership.
+            await this.startTrackedDownload(jobID, adapter ? { adapter } : {}, options);
           } catch (e) {
             if (claimedDownload) {
               await this.update((s) =>
@@ -27309,6 +27277,14 @@ export class Bridge {
               await this.update((s) => patchJob(s, job.job_id, { download_initiated: false }));
               if (!this.startAgentAfterRoute(job.job_id)) await this.parkFinishedDrive(job.job_id, drive);
             }
+            return;
+          }
+          if (track?.apiBound && !track.generic && !track.viewerRefetch && track.ids.has(delta.id)) {
+            // A plain viewer or legacy adapter has no receipt or successor.
+            // Keep the tab, but do not hold the queue behind a dead transfer.
+            this.downloads.delete(job.job_id);
+            await this.update(s => patchJob(s, job.job_id, { download_initiated: false }));
+            await this.parkFinishedDrive(job.job_id, drive);
             return;
           }
           if (track?.viewerRefetch !== undefined && track.ids.has(delta.id)) {

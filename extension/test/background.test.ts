@@ -13275,6 +13275,20 @@ for (const timing of ["early", "normal", "spool", "firefox"] as const) {
   });
 }
 
+test("a legacy adapter binds early completion by API ID without claiming a receipt", async () => {
+  const h = await adapterReceiptHarness(receiptFeatures.slice(0, 2));
+  h.downloads.afterCreate = async id => {
+    const { url, filename } = h.downloads.started[0]!;
+    await h.downloads.onCreated.emit({ id: 902, url, tabId: trackedTab(h, receiptJob) });
+    await finishReceiptDownload(h, 902, "other.pdf");
+    await finishReceiptDownload(h, id, filename);
+  };
+  await startReceiptPlan(h);
+  expect(h.frames().filter(f => f.type === "download_complete").map(f => f.payload)).toEqual([
+    { filename: "paper.pdf", size_bytes: 91, download_id: 901 },
+  ]);
+});
+
 for (const mismatch of ["legacy", "id", "filename", "holder", "interrupted", "early interruption", "rejected"] as const) {
   test(`adapter receipt does not claim a download after ${mismatch}`, async () => {
     const features = mismatch === "legacy" ? receiptFeatures.slice(0, 2) : receiptFeatures;
@@ -14867,6 +14881,8 @@ for (const scenario of [
   "other_job",
   "search_failed",
   "cancelled",
+  "navigated",
+  "pinned",
 ] as const) {
   test(`child PDF viewer checks durable downloads and live authority: ${scenario}`, async () => {
     const jobID = "job_viewer_authority";
@@ -14910,6 +14926,11 @@ for (const scenario of [
           seq: 1,
           payload: {},
         });
+        return [];
+      };
+    } else if (scenario === "navigated" || scenario === "pinned") {
+      h.deps.downloads.search = async () => {
+        h.tabs.patch(101, scenario === "pinned" ? { pinned: true } : { url: "https://other.example/next" });
         return [];
       };
     }
@@ -15006,6 +15027,45 @@ for (const child of [true, false]) {
     ]);
   });
 }
+
+for (const child of [true, false]) {
+  test(`a concurrent viewer download cannot take the API result: child=${child}`, async () => {
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(jobOffer("job_viewer_overlap"));
+    const parent = trackedTab(h, "job_viewer_overlap");
+    const tabId = child ? 912 : parent;
+    if (child) h.tabs.seed({ id: tabId, openerTabId: parent, url: "about:blank" });
+    const url = `https://${PROVIDER_HOST}/reader/paper.pdf`;
+    h.downloads.afterCreate = async id => {
+      await h.downloads.onCreated.emit({ id: 902, tabId, url: `${url}?other=1` });
+      await finishReceiptDownload(h, 902, "unrelated.pdf");
+      await h.downloads.onCreated.emit({ id, tabId, url });
+      await finishReceiptDownload(h, id, "paper.pdf");
+    };
+    await h.tabs.completeNavigation(tabId, url);
+    expect(h.frames().filter(f => f.type === "download_complete").map(f => f.payload)).toEqual([
+      { filename: "paper.pdf", size_bytes: 91, download_id: 901 },
+    ]);
+  });
+}
+
+test("an interrupted viewer releases its drive even before the API returns", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(jobOffer("job_viewer_interrupted"));
+  const tabId = trackedTab(h, "job_viewer_interrupted");
+  await h.port.inbound(jobOffer("job_viewer_sibling"));
+  expect(h.tabs.created).toHaveLength(1);
+  h.downloads.afterCreate = async id => {
+    await h.downloads.onChanged.emit({ id, state: { current: "interrupted" } });
+  };
+  await h.tabs.completeNavigation(tabId, `https://${PROVIDER_HOST}/reader/paper.pdf`);
+  await settle();
+  expect(trackedTab(h, "job_viewer_sibling")).toBeGreaterThanOrEqual(0);
+  expect(findByJob(h.backend.store, "job_viewer_interrupted")?.download_initiated).not.toBe(true);
+  expect(h.frames().filter(f => f.type === "download_complete")).toEqual([]);
+});
 
 test("a PDF-viewer tab starts one download and leaves the adopted viewer open", async () => {
   const h = makeHarness();
@@ -26103,6 +26163,50 @@ describe("generic settled-unknown acquisition", () => {
     expect(starts[1]?.[1]).toEqual(starts[0]?.[1]);
     expect(h.downloads.started).toHaveLength(1);
     expect(h.tabs.created).toHaveLength(1);
+  });
+
+  test.each(["missing", "pinned", "expired"] as const)("an effect-lane retry cannot reclaim a %s surface", async (loss) => {
+    const h = makeHarness();
+    const id = "job_generic_lost_lane";
+    await genericStartOutcome(h, id, ["stale", "started"], "exact");
+    const retry = h.timers.find(t => t.ms === 5_000)!;
+    const tabID = trackedTab(h, id);
+    if (loss === "missing") h.deps.tabs.get = async () => { throw new Error("tab closed"); };
+    if (loss === "pinned") h.tabs.patch(tabID, { pinned: true });
+    if (loss === "expired") h.clock.now = findByJob(h.backend.store, id)!.expires_at;
+    const from = h.frames().length;
+    h.clock.now += retry.ms;
+    await retry.fn();
+    await settle();
+    expect(h.tabs.created).toHaveLength(1);
+    expect(h.frames().slice(from).filter(f => f.type === "job_accept")).toEqual([]);
+    expect(h.downloads.started).toHaveLength(0);
+  });
+
+  test("an effect-lane timer that fires offline waits for holder promotion on the original tab", async () => {
+    const h = makeHarness();
+    const id = "job_generic_lane_offline";
+    const requests = await genericStartOutcome(h, id, ["stale", "started"], "exact");
+    const tabID = trackedTab(h, id);
+    await h.port.emitDisconnect();
+    const from = h.timers.length;
+    await h.timers.find(t => t.ms === 5_000)!.fn();
+    await settle();
+    await h.timers.find(t => t.ms === 1_000)!.fn();
+    const port = h.ports.at(-1)!;
+    const features = ["provider_drive_epoch_v1", "effect_permit_v1"];
+    await port.inbound(helloAck({ role: "pending", features }));
+    await settle();
+    expect(h.timers.slice(from).some(t => t.ms === 2_500)).toBe(false);
+    await port.inbound(helloAck({ role: "holder", features }));
+    await settle();
+    await h.timers.slice(from).find(t => t.ms === 2_500)!.fn();
+    const starts = requests.filter(r => r[0] === "provider_drive_epoch_start_request");
+    expect(starts).toHaveLength(2);
+    expect(starts[1]?.[1]).toEqual(starts[0]?.[1]);
+    expect(trackedTab(h, id)).toBe(tabID);
+    expect(h.tabs.created).toHaveLength(1);
+    expect(h.downloads.started).toHaveLength(1);
   });
 
   test("busy stale then exact re-offer reacquires the same never-acquired tuple", async () => {
