@@ -19,7 +19,7 @@ import (
 type SecureHTTPClient struct {
 	downloader *Downloader
 	allowPost  bool
-	observeHop func(context.Context, int, http.Header)
+	observeHop HopObserver
 }
 
 // NewSecureHTTPClient constructs a direct, SSRF-resistant client. Policy bounds
@@ -55,28 +55,32 @@ func (c *SecureHTTPClient) WithPOST() *SecureHTTPClient {
 	return &clone
 }
 
-// WithHopObserver reports responses before redirect and size checks. A write
-// followed by a transport error has status zero; pre-write failures do not
-// count. The callback sees neither the request URL nor request credentials.
-func (c *SecureHTTPClient) WithHopObserver(observe func(context.Context, int, http.Header)) *SecureHTTPClient {
+// HopObserver admits one validated hop. Its completion runs when RoundTrip
+// finishes, even if the caller has already left on a header deadline.
+type HopObserver func(context.Context) (finish func(sent bool, status int, header http.Header), err error)
+
+// WithHopObserver returns a client with per-transport-attempt accounting.
+func (c *SecureHTTPClient) WithHopObserver(observe HopObserver) *SecureHTTPClient {
 	clone := *c
 	clone.observeHop = observe
 	return &clone
 }
 
-func (c *SecureHTTPClient) roundTrip(ctx context.Context, request *http.Request) (*http.Response, error) {
-	if c.observeHop == nil {
-		return c.downloader.roundTrip(ctx, request)
+func traceHop(ctx context.Context, finish func(bool, int, http.Header)) (context.Context, func(*http.Response)) {
+	// On cancellation net/http can return before its writer reports a
+	// completed write. Once the transport has a connection a send is possible.
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GotConn:      func(httptrace.GotConnInfo) { sent.Store(true) },
+		WroteRequest: func(httptrace.WroteRequestInfo) { sent.Store(true) },
 	}
-	var wrote atomic.Bool
-	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) }}
-	resp, err := c.downloader.roundTrip(httptrace.WithClientTrace(ctx, trace), request)
-	if resp != nil {
-		c.observeHop(ctx, resp.StatusCode, resp.Header)
-	} else if wrote.Load() {
-		c.observeHop(ctx, 0, nil)
+	return httptrace.WithClientTrace(ctx, trace), func(resp *http.Response) {
+		if resp != nil {
+			finish(true, resp.StatusCode, resp.Header)
+		} else {
+			finish(sent.Load(), 0, nil)
+		}
 	}
-	return resp, err
 }
 
 func newSecureHTTPClient(policy Policy, resolver Resolver, transport http.RoundTripper, allowPost bool, followRedirects bool) (*SecureHTTPClient, error) {
@@ -123,7 +127,18 @@ func (c *SecureHTTPClient) DoAdmittingRedirects(request *http.Request, beforeRed
 			cancelOverall()
 			return nil, err
 		}
-		resp, err := c.roundTrip(overall, current)
+		hopCtx := overall
+		var complete func(*http.Response)
+		if c.observeHop != nil {
+			finish, err := c.observeHop(overall)
+			if err != nil {
+				closeRequestBody(current)
+				cancelOverall()
+				return nil, err
+			}
+			hopCtx, complete = traceHop(overall, finish)
+		}
+		resp, err := d.roundTrip(hopCtx, current, complete)
 		if err != nil {
 			cancelOverall()
 			return nil, classifyRequestError(err)

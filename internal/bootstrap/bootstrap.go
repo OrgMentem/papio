@@ -473,7 +473,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	var publicationRelations publicationwatch.Relations
 	if credentials.SourcePolicy(config.SourceCrossrefMetadata).Enabled {
 		policy := credentials.SourcePolicy(config.SourceCrossrefMetadata)
-		crossrefClient := providerClient(metadataClient, budgets, config.SourceCrossrefMetadata, policy, true)
+		crossrefClient := providerClient(metadataClient, budgets, config.SourceCrossrefMetadata, policy)
 		crossrefEnricher := enrich.NewWithOptions(enrich.Options{
 			Client: crossrefClient, ContactEmail: cfg.Email,
 			BaseURL: cfg.Sources[config.SourceCrossrefMetadata].BaseURLForDev,
@@ -482,7 +482,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		service.MetadataEnrichers = append(service.MetadataEnrichers, app.MetadataEnricherEntry{
 			Name: config.SourceCrossrefMetadata, Enricher: crossrefEnricher,
 		})
-		gated, err := sourcegate.New(budgets, config.SourceCrossrefMetadata, policy, 0, providerClient(metadataClient, budgets, config.SourceCrossrefMetadata, policy, false))
+		gated, err := sourcegate.New(budgets, config.SourceCrossrefMetadata, policy, 0, metadataClient)
 		if err != nil {
 			return nil, err
 		}
@@ -636,7 +636,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		}
 		libraryDOIs := retraction.NewLibraryCatalog(cfg.Library.Sources, retractionZotio)
 		retractions = retraction.New(retraction.Options{
-			Store: db, Budgets: budgets, Policy: policy, Client: providerClient(retractionClient, budgets, config.SourceRetractionWatch, policy, true),
+			Store: db, Budgets: budgets, Policy: policy, Client: providerClient(retractionClient, budgets, config.SourceRetractionWatch, policy),
 			DataDir: cfg.DataDir, BaseURL: policy.BaseURLForDev, ContactEmail: cfg.Email,
 			Notifier: router, Scope: cfg.Retraction.Scope, LibraryDOIs: libraryDOIs,
 		})
@@ -880,11 +880,11 @@ func mustOpenAlexClient(budgets *budget.Manager, cfg config.Config, views ...sou
 	return client
 }
 
-func providerClient(client *fetch.SecureHTTPClient, budgets *budget.Manager, name string, policy config.Source, retry bool) *fetch.SecureHTTPClient {
+func providerClient(client *fetch.SecureHTTPClient, budgets *budget.Manager, name string, policy config.Source) *fetch.SecureHTTPClient {
 	if budgets.SharedDigest() == "" {
 		return client
 	}
-	return client.WithHopObserver(sourcegate.HopObserver(budgets, name, policy, retry))
+	return client.WithHopObserver(sourcegate.HopObserver(budgets, name, policy))
 }
 
 // resolverEntries builds the acquisition resolver chain. Every constructor is
@@ -903,7 +903,7 @@ func providerClient(client *fetch.SecureHTTPClient, budgets *budget.Manager, nam
 func resolverEntries(cfg config.Config, budgets *budget.Manager, client *fetch.SecureHTTPClient, views ...sourcePolicies) []app.ResolverEntry {
 	source := selectSourcePolicies(cfg, views)
 	observed := func(name string) *fetch.SecureHTTPClient {
-		return providerClient(client, budgets, name, source.SourcePolicy(name), true)
+		return providerClient(client, budgets, name, source.SourcePolicy(name))
 	}
 	return []app.ResolverEntry{
 		{Adapter: arxiv.NewWithOptions(arxiv.Options{Client: observed(config.SourceArXiv), BaseURL: cfg.Sources[config.SourceArXiv].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceArXiv)},
@@ -995,12 +995,7 @@ func discoverySources(cfg config.Config, budgets *budget.Manager, client sourceg
 			stack := mustOpenAlexClient(budgets, cfg, source)
 			gated, err = sourcegate.NewPacingOnly(budgets, name, discoveryPolicy(cfg, name, source), 0, stack)
 		} else {
-			policy := discoveryPolicy(cfg, name, source)
-			inner := client
-			if secure, ok := client.(*fetch.SecureHTTPClient); ok {
-				inner = providerClient(secure, budgets, name, policy, false)
-			}
-			gated, err = sourcegate.New(budgets, name, policy, 0, inner)
+			gated, err = sourcegate.New(budgets, name, discoveryPolicy(cfg, name, source), 0, client)
 		}
 		if err != nil {
 			return nil, err

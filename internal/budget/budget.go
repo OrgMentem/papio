@@ -179,6 +179,7 @@ type Manager struct {
 
 	latchMu      sync.Mutex
 	quotaLatches map[string]quotaLatch
+	retryLatches map[string]quotaLatch
 	driftLatches map[string]driftLatch
 }
 
@@ -300,6 +301,9 @@ func (m *Manager) Acquire(ctx context.Context, source string, policy config.Sour
 			return err
 		}
 		now := m.now().UTC()
+		if local := m.latchedRetryUntil(source, identity); local != nil && (snap.NextAllowedAt == nil || local.After(*snap.NextAllowedAt)) {
+			snap.NextAllowedAt = local
+		}
 		if snap.NextAllowedAt == nil || !snap.NextAllowedAt.After(now) {
 			break
 		}
@@ -568,8 +572,6 @@ func (m *Manager) reserve(ctx context.Context, source, identity string, limit, c
 
 func (m *Manager) reservePolicy(ctx context.Context, source, identity string, policy config.Source, cost float64) error {
 	limit := policy.MaxCostUSD
-	now := m.now().UTC()
-	month := now.Format("2006-01")
 	if err := m.repairSkewedGates(ctx, source); err != nil {
 		return err
 	}
@@ -579,6 +581,10 @@ func (m *Manager) reservePolicy(ctx context.Context, source, identity string, po
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// A shared writer may have held the lock through rollover. Never reset
+	// the new month's counters to the month in which we started waiting.
+	now := m.now().UTC()
+	month := now.Format("2006-01")
 	if _, err := tx.ExecContext(ctx, `INSERT INTO source_budgets(source, identity, window_start) VALUES(?, ?, ?)
 		ON CONFLICT(source, identity) DO NOTHING`, source, identity, month); err != nil {
 		return err
@@ -667,6 +673,9 @@ func (m *Manager) reservePolicy(ctx context.Context, source, identity string, po
 		if gate.After(now) {
 			return &ErrDeferred{Source: source, Identity: identity, Until: gate, Quota: true}
 		}
+	}
+	if until := m.latchedRetryUntil(source, identity); until != nil {
+		return &ErrDeferred{Source: source, Identity: identity, Until: *until}
 	}
 	if window != month {
 		window, requests, spent = month, 0, 0

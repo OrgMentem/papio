@@ -10,11 +10,14 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"papio/internal/budget"
 	"papio/internal/config"
 	"papio/internal/fetch"
+	"papio/internal/sourcegate"
 	"papio/internal/store"
 	"papio/internal/store/storetest"
 )
@@ -37,6 +40,166 @@ func (syntheticProvider) RoundTrip(r *http.Request) (*http.Response, error) {
 	return nil, errors.New("transport failure")
 }
 
+type providerRoundTrip func(*http.Request) (*http.Response, error)
+
+func (rt providerRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) {
+	return rt(r)
+}
+
+type lateProviderBody struct {
+	closed chan struct{}
+}
+
+func (b lateProviderBody) Read(p []byte) (int, error) { return http.NoBody.Read(p) }
+func (b lateProviderBody) Close() error {
+	close(b.closed)
+	return nil
+}
+
+func TestProviderBudgetLateResponseRetainsDebitAndCooldown(t *testing.T) {
+	for _, source := range []string{config.SourceOpenAlex, config.SourceUnpaywall, config.SourceArXiv} {
+		t.Run(source, func(t *testing.T) {
+			ctx := t.Context()
+			s, err := store.Open(ctx, storetest.DataDir(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			dir := t.TempDir()
+			m, err := budget.Open(ctx, s, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			beforeWrite := make(chan struct{})
+			release := make(chan struct{})
+			body := lateProviderBody{closed: make(chan struct{})}
+			rt := providerRoundTrip(func(r *http.Request) (*http.Response, error) {
+				close(beforeWrite)
+				<-release
+				httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+				return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"120"}}, Body: body}, nil
+			})
+			inner, err := fetch.NewSecureHTTPClientNoRedirect(fetch.DefaultPolicy(), syntheticProvider{}, rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := config.Source{Enabled: true}
+			var client sourcegate.HTTPClient
+			switch source {
+			case config.SourceOpenAlex:
+				client, err = sourcegate.WrapOpenAlex(m, m, source, p, inner)
+			case config.SourceArXiv:
+				client, err = sourcegate.New(m, source, p, 0, inner)
+			default:
+				client = providerClient(inner, m, source, p)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			callCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			req, err := http.NewRequestWithContext(callCtx, "GET", "https://provider.test/works", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				resp, err := client.Do(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				done <- err
+			}()
+			select {
+			case <-beforeWrite:
+			case err := <-done:
+				t.Fatalf("request did not reach transport: %v", err)
+			}
+			cancel()
+			select {
+			case err := <-done:
+				close(release)
+				if err == nil {
+					t.Fatal("caller received success after cancellation")
+				}
+			case <-time.After(time.Second):
+				close(release)
+				t.Fatal("transport held the cancelled caller")
+			}
+			select {
+			case <-body.closed:
+			case <-time.After(time.Second):
+				t.Fatal("late response body not closed")
+			}
+			var deferred *budget.ErrDeferred
+			if err := m.Acquire(ctx, source, p, 0); !errors.As(err, &deferred) || deferred.Quota {
+				t.Fatalf("lost late Retry-After: %v", err)
+			}
+			if source == config.SourceOpenAlex {
+				status, err := m.CreditStatus(ctx, source)
+				if err != nil || status.Committed != 1 {
+					t.Fatalf("late write incorrectly refunded: %+v, %v", status, err)
+				}
+			}
+			db, err := sql.Open("sqlite", store.FileDSN(filepath.Join(dir, "provider-budget.db"), "mode=ro"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var n int
+			if err := db.QueryRowContext(ctx, `SELECT sum(requests) FROM provider_requests WHERE source=?`, source).Scan(&n); err != nil || n != 1 {
+				t.Fatalf("late request count = %d, %v; want one", n, err)
+			}
+		})
+	}
+}
+
+func TestProviderBudgetRefusesUnrecordableHops(t *testing.T) {
+	ctx := t.Context()
+	s, err := store.Open(ctx, storetest.DataDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := budget.Open(ctx, s, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	var calls atomic.Int32
+	inner, err := fetch.NewSecureHTTPClient(fetch.DefaultPolicy(), syntheticProvider{}, providerRoundTrip(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := config.Source{Enabled: true}
+	client := providerClient(inner, m, "test", p)
+	if err := m.Defer(ctx, "test", p, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{"cooldown", "closed ledger"} {
+		if reason == "closed ledger" {
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", "https://provider.test/data", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil || calls.Load() != 0 {
+			t.Fatalf("%s: sent %d requests, error %v", reason, calls.Load(), err)
+		}
+	}
+}
+
 func TestProviderBudgetCountsOnlyPhysicalHops(t *testing.T) {
 	ctx := t.Context()
 	s, err := store.Open(ctx, storetest.DataDir(t))
@@ -55,7 +218,7 @@ func TestProviderBudgetCountsOnlyPhysicalHops(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := config.Source{Enabled: true}
-	client := providerClient(inner, m, "test", p, true)
+	client := providerClient(inner, m, "test", p)
 	for _, path := range []string{"/dial", "/written", "/start"} {
 		req, err := http.NewRequestWithContext(ctx, "GET", "https://provider.test"+path, nil)
 		if err != nil {

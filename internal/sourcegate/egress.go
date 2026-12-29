@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"papio/internal/budget"
 	"papio/internal/config"
+	"papio/internal/fetch"
 )
 
 // CreditCost classifies a request shape's conservative credit debit. OpenAlex
@@ -75,6 +77,34 @@ type CreditObserver interface {
 
 type egressCommitted struct{}
 
+// A secure client may return at its header deadline while the transport is
+// still writing. Only the transport can then decide whether a refund is due.
+type creditHop struct {
+	served    config.Source
+	credits   int
+	refund    func()
+	handedOff bool
+}
+
+func creditObserver(observer *Observer) fetch.HopObserver {
+	return func(ctx context.Context) (func(bool, int, http.Header), error) {
+		hop, _ := ctx.Value(egressCommitted{}).(*creditHop)
+		if hop == nil || hop.handedOff {
+			return nil, ErrUncommittedEgress
+		}
+		// Runs synchronously before the transport starts. Only the completion
+		// below may refund this commit or observe its response from now on.
+		hop.handedOff = true
+		return func(sent bool, status int, header http.Header) {
+			if !sent {
+				hop.refund()
+			} else if observer != nil && status != 0 {
+				observer.observe(ctx, hop.served, hop.credits, &http.Response{StatusCode: status, Header: header})
+			}
+		}, nil
+	}
+}
+
 // ErrUncommittedEgress means a physical OpenAlex request reached the transport
 // without a successful CommitEgress on this stack.
 var ErrUncommittedEgress = errors.New("sourcegate: HTTP egress without credit commit")
@@ -102,6 +132,9 @@ func NewGuarded(authority EgressAuthority, source string, keyed config.Source, c
 		credits = UnitCreditCost
 	}
 	keyed.APIKey = trimAPIKey(keyed.APIKey)
+	if secure, ok := inner.(*fetch.SecureHTTPClient); ok {
+		inner = secure.WithHopObserver(creditObserver(nil))
+	}
 	return &GuardedClient{inner: inner, authority: authority, source: source, keyed: keyed, credits: credits}, nil
 }
 
@@ -141,14 +174,23 @@ func (g *GuardedClient) Do(req *http.Request) (*http.Response, error) {
 	// A transport failure with no response and no request write (dial, DNS,
 	// TLS handshake) reached nothing: the provider counted no credits, so the
 	// commit is credited back. Any write, even a failed one, stays charged.
+	parent := req.Context()
+	hop := &creditHop{served: served, credits: credits}
+	hop.refund = func() {
+		if refunder, ok := g.authority.(EgressRefunder); ok {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), quotaDeferTimeout)
+			defer cancel()
+			if err := refunder.RefundEgress(ctx, egress); err != nil {
+				log.Printf("papio: %s could not refund unsent credit request: %v", g.source, err)
+			}
+		}
+	}
 	var wrote atomic.Bool
 	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) }}
-	ctx := context.WithValue(httptrace.WithClientTrace(req.Context(), trace), egressCommitted{}, struct{}{})
+	ctx := context.WithValue(httptrace.WithClientTrace(parent, trace), egressCommitted{}, hop)
 	resp, err := g.inner.Do(req.WithContext(ctx))
-	if err != nil && resp == nil && !wrote.Load() {
-		if refunder, ok := g.authority.(EgressRefunder); ok {
-			_ = refunder.RefundEgress(context.WithoutCancel(req.Context()), egress)
-		}
+	if !hop.handedOff && err != nil && resp == nil && !wrote.Load() {
+		hop.refund()
 	}
 	return resp, err
 }
@@ -230,6 +272,9 @@ func WrapOpenAlex(authority EgressAuthority, floor QuotaFloorController, source 
 	observer, err := NewObserver(floor, credit, source, keyed, tripwire)
 	if err != nil {
 		return nil, err
+	}
+	if secure, ok := inner.(*fetch.SecureHTTPClient); ok {
+		tripwire.inner = secure.WithHopObserver(creditObserver(observer))
 	}
 	return NewGuarded(authority, source, keyed, OpenAlexCreditCost, observer)
 }

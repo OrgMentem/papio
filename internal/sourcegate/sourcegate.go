@@ -26,6 +26,7 @@ import (
 
 	"papio/internal/budget"
 	"papio/internal/config"
+	"papio/internal/fetch"
 )
 
 // HTTPClient is the subset of an HTTP client this package wraps. It matches
@@ -44,6 +45,7 @@ type Reserver interface {
 type Client struct {
 	inner    HTTPClient
 	reserve  Reserver
+	floor    Deferrer
 	source   string
 	policy   config.Source
 	costEach float64
@@ -63,7 +65,16 @@ func New(reserve Reserver, source string, policy config.Source, costEach float64
 	if inner == nil {
 		return nil, fmt.Errorf("sourcegate: %s has no inner client", source)
 	}
-	return &Client{inner: inner, reserve: reserve, source: source, policy: policy, costEach: costEach}, nil
+	floor, _ := reserve.(Deferrer)
+	if m, ok := reserve.(*budget.Manager); ok && m.SharedDigest() != "" {
+		if secure, ok := inner.(*fetch.SecureHTTPClient); ok {
+			// Observe even a response that the secure client rejects (e.g.
+			// an oversized 429). Do not apply Retry-After again in Do.
+			inner = secure.WithHopObserver(HopObserver(m, source, policy))
+			floor = nil
+		}
+	}
+	return &Client{inner: inner, reserve: reserve, floor: floor, source: source, policy: policy, costEach: costEach}, nil
 }
 
 // Do reserves, then forwards. A refused reservation is returned unwrapped so
@@ -90,8 +101,8 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	} else {
 		resp, err = c.inner.Do(req)
 	}
-	if floor, ok := c.reserve.(Deferrer); ok && resp != nil {
-		observeRetryAfter(req.Context(), floor, c.source, c.policy, resp.StatusCode, resp.Header, time.Now())
+	if c.floor != nil && resp != nil {
+		observeRetryAfter(req.Context(), c.floor, c.source, c.policy, resp.StatusCode, resp.Header, time.Now())
 	}
 	return resp, err
 }
@@ -113,18 +124,24 @@ type Deferrer interface {
 }
 
 // HopObserver accounts for physical resolver traffic, even when multiple
-// logical operations share a request. Discovery's Client handles Retry-After
-// itself, so discovery needs only the counter here.
-func HopObserver(m *budget.Manager, source string, policy config.Source, retry bool) func(context.Context, int, http.Header) {
-	return func(ctx context.Context, status int, header http.Header) {
-		if retry {
-			observeRetryAfter(ctx, m, source, policy, status, header, time.Now())
+// logical operations share a request.
+func HopObserver(m *budget.Manager, source string, policy config.Source) fetch.HopObserver {
+	return func(ctx context.Context) (func(bool, int, http.Header), error) {
+		day, err := m.RecordRequest(ctx, source, policy)
+		if err != nil {
+			return nil, err
 		}
-		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaDeferTimeout)
-		defer cancel()
-		if err := m.RecordRequest(writeCtx, source, policy); err != nil {
-			log.Printf("papio: %s could not record request: %v", source, err)
-		}
+		return func(sent bool, status int, header http.Header) {
+			if !sent {
+				writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaDeferTimeout)
+				defer cancel()
+				if err := m.RefundRequest(writeCtx, source, policy, day); err != nil {
+					log.Printf("papio: %s could not refund unsent request: %v", source, err)
+				}
+			} else {
+				observeRetryAfter(ctx, m, source, policy, status, header, time.Now())
+			}
+		}, nil
 	}
 }
 
@@ -146,6 +163,11 @@ func observeRetryAfter(ctx context.Context, floor Deferrer, source string, polic
 	}
 	if !until.After(now) {
 		return
+	}
+	if local, ok := floor.(interface {
+		LatchRetryAfter(string, string, time.Time)
+	}); ok {
+		local.LatchRetryAfter(source, budget.IdentityFor(policy), until)
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaDeferTimeout)
 	defer cancel()
@@ -252,10 +274,10 @@ func (o *Observer) Do(req *http.Request) (*http.Response, error) {
 		}
 	}
 	resp, err := o.inner.Do(req)
-	if resp == nil {
-		return resp, err
+	hop, _ := req.Context().Value(egressCommitted{}).(*creditHop)
+	if known && resp != nil && (hop == nil || !hop.handedOff) {
+		o.observe(req.Context(), served, OpenAlexCreditCost(req), resp)
 	}
-	o.observe(req, resp)
 	return resp, err
 }
 
@@ -291,17 +313,13 @@ func parseOpenAlexRateLimit(resp *http.Response) openAlexRateLimit {
 	return h
 }
 
-func (o *Observer) observe(req *http.Request, resp *http.Response) {
-	served, known := ServedIdentity(req, o.keyed)
-	if !known {
-		return
-	}
+func (o *Observer) observe(ctx context.Context, served config.Source, cost int, resp *http.Response) {
 	identity := budget.IdentityFor(served)
 	h := parseOpenAlexRateLimit(resp)
 	// Close the quota gate before any blocking credit-observation write.
-	o.observeQuotaFloor(req, served, identity, h)
-	observeRetryAfter(req.Context(), o.floor, o.source, served, resp.StatusCode, resp.Header, o.now())
-	o.observeCreditSignals(req, identity, h)
+	o.observeQuotaFloor(ctx, served, identity, h)
+	observeRetryAfter(ctx, o.floor, o.source, served, resp.StatusCode, resp.Header, o.now())
+	o.observeCreditSignals(ctx, identity, cost, h)
 }
 
 // observeCreditSignals records fuse inputs from the provider. Permission-reducing
@@ -312,7 +330,7 @@ func (o *Observer) observe(req *http.Request, resp *http.Response) {
 // spending. DriftClose gets its own timeout and latches process-local closure
 // before its durable write; informational observations log persistence
 // failures and leave egress permission unchanged.
-func (o *Observer) observeCreditSignals(req *http.Request, identity string, h openAlexRateLimit) {
+func (o *Observer) observeCreditSignals(parent context.Context, identity string, committed int, h openAlexRateLimit) {
 	if o.credit == nil {
 		return
 	}
@@ -324,12 +342,12 @@ func (o *Observer) observeCreditSignals(req *http.Request, identity string, h op
 	// This runs first, on its own timeout, so a stalled informational write
 	// can neither delay nor starve the permission-reducing step.
 	if h.creditsUsedOK && h.creditsUsed >= 0 {
-		if committed := OpenAlexCreditCost(req); h.creditsUsed > committed {
+		if h.creditsUsed > committed {
 			if closer, ok := o.credit.(interface {
 				DriftClose(context.Context, string, string) error
 			}); ok {
 				reason := fmt.Sprintf("observed credits-used %d exceeds committed shape cost %d", h.creditsUsed, committed)
-				ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), quotaDeferTimeout)
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), quotaDeferTimeout)
 				err := closer.DriftClose(ctx, o.source, reason)
 				cancel()
 				if err != nil {
@@ -340,7 +358,7 @@ func (o *Observer) observeCreditSignals(req *http.Request, identity string, h op
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), quotaDeferTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), quotaDeferTimeout)
 	defer cancel()
 	if h.limOK && h.limit > 0 {
 		primary := identity == o.primaryIdentity
@@ -362,7 +380,7 @@ func (o *Observer) observeCreditSignals(req *http.Request, identity string, h op
 	}
 }
 
-func (o *Observer) observeQuotaFloor(req *http.Request, served config.Source, identity string, h openAlexRateLimit) {
+func (o *Observer) observeQuotaFloor(parent context.Context, served config.Source, identity string, h openAlexRateLimit) {
 	if !h.remOK || !h.limOK || !h.resetOK {
 		return
 	}
@@ -398,7 +416,7 @@ func (o *Observer) observeQuotaFloor(req *http.Request, served config.Source, id
 	// cancellation of the request that carried the news: a shutdown racing a
 	// low-quota response would otherwise drop the gate precisely when the
 	// budget is lowest.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), quotaDeferTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), quotaDeferTimeout)
 	defer cancel()
 	if err := o.floor.Defer(ctx, budget.QuotaSourceName(o.source), served, until); err != nil {
 		// The durable row is what other processes and later restarts read, so

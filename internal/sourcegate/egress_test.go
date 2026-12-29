@@ -279,6 +279,30 @@ func (failingDeferFloor) Defer(context.Context, string, config.Source, time.Time
 	return errors.New("database is locked")
 }
 
+func TestFailedRetryAfterWriteHoldsOnlyTheServingCredential(t *testing.T) {
+	m := testGuardedBudget(t)
+	keyed := config.Source{Enabled: true, APIKey: "key"}
+	other := config.Source{Enabled: true}
+	ctx := t.Context()
+	now := time.Now().UTC()
+	for _, seconds := range []string{"600", "120"} {
+		observeRetryAfter(ctx, failingDeferFloor{m}, config.SourceOpenAlex, keyed, 429, http.Header{"Retry-After": {seconds}}, now)
+	}
+	chosen, err := m.AcquireAny(ctx, config.SourceOpenAlex, []config.Source{keyed, other}, 0)
+	var deferred *budget.ErrDeferred
+	if !errors.As(err, &deferred) || deferred.Quota || !deferred.Until.Equal(now.Add(10*time.Minute)) || chosen.APIKey != keyed.APIKey {
+		t.Fatalf("cooldown did not bind or allowed fallback: %v", err)
+	}
+	req := budget.EgressRequest{Source: config.SourceOpenAlex, Identity: budget.IdentityFor(keyed), Credits: 1}
+	if err := m.CommitEgress(ctx, req); !errors.As(err, &deferred) || deferred.Quota {
+		t.Fatalf("egress ignored cooldown: %v", err)
+	}
+	req.Identity = budget.IdentityFor(other)
+	if err := m.CommitEgress(ctx, req); err != nil {
+		t.Fatalf("blocked unrelated credential: %v", err)
+	}
+}
+
 // A latched request must be refused before the credit commit, not after it:
 // otherwise every refused attempt debits the day's allowance for a request
 // that never reaches the wire. CommitEgress consults the same process-local

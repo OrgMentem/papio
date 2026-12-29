@@ -294,16 +294,37 @@ func latchKey(source, identity string) string {
 // clamps to MaxDeferHorizon as Defer does: the latch stands in for the durable
 // gate and must not outlive it.
 func (m *Manager) LatchQuota(source, identity string, until time.Time) {
+	m.latch(&m.quotaLatches, source, identity, until)
+}
+
+// LatchRetryAfter keeps a failed or blocked cooldown write from reopening
+// egress in this process. Unlike a quota latch it never permits fallback.
+func (m *Manager) LatchRetryAfter(source, identity string, until time.Time) {
+	m.latch(&m.retryLatches, source, identity, until)
+}
+
+func (m *Manager) latch(rows *map[string]quotaLatch, source, identity string, until time.Time) {
 	if source == "" || identity == "" {
 		return
 	}
-	until = clampGate(until.UTC(), m.now())
+	now := m.now()
+	until = clampGate(until.UTC(), now)
 	m.latchMu.Lock()
 	defer m.latchMu.Unlock()
-	if m.quotaLatches == nil {
-		m.quotaLatches = make(map[string]quotaLatch)
+	if *rows == nil {
+		*rows = make(map[string]quotaLatch)
 	}
-	m.quotaLatches[latchKey(source, identity)] = quotaLatch{until: until}
+	key := latchKey(source, identity)
+	if prior := (*rows)[key].until; prior.After(until) && !prior.After(now.Add(MaxDeferHorizon)) {
+		return
+	}
+	(*rows)[key] = quotaLatch{until: until}
+}
+
+func (m *Manager) latchedRetryUntil(source, identity string) *time.Time {
+	m.latchMu.Lock()
+	defer m.latchMu.Unlock()
+	return m.latchedUntil(m.retryLatches, source, identity)
 }
 
 // latchedQuotaUntil reports an unexpired latch. A latch written while the wall
@@ -312,21 +333,28 @@ func (m *Manager) LatchQuota(source, identity string, until time.Time) {
 // replaces the entry, as repairSkewedGates pins a stored one: a clamp that
 // only rode on each read would slide to a fresh now+horizon forever.
 func (m *Manager) latchedQuotaUntil(source, identity string) *time.Time {
-	key := latchKey(source, identity)
 	m.latchMu.Lock()
 	defer m.latchMu.Unlock()
-	entry, ok := m.quotaLatches[key]
+	return m.latchedUntil(m.quotaLatches, source, identity)
+}
+
+func (m *Manager) latchedUntil(rows map[string]quotaLatch, source, identity string) *time.Time {
+	if len(rows) == 0 {
+		return nil
+	}
+	key := latchKey(source, identity)
+	entry, ok := rows[key]
 	if !ok {
 		return nil
 	}
 	now := m.now().UTC()
 	if !entry.until.After(now) {
-		delete(m.quotaLatches, key)
+		delete(rows, key)
 		return nil
 	}
 	if clamped := clampGate(entry.until, now); !clamped.Equal(entry.until) {
 		entry.until = clamped
-		m.quotaLatches[key] = entry
+		rows[key] = entry
 	}
 	t := entry.until
 	return &t
@@ -451,8 +479,6 @@ func (m *Manager) CommitEgress(ctx context.Context, req EgressRequest) error {
 	if err := m.repairSkewedGates(ctx, req.Source); err != nil {
 		return err
 	}
-	now := m.now().UTC()
-	day := utcDay(now)
 	policy := m.creditPolicyFor(req.Source)
 
 	// The production probe reads through the same single-connection database.
@@ -468,6 +494,10 @@ func (m *Manager) CommitEgress(ctx context.Context, req EgressRequest) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// The contention probe and the shared write lock can span midnight.
+	// Check and charge the day we can actually send on.
+	now := m.now().UTC()
+	day := utcDay(now)
 	if _, closed, err := stickyClosure(ctx, tx, req.Source); err != nil {
 		return err
 	} else if closed {
@@ -645,6 +675,9 @@ func (m *Manager) checkEgressGates(ctx context.Context, tx *sql.Tx, req EgressRe
 		return &ErrDeferred{Source: req.Source, Identity: req.Identity, Until: *until, Quota: true}
 	}
 
+	if until := m.latchedRetryUntil(req.Source, req.Identity); until != nil {
+		return &ErrDeferred{Source: req.Source, Identity: req.Identity, Until: *until}
+	}
 	if err := m.checkNextAllowed(ctx, tx, req.Source, req.Source, req.Identity, now, false); err != nil {
 		return err
 	}
@@ -702,8 +735,7 @@ func (m *Manager) RefundEgress(ctx context.Context, req EgressRequest) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if m.sharedDigest != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE provider_requests SET requests = MAX(requests-1, 0)
-			WHERE source = ? AND identity = ? AND utc_day = ?`, req.Source, req.Identity, day); err != nil {
+		if _, err := tx.ExecContext(ctx, refundRequest, req.Source, req.Identity, day); err != nil {
 			return err
 		}
 	}

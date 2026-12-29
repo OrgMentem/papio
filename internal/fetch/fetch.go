@@ -155,7 +155,7 @@ func (d *Downloader) DownloadRequest(ctx context.Context, request *http.Request,
 				return Result{}, err
 			}
 		}
-		resp, err := d.roundTrip(overall, current)
+		resp, err := d.roundTrip(overall, current, nil)
 		if err != nil {
 			return Result{}, classifyRequestError(err)
 		}
@@ -225,7 +225,7 @@ func headerErr(headerCtx context.Context) error {
 	return headerCtx.Err()
 }
 
-func (d *Downloader) roundTrip(overall context.Context, request *http.Request) (*http.Response, error) {
+func (d *Downloader) roundTrip(overall context.Context, request *http.Request, complete func(*http.Response)) (*http.Response, error) {
 	headerCtx, cancelHeader := context.WithCancelCause(overall)
 	headerCtx = context.WithValue(headerCtx, requestSchemeKey{}, strings.ToLower(request.URL.Scheme))
 	timer := time.AfterFunc(d.policy.HeaderTimeout, func() { cancelHeader(errHeaderDeadline) })
@@ -241,6 +241,12 @@ func (d *Downloader) roundTrip(overall context.Context, request *http.Request) (
 	result := make(chan roundTripResult, 1)
 	go func() {
 		response, err := d.transport.RoundTrip(req) //nolint:bodyclose // late responses are drained/closed via closeBody in the deadline branch below; the success path returns the body to the caller who closes it.
+		if complete != nil {
+			// Headers have arrived. Accounting still has the overall deadline,
+			// but a slow ledger must not turn timely headers into a timeout.
+			timer.Stop()
+			complete(response)
+		}
 		result <- roundTripResult{response: response, err: err}
 	}()
 

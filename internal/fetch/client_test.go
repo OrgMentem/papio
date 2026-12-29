@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -26,6 +27,44 @@ func metadataPolicy() Policy {
 		HeaderTimeout:  time.Second,
 		BodyTimeout:    time.Second,
 		MaxRedirects:   2,
+	}
+}
+
+func TestSecureHTTPClientHopDeadline(t *testing.T) {
+	for _, delay := range []time.Duration{200 * time.Millisecond, 2 * time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				policy := metadataPolicy()
+				policy.HeaderTimeout = time.Second / 10
+				client, err := NewSecureHTTPClient(policy, publicTestResolver{}, roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+				}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				settled := make(chan struct{})
+				client = client.WithHopObserver(func(context.Context) (func(bool, int, http.Header), error) {
+					return func(bool, int, http.Header) {
+						time.Sleep(delay)
+						close(settled)
+					}, nil
+				})
+				req, err := http.NewRequestWithContext(t.Context(), "GET", "https://provider.test/data", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				resp, err := client.Do(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				if (err == nil) != (delay < policy.Timeout) || time.Since(start) != min(delay, policy.Timeout) {
+					t.Errorf("hop took %s, error %v, accounting delay %s", time.Since(start), err, delay)
+				}
+				<-settled
+				synctest.Wait()
+			})
+		})
 	}
 }
 

@@ -135,6 +135,55 @@ func TestSharedConcurrentLastCredit(t *testing.T) {
 	}
 }
 
+func TestSharedCreditCommitChecksDayAfterContentionProbe(t *testing.T) {
+	now := time.Date(2026, 12, 1, 23, 59, 59, 0, time.UTC)
+	m := isolatedManager(t, t.TempDir(), &now)
+	ctx := t.Context()
+	req := EgressRequest{Source: "openalex", Identity: "anonymous", Credits: 1, Receipt: &EgressReceipt{}}
+	tomorrow := now.Add(time.Second)
+	now = tomorrow
+	if err := m.ObserveLimit(ctx, req.Source, req.Identity, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CommitEgress(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	now = tomorrow.Add(-time.Second)
+	m.contention = func(context.Context, string) (bool, error) {
+		now = tomorrow
+		return false, nil
+	}
+	req.JobID = "waiting"
+	var exceeded *ErrExceeded
+	if err := m.CommitEgress(ctx, req); !errors.As(err, &exceeded) || !exceeded.Until.Equal(nextUTCMidnight(tomorrow)) {
+		t.Fatalf("old day's balance authorized egress after midnight: %v", err)
+	}
+}
+
+func TestSharedHopRefundAcrossMidnight(t *testing.T) {
+	now := time.Date(2026, 12, 1, 23, 59, 59, 0, time.UTC)
+	m := isolatedManager(t, t.TempDir(), &now)
+	p := config.Source{Enabled: true}
+	ctx := t.Context()
+	day, err := m.RecordRequest(ctx, "metadata", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	if _, err := m.RecordRequest(ctx, "metadata", p); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RefundRequest(ctx, "metadata", p, day); err != nil {
+		t.Fatal(err)
+	}
+	for date, want := range map[string]int{day: 0, utcDay(now): 1} {
+		var got int
+		if err := m.db.QueryRowContext(ctx, `SELECT requests FROM provider_requests WHERE utc_day = ?`, date).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s: requests = %d, %v; want %d", date, got, err, want)
+		}
+	}
+}
+
 func TestSharedInvalidDirectoryNeverFallsBack(t *testing.T) {
 	s, err := store.Open(t.Context(), storetest.DataDir(t))
 	if err != nil {
