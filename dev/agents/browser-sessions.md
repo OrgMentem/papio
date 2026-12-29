@@ -57,9 +57,12 @@ Read this reference before work in this area. Paths in code spans and commands a
   occupied by real work; `not_permitted` = the provider host grant is missing;
   `nav_failed: browser session disconnected …` = the transport teardown above, not a
   provider problem.
-- **"Offered" is not "driving": a `job_accept` with `disposition: "queued"` means the
-  browser holds no surface for that job.** The daemon tracks it in `queuedOffers`. A
-  requires-auth offer that reaches a worker without release evidence (after a reload,
+- **"Offered" is not "driving".** A `job_accept` with `disposition: "queued"`
+  gives up the drive slot. With `yield_offer_id`, a worker can keep the tab
+  while it waits for site permission. Do not assume that the tab closed or
+  that a new offer is necessary. The daemon tracks ordinary queued offers in
+  `queuedOffers`. A requires-auth offer that reaches a worker without
+  release evidence (after a reload,
   say) becomes a tabless `engagement_required` park, and with `handoff_link_v1` the
   extension keeps no URL for it; the extension's own evidence drain skips it by design,
   so only a daemon re-offer moves it. Any daemon rule that assumes an offered job carries

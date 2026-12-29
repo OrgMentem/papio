@@ -25,8 +25,11 @@ jq '{run_queued_only, repeated_auth, snapshot_differences}' "$PRIVATE_DIR/trace.
 python3 scripts/cohort-trace.py --job 1 "$REPORT" "$DATA_DIR/papio.db"
 ```
 
-Job numbers start at 1 in report order. The timeline follows database
-sequence order and gives milliseconds from the start of the run. A paper
+Job numbers start at 1 in report order. `rows_without_job_id` lists rows
+where submission failed, had an uncertain outcome or ended in cancellation
+without a recorded job. Check the journal before retrying those papers.
+The timeline follows database sequence order and gives milliseconds from
+the start of the run. A paper
 can leave the queue after the runner records its result, while other papers
 still run. `snapshot_differences` compares those observations with the
 whole run. It does not prove why a paper waited or who took an action.

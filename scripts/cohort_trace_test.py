@@ -82,6 +82,16 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(report['jobs_with_event'], {'needs_review': 1, 'ready': 1})
         self.assertEqual(report['occurrences'], {'needs_review': 2, 'ready': 1})
 
+    def test_ambiguous_submission_does_not_renumber_or_claim_a_job(self):
+        self.report['results'].insert(0, dict(outcome='submit_ambiguous'))
+        result = trace(self.report, self.db)
+        self.assertEqual(result['rows_without_job_id'], [1])
+        self.assertEqual(result['jobs'], 2)
+        self.assertEqual(result['snapshot_differences'][0]['job'], 2)
+        self.assertEqual(result['events'][0]['job'], 3)
+        with self.assertRaisesRegex(ValueError, 'submission journal'):
+            module['show_job'](result, 1)
+
     def test_missing_evidence_is_not_idle(self):
         self.report['results'].append(dict(job_id='absent'))
         with self.assertRaisesRegex(ValueError, 'events missing'):
