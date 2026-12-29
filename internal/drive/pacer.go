@@ -849,6 +849,15 @@ func (p *Pacer) inFlight(ctx context.Context, now time.Time, open job.EventRecor
 	if queued {
 		return nil, nil
 	}
+	if slices.ContainsFunc(after, reservationDeadline) {
+		events, err := p.Jobs.JobEventsAfter(ctx, open.JobID, 0)
+		if err != nil {
+			return nil, err
+		}
+		if queuedReservationLapsed(events, open.Seq, now.Add(-p.config().Drive.EffectiveSignInWait())) {
+			return nil, nil
+		}
+	}
 	row, err := p.Jobs.Get(ctx, open.JobID)
 	if err != nil || row.State != job.StateAwaitingHuman {
 		// A job that disappeared or moved on no longer holds the browser.
@@ -869,6 +878,38 @@ func (p *Pacer) inFlight(ctx context.Context, now time.Time, open job.EventRecor
 	}
 	action, _ := open.Detail["action"].(string)
 	return &InFlight{JobID: open.JobID, Action: action, OpenedAt: openedAt.UTC().Format(time.RFC3339)}, nil
+}
+
+func reservationDeadline(event job.EventRecord) bool {
+	return event.Kind == job.AuthenticationClaimReleasedEvent &&
+		event.Detail["reason"] == job.ClaimReleaseReservationDeadline &&
+		event.Detail["state"] == string(job.AuthenticationEntryLeaseReserved) &&
+		event.Detail["effect_in_flight"] == false
+}
+
+// Focus can reuse a queued offer without a second accept. If the only
+// browser activity since that accept was a reservation that timed out,
+// stop charging the focus after the full sign-in wait. Even a bound
+// reservation can lapse; this is not evidence that the tab was lost.
+// Leave the binding, gates and independent live-work checks intact.
+func queuedReservationLapsed(events []job.EventRecord, openSeq int64, cutoff time.Time) bool {
+	released, reserved := false, false
+	for _, event := range slices.Backward(events) {
+		switch {
+		case event.Seq > openSeq && !released && reservationDeadline(event):
+			released = true
+		case event.Seq > openSeq && released && !reserved && event.Kind == job.AuthenticationClaimReservedEvent:
+			if event.At.After(cutoff) {
+				return false
+			}
+			reserved = true
+		case event.Kind == "browser.job_accept":
+			return reserved && event.Seq < openSeq && event.Detail["disposition"] == job.JobAcceptDispositionQueued
+		case strings.HasPrefix(event.Kind, "browser."), event.Kind == "job.retry_requested":
+			return false
+		}
+	}
+	return false
 }
 
 // nextCandidate walks open actions oldest first and returns the first one the

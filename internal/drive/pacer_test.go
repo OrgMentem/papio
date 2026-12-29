@@ -233,6 +233,58 @@ func TestPacerQueuedReplyReleasesOnlyTheTablessWait(t *testing.T) {
 	}
 }
 
+func TestPacerQueuedFocusReservationDeadline(t *testing.T) {
+	for _, mode := range []string{"late peer", "driving", "effect", "renewed", "late login", "late drive", "live claim"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t, true)
+			id := h.park("queued", "10.1000/queued", handoffKind)
+			record := func(kind string, detail map[string]any) {
+				t.Helper()
+				if err := h.jobs.RecordEvent(t.Context(), id, kind, detail); err != nil {
+					t.Fatal(err)
+				}
+			}
+			disposition := job.JobAcceptDispositionQueued
+			if mode == "driving" {
+				disposition = "driving"
+			}
+			record("browser.job_accept", map[string]any{"disposition": disposition})
+			h.run()
+			reserved := time.Now()
+			h.appendEventAt(id, job.AuthenticationClaimReservedEvent, reserved)
+			record(job.AuthenticationClaimReleasedEvent, map[string]any{
+				"reason": job.ClaimReleaseReservationDeadline, "state": "reserved",
+				"bound": true, "effect_in_flight": mode == "effect",
+			})
+			h.clock = reserved.Add(h.pacer.Config.Drive.EffectiveSignInWait() - time.Second)
+			if h.status().InFlight == nil {
+				t.Fatal("released the focus inside the sign-in wait")
+			}
+			h.clock = h.clock.Add(time.Minute)
+			switch mode {
+			case "renewed":
+				h.appendEventAt(id, job.AuthenticationClaimReservedEvent, h.clock)
+			case "late login":
+				h.appendEventAt(id, "browser.auth_pending", h.clock)
+			case "late drive":
+				h.appendEventAt(id, "browser.job_accept", h.clock)
+			case "live claim":
+				seedBusyClaim(t, h, id, h.clock.Add(time.Minute))
+			}
+			h.run()
+			peer := h.park("late", "10.2000/late", handoffKind)
+			h.run()
+			want := []string{id}
+			if mode == "late peer" {
+				want = append(want, peer)
+			}
+			if got := h.browser.openedJobs(); !slices.Equal(got, want) {
+				t.Fatalf("opened %v, want %v; status %+v", got, want, h.status())
+			}
+		})
+	}
+}
+
 func TestPacerRespectsTheHourlyBound(t *testing.T) {
 	h := newHarness(t, true)
 	h.pacer.Config.Drive.MaxOpensPerHour = 2
