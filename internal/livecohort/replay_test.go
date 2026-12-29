@@ -78,6 +78,59 @@ func TestReplayStopsAndCosts(t *testing.T) {
 	}
 }
 
+func TestReplayReconciledSkipConfirmsJobWithoutMeasuringIt(t *testing.T) {
+	first := historical(t, "first", "01", Result{Key: "a", Request: "a", Expected: bench.AutonomousReady, Outcome: SubmitAmbiguous})
+	second, err := DecodeHistory([]byte(`{"run_id":"second","cohort_id":"test","started_at":"2026-01-02T00:00:00Z","finished_at":"2026-01-02T00:00:01Z","measured":0,"skipped":[{"key":"a","job_id":"recovered"},{"key":"b"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := ReplayHistory([]HistoricalRun{first, second}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(h.NeverSubmitted, []string{"b"}) || !slices.Equal(h.NoFreshMatch, []string{"a"}) ||
+		len(h.Timeline[1].Stops) != 0 || h.Timeline[1].Efficiency.Samples != 0 {
+		t.Fatalf("recovered job counted as missing or measured: %+v", h)
+	}
+}
+
+func TestReplayCorrectedWorkUsage(t *testing.T) {
+	d := correctionDaemon("ready")
+	request := cohortEvent("browser.agent_decision_requested", nil)
+	decision := cohortEvent("browser.agent_decision_completed", map[string]any{"outcome": "decision"})
+	stale := cohortEvent("browser.agent_decision_completed", map[string]any{"outcome": "stale"})
+	original := &d.states["job_original"][0]
+	original.Events = append([]map[string]any{request, stale, request, decision}, original.Events...)
+	child := &d.states["job_child"][0]
+	child.Events = append(child.Events, request, decision)
+	row := runWith(t, d, cohortOf(work("original", bench.ReadyAfterHumanBoundary)), nil).Results[0]
+	row.VerifiedFullText = true
+	row.ArtifactSHA256 = strings.Repeat("a", 64)
+	row.Audit = &PDFAudit{Bytes: AuditIntact, Identity: AuditMatch}
+	h, err := ReplayHistory([]HistoricalRun{historical(t, "one", "01", row)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []Usage{h.Timeline[0].Efficiency, h.Preview(panelFixture("original"))} {
+		if u.Spend != 3 || u.Requests != 3 || u.Decisions != 2 || u.RequestsPerMatch == nil || *u.RequestsPerMatch != 3 {
+			t.Fatalf("incorrect usage for corrected work: %+v", u)
+		}
+	}
+	if q := h.Timeline[0].Stops[0].Queue; q.ModelRequests != 1 || q.ModelDecisions != 1 {
+		t.Fatalf("original job contaminated replacement queue: %+v", q)
+	}
+	row.PredecessorUsage = nil
+	h, err = ReplayHistory([]HistoricalRun{historical(t, "old", "02", row)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []Usage{h.Timeline[0].Efficiency, h.Preview(panelFixture("original"))} {
+		if u.Samples != 0 || !slices.Equal(u.Unknown, []string{"original"}) || u.RequestsPerMatch != nil {
+			t.Fatalf("legacy report understated usage: %+v", u)
+		}
+	}
+}
+
 func TestReplayInterruptedPollDoesNotReplaceMeasuredUsage(t *testing.T) {
 	r := Result{Key: "a", Request: "a", Expected: bench.AutonomousReady, Outcome: TimedOut,
 		JobID: "first", FinalState: "resolving", SpentUSD: 0.25, BrowserQueue: queueProgress{ModelRequests: 2}}

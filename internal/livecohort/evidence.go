@@ -82,6 +82,10 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 	r.BrowserQueue = queueProgress{}
 	r.AgentGateRefusals = nil
 	q := &r.BrowserQueue
+	var usage modelUsage
+	if r.CorrectedJobID != "" {
+		r.PredecessorUsage = &r.originalModel
+	}
 	r.Cached, r.BrowserAdoption = false, false
 	r.Producer, r.ProducerBasis, r.AdapterID, r.AdapterVersion = "", "", "", ""
 	r.Interventions = nil
@@ -128,12 +132,6 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 			case "driving", nil, "": // Legacy peers omit the driving disposition.
 				q.DrivingAccepts++
 				q.Promoted = q.QueuedAccepts > 0
-			}
-		case "browser.agent_decision_requested":
-			q.ModelRequests++
-		case "browser.agent_decision_completed":
-			if d["outcome"] == "decision" {
-				q.ModelDecisions++
 			}
 		case "browser.agent_gate_refused":
 			gate, _ := d["gate"].(string)
@@ -191,8 +189,11 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 					adopting = false
 				}
 			}
+		default:
+			usage.observe(event)
 		}
 	}
+	q.ModelRequests, q.ModelDecisions = usage.Requests, usage.Decisions
 	q.QueuedOnly = q.QueuedAccepts > 0 && q.DrivingAccepts == 0
 }
 

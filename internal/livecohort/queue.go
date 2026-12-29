@@ -2,6 +2,23 @@
 
 package livecohort
 
+type modelUsage struct {
+	Requests  int `json:"model_requests"`
+	Decisions int `json:"model_decisions"`
+}
+
+func (m *modelUsage) observe(event map[string]any) {
+	switch event["kind"] {
+	case "browser.agent_decision_requested":
+		m.Requests++
+	case "browser.agent_decision_completed":
+		detail, _ := event["detail"].(map[string]any)
+		if detail["outcome"] == "decision" {
+			m.Decisions++
+		}
+	}
+}
+
 type queueProgress struct {
 	Offers              int  `json:"offers"`
 	Reoffers            int  `json:"reoffers"`

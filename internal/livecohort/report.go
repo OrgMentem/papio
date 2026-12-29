@@ -40,6 +40,10 @@ type Result struct {
 	CorrectedDOI   string  `json:"corrected_doi,omitempty"`
 	CorrectionNote string  `json:"correction_note,omitempty"`
 
+	// BrowserQueue describes only the observed job. A corrected work also
+	// carries the original job's usage once we observe the replacement.
+	PredecessorUsage *modelUsage `json:"predecessor_usage,omitempty"`
+
 	// Readiness, verified bytes, and destination receipts are distinct facts.
 	LateCompletion   bool   `json:"late_completion,omitempty"`
 	ArtifactSHA256   string `json:"artifact_sha256,omitempty"`
@@ -84,6 +88,7 @@ type Result struct {
 	RequestID string `json:"request_id,omitempty"`
 
 	originalSpend   float64
+	originalModel   modelUsage
 	originalActions []string
 	submittedAt     time.Time
 	// parkedSince is when this job was FIRST seen in a parking state, so a

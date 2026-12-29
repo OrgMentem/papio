@@ -24,13 +24,15 @@ func DecodeHistory(data []byte) (HistoricalRun, error) {
 	if err := json.Unmarshal(data, &h.Report); err != nil {
 		return h, err
 	}
+	type counters struct {
+		Requests  *int `json:"model_requests"`
+		Decisions *int `json:"model_decisions"`
+	}
 	var evidence struct {
 		Results []struct {
-			Spent *float64 `json:"spent_usd"`
-			Queue struct {
-				Requests  *int `json:"model_requests"`
-				Decisions *int `json:"model_decisions"`
-			} `json:"browser_queue"`
+			Spent       *float64 `json:"spent_usd"`
+			Queue       counters `json:"browser_queue"`
+			Predecessor counters `json:"predecessor_usage"`
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(data, &evidence); err != nil {
@@ -67,10 +69,16 @@ func DecodeHistory(data []byte) (HistoricalRun, error) {
 		}
 		seen[r.Key] = true
 		e := evidence.Results[i]
+		if p := r.PredecessorUsage; p != nil && (r.CorrectedJobID == "" || p.Requests < 0 || p.Decisions < 0) {
+			return h, fmt.Errorf("run %q: invalid predecessor usage for work %q", h.RunID, r.Key)
+		}
+		// Older corrected reports combine both jobs' spend but give only
+		// the replacement's queue. Do not interpret that as a free first job.
+		missingPrior := r.CorrectedJobID != "" && (e.Predecessor.Requests == nil || e.Predecessor.Decisions == nil)
 		// On interruption or an unreadable final poll the runner still emits
 		// zero-valued fields. Only a job snapshot establishes measured usage.
 		unobserved := r.Outcome == TimedOut && r.FinalState == "" && !r.LateCompletion
-		if unobserved || e.Spent == nil || e.Queue.Requests == nil || e.Queue.Decisions == nil {
+		if unobserved || missingPrior || e.Spent == nil || e.Queue.Requests == nil || e.Queue.Decisions == nil {
 			h.missing[r.Key] = true
 		}
 	}
@@ -127,6 +135,10 @@ func (u *Usage) add(r Result) {
 	u.Samples++
 	u.Requests += r.BrowserQueue.ModelRequests
 	u.Decisions += r.BrowserQueue.ModelDecisions
+	if p := r.PredecessorUsage; p != nil {
+		u.Requests += p.Requests
+		u.Decisions += p.Decisions
+	}
 	u.Spend += r.SpentUSD
 	if freshMatch(r) {
 		u.FreshMatches++
@@ -236,6 +248,9 @@ func ReplayHistory(runs []HistoricalRun, source *bench.Cohort) (Replay, error) {
 		}
 		s := Snapshot{RunID: h.RunID, StartedAt: h.StartedAt, Resolver: h.Resolver, Skipped: h.Skipped, JournalFailures: len(h.JournalFailures)}
 		for _, skip := range h.Skipped {
+			if skip.JobID != "" {
+				jobs[skip.Key] = true
+			}
 			if _, ok := works[skip.Key]; !ok {
 				works[skip.Key] = ""
 			}

@@ -53,6 +53,9 @@ func observeJob(ctx context.Context, opts Options, row *Result) (*api.JobDetailV
 				row.CorrectedDOI = doi
 				row.CorrectionNote = ""
 				row.originalSpend = detail.Job.SpentUSD
+				for _, event := range detail.Events {
+					row.originalModel.observe(event)
+				}
 				row.originalActions = allActionKinds(detail.Actions)
 				row.parkedSince = time.Time{}
 				return child, nil
