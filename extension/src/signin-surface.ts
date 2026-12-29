@@ -527,7 +527,8 @@ export class SignInLifecycle {
     now: number,
   ): Promise<boolean> {
     const awayAt = record.away_at;
-    if (awayAt === undefined) return false;
+    // The route belongs to the opener, not the child's sign-in document.
+    if (awayAt === undefined || record.page_tab_id !== undefined) return false;
     let tab: TabInfo;
     try {
       tab = await this.deps.tabs.get(record.tab_id);
@@ -559,7 +560,7 @@ export class SignInLifecycle {
   async tabActivated(tabID: number): Promise<void> {
     await this.serialize((records) => {
       for (const record of Object.values(records)) {
-        if (record.tab_id !== tabID) continue;
+        if ((record.page_tab_id ?? record.tab_id) !== tabID) continue;
         record.attended = true;
         record.activity_at = this.deps.now();
         // An away surface stays away until presence says the operator is
@@ -582,6 +583,7 @@ export class SignInLifecycle {
       return (
         record !== undefined &&
         record.tab_id === tabID &&
+        record.page_tab_id === undefined &&
         (record.phase === "open" ||
           record.phase === "attended" ||
           record.phase === "away") &&
@@ -619,9 +621,11 @@ export class SignInLifecycle {
   async tabNavigated(tabID: number): Promise<SignInSurfaceRecord | undefined> {
     return this.serialize((records) => {
       for (const record of Object.values(records)) {
-        if (record.tab_id !== tabID) continue;
+        if ((record.page_tab_id ?? record.tab_id) !== tabID) continue;
         record.last_navigation_at = this.deps.now();
-        return { ...record };
+        // The caller can cede the bound surface on typed navigation.
+        // Child activity must not transfer ownership of the opener.
+        return record.tab_id === tabID ? { ...record } : undefined;
       }
       return undefined;
     });

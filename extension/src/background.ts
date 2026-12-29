@@ -1821,6 +1821,9 @@ interface SignInRouteState {
    * recover a missed commit, unlike a wait on a publisher form or a
    * daemon-held park that may still show the original provider page. */
   signin_idp_wait?: true | undefined;
+  /** A second wait on the same offer can be a relay cycling through
+   * different tickets. Require a quiet landing before another return. */
+  signin_repeat?: true | undefined;
   /** The waiting tab committed a page off the identity provider and its
    * settle check has not decided yet. The check's timer dies with the worker;
    * recoverSignInWaits starts it again while this stands. */
@@ -5825,7 +5828,10 @@ export class Bridge {
    * records no wall and holds no institution's latch (`signin_unconfirmed`),
    * so the institution's next papers are woken now, not when this tab moves.
    * Its page asking for credentials later confirms it (confirmSignInWait). */
-  private async enterSignInWait(jobID: string, pageTabID: number, confirmed = true, observedURL?: string, settled = true): Promise<void> {
+  private async enterSignInWait(
+    jobID: string, pageTabID: number, confirmed = true, observedURL?: string,
+    settled = true, quiet = false,
+  ): Promise<void> {
     const job = findByJob(this.store, jobID);
     if (job === undefined) return;
     const origin = this.jobInstitutionOrigin(job);
@@ -5838,6 +5844,23 @@ export class Bridge {
     if (observedURL !== undefined && (await this.deps.tabs.get(pageTabID).catch(() => undefined))?.url !== observedURL) return;
     const live = findByJob(this.store, jobID);
     if (!live || live.tab_id !== job.tab_id || live.offered_at !== job.offered_at) return;
+    // After a return, a new ticket on the same offer often traverses
+    // the IdP without ever showing a document. Reserve the institution,
+    // but do not charge, focus or yield again for a loading event alone.
+    // A complete/title event still surfaces the wall immediately.
+    if (!quiet && !settled && observedURL !== undefined && live.status !== "auth_pending" &&
+        live.auth_started_ms !== undefined && pageTabID === live.tab_id) {
+      const epoch = this.staleRecoveryEpochs.get(jobID);
+      if (live.requires_auth) await this.markSignInRoute(jobID);
+      this.deps.setTimeout(() => {
+        const current = findByJob(this.store, jobID);
+        if (current?.tab_id !== pageTabID || current.offered_at !== live.offered_at ||
+            current.status !== live.status || this.staleRecoveryEpochs.get(jobID) !== epoch ||
+            !this.hasCurrentHello() || !this.holderRole() || !this.hasDelegatedAuthority(current)) return;
+        this.signInEvent(this.enterSignInWait(jobID, pageTabID, confirmed, observedURL, false, true));
+      }, SIGN_IN_SETTLE_MS);
+      return;
+    }
     // A loading IdP hop holds the latch immediately. Only a settled
     // wall (the same evidence as wall_observed) vetoes presence waivers
     // after the wait ends. Never erase a previous wall on a redirect.
@@ -5845,11 +5868,18 @@ export class Bridge {
     if (live.status !== "auth_pending") {
       const route: SignInRouteState = {
         signin_unconfirmed: confirmed ? undefined : true,
+        signin_repeat: live.auth_started_ms === undefined ? undefined : true,
         signin_idp_wait: observedURL && isAuthenticationURL(observedURL, live.ezproxy_origin) ? true : undefined,
       };
       await Promise.all([wall, this.update((s) => patchJob(s, jobID, {
         status: "auth_pending", auth_started_ms: this.deps.now(), ...route,
       } as Partial<ActiveJob>))]);
+      // The previous return released its surface record. Recreate it
+      // before yielding so a worker restart retains the actual page tab.
+      if (route.signin_repeat) {
+        await this.signIn.surfaceOpened(jobID, job.tab_id, this.surfaces.tabLedgerCache?.[String(job.tab_id)]?.binding_id);
+        if (pageTabID !== job.tab_id) await this.signIn.notePageTab(jobID, pageTabID);
+      }
       this.send("auth_pending", {}, jobID);
       await this.noteAuthAttempt(jobID, job.tab_id);
       await this.surfaceWorkTab(pageTabID);
@@ -5909,11 +5939,12 @@ export class Bridge {
    * rules. A slow redirect, unreadable page or second factor is not proof. */
   private async releaseFailedSignIn(job: ActiveJob, url: string): Promise<void> {
     const epoch = this.staleRecoveryEpochs.get(job.job_id);
-    const page = await this.signInPage(job.tab_id);
+    const pageTab = this.signInPageTabs.get(job.job_id) ?? job.tab_id;
+    const page = await this.signInPage(pageTab);
     if (!this.signInPageDead(page)) return;
-    const tab = await this.within(this.deps.tabs.get(job.tab_id), AGENT_V2_CALL_MS, undefined);
+    const tab = await this.within(this.deps.tabs.get(pageTab), AGENT_V2_CALL_MS, undefined);
     if (tab?.status !== "complete" || tab.url !== url || this.staleRecoveryEpochs.get(job.job_id) !== epoch ||
-        findByJob(this.store, job.job_id) !== job || this.signInPageTabs.has(job.job_id) ||
+        findByJob(this.store, job.job_id) !== job || (this.signInPageTabs.get(job.job_id) ?? job.tab_id) !== pageTab ||
         this.agentLoops.has(job.job_id) || !this.hasCurrentHello() || !this.holderRole() || !this.hasDelegatedAuthority(job)) return;
     const failure = /\b(?:stale request|request (?:has )?expired|authentication failed|too many redirects|invalid (?:saml )?(?:response|assertion))\b/i;
     if (!failure.test(tab.title ?? "") && !page.text.some(line => failure.test(line))) return;
@@ -6286,25 +6317,45 @@ export class Bridge {
     for (const { job_id: jobID } of [...this.store.activeJobs]) {
       const job = findByJob(this.store, jobID) as (ActiveJob & SignInRouteState) | undefined;
       if (job === undefined || job.tab_id < 0 || !this.hasDelegatedAuthority(job)) continue;
+      // A worker can sleep through the loading-only ticket's quiet timer.
+      // Re-read the live page, never a stored authentication URL.
+      if (job.status !== "auth_pending" && job.auth_started_ms !== undefined &&
+          job.signin_route_at !== undefined && this.deps.now() - job.signin_route_at >= SIGN_IN_SETTLE_MS &&
+          !this.agentLoops.has(jobID)) {
+        const tab = await this.within(this.deps.tabs.get(job.tab_id), AGENT_V2_CALL_MS, undefined);
+        if (tab?.url && findByJob(this.store, jobID) === job && isAuthenticationURL(tab.url, job.ezproxy_origin)) {
+          if (running === undefined) {
+            const pause = await this.requestSystemPause();
+            running = pause.ok && !pause.paused;
+          }
+          if (!running) return;
+          if (findByJob(this.store, jobID) === job && this.hasCurrentHello() && this.holderRole() &&
+              this.hasDelegatedAuthority(job) && !this.agentLoops.has(jobID))
+            await this.enterSignInWait(jobID, job.tab_id, true, tab.url, tab.status === "complete", true);
+          continue;
+        }
+      }
       if (job.signin_reissue !== undefined) this.signInEvent(this.reissueSignInRoute(jobID));
       if (job.status !== "auth_pending" || this.agentLoops.has(jobID)) continue;
       const deadPageOwed = job.signin_progress_at !== undefined && job.signin_dead_reissued !== true;
-      const checkFailure = job.signin_dead_reissued && !job.signin_unconfirmed &&
+      // A child has no route of its own to reissue. Never navigate its
+      // opener to repair it; inspect the child for explicit failure instead.
+      const pageTab = this.signInPageTabs.get(jobID) ?? job.tab_id;
+      const checkFailure = (job.signin_dead_reissued || pageTab !== job.tab_id) && !job.signin_unconfirmed &&
         this.effectGovernorOwner?.jobID !== `signin-dead:${jobID}` && job.signin_progress_at !== undefined &&
         this.deps.now() - job.signin_progress_at >= SIGN_IN_SETTLE_MS;
       if (job.signin_settle_owed !== true && !deadPageOwed && !job.signin_idp_wait && !checkFailure) continue;
-      const pageTab = this.signInPageTabs.get(jobID) ?? job.tab_id;
       // A check whose timer still runs in this worker needs no second one.
       if (this.signInSettles.has(pageTab)) continue;
       const tab = await this.within(this.deps.tabs.get(pageTab), AGENT_V2_CALL_MS, undefined);
       if (tab?.url === undefined) continue;
       // Only the page that says the request is stale: any other identity
       // provider page may be one the person is using.
-      const staleRequest = deadPageOwed && tab.status !== "loading" && isAuthenticationURL(tab.url, job.ezproxy_origin) &&
+      const staleRequest = pageTab === job.tab_id && deadPageOwed && tab.status !== "loading" && isAuthenticationURL(tab.url, job.ezproxy_origin) &&
         detectAuthFailure(tab.url, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? "");
       const missedReturn = job.signin_idp_wait && tab.status === "complete" &&
         tab.url.startsWith("https://") && !isNonLandingURL(tab.url, job.ezproxy_origin);
-      const failedRetry = checkFailure && pageTab === job.tab_id && tab.status === "complete" &&
+      const failedRetry = checkFailure && tab.status === "complete" &&
         isAuthenticationURL(tab.url, job.ezproxy_origin);
       if (job.signin_settle_owed !== true && !staleRequest && !missedReturn && !failedRetry) continue;
       if (running === undefined) {
@@ -20441,8 +20492,17 @@ export class Bridge {
     if (!job) {
       // A child tab that shows a job's sign-in page settles like the job's
       // own tab: a loaded page with no credential field ends the wait there.
-      if (change.status === "complete" && this.jobWaitingInPageTab(tabID) !== undefined) {
-        await this.settleSignInPage(tabID);
+      const waiting = this.jobWaitingInPageTab(tabID);
+      if (waiting?.status === "auth_pending") {
+        if (change.status === "loading" || change.url !== undefined) {
+          this.advanceStaleRecoveryEpoch(waiting.job_id);
+          this.signInSettles.delete(tabID);
+          await this.noteSignInProgress(waiting);
+        }
+        if (change.status === "complete") {
+          if ((waiting as SignInRouteState).signin_repeat) await this.onSignInCommit(tabID, tab.url);
+          else await this.settleSignInPage(tabID);
+        }
         return;
       }
       if (tab.openerTabId !== undefined && this.store.activeJobs.some(owner => owner.tab_id === tab.openerTabId && this.agentLoops.has(owner.job_id))) return;
@@ -20488,6 +20548,10 @@ export class Bridge {
         await this.observePublisherAccess(job, observedURL);
       return;
     }
+    // While a child owns the wait, opener redirects are neither progress
+    // nor evidence about the document the person is using.
+    if (job.status === "auth_pending" && this.signInPageTabs.has(job.job_id)) return;
+    if (change.status === "loading") this.signInSettles.delete(tabID);
     const staleRecoveryNavigationInFlight =
       change.status === "loading" &&
       this.staleRecoveryInFlightEpochs.has(job.job_id);
@@ -20627,6 +20691,10 @@ export class Bridge {
       // its durable latch. A child sign-in owns the return, not its opener.
       if (job.status === "auth_pending" && (this.signInPageTabs.has(job.job_id) ||
         (await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url)) return;
+      if (job.status === "auth_pending" && (job as SignInRouteState).signin_repeat) {
+        await this.onSignInCommit(tabID, url);
+        return;
+      }
       // A sign-in surface yielded its drive slot for the human wait; the
       // landing on the provider takes a slot back (or queues for one) whatever
       // path reports the return.
@@ -20886,6 +20954,7 @@ export class Bridge {
     await this.ready;
     const job = findByTab(this.store, tabID) ?? this.jobWaitingInPageTab(tabID);
     if (job === undefined || job.status !== "auth_pending") return;
+    if ((this.signInPageTabs.get(job.job_id) ?? job.tab_id) !== tabID) return;
     // Each commit replaces the pending check: an identity-provider hop drops
     // it, any other page starts a fresh one.
     if (isNonLandingURL(url, job.ezproxy_origin)) {
@@ -20928,6 +20997,7 @@ export class Bridge {
     await this.ready;
     const job = findByTab(this.store, tabID) ?? this.jobWaitingInPageTab(tabID);
     if (job === undefined || job.status !== "auth_pending") return;
+    if ((this.signInPageTabs.get(job.job_id) ?? job.tab_id) !== tabID) return;
     const epoch = this.staleRecoveryEpochs.get(job.job_id);
     const tab = await this.within(this.deps.tabs.get(tabID), AGENT_V2_CALL_MS, undefined);
     if (tab?.url === undefined) return;
@@ -21008,7 +21078,8 @@ export class Bridge {
           // The tab settled on a page that is not a sign-in page: this job no
           // longer holds its institution's latch.
           ...({ signin_route_at: undefined, signin_progress_at: undefined, signin_dead_reissued: undefined, signin_cookies_cleared: undefined,
-            signin_unconfirmed: undefined, signin_idp_wait: undefined, signin_settle_owed: undefined, signin_reissue: undefined } satisfies SignInRouteState),
+            signin_unconfirmed: undefined, signin_idp_wait: undefined, signin_repeat: undefined,
+            signin_settle_owed: undefined, signin_reissue: undefined } satisfies SignInRouteState),
         }),
       );
     } catch (error) {

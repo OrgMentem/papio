@@ -12589,6 +12589,8 @@ test("late tab events cannot reopen or finish another sign-in, but real reauthen
   expect(h.frames().filter(f => f.type === "auth_returned")).toHaveLength(1);
   await h.tabs.completeNavigation(tabID, article);
   expect(h.frames().filter(f => f.type === "auth_pending")).toHaveLength(2);
+  expect(h.frames().filter(f => f.type === "auth_returned")).toHaveLength(1);
+  await h.timers.filter(timer => timer.ms === 3_000).at(-1)!.fn();
   expect(h.frames().filter(f => f.type === "auth_returned")).toHaveLength(2);
 });
 
@@ -34682,6 +34684,75 @@ test("one sign-in per institution: a loading-only IdP redirect holds siblings on
   await h.bridge.requestCancel(first);
   await settle();
   expect(findByJob(h.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+});
+
+for (const hops of [23, 21]) {
+  test(`sign-in: ${hops} rotating tickets do not charge each relay as a login`, async () => {
+    const h = makeHarness();
+    await h.bridge.start();
+    const id = `job_tickets_${hops}`;
+    await h.port.inbound(jobOffer(id));
+    const tab = findByJob(h.backend.store, id)!.tab_id;
+    const frames = (type: string) => h.frames().filter(f => f.type === type);
+    for (let n = 0; n < hops; n++) {
+      h.clock.now += 8_000;
+      await h.tabs.userNavigate(tab, `${ONE_SIGNIN_IDP}&ticket=${n}`);
+      await h.tabs.completeNavigation(tab, `${ONE_SIGNIN_LANDING}?state=${n}`);
+      for (const timer of h.timers.splice(0)) if (timer.ms === 3_000) await timer.fn();
+      await settle();
+    }
+    expect(frames("auth_pending")).toHaveLength(1);
+    expect(frames("auth_returned")).toHaveLength(1);
+    // A real wall still takes the wait. The next relay opens in a child.
+    await h.tabs.userNavigate(tab, ONE_SIGNIN_IDP);
+    await h.tabs.completeNavigation(tab, ONE_SIGNIN_IDP);
+    expect(frames("auth_pending")).toHaveLength(2);
+    const child = 300;
+    h.tabs.seed({ id: child, openerTabId: tab, url: ONE_SIGNIN_IDP, status: "complete" });
+    await (Reflect.get(h.bridge, "enterSignInWait") as (id: string, tab: number) => Promise<void>).call(h.bridge, id, child);
+    await h.tabs.completeNavigation(tab, ONE_SIGNIN_LANDING);
+    for (let n = 0; n < hops; n++) {
+      await h.tabs.userNavigate(child, `${ONE_SIGNIN_IDP}&ticket=${n}`);
+      await h.tabs.completeNavigation(child, `${ONE_SIGNIN_LANDING}?state=${n}`);
+    }
+    const checks = h.timers.filter(t => t.ms === 3_000);
+    expect(checks.length).toBeGreaterThanOrEqual(hops);
+    for (const check of checks.slice(0, -1)) await check.fn();
+    expect(frames("auth_returned")).toHaveLength(1);
+    await checks.at(-1)!.fn();
+    await settle();
+    expect(frames("auth_returned")).toHaveLength(2);
+    expect(findByJob(h.backend.store, id)?.tab_id).toBe(child);
+  });
+}
+
+test("sign-in: a terminal child releases 18 waiting peers under the presence gate", async () => {
+  const first = "job_child_terminal";
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, first, { windows: true, idle: true });
+  await h.idle!.set("idle");
+  const tab = await firstWaitsAtSignIn(h, first);
+  h.tabs.seed({ id: 300, openerTabId: tab, url: ONE_SIGNIN_IDP, status: "complete" });
+  await (Reflect.get(h.bridge, "enterSignInWait") as (id: string, tab: number) => Promise<void>).call(h.bridge, first, 300);
+  const peers = Array.from({ length: 18 }, (_, i) => `job_peer_${i}`);
+  for (const id of peers) await offerRequiringAuth(h, id, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  h.clock.now += 1_000;
+  await h.tabs.userNavigate(300, ONE_SIGNIN_IDP);
+  await h.tabs.completeNavigation(300, ONE_SIGNIN_IDP);
+  const observed = { ok: true, text: ["Authentication failed"], controls: [], has_password: false, has_username: false, username_only_form: false };
+  h.deps.scripting.executeScript = async () => [{ result: { ...observed, has_password: true } }];
+  h.clock.now += 60_000;
+  await h.idle!.set("active");
+  await settle();
+  expect(peers.every(id => findByJob(h.backend.store, id)?.tab_id === -1)).toBe(true);
+  await h.idle!.set("idle");
+  h.deps.scripting.executeScript = async () => [{ result: observed }];
+  await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+  await h.idle!.set("active");
+  await settle();
+  expect(peers.filter(id => findByJob(h.backend.store, id)!.tab_id >= 0)).toHaveLength(1);
+  expect(h.frames().some(f => f.type === "auth_returned")).toBe(false);
 });
 
 test("a warm return during sign-in surfacing keeps the resumed provider drive", async () => {
