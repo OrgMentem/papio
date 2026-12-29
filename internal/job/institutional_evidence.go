@@ -263,23 +263,24 @@ func (js *Store) CurrentProfileEvidence(ctx context.Context, profileID string, p
 // a newer passive report must not hide a provider refusal or a reordered logout.
 func (js *Store) WarmProbeAfterSignOut(ctx context.Context, out ProfileEvidenceObservation) (bool, error) {
 	var found bool
-	err := js.S.DB().QueryRowContext(ctx, `WITH live AS (
-		SELECT verdict, source, producer_observed_at, daemon_received_at
-		FROM profile_evidence
-		WHERE institution_profile_id=? AND institution_profile_revision=?
-		  AND browser_holder_generation=? AND daemon_received_at > ?
-		  AND verdict IN ('signed_out','warm_verified')
+	// The profile can change after CurrentProfileEvidence. Check it again
+	// in the same snapshot as the probe, scanning the live window only once.
+	err := js.S.DB().QueryRowContext(ctx, `WITH evidence AS (
+		SELECT MAX(producer_observed_at) FILTER (
+		         WHERE verdict='warm_verified' AND source='probe'
+		           AND producer_observed_at <= daemon_received_at) AS warm,
+		       MAX(daemon_received_at) FILTER (WHERE verdict='signed_out') AS received,
+		       MAX(producer_observed_at) FILTER (WHERE verdict='signed_out') AS observed,
+		       COUNT(*) FILTER (WHERE verdict='signed_out' AND source<>'probe') AS refusals
+		FROM profile_evidence e
+		JOIN institution_profiles p ON p.id=e.institution_profile_id AND p.revision=e.institution_profile_revision
+		WHERE p.id=? AND p.revision=? AND (p.tombstoned_at IS NULL OR p.tombstoned_at='')
+		  AND e.browser_holder_generation=? AND e.daemon_received_at > ?
 	)
-	SELECT EXISTS (
-		SELECT 1 FROM live AS warm
-		WHERE warm.verdict='warm_verified' AND warm.source='probe'
-		  AND warm.producer_observed_at > ? AND warm.producer_observed_at <= warm.daemon_received_at
-		  AND NOT EXISTS (
-			SELECT 1 FROM live AS wall WHERE wall.verdict='signed_out'
-			  AND (wall.source <> 'probe' OR wall.daemon_received_at >= warm.producer_observed_at
-			       OR wall.producer_observed_at >= warm.producer_observed_at)
-		  ))`, out.InstitutionProfileID, out.InstitutionProfileRevision,
-		out.BrowserHolderGeneration, store.FormatTime(time.Now().Add(-ProfileEvidenceTTL)), out.DaemonReceivedAt).Scan(&found)
+	SELECT EXISTS (SELECT 1 FROM evidence
+		WHERE refusals=0 AND warm > received AND warm > observed AND warm > ?)`,
+		out.InstitutionProfileID, out.InstitutionProfileRevision, out.BrowserHolderGeneration,
+		store.FormatTime(time.Now().Add(-ProfileEvidenceTTL)), out.DaemonReceivedAt).Scan(&found)
 	return found, err
 }
 

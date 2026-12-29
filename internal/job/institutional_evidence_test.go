@@ -144,6 +144,44 @@ func TestProfileEvidenceReceiptTTLAndSignedOutRevokesWarm(t *testing.T) {
 	}
 }
 
+func TestProfileEvidenceReadinessRechecksLiveRevision(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	for _, id := range []string{"revised", "removed"} {
+		seedInstitutionProfile(t, js, id)
+		o := ProfileEvidenceObservation{
+			InstitutionProfileID: id, InstitutionProfileRevision: 1, BrowserHolderGeneration: 3,
+			ObservationID: id + "-out", Verdict: ProfileEvidenceSignedOut, Source: ProfileEvidenceProbe,
+		}
+		if err := js.RecordProfileEvidence(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+		out, ok, err := js.CurrentProfileEvidence(ctx, id, 1, 3)
+		if err != nil || !ok {
+			t.Fatalf("read sign-out for %s: ok=%v err=%v", id, ok, err)
+		}
+		o.ObservationID, o.Verdict = id+"-warm", ProfileEvidenceWarmVerified
+		if err := js.RecordProfileEvidence(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+		if warm, err := js.WarmProbeAfterSignOut(ctx, out); err != nil || !warm {
+			t.Fatalf("live profile %s: warm=%v err=%v", id, warm, err)
+		}
+
+		if id == "revised" {
+			_, err = js.S.DB().ExecContext(ctx, `UPDATE institution_profiles SET revision=2 WHERE id=?`, id)
+		} else {
+			_, err = js.S.DB().ExecContext(ctx, `UPDATE institution_profiles SET tombstoned_at=? WHERE id=?`, store.Now(), id)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warm, err := js.WarmProbeAfterSignOut(ctx, out); err != nil || warm {
+			t.Fatalf("%s profile kept old readiness: warm=%v err=%v", id, warm, err)
+		}
+	}
+}
+
 func TestProfileEvidenceIndependentProfilesSameSync(t *testing.T) {
 	js := testStore(t)
 	seedInstitutionProfile(t, js, "profile-sync-a")
