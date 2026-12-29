@@ -23705,7 +23705,21 @@ export class Bridge {
     const children = new Set<number>();
     // What each observation showed the model (agentV2View): the tab, the
     // host and path, and the view.
-    type View = { tabID: number; place: string; content: string };
+    type View = { tabID: number; place: string; content: string; controls: AgentPageObservation["controls"] };
+    const changedView = (before: View, after: View): string => {
+      const delta = after.controls.length - before.controls.length;
+      const changes: string[] = [];
+      if (delta) changes.push(`${delta > 0 ? "+" : ""}${delta} control${Math.abs(delta) === 1 ? "" : "s"}`);
+      for (const [index, control] of after.controls.entries()) {
+        if (control.expanded === undefined) continue;
+        const previous = before.controls[index];
+        if (previous?.role !== control.role || previous.label !== control.label ||
+            previous.expanded === undefined || previous.expanded === control.expanded) continue;
+        changes.push(`control ${index + 1} ${control.expanded ? "expanded" : "collapsed"}`);
+        if (changes.length === 3) break;
+      }
+      return changes.length ? `page changed: ${changes.join(", ")}` : "page changed";
+    };
     let view = undefined as View | undefined;
     // One line per step, oldest dropped first. An action's outcome shows only
     // at the next observation, so its key and the view it acted on wait in
@@ -24124,11 +24138,11 @@ export class Bridge {
       text.toLowerCase() === doi ? "doi" : text !== "" && text === job.expected?.title ? "title" : "institution";
     // Two decisions are the same action on the same control when the kind,
     // the control's role, label and link address, and the action's own
-    // fields match: control ids restart in each document. Kept in the
-    // worker, never sent.
+    // fields match. The view already compares controls in order, so position
+    // distinguishes identical siblings across reloads without retaining ids.
     const signatureOf = (action: AgentActionV2, observation: AgentObservationV2): string => {
-      const control = action.control === undefined ? undefined : observation.controls.find(entry => entry.id === action.control);
-      return JSON.stringify([action.kind, control?.role ?? "", control?.label ?? "", control?.href ?? "", action.option ?? -1,
+      const index = action.control === undefined ? -1 : observation.controls.findIndex(entry => entry.id === action.control);
+      return JSON.stringify([action.kind, index, action.option ?? -1,
         action.text === undefined ? "" : textSource(action.text), action.submit === true, action.direction ?? "", action.url ?? ""]);
     };
     // An explicit PDF download anchor (agentPage's "download" effect, on a
@@ -24429,12 +24443,12 @@ export class Bridge {
           return;
         }
         const where = bound.url === undefined ? "" : `${bound.url.hostname}${bound.url.pathname}`;
-        const seen: View = { tabID: bound.tabID, place: where, content: agentV2View(observed) };
+        const seen: View = { tabID: bound.tabID, place: where, content: agentV2View(observed), controls: observed.controls };
         if (pending !== undefined) {
           const before = pending.view;
           record(`${pending.key} -> ${seen.tabID !== before.tabID ? `opened ${where} in a new tab; now viewing it`
             : seen.place !== before.place ? `navigated to ${where}`
-            : seen.content !== before.content ? "page changed" : "no page change"}`);
+            : seen.content !== before.content ? changedView(before, seen) : "no page change"}`);
           pending = undefined;
         }
         view = seen;
@@ -24460,6 +24474,10 @@ export class Bridge {
           else {
             const count = (stalls.get(acted.signature) ?? 0) + 1;
             stalls.set(acted.signature, count);
+            if (count === AGENT_V2_REPEAT_LIMIT - 1) {
+              const last = history.pop();
+              record(`${last ? `${agentV2Text(last, 110)}. ` : ""}No progress twice. Another unchanged repeat ends this attempt. Choose a different route.`);
+            }
             if (count >= AGENT_V2_REPEAT_LIMIT) {
               stopAt("budget_exhausted", "failed", undefined, { detail: AGENT_V2_REPEAT_DETAIL });
               return;
@@ -24593,6 +24611,9 @@ export class Bridge {
         if (settle) {
           if (track !== undefined && this.downloads.get(jobID) === track) this.downloads.delete(jobID);
           if (started && !view && sameEpoch()) this.noteAgentAdmission(job, "no_observation");
+          if (ending.gate === "budget_exhausted" || ending.gate === "backend_unavailable") {
+            this.noteAgentAdmission(job, ending.gate);
+          }
           this.sendAgentGateV2(jobID, epoch, ending.gate, ending.blocked);
           // The attempt's end is on the job before any await on the daemon:
           // the successor offer that a settled epoch earns must not find this
@@ -25741,7 +25762,18 @@ export class Bridge {
           declineDownload("assisted jobs never cause a browser download");
           return;
         }
-        if (dl === undefined) return;
+        if (dl === undefined) {
+          // Classification alone cannot acquire the article. This is a
+          // decisive verdict, not an unknown page waiting for hydration.
+          if (permitted && !await permitted()) return;
+          const current = findByJob(this.store, jobID);
+          if (current?.tab_id === job.tab_id && current.generic_drive_epoch && job.generic_drive_epoch &&
+              this.genericEpochKey(jobID, current.generic_drive_epoch) === this.genericEpochKey(jobID, job.generic_drive_epoch) &&
+              !this.queuedDriveJobIDs.has(jobID) && !current.challenge_blocked && !current.needs_terms_consent) {
+            this.startAgentAfterRoute(jobID);
+          }
+          return;
+        }
         if (plan.method !== dl.method) {
           effectFailed(
             `plan method ${String(plan.method)} does not match the adapter's ${dl.method}`,

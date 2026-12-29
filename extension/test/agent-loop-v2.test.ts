@@ -245,7 +245,7 @@ test("wait on a page that is still loading observes again as soon as the page ch
   await h.tick();
   const second = await h.decision(2);
   expect(observationOf(second).controls.map(control => control.label)).toContain("Download");
-  expect(observationOf(second).history).toEqual(["wait -> page changed"]);
+  expect(observationOf(second).history).toEqual(["wait -> page changed: +1 control"]);
   await h.answer(second, { kind: "blocked", blocker: "other" });
   await h.settle();
 });
@@ -405,6 +405,92 @@ const plan = (kind: "article" | "login", method: "url" | null = "url") => ({
   revalidation: { target_cardinality: 1, max_selector_length: 100, max_wait_ms: 0 },
 });
 const downloadAdapter: AdapterSpec = { ...adapter, download: { selector: "a", requireKind: "article", method: "url" } };
+
+// Paired offline policy evaluation. The scripted chooser sees only the
+// observation. Score the DOM effect, not a predicted or fabricated download.
+const routes = {
+  text: `<button>Formats</button>`,
+  icon: `<button aria-label="Formats"><span>+</span></button>`,
+  nested: `<button><span>Formats</span></button>`,
+  menu: `<button aria-expanded="false" aria-haspopup="menu">Formats</button>`,
+  toolbar: `<div role="toolbar"><button>Formats</button></div>`,
+  title: `<button title="Formats" aria-label="Formats"></button>`,
+};
+const distractions = {
+  citation: `<button>Cite</button>`,
+  disabled: `<button disabled>Formats</button>`,
+  related: `<a href="/related?session=QSECRET">Related work</a>`,
+  search: `<input type="search" aria-label="Search">`,
+  sort: `<select aria-label="Order"><option>Recent</option></select>`,
+};
+for (const [layout, route] of Object.entries(routes)) {
+  for (const [noise, distractor] of Object.entries(distractions)) {
+    for (const mode of ["enabled", "no-v2", "no-backend", "no-telemetry"] as const) {
+      test(`article opportunity: ${layout}, ${noise}, ${mode}`, async () => {
+        const features = mode === "no-telemetry" ? v2Features :
+          [...(mode === "no-v2" ? v1Features : mode === "no-backend" ? [] : v2Features), admission];
+        const h = await harness({ features, adapters: [adapter], plan: () => plan("article", null),
+          job: { unknown_count: 0 }, html: `<title>Article</title><main>${distractor}<section>${route}</section></main>` });
+        const target = h.win.document.querySelector("section button")!;
+        target.addEventListener("click", () => {
+          target.setAttribute("aria-expanded", "true");
+          target.insertAdjacentHTML("afterend", `<button>Read article</button>`);
+        });
+        await h.classify();
+        await flush();
+        if (mode === "no-v2" || mode === "no-backend") {
+          expect(admissions(h).map(frame => frame["reason"])).toEqual(["adapter_selected",
+            mode === "no-v2" ? "v2_feature_missing" : "backend_feature_missing"]);
+          expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+          expect(h.pageCalls).toHaveLength(0);
+          return;
+        }
+        await h.started();
+        const first = await h.decision(1);
+        const choice = observationOf(first).controls.find(c => !c.disabled && c.label === "Formats")!;
+        await h.answer(first, { kind: "click", control: choice.id });
+        const second = await h.decisionAfterWaits(2);
+        expect(observationOf(second).controls.some(c => c.label === "Read article")).toBe(true);
+        expect(observationOf(second).history[0]).toContain("+1 control");
+        if (layout === "menu") expect(observationOf(second).history[0]).toContain("expanded");
+        expect(JSON.stringify(h.frames)).not.toContain("QSECRET");
+        await h.answer(second, { kind: "blocked", blocker: "other" });
+        await h.settle();
+        expect(h.of("agent_decide_request_v2")).toHaveLength(2);
+        expect(admissions(h).map(frame => frame["reason"])).toEqual(mode === "no-telemetry" ? [] : ["adapter_selected", "loop_started"]);
+      });
+    }
+  }
+}
+
+test("identical sibling buttons have separate repeat budgets and a warning before exhaustion", async () => {
+  const h = await harness({ features: [...v2Features, admission], html: `<main><button>More</button><button>More</button></main>` });
+  let frame = await firstDecision(h);
+  for (const [i, index] of [0, 0, 1, 0].entries()) {
+    const obs = observationOf(frame);
+    if (i === 2) expect(obs.history.at(-1)).toContain("different route");
+    await h.answer(frame, { kind: "click", control: obs.controls[index!]!.id });
+    await h.tick();
+    if (i < 3) frame = await h.decision(i + 2);
+  }
+  await h.settle();
+  expect(h.of("agent_decide_request_v2")).toHaveLength(4);
+  expect(admissions(h).at(-1)).toEqual({ ...epoch, reason: "budget_exhausted" });
+  expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["budget_exhausted"]);
+});
+
+for (const outcome of ["exhausted", "unavailable"] as const) {
+  test(`decision ${outcome} reports both the admission reason and the terminal gate`, async () => {
+    const h = await harness({ features: [...v2Features, admission] });
+    const frame = await firstDecision(h);
+    await h.reply(frame, "agent_decide_result_v2", { observation_revision: observationOf(frame).revision, outcome });
+    await h.settle();
+    const reason = outcome === "exhausted" ? "budget_exhausted" : "backend_unavailable";
+    expect(admissions(h).at(-1)).toEqual({ ...epoch, reason });
+    expect(gates(h).map(frame => frame.payload["gate"])).toEqual([reason]);
+    expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+  });
+}
 
 const refusedPlan = () => ({ assisted: "declared work evidence is missing",
   verdict: { kind: "article", adapter_id: adapter.id, adapter_version: adapter.version, evidence: [] } });

@@ -825,7 +825,7 @@ test("open repeated on the same new-tab link with no change ends the attempt at 
     await h.tick();
     if (repeat === 3) break;
     frame = await h.decision(repeat + 2);
-    lines.push(`open ${id} -> no page change`);
+    lines.push(`open ${id} -> no page change${repeat === 2 ? ". No progress twice. Another unchanged repeat ends this attempt. Choose a different route." : ""}`);
     expect(history(frame)).toEqual(lines);
   }
   // The third open that left the page as it was ends the attempt; the model
