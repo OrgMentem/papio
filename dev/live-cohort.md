@@ -14,6 +14,30 @@ and never tried. On 2026-09-19 the live store showed the cost of that blind
 spot: the last successful import was 2026-08-27, twenty-three days earlier, and
 no automated check had noticed.
 
+## Inspect the previous run first
+
+Use the report and the event database from the same run. The exporter opens
+the database read-only. It does not start a daemon or contact a publisher.
+
+```sh
+python3 scripts/cohort-trace.py "$REPORT" "$DATA_DIR/papio.db" > "$PRIVATE_DIR/trace.json"
+jq '{run_queued_only, repeated_auth, snapshot_differences}' "$PRIVATE_DIR/trace.json"
+```
+
+Job numbers start at 1 in report order. The timeline follows database
+sequence order and gives milliseconds from the start of the run. A paper
+can leave the queue after the runner records its result, while other papers
+still run. `snapshot_differences` compares those observations with the
+whole run. It does not prove why a paper waited or who took an action.
+
+## Share provider limits between isolated runs
+
+Set `PAPIO_PROVIDER_BUDGET_DIR` to the same absolute directory before
+starting each benchmark daemon and running `live-cohort`. Keep that directory
+outside the disposable job stores. The runner checks the running daemon
+before it submits work. If you leave the variable unset, the runner skips
+that check. Separate job stores alone do not give you separate provider quotas.
+
 ## Running it
 
 ```

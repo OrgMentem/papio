@@ -30,7 +30,9 @@ import (
 	"syscall"
 	"time"
 
+	"papio/internal/api"
 	"papio/internal/bench"
+	"papio/internal/budget"
 	"papio/internal/config"
 	"papio/internal/doctor"
 	"papio/internal/ipc"
@@ -159,6 +161,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := checkProviderBudget(ctx, caller, os.Getenv("PAPIO_PROVIDER_BUDGET_DIR")); err != nil {
+		fmt.Fprintln(os.Stderr, "live-cohort: no jobs submitted:", err)
+		os.Exit(1)
+	}
+
 	var evidence string
 	if *authenticated {
 		evidence, err = signInEvidence(ctx, caller, resolver)
@@ -262,6 +269,26 @@ func wireSafety(opts *livecohort.Options, dataDir, journalPath string, noStore b
 	}
 	opts.Journal = journal
 	return func() { _ = inspector.Close() }, nil
+}
+
+// The launcher and the running daemon can have different environments.
+// Check the daemon on the submission socket, not a separately resolved CLI.
+func checkProviderBudget(ctx context.Context, caller livecohort.Caller, dir string) error {
+	if dir == "" {
+		return nil
+	}
+	want, err := budget.ProviderBudgetDigest(dir)
+	if err != nil {
+		return fmt.Errorf("checking shared provider budget: %w", err)
+	}
+	var status api.DaemonStatusResult
+	if err := caller.Call(ctx, "daemon.status_v1", map[string]any{}, &status); err != nil {
+		return fmt.Errorf("cannot confirm the daemon's shared provider budget: %w", err)
+	}
+	if !status.ProviderBudgetShared || status.ProviderBudgetDigest != want {
+		return errors.New("start the daemon with the same PAPIO_PROVIDER_BUDGET_DIR as this run")
+	}
+	return nil
 }
 
 // probe fails fast when no daemon is listening, so a thirty-work run does
