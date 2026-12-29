@@ -45,6 +45,7 @@ type Resolver struct {
 	email   string
 	baseURL string
 	maxBody int64
+	lookups lookupCache
 }
 
 var _ resolver.Resolver = (*Resolver)(nil)
@@ -89,6 +90,14 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 		return nil, nil
 	}
 
+	record, err := r.lookup(ctx, doi)
+	if err != nil || record == nil {
+		return nil, err
+	}
+	return candidatesFor(ctx, *record), nil
+}
+
+func (r *Resolver) fetch(ctx context.Context, doi string, prior *entry) (*entry, error) {
 	endpoint, err := r.endpointURL(doi)
 	if err != nil {
 		return nil, errors.New("unpaywall: invalid endpoint configuration")
@@ -101,6 +110,9 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 		return nil, errors.New("unpaywall: could not construct request")
 	}
 	req.Header.Set("Accept", "application/json")
+	if prior != nil && prior.etag != "" {
+		req.Header.Set("If-None-Match", prior.etag)
+	}
 
 	resp, err := r.client.Do(req)
 	if err != nil {
@@ -113,8 +125,10 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 		defer func() { _ = resp.Body.Close() }()
 	}
 	switch {
+	case resp.StatusCode == http.StatusNotModified && prior != nil && prior.etag != "":
+		return newEntry(prior.record, resp.Header, prior.etag), nil
 	case resp.StatusCode == http.StatusNotFound:
-		return nil, nil
+		return newEntry(nil, resp.Header, ""), nil
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return nil, errors.New("unpaywall: request was rejected (check the configured contact email and API access)")
 	case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests:
@@ -135,11 +149,29 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 	if !matchesDOI(record, doi) {
 		return nil, nil
 	}
+	// Keep the provider's best copy first, but do not let publisher variants
+	// crowd a repository copy out of the three available PDF slots.
+	if record.IsOA && record.BestOALocation != nil && record.BestOALocation.HostType == "publisher" && pdfURL(record.BestOALocation) != "" {
+		for i := range record.OALocations {
+			loc := &record.OALocations[i]
+			if loc.HostType == "repository" && pdfURL(loc) != "" {
+				repo := *loc
+				copy(record.OALocations[1:i+1], record.OALocations[:i])
+				record.OALocations[0] = repo
+				break
+			}
+		}
+	}
+	return newEntry(&record, resp.Header, ""), nil
+}
+
+// Build fresh candidates and report the venue to each caller's own sink.
+func candidatesFor(ctx context.Context, record response) []resolver.Candidate {
 	// Before the open-access check: a paywalled record still names its journal.
 	resolver.ReportVenue(ctx, work.NewVenue(record.JournalName,
 		append([]string{record.JournalISSNL}, strings.Split(record.JournalISSNs, ",")...)...))
 	if !record.IsOA {
-		return nil, nil
+		return nil
 	}
 
 	resolved := resolvedWork(record)
@@ -172,7 +204,7 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 			candidates = append(candidates, candidate)
 		}
 	}
-	return candidates, nil
+	return candidates
 }
 
 func (r *Resolver) endpointURL(doi string) (*url.URL, error) {
