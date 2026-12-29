@@ -21,6 +21,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"papio/internal/budget"
@@ -82,10 +83,17 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	if err := admit(req.Context()); err != nil {
 		return nil, err
 	}
+	var resp *http.Response
+	var err error
 	if hops, ok := c.inner.(redirectAdmitter); ok {
-		return hops.DoAdmittingRedirects(req, admit)
+		resp, err = hops.DoAdmittingRedirects(req, admit)
+	} else {
+		resp, err = c.inner.Do(req)
 	}
-	return c.inner.Do(req)
+	if floor, ok := c.reserve.(Deferrer); ok && resp != nil {
+		observeRetryAfter(req.Context(), floor, c.source, c.policy, resp.StatusCode, resp.Header, time.Now())
+	}
+	return resp, err
 }
 
 // redirectAdmitter is an inner client that follows redirects itself and can
@@ -104,17 +112,56 @@ type Deferrer interface {
 	Defer(ctx context.Context, source string, policy config.Source, until time.Time) error
 }
 
+// HopObserver accounts for physical resolver traffic, even when multiple
+// logical operations share a request. Discovery's Client handles Retry-After
+// itself, so discovery needs only the counter here.
+func HopObserver(m *budget.Manager, source string, policy config.Source, retry bool) func(context.Context, int, http.Header) {
+	return func(ctx context.Context, status int, header http.Header) {
+		if retry {
+			observeRetryAfter(ctx, m, source, policy, status, header, time.Now())
+		}
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaDeferTimeout)
+		defer cancel()
+		if err := m.RecordRequest(writeCtx, source, policy); err != nil {
+			log.Printf("papio: %s could not record request: %v", source, err)
+		}
+	}
+}
+
+// Retry-After is an ordinary credential cooldown, not evidence that a daily
+// allowance ran out. In particular it must not authorize a credential switch.
+func observeRetryAfter(ctx context.Context, floor Deferrer, source string, policy config.Source, status int, header http.Header, now time.Time) {
+	if status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable {
+		return
+	}
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if value == "" {
+		return
+	}
+	var until time.Time
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		until = now.Add(time.Duration(min(seconds, uint64(budget.MaxDeferHorizon/time.Second))) * time.Second)
+	} else {
+		until, _ = http.ParseTime(value)
+	}
+	if !until.After(now) {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaDeferTimeout)
+	defer cancel()
+	if err := floor.Defer(writeCtx, source, policy, until); err != nil {
+		log.Printf("papio: %s could not record Retry-After: %v", source, err)
+	}
+}
+
 // Observer wraps an HTTP client and converts a provider's own daily-budget
 // headers into a durable "<source>_quota" deferral, so a keyed identity lands
 // softly at a floor instead of sprinting into a day-long block. Unlike Client
 // it never refuses a request itself — only future ones.
 //
 // It reads OpenAlex X-RateLimit-* headers on every response. A
-// bare 429 is deliberately ignored: OpenAlex answers both an exhausted daily
-// budget and a burst past its ~100-requests-per-second ceiling with 429, and
-// the two are indistinguishable from the status and Retry-After alone. A
-// rate-ceiling 429 flows through the caller's ordinary TemporaryError/Defer
-// path under the bare source name, like any other retryable HTTP failure.
+// 429 alone cannot distinguish quota exhaustion from a burst. Persist
+// Retry-After separately under the bare source, including for discovery.
 type Observer struct {
 	inner           HTTPClient
 	floor           QuotaFloorController
@@ -253,6 +300,7 @@ func (o *Observer) observe(req *http.Request, resp *http.Response) {
 	h := parseOpenAlexRateLimit(resp)
 	// Close the quota gate before any blocking credit-observation write.
 	o.observeQuotaFloor(req, served, identity, h)
+	observeRetryAfter(req.Context(), o.floor, o.source, served, resp.StatusCode, resp.Header, o.now())
 	o.observeCreditSignals(req, identity, h)
 }
 

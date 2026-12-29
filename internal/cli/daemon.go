@@ -217,8 +217,12 @@ func newDaemonCommand(opt *options) *cobra.Command {
 		Short: "Check the running daemon without autostarting one",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var result daemonPingResult
-			if err := callExisting(cmd.Context(), "ping", &result); err != nil {
+			var result api.DaemonStatusResult
+			err := callExisting(cmd.Context(), "daemon.status_v1", &result)
+			if isUnknownMethod(err) {
+				err = callExisting(cmd.Context(), "ping", &result)
+			}
+			if err != nil {
 				if down, unreachable := daemonDownState(opt, socket, err); unreachable {
 					return down
 				}

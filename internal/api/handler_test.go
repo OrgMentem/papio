@@ -24,6 +24,7 @@ import (
 	"papio/internal/app"
 	"papio/internal/batch"
 	"papio/internal/bootstrap"
+	"papio/internal/budget"
 	"papio/internal/config"
 	"papio/internal/discovery"
 	"papio/internal/drive"
@@ -593,6 +594,36 @@ func TestRouterRetryAndStrictEmptyParams(t *testing.T) {
 	}
 	if rpcErr := callMethod(t, router, "ping", map[string]bool{"unexpected": true}, nil); rpcErr == nil || rpcErr.Code != "invalid_argument" {
 		t.Fatalf("ping unknown params error = %+v", rpcErr)
+	}
+}
+
+func TestDaemonStatusProvesRunningBudgetWithoutWideningPing(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PAPIO_PROVIDER_BUDGET_DIR", dir)
+	system := testSystem(t)
+	t.Setenv("PAPIO_PROVIDER_BUDGET_DIR", t.TempDir())
+	router := Router(system)
+	want, err := budget.ProviderBudgetDigest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status DaemonStatusResult
+	if rpcErr := callMethod(t, router, "daemon.status_v1", struct{}{}, &status); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if !status.ProviderBudgetShared || status.ProviderBudgetDigest != want || status.Status != "ok" {
+		t.Fatalf("status = %+v", status)
+	}
+	if rpcErr := callMethod(t, router, "daemon.status_v1", map[string]int{"unexpected": 1}, nil); rpcErr == nil || rpcErr.Code != "invalid_argument" {
+		t.Fatalf("unexpected status parameter: %v", rpcErr)
+	}
+	system.Updates = nil
+	var legacy map[string]any
+	if rpcErr := callMethod(t, router, "ping", struct{}{}, &legacy); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if legacy["provider_budget_digest"] != nil || legacy["provider_budget_shared"] != nil {
+		t.Fatalf("ping shape changed: %v", legacy)
 	}
 }
 

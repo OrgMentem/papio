@@ -261,7 +261,7 @@ var commandClassification = map[string]commandClass{
 	"papio daemon install":             {kind: kindStructured, rpcMethods: []string{"daemon.shutdown"}},
 	"papio daemon supervise":           {kind: kindNone},
 	"papio daemon stop":                {kind: kindStructured, rpcMethods: []string{"daemon.shutdown"}},
-	"papio daemon status":              {kind: kindStructured, rpcMethods: []string{"ping"}},
+	"papio daemon status":              {kind: kindStructured, rpcMethods: []string{"daemon.status_v1", "ping"}},
 	"papio native-host":                {kind: kindNone},
 	"papio native-host install":        {kind: kindStructured},
 	"papio native-host uninstall":      {kind: kindStructured},

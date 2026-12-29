@@ -1,0 +1,153 @@
+// Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+
+package budget
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"papio/internal/config"
+	"papio/internal/store"
+	"papio/internal/store/storetest"
+)
+
+func isolatedManager(t *testing.T, dir string, now *time.Time) *Manager {
+	t.Helper()
+	s, err := store.Open(t.Context(), storetest.DataDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	m, err := Open(t.Context(), s, dir, WithNow(func() time.Time { return *now }), WithCreditPolicy(func(string) CreditPolicy {
+		return CreditPolicy{DailyCreditFraction: 1}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	return m
+}
+
+func TestSharedRestartKeepsLimitsRequestsAndPacingWithoutJobData(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	dir := filepath.Join(t.TempDir(), "quota #1%")
+	a := isolatedManager(t, dir, &now)
+	p := config.Source{Enabled: true, APIKey: "private-test-key", RatePerSec: 0.016, Burst: 1}
+	if err := a.Acquire(ctx, "slow", p, 0); err != nil {
+		t.Fatal(err)
+	}
+	req := EgressRequest{Source: "openalex", Identity: IdentityFor(p), Credits: 10, JobID: "local-job", Receipt: &EgressReceipt{}}
+	if err := a.ObserveLimit(ctx, req.Source, req.Identity, 20, true); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := a.CommitEgress(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.RefundEgress(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	until := now.Add(time.Hour)
+	if err := a.Defer(ctx, QuotaSourceName(req.Source), p, until); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b := isolatedManager(t, dir, &now)
+	if b.SharedDigest() == "" || b.SharedDigest() != a.SharedDigest() {
+		t.Fatal("shared ledger identity changed")
+	}
+	var count int
+	if err := b.db.QueryRowContext(ctx, `SELECT requests FROM provider_requests WHERE source='openalex'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("physical requests after refund = %d, %v", count, err)
+	}
+	for _, query := range []string{`SELECT count(*) FROM main.sqlite_schema WHERE name LIKE '%job%'`, `SELECT count(*) FROM local.job_credit_share`} {
+		if err := b.db.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("job information crossed stores: %s: %d, %v", query, count, err)
+		}
+	}
+	var deferred *ErrDeferred
+	if err := b.CommitEgress(ctx, req); !errors.As(err, &deferred) || !deferred.Quota || !deferred.Until.Equal(until) {
+		t.Fatalf("quota lost on restart: %v", err)
+	}
+	if err := b.Acquire(ctx, "slow", p, 0); !errors.As(err, &deferred) || !deferred.Advisory {
+		t.Fatalf("restart minted a fresh burst: %v", err)
+	}
+	now = until
+	if err := b.Acquire(ctx, "slow", p, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ObserveLimit(ctx, req.Source, req.Identity, 100, true); err != nil {
+		t.Fatal(err)
+	}
+	status, err := b.CreditStatus(ctx, req.Source)
+	if err != nil || status.Denominator != 20 || status.Committed != 10 {
+		t.Fatalf("credit state = %+v, %v", status, err)
+	}
+	if err := b.CommitEgress(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	var exceeded *ErrExceeded
+	if err := b.CommitEgress(ctx, req); !errors.As(err, &exceeded) {
+		t.Fatalf("observed limit not enforced: %v", err)
+	}
+}
+
+func TestSharedConcurrentLastCredit(t *testing.T) {
+	now := time.Now().UTC()
+	dir := t.TempDir()
+	a, b := isolatedManager(t, dir, &now), isolatedManager(t, dir, &now)
+	ctx := t.Context()
+	if err := a.ObserveLimit(ctx, "openalex", "anonymous", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	results := make(chan error, 2)
+	for _, m := range []*Manager{a, b} {
+		wg.Go(func() {
+			results <- m.CommitEgress(ctx, EgressRequest{Source: "openalex", Identity: "anonymous", Credits: 1, JobID: "local"})
+		})
+	}
+	wg.Wait()
+	close(results)
+	var admitted, refused int
+	for err := range results {
+		var exceeded *ErrExceeded
+		switch {
+		case err == nil:
+			admitted++
+		case errors.As(err, &exceeded):
+			refused++
+		default:
+			t.Fatal(err)
+		}
+	}
+	if admitted != 1 || refused != 1 {
+		t.Fatalf("admitted %d, refused %d", admitted, refused)
+	}
+}
+
+func TestSharedInvalidDirectoryNeverFallsBack(t *testing.T) {
+	s, err := store.Open(t.Context(), storetest.DataDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"relative", file} {
+		if _, err := Open(context.Background(), s, dir); err == nil {
+			t.Fatalf("opened %q", dir)
+		}
+	}
+}

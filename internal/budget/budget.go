@@ -1,9 +1,8 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
 // Package budget gates source calls with an in-memory token bucket plus a
 // durable monthly spend/retry window keyed by (source, quota identity). The
-// database is authoritative across daemon restarts; tokens are deliberately
-// process-local (a restart may grant one fresh burst, never more than the
-// configured monetary budget).
+// database is authoritative across daemon restarts. Ordinary installs keep
+// tokens in process; isolated runs with a shared ledger also persist tokens.
 package budget
 
 import (
@@ -163,7 +162,8 @@ type Snapshot struct {
 
 // Manager coordinates source gates for one daemon process.
 type Manager struct {
-	db *sql.DB
+	db           *sql.DB
+	sharedDigest string
 
 	mu sync.Mutex
 	// limiters is keyed by source name alone, deliberately unlike the durable
@@ -308,6 +308,20 @@ func (m *Manager) Acquire(ctx context.Context, source string, policy config.Sour
 		}
 		if err := sleepContext(ctx, snap.NextAllowedAt.Sub(now)); err != nil {
 			return err
+		}
+	}
+	if m.sharedDigest != "" {
+		// The shared bucket spends its token in the reservation transaction.
+		// A concurrent daemon can win a refill, so retry only inside this deadline.
+		for {
+			err := m.reservePolicy(ctx, source, identity, policy, estimatedCost)
+			var deferred *ErrDeferred
+			if !errors.As(err, &deferred) || !deferred.Advisory || deferred.Until.After(deadline) {
+				return err
+			}
+			if err := sleepContext(ctx, deferred.Until.Sub(m.now())); err != nil {
+				return err
+			}
 		}
 	}
 	if err := m.takeToken(ctx, source, identity, policy.RatePerSec, policy.Burst, deadline); err != nil {
@@ -549,6 +563,11 @@ func (m *Manager) refundToken(rate float64, burst int, source string) {
 }
 
 func (m *Manager) reserve(ctx context.Context, source, identity string, limit, cost float64) error {
+	return m.reservePolicy(ctx, source, identity, config.Source{MaxCostUSD: limit}, cost)
+}
+
+func (m *Manager) reservePolicy(ctx context.Context, source, identity string, policy config.Source, cost float64) error {
+	limit := policy.MaxCostUSD
 	now := m.now().UTC()
 	month := now.Format("2006-01")
 	if err := m.repairSkewedGates(ctx, source); err != nil {
@@ -658,6 +677,11 @@ func (m *Manager) reserve(ctx context.Context, source, identity string, limit, c
 			Kind: KindUSD, Window: WindowMonth,
 			Until: nextUTCMonth(now),
 			Spent: spent, Limit: limit, Attempt: cost,
+		}
+	}
+	if policy.RatePerSec > 0 {
+		if err := takeSharedToken(ctx, tx, source, identity, policy, now); err != nil {
+			return err
 		}
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE source_budgets

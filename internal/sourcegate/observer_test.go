@@ -12,6 +12,8 @@ import (
 
 	"papio/internal/budget"
 	"papio/internal/config"
+	"papio/internal/store"
+	"papio/internal/store/storetest"
 )
 
 type fakeQuotaFloor struct {
@@ -186,15 +188,58 @@ func TestObserverFloorBoundaryAndMinimumClamp(t *testing.T) {
 // A 429 alone is ambiguous: OpenAlex answers both an exhausted daily budget and
 // a burst past its per-second ceiling that way. Only the daily-budget headers
 // may trigger the quota floor.
-func TestObserverIgnoresRateCeiling429(t *testing.T) {
+func TestObserverDefersRateCeiling429WithoutQuotaFallback(t *testing.T) {
 	observer, floor, _ := testObserver(t, http.StatusTooManyRequests, map[string]string{
 		"Retry-After": "120", "X-RateLimit-Limit": "10000", "X-RateLimit-Remaining": "9000", "X-RateLimit-Reset": "3600",
 	})
 	if err := doAndClose(observer, observerRequest(t, "https://api.openalex.org/works?api_key=private-key")); err != nil {
 		t.Fatal(err)
 	}
-	if len(floor.calls) != 0 {
-		t.Fatalf("Defer calls = %#v, want none: a rate-ceiling 429 is not quota exhaustion", floor.calls)
+	if len(floor.calls) != 1 || floor.calls[0].source != "openalex" || !floor.calls[0].until.Equal(observerNow.Add(120*time.Second)) {
+		t.Fatalf("Defer calls = %#v, want ordinary cooldown only", floor.calls)
+	}
+}
+
+func TestSharedRetryAfterSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *budget.Manager {
+		s, err := store.Open(t.Context(), storetest.DataDir(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		m, err := budget.Open(t.Context(), s, dir, budget.WithNow(func() time.Time { return observerNow }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		return m
+	}
+	m := open()
+	policy := config.Source{Enabled: true, APIKey: "test-key"}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for name, value := range map[string]string{
+		"seconds": "120", "date": observerNow.Add(2 * time.Hour).Format(http.TimeFormat),
+		"overflow": "18446744073709551615", "invalid": "-1", "past": observerNow.Add(-time.Hour).Format(http.TimeFormat),
+	} {
+		observeRetryAfter(ctx, m, name, policy, 503, http.Header{"Retry-After": {value}}, observerNow)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := open()
+	for name, wait := range map[string]time.Duration{
+		"seconds": 120 * time.Second, "date": 2 * time.Hour, "overflow": budget.MaxDeferHorizon, "invalid": 0, "past": 0,
+	} {
+		_, err := restarted.AcquireAny(t.Context(), name, []config.Source{policy, {Enabled: true}}, 0)
+		if wait == 0 && err == nil {
+			continue
+		}
+		var deferred *budget.ErrDeferred
+		if !errors.As(err, &deferred) || deferred.Quota || !deferred.Until.Equal(observerNow.Add(wait)) {
+			t.Errorf("%s: got %v, want ordinary cooldown %s", name, err, wait)
+		}
 	}
 }
 
@@ -205,8 +250,8 @@ func TestObserverLowRemaining429(t *testing.T) {
 	if err := doAndClose(observer, observerRequest(t, "https://api.openalex.org/works?api_key=private-key")); err != nil {
 		t.Fatal(err)
 	}
-	if len(floor.calls) != 1 {
-		t.Fatalf("Defer calls = %#v, want the header-derived deferral", floor.calls)
+	if len(floor.calls) != 2 || floor.calls[0].source != budget.QuotaSourceName("openalex") || floor.calls[1].source != "openalex" {
+		t.Fatalf("Defer calls = %#v, want quota and ordinary cooldown separately", floor.calls)
 	}
 	if want := observerNow.Add(2 * time.Hour); !floor.calls[0].until.Equal(want) {
 		t.Fatalf("until = %v, want the reported reset %v, never Retry-After", floor.calls[0].until, want)

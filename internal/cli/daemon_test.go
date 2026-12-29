@@ -5,6 +5,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -230,6 +231,38 @@ func TestDaemonStopSkipsBlockedVersionHandshake(t *testing.T) {
 	}
 	if out.String() != "Daemon stopped\n" {
 		t.Fatalf("daemon stop output = %q, want a successful shutdown", out.String())
+	}
+}
+
+func TestDaemonStatusBudgetProofAndOldDaemonFallback(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		var out, errOut bytes.Buffer
+		var calls []string
+		root := NewInProcessRoot(&out, &errOut, config.Config{DataDir: t.TempDir()}, func(_ context.Context, method string, _ any, result any) error {
+			calls = append(calls, method)
+			if old && method == "daemon.status_v1" {
+				return &ipc.RemoteError{Code: "unknown_method"}
+			}
+			if old {
+				return json.Unmarshal([]byte(`{"status":"ok","version":"old"}`), result)
+			}
+			return json.Unmarshal([]byte(`{"status":"ok","provider_budget_shared":true,"provider_budget_digest":"proof"}`), result)
+		})
+		root.SetArgs([]string{"daemon", "status", "--json"})
+		if err := root.ExecuteContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var result map[string]any
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		want := "daemon.status_v1"
+		if old {
+			want += ",ping"
+		}
+		if strings.Join(calls, ",") != want || result["status"] != "ok" || result["provider_budget_shared"] != !old || (result["provider_budget_digest"] == "proof") == old {
+			t.Fatalf("old=%t, calls=%v, status=%v", old, calls, result)
+		}
 	}
 }
 

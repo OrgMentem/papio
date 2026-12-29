@@ -272,6 +272,20 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 	var updateRefreshInFlight atomic.Bool
 	approvals := &bulkApprovals{}
 	methods := map[string]ipc.MethodHandler{
+		"daemon.status_v1": func(_ context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
+			if err := ipc.DecodeParams(raw, &struct{}{}); err != nil {
+				return badParams(err)
+			}
+			var digest string
+			if system != nil {
+				digest = system.Budgets.SharedDigest()
+			}
+			return marshal(DaemonStatusResult{
+				statusResult:         daemonStatus(system),
+				ProviderBudgetShared: digest != "",
+				ProviderBudgetDigest: digest,
+			})
+		},
 		"ping": func(ctx context.Context, raw json.RawMessage) ([]byte, *ipc.RPCError) {
 			return ping(ctx, raw, system, &updateRefreshInFlight)
 		},
@@ -752,6 +766,7 @@ func RouterWithShutdown(system *bootstrap.System, shutdown context.CancelFunc) i
 	}
 	agentMethods := maps.Clone(methods)
 	delete(agentMethods, "daemon.shutdown")
+	delete(agentMethods, "daemon.status_v1")
 	methods[MethodMCPCall] = mcpCall(ipc.Router{Methods: agentMethods}, system)
 	return ipc.Router{Methods: methods}
 }
@@ -769,40 +784,47 @@ type statusResult struct {
 	ZotioLatestVersion     string `json:"zotio_latest_version,omitempty"`
 }
 
-func ping(ctx context.Context, raw json.RawMessage, system *bootstrap.System, updateRefreshInFlight *atomic.Bool) ([]byte, *ipc.RPCError) {
-	var params struct{}
-	if err := ipc.DecodeParams(raw, &params); err != nil {
-		return badParams(err)
-	}
+// DaemonStatusResult adds budget proof without widening the frozen ping result.
+type DaemonStatusResult struct {
+	statusResult
+	ProviderBudgetShared bool   `json:"provider_budget_shared"`
+	ProviderBudgetDigest string `json:"provider_budget_digest,omitempty"`
+}
+
+func daemonStatus(system *bootstrap.System) statusResult {
 	result := statusResult{Status: "ok", Version: Version}
 	if system != nil && system.Browser != nil {
 		result.ExtensionVersion, result.ExtensionConnected, result.PendingBrowserSessions, result.BrowserSessionDenied = system.Browser.SessionStatus()
 	}
 	if system != nil && system.Updates != nil {
-		refresh := updateRefreshInFlight.CompareAndSwap(false, true)
 		available := false
 		if info := system.Updates.Cached(); info != nil {
 			result.LatestVersion = info.LatestVersion
 			available = update.IsNewer(info.LatestVersion, Version)
 		}
 		result.UpdateAvailable = &available
-		if refresh {
-			checker := system.Updates
-			// The refresh must outlive this RPC: WithoutCancel keeps the request's
-			// values but detaches its cancellation so a returning ping cannot abort
-			// the once-daily check.
-			refreshCtx := context.WithoutCancel(ctx)
-			go func() {
-				defer updateRefreshInFlight.Store(false)
-				_ = checker.Check(refreshCtx)
-			}()
-		}
 		zotioAvailable := false
 		if info, installed := update.NewZotio(system.Config.DataDir).CachedState(); info != nil {
 			result.ZotioLatestVersion = info.LatestVersion
 			zotioAvailable = installed != "" && update.IsNewer(info.LatestVersion, installed)
 		}
 		result.ZotioUpdateAvailable = &zotioAvailable
+	}
+	return result
+}
+
+func ping(ctx context.Context, raw json.RawMessage, system *bootstrap.System, updateRefreshInFlight *atomic.Bool) ([]byte, *ipc.RPCError) {
+	if err := ipc.DecodeParams(raw, &struct{}{}); err != nil {
+		return badParams(err)
+	}
+	result := daemonStatus(system)
+	if system != nil && system.Updates != nil && updateRefreshInFlight.CompareAndSwap(false, true) {
+		checker := system.Updates
+		refreshCtx := context.WithoutCancel(ctx)
+		go func() {
+			defer updateRefreshInFlight.Store(false)
+			_ = checker.Check(refreshCtx)
+		}()
 	}
 	return marshal(result)
 }

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
+	"sync/atomic"
 )
 
 // SecureHTTPClient is the resolver-facing HTTP client. It applies the same
@@ -17,6 +19,7 @@ import (
 type SecureHTTPClient struct {
 	downloader *Downloader
 	allowPost  bool
+	observeHop func(context.Context, int, http.Header)
 }
 
 // NewSecureHTTPClient constructs a direct, SSRF-resistant client. Policy bounds
@@ -47,7 +50,33 @@ func (c *SecureHTTPClient) WithPOST() *SecureHTTPClient {
 	if c == nil {
 		return nil
 	}
-	return &SecureHTTPClient{downloader: c.downloader, allowPost: true}
+	clone := *c
+	clone.allowPost = true
+	return &clone
+}
+
+// WithHopObserver reports responses before redirect and size checks. A write
+// followed by a transport error has status zero; pre-write failures do not
+// count. The callback sees neither the request URL nor request credentials.
+func (c *SecureHTTPClient) WithHopObserver(observe func(context.Context, int, http.Header)) *SecureHTTPClient {
+	clone := *c
+	clone.observeHop = observe
+	return &clone
+}
+
+func (c *SecureHTTPClient) roundTrip(ctx context.Context, request *http.Request) (*http.Response, error) {
+	if c.observeHop == nil {
+		return c.downloader.roundTrip(ctx, request)
+	}
+	var wrote atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) }}
+	resp, err := c.downloader.roundTrip(httptrace.WithClientTrace(ctx, trace), request)
+	if resp != nil {
+		c.observeHop(ctx, resp.StatusCode, resp.Header)
+	} else if wrote.Load() {
+		c.observeHop(ctx, 0, nil)
+	}
+	return resp, err
 }
 
 func newSecureHTTPClient(policy Policy, resolver Resolver, transport http.RoundTripper, allowPost bool, followRedirects bool) (*SecureHTTPClient, error) {
@@ -94,7 +123,7 @@ func (c *SecureHTTPClient) DoAdmittingRedirects(request *http.Request, beforeRed
 			cancelOverall()
 			return nil, err
 		}
-		resp, err := d.roundTrip(overall, current)
+		resp, err := c.roundTrip(overall, current)
 		if err != nil {
 			cancelOverall()
 			return nil, classifyRequestError(err)

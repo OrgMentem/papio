@@ -242,7 +242,7 @@ func (o *options) callExisting(ctx context.Context, method string, params, resul
 	socket := filepath.Join(cfg.DataDir, "papio.sock")
 	// Recovery commands must not wait for a diagnostic handshake. Status is
 	// already a ping, so sending another one adds no information.
-	if method != "daemon.shutdown" && method != "ping" {
+	if method != "daemon.shutdown" && method != "ping" && method != "daemon.status_v1" {
 		if err := o.warnDaemonVersion(ctx, socket, cfg); err != nil {
 			return err
 		}
@@ -272,7 +272,7 @@ func (o *options) socketCall(ctx context.Context, socket, method string, params,
 	if o.rpcCallIsClient {
 		return o.rpcCall(ctx, socket, method, params, result)
 	}
-	if method == "ping" || method == "daemon.shutdown" {
+	if method == "ping" || method == "daemon.shutdown" || method == "daemon.status_v1" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()

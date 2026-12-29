@@ -519,6 +519,11 @@ func (m *Manager) CommitEgress(ctx context.Context, req EgressRequest) error {
 		}
 		return creditExceeded(req, row.committed, req.Credits, limit, now)
 	}
+	if m.sharedDigest != "" {
+		if _, err := tx.ExecContext(ctx, countRequest, req.Source, req.Identity, day); err != nil {
+			return err
+		}
+	}
 	// The job's share is charged in the SAME transaction as the source-wide
 	// debit, so a job can never spend a credit that its own share did not
 	// record. Charged even when the share does not currently bind: the
@@ -577,10 +582,19 @@ func jobShareExceeded(req EgressRequest, taken, attempt, share int, now time.Tim
 	}
 }
 
+// Qualify all job references: an unexpected table in the shared database
+// must never receive a job ID, even if the local attachment is lost.
+func (m *Manager) shareTable() string {
+	if m.sharedDigest != "" {
+		return "local.job_credit_share"
+	}
+	return "main.job_credit_share"
+}
+
 func (m *Manager) jobShareTaken(ctx context.Context, tx *sql.Tx, jobID, source, day string) (int, error) {
 	var taken int
 	err := tx.QueryRowContext(ctx,
-		`SELECT credits_committed FROM job_credit_share
+		`SELECT credits_committed FROM `+m.shareTable()+`
 		 WHERE job_id = ? AND source = ? AND utc_day = ?`, jobID, source, day).Scan(&taken)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
@@ -593,7 +607,7 @@ func (m *Manager) jobShareTaken(ctx context.Context, tx *sql.Tx, jobID, source, 
 // work, which produces a different job id.
 func (m *Manager) chargeJobShare(ctx context.Context, tx *sql.Tx, jobID, source, day string, credits int) error {
 	_, err := tx.ExecContext(ctx,
-		`INSERT INTO job_credit_share (job_id, source, utc_day, credits_committed)
+		`INSERT INTO `+m.shareTable()+` (job_id, source, utc_day, credits_committed)
 		 VALUES (?, ?, ?, ?)
 		 ON CONFLICT(job_id, source, utc_day)
 		 DO UPDATE SET credits_committed = credits_committed + excluded.credits_committed`,
@@ -687,13 +701,19 @@ func (m *Manager) RefundEgress(ctx context.Context, req EgressRequest) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if m.sharedDigest != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE provider_requests SET requests = MAX(requests-1, 0)
+			WHERE source = ? AND identity = ? AND utc_day = ?`, req.Source, req.Identity, day); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE source_credit_fuse
 		SET credits_committed = MAX(credits_committed - ?, COALESCE(credits_used_seed, 0), 0)
 		WHERE source = ? AND utc_day = ?`, req.Credits, req.Source, day); err != nil {
 		return err
 	}
 	if req.JobID != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE job_credit_share
+		if _, err := tx.ExecContext(ctx, `UPDATE `+m.shareTable()+`
 			SET credits_committed = MAX(credits_committed - ?, 0)
 			WHERE job_id = ? AND source = ? AND utc_day = ?`, req.Credits, req.JobID, req.Source, day); err != nil {
 			return err

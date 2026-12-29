@@ -318,13 +318,21 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		MaxPerHost: cfg.Captures.MaxPerHost,
 		MaxAge:     time.Duration(cfg.Captures.MaxAgeDays) * 24 * time.Hour,
 	})
-	budgets := budget.New(db,
+	budgets, err := budget.Open(ctx, db, os.Getenv("PAPIO_PROVIDER_BUDGET_DIR"),
 		budget.WithCreditPolicy(budget.CreditPolicyFromSource(credentials.SourcePolicy)),
 		// Without this the per-job credit share never binds: an unspent
 		// allowance cannot be carried forward, so deferring a job when
 		// nothing else is waiting would cost throughput and buy nothing.
 		budget.WithContentionProbe(jobs.OtherWorkWaiting),
 	)
+	if err != nil {
+		return nil, fmt.Errorf("open provider budget: %w", err)
+	}
+	defer func() {
+		if failed {
+			_ = budgets.Close()
+		}
+	}()
 
 	artifactPolicy := fetch.DefaultPolicy()
 	artifactPolicy.MaxBytes = cfg.Fetch.MaxBytes
@@ -464,15 +472,17 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 	service.Resolvers = entries
 	var publicationRelations publicationwatch.Relations
 	if credentials.SourcePolicy(config.SourceCrossrefMetadata).Enabled {
+		policy := credentials.SourcePolicy(config.SourceCrossrefMetadata)
+		crossrefClient := providerClient(metadataClient, budgets, config.SourceCrossrefMetadata, policy, true)
 		crossrefEnricher := enrich.NewWithOptions(enrich.Options{
-			Client: metadataClient, ContactEmail: cfg.Email,
+			Client: crossrefClient, ContactEmail: cfg.Email,
 			BaseURL: cfg.Sources[config.SourceCrossrefMetadata].BaseURLForDev,
 		})
 		service.Enricher = crossrefEnricher
 		service.MetadataEnrichers = append(service.MetadataEnrichers, app.MetadataEnricherEntry{
 			Name: config.SourceCrossrefMetadata, Enricher: crossrefEnricher,
 		})
-		gated, err := sourcegate.New(budgets, config.SourceCrossrefMetadata, credentials.SourcePolicy(config.SourceCrossrefMetadata), 0, metadataClient)
+		gated, err := sourcegate.New(budgets, config.SourceCrossrefMetadata, policy, 0, providerClient(metadataClient, budgets, config.SourceCrossrefMetadata, policy, false))
 		if err != nil {
 			return nil, err
 		}
@@ -626,7 +636,7 @@ func NewWithEnvironment(ctx context.Context, cfg config.Config, version string, 
 		}
 		libraryDOIs := retraction.NewLibraryCatalog(cfg.Library.Sources, retractionZotio)
 		retractions = retraction.New(retraction.Options{
-			Store: db, Budgets: budgets, Policy: policy, Client: retractionClient,
+			Store: db, Budgets: budgets, Policy: policy, Client: providerClient(retractionClient, budgets, config.SourceRetractionWatch, policy, true),
 			DataDir: cfg.DataDir, BaseURL: policy.BaseURLForDev, ContactEmail: cfg.Email,
 			Notifier: router, Scope: cfg.Retraction.Scope, LibraryDOIs: libraryDOIs,
 		})
@@ -785,7 +795,7 @@ func (s *System) Close() error {
 	if s.Store == nil {
 		return errors.Join(holdingsErr, previewErr)
 	}
-	return errors.Join(holdingsErr, previewErr, s.Store.Close())
+	return errors.Join(holdingsErr, previewErr, s.Budgets.Close(), s.Store.Close())
 }
 
 // DoctorReport runs readiness checks against this live system without exposing
@@ -870,6 +880,13 @@ func mustOpenAlexClient(budgets *budget.Manager, cfg config.Config, views ...sou
 	return client
 }
 
+func providerClient(client *fetch.SecureHTTPClient, budgets *budget.Manager, name string, policy config.Source, retry bool) *fetch.SecureHTTPClient {
+	if budgets.SharedDigest() == "" {
+		return client
+	}
+	return client.WithHopObserver(sourcegate.HopObserver(budgets, name, policy, retry))
+}
+
 // resolverEntries builds the acquisition resolver chain. Every constructor is
 // explicit here — the one place that knows how to build one — and the chain's
 // order is config's catalog order for RoleAcquisitionResolver, which
@@ -885,21 +902,24 @@ func mustOpenAlexClient(budgets *budget.Manager, cfg config.Config, views ...sou
 // wrapper would reserve twice.
 func resolverEntries(cfg config.Config, budgets *budget.Manager, client *fetch.SecureHTTPClient, views ...sourcePolicies) []app.ResolverEntry {
 	source := selectSourcePolicies(cfg, views)
+	observed := func(name string) *fetch.SecureHTTPClient {
+		return providerClient(client, budgets, name, source.SourcePolicy(name), true)
+	}
 	return []app.ResolverEntry{
-		{Adapter: arxiv.NewWithOptions(arxiv.Options{Client: client, BaseURL: cfg.Sources[config.SourceArXiv].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceArXiv)},
+		{Adapter: arxiv.NewWithOptions(arxiv.Options{Client: observed(config.SourceArXiv), BaseURL: cfg.Sources[config.SourceArXiv].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceArXiv)},
 		{Adapter: europepmc.NewWithOptions(europepmc.Options{
-			Client: client, BaseURL: cfg.Sources[config.SourceEuropePMC].BaseURLForDev,
+			Client: observed(config.SourceEuropePMC), BaseURL: cfg.Sources[config.SourceEuropePMC].BaseURLForDev,
 			Admit: func(ctx context.Context) error {
 				return budgets.Acquire(ctx, config.SourceEuropePMC, source.SourcePolicy(config.SourceEuropePMC), 0)
 			},
 		}), Policy: source.SourcePolicy(config.SourceEuropePMC)},
-		{Adapter: unpaywall.NewWithOptions(unpaywall.Options{Client: client, ContactEmail: cfg.Email, BaseURL: cfg.Sources[config.SourceUnpaywall].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceUnpaywall)},
+		{Adapter: unpaywall.NewWithOptions(unpaywall.Options{Client: observed(config.SourceUnpaywall), ContactEmail: cfg.Email, BaseURL: cfg.Sources[config.SourceUnpaywall].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceUnpaywall)},
 		{Adapter: openalex.NewWithOptions(openalex.Options{Client: mustOpenAlexClient(budgets, cfg, source), ContactEmail: cfg.Email, APIKey: source.SourcePolicy(config.SourceOpenAlex).APIKey, BaseURL: cfg.Sources[config.SourceOpenAlex].BaseURLForDev, SiblingTitleSearch: cfg.Sources[config.SourceOpenAlex].SiblingTitleSearch}), Policy: source.SourcePolicy(config.SourceOpenAlex)},
-		{Adapter: semanticscholar.NewWithOptions(semanticscholar.Options{Client: client, APIKey: source.SourcePolicy(config.SourceSemanticScholar).APIKey, BaseURL: cfg.Sources[config.SourceSemanticScholar].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceSemanticScholar)},
-		{Adapter: coreresolver.NewWithOptions(coreresolver.Options{Client: client, APIKey: source.SourcePolicy(config.SourceCORE).APIKey, BaseURL: cfg.Sources[config.SourceCORE].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceCORE)},
-		{Adapter: crossreftdm.NewWithOptions(crossreftdm.Options{Client: client, APIKey: source.SourcePolicy(config.SourceCrossrefTDM).APIKey, BaseURL: cfg.Sources[config.SourceCrossrefTDM].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceCrossrefTDM)},
-		{Adapter: openaire.NewWithOptions(openaire.Options{Client: client, Tokens: openAIRETokens(cfg, client, source), APIKey: source.SourcePolicy(config.SourceOpenAIRE).APIKey, BaseURL: cfg.Sources[config.SourceOpenAIRE].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceOpenAIRE)},
-		{Adapter: openbooks.NewWithOptions(openbooks.Options{Client: client, DSpaceServers: cfg.OpenBooks.DSpaceServers, OAPEN: cfg.OpenBooks.OAPEN, OAPENBaseURL: cfg.Sources[config.SourceOpenBooks].BaseURLForDev, ContactEmail: cfg.Email}), Policy: source.SourcePolicy(config.SourceOpenBooks)},
+		{Adapter: semanticscholar.NewWithOptions(semanticscholar.Options{Client: observed(config.SourceSemanticScholar), APIKey: source.SourcePolicy(config.SourceSemanticScholar).APIKey, BaseURL: cfg.Sources[config.SourceSemanticScholar].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceSemanticScholar)},
+		{Adapter: coreresolver.NewWithOptions(coreresolver.Options{Client: observed(config.SourceCORE), APIKey: source.SourcePolicy(config.SourceCORE).APIKey, BaseURL: cfg.Sources[config.SourceCORE].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceCORE)},
+		{Adapter: crossreftdm.NewWithOptions(crossreftdm.Options{Client: observed(config.SourceCrossrefTDM), APIKey: source.SourcePolicy(config.SourceCrossrefTDM).APIKey, BaseURL: cfg.Sources[config.SourceCrossrefTDM].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceCrossrefTDM)},
+		{Adapter: openaire.NewWithOptions(openaire.Options{Client: observed(config.SourceOpenAIRE), Tokens: openAIRETokens(cfg, client, source), APIKey: source.SourcePolicy(config.SourceOpenAIRE).APIKey, BaseURL: cfg.Sources[config.SourceOpenAIRE].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceOpenAIRE)},
+		{Adapter: openbooks.NewWithOptions(openbooks.Options{Client: observed(config.SourceOpenBooks), DSpaceServers: cfg.OpenBooks.DSpaceServers, OAPEN: cfg.OpenBooks.OAPEN, OAPENBaseURL: cfg.Sources[config.SourceOpenBooks].BaseURLForDev, ContactEmail: cfg.Email}), Policy: source.SourcePolicy(config.SourceOpenBooks)},
 	}
 }
 
@@ -975,7 +995,12 @@ func discoverySources(cfg config.Config, budgets *budget.Manager, client sourceg
 			stack := mustOpenAlexClient(budgets, cfg, source)
 			gated, err = sourcegate.NewPacingOnly(budgets, name, discoveryPolicy(cfg, name, source), 0, stack)
 		} else {
-			gated, err = sourcegate.New(budgets, name, discoveryPolicy(cfg, name, source), 0, client)
+			policy := discoveryPolicy(cfg, name, source)
+			inner := client
+			if secure, ok := client.(*fetch.SecureHTTPClient); ok {
+				inner = providerClient(secure, budgets, name, policy, false)
+			}
+			gated, err = sourcegate.New(budgets, name, policy, 0, inner)
 		}
 		if err != nil {
 			return nil, err
