@@ -22,6 +22,7 @@ the database read-only. It does not start a daemon or contact a publisher.
 ```sh
 python3 scripts/cohort-trace.py "$REPORT" "$DATA_DIR/papio.db" > "$PRIVATE_DIR/trace.json"
 jq '{run_queued_only, repeated_auth, snapshot_differences}' "$PRIVATE_DIR/trace.json"
+python3 scripts/cohort-trace.py --job 1 "$REPORT" "$DATA_DIR/papio.db"
 ```
 
 Job numbers start at 1 in report order. The timeline follows database

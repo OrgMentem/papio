@@ -43,6 +43,10 @@ def classify(kind, detail):
             return state, {}
         return None
     if kind == 'drive.paced_open':
+        wake = detail.get('wake_reason')
+        if wake in ('initial', 'sign_in_wait_elapsed', 'reservation_lapsed', 'settle_elapsed',
+                    'browser_queued', 'action_departed', 'job_departed'):
+            return 'paced_open', {'wake_reason': wake}
         return 'paced_open', {}
     event = kind.removeprefix('browser.')
     if not kind.startswith('browser.') or event not in EVENTS:
@@ -139,10 +143,25 @@ def trace(report, database):
                 repeated_auth=[i for i, c in enumerate(counts, 1) if c['auth_pending'] > 1])
 
 
+def show_job(result, number):
+    if not 1 <= number <= result['jobs']:
+        raise ValueError('job number outside this report')
+    previous = 0
+    print(' elapsed ms     gap ms  event')
+    for event in result['events']:
+        if event['job'] != number:
+            continue
+        at = event['ms']
+        fields = ' '.join(f'{k}={v}' for k, v in event.items() if k not in ('ms', 'job', 'event'))
+        print(f"{at:11} {at-previous:10}  {event['event']} {fields}".rstrip())
+        previous = at
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('report', type=Path, nargs='?')
     parser.add_argument('database', type=Path)
+    parser.add_argument('--job', type=int, help='show one report row as a timeline, numbered from 1')
     parser.add_argument('--recent', type=int, help='aggregate the last N jobs without a report or live requests')
     args = parser.parse_args()
     if (args.report is None) == (args.recent is None):
@@ -150,7 +169,12 @@ if __name__ == '__main__':
     try:
         if args.recent is None:
             result = trace(json.loads(args.report.read_text()), args.database)
+            if args.job is not None:
+                show_job(result, args.job)
+                sys.exit(0)
         else:
+            if args.job is not None:
+                parser.error('--job needs a report')
             result = recent(args.database, args.recent)
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
         parser.error(str(exc))
