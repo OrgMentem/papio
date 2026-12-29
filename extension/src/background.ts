@@ -1818,6 +1818,10 @@ interface SignInRouteState {
    * the tab for the person, but proves no wall: it holds no institution's
    * latch and records no wall until its page asks for credentials. */
   signin_unconfirmed?: true | undefined;
+  /** The wait began at an IdP URL. A completed page off the IdP can
+   * recover a missed commit, unlike a wait on a publisher form or a
+   * daemon-held park that may still show the original provider page. */
+  signin_idp_wait?: true | undefined;
   /** The waiting tab committed a page off the identity provider and its
    * settle check has not decided yet. The check's timer dies with the worker;
    * recoverSignInWaits starts it again while this stands. */
@@ -2076,6 +2080,7 @@ interface QueuedHandoffDrive {
 interface HandoffDrive {
   tabID: number;
   token: object;
+  observedComplete?: boolean;
 }
 
 interface PendingMaterializationRequest {
@@ -3766,6 +3771,9 @@ export class Bridge {
   /** Callers that arrive while the single queue drain is opening a tab wait for
    * that drain to settle before inspecting the job's resulting tab. */
   private readonly queuedHandoffDrainWaiters = new Set<() => void>();
+  /** Nested automatic wakes cannot await the drain that invoked them. Keep
+   * each evidence scope separate; undefined denotes an actual global wake. */
+  private readonly pendingHandoffScopes = new Set<string | undefined>();
   /** Pending fallback-release timers, keyed by queued job. Worker-local only. */
   private readonly queuedHandoffTimers = new Map<string, object>();
   /** Forced job IDs awaiting release; consumed by the single active drain so
@@ -5147,7 +5155,7 @@ export class Bridge {
    * drains (evidence, presence, control, cooldown, slot) still decides.
    * Never await this from the inbound frame chain: it sends correlated
    * requests. */
-  private async resumeInterruptedWork(): Promise<void> {
+  private async resumeInterruptedWork(checkMissedLoads = false): Promise<void> {
     try {
       await this.ready;
       await this.surfaceReady;
@@ -5159,7 +5167,13 @@ export class Bridge {
         this.lastKnownBrowserHolderGeneration === holder &&
         !this.control.blocksPositiveEffects() && (this.deps.online?.() ?? true);
       if (!current()) return;
+      // A fast navigation can finish before the offer records the tab.
+      // The landing sweep covers awaiting_download, not an untouched accept.
+      const missed = checkMissedLoads ? [...this.handoffDrives].find(([id, drive]) =>
+        !drive.observedComplete && !this.interruptedDrives.has(id) &&
+        findByJob(this.store, id)?.status === "accepted") : undefined;
       if (
+        missed === undefined &&
         this.interruptedDrives.size === 0 &&
         this.handoffDriveQueue.length === 0 &&
         !this.store.activeJobs.some((job) =>
@@ -5178,6 +5192,11 @@ export class Bridge {
       if (!current()) return;
       for (const jobID of [...this.interruptedDrives])
         await this.resumeInterruptedDrive(jobID, current);
+      if (missed && current()) {
+        const [id, drive] = missed;
+        await this.resumeInterruptedDrive(id, () => current() &&
+          this.handoffDrives.get(id) === drive && !drive.observedComplete, drive);
+      }
       if (current()) await this.releaseQueuedHandoffs();
     } catch (error) {
       console.error("papio: could not resume interrupted work", error);
@@ -5186,8 +5205,8 @@ export class Bridge {
 
   /** Read an interrupted drive's page again. The tab event that would have
    * classified it is gone. Works only on the tab the drive holds, only while
-   * papio still owns that tab, and never navigates it. */
-  private async resumeInterruptedDrive(jobID: string, current: () => boolean): Promise<void> {
+   * papio still owns that tab. A missed load goes through normal routing. */
+  private async resumeInterruptedDrive(jobID: string, current: () => boolean, missed?: HandoffDrive): Promise<void> {
     const eligible = (): ActiveJob | undefined => {
       const job = findByJob(this.store, jobID);
       return job !== undefined && job.tab_id >= 0 &&
@@ -5206,13 +5225,13 @@ export class Bridge {
       return;
     }
     const tabID = job.tab_id;
-    const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
     const surface = await this.handoffSurface();
     const record = this.deps.tabLedger === undefined
       ? undefined
       : (await this.surfaces.snapshotTabLedger())[String(tabID)];
+    const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
     if (!current()) return; // Still interrupted: the next live session retries.
-    this.interruptedDrives.delete(jobID);
+    if (!missed) this.interruptedDrives.delete(jobID);
     if (
       eligible()?.tab_id !== tabID || tab?.id !== tabID || tab.pinned === true ||
       (record !== undefined && (surfaceIsCeded(record) || record.job_id !== jobID)) ||
@@ -5220,6 +5239,13 @@ export class Bridge {
       this.classifyRetries.has(jobID)
     )
       return;
+    if (missed) {
+      if (tab.status !== "complete" || !tab.url?.startsWith("https://") || job.status !== "accepted" ||
+        findByJob(this.store, jobID)?.status !== "accepted" ||
+        this.agentLoops.has(jobID) || this.completedDownloadTabs.has(jobID)) return;
+      await this.onTabUpdated(tabID, { status: "complete" }, tab);
+      return;
+    }
     this.scheduleClassifyRetry(jobID, "unknown", true);
   }
 
@@ -5787,7 +5813,7 @@ export class Bridge {
 
   /** A sign-in page for this job stands in `pageTabID`: its own surface, or a
    * child tab the article agent opened. The one sequence every path takes:
-   * the institution's wall recorded and its evidence dropped, `auth_pending`
+   * a settled wall recorded without dropping evidence, `auth_pending`
    * once, the attempt charged, the tab brought forward, and the drive slot
    * yielded, because the wait is a person's. The job's binding stays with
    * its own surface; the wait, its renewal and its end read the page tab.
@@ -5798,35 +5824,43 @@ export class Bridge {
    * records no wall and holds no institution's latch (`signin_unconfirmed`),
    * so the institution's next papers are woken now, not when this tab moves.
    * Its page asking for credentials later confirms it (confirmSignInWait). */
-  private async enterSignInWait(jobID: string, pageTabID: number, confirmed = true, observedURL?: string): Promise<void> {
+  private async enterSignInWait(jobID: string, pageTabID: number, confirmed = true, observedURL?: string, settled = true): Promise<void> {
     const job = findByJob(this.store, jobID);
     if (job === undefined) return;
-    // First, before any step that can fail: a sign-in page proves that this
-    // institution's route does not pass without one, whatever a keep-alive
-    // probe of the library site says. The wall stays until a tracked
-    // entitled landing (signInWallStands), so no probe, before or after
-    // this, waives presence for a sibling. The evidence itself stays: with
-    // the operator present it still releases work, as it always did.
     const origin = this.jobInstitutionOrigin(job);
-    if (origin !== undefined && confirmed) await this.recordSignInWall(origin);
     if (pageTabID !== job.tab_id) {
       this.signInPageTabs.set(jobID, pageTabID);
       await this.signIn.notePageTab(jobID, pageTabID);
     }
-    // Loading, title and complete can all await the same wall write. Only
+    // Loading, title and complete can all race the same redirect. Only
     // the first handler still on that page starts the wait and charges it.
     if (observedURL !== undefined && (await this.deps.tabs.get(pageTabID).catch(() => undefined))?.url !== observedURL) return;
     const live = findByJob(this.store, jobID);
     if (!live || live.tab_id !== job.tab_id || live.offered_at !== job.offered_at) return;
+    // A loading IdP hop holds the latch immediately. Only a settled
+    // wall (the same evidence as wall_observed) vetoes presence waivers
+    // after the wait ends. Never erase a previous wall on a redirect.
+    const wall = confirmed && settled && origin !== undefined ? this.recordSignInWall(origin) : undefined;
     if (live.status !== "auth_pending") {
-      const unconfirmed: SignInRouteState = { signin_unconfirmed: confirmed ? undefined : true };
-      await this.update((s) => patchJob(s, jobID, { status: "auth_pending", auth_started_ms: this.deps.now(), ...unconfirmed } as Partial<ActiveJob>));
+      const route: SignInRouteState = {
+        signin_unconfirmed: confirmed ? undefined : true,
+        signin_idp_wait: observedURL && isAuthenticationURL(observedURL, live.ezproxy_origin) ? true : undefined,
+      };
+      await Promise.all([wall, this.update((s) => patchJob(s, jobID, {
+        status: "auth_pending", auth_started_ms: this.deps.now(), ...route,
+      } as Partial<ActiveJob>))]);
       this.send("auth_pending", {}, jobID);
       await this.noteAuthAttempt(jobID, job.tab_id);
       await this.surfaceWorkTab(pageTabID);
       if (!confirmed) await this.wakeSignInSiblings(origin, jobID, false);
-    } else if (confirmed) await this.confirmSignInWait(live);
-    await this.yieldDriveForSignIn(jobID);
+    } else {
+      await Promise.all([wall, confirmed ? this.confirmSignInWait(live) : undefined]);
+    }
+    // A warm redirect can return while the tab is being surfaced. Do
+    // not yield the drive that the provider landing just took back.
+    const waiting = findByJob(this.store, jobID);
+    if (waiting?.status === "auth_pending" && waiting.tab_id === job.tab_id && waiting.offered_at === job.offered_at)
+      await this.yieldDriveForSignIn(jobID);
   }
 
   /** The page of an unconfirmed sign-in wait asks for credentials after all
@@ -6237,7 +6271,7 @@ export class Bridge {
       if (job.signin_reissue !== undefined) this.signInEvent(this.reissueSignInRoute(jobID));
       if (job.status !== "auth_pending" || this.agentLoops.has(jobID)) continue;
       const deadPageOwed = job.signin_progress_at !== undefined && job.signin_dead_reissued !== true;
-      if (job.signin_settle_owed !== true && !deadPageOwed) continue;
+      if (job.signin_settle_owed !== true && !deadPageOwed && !job.signin_idp_wait) continue;
       const pageTab = this.signInPageTabs.get(jobID) ?? job.tab_id;
       // A check whose timer still runs in this worker needs no second one.
       if (this.signInSettles.has(pageTab)) continue;
@@ -6247,12 +6281,18 @@ export class Bridge {
       // provider page may be one the person is using.
       const staleRequest = deadPageOwed && tab.status !== "loading" && isAuthenticationURL(tab.url, job.ezproxy_origin) &&
         detectAuthFailure(tab.url, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? "");
-      if (job.signin_settle_owed !== true && !staleRequest) continue;
+      const missedReturn = job.signin_idp_wait && tab.status === "complete" &&
+        tab.url.startsWith("https://") && !isNonLandingURL(tab.url, job.ezproxy_origin);
+      if (job.signin_settle_owed !== true && !staleRequest && !missedReturn) continue;
       if (running === undefined) {
         const pause = await this.requestSystemPause();
         running = pause.ok && !pause.paused;
       }
       if (!running) return;
+      const current = findByJob(this.store, jobID);
+      if (current?.status !== "auth_pending" || current.auth_started_ms !== job.auth_started_ms ||
+        (this.signInPageTabs.get(jobID) ?? current.tab_id) !== pageTab || this.signInSettles.has(pageTab) ||
+        this.agentLoops.has(jobID) || !this.hasDelegatedAuthority(current) || !this.hasCurrentHello() || !this.holderRole()) continue;
       if (staleRequest) await this.reissueDeadSignInPage(job, pageTab, tab.url, true);
       else await this.onSignInCommit(pageTab, tab.url);
     }
@@ -7716,6 +7756,18 @@ export class Bridge {
    * clears it whenever the job is genuinely driven again. */
   async parkHandoffForManual(jobID: string): Promise<void> {
     await this.ready;
+    await this.parkReadyHandoff(jobID);
+  }
+
+  // A download can finish after the same paper acquired another drive.
+  // Keep the adoption/steering records; only the matching slot is spent.
+  private async parkFinishedDrive(jobID: string, drive: HandoffDrive | undefined): Promise<void> {
+    if (!drive || this.handoffDrives.get(jobID) !== drive ||
+      findByJob(this.store, jobID)?.tab_id !== drive.tabID || this.downloads.has(jobID)) return;
+    await this.parkReadyHandoff(jobID);
+  }
+
+  private async parkReadyHandoff(jobID: string): Promise<void> {
     const job = findByJob(this.store, jobID);
     this.releaseHandoffDrive(jobID);
     if (job !== undefined && job.tab_id >= 0) {
@@ -15533,7 +15585,7 @@ export class Bridge {
     // Retry an access grant deferred by pause, capacity or an asleep worker.
     void this.resumeGrantedProviders();
     // Retry queued work and drives whose wakeup was lost or came too early.
-    void this.resumeInterruptedWork();
+    void this.resumeInterruptedWork(true);
     // A landing whose twenty-second classify net expired has no other trigger
     // left; see recheckUnclassifiedLandings. Same wake, same not-awaited
     // reason as the two passes above.
@@ -15973,6 +16025,8 @@ export class Bridge {
     this.resolverRoutes.delete(jobID);
     this.deliverySessionEvidence.delete(jobID);
     this.offerURLs.delete(jobID);
+    this.queuedHandoffTimers.delete(jobID);
+    this.pendingForcedReleases.delete(jobID);
     this.permissionOffers.delete(jobID);
     this.classifyRetries.delete(jobID);
     this.loginEntityIDs.delete(jobID);
@@ -16026,10 +16080,9 @@ export class Bridge {
     const effectOwner = this.effectGovernorOwner;
     if (effectOwner?.jobID === jobID) this.releaseEffectGovernor(jobID, effectOwner.token, false);
     if (providerKey !== undefined)
-      await this.releaseProviderDrainWhenUnused(providerKey);
+      await this.releaseProviderDrainWhenUnused(providerKey, jobID);
     await this.dropStaleHandoffGroup();
-    if (!this.drainingHandoffDriveQueue && !this.drainingQueuedHandoffs)
-      await this.releaseQueuedHandoffs();
+    await this.releaseQueuedHandoffs();
     // `cancel` is itself an inbound native frame. Never await this correlated
     // request here: its surface_close_response can only arrive through the
     // same serialized inbound FIFO. Run the one-use authorization transaction
@@ -16634,8 +16687,12 @@ export class Bridge {
   }
 
   private wakeEffectGovernor(): void {
-    if (!this.effectGovernorWakePending) return;
     if (this.drainingHandoffDriveQueue || this.drainingQueuedHandoffs) return;
+    if (!this.effectGovernorWakePending) {
+      const next = this.pendingHandoffScopes.values().next();
+      if (!next.done) void this.drainQueuedHandoffs(next.value, undefined, false);
+      return;
+    }
     this.effectGovernorWakePending = false;
     void this.drainPendingFreshHandoffs();
     this.drainPendingSignInReissues();
@@ -16792,15 +16849,17 @@ export class Bridge {
     if (expired.length === 0) return expired;
     await this.update((store) => {
       const providerDrainLeases = { ...(store.providerDrainLeases ?? {}) };
-      for (const providerKey of expired)
+      for (const providerKey of expired) {
         delete providerDrainLeases[providerKey];
+        this.providerDrainLeaseOwners.delete(providerKey);
+        this.providerDrainLeaseJobs.delete(providerKey);
+        this.providerDrainLeaseTimers.delete(providerKey);
+      }
       return { ...store, providerDrainLeases };
     });
-    for (const providerKey of expired) {
-      this.providerDrainLeaseOwners.delete(providerKey);
-      this.providerDrainLeaseJobs.delete(providerKey);
-      this.providerDrainLeaseTimers.delete(providerKey);
-    }
+    // A single timer or opportunistic claim can expire several providers.
+    // Their own timers are now stale, so service every expired provider here.
+    for (const key of expired) await this.acknowledgePendingProviderHandoffs(key);
     return expired;
   }
 
@@ -16816,9 +16875,10 @@ export class Bridge {
         this.providerDrainLeaseTimers.delete(providerKey);
         await this.ready;
         const expired = await this.expireProviderDrainLeases();
-        if (!expired.includes(providerKey)) return;
-        await this.acknowledgePendingProviderHandoffs(providerKey);
-        await this.releaseQueuedHandoffs();
+        if (expired.length > 0) await this.releaseQueuedHandoffs();
+        const live = this.currentProviderDrainLease(providerKey);
+        if (live && !this.providerDrainLeaseTimers.has(providerKey))
+          this.scheduleProviderDrainLeaseExpiry(providerKey, live.expiresAt);
       },
       Math.max(0, expiresAt - this.deps.now()),
     );
@@ -16847,31 +16907,20 @@ export class Bridge {
       return undefined;
     const owner = this.deps.randomUUID();
     const expiresAt = this.deps.now() + PROVIDER_DRAIN_LEASE_MS;
-    let claimed = false;
-    await this.update((store) => {
-      const current = store.providerDrainLeases?.[providerKey];
-      if (
-        current !== undefined &&
-        current.providerKey === providerKey &&
-        Number.isFinite(current.expiresAt) &&
-        current.expiresAt > this.deps.now()
-      ) {
-        return store;
-      }
-      claimed = true;
-      return {
-        ...store,
-        providerDrainLeases: {
-          ...(store.providerDrainLeases ?? {}),
-          [providerKey]: { providerKey, expiresAt },
-        },
-      };
-    });
-    if (!claimed) return undefined;
+    // update applies synchronously. Publish the owner before persistence:
+    // a cancellation or challenge during save must win over this claim.
     this.providerDrainLeaseOwners.set(providerKey, owner);
     this.providerDrainLeaseJobs.set(providerKey, job.job_id);
     this.scheduleProviderDrainLeaseExpiry(providerKey, expiresAt);
-    return owner;
+    await this.update((store) => ({
+      ...store,
+      providerDrainLeases: {
+        ...store.providerDrainLeases,
+        [providerKey]: { providerKey, expiresAt },
+      },
+    }));
+    return this.providerDrainLeaseOwners.get(providerKey) === owner &&
+      this.currentProviderDrainLease(providerKey) !== undefined ? owner : undefined;
   }
 
   private async releaseProviderDrainLease(
@@ -16930,6 +16979,7 @@ export class Bridge {
    * cleared challenge also calls this when its provider document returns. */
   private async clearProviderDrainPark(providerKey: string): Promise<boolean> {
     const lease = this.currentProviderDrainLease(providerKey);
+    if (lease?.parkedReason !== "challenge") return false;
     this.providerDrainLeaseOwners.delete(providerKey);
     this.providerDrainLeaseJobs.delete(providerKey);
     this.providerDrainLeaseTimers.delete(providerKey);
@@ -16967,7 +17017,16 @@ export class Bridge {
 
   private async releaseProviderDrainWhenUnused(
     providerKey: string,
+    removedJobID: string,
   ): Promise<void> {
+    // Siblings need the slot, not the departing job's ordinary lease.
+    // A challenge park, unlike that lease, belongs to the whole provider.
+    const owner = this.providerDrainLeaseOwners.get(providerKey);
+    if (owner !== undefined && this.providerDrainLeaseJobs.get(providerKey) === removedJobID &&
+        this.currentProviderDrainLease(providerKey)?.parkedReason === undefined) {
+      await this.releaseProviderDrainLease(providerKey, owner);
+      return;
+    }
     if (
       this.store.activeJobs.some(
         (job) => this.providerKeyForJob(job) === providerKey,
@@ -17348,8 +17407,15 @@ export class Bridge {
     );
     this.deps.setTimeout(async () => {
       if (this.queuedHandoffTimers.get(jobID) !== token) return;
-      this.queuedHandoffTimers.delete(jobID);
       await this.ready;
+      if (this.queuedHandoffTimers.get(jobID) !== token) return;
+      this.queuedHandoffTimers.delete(jobID);
+      const current = findByJob(this.store, jobID);
+      if (current?.status !== "queued") return;
+      if (current.offered_at !== job.offered_at) {
+        this.scheduleQueuedHandoffRelease(jobID);
+        return;
+      }
       await this.releaseQueuedHandoffs(jobID);
     }, delay);
   }
@@ -17365,6 +17431,7 @@ export class Bridge {
         job.offered_at <= deadline,
     );
     for (const job of due) {
+      if (findByJob(this.store, job.job_id) !== job) continue;
       if (job.requires_auth === true && !this.institutionalAuthGateOpen()) {
         // Slice 0 containment: the 45s fallback may not bypass evidence for
         // institutional authentication work. Park it for explicit
@@ -17375,8 +17442,9 @@ export class Bridge {
         );
         continue;
       }
-      await this.releaseQueuedHandoffs(job.job_id);
+      this.pendingForcedReleases.add(job.job_id);
     }
+    if (due.length > 0) await this.releaseQueuedHandoffs();
   }
 
   /** Startup has no worker-local timer state. A tracked tab already settled
@@ -17497,7 +17565,7 @@ export class Bridge {
       authEvidenceByOrigin: this.withAuthEvidence(s, origin, now),
     }));
     this.emitSessionEvidence("warm_verified", origin, evidence.observedAt);
-    await this.drainQueuedHandoffs(origin, undefined, false);
+    await this.drainQueuedHandoffs(origin, undefined, false, true);
     await this.reloadAuthenticationHandoffs(origin);
   }
 
@@ -17656,23 +17724,65 @@ export class Bridge {
     originScope: string | undefined,
     fallbackJobID: string | undefined,
     forceProvider: boolean,
+    waitForScope = false,
   ): Promise<void> {
-    if (fallbackJobID !== undefined) {
-      const fallback = findByJob(this.store, fallbackJobID);
-      // The operator's explicit inbox-open action may release assisted or
-      // otherwise engagement-gated work once; timers may not.
-      if (
-        fallback !== undefined &&
-        (fallback.engagement_required !== true || forceProvider)
-      ) {
-        this.pendingForcedReleases.add(fallbackJobID);
+    if (forceProvider) {
+      if (fallbackJobID === undefined) return;
+      const requested = findByJob(this.store, fallbackJobID);
+      if (requested?.status !== "queued") return;
+      // Never store inbox authority in the automatic timer set or replay
+      // it on a new offer.
+      while (this.drainingQueuedHandoffs) {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        this.queuedHandoffDrainWaiters.add(resolve);
+        await promise;
+      }
+      if (findByJob(this.store, fallbackJobID) !== requested) return;
+    } else {
+      if (fallbackJobID !== undefined) {
+        const fallback = findByJob(this.store, fallbackJobID);
+        if (fallback?.status === "queued" && !fallback.engagement_required)
+          this.pendingForcedReleases.add(fallbackJobID);
+      }
+      this.pendingHandoffScopes.add(originScope);
+      if (this.drainingQueuedHandoffs || this.drainingHandoffDriveQueue) {
+        // The external keepalive callback reloads tabs after its pass.
+        // Internal wakes may originate inside either drain and must not wait.
+        if (waitForScope) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          this.queuedHandoffDrainWaiters.add(resolve);
+          await promise;
+        }
+        return;
       }
     }
-    if (forceProvider && fallbackJobID !== undefined) {
-      const forced = findByJob(this.store, fallbackJobID);
-      if (forced !== undefined)
-        await this.clearProviderDrainPark(this.providerKeyForJob(forced));
+
+    this.drainingQueuedHandoffs = true;
+    try {
+      if (forceProvider && fallbackJobID !== undefined) {
+        const requested = findByJob(this.store, fallbackJobID);
+        if (requested !== undefined) {
+          await this.clearProviderDrainPark(this.providerKeyForJob(requested));
+          if (findByJob(this.store, fallbackJobID) === requested)
+            await this.drainQueuedPass(undefined, requested);
+        }
+      }
+      while (this.pendingHandoffScopes.size > 0) {
+        const scope = this.pendingHandoffScopes.values().next().value;
+        this.pendingHandoffScopes.delete(scope);
+        await this.drainQueuedPass(scope);
+      }
+    } finally {
+      this.drainingQueuedHandoffs = false;
+      for (const resolve of this.queuedHandoffDrainWaiters) resolve();
+      this.queuedHandoffDrainWaiters.clear();
+      void this.drainAfterPermissionYield();
+      this.wakeEffectGovernor();
     }
+  }
+
+  private async drainQueuedPass(originScope: string | undefined, explicit?: ActiveJob): Promise<void> {
+    const forceProvider = explicit !== undefined;
     const jobOrigin = (job: ActiveJob): string | undefined =>
       this.jobInstitutionOrigin(job);
     const matchesOrigin =
@@ -17681,7 +17791,7 @@ export class Bridge {
         : (job: ActiveJob) => jobOrigin(job) === originScope;
     // Alternate when both queues have work. A blocked fallback must still
     // let the drive FIFO run, even when the provider lease prevents opening.
-    const queuedFirst = this.preferQueuedHandoff && !this.drainingQueuedHandoffs &&
+    const queuedFirst = this.preferQueuedHandoff &&
       !this.control.blocksPositiveEffects() &&
       this.handoffDrives.size < HANDOFF_DRIVE_LIMIT && this.handoffDriveQueue.length > 0 &&
       (this.pendingForcedReleases.size > 0 || this.store.activeJobs.some(
@@ -17699,17 +17809,7 @@ export class Bridge {
         job.engagement_required !== true &&
         this.hasHandoffReleaseEvidence(jobOrigin(job), job.requires_auth),
     );
-    if (!anyQueuedEligible && this.pendingForcedReleases.size === 0) {
-      return;
-    }
-    if (this.drainingQueuedHandoffs) {
-      await new Promise<void>((resolve) =>
-        this.queuedHandoffDrainWaiters.add(resolve),
-      );
-      return;
-    }
-    this.drainingQueuedHandoffs = true;
-    let effectBlocked = false;
+    if (!forceProvider && !anyQueuedEligible && this.pendingForcedReleases.size === 0) return;
     try {
       await this.expireProviderDrainLeases();
       await this.expireChallengeCooldowns();
@@ -17717,12 +17817,12 @@ export class Bridge {
       // stays with that tab until it proves normal, becomes a challenge park,
       // or expires.
       while (this.handoffDrives.size < HANDOFF_DRIVE_LIMIT) {
+        if (!forceProvider && this.control.blocksPositiveEffects()) return;
         let selected: ActiveJob | undefined;
         let forcedJobID: string | undefined;
-        for (const jobID of this.pendingForcedReleases) {
-          // An operator's authority applies only to the requested job.
-          if (forceProvider && jobID !== fallbackJobID) continue;
+        for (const jobID of explicit ? [explicit.job_id] : this.pendingForcedReleases) {
           const forcedJob = findByJob(this.store, jobID);
+          if (explicit && forcedJob !== explicit) return;
           if (forcedJob === undefined) {
             // A removed job is terminal; retire its worker-local marker.
             this.pendingForcedReleases.delete(jobID);
@@ -17771,9 +17871,8 @@ export class Bridge {
             continue;
           }
           if (candidate.requires_auth === true && !forceProvider && this.signInLatched(candidate)) {
-            // One unresolved sign-in per institution. The job stays queued;
-            // the end of that sign-in, a sweep or the operator opens it.
-            this.pendingForcedReleases.delete(jobID);
+            // Keep the due marker: resolving the sibling's latch wakes a
+            // drain, but does not itself supply release evidence.
             continue;
           }
           if (
@@ -17788,8 +17887,8 @@ export class Bridge {
             // the return wakes a drain, and the periodic expiry sweep forces
             // it again. Nothing here parks it for engagement: the operator
             // did not decline anything.
-            this.pendingForcedReleases.delete(jobID);
-            await this.signIn.holdOffer(jobID);
+            if (findByJob(this.store, jobID) === candidate)
+              await this.signIn.holdOffer(jobID);
             continue;
           }
           if (this.challengeCooldownActiveForHosts(candidate.provider_hosts) ||
@@ -17828,9 +17927,8 @@ export class Bridge {
         const providerKey = this.providerKeyForJob(queued);
         const owner = await this.claimProviderDrainLease(queued);
         if (owner === undefined) {
-          // A lease race is a temporary block for an exact forced request;
-          // retain it rather than falling through to opportunistic work.
-          if (forcedJobID !== undefined) return;
+          // Re-select past the new owner without losing the timer marker.
+          if (forceProvider) return;
           continue;
         }
         let opened = false;
@@ -17838,7 +17936,7 @@ export class Bridge {
           const forceSurface =
             forcedJobID === queued.job_id &&
             (forceProvider || queued.requires_auth === true);
-          this.queuedHandoffTimers.delete(queued.job_id);
+          if (findByJob(this.store, queued.job_id) !== queued) continue;
           const url = this.offerURLs.get(queued.job_id);
           if (url === undefined) {
             // Lost worker-local state, not a provider refusal: see
@@ -17852,15 +17950,26 @@ export class Bridge {
           }
           if (!(await this.acknowledgePendingProviderHandoffs(providerKey)))
             return;
+          const current = findByJob(this.store, queued.job_id);
+          if (current?.status !== "queued" || current.offered_at !== queued.offered_at ||
+              this.offerURLs.get(queued.job_id) !== url ||
+              this.providerDrainLeaseOwners.get(providerKey) !== owner ||
+              !this.hasActiveProviderDrainLease(current) ||
+              this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT ||
+              this.challengeCooldownActiveForHosts(current.provider_hosts)) continue;
+          if (!forceProvider && (this.control.blocksPositiveEffects() || this.controlWithholds(current) ||
+              current.engagement_required || !matchesOrigin(current) ||
+              (current.requires_auth && (!this.institutionalAuthGateOpen() || this.signInLatched(current))) ||
+              (forcedJobID === undefined &&
+                !this.hasHandoffReleaseEvidence(jobOrigin(current), current.requires_auth)))) continue;
           const effectToken = this.claimEffectGovernor(queued.job_id);
           if (effectToken === undefined) {
             // Keep the queued offer and release only this provider's drain
             // lease. The global effect owner will wake the drain when its
             // bounded browser consequence settles.
-            effectBlocked = true;
-            await this.releaseProviderDrainLease(providerKey, owner);
             return;
           }
+          this.queuedHandoffTimers.delete(queued.job_id);
           let tabID: number | undefined;
           try {
             tabID = await this.openManagedTab({
@@ -17915,18 +18024,8 @@ export class Bridge {
         }
       }
     } finally {
-      this.drainingQueuedHandoffs = false;
-      for (const resolve of this.queuedHandoffDrainWaiters) resolve();
-      this.queuedHandoffDrainWaiters.clear();
-      void this.drainAfterPermissionYield();
       if (queuedFirst && this.handoffDrives.size < HANDOFF_DRIVE_LIMIT)
         await this.drainHandoffDriveQueue();
-      this.wakeEffectGovernor();
-      // The effect owner can settle during the awaits above. Re-run after the
-      // drain latch clears so a queued offer cannot be stranded by that
-      // narrow release race.
-      if (effectBlocked && this.effectGovernorOwner === undefined)
-        void this.releaseQueuedHandoffs();
     }
   }
   private async reloadAuthenticationHandoffs(
@@ -20359,6 +20458,9 @@ export class Bridge {
       }
       return;
     }
+    const drive = this.handoffDrives.get(job.job_id);
+    if (drive?.tabID === tabID && change.status === "complete" && tab.url?.startsWith("https://"))
+      drive.observedComplete = true;
     // The agent owns this tab until it settles its current effect. Resolver,
     // auth-return and signed-viewer routing must not act on the same update.
     if (this.agentLoops.has(job.job_id)) {
@@ -20637,14 +20739,14 @@ export class Bridge {
       // Only an identity-provider page, or a page that shows a credential
       // field, starts a sign-in wait. Loading an unregistered provider is
       // ordinary navigation, not an IdP visit.
-      if (authURL || credentialSignIn) await this.enterSignInWait(job.job_id, tabID, true, url);
+      if (authURL || credentialSignIn) await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled);
       return;
     }
     // The offer names its EZproxy as a provider host, so the proxy's own login
     // form is "on the provider". It is still a sign-in: wait for the person. A
     // rejected password posts back to `/login` without the destination.
     if (job.ezproxy_origin && (authURL || credentialSignIn)) {
-      await this.enterSignInWait(job.job_id, tabID, true, url);
+      await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled);
       return;
     }
     let currentFederatedClassification = false;
@@ -20886,7 +20988,7 @@ export class Bridge {
           // The tab settled on a page that is not a sign-in page: this job no
           // longer holds its institution's latch.
           ...({ signin_route_at: undefined, signin_progress_at: undefined, signin_dead_reissued: undefined, signin_cookies_cleared: undefined,
-            signin_unconfirmed: undefined, signin_settle_owed: undefined, signin_reissue: undefined } satisfies SignInRouteState),
+            signin_unconfirmed: undefined, signin_idp_wait: undefined, signin_settle_owed: undefined, signin_reissue: undefined } satisfies SignInRouteState),
         }),
       );
     } catch (error) {
@@ -21195,6 +21297,7 @@ export class Bridge {
   private async reportNativeViewerDownloadRequired(
     jobID: string, url: string, tabID: number, spent?: { detail: string; downloadID?: number },
   ): Promise<void> {
+    const drive = this.handoffDrives.get(jobID);
     // The click latch alone does not prove a file exists, but a correlated or
     // completed download does. Check browser history too after a worker nap.
     if (this.downloads.has(jobID) || this.completedDownloadTabs.has(jobID)) return;
@@ -21249,6 +21352,7 @@ export class Bridge {
       // An older strict parser cannot accept the new outcome. Keep its
       // existing diagnostic path and do not pretend it created a task.
       this.handoffOutcomeSent.add(noticeKey);
+      await this.parkFinishedDrive(jobID, drive);
     }
   }
 
@@ -25926,6 +26030,7 @@ export class Bridge {
           // page-side URL has been validated.
           let governorHeld = true;
           let claimedDownload = false;
+          const drive = this.handoffDrives.get(jobID);
           try {
             if (dl.method === "click") {
               claimedDownload = await this.claimDownloadInitiated(jobID, permitted);
@@ -26045,7 +26150,13 @@ export class Bridge {
               "papio: adapter download initiation failed; staying assisted",
               e,
             );
-            this.startAgentAfterRoute(jobID);
+            // A failed URL download has no outstanding click. Do not take
+            // the slot from a fallback that actually started.
+            if (!this.startAgentAfterRoute(jobID) && claimedDownload && dl.method !== "click") {
+              this.releaseEffectGovernor(jobID, effectToken);
+              governorHeld = false;
+              await this.parkFinishedDrive(jobID, drive);
+            }
           } finally {
             if (governorHeld) this.releaseEffectGovernor(jobID, effectToken);
           }
@@ -26808,6 +26919,7 @@ export class Bridge {
     if (n.completing || n.recovery.phase === "deferred" || n.recovery.phase === "retired") return;
     if (delta.state?.current !== "complete" && delta.state?.current !== "interrupted") return;
     n.completing = true;
+    const drive = this.handoffDrives.get(jobID);
     try {
       await n.checking;
       if (delta.state.current === "interrupted" || !(await this.nativeDownloadFresh(jobID, track))) {
@@ -26862,6 +26974,8 @@ export class Bridge {
         if (outcome === "ready") {
           this.completedDownloadTabs.set(jobID, n.tabID);
           await this.closeAfterAdoption(jobID);
+        } else {
+          await this.parkFinishedDrive(jobID, drive);
         }
       }
     } finally { n.completing = false; }
@@ -27191,11 +27305,12 @@ export class Bridge {
       if (state === "interrupted") {
         for (const job of this.store.activeJobs) {
           const track = this.downloads.get(job.job_id);
+          const drive = this.handoffDrives.get(job.job_id);
           if (track?.adapter?.id === delta.id) {
             this.downloads.delete(job.job_id);
             if (this.adapterAttemptCurrent(job.job_id, track.adapter)) {
               await this.update((s) => patchJob(s, job.job_id, { download_initiated: false }));
-              this.startAgentAfterRoute(job.job_id);
+              if (!this.startAgentAfterRoute(job.job_id)) await this.parkFinishedDrive(job.job_id, drive);
             }
             return;
           }
@@ -27220,6 +27335,7 @@ export class Bridge {
               "browser download interrupted",
             );
             await this.retainGenericCandidate(job.job_id, track.generic);
+            await this.parkFinishedDrive(job.job_id, drive);
             return;
           }
           if (track?.delivery === true && track.ids.has(delta.id)) {
@@ -27582,7 +27698,7 @@ export class Bridge {
     const route = this.deliveryRouteFor(owner, track);
     const sessionEvidence = this.deliveryEvidenceFor(owner, track, route);
     const pageHost = await this.deliveryPageHost(owner, item, track);
-    if (track.adapter && this.downloads.get(owner.job_id) !== track) return;
+    if (this.downloads.get(owner.job_id) !== track) return;
     this.send(
       "download_started",
       { download_id: delta.id, filename },
@@ -27622,6 +27738,7 @@ export class Bridge {
     }
     this.completedDownloadTabs.set(owner.job_id, owner.tab_id);
     this.downloads.delete(owner.job_id);
+    await this.parkFinishedDrive(owner.job_id, downloadDrive);
   }
 }
 

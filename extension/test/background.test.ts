@@ -6403,8 +6403,8 @@ test("a pending session leaves a cut-short re-issue to its own promotion", async
   expect(linkRequests()).toHaveLength(1);
 });
 
-for (const landing of ["provider page", "identity provider"] as const)
-  test(`a sign-in whose settle check died with the worker ${landing === "provider page" ? "ends once" : "keeps waiting"} when the tab stands on the ${landing}`, async () => {
+for (const landing of ["provider page", "identity provider", "provider without commit"] as const)
+  test(`a sign-in whose settle check died with the worker ${landing === "identity provider" ? "keeps waiting" : "ends once"} when the tab stands on the ${landing}`, async () => {
     const suffix = landing.split(" ")[0]!;
     const ids = {
       jobID: `job_signin_settle_${suffix}`,
@@ -6418,11 +6418,13 @@ for (const landing of ["provider page", "identity provider"] as const)
     const { tabID } = await signInAtIdP(h, ids);
     // The tab commits the provider page; the worker stops inside the bound.
     const article = `https://${PROVIDER_HOST}/stable/article`;
-    await h.webNavigation.onCommitted.emit({ tabId: tabID, frameId: 0, url: article });
+    if (landing !== "provider without commit")
+      await h.webNavigation.onCommitted.emit({ tabId: tabID, frameId: 0, url: article });
     await settle();
     expect(findByJob(h.backend.store, ids.jobID)?.status).toBe("auth_pending");
+    const returned = landing !== "identity provider";
     h.tabs.patch(tabID, {
-      url: landing === "provider page" ? article : "https://idp.example.edu/mfa",
+      url: returned ? article : "https://idp.example.edu/mfa",
       status: "complete",
     });
 
@@ -6438,12 +6440,12 @@ for (const landing of ["provider page", "identity provider"] as const)
     await next.alarms.onAlarm.emit({ name: "papio-keepalive" });
     await settle();
     const checks = next.timers.slice(armed).filter((timer) => timer.ms === 3_000);
-    expect(checks).toHaveLength(landing === "provider page" ? 1 : 0);
+    expect(checks).toHaveLength(returned ? 1 : 0);
     for (const check of checks) await check.fn();
     await settle();
-    expect(next.frames().filter((frame) => frame.type === "auth_returned")).toHaveLength(landing === "provider page" ? 1 : 0);
+    expect(next.frames().filter((frame) => frame.type === "auth_returned")).toHaveLength(returned ? 1 : 0);
     expect(findByJob(next.backend.store, ids.jobID)).toMatchObject({
-      status: landing === "provider page" ? "awaiting_download" : "auth_pending", tab_id: tabID,
+      status: returned ? "awaiting_download" : "auth_pending", tab_id: tabID,
     });
     expect(next.tabs.removed).not.toContain(tabID);
   });
@@ -11821,6 +11823,132 @@ test("a challenge parks only its provider and leaves another provider draining",
           frame.job_id === "job_challenge_parked",
       ),
   ).toHaveLength(0);
+});
+
+test("a nested fallback during a scoped drain runs after the blocked scope without waiting on itself", async () => {
+  const h = makeHarness();
+  h.backend.store.challengeCooldowns = { "cool.example": h.clock.now + 600_000 };
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  await h.port.inbound(jobOfferForHosts("job_scope_cold", ["cool.example"]));
+  await h.port.inbound(jobOffer("job_scope_active"));
+  await h.port.inbound(jobOffer("job_scope_other", "https://example.primo.exlibrisgroup.com/openurl?ctx=b"));
+  const fallback = h.timers.filter(t => t.ms === 45_000).at(-1)!;
+  const worker = h.bridge as unknown as {
+    releaseHandoffDrive(id: string): void;
+    expireChallengeCooldowns(): Promise<string[]>;
+  };
+  worker.releaseHandoffDrive("job_scope_active");
+  h.clock.now += 45_000;
+  const expire = worker.expireChallengeCooldowns.bind(worker);
+  worker.expireChallengeCooldowns = async () => {
+    worker.expireChallengeCooldowns = expire;
+    await fallback.fn();
+    return expire();
+  };
+  await h.bridge.recordFreshSessionEvidence(freshEvidence(h, "https://resolver.example.edu"));
+  expect(findByJob(h.backend.store, "job_scope_cold")?.tab_id).toBe(-1);
+  expect(trackedTab(h, "job_scope_other")).toBeGreaterThanOrEqual(0);
+  expect(h.tabs.created).toHaveLength(2);
+});
+
+test("canceling an unclassified owner releases its ordinary lease to the next due sibling", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  for (const id of ["job_seed", "job_lease_first", "job_lease_next"])
+    await h.port.inbound(jobOffer(id));
+  h.clock.now += 45_000;
+  await Promise.all(h.timers.filter(t => t.ms === 45_000).map(t => t.fn()));
+  await h.bridge.requestCancel("job_seed");
+  expect(trackedTab(h, "job_lease_first")).toBeGreaterThanOrEqual(0);
+  expect(findByJob(h.backend.store, "job_lease_next")?.tab_id).toBe(-1);
+  await h.bridge.requestCancel("job_lease_first");
+  expect(trackedTab(h, "job_lease_next")).toBeGreaterThanOrEqual(0);
+  expect(h.tabs.created).toHaveLength(3);
+});
+
+test("one expiry callback acknowledges every provider whose lease expired during sleep", async () => {
+  const h = makeHarness();
+  const hosts = ["cold-a.example", "cold-b.example"];
+  h.backend.store.providerDrainLeases = Object.fromEntries(hosts.map(providerKey =>
+    [providerKey, { providerKey, expiresAt: h.clock.now + 60_000, parkedReason: "challenge" }]));
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  for (const [i, host] of hosts.entries())
+    await h.port.inbound(jobOfferForHosts(`job_expiring_${i}`, [host]));
+  expect(h.frames().filter(f => f.type === "job_accept")).toHaveLength(0);
+  h.clock.now += 60_000;
+  await h.timers.find(t => t.ms === 60_000)!.fn();
+  expect(h.frames().filter(f => f.type === "job_accept").map(f => f.job_id).sort())
+    .toEqual(["job_expiring_0", "job_expiring_1"]);
+});
+
+test("a canceled timer and a due marker cannot release a replacement offer for the same job", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  await h.port.inbound(jobOffer("job_timer_owner"));
+  for (const id of ["job_timer_pending", "job_timer_due"])
+    await h.port.inbound(jobOffer(id));
+  const [pending, due] = h.timers.filter(t => t.ms === 45_000);
+  h.clock.now += 45_000;
+  await due!.fn();
+  for (const id of ["job_timer_pending", "job_timer_due"]) {
+    await h.bridge.requestCancel(id);
+    await h.port.inbound(jobOffer(id, `${OPENURL}?replacement=${id}`));
+  }
+  await h.bridge.requestCancel("job_timer_owner");
+  await pending!.fn();
+  expect(h.tabs.created).toHaveLength(1);
+  h.clock.now += 45_000;
+  await h.timers.filter(t => t.ms === 45_000).at(-1)!.fn();
+  expect(h.tabs.created.at(-1)?.url).toBe(`${OPENURL}?replacement=job_timer_due`);
+});
+
+test("a failed inbox open never leaves timer authority behind when a busy owner clears", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  await h.port.inbound(jobOffer("job_click_first"));
+  await h.port.inbound(jobOffer("job_click_waiter"));
+  const worker = h.bridge as unknown as {
+    releaseHandoffDrive(id: string): void;
+    claimEffectGovernor(id: string): string;
+    releaseEffectGovernor(id: string, token: string): void;
+  };
+  worker.releaseHandoffDrive("job_click_first");
+  const token = worker.claimEffectGovernor("busy");
+  expect(await h.bridge.openHandoff("job_click_waiter")).toMatchObject({ ok: false });
+  worker.releaseEffectGovernor("busy", token);
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+  expect(await h.bridge.openHandoff("job_click_waiter")).toMatchObject({ ok: true });
+  expect(h.tabs.created).toHaveLength(2);
+});
+
+test("a busy effect does not disarm the cold fallback when evidence expires before release", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  await h.port.inbound(jobOffer("job_effect_active"));
+  await h.port.inbound(jobOffer("job_effect_waiter"));
+  const fallback = h.timers.find(t => t.ms === 45_000)!;
+  const worker = h.bridge as unknown as {
+    releaseHandoffDrive(id: string): void;
+    claimEffectGovernor(id: string): string;
+    releaseEffectGovernor(id: string, token: string): void;
+  };
+  worker.releaseHandoffDrive("job_effect_active");
+  const token = worker.claimEffectGovernor("busy");
+  await h.bridge.recordFreshSessionEvidence(freshEvidence(h, "https://resolver.example.edu"));
+  expect(h.tabs.created).toHaveLength(1);
+  h.clock.now += 24 * 60 * 60_000;
+  await fallback.fn();
+  worker.releaseEffectGovernor("busy", token);
+  await settle();
+  expect(trackedTab(h, "job_effect_waiter")).toBeGreaterThanOrEqual(0);
+  expect(h.tabs.created).toHaveLength(2);
 });
 
 test("an expired provider lease reclaims its queued handoff without a new offer", async () => {
@@ -20953,6 +21081,78 @@ test("a refused review preview reports the daemon's reason", async () => {
     outcome: "error",
     detail: "review action 9999 is unavailable",
   });
+});
+
+for (const failure of ["rejected", "interrupted"] as const) {
+  test(`a ${failure} adapter download yields to the next paper without an adoption event`, async () => {
+    const h = await adapterReceiptHarness();
+    await h.port.inbound(noSignInOffer("job_after_adapter"));
+    expect(findByJob(h.backend.store, "job_after_adapter")?.tab_id).toBe(-1);
+    h.downloads.failDownload = failure === "rejected";
+    await startReceiptPlan(h);
+    if (failure === "interrupted") {
+      expect(findByJob(h.backend.store, "job_after_adapter")?.tab_id).toBe(-1);
+      await h.downloads.onChanged.emit({ id: 901, state: { current: "interrupted" } });
+    }
+    expect(findByJob(h.backend.store, receiptJob)?.parked_with_tab).toBe(true);
+    expect(trackedTab(h, "job_after_adapter")).toBeGreaterThanOrEqual(0);
+    expect(h.frames().some(f => f.type === "download_complete")).toBe(false);
+  });
+}
+
+test("a completed download hands the slot on before adoption without losing its tab", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  const id = "job_download_waiting_ack";
+  await h.port.inbound(jobOffer(id));
+  const tabId = trackedTab(h, id);
+  await h.port.inbound(noSignInOffer("job_after_download"));
+  await h.downloads.onCreated.emit({ id: 401, tabId, state: "in_progress" });
+  expect(findByJob(h.backend.store, "job_after_download")?.tab_id).toBe(-1);
+  h.downloads.items.set(401, {
+    id: 401, tabId, state: "complete", filename: "/tmp/article.pdf", fileSize: 12000,
+  });
+  await h.downloads.onChanged.emit({ id: 401, state: { current: "complete" } });
+  expect(h.frames().filter(f => f.type === "download_complete" && f.job_id === id)).toHaveLength(1);
+  expect(findByJob(h.backend.store, id)).toMatchObject({
+    tab_id: tabId, parked_with_tab: true, status: "awaiting_download",
+  });
+  const next = trackedTab(h, "job_after_download");
+  expect(next).toBeGreaterThanOrEqual(0);
+  expect(next).not.toBe(tabId);
+  const woken = restartWorker(h);
+  await woken.bridge.start();
+  await woken.port.inbound(helloAck());
+  await woken.port.inbound(noSignInOffer("job_third_download"));
+  await woken.bridge.requestCancel("job_after_download");
+  expect(trackedTab(woken, "job_third_download")).toBeGreaterThanOrEqual(0);
+});
+
+test("a missed load on an ungranted page yields to the FIFO on the next wake", async () => {
+  const { h, id, tab, clicks } = await landedDuringSleep();
+  h.deps.permissions.contains = async () => false;
+  await h.port.inbound(noSignInOffer("job_after_missed_load"));
+  expect(findByJob(h.backend.store, "job_after_missed_load")?.tab_id).toBe(-1);
+  h.clock.now += 60_000;
+  await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  await settle();
+  expect(findByJob(h.backend.store, id)).toMatchObject({
+    tab_id: tab, blocked_provider_host: PROVIDER_HOST, parked_with_tab: true,
+  });
+  expect(trackedTab(h, "job_after_missed_load")).toBeGreaterThanOrEqual(0);
+  expect(clicks).toEqual([]);
+});
+
+test("a missed load recheck waits for completion and never repeats an effect", async () => {
+  const { h, tab, clicks } = await landedDuringSleep();
+  for (const status of ["loading", "complete", "complete"] as const) {
+    h.tabs.patch(tab, { status });
+    h.clock.now += 60_000;
+    await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+    await settle();
+    expect(clicks).toEqual(status === "loading" ? [] : [tab]);
+  }
 });
 
 test("handoff governor keeps one drive, drains FIFO on settle and timeout", async () => {
@@ -34136,6 +34336,43 @@ test("one sign-in per institution: a second requires-auth paper gets no tab at i
   await settle();
   expect(next.tabs.created).toHaveLength(2);
   expect(next.tabs.created[1]?.url).toBe("https://open.example.org/job_one_signin_open");
+});
+
+test("one sign-in per institution: a loading-only IdP redirect holds siblings only until return", async () => {
+  const first = "job_transient_idp";
+  const second = "job_after_transient_idp";
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, first, { windows: true, idle: true });
+  await h.idle!.set("idle");
+  await offerRequiringAuth(h, first, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  const tabID = findByJob(h.backend.store, first)!.tab_id;
+  await h.tabs.userNavigate(tabID, ONE_SIGNIN_IDP);
+  await offerRequiringAuth(h, second, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+  await h.tabs.completeNavigation(tabID, ONE_SIGNIN_LANDING);
+  await h.bridge.requestCancel(first);
+  await settle();
+  expect(findByJob(h.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+});
+
+test("a warm return during sign-in surfacing keeps the resumed provider drive", async () => {
+  const h = makeHarness();
+  h.deps.permissions.contains = async () => true;
+  await h.bridge.start();
+  const jobID = "job_warm_return_race";
+  await h.port.inbound(jobOffer(jobID));
+  const tabID = findByJob(h.backend.store, jobID)!.tab_id;
+  const bridge = h.bridge as unknown as {
+    surfaceWorkTab(tabID: number): Promise<void>;
+    handoffDrives: Map<string, unknown>;
+  };
+  bridge.surfaceWorkTab = async () => {
+    await h.tabs.completeNavigation(tabID, ONE_SIGNIN_LANDING);
+  };
+  await h.tabs.userNavigate(tabID, ONE_SIGNIN_IDP);
+  await settle();
+  expect(h.frames().filter(frame => frame.type === "auth_returned")).toHaveLength(1);
+  expect(bridge.handoffDrives.has(jobID)).toBe(true);
 });
 
 test("one sign-in per institution: a generic publisher landing cannot waive presence for the next paper", async () => {
