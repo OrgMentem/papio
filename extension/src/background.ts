@@ -24731,14 +24731,10 @@ export class Bridge {
     return wait === undefined || wait.key !== key || this.deps.now() < wait.until;
   }
 
-  /** The agent attempt for tuple `key` met an occupied effect lane. As a
-   * generic candidate does (retainGenericCandidate), it keeps its tuple and
-   * gives the lane back: the attempt latch is cleared, the drive slot goes
-   * to the next queued paper, and after AGENT_LANE_RETRY_MS the job queues
-   * for a drive again, which classifies its page and asks for the same
-   * tuple. The provider drain lease and the effect slot were released by the
-   * attempt itself. */
-  private async waitForEffectLane(jobID: string, key: string, drive: unknown): Promise<void> {
+  /** Neither an agent nor a generic candidate acquired a permit. Keep the
+   * offered tuple, release the drive and reclassify the retained tab on
+   * its next turn. Never replay a click or a saved download URL. */
+  private async waitForEffectLane(jobID: string, key: string, drive: unknown, generic = false): Promise<void> {
     const job = findByJob(this.store, jobID) as (ActiveJob & AgentJobState) | undefined;
     if (job?.generic_drive_epoch === undefined || this.genericEpochKey(jobID, job.generic_drive_epoch) !== key) return;
     const until = job.agent_lane_wait?.key === key ? job.agent_lane_wait.until : this.deps.now() + AGENT_LANE_WAIT_MS;
@@ -24747,24 +24743,29 @@ export class Bridge {
       activeJobs: s.activeJobs.map((current) => {
         if (current.job_id !== jobID) return current;
         const next: ActiveJob & AgentJobState = { ...current, agent_lane_wait: { key, until } };
-        if (next.agent_fallback_attempt === key) delete next.agent_fallback_attempt;
+        if (generic) delete next.generic_evaluated;
+        else if (next.agent_fallback_attempt === key) delete next.agent_fallback_attempt;
         return next;
       }),
     }));
     if (this.handoffDrives.get(jobID) === drive) this.releaseHandoffDrive(jobID);
     this.deps.setTimeout(() => {
-      void this.retryAfterEffectLane(jobID, key);
+      void this.retryAfterEffectLane(jobID, key, generic ? job.tab_id : undefined);
     }, AGENT_LANE_RETRY_MS);
     await this.releaseQueuedHandoffs();
   }
 
-  private async retryAfterEffectLane(jobID: string, key: string): Promise<void> {
+  private async retryAfterEffectLane(jobID: string, key: string, genericTab?: number): Promise<void> {
     try {
       await this.ready;
       const job = findByJob(this.store, jobID);
       if (job === undefined || job.tab_id < 0 || job.generic_drive_epoch === undefined ||
         this.genericEpochKey(jobID, job.generic_drive_epoch) !== key ||
         (job.status !== "accepted" && job.status !== "awaiting_download")) return;
+      if (genericTab !== undefined && (job.tab_id !== genericTab || job.generic_evaluated ||
+          job.generic_terminal || job.download_initiated || this.downloads.has(jobID) ||
+          !this.hasDelegatedAuthority(job) || job.challenge_blocked || job.blocked_provider_host ||
+          job.parked_with_tab || !this.hasCurrentHello() || !this.holderRole())) return;
       this.enqueueHandoffDrive({ jobID, purpose: "handoff", focusExisting: false });
       await this.drainHandoffDriveQueue();
     } catch (error) {
@@ -24985,6 +24986,40 @@ export class Bridge {
     }
   }
 
+  /** Both discovery and revalidation run on the renderer. A renderer that
+   * stops answering is not evidence of a wrong paper. Ignore late answers
+   * and never let the old document's result act on a replacement drive. */
+  private async readGenericPlan(job: ActiveJob): Promise<GenericPlan | undefined | "stop"> {
+    const id = job.job_id;
+    const drive = this.handoffDrives.get(id);
+    const epoch = this.staleRecoveryEpochs.get(id);
+    const offer = this.permissionOffers.get(id);
+    if (!drive || drive.tabID !== job.tab_id) return "stop";
+    const results = await this.within(
+      this.deps.scripting.executeScript({
+        target: { tabId: job.tab_id },
+        func: planGeneric,
+        args: [null, { ...(job.expected ?? {}) }, { access_mode: job.access_mode }],
+      }).catch(() => []),
+      AGENT_V2_CALL_MS, null,
+    );
+    const current = findByJob(this.store, id);
+    if (this.handoffDrives.get(id) !== drive || this.staleRecoveryEpochs.get(id) !== epoch ||
+        this.permissionOffers.get(id) !== offer || current?.tab_id !== job.tab_id ||
+        current.status !== job.status || current.access_mode !== job.access_mode ||
+        current.download_initiated || this.downloads.has(id)) return "stop";
+    if (results === null) {
+      if (current.status !== "auth_pending" && !this.signInPageTabs.has(id) &&
+          !this.agentLoops.has(id) && this.hasCurrentHello() && this.holderRole()) {
+        this.noteAgentAdmission(current, "no_observation");
+        this.classifyRetries.delete(id);
+        await this.parkReadyHandoff(id);
+      }
+      return "stop";
+    }
+    return results[0]?.result as GenericPlan | undefined;
+  }
+
   private async runGenericOnSettledUnknown(job: ActiveJob): Promise<boolean> {
     // Auth return advances a live handoff to awaiting_download. That is still
     // a provider landing: requiring accepted here (and at the two execution
@@ -25014,31 +25049,9 @@ export class Bridge {
           : candidate,
       ),
     }));
-    let planned: GenericPlan | undefined;
-    try {
-      const results = await this.deps.scripting.executeScript({
-        target: { tabId: job.tab_id },
-        func: planGeneric,
-        args: [
-          null,
-          { ...(job.expected ?? {}) },
-          { access_mode: job.access_mode },
-        ],
-      });
-      const result = results[0]?.result as GenericPlan | undefined;
-      if (
-        result !== undefined &&
-        typeof result === "object" &&
-        result !== null &&
-        Array.isArray(result.evidence) &&
-        Array.isArray(result.candidates)
-      ) {
-        planned = result;
-      }
-    } catch (error) {
-      console.error("papio: generic planning failed; staying assisted", error);
-    }
-    if (planned === undefined) return false;
+    const planned = await this.readGenericPlan(job);
+    if (planned === "stop") return true;
+    if (!planned || !Array.isArray(planned.evidence) || !Array.isArray(planned.candidates)) return false;
     const evidence = planned.evidence
       .filter((item): item is string => typeof item === "string")
       .slice(0, 20);
@@ -25106,35 +25119,11 @@ export class Bridge {
     }
     // Execution revalidation is separate from discovery. A changed document
     // loses authority rather than allowing a stale URL to be downloaded.
-    try {
-      const results = await this.deps.scripting.executeScript({
-        target: { tabId: current.tab_id },
-        func: planGeneric,
-        args: [
-          null,
-          { ...(current.expected ?? {}) },
-          { access_mode: "delegated" },
-        ],
-      });
-      const fresh = results[0]?.result as GenericPlan | undefined;
-      const freshCandidate = fresh?.candidates?.find(
-        (entry) =>
-          entry?.strategy_id === candidate!.strategy_id &&
-          entry.strategy_version === candidate!.strategy_version &&
-          entry.url === candidate!.url,
-      );
-      // With agent actions v2 a candidate that no longer revalidates hands
-      // the still unstarted epoch to the agent (spec 1.4).
-      if (freshCandidate === undefined) {
-        if (this.startAgentAfterRoute(jobID)) return;
-        await this.emitGenericWrongWork(jobID, candidate.strategy_id);
-        return;
-      }
-    } catch (error) {
-      console.error(
-        "papio: generic execution revalidation failed; staying assisted",
-        error,
-      );
+    const fresh = await this.readGenericPlan(current);
+    if (fresh === "stop") return;
+    if (!Array.isArray(fresh?.candidates) || !fresh.candidates.some((entry) =>
+      entry?.strategy_id === candidate.strategy_id &&
+      entry.strategy_version === candidate.strategy_version && entry.url === candidate.url)) {
       if (this.startAgentAfterRoute(jobID)) return;
       await this.emitGenericWrongWork(jobID, candidate.strategy_id);
       return;
@@ -25189,13 +25178,28 @@ export class Bridge {
       }
       return;
     }
-    const effectToken = this.claimEffectGovernor(jobID);
-    if (effectToken === undefined) return;
+    // E0 reserved the observation, not a permit. On contention, re-read
+    // the retained page on our next turn; never save its PDF URL.
+    const drive = this.handoffDrives.get(jobID);
     const providerKey = this.providerKeyForJob(latest);
+    const deferGenericStart = async (): Promise<void> => {
+      if (!drive || this.handoffDrives.get(jobID) !== drive ||
+          !this.genericCandidateAuthorized(this.store, jobID, epoch, candidate.strategy_id)) return;
+      const key = this.genericEpochKey(jobID, epoch);
+      const wait = (latest as ActiveJob & AgentJobState).agent_lane_wait;
+      this.noteAgentAdmission(latest, "lane_wait");
+      if (this.isProviderDrainParked(latest) || (wait?.key === key && this.deps.now() >= wait.until)) {
+        await this.parkReadyHandoff(jobID);
+        return;
+      }
+      await this.waitForEffectLane(jobID, key, drive, true);
+    };
+    const effectToken = this.claimEffectGovernor(jobID);
+    if (effectToken === undefined) return deferGenericStart();
     const providerLeaseJob = this.providerDrainLeaseJobs.get(providerKey);
     if (providerLeaseJob !== undefined && providerLeaseJob !== jobID) {
       this.releaseEffectGovernor(jobID, effectToken);
-      return;
+      return deferGenericStart();
     }
     let providerLeaseOwner = this.providerDrainLeaseOwners.get(providerKey);
     try {
@@ -25207,12 +25211,13 @@ export class Bridge {
       }
       if (providerLeaseOwner === undefined) {
         this.releaseEffectGovernor(jobID, effectToken);
-        return;
+        return deferGenericStart();
       }
     } catch {
       this.releaseEffectGovernor(jobID, effectToken);
       return;
     }
+    let occupied = false;
     try {
       const start = await this.requestCorrelated("provider_drive_epoch_start_request", {
         drive_attempt_id: epoch.drive_attempt_id,
@@ -25225,14 +25230,19 @@ export class Bridge {
         typeof start.payload?.["outcome"] === "string"
           ? start.payload["outcome"]
           : undefined;
-      const exactStarted =
+      const exactResponse =
         start.kind === "response" &&
-        startOutcome === "started" &&
         start.payload?.["drive_attempt_id"] === epoch.drive_attempt_id &&
         start.payload?.["ordinal"] === epoch.ordinal &&
         start.payload?.["strategy"] === "generic" &&
         start.payload?.["revision"] === epoch.revision;
-      if (!exactStarted) {
+      // A busy lane refused this start without consuming the tuple. Other
+      // stale replies still require a fresh offer from the daemon.
+      if (exactResponse && startOutcome === "stale" && start.payload?.["detail"] === EFFECT_LANE_OCCUPIED) {
+        occupied = true;
+        return;
+      }
+      if (!exactResponse || startOutcome !== "started") {
         if (
           this.genericCandidateAuthorized(
             this.store,
@@ -25338,6 +25348,7 @@ export class Bridge {
       } finally {
         this.releaseEffectGovernor(jobID, effectToken);
       }
+      if (occupied) await deferGenericStart();
     }
   }
   private async emitGenericWrongWork(

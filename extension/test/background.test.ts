@@ -25659,10 +25659,14 @@ describe("generic settled-unknown acquisition", () => {
     expectedDOI = "10.1000/generic",
     driveEpoch = true,
     afterAuth = false,
+    onPlan?: () => void | Promise<void>,
   ): Promise<void> {
     h.deps.permissions.contains = async () => true;
     h.deps.scripting.executeScript = async (injection) => {
-      if (injection.func === planGeneric) return [{ result: planned }];
+      if (injection.func === planGeneric) {
+        await onPlan?.();
+        return [{ result: planned }];
+      }
       return [];
     };
     stubCorrelatedRequests(h.bridge, async (...args: unknown[]) => ({
@@ -25801,6 +25805,7 @@ describe("generic settled-unknown acquisition", () => {
       | "stale"
       | "error"
       | readonly ("started" | "duplicate" | "stale" | "error")[],
+    busy?: "exact" | "other",
   ): Promise<unknown[][]> {
     const requests: unknown[][] = [];
     const outcomes = Array.isArray(outcome) ? [...outcome] : [outcome];
@@ -25829,6 +25834,10 @@ describe("generic settled-unknown acquisition", () => {
         kind: "response",
         payload: {
           ...((args[1] ?? {}) as Record<string, unknown>),
+          ...(busy && outcomes[0] === "stale" ? {
+            detail: "effect lane is occupied",
+            ...(busy === "other" ? { ordinal: 1 } : {}),
+          } : {}),
           outcome:
             args[0] === "provider_drive_epoch_start_request"
               ? (outcomes.shift() ?? "stale")
@@ -25985,6 +25994,94 @@ describe("generic settled-unknown acquisition", () => {
         .some((frame) => frame.type === "provider_drive_epoch_start_request"),
     ).toBe(false);
   });
+  test.each([1, 2])("an unanswered generic read at pass %i cannot trigger a late download or mislabel the paper", async (pass) => {
+    const h = makeHarness();
+    const id = "job_generic_slow";
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let reads = 0;
+    const pending = reachUnknown(h, id, "delegated", {
+      evidence: ["e0:citation-doi=exact"],
+      candidates: [{ strategy_id: "generic-citation-pdf/1", strategy_version: "1", url: `https://${PROVIDER_HOST}/paper.pdf` }],
+    }, "10.1000/generic", true, false, () => {
+      if (++reads !== pass) return;
+      entered.resolve();
+      return resume.promise;
+    });
+    await entered.promise;
+    const deadline = h.timers.filter(t => t.ms === 20_000).at(-1)!;
+    await h.port.inbound(noSignInOffer("job_after_plan"));
+    h.clock.now += deadline.ms;
+    await deadline.fn();
+    await pending;
+    expect(findByJob(h.backend.store, id)?.parked_with_tab).toBe(true);
+    expect(trackedTab(h, "job_after_plan")).toBeGreaterThanOrEqual(0);
+    resume.resolve();
+    await settle();
+    expect(h.downloads.started).toEqual([]);
+    expect(h.frames().filter(f => f.type === "provider_outcome")).toEqual([]);
+  });
+
+  test.each(["release", "download"] as const)("generic admission after local lane contention: %s", async (mode) => {
+    const h = makeHarness();
+    const id = "job_generic_wait";
+    const url = `https://${PROVIDER_HOST}/paper.pdf`;
+    let token: string | undefined;
+    await reachUnknown(h, id, "delegated", {
+      evidence: ["e0:citation-doi=exact"],
+      candidates: [{ strategy_id: "generic-citation-pdf/1", strategy_version: "1", url }],
+    }, "10.1000/generic", true, false, () => {
+      token ??= Reflect.get(h.bridge, "claimEffectGovernor").call(h.bridge, "other");
+    });
+    const tab = trackedTab(h, id);
+    expect(token).toBeDefined();
+    expect(h.downloads.started).toEqual([]);
+    const retry = h.timers.filter(t => t.ms === 5_000).at(-1)!;
+    Reflect.get(h.bridge, "releaseEffectGovernor").call(h.bridge, "other", token);
+    if (mode === "download") await h.downloads.onCreated.emit({ id: 404, tabId: tab, state: "in_progress" });
+    const from = h.timers.length;
+    h.clock.now += retry.ms;
+    await retry.fn();
+    await settle();
+    const classify = h.timers.slice(from).find(t => t.ms === 2_500);
+    if (mode === "download") {
+      expect(classify).toBeUndefined();
+      expect(h.downloads.started).toEqual([]);
+      return;
+    }
+    expect(classify).toBeDefined();
+    await classify!.fn();
+    expect(h.downloads.started).toHaveLength(1);
+    expect(h.downloads.started[0]?.url).toBe(url);
+    expect(findByJob(h.backend.store, id)?.generic_drive_epoch).toMatchObject({
+      drive_attempt_id: "generic-test-epoch-1", ordinal: 0,
+    });
+  });
+
+  test.each(["exact", "other"] as const)("a busy daemon can reschedule only the refused generic tuple: %s", async (reply) => {
+    const h = makeHarness();
+    const id = "job_generic_busy_lane";
+    const requests = await genericStartOutcome(h, id, ["stale", "started"], reply);
+    expect(h.downloads.started).toEqual([]);
+    const retry = h.timers.find(t => t.ms === 5_000);
+    if (reply === "other") {
+      expect(retry).toBeUndefined();
+      expect(findByJob(h.backend.store, id)?.generic_deferred).toBe(true);
+      return;
+    }
+    expect(retry).toBeDefined();
+    const from = h.timers.length;
+    h.clock.now += retry!.ms;
+    await retry!.fn();
+    await settle();
+    await h.timers.slice(from).find(t => t.ms === 2_500)!.fn();
+    const starts = requests.filter(r => r[0] === "provider_drive_epoch_start_request");
+    expect(starts).toHaveLength(2);
+    expect(starts[1]?.[1]).toEqual(starts[0]?.[1]);
+    expect(h.downloads.started).toHaveLength(1);
+    expect(h.tabs.created).toHaveLength(1);
+  });
+
   test("busy stale then exact re-offer reacquires the same never-acquired tuple", async () => {
     const h = makeHarness();
     const jobID = "job_generic_busy_reoffer";
