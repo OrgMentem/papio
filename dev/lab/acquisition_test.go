@@ -240,6 +240,22 @@ func TestAcquisition(t *testing.T) {
 					}
 				}
 			}
+			// Ready can precede the final receipt. Observe settlement without
+			// changing the lease or inferring a producer from the PDF.
+			if !t.Failed() {
+				for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+					var total, live int
+					must(t, db.DB().QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE status != 'settled') FROM effect_permits`).Scan(&total, &live))
+					if live == 0 {
+						t.Logf("effect_permits settled=%d outstanding=0", total)
+						break
+					}
+					if time.Now().After(deadline) {
+						reportPermits(t, db)
+						t.Fatalf("%d live effect permits after all jobs reached ready", live)
+					}
+				}
+			}
 		})
 	}
 }
