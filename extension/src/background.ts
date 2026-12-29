@@ -5143,9 +5143,10 @@ export class Bridge {
           this.handoffDrives.get(id) === drive && !drive.observedComplete, drive);
       }
       if (current()) {
-        // A reconnect may be the first wake after sleep. Rebuild due markers
-        // from the durable clock, even if no timer or alarm ran in between.
-        this.markDueQueuedHandoffs();
+        // Startup already arms each restored fallback. The initial handshake
+        // is not a timer wake: do not force unrelated origins ahead of those
+        // callbacks. A reconnect can follow sleep with no surviving callback.
+        if (generation > 1 || checkMissedLoads) this.markDueQueuedHandoffs();
         await this.releaseQueuedHandoffs();
       }
     } catch (error) {
