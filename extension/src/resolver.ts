@@ -111,7 +111,9 @@ export async function routeResolverService(
     if (input === null) view.location.assign(primo.follow);
     return { kind: "routed", service: "Get PDF" };
   }
-  const candidate = () => primo?.almaFollowed ? primoLink() ?? bestService() : bestService() ?? primoLink();
+  // A spent Alma link is not a candidate. It can render before Primo and
+  // would otherwise end the poll before Get PDF appears.
+  const candidate = () => primo?.almaFollowed ? primoLink() : bestService() ?? primoLink();
   let selected = candidate();
   const waitMs = renderWaitMs ?? (input === null ? 12_000 : 0);
   if (!selected && waitMs > 0) {

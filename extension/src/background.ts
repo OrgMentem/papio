@@ -5802,8 +5802,11 @@ export class Bridge {
     if (job === undefined) return;
     const origin = this.jobInstitutionOrigin(job);
     if (pageTabID !== job.tab_id) {
+      // A plain job_offer can reach its first wall in a child without
+      // ever opening a sign-in surface on the parent. Persist both together.
       this.signInPageTabs.set(jobID, pageTabID);
-      await this.signIn.notePageTab(jobID, pageTabID);
+      await this.signIn.surfaceOpened(jobID, job.tab_id,
+        this.surfaces.tabLedgerCache?.[String(job.tab_id)]?.binding_id, pageTabID);
     }
     // Loading, title and complete can all race the same redirect. Only
     // the first handler still on that page starts the wait and charges it.
@@ -5817,7 +5820,7 @@ export class Bridge {
     if (!quiet && !settled && observedURL !== undefined && live.status !== "auth_pending" &&
         live.auth_started_ms !== undefined && pageTabID === live.tab_id) {
       const epoch = this.staleRecoveryEpochs.get(jobID);
-      if (live.requires_auth) await this.markSignInRoute(jobID);
+      await this.markSignInRoute(jobID);
       this.deps.setTimeout(() => {
         const current = findByJob(this.store, jobID);
         if (current?.tab_id !== pageTabID || current.offered_at !== live.offered_at ||
@@ -5842,9 +5845,8 @@ export class Bridge {
       } as Partial<ActiveJob>))]);
       // The previous return released its surface record. Recreate it
       // before yielding so a worker restart retains the actual page tab.
-      if (route.signin_repeat) {
+      if (route.signin_repeat && pageTabID === job.tab_id) {
         await this.signIn.surfaceOpened(jobID, job.tab_id, this.surfaces.tabLedgerCache?.[String(job.tab_id)]?.binding_id);
-        if (pageTabID !== job.tab_id) await this.signIn.notePageTab(jobID, pageTabID);
       }
       this.send("auth_pending", {}, jobID);
       await this.noteAuthAttempt(jobID, job.tab_id);
@@ -6244,16 +6246,30 @@ export class Bridge {
       if (job.status !== "auth_pending" && job.auth_started_ms !== undefined &&
           job.signin_route_at !== undefined && this.deps.now() - job.signin_route_at >= SIGN_IN_SETTLE_MS &&
           !this.agentLoops.has(jobID)) {
+        const epoch = this.staleRecoveryEpochs.get(jobID);
         const tab = await this.within(this.deps.tabs.get(job.tab_id), AGENT_V2_CALL_MS, undefined);
-        if (tab?.url && findByJob(this.store, jobID) === job && isAuthenticationURL(tab.url, job.ezproxy_origin)) {
+        const url = tab?.url;
+        const idp = url && isAuthenticationURL(url, job.ezproxy_origin);
+        if (url && findByJob(this.store, jobID) === job && (idp ||
+            (tab.status === "complete" && url.startsWith("https://") && !isNonLandingURL(url, job.ezproxy_origin)))) {
           if (running === undefined) {
             const pause = await this.requestSystemPause();
             running = pause.ok && !pause.paused;
           }
           if (!running) return;
-          if (findByJob(this.store, jobID) === job && this.hasCurrentHello() && this.holderRole() &&
-              this.hasDelegatedAuthority(job) && !this.agentLoops.has(jobID))
-            await this.enterSignInWait(jobID, job.tab_id, true, tab.url, tab.status === "complete", true);
+          // The ticket may have reached the article or a publisher form
+          // during sleep. Only an actual wall starts a second wait.
+          const page = idp ? undefined : await this.signInPage(job.tab_id);
+          if (!idp) {
+            const live = await this.within(this.deps.tabs.get(job.tab_id), AGENT_V2_CALL_MS, undefined);
+            if (live?.url !== url || live.status !== "complete") continue;
+          }
+          if (findByJob(this.store, jobID) !== job || this.staleRecoveryEpochs.get(jobID) !== epoch ||
+              !this.hasCurrentHello() || !this.holderRole() || !this.hasDelegatedAuthority(job) ||
+              this.agentLoops.has(jobID)) continue;
+          if (idp || this.pageShowsCredentialField(page, isSignInPathURL(url, job.ezproxy_origin)))
+            await this.enterSignInWait(jobID, job.tab_id, true, url, tab.status === "complete", true);
+          else if (!isProxyLogin(job, url)) await this.settleSignInRoute(jobID);
           continue;
         }
       }
@@ -16715,7 +16731,8 @@ export class Bridge {
       if (tab?.url === pending.url && tab.active !== true && tab.status !== "loading" &&
           (this.staleRecoveryEpochs.get(jobID) ?? 0) === pending.epoch &&
           current?.tab_id === pending.tabID && this.hasDelegatedAuthority(current) &&
-          !this.authStalledReported.has(jobID) && this.effectGovernorOwner?.token === token &&
+          !this.signInPageTabs.has(jobID) && !this.authStalledReported.has(jobID) &&
+          this.effectGovernorOwner?.token === token &&
           isAuthenticationURL(tab.url, current.ezproxy_origin))
         await this.deps.tabs.reload(pending.tabID).catch(() => undefined);
     } finally {
@@ -16816,17 +16833,14 @@ export class Bridge {
   /** Discard stale or malformed persisted leases before a drain chooses work.
    * The owner is intentionally absent from session storage, so an unexpired
    * lease from a prior service worker is respected until this bounded expiry. */
-  private async expireProviderDrainLeases(): Promise<string[]> {
+  private async expireProviderDrainLeases(): Promise<boolean> {
     const now = this.deps.now();
-    const expired = Object.entries(this.store.providerDrainLeases ?? {})
-      .filter(
-        ([providerKey, lease]) =>
-          lease.providerKey !== providerKey ||
-          !Number.isFinite(lease.expiresAt) ||
-          lease.expiresAt <= now,
-      )
-      .map(([providerKey]) => providerKey);
-    if (expired.length === 0) return expired;
+    let expired: Set<string> | undefined;
+    for (const [key, lease] of Object.entries(this.store.providerDrainLeases ?? {})) {
+      if (lease.providerKey !== key || !Number.isFinite(lease.expiresAt) || lease.expiresAt <= now)
+        (expired ??= new Set()).add(key);
+    }
+    if (!expired) return false;
     await this.update((store) => {
       const providerDrainLeases = { ...(store.providerDrainLeases ?? {}) };
       for (const providerKey of expired) {
@@ -16838,9 +16852,10 @@ export class Bridge {
       return { ...store, providerDrainLeases };
     });
     // A single timer or opportunistic claim can expire several providers.
-    // Their own timers are now stale, so service every expired provider here.
-    await this.acknowledgePendingProviderHandoffs();
-    return expired;
+    // Their own timers are now stale. A different provider's cooldown
+    // is not a reason to acknowledge its held offer here.
+    await this.acknowledgePendingProviderHandoffs(expired);
+    return true;
   }
 
   private scheduleProviderDrainLeaseExpiry(
@@ -16854,8 +16869,7 @@ export class Bridge {
         if (this.providerDrainLeaseTimers.get(providerKey) !== token) return;
         this.providerDrainLeaseTimers.delete(providerKey);
         await this.ready;
-        const expired = await this.expireProviderDrainLeases();
-        if (expired.length > 0) await this.releaseQueuedHandoffs();
+        if (await this.expireProviderDrainLeases()) await this.releaseQueuedHandoffs();
         const live = this.currentProviderDrainLease(providerKey);
         if (live && !this.providerDrainLeaseTimers.has(providerKey))
           this.scheduleProviderDrainLeaseExpiry(providerKey, live.expiresAt);
@@ -16972,7 +16986,7 @@ export class Bridge {
   }
 
   private async acknowledgePendingProviderHandoffs(
-    providerKey?: string,
+    scope?: string | ReadonlySet<string>,
   ): Promise<boolean> {
     // An expiry sweep can run before hello or while another browser holds
     // the session. Posting to that port would lose the durable retry bit.
@@ -16980,9 +16994,10 @@ export class Bridge {
     let acknowledged: Set<string> | undefined;
     let complete = true;
     for (const job of this.store.activeJobs) {
-      if (!job.handoffAckPending || (providerKey === undefined
-        ? this.hasActiveProviderDrainLease(job)
-        : this.providerKeyForJob(job) !== providerKey)) continue;
+      if (!job.handoffAckPending) continue;
+      const key = this.providerKeyForJob(job);
+      if (scope !== undefined && (typeof scope === "string" ? key !== scope : !scope.has(key))) continue;
+      if (typeof scope !== "string" && this.currentProviderDrainLease(key)) continue;
       if (!this.hasCurrentHello() || !this.holderRole()) return false;
       if (!this.sendJobAccept(job.job_id)) {
         complete = false;
@@ -17427,7 +17442,7 @@ export class Bridge {
    * away from an IdP is the same usable-session evidence as a warm landing. */
   private async releaseQueuedHandoffsForLiveLanding(): Promise<void> {
     for (const job of this.store.activeJobs) {
-      if (job.tab_id < 0 || job.status === "queued") continue;
+      if (job.tab_id < 0 || job.status === "queued" || this.signInPageTabs.has(job.job_id)) continue;
       try {
         const tab = await this.deps.tabs.get(job.tab_id);
         const institutionalSession =
@@ -17983,6 +17998,7 @@ export class Bridge {
       if (
         !this.hasDelegatedAuthority(job) ||
         job.status === "queued" ||
+        this.signInPageTabs.has(job.job_id) ||
         (!includeInstitutional && job.requires_auth === true) ||
         (origin !== undefined &&
           this.jobInstitutionOrigin(job) !== origin) ||

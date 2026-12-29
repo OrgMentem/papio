@@ -317,12 +317,15 @@ export class SignInLifecycle {
     return this.serialize(async (records) => {
       const record = Object.values(records).find(
         (entry) =>
-          entry.tab_id === tabID &&
+          (entry.tab_id === tabID || entry.page_tab_id === tabID) &&
           (entry.phase === "open" ||
             entry.phase === "attended" ||
             entry.phase === "away"),
       );
       if (record === undefined) return false;
+      // The opener can already show an article while the child waits for
+      // sign-in. Only the child's return or removal ends that wait.
+      if (record.page_tab_id !== undefined) return true;
       try {
         // The daemon said a sign-in is in progress here (its entry lease is
         // live): that is authoritative over where the tab happens to stand,
@@ -447,6 +450,7 @@ export class SignInLifecycle {
     jobID: string,
     tabID: number,
     bindingID?: string,
+    pageTabID?: number,
   ): Promise<void> {
     await this.serialize((records) => {
       const existing = records[jobID];
@@ -460,12 +464,14 @@ export class SignInLifecycle {
       ) {
         if (bindingID !== undefined && existing.binding_id === undefined)
           existing.binding_id = bindingID;
+        if (pageTabID !== undefined) existing.page_tab_id = pageTabID;
         return;
       }
       records[jobID] = {
         job_id: jobID,
         tab_id: tabID,
         ...(bindingID === undefined ? {} : { binding_id: bindingID }),
+        ...(pageTabID === undefined ? {} : { page_tab_id: pageTabID }),
         phase: "open",
         opened_at: now,
         attended: false,
@@ -680,15 +686,6 @@ export class SignInLifecycle {
     await this.serialize((records) => {
       const record = records[jobID];
       if (record !== undefined && record.tab_id >= 0) record.yielded = true;
-    });
-  }
-
-  /** The sign-in page for this surface stands in `tabID`, a tab other than
-   * the surface's own. */
-  async notePageTab(jobID: string, tabID: number): Promise<void> {
-    await this.serialize((records) => {
-      const record = records[jobID];
-      if (record !== undefined && record.tab_id >= 0) record.page_tab_id = tabID;
     });
   }
 

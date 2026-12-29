@@ -11966,6 +11966,29 @@ test("one expiry callback acknowledges every provider whose lease expired during
     .toEqual(["job_expiring_0", "job_expiring_1"]);
 });
 
+test("a provider lease expiry does not acknowledge an unrelated offer still on challenge cooldown", async () => {
+  const h = makeHarness();
+  const host = "leased.example";
+  h.backend.store.providerDrainLeases = {
+    [host]: { providerKey: host, expiresAt: h.clock.now + 60_000, parkedReason: "challenge" },
+  };
+  h.backend.store.challengeCooldowns = { "cool.example": h.clock.now + 120_000 };
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  await h.port.inbound(jobOfferForHosts("job_leased", [host]));
+  await h.port.inbound(jobOfferForHosts("job_cool", ["cool.example"]));
+  const accepts = () => h.frames().filter(f => f.type === "job_accept").map(f => f.job_id);
+  expect(accepts()).toEqual([]);
+  h.clock.now += 60_000;
+  await h.timers.find(t => t.ms === 60_000)!.fn();
+  expect(accepts()).toEqual(["job_leased"]);
+  await h.timers.filter(t => t.ms === 45_000).at(-1)!.fn();
+  h.clock.now += 60_000;
+  await h.timers.find(t => t.ms === 120_000)!.fn();
+  expect(accepts()).toEqual(["job_leased", "job_cool", "job_cool"]);
+  expect(trackedTab(h, "job_cool")).toBeGreaterThanOrEqual(0);
+});
+
 test("a canceled timer and a due marker cannot release a replacement offer for the same job", async () => {
   const h = makeHarness();
   await h.bridge.start();
@@ -35037,6 +35060,79 @@ for (const hops of [23, 21]) {
     expect(findByJob(h.backend.store, id)?.tab_id).toBe(child);
   });
 }
+
+test("sign-in: a second loading ticket on an initially open route survives worker sleep", async () => {
+  const id = "job_open_second_ticket";
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  await h.port.inbound(noSignInOffer(id));
+  const tab = trackedTab(h, id);
+  await h.tabs.userNavigate(tab, ONE_SIGNIN_IDP);
+  await h.tabs.completeNavigation(tab, `https://open.example.org/${id}`);
+  await h.tabs.userNavigate(tab, `${ONE_SIGNIN_IDP}&ticket=second`);
+  expect(h.frames().filter(f => f.type === "auth_pending" && f.job_id === id)).toHaveLength(1);
+  h.clock.now += 4_000;
+  const next = restartWorker(h);
+  await next.bridge.start();
+  await next.port.inbound(helloAck());
+  await settle();
+  expect(next.frames().filter(f => f.type === "auth_pending" && f.job_id === id)).toHaveLength(2);
+  expect(findByJob(next.backend.store, id)).toMatchObject({ tab_id: tab, status: "auth_pending" });
+  await next.port.inbound(noSignInOffer("job_after_second_ticket"));
+  expect(trackedTab(next, "job_after_second_ticket")).toBeGreaterThanOrEqual(0);
+});
+
+for (const wall of [false, true]) {
+  test(`sign-in: a repeat ticket reaches ${wall ? "a publisher form" : "the article"} while the worker sleeps`, async () => {
+    const id = "job_ticket_asleep";
+    const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, id);
+    const tab = await firstWaitsAtSignIn(h, id);
+    await h.tabs.completeNavigation(tab, ONE_SIGNIN_LANDING);
+    await h.tabs.userNavigate(tab, `${ONE_SIGNIN_IDP}&ticket=second`);
+    h.clock.now += 4_000;
+    h.tabs.patch(tab, { url: ONE_SIGNIN_LANDING, status: "complete" });
+    h.deps.scripting.executeScript = async () => [{ result: { ok: true, has_password: wall } }];
+    const next = restartWorker(h);
+    await next.bridge.start();
+    await next.port.inbound(helloAck({ features: [AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+    await settle();
+    // A released provider slot alone is not enough if the sleep left a
+    // second sign-in reservation on the first paper.
+    const worker = next.bridge as unknown as { releaseHandoffDrive(id: string): void };
+    worker.releaseHandoffDrive(id);
+    await offerRequiringAuth(next, "job_ticket_peer", OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    expect(trackedTab(next, "job_ticket_peer") >= 0).toBe(!wall);
+    expect(next.frames().filter(f => f.type === "auth_pending" && f.job_id === id)).toHaveLength(wall ? 2 : 1);
+    expect(next.frames().filter(f => f.type === "auth_returned" && f.job_id === id)).toHaveLength(1);
+  });
+}
+
+test("sign-in: an ordinary offer keeps its first child wait across a restart and never reloads the opener", async () => {
+  const id = "job_first_child";
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ resolver_origins: [EVIDENCED_ORIGIN] }));
+  await h.port.inbound(jobOffer(id));
+  const opener = trackedTab(h, id);
+  h.tabs.patch(opener, { active: false, url: ONE_SIGNIN_LANDING, status: "complete" });
+  h.tabs.seed({ id: 300, openerTabId: opener, url: ONE_SIGNIN_IDP, status: "complete" });
+  const worker = h.bridge as unknown as { enterSignInWait(id: string, tab: number): Promise<void>; signIn: SignInLifecycle };
+  await worker.enterSignInWait(id, 300);
+  expect(await worker.signIn.holdsTab(opener)).toBe(true);
+  expect(await worker.signIn.holdsTab(300)).toBe(true);
+  h.tabs.patch(opener, { url: ONE_SIGNIN_IDP });
+  const next = restartWorker(h);
+  await next.bridge.start();
+  await next.port.inbound(helloAck({ resolver_origins: [EVIDENCED_ORIGIN] }));
+  await next.bridge.recordFreshSessionEvidence(freshEvidence(next, EVIDENCED_ORIGIN));
+  expect(next.tabs.reloaded).toEqual([]);
+  await next.tabs.completeNavigation(opener, ONE_SIGNIN_LANDING);
+  expect(next.frames().some(f => f.type === "auth_returned")).toBe(false);
+  await next.tabs.completeNavigation(300, ONE_SIGNIN_LANDING);
+  expect(findByJob(next.backend.store, id)).toMatchObject({ tab_id: 300, status: "awaiting_download" });
+  expect(next.frames().filter(f => f.type === "auth_returned")).toHaveLength(1);
+});
 
 test("sign-in: a terminal child releases 18 waiting peers under the presence gate", async () => {
   const first = "job_child_terminal";

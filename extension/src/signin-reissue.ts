@@ -5,8 +5,9 @@ import { findByJob, patchJob, type ActiveJob, type StoreShape } from "./state";
 
 /** "One unresolved sign-in per institution", persisted on the job. */
 export interface SignInRouteState {
-  /** Set when papio opens or renavigates a requires-auth job's route;
-   * cleared when its tab settles on a page that is not a sign-in page. */
+  /** Set when papio opens a requires-auth route or observes a repeat
+   * sign-in redirect, even on an initially open route. Cleared when the
+   * tab settles on a page that is not a sign-in page. */
   signin_route_at?: number | undefined;
   /** The last top-frame commit in the waiting tab after its wait began:
    * the sign-in made progress. */

@@ -101,6 +101,16 @@ test("a spent Alma redirect cannot hide a DOI-bound Primo PDF", async () => {
   expect(await routeResolverService(doc, 0, { ...request, doi: "10.1000/other", follow: direct })).toEqual({ kind: "no_service" });
 });
 
+test("a spent Alma link leaves the render window open for a late Primo PDF", async () => {
+  const doc = parseHTML(serviceLink("Publisher", "spent"));
+  const request = { source: doc.location.href, doi, almaFollowed: true };
+  const pending = routeResolverService(doc, 200, request);
+  doc.body.insertAdjacentHTML("beforeend",
+    `<div data-qa="brief_result_identifier"><nde-highlight><span>DOI: ${doi}</span></nde-highlight></div>
+     <nde-full-display-links><div data-qa="full_display_links_online_links"><a class="anchor-tag-style" href="${direct}">Get PDF</a></div></nde-full-display-links>`);
+  expect(await pending).toEqual({ kind: "primo", href: direct });
+});
+
 test("resolver routing rejects request links and cross-origin lookalikes", async () => {
   const doc = parseHTML(
     `<a href="/discovery/blankIll">Get It from another library</a>` +
