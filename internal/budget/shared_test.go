@@ -249,6 +249,52 @@ func TestSharedHopRefundAcrossMidnight(t *testing.T) {
 	}
 }
 
+func TestSharedSendFailureGenerationSurvivesWriterLock(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	m, other := isolatedManager(t, dir, &now), isolatedManager(t, dir, &now)
+	// Keep contention deterministic without waiting for the production timeout.
+	if _, err := m.db.ExecContext(ctx, `PRAGMA busy_timeout=5`); err != nil {
+		t.Fatal(err)
+	}
+	p := config.Source{Enabled: true}
+	if _, err := m.ReserveRequest(ctx, "test", p); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := other.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := m.RecordSend(ctx, "test", IdentityFor(p)); err == nil {
+		t.Fatal("counter write succeeded behind a second writer")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "provider-budget.db.send-failures")
+	failed, err := os.Stat(marker)
+	if err != nil || failed.Size() != 1 {
+		t.Fatalf("lost send did not advance the independent generation: %v, %v", failed, err)
+	}
+	restarted := isolatedManager(t, dir, &now)
+	if _, err := restarted.ReserveRequest(ctx, "test", p); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.RecordSend(ctx, "test", IdentityFor(p)); err != nil {
+		t.Fatal(err)
+	}
+	clean, err := os.Stat(marker)
+	if err != nil || !os.SameFile(failed, clean) || clean.Size() != failed.Size() {
+		t.Fatalf("clean interval changed the failure generation: %v, %v", clean, err)
+	}
+	var reserved, sent int
+	if err := other.db.QueryRowContext(ctx, `SELECT reservations, sent FROM provider_traffic WHERE source='test'`).Scan(&reserved, &sent); err != nil || reserved != 2 || sent != 1 {
+		t.Fatalf("reservations=%d, sends=%d, err=%v", reserved, sent, err)
+	}
+}
+
 func TestSharedInvalidDirectoryNeverFallsBack(t *testing.T) {
 	s, err := store.Open(t.Context(), storetest.DataDir(t))
 	if err != nil {

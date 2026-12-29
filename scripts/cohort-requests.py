@@ -9,12 +9,21 @@ import sqlite3
 import sys
 
 
+def failure_generation(path):
+    marker = path.with_name(path.name + '.send-failures').stat()
+    return [marker.st_dev, marker.st_ino, marker.st_size]
+
+
 def snapshot(directory):
     path = (directory / 'provider-budget.db').resolve(strict=True)
+    generation = failure_generation(path)
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         identity = path.stat()
         totals = dict(db.execute('SELECT source, sum(sent) FROM provider_traffic GROUP BY source'))
-    return dict(ledger=[identity.st_dev, identity.st_ino], counter='sent', totals=totals)
+    if generation != failure_generation(path):
+        raise ValueError('provider send accounting failed during the snapshot')
+    return dict(ledger=[identity.st_dev, identity.st_ino], counter='sent',
+                failure_generation=generation, totals=totals)
 
 
 def compare(before, after, report):
@@ -22,6 +31,8 @@ def compare(before, after, report):
         raise ValueError('provider ledger changed during the run')
     if before.get('counter') != 'sent' or after.get('counter') != 'sent':
         raise ValueError('provider snapshots must count sends, not reservations')
+    if not before.get('failure_generation') or before['failure_generation'] != after.get('failure_generation'):
+        raise ValueError('provider send accounting failed or changed during the run')
     old, new = before['totals'], after['totals']
     delta = {key: new.get(key, 0) - old.get(key, 0) for key in sorted(old.keys() | new.keys())}
     if any(value < 0 for value in delta.values()):

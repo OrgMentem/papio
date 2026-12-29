@@ -164,6 +164,7 @@ type Snapshot struct {
 type Manager struct {
 	db           *sql.DB
 	sharedDigest string
+	sendFailures string
 
 	mu sync.Mutex
 	// limiters is keyed by source name alone, deliberately unlike the durable

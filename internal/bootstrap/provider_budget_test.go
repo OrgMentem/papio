@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -211,6 +212,63 @@ func TestProviderBudgetRefusesUnrecordableHops(t *testing.T) {
 		}
 		if err == nil || calls.Load() != 0 {
 			t.Fatalf("%s: sent %d requests, error %v", reason, calls.Load(), err)
+		}
+	}
+}
+
+func TestProviderBudgetLostCounterWriteMarksTheWindow(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s, err := store.Open(ctx, storetest.DataDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := budget.Open(ctx, s, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	path := filepath.Join(dir, "provider-budget.db")
+	db, err := sql.Open("sqlite", store.FileDSN(path, "mode=rw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Allow admission, but fail the write made after the transport sends.
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER fail_send BEFORE UPDATE OF sent ON provider_traffic
+		BEGIN SELECT RAISE(ABORT, 'lost send'); END`); err != nil {
+		t.Fatal(err)
+	}
+	inner, err := fetch.NewSecureHTTPClient(fetch.DefaultPolicy(), syntheticProvider{}, syntheticProvider{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := providerClient(inner, m, "test", config.Source{Enabled: true})
+	for i := range 2 {
+		req, err := http.NewRequestWithContext(ctx, "GET", "https://provider.test/written", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil {
+			t.Fatal("expected a transport error after the write")
+		}
+		marker, err := os.Stat(path + ".send-failures")
+		if err != nil || marker.Size() != 1 {
+			t.Fatalf("send %d: failure marker %v, %v", i, marker, err)
+		}
+		var sent int
+		if err := db.QueryRowContext(ctx, `SELECT sent FROM provider_traffic WHERE source='test'`).Scan(&sent); err != nil || sent != i {
+			t.Fatalf("send %d: recorded %d, %v", i, sent, err)
+		}
+		if i == 0 {
+			if _, err := db.ExecContext(ctx, `DROP TRIGGER fail_send`); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }

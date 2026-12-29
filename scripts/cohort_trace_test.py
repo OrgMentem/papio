@@ -13,10 +13,37 @@ trace = module['trace']
 
 
 class RequestWindowTest(unittest.TestCase):
+    def test_lost_send_invalidates_only_the_affected_window(self):
+        requests = runpy.run_path(str(Path(__file__).with_name('cohort-requests.py')))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / 'provider-budget.db.send-failures'
+            marker.touch()
+            db = sqlite3.connect(root / 'provider-budget.db')
+            with db:
+                db.execute('CREATE TABLE provider_traffic(source, reservations, sent)')
+                db.execute("INSERT INTO provider_traffic VALUES ('one', 0, 0)")
+            before = requests['snapshot'](root)
+            with db:
+                db.execute('UPDATE provider_traffic SET reservations=1')
+            marker.write_bytes(bytes([1]))
+            after = requests['snapshot'](root)
+            with self.assertRaisesRegex(ValueError, 'accounting failed'):
+                requests['compare'](before, after, {'fresh_verified': 1})
+            with db:
+                db.execute('UPDATE provider_traffic SET reservations=2, sent=1')
+            clean = requests['compare'](after, requests['snapshot'](root), {'fresh_verified': 1})
+            self.assertEqual(clean['requests'], 1)
+            db.close()
+            marker.unlink()
+            with self.assertRaises(FileNotFoundError):
+                requests['snapshot'](root)
+
     def test_multiple_identities_and_reset(self):
         requests = runpy.run_path(str(Path(__file__).with_name('cohort-requests.py')))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / 'provider-budget.db.send-failures').touch()
             db = sqlite3.connect(root / 'provider-budget.db')
             with db:
                 db.execute('CREATE TABLE provider_traffic(source, identity, reservations, sent)')

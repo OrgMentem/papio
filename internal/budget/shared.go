@@ -28,7 +28,11 @@ func ProviderBudgetDigest(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(path))), nil
+	return ledgerDigest(path), nil
+}
+
+func ledgerDigest(path string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(path)))
 }
 
 // Open opts isolated runs into one provider ledger. The ordinary daemon keeps
@@ -52,8 +56,19 @@ func Open(ctx context.Context, s *store.Store, dir string, opts ...Option) (*Man
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
-	m.sharedDigest, err = ProviderBudgetDigest(dir)
+	path, err = filepath.EvalSymlinks(path)
 	if err != nil {
+		return nil, err
+	}
+	m.sharedDigest = ledgerDigest(path)
+	// A counter write can fail precisely because another process holds the
+	// SQLite writer lock. Give the report an independent generation to check.
+	m.sendFailures = path + ".send-failures"
+	marker, err := os.OpenFile(m.sendFailures, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := marker.Close(); err != nil {
 		return nil, err
 	}
 	// Serialize read/check/debit across processes before reading any balance.
@@ -133,7 +148,25 @@ func (m *Manager) RefundRequest(ctx context.Context, source string, policy confi
 func (m *Manager) RecordSend(ctx context.Context, source, identity string) error {
 	_, err := m.db.ExecContext(ctx, `INSERT INTO provider_traffic(source, identity, utc_day, sent) VALUES(?,?,?,1)
 		ON CONFLICT(source, identity, utc_day) DO UPDATE SET sent=sent+1`, source, identity, utcDay(m.now()))
+	if err != nil && m.sendFailures != "" {
+		if markErr := m.markSendFailure(); markErr != nil {
+			// A missing marker makes the reporter refuse snapshots. Invalidate
+			// it if even the independent append failed (e.g. a full volume).
+			return errors.Join(err, markErr, os.Remove(m.sendFailures))
+		}
+	}
 	return err
+}
+
+// Append one byte per lost send. The file length is a cross-process
+// generation; no source, account, URL or job data goes into the marker.
+func (m *Manager) markSendFailure() error {
+	f, err := os.OpenFile(m.sendFailures, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write([]byte{1})
+	return errors.Join(err, f.Sync(), f.Close())
 }
 
 const sharedSchema = `
