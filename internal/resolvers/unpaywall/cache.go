@@ -24,22 +24,37 @@ type lookupCache struct {
 }
 
 type entry struct {
-	record *response
-	etag   string
-	until  time.Time
+	record    *response
+	etag      string
+	until     time.Time
+	shareable bool
 }
 
 func newEntry(record *response, h http.Header, validator string) *entry {
 	e := &entry{record: record}
 	// Do not implement a general HTTP cache. Leave explicit freshness rules,
 	// private responses and varying representations to the transport.
-	if h.Get("Vary") != "" || h.Get("Expires") != "" || h.Get("Age") != "" {
+	if h.Get("Vary") != "" {
 		return e
 	}
-	for _, directive := range h.Values("Cache-Control") {
-		if !strings.EqualFold(strings.TrimSpace(directive), "public") {
-			return e
+	explicit := h.Get("Expires") != "" || h.Get("Age") != ""
+	for _, line := range h.Values("Cache-Control") {
+		for directive := range strings.SplitSeq(line, ",") {
+			name, _, _ := strings.Cut(directive, "=")
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "private", "no-store", "no-cache":
+				return e
+			case "public":
+			default:
+				explicit = true
+			}
 		}
+	}
+	// Concurrent callers can share one public response without retaining
+	// it for future lookups under freshness rules we do not implement.
+	e.shareable = true
+	if explicit {
+		return e
 	}
 	if record == nil {
 		e.until = time.Now().Add(missTTL)
@@ -62,6 +77,7 @@ type flight struct {
 	record    *response
 	err       error
 	cancelled bool
+	private   bool
 }
 
 func (r *Resolver) lookup(ctx context.Context, doi string) (*response, error) {
@@ -82,9 +98,24 @@ func (r *Resolver) lookup(ctx context.Context, doi string) (*response, error) {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-f.done:
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				// A cancelled owner must not cancel an independent caller.
 				if f.cancelled {
 					continue
+				}
+				if f.private {
+					// A no-store or varying response belongs to the owner
+					// alone. Do not queue all waiters behind one another.
+					e, err := r.fetch(ctx, doi, nil)
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					if e == nil {
+						return nil, err
+					}
+					return e.record, err
 				}
 				return f.record, f.err
 			}
@@ -107,6 +138,7 @@ func (r *Resolver) lookup(ctx context.Context, doi string) (*response, error) {
 			f.err = ctx.Err()
 		} else if e != nil {
 			f.record = e.record
+			f.private = !e.shareable
 			if e.etag != "" || !e.until.IsZero() {
 				if len(c.records) >= maxRecords {
 					for key := range c.records {

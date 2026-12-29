@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -92,6 +93,79 @@ func TestWaiterCancellationAndOwnerReplacement(t *testing.T) {
 			t.Fatalf("got %d requests", calls.Load())
 		}
 	})
+}
+
+func TestNoStoreDoesNotServeAnOverlappingCaller(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		r := cachedResolver(func(*http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				<-release
+				return responseFor(404, "", map[string]string{"Cache-Control": "no-store"}), nil
+			}
+			return responseFor(200, copies, nil), nil
+		})
+		w := work.Work{DOI: "10.1000/example"}
+		go func() {
+			if got, err := r.Resolve(t.Context(), w); err != nil || len(got) != 0 {
+				t.Errorf("owner: %v, %v", got, err)
+			}
+		}()
+		synctest.Wait()
+		go func() {
+			if got, err := r.Resolve(t.Context(), w); err != nil || len(got) != 3 {
+				t.Errorf("waiter reused the private miss: %v, %v", got, err)
+			}
+		}()
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+	})
+}
+
+func TestRevalidationRejectsAnotherRepresentation(t *testing.T) {
+	for _, variant := range []string{"redirect", "different-tag"} {
+		t.Run(variant, func(t *testing.T) {
+			calls := 0
+			r := cachedResolver(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					resp := responseFor(200, copies, map[string]string{"ETag": `"a"`})
+					if variant == "redirect" {
+						resp.Request, _ = http.NewRequest("GET", "https://cdn.example/data", nil)
+					}
+					return resp, nil
+				}
+				if got := req.Header.Get("If-None-Match"); got != "" {
+					if variant == "redirect" || calls != 2 || got != `"a"` {
+						t.Errorf("sent a validator for another resource: %s", got)
+					}
+					return responseFor(304, "", map[string]string{"ETag": `"b"`}), nil
+				}
+				return responseFor(404, "", nil), nil
+			})
+			w := work.Work{DOI: "10.1000/example"}
+			if got, err := r.Resolve(t.Context(), w); err != nil || len(got) != 3 {
+				t.Fatalf("initial lookup: %v, %v", got, err)
+			}
+			if got, err := r.Resolve(t.Context(), w); len(got) != 0 || (err != nil) != (variant == "different-tag") {
+				t.Fatalf("stale result: %v, %v", got, err)
+			}
+			if got, err := r.Resolve(t.Context(), w); len(got) != 0 || err != nil {
+				t.Fatalf("next lookup: %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestRepositoryPreferenceSkipsDuplicatePublisherURL(t *testing.T) {
+	body := strings.Replace(copies, `"oa_locations":[`, `"oa_locations":[{"host_type":"repository","url_for_pdf":"https://pub.example/main.pdf#page=2"},`, 1)
+	r := cachedResolver(func(*http.Request) (*http.Response, error) { return responseFor(200, body, nil), nil })
+	got, err := r.Resolve(t.Context(), work.Work{DOI: "10.1000/example"})
+	if err != nil || len(got) != 3 || got[1].URL != "https://repo.example/file.pdf" {
+		t.Fatalf("lost distinct repository copy: %v, %v", got, err)
+	}
 }
 
 func TestBoundedMissCache(t *testing.T) {

@@ -124,10 +124,20 @@ func (r *Resolver) fetch(ctx context.Context, doi string, prior *entry) (*entry,
 	if resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()
 	}
+	// A validator describes the final resource, not a redirect that led
+	// there. Never send it to the original DOI endpoint on the next lookup.
+	redirected := resp.Request != nil && resp.Request.URL != nil && *resp.Request.URL != *req.URL
 	switch {
 	case resp.StatusCode == http.StatusNotModified && prior != nil && prior.etag != "":
+		tag := resp.Header.Get("ETag")
+		if redirected || (tag != "" && strings.TrimPrefix(tag, "W/") != strings.TrimPrefix(prior.etag, "W/")) {
+			return nil, &resolver.TemporaryError{Err: errors.New("unpaywall: validator mismatch")}
+		}
 		return newEntry(prior.record, resp.Header, prior.etag), nil
 	case resp.StatusCode == http.StatusNotFound:
+		if redirected {
+			return &entry{}, nil
+		}
 		return newEntry(nil, resp.Header, ""), nil
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return nil, errors.New("unpaywall: request was rejected (check the configured contact email and API access)")
@@ -152,15 +162,23 @@ func (r *Resolver) fetch(ctx context.Context, doi string, prior *entry) (*entry,
 	// Keep the provider's best copy first, but do not let publisher variants
 	// crowd a repository copy out of the three available PDF slots.
 	if record.IsOA && record.BestOALocation != nil && record.BestOALocation.HostType == "publisher" && pdfURL(record.BestOALocation) != "" {
+		best, _, _ := strings.Cut(pdfURL(record.BestOALocation), "#")
 		for i := range record.OALocations {
 			loc := &record.OALocations[i]
-			if loc.HostType == "repository" && pdfURL(loc) != "" {
+			if loc.HostType != "repository" {
+				continue
+			}
+			key, _, _ := strings.Cut(pdfURL(loc), "#")
+			if key != "" && key != best {
 				repo := *loc
 				copy(record.OALocations[1:i+1], record.OALocations[:i])
 				record.OALocations[0] = repo
 				break
 			}
 		}
+	}
+	if redirected {
+		return &entry{record: &record}, nil
 	}
 	return newEntry(&record, resp.Header, ""), nil
 }
