@@ -21638,8 +21638,14 @@ export class Bridge {
     // Prefer the opener correlation; a recovered ledger id is authoritative
     // when Chrome loses openerTabId during a cross-origin PDF navigation.
     const ledger = await this.surfaces.snapshotTabLedger();
+    const viewerEntry = ledger[String(viewerTabId)];
     const openerLedgerEntry =
       openerTabId === undefined ? undefined : ledger[String(openerTabId)];
+    // A birth record survives operator takeover. Its job id is history,
+    // not authority to download from this tab or a tab it opened.
+    const unavailable = (entry: SurfaceBirthRecord | undefined) =>
+      entry !== undefined && (surfaceIsCeded(entry) || entry.browser_epoch !== this.surfaces.browserEpoch);
+    if (unavailable(viewerEntry) || unavailable(openerLedgerEntry)) return;
     const candidates = this.store.activeJobs.filter((j) => {
       if (
         this.agentLoops.has(j.job_id) || this.downloads.has(j.job_id) ||
@@ -21650,11 +21656,11 @@ export class Bridge {
       if (j.status !== "accepted" && j.status !== "awaiting_download" && j.status !== "auth_pending")
         return false;
       if (!this.hasDelegatedAuthority(j)) return false;
-      const recorded = ledger[String(viewerTabId)]?.job_id;
+      const recorded = viewerEntry?.job_id;
       const armed = this.store.viewerChildTabs?.[String(viewerTabId)];
       if ((recorded && recorded !== j.job_id) || (armed && armed !== j.job_id)) return false;
       return openerTabId === undefined
-        ? recorded === j.job_id || armed === j.job_id
+        ? (viewerEntry?.purpose === PROVIDER_CHILD_PURPOSE && recorded === j.job_id) || armed === j.job_id
         : j.tab_id === openerTabId || openerLedgerEntry?.job_id === j.job_id;
     });
     const job = candidates.length === 1 ? candidates[0] : undefined;
@@ -21683,7 +21689,10 @@ export class Bridge {
       // Search yields to cancellation, authority changes, and download events.
       // Re-read before the effect rather than trusting the selected snapshot.
       const current = findByJob(this.store, job.job_id);
+      const liveLedger = this.surfaces.tabLedgerCache;
       if (
+        unavailable(liveLedger?.[String(viewerTabId)]) ||
+        (openerTabId !== undefined && unavailable(liveLedger?.[String(openerTabId)])) ||
         !this.hasDelegatedAuthority(current) ||
         current?.tab_id !== job.tab_id ||
         (current.status !== "accepted" &&

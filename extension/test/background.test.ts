@@ -6643,6 +6643,11 @@ test("an address typed into a sign-in tab for an unrelated site takes the tab ov
   await h.tabs.completeNavigation(tabID, "https://news.example.org/paper.pdf");
   await settle();
   expect(h.downloads.started).toEqual([]);
+  // The ceded opener cannot lend its old job to the operator's child either.
+  h.tabs.seed({ id: 912, openerTabId: tabID, url: "about:blank" });
+  await h.tabs.completeNavigation(912, "https://news.example.org/another.pdf");
+  await settle();
+  expect(h.downloads.started).toEqual([]);
   expect(h.frames().filter((frame) => frame.type === "provider_outcome")).toEqual([]);
   expect(h.tabs.removed).not.toContain(tabID);
 });
