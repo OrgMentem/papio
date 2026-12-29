@@ -576,12 +576,16 @@ type Bridge struct {
 	// exclusive-rename fallback, or fail both to exercise the fail-closed path.
 	linkFile            func(string, string) error
 	renameNoReplaceFile func(string, string) error
-	// adoptionScanMu guards the field below. It is deliberately its own
+	// adoptionScanMu guards the scan latch and receipt grace. It is its own
 	// lock, never b.mu: a ReadDir call that hangs behind a TCC consent wall
 	// (see scanAdoptionDir) must never hold the session lock, or every other
 	// bridge RPC wedges behind it — the exact incident this latch exists to
 	// prevent.
 	adoptionScanMu sync.Mutex
+	// There is only one live effect lane. Poll and the sweeper must share
+	// one deadline, even if they observe different filenames.
+	receiptPermitID string
+	receiptDeadline time.Time
 	// adoptionScanSuspended latches true the instant an adoption listing,
 	// inspection, or staging operation misses AdoptionScanDeadline. A syscall can block
 	// forever, so every scan while this is true short-circuits to "nothing
@@ -10339,8 +10343,33 @@ func (b *Bridge) refusedByValidation(ctx context.Context, jobID, path string) (b
 // re-applies full confinement and validation checks. Roots are tried in
 // cfg.AdoptionRoots order, so the effective root wins and the drain-only
 // legacy root is only consulted when it holds the job's directory.
-func (b *Bridge) scanAdoptionDir(_ context.Context, jobID string) (string, bool) {
-	return b.scanAdoptionDirWithProbe(jobID, probeAdoptionPDF)
+func (b *Bridge) scanAdoptionDir(ctx context.Context, jobID string) (string, bool) {
+	name, ok := b.scanAdoptionDirWithProbe(jobID, probeAdoptionPDF)
+	if !ok {
+		return "", false
+	}
+	// Chrome publishes the final filename before the worker can report the
+	// download. Winning that race closes the job and can strand its permit.
+	// Give the exact result first refusal, but keep disk recovery independent
+	// of the worker. A deadline never identifies a producer or frees a permit.
+	permit, err := b.jobs.LiveEffectPermit(ctx)
+	if err != nil {
+		return "", false
+	}
+	if permit != nil && permit.JobID == jobID && permit.Kind == job.GenericDrive && permit.Status == job.EffectPermitHeld {
+		now := b.now()
+		b.adoptionScanMu.Lock()
+		if b.receiptPermitID != permit.ID {
+			b.receiptPermitID = permit.ID
+			b.receiptDeadline = now.Add(10 * time.Second)
+		}
+		wait := now.Before(b.receiptDeadline)
+		b.adoptionScanMu.Unlock()
+		if wait {
+			return "", false
+		}
+	}
+	return name, true
 }
 
 // settledFileIn is scanAdoptionDir's directory-scan rule, factored out so

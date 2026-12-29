@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"papio/internal/config"
 	"papio/internal/job"
@@ -18,6 +19,56 @@ import (
 	"papio/internal/protocol"
 	"papio/internal/work"
 )
+
+func TestSweepAdoptionGivesHeldGenericPermitOneReceiptWindow(t *testing.T) {
+	for _, result := range []bool{false, true} {
+		t.Run(map[bool]string{false: "lost", true: "arrived"}[result], func(t *testing.T) {
+			ctx := t.Context()
+			b, jobs, cfg, _ := newBridge(t)
+			id, permit := startedGenericPermit(t, b, jobs, "receipt-window")
+			other := park(t, jobs, "unrelated-file", handoffWork())
+			now := time.Now()
+			b.now = func() time.Time { return now }
+			for _, key := range []string{id, other} {
+				writeFixturePDF(t, filepath.Join(cfg.EffectiveAdoptionRoot(), key, "paper.pdf"))
+			}
+			check := func(key, state string) {
+				t.Helper()
+				row, err := jobs.Get(ctx, key)
+				if err != nil || row.State != state {
+					t.Fatalf("want %s for %s: row=%+v err=%v", state, key, row, err)
+				}
+			}
+			if err := b.SweepAdoptions(ctx); err != nil {
+				t.Fatal(err)
+			}
+			check(id, job.StateAwaitingHuman)
+			check(other, job.StateReady)
+			now = now.Add(9 * time.Second)
+			if _, ok := b.scanAdoptionDir(ctx, id); ok {
+				t.Fatal("poll consumed the file before the receipt deadline")
+			}
+			if result {
+				frames, err := b.providerDriveEpochResult(ctx, id, &protocol.ProviderDriveEpochResultRequestPayload{
+					DriveAttemptID: permit.DriveAttemptID, Ordinal: 0, Strategy: "generic", Revision: "1", Outcome: "success",
+				})
+				if err != nil || permitOutcome(t, frames) != "applied" {
+					t.Fatalf("worker could not finish the permit: %v", err)
+				}
+			} else {
+				now = now.Add(time.Second)
+			}
+			if err := b.SweepAdoptions(ctx); err != nil {
+				t.Fatal(err)
+			}
+			check(id, job.StateReady)
+			live, err := jobs.LiveEffectPermit(ctx)
+			if err != nil || result && live != nil || !result && (live == nil || live.ID != permit.ID) {
+				t.Fatalf("only the worker result should settle this permit: %+v %v", live, err)
+			}
+		})
+	}
+}
 
 // The sweep can publish the artifact before download_complete arrives. Replays
 // must bind to that accepted candidate, including when delivery_context is late.
