@@ -2413,67 +2413,49 @@ func (js *Store) cleanTerminalQuarantine(ctx context.Context, artifacts *artifac
 	return tx.Commit()
 }
 
-// Get loads one job row with its work-request identity.
-func (js *Store) Get(ctx context.Context, jobID string) (*Row, error) {
-	db := js.S.DB()
-	var r Row
-	var polJSON string
-	var artifact, terminal, retryAt sql.NullString
-	var selected sql.NullInt64
-	err := db.QueryRowContext(ctx, `
+// The identifiers primary key gives one value per work and kind. Aggregate
+// only this work's indexed range so identifiers never multiply page rows.
+const jobRowSelect = `
 		SELECT j.id, j.work_request_id, j.state, j.policy_json, j.artifact_sha256, j.selected_candidate_id,
 		       j.spent_usd, j.terminal_reason, j.retry_at, j.created_at, j.updated_at,
 		       COALESCE(j.lease_owner,''), COALESCE(j.lease_expires_at,''),
 		       COALESCE(w.title,''), COALESCE(w.authors_json,'[]'), COALESCE(w.year,0), COALESCE(w.zotio_item_key,''),
-		       COALESCE(w.work_type,''), COALESCE(w.book_title,''), COALESCE(w.book_isbn,''), COALESCE(w.book_doi,'')
-		FROM jobs j JOIN work_requests w ON w.id = j.work_request_id
-		WHERE j.id = ?`, jobID).Scan(
+		       COALESCE(w.work_type,''), COALESCE(w.book_title,''), COALESCE(w.book_isbn,''), COALESCE(w.book_doi,''),
+		       (SELECT json_group_object(kind, value) FROM identifiers WHERE work_request_id = j.work_request_id)
+		FROM jobs j JOIN work_requests w ON w.id = j.work_request_id`
+
+// Get loads one job row with its work-request identity.
+func (js *Store) Get(ctx context.Context, jobID string) (*Row, error) {
+	var r Row
+	if err := r.scanJobRow(js.S.DB().QueryRowContext(ctx, jobRowSelect+` WHERE j.id = ?`, jobID).Scan); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (r *Row) scanJobRow(scan func(...any) error) error {
+	var polJSON string
+	var identifiers []byte
+	var artifact, terminal, retryAt sql.NullString
+	var selected sql.NullInt64
+	err := scan(
 		&r.ID, &r.WorkRequestID, &r.State, &polJSON, &artifact, &selected, &r.SpentUSD, &terminal, &retryAt, &r.CreatedAt, &r.UpdatedAt,
 		&r.LeaseOwner, &r.LeaseExpiresAt, &r.Work.Title, &jsonScanner{&r.Work.Authors}, &r.Work.Year, &r.ZotioItemKey,
-		&r.Work.Book.Type, &r.Work.Book.Title, &r.Work.Book.ISBN, &r.Work.Book.DOI)
+		&r.Work.Book.Type, &r.Work.Book.Title, &r.Work.Book.ISBN, &r.Work.Book.DOI, &identifiers)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	r.ArtifactSHA256, r.SelectedCandidateID, r.RetryAt = artifact.String, selected.Int64, retryAt.String
 	if terminal.Valid && terminal.String != "" {
 		r.TerminalReason = string(NormalizeTerminalReason(terminal.String))
 	}
 	if err := decodePolicy(polJSON, &r.Policy); err != nil {
-		return nil, fmt.Errorf("job %s policy: %w", jobID, err)
+		return fmt.Errorf("job %s policy: %w", r.ID, err)
 	}
-	ids, err := db.QueryContext(ctx, `SELECT kind, value FROM identifiers WHERE work_request_id = ?`, r.WorkRequestID)
-	if err != nil {
-		return nil, err
+	if err := json.Unmarshal(identifiers, &r.Work); err != nil {
+		return fmt.Errorf("job %s identifiers: %w", r.ID, err)
 	}
-	defer func() { _ = ids.Close() }()
-	for ids.Next() {
-		var kind, value string
-		if err := ids.Scan(&kind, &value); err != nil {
-			_ = ids.Close()
-			return nil, err
-		}
-		switch kind {
-		case "doi":
-			r.Work.DOI = value
-		case "pmid":
-			r.Work.PMID = value
-		case "pmcid":
-			r.Work.PMCID = value
-		case "arxiv":
-			r.Work.ArXiv = value
-		case "isbn":
-			r.Work.ISBN = value
-		case "openalex":
-			r.Work.OpenAlex = value
-		}
-	}
-	if err := ids.Close(); err != nil {
-		return nil, err
-	}
-	if err := ids.Err(); err != nil {
-		return nil, err
-	}
-	return &r, nil
+	return nil
 }
 
 // LeaseActive reports whether the row is still protected from a competing
@@ -2568,7 +2550,7 @@ func (js *Store) listJobs(ctx context.Context, state, consumer string, limit int
 	if probe {
 		fetch++
 	}
-	q := `SELECT id FROM jobs`
+	q := `SELECT id FROM jobs j`
 	args := []any{}
 	where := []string{`forgotten_at IS NULL`}
 	if state != "" {
@@ -2583,41 +2565,36 @@ func (js *Store) listJobs(ctx context.Context, state, consumer string, limit int
 		args = append(args, consumer)
 	}
 	q += ` WHERE ` + strings.Join(where, ` AND `)
-	q += ` ORDER BY created_at DESC LIMIT ?`
-	args = append(args, fetch)
+	return js.queryJobPage(ctx, q, append(args, fetch), limit, ` ORDER BY j.created_at DESC, j.rowid ASC`)
+}
+
+// Limit the narrow ID query before loading metadata. Repeat its order on the
+// join because SQL does not guarantee the order of a subquery's output.
+func (js *Store) queryJobPage(ctx context.Context, ids string, args []any, limit int, order string) ([]Row, bool, error) {
+	q := jobRowSelect + ` JOIN (` + ids + order + ` LIMIT ?) page ON page.id = j.id` + order
 	rows, err := js.S.DB().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, false, err
 	}
 	defer func() { _ = rows.Close() }()
-	var idList []string
+	out := make([]Row, 0)
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
+		if len(out) == limit {
+			// The extra row proves truncation; do not decode its policy.
+			return out, true, rows.Close()
+		}
+		if len(out) == 0 {
+			out = make([]Row, 0, limit)
+		}
+		out = out[:len(out)+1]
+		if err := out[len(out)-1].scanJobRow(rows.Scan); err != nil {
 			return nil, false, err
 		}
-		idList = append(idList, id)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, false, err
 	}
 	if err := rows.Err(); err != nil {
 		return nil, false, err
 	}
-	truncated := false
-	if len(idList) > limit {
-		idList, truncated = idList[:limit], true
-	}
-	out := make([]Row, 0, len(idList))
-	for _, id := range idList {
-		r, err := js.Get(ctx, id)
-		if err != nil {
-			return nil, false, err
-		}
-		out = append(out, *r)
-	}
-	return out, truncated, nil
+	return out, false, nil
 }
 
 // ListOldest returns the next bounded maintenance page in stable oldest-first
@@ -2663,43 +2640,14 @@ func (js *Store) listOldestAfter(ctx context.Context, states []string, limit int
 	for _, state := range states {
 		args = append(args, state)
 	}
-	q := `SELECT id FROM jobs WHERE state IN (` + placeholders + `)`
+	q := `SELECT id FROM jobs j WHERE state IN (` + placeholders + `)`
 	q += ` AND acquisition_disposition = 'active'`
 	if after.createdAt != "" {
 		q += ` AND (created_at > ? OR (created_at = ? AND id > ?))`
 		args = append(args, after.createdAt, after.createdAt, after.id)
 	}
-	q += ` ORDER BY created_at ASC, id ASC LIMIT ?`
-	args = append(args, limit)
-	rows, err := js.S.DB().QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	out := make([]Row, 0, len(ids))
-	for _, id := range ids {
-		row, err := js.Get(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *row)
-	}
-	return out, nil
+	out, _, err := js.queryJobPage(ctx, q, append(args, limit), limit, ` ORDER BY j.created_at ASC, j.id ASC`)
+	return out, err
 }
 
 // validBrowserRoutes and validSessionEvidences mirror the CHECK constraints
