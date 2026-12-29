@@ -13913,6 +13913,27 @@ test("Chrome downloads the signed viewer's own response for the tab that navigat
   expect(JSON.stringify(h.frames())).not.toContain("private-token");
 });
 
+test("a signed viewer response cannot settle another API download while its ID is pending", async () => {
+  const { h } = await viewerRuleHarness();
+  const api = Promise.withResolvers<number>();
+  h.deps.downloads.download = () => api.promise;
+  const jobID = "job_rule_a";
+  const pending = Reflect.get(h.bridge, "startTrackedDownload").call(h.bridge, jobID, {},
+    { url: "https://www.sciencedirect.com/first.pdf" });
+  await h.webNavigation.onBeforeNavigate.emit({ tabId: 100, frameId: 0, url: SIGNED_VIEWER });
+  const item = { id: 777, url: SIGNED_VIEWER, finalUrl: SIGNED_VIEWER, mime: "application/pdf",
+    state: "complete" as const, filename: "/Downloads/paper.pdf", fileSize: 250_000 };
+  h.downloads.items.set(item.id, item);
+  await h.downloads.onCreated.emit(item);
+  await h.downloads.onChanged.emit({ id: item.id, state: { current: "complete" } });
+  api.resolve(778);
+  await pending;
+  expect(h.frames().filter(f => f.type === "download_complete")).toEqual([]);
+  const suggestions: string[] = [];
+  await h.downloads.onDeterminingFilename.emit({ ...item, id: 778 }, s => suggestions.push(s.filename));
+  expect(suggestions).toEqual(["papio/job_rule_a/paper.pdf"]);
+});
+
 test("a viewer tab opened from an armed tab is armed, and a closed tab is disarmed", async () => {
   const { h, rules } = await viewerRuleHarness();
   h.tabs.seed({ id: 101, url: "about:blank", openerTabId: 100 });
@@ -26183,6 +26204,28 @@ describe("generic settled-unknown acquisition", () => {
     expect(h.downloads.started).toHaveLength(0);
   });
 
+  test("another drain cannot dispatch a lane retry during the pause check", async () => {
+    const h = makeHarness();
+    const id = "job_generic_lane_pause";
+    await genericStartOutcome(h, id, ["stale", "started"], "exact");
+    const pause = Promise.withResolvers<{ ok: true; paused: boolean }>();
+    h.bridge.requestSystemPause = () => pause.promise;
+    const from = h.timers.length;
+    const retry = h.timers.find(t => t.ms === 5_000)!;
+    h.clock.now += retry.ms;
+    await retry.fn();
+    await settle();
+    await Reflect.get(h.bridge, "drainHandoffDriveQueue").call(h.bridge);
+    pause.resolve({ ok: true, paused: true });
+    await settle();
+    expect(h.timers.slice(from).some(t => t.ms === 2_500)).toBe(false);
+    h.bridge.requestSystemPause = async () => ({ ok: true, paused: false });
+    await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+    await settle();
+    await h.timers.slice(from).find(t => t.ms === 2_500)!.fn();
+    expect(h.downloads.started).toHaveLength(1);
+  });
+
   test("an effect-lane timer that fires offline waits for holder promotion on the original tab", async () => {
     const h = makeHarness();
     const id = "job_generic_lane_offline";
@@ -26279,7 +26322,7 @@ describe("generic settled-unknown acquisition", () => {
     expect(outcome?.payload.detail).toContain("e0:citation-doi=exact");
   });
 
-  test("a delegated generic candidate is revoked before epoch start completes", async () => {
+  test.each(["downgrade", "reload", "navigate", "disconnect"] as const)("a delegated generic candidate is revoked before epoch start completes: %s", async (cause) => {
     const h = makeHarness();
     const jobID = "job_generic_downgrade_race";
     const candidate: GenericCandidate = {
@@ -26349,8 +26392,15 @@ describe("generic settled-unknown acquisition", () => {
     ).startGenericCandidate.bind(h.bridge);
     const attempt = startGenericCandidate(jobID, [candidate], 0);
     await epochStartEntered;
-    await h.port.inbound(jobOffer(jobID, OPENURL, "assisted"));
-    expect(h.backend.store.activeJobs[0]?.access_mode).toBe("assisted");
+    if (cause === "downgrade") {
+      await h.port.inbound(jobOffer(jobID, OPENURL, "assisted"));
+      expect(h.backend.store.activeJobs[0]?.access_mode).toBe("assisted");
+    } else if (cause === "disconnect") {
+      await h.port.emitDisconnect();
+    } else {
+      const tab = trackedTab(h, jobID);
+      await h.tabs.userNavigate(tab, cause === "reload" ? h.tabs.snapshot(tab)!.url! : "https://www.jstor.org/other");
+    }
     release();
     await attempt;
     expect(h.downloads.started).toHaveLength(0);
@@ -35236,6 +35286,28 @@ test("sign-in: an ordinary offer keeps its first child wait across a restart and
   await next.tabs.completeNavigation(300, ONE_SIGNIN_LANDING);
   expect(findByJob(next.backend.store, id)).toMatchObject({ tab_id: 300, status: "awaiting_download" });
   expect(next.frames().filter(f => f.type === "auth_returned")).toHaveLength(1);
+});
+
+test("sign-in: typing into the opener cedes it even while a child holds the wait", async () => {
+  const id = "job_opener_taken";
+  const h = makeHarness();
+  const ledger = installManagedTabLedger(h, {});
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ resolver_origins: [EVIDENCED_ORIGIN] }));
+  await h.port.inbound(jobOffer(id));
+  const opener = trackedTab(h, id);
+  h.tabs.seed({ id: 300, openerTabId: opener, url: ONE_SIGNIN_IDP, status: "complete" });
+  await Reflect.get(h.bridge, "enterSignInWait").call(h.bridge, id, 300);
+  const url = "https://news.example.org/story";
+  h.tabs.patch(opener, { url });
+  await h.webNavigation.onCommitted.emit({ tabId: opener, frameId: 0, url,
+    transitionType: "typed", transitionQualifiers: ["from_address_bar"] });
+  await settle();
+  await h.tabs.completeNavigation(300, ONE_SIGNIN_LANDING);
+  expect(ledger.current()[String(opener)]).toMatchObject({ ceded: true, ceded_reason: "operator_navigated" });
+  expect(findByJob(h.backend.store, id)?.tab_id).toBe(-1);
+  expect(h.frames().some(f => f.type === "auth_returned")).toBe(false);
+  expect(h.tabs.removed).not.toContain(opener);
 });
 
 test("sign-in: a terminal child releases 18 waiting peers under the presence gate", async () => {

@@ -3717,6 +3717,8 @@ export class Bridge {
   /** Driven jobs whose page classification stopped with a worker or a native
    * port. resumeInterruptedWork reads each page again. */
   private readonly interruptedDrives = new Set<string>();
+  // Other jobs can drain the shared queue while the pause reply is pending.
+  private readonly pendingLaneRetries = new Map<string, NonNullable<QueuedHandoffDrive["laneRetry"]>>();
   /** start() has restored the drive slot and queue from the durable jobs. */
   private queueRestored = false;
   /** Single reducer state for the papio tab-group's human-attention surface. */
@@ -5142,6 +5144,7 @@ export class Bridge {
       if (
         missed === undefined &&
         this.interruptedDrives.size === 0 &&
+        this.pendingLaneRetries.size === 0 &&
         this.handoffDriveQueue.length === 0 &&
         !this.store.activeJobs.some((job) =>
           job.handoffAckPending === true ||
@@ -5151,6 +5154,11 @@ export class Bridge {
       const pause = await this.requestSystemPause();
       if (!pause.ok || pause.paused || !current()) return;
       if (!opening) {
+        for (const [jobID, laneRetry] of this.pendingLaneRetries) {
+          this.pendingLaneRetries.delete(jobID);
+          if (this.laneRetryCurrent(jobID, laneRetry))
+            this.enqueueHandoffDrive({ jobID, purpose: "handoff", focusExisting: false, laneRetry });
+        }
         // The timer that acknowledges offers held behind a provider's lease
         // dies with its worker.
         await this.acknowledgePendingProviderHandoffs();
@@ -5713,6 +5721,10 @@ export class Bridge {
     // from it (so no tab event finds the job through this tab again), frees
     // its drive slot, and reports the claim abandoned exactly as an operator
     // close would. The tab itself is ceded and never touched.
+    if (record.page_tab_id !== undefined) {
+      this.signInSettles.delete(record.page_tab_id);
+      this.signInPageTabs.delete(record.job_id);
+    }
     await this.signIn.release(record.job_id);
     const bindingID =
       record.binding_id ?? this.surfaces.tabLedgerCache?.[String(tabID)]?.binding_id;
@@ -15051,7 +15063,8 @@ export class Bridge {
   }
 
   private pendingJobFor(item: DownloadItemLike): string | undefined {
-    return pendingJobFor(item, this.pendingDownloadURLs);
+    const id = pendingJobFor(item, this.pendingDownloadURLs);
+    return id !== undefined && this.downloads.get(id)?.apiBound ? undefined : id;
   }
 
   private trackedJobFor(downloadID: number): string | undefined {
@@ -16046,6 +16059,7 @@ export class Bridge {
     this.queuedHandoffTimers.delete(jobID);
     this.pendingForcedReleases.delete(jobID);
     this.permissionOffers.delete(jobID);
+    this.pendingLaneRetries.delete(jobID);
     this.classifyRetries.delete(jobID);
     this.loginEntityIDs.delete(jobID);
     this.institutionNames.delete(jobID);
@@ -21371,6 +21385,9 @@ export class Bridge {
    * or refetch, or Firefox's capture. A capture attempt or a sent or displayed
    * viewer notice spends it, and the persisted notice survives a restart. */
   private viewerAttemptAllowed(jobID: string): boolean {
+    // An empty API track is reserved until the browser returns the exact
+    // download ID. A simultaneous viewer navigation cannot fill it.
+    if (this.downloads.get(jobID)?.apiBound) return false;
     if (this.viewerCapture.attempted(jobID) || this.handoffOutcomeSent.has(`${jobID}:native_viewer_download_required`)) return false;
     const pending = this.store.pendingDelivery;
     return !(pending?.job_id === jobID && pending.error === this.nativeViewerNoticeMessage());
@@ -24765,9 +24782,8 @@ export class Bridge {
     try {
       await this.ready;
       if (!this.laneRetryCurrent(jobID, laneRetry)) return;
-      // If the timer fired offline, the next holder handshake resumes this
-      // queue. Never lose the only wake, or drive before the pause check.
-      this.enqueueHandoffDrive({ jobID, purpose: "handoff", focusExisting: false, laneRetry });
+      // A reconnect or keepalive also checks for these retries after pause.
+      this.pendingLaneRetries.set(jobID, laneRetry);
       await this.resumeInterruptedWork();
     } catch (error) {
       console.error("papio: effect-lane retry failed", error);
@@ -25118,10 +25134,20 @@ export class Bridge {
       await this.emitGenericUnknown(jobID);
       return;
     }
-    // Execution revalidation is separate from discovery. A changed document
-    // loses authority rather than allowing a stale URL to be downloaded.
+    // Execution revalidation spans both the page read and the asynchronous
+    // permit exchange. Even a reload of the same URL replaces the document.
+    const drive = this.handoffDrives.get(jobID);
+    const page = this.staleRecoveryEpochs.get(jobID);
+    const offer = this.permissionOffers.get(jobID);
+    const generation = this.portGeneration;
+    const holder = this.lastKnownBrowserHolderGeneration;
+    const samePage = () =>
+      this.handoffDrives.get(jobID) === drive && this.staleRecoveryEpochs.get(jobID) === page &&
+      this.permissionOffers.get(jobID) === offer && this.portGeneration === generation &&
+      this.lastKnownBrowserHolderGeneration === holder && this.holderRole() && this.hasCurrentHello() &&
+      findByJob(this.store, jobID)?.tab_id === current.tab_id;
     const fresh = await this.readGenericPlan(current);
-    if (fresh === "stop") return;
+    if (fresh === "stop" || !samePage()) return;
     if (!Array.isArray(fresh?.candidates) || !fresh.candidates.some((entry) =>
       entry?.strategy_id === candidate.strategy_id &&
       entry.strategy_version === candidate.strategy_version && entry.url === candidate.url)) {
@@ -25181,10 +25207,9 @@ export class Bridge {
     }
     // E0 reserved the observation, not a permit. On contention, re-read
     // the retained page on our next turn; never save its PDF URL.
-    const drive = this.handoffDrives.get(jobID);
     const providerKey = this.providerKeyForJob(latest);
     const deferGenericStart = async (): Promise<void> => {
-      if (!drive || this.handoffDrives.get(jobID) !== drive ||
+      if (!drive || !samePage() ||
           !this.genericCandidateAuthorized(this.store, jobID, epoch, candidate.strategy_id)) return;
       const key = this.genericEpochKey(jobID, epoch);
       const wait = (latest as ActiveJob & AgentJobState).agent_lane_wait;
@@ -25220,12 +25245,16 @@ export class Bridge {
     }
     let occupied = false;
     try {
+      if (!samePage() || !this.genericCandidateAuthorized(this.store, jobID, epoch, candidate.strategy_id)) return;
       const start = await this.requestCorrelated("provider_drive_epoch_start_request", {
         drive_attempt_id: epoch.drive_attempt_id,
         ordinal: epoch.ordinal,
         strategy: "generic",
         revision: epoch.revision,
       }, { jobID: jobID });
+      // "started" may replay an earlier permit. A replaced page supplies
+      // neither authority to dispatch nor proof that no effect took place.
+      if (!samePage()) return;
       const startOutcome =
         start.kind === "response" &&
         typeof start.payload?.["outcome"] === "string"
@@ -25266,6 +25295,14 @@ export class Bridge {
         candidate,
       );
       if (claimedEpoch === undefined) return;
+      if (!samePage()) {
+        await this.update(store => {
+          const active = findByJob(store, jobID);
+          if (active?.generic_drive_epoch !== claimedEpoch || this.downloads.has(jobID)) return store;
+          return patchJob(store, jobID, { download_initiated: false, generic_terminal: true });
+        });
+        return;
+      }
       // The claim update persists asynchronously. Re-read synchronously after it
       // settles so a concurrent offer downgrade cannot be followed by a download.
       if (
@@ -27149,6 +27186,7 @@ export class Bridge {
       directOffer: false,
     };
     const institutional = this.institutionalDownloadAttempt(job, item.tabId);
+    if (track.apiBound && !track.ids.has(item.id)) return;
     if (track.adapter === undefined && track.institutional === undefined && institutional !== undefined)
       track.institutional = institutional;
     track.ids.add(item.id);

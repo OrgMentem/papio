@@ -627,11 +627,11 @@ export class SignInLifecycle {
   async tabNavigated(tabID: number): Promise<SignInSurfaceRecord | undefined> {
     return this.serialize((records) => {
       for (const record of Object.values(records)) {
-        if ((record.page_tab_id ?? record.tab_id) !== tabID) continue;
-        record.last_navigation_at = this.deps.now();
-        // The caller can cede the bound surface on typed navigation.
-        // Child activity must not transfer ownership of the opener.
-        return record.tab_id === tabID ? { ...record } : undefined;
+        // Only the page showing sign-in makes progress. The opener is
+        // still the bound surface the operator can take over by typing.
+        if ((record.page_tab_id ?? record.tab_id) === tabID)
+          record.last_navigation_at = this.deps.now();
+        if (record.tab_id === tabID) return { ...record };
       }
       return undefined;
     });
