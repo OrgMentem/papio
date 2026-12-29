@@ -10,6 +10,8 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Resume the queue after a stalled opening.** If a queued paper never starts after its sign-in reservation expires, other papers can proceed after the sign-in wait.
+
 - **Choose browser access during setup.** `papio init` recommends All-sites access for automatic downloads. Activity distinguishes missing browser permissions from a provider refusing access to a paper.
 
 - **Keep the queue moving after library sign-in.** When papers share a library session, *papio* no longer waits for another sign-in just because they share it. A real sign-in page still holds other papers at that library.

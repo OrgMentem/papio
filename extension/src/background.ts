@@ -1813,10 +1813,9 @@ interface SignInRouteState {
    * host's cookies, by the dead-page re-issue or the stale-request re-drive:
    * at most one removal per occurrence across both. */
   signin_cookies_cleared?: true | undefined;
-  /** The article agent reported a sign-in on a page that showed no
-   * credential field and is not an identity-provider page. The wait keeps
-   * the tab for the person, but proves no wall: it holds no institution's
-   * latch and records no wall until its page asks for credentials. */
+  /** An unconfirmed agent wait or a terminal error after the one reissue.
+   * Keep the tab for the person without holding the institution's latch.
+   * A new sign-in page confirms the wait again. */
   signin_unconfirmed?: true | undefined;
   /** The wait began at an IdP URL. A completed page off the IdP can
    * recover a missed commit, unlike a wait on a publisher form or a
@@ -5895,13 +5894,30 @@ export class Bridge {
     await this.update((s) => patchJob(s, job.job_id, progress as Partial<ActiveJob>));
   }
 
-  /** The page in `tabID` offers nothing to do: no credential or username
+  /** The page offers nothing to do: no credential or username
    * field, and no enabled control other than a link (an account chooser or a
    * second-factor prompt has buttons). Unreadable reads as not dead. */
-  private async signInPageDead(tabID: number): Promise<boolean> {
-    const page = await this.signInPage(tabID);
-    return !!page && !page.has_password && !page.has_username && !page.username_only_form &&
+  private signInPageDead(page: AgentPageObservation | undefined): page is AgentPageObservation {
+    return !!page && !page.gate && !page.has_password && !page.has_username && !page.username_only_form &&
       !page.controls.some((control) => !control.disabled && control.role !== "link");
+  }
+
+  /** A second terminal error is not a sign-in form. Keep the failed paper
+   * available, but let other papers try under the normal presence and wall
+   * rules. A slow redirect, unreadable page or second factor is not proof. */
+  private async releaseFailedSignIn(job: ActiveJob, url: string): Promise<void> {
+    const epoch = this.staleRecoveryEpochs.get(job.job_id);
+    const page = await this.signInPage(job.tab_id);
+    if (!this.signInPageDead(page)) return;
+    const tab = await this.within(this.deps.tabs.get(job.tab_id), AGENT_V2_CALL_MS, undefined);
+    if (tab?.status !== "complete" || tab.url !== url || this.staleRecoveryEpochs.get(job.job_id) !== epoch ||
+        findByJob(this.store, job.job_id) !== job || this.signInPageTabs.has(job.job_id) ||
+        this.agentLoops.has(job.job_id) || !this.hasCurrentHello() || !this.holderRole() || !this.hasDelegatedAuthority(job)) return;
+    const failure = /\b(?:stale request|request (?:has )?expired|authentication failed|too many redirects|invalid (?:saml )?(?:response|assertion))\b/i;
+    if (!failure.test(tab.title ?? "") && !page.text.some(line => failure.test(line))) return;
+    const failed: SignInRouteState = { signin_unconfirmed: true, signin_route_at: undefined };
+    await this.update((s) => patchJob(s, job.job_id, failed as Partial<ActiveJob>));
+    await this.wakeSignInSiblings(this.jobInstitutionOrigin(job), job.job_id);
   }
 
   /** The sign-in wait's own tab made progress and then settled on an
@@ -5919,7 +5935,7 @@ export class Bridge {
     const state = job as ActiveJob & SignInRouteState;
     if (job.tab_id !== tabID || state.signin_progress_at === undefined || state.signin_dead_reissued === true) return false;
     if (!this.holderRole() || job.access_mode !== "delegated" || this.controlWithholds(job)) return false;
-    if (!recognized && !(await this.signInPageDead(tabID))) return false;
+    if (!recognized && !this.signInPageDead(await this.signInPage(tabID))) return false;
     const current = findByJob(this.store, job.job_id) as (ActiveJob & SignInRouteState) | undefined;
     if (current?.status !== "auth_pending" || current.tab_id !== tabID || current.signin_dead_reissued === true) return false;
     const marked: SignInRouteState = { signin_dead_reissued: true };
@@ -6271,7 +6287,10 @@ export class Bridge {
       if (job.signin_reissue !== undefined) this.signInEvent(this.reissueSignInRoute(jobID));
       if (job.status !== "auth_pending" || this.agentLoops.has(jobID)) continue;
       const deadPageOwed = job.signin_progress_at !== undefined && job.signin_dead_reissued !== true;
-      if (job.signin_settle_owed !== true && !deadPageOwed && !job.signin_idp_wait) continue;
+      const checkFailure = job.signin_dead_reissued && !job.signin_unconfirmed &&
+        this.effectGovernorOwner?.jobID !== `signin-dead:${jobID}` && job.signin_progress_at !== undefined &&
+        this.deps.now() - job.signin_progress_at >= SIGN_IN_SETTLE_MS;
+      if (job.signin_settle_owed !== true && !deadPageOwed && !job.signin_idp_wait && !checkFailure) continue;
       const pageTab = this.signInPageTabs.get(jobID) ?? job.tab_id;
       // A check whose timer still runs in this worker needs no second one.
       if (this.signInSettles.has(pageTab)) continue;
@@ -6283,7 +6302,9 @@ export class Bridge {
         detectAuthFailure(tab.url, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? "");
       const missedReturn = job.signin_idp_wait && tab.status === "complete" &&
         tab.url.startsWith("https://") && !isNonLandingURL(tab.url, job.ezproxy_origin);
-      if (job.signin_settle_owed !== true && !staleRequest && !missedReturn) continue;
+      const failedRetry = checkFailure && pageTab === job.tab_id && tab.status === "complete" &&
+        isAuthenticationURL(tab.url, job.ezproxy_origin);
+      if (job.signin_settle_owed !== true && !staleRequest && !missedReturn && !failedRetry) continue;
       if (running === undefined) {
         const pause = await this.requestSystemPause();
         running = pause.ok && !pause.paused;
@@ -6294,7 +6315,9 @@ export class Bridge {
         (this.signInPageTabs.get(jobID) ?? current.tab_id) !== pageTab || this.signInSettles.has(pageTab) ||
         this.agentLoops.has(jobID) || !this.hasDelegatedAuthority(current) || !this.hasCurrentHello() || !this.holderRole()) continue;
       if (staleRequest) await this.reissueDeadSignInPage(job, pageTab, tab.url, true);
-      else await this.onSignInCommit(pageTab, tab.url);
+      else if (failedRetry) {
+        if (current === job) await this.releaseFailedSignIn(job, tab.url);
+      } else await this.onSignInCommit(pageTab, tab.url);
     }
   }
 
@@ -10735,7 +10758,7 @@ export class Bridge {
     const records = await this.signIn.snapshot();
     const ledger = await this.surfaces.snapshotTabLedger();
     for (const job of [...this.store.activeJobs]) {
-      if (job.status !== "auth_pending" || job.tab_id < 0) continue;
+      if (job.status !== "auth_pending" || job.tab_id < 0 || (job as ActiveJob & SignInRouteState).signin_unconfirmed) continue;
       const surface = ledger[String(job.claim_tab_id ?? job.tab_id)];
       const grant = this.claimGrants.get(job.job_id);
       const record = records[job.job_id];

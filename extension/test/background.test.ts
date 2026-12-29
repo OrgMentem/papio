@@ -34913,6 +34913,41 @@ test("a second dead identity-provider page in the same sign-in removes no more c
   expect(findByJob(next.backend.store, "job_stale_cookie_once")).toMatchObject({ status: "auth_pending", tab_id: tabID });
 });
 
+test("a failed sign-in reissue releases siblings only after a confirmed terminal page and presence", async () => {
+  const first = "job_terminal_signin", second = "job_after_terminal_signin";
+  const { next, stale, answerLink, tabID, linkRequests } = await staleCookieSignIn(first, { hostPermission: true });
+  await stale();
+  await answerLink();
+  next.clock.now += 60_000;
+  await stale();
+  // The fresh link started a settle timer. A real top-frame commit
+  // replaces that timer; advancing the fake clock alone does not fire it.
+  await next.webNavigation.onCommitted.emit({ tabId: tabID, frameId: 0, url: STALE_IDP_URL });
+  await settle();
+  await offerRequiringAuth(next, second, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  const wake = async () => {
+    next.clock.now += 60_000;
+    await next.alarms.onAlarm.emit({ name: "papio-keepalive" });
+    await settle();
+  };
+  const observed = { ok: true, text: ["Stale request"], controls: [], has_password: false, has_username: false, username_only_form: false };
+  next.deps.scripting.executeScript = async () => [{ result: { ...observed, gate: "challenge_required" } }];
+  await wake();
+  await next.idle!.set("active");
+  await settle();
+  expect(findByJob(next.backend.store, second)?.tab_id).toBe(-1);
+  await next.idle!.set("idle");
+  next.deps.scripting.executeScript = async () => [{ result: observed }];
+  await wake();
+  expect(findByJob(next.backend.store, second)?.tab_id).toBe(-1);
+  await next.idle!.set("active");
+  await settle();
+  expect(findByJob(next.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+  expect(findByJob(next.backend.store, first)).toMatchObject({ status: "auth_pending", tab_id: tabID });
+  expect(linkRequests()).toHaveLength(1);
+  expect(next.frames().some((frame) => frame.type === "auth_returned")).toBe(false);
+});
+
 test("a cookie removal that throws does not stop the dead identity-provider page re-issue", async () => {
   const { cookies, stale, answerLink, reissues } = await staleCookieSignIn("job_stale_cookie_remove_throws", { hostPermission: true });
   cookies.failRemove = true;

@@ -354,6 +354,8 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **Avoid repeated library redirects.** When a publisher sends you back to the library, *papio* no longer follows the same service repeatedly. A delayed retry leaves a newer sign-in page alone.
+- **Keep the queue moving.** An article check that runs past its timeout no longer holds the queue after it finishes. If a second sign-in attempt ends on a confirmed error page with no controls, other papers can proceed without closing that tab.
 - **Find site access at the top of Settings.** Choose All sites for automatic downloads or keep individual site permissions. The popup now links to both choices even when only one site needs access.
 - **Continue with the next paper sooner.** The extension checks for pages
   that finished loading while it was busy. It can start another paper
