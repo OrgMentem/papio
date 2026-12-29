@@ -15953,6 +15953,7 @@ export class Bridge {
   private async removeJobWithOffer(
     jobID: string,
     closeDisposition: SurfaceCloseDisposition = "job_inactive",
+    manualViewer?: ActiveJob,
   ): Promise<void> {
     this.destroyDeliveryChoicesForJob(jobID);
     const signInSurface = await this.signIn.forgetJob(jobID);
@@ -16013,7 +16014,9 @@ export class Bridge {
     }
     await this.update((s) => {
       const withoutJob = clearPendingDelivery(removeJob(s, jobID), jobID);
-      return reduceMaterialization(withoutJob, jobID, { type: "clear" });
+      const cleared = reduceMaterialization(withoutJob, jobID, { type: "clear" });
+      // Publish the manual viewer before any close or reconcile can see a detached job.
+      return manualViewer === undefined ? cleared : upsertJob(cleared, manualViewer);
     });
     // The drains below run with the slot and the lease free.
     await this.wakeSignInSiblings(latchOrigin, jobID, false);
@@ -21239,9 +21242,8 @@ export class Bridge {
     if (features.includes(NATIVE_VIEWER_DOWNLOAD_FEATURE) || features.includes(NATIVE_VIEWER_DOWNLOAD_V2_FEATURE)) {
       if (this.send("provider_outcome", { outcome: code, ...(spent === undefined ? {} : { detail: spent.detail }) }, jobID)) {
         this.handoffOutcomeSent.add(noticeKey);
-        // Tear down the drive, not the visible file. The close path retains
-        // PDF content; a child viewer is not the parent's managed surface.
-        await this.retainForManualDownload(jobID, true);
+        // The signed viewer may be the only remaining copy of the PDF.
+        await this.retainForManualDownload(jobID, tabID);
       }
     } else if (this.send("error", { code, message }, jobID)) {
       // An older strict parser cannot accept the new outcome. Keep its
@@ -21402,12 +21404,19 @@ export class Bridge {
         ids: new Set<number>(), ambiguous: false, directOffer: false,
         viewerRefetch: { url, tabID, ruled: true, captured: true },
       };
+      const objectURLs = this.deps.objectURLs ?? GLOBAL_OBJECT_URLS;
+      let objectURL: string;
+      try {
+        objectURL = objectURLs.create(capture.body);
+      } catch {
+        this.viewerCapture.settle(jobID, "failed");
+        await this.reportNativeViewerDownloadRequired(jobID, url, tabID, { detail: "the browser could not prepare the captured viewer PDF" });
+        return;
+      }
       this.downloads.set(jobID, track);
       // Before the file exists: the daemon's adoption sweep can promote it
       // before download_complete arrives.
       this.reportViewerCapture(jobID, "stream_capture");
-      const objectURLs = this.deps.objectURLs ?? GLOBAL_OBJECT_URLS;
-      const objectURL = objectURLs.create(capture.body);
       this.pendingDownloadURLs.set(objectURL, jobID);
       let id: number;
       this.viewerCaptureSaving++;
@@ -25482,7 +25491,8 @@ export class Bridge {
    * correlation-only record so the researcher's own download can still be
    * claimed.
    *
-   * Tab policy: the provider tab is still closed. `correlate`'s tab branch
+   * Tab policy: close spent provider tabs, but keep the exact native viewer
+   * while the operator needs its Download button. `correlate`'s tab branch
    * cannot serve this case anyway — the researcher downloads from whatever
    * tab they open from the inbox row, not from the page papio just proved it
    * cannot drive — and the host branch needs only `provider_hosts`. Holding
@@ -25515,7 +25525,8 @@ export class Bridge {
    * through the ordinary `ack` -> `closeAfterAdoption` path, and
    * `reconcileManualDownloadWindows` drops it as soon as a complete triage
    * snapshot stops reporting the action open. */
-  private async retainForManualDownload(jobID: string, explicitDelivery = false): Promise<void> {
+  private async retainForManualDownload(jobID: string, viewerTabID?: number): Promise<void> {
+    const explicitDelivery = viewerTabID !== undefined;
     const job = findByJob(this.store, jobID);
     if (job === undefined) return;
     const retained: ActiveJob = {
@@ -25526,7 +25537,7 @@ export class Bridge {
       status: "awaiting_download",
       // Native viewers need a fresh Send PDF binding, never host-only adoption.
       provider_hosts: explicitDelivery ? [] : [...job.provider_hosts],
-      ...(explicitDelivery ? { manual_delivery_required: true } : {}),
+      ...(explicitDelivery ? { manual_delivery_required: true, manual_viewer_tab_id: viewerTabID } : {}),
       ...(job.adapter_id === undefined ? {} : { adapter_id: job.adapter_id }),
       ...(job.expected === undefined ? {} : { expected: { ...job.expected } }),
     };
@@ -25534,8 +25545,10 @@ export class Bridge {
       ? this.store.pendingDelivery : undefined;
     // The job remains active for manual delivery. Close its spent browser
     // surface with that fact; job_inactive would be refused by the daemon.
-    await this.removeJobWithOffer(jobID, "handoff_parked");
-    await this.upsertJobWithoutOffer(retained);
+    // Ordinary manual jobs still name their provider. Restore those only
+    // after releasing the drive's provider lease, or they block their own cleanup.
+    await this.removeJobWithOffer(jobID, "handoff_parked", explicitDelivery ? retained : undefined);
+    if (!explicitDelivery) await this.upsertJobWithoutOffer(retained);
     if (notice !== undefined) {
       await this.update(s => s.pendingDelivery === undefined ? startPendingDelivery(s, notice) : s);
     }

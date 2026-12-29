@@ -81,7 +81,7 @@ rm -f "$SOURCE_ZIP"
 echo "==> packaging reviewer source archive $SOURCE_ZIP"
 # Human-readable inputs needed to reproduce the shipped bundle. Excludes build
 # outputs (dist/, firefox/), the dev profile, secrets, and node_modules.
-source_entries=(manifest.json build.ts package.json tsconfig.json bun.lock web-ext-config.mjs src)
+source_entries=(manifest.json build.ts package.json tsconfig.json bun.lock web-ext-config.mjs src tools/page-spike-delivery.ts)
 [[ -d icons ]] && source_entries+=(icons)
 [[ -d test ]] && source_entries+=(test)
 [[ -f docs/amo-listing.md ]] && source_entries+=(docs/amo-listing.md)

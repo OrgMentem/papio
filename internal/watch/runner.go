@@ -343,12 +343,7 @@ func (r *Runner) submitDigestEntriesLocked(ctx context.Context, watchID int64, e
 		return 0, nil
 	}
 
-	manifest := batch.NewManifest(withTags(eligibleWorks, watch.Tags), "watch: "+watch.Label, watch.Collection, r.now())
-	for i := range manifest.Works {
-		requestID := batch.RequestID(fmt.Sprintf("watch-%d", watch.ID), manifest.Works[i].Work)
-		manifest.Works[i].RequestID = requestID
-		manifest.Works[i].Work.RequestID = requestID
-	}
+	manifest := batch.NewWatchManifest(withTags(eligibleWorks, watch.Tags), "watch: "+watch.Label, watch.Collection, r.now(), watch.ID)
 	// A work this watch already queued keeps its job, live or terminal. The
 	// once-only submit below cannot guarantee that alone: its request ID and
 	// fingerprint derive from the entry, and RecordDigest can refresh the
@@ -1211,12 +1206,7 @@ func (r *Runner) executeBody(ctx context.Context, watch Watch, runStart time.Tim
 	for i, request := range scan.fresh {
 		queuedWorks[i] = request.Work
 	}
-	manifest := batch.NewManifest(withTags(queuedWorks, watch.Tags), "watch: "+watch.Label, watch.Collection, runStart)
-	for i := range manifest.Works {
-		requestID := batch.RequestID(fmt.Sprintf("watch-%d", watch.ID), manifest.Works[i].Work)
-		manifest.Works[i].RequestID = requestID
-		manifest.Works[i].Work.RequestID = requestID
-	}
+	manifest := batch.NewWatchManifest(withTags(queuedWorks, watch.Tags), "watch: "+watch.Label, watch.Collection, runStart, watch.ID)
 	// Carry forward JobIDs a previous attempt made durable for this batch, so
 	// a manifest rewritten after a failure never drops a job that exists.
 	if existing, loadErr := batch.Load(r.DataDir, manifest.ID); loadErr == nil {

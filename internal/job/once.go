@@ -89,31 +89,48 @@ func onceFilingIntentMismatch(existing Policy, existingItem, existingCollection 
 	return strings.Join(fields, ", ")
 }
 
-// checkOnceCanonicalWork refuses a once-only request that names a different
-// filing intent for work already in flight. A join would silently drop the
-// new intent: the receipt records only the job id, and import planning still
-// reads the original job's collection/auto-import policy. A fork would run
-// the acquisition twice. The only safe answer names the live job and refuses.
-// Desired version and resolver are acquisition identity: a mismatch there
-// keeps the old fall-through that inserts a new job.
-func checkOnceCanonicalWork(ctx context.Context, tx *sql.Tx, id string, pol Policy, zotioKey, collection string) error {
-	var raw string
-	var key, coll sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT j.policy_json,w.zotio_item_key,w.collection_key FROM jobs j JOIN work_requests w ON w.id=j.work_request_id WHERE j.id=?`, id).Scan(&raw, &key, &coll); err != nil {
-		return err
+// A newer acquisition for another version or resolver must not hide an older
+// live match. Within the same acquisition, joining would lose different filing
+// intent, and forking would acquire the same work twice.
+func liveJobForOnceWork(ctx context.Context, tx *sql.Tx, w work.Work, pol Policy, zotioKey, collection string) (string, error) {
+	kind, value := canonicalWorkKey(w)
+	if kind == "" {
+		return "", nil
 	}
-	var existing Policy
-	if err := decodePolicy(raw, &existing); err != nil {
-		return err
+	rows, err := tx.QueryContext(ctx, `
+		SELECT j.id, j.state, j.policy_json, w.zotio_item_key, w.collection_key
+		FROM jobs j JOIN identifiers i ON i.work_request_id = j.work_request_id
+		JOIN work_requests w ON w.id = j.work_request_id
+		WHERE i.kind = ? AND i.value = ? AND `+IdentifierNamesWork+`
+		ORDER BY j.created_at DESC, j.id DESC`, kind, value)
+	if err != nil {
+		return "", err
 	}
-	if existing.DesiredVersion != pol.DesiredVersion || existing.RequestedResolver() != pol.RequestedResolver() {
-		return nil
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id, state, raw string
+		var key, coll sql.NullString
+		if err := rows.Scan(&id, &state, &raw, &key, &coll); err != nil {
+			return "", err
+		}
+		if Terminal(state) {
+			continue
+		}
+		var existing Policy
+		if err := decodePolicy(raw, &existing); err != nil {
+			return "", err
+		}
+		if existing.DesiredVersion != pol.DesiredVersion || existing.RequestedResolver() != pol.RequestedResolver() {
+			continue
+		}
+		if mismatch := onceFilingIntentMismatch(existing, key.String, coll.String, pol, zotioKey, collection); mismatch != "" {
+			return "", fmt.Errorf("%w: once-only filing intent differs (%s) from live job %s for the same work", ErrOnceConflict, mismatch, id)
+		}
+		return id, nil
 	}
-	if mismatch := onceFilingIntentMismatch(existing, key.String, coll.String, pol, zotioKey, collection); mismatch != "" {
-		return fmt.Errorf("%w: once-only filing intent differs (%s) from live job %s for the same work", ErrOnceConflict, mismatch, id)
-	}
-	return nil
+	return "", rows.Err()
 }
+
 func commitOnceReceipt(ctx context.Context, tx *sql.Tx, requestID, fingerprint, jobID string, existing bool) (CreateResult, error) {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO submission_receipts(request_id,fingerprint,job_id,created_at) VALUES(?,?,?,?)`, requestID, fingerprint, jobID, store.Now()); err != nil {
 		return CreateResult{}, err

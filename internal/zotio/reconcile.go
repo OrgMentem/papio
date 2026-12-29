@@ -119,7 +119,7 @@ func (s *Service) expireStaleClaim(ctx context.Context, key string, plan *Plan) 
 // replaceAmbiguousApply swaps the ambiguous record for result. Only the
 // reconciler that read the ambiguous row may finish it: a concurrent
 // reconciler or a reopened claim leaves nothing to replace.
-func (s *Service) replaceAmbiguousApply(ctx context.Context, key string, result *ApplyResult) error {
+func (s *Service) replaceAmbiguousApply(ctx context.Context, key string, recorded, result *ApplyResult) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return err
@@ -127,8 +127,10 @@ func (s *Service) replaceAmbiguousApply(ctx context.Context, key string, result 
 	updated, err := s.Store.DB().ExecContext(ctx,
 		`UPDATE exports SET result_json = ?
 		 WHERE kind = 'zotio_apply' AND idempotency_key = ?
-		   AND json_extract(result_json, '$.status') = 'ambiguous'`,
-		string(raw), key)
+		   AND json_extract(result_json, '$.status') = 'ambiguous'
+		   AND COALESCE(json_extract(result_json, '$.applied_at'), '') = ?
+		   AND COALESCE(json_extract(result_json, '$.receipt_required'), 0) = ?`,
+		string(raw), key, recorded.AppliedAt, recorded.receiptRequired)
 	if err != nil {
 		return err
 	}
@@ -161,7 +163,7 @@ func (s *Service) settleAmbiguousApply(ctx context.Context, plan *Plan, key stri
 			ParentKey: itemKey,
 			AppliedAt: s.now().UTC().Format(time.RFC3339),
 		}
-		if err := s.replaceAmbiguousApply(ledgerCtx, key, result); err != nil {
+		if err := s.replaceAmbiguousApply(ledgerCtx, key, recorded, result); err != nil {
 			return nil, err
 		}
 		return result, nil
@@ -170,7 +172,7 @@ func (s *Service) settleAmbiguousApply(ctx context.Context, plan *Plan, key stri
 			return nil, s.supersedeCommittedCreate(ledgerCtx, key, plan, recorded, itemKey)
 		}
 	}
-	if recordedAt, err := time.Parse(time.RFC3339, recorded.AppliedAt); err == nil && s.now().Before(recordedAt.Add(ambiguousSettleWindow)) {
+	if recordedAt, err := time.Parse(time.RFC3339, recorded.AppliedAt); err != nil || s.now().Before(recordedAt.Add(ambiguousSettleWindow)) {
 		return nil, unconfirmedApplyError(plan.ID, recorded, "Zotero may still be syncing the earlier attempt")
 	}
 	reopened := &ApplyResult{
@@ -189,7 +191,7 @@ func (s *Service) settleAmbiguousApply(ctx context.Context, plan *Plan, key stri
 			return nil, unconfirmedApplyError(plan.ID, recorded, gap)
 		}
 	}
-	if err := s.replaceAmbiguousApply(ledgerCtx, key, reopened); err != nil {
+	if err := s.replaceAmbiguousApply(ledgerCtx, key, recorded, reopened); err != nil {
 		return nil, err
 	}
 	if plan.AttachmentMode != s.attachmentMode() || plan.Route == "manifest_duplicate" {
@@ -319,7 +321,7 @@ func (s *Service) supersedeCommittedCreate(ctx context.Context, key string, plan
 		AppliedAt: s.now().UTC().Format(time.RFC3339),
 		Error:     "an earlier attempt saved the item without its PDF",
 	}
-	if err := s.replaceAmbiguousApply(ctx, key, retired); err != nil {
+	if err := s.replaceAmbiguousApply(ctx, key, recorded, retired); err != nil {
 		return err
 	}
 	if err := s.invalidatePlan(ctx, plan); err != nil {

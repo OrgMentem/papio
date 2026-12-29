@@ -47,6 +47,24 @@ func TestDiscover(t *testing.T) {
 			},
 		},
 		{
+			name: "SFX endpoint after an escaped slash",
+			raw:  "https://library.example.edu/a%2Fb/%73fx_local/menu",
+			want: Discovery{
+				Kind:        KindSFX,
+				OpenURLBase: "https://library.example.edu/a%2Fb/%73fx_local",
+			},
+		},
+		{
+			name: "An escaped slash does not start an SFX segment",
+			raw:  "https://library.example.edu/catalog%2Fsfx",
+			want: Discovery{Kind: KindUnknown},
+		},
+		{
+			name: "Unrelated host ending in proquest.com",
+			raw:  "https://notproquest.com/search",
+			want: Discovery{Kind: KindUnknown},
+		},
+		{
 			name: "WorldCat Discovery URL",
 			raw:  "https://university.on.worldcat.org/search/detail?queryString=history",
 			want: Discovery{

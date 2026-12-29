@@ -45,6 +45,8 @@ jobs:
           pdftotext -v
       # Release gate: nothing enforces that the tagged commit passed CI (tags
       # are pushed manually), so refuse to ship artifacts from untested code.
+      - name: Check cross-artifact compatibility against the release tag
+        run: python3 scripts/release_metadata.py compat --repo-root . --skip-zotio --papio-version "${GITHUB_REF_NAME#v}"
       - name: Test
         run: go test ./...
       - name: Install cosign

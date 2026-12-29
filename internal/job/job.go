@@ -661,25 +661,19 @@ func (js *Store) createRequest(ctx context.Context, requestID string, w work.Wor
 			return joinLiveJob(ctx, tx, existing, who.QueueClass)
 		}
 		if deduplicateWork {
-			existing, err = liveJobForCanonicalWork(ctx, tx, w)
+			if once {
+				existing, err = liveJobForOnceWork(ctx, tx, w, pol, zotioKey, collection)
+			} else {
+				existing, err = liveJobForCanonicalWorkExcept(ctx, tx, w, "")
+			}
 			if err != nil {
 				return CreateResult{}, err
 			}
 			if once && existing != "" {
-				if err := checkOnceCanonicalWork(ctx, tx, existing, pol, zotioKey, collection); err != nil {
+				if err := raiseQueueClassTx(ctx, tx, existing, who.QueueClass); err != nil {
 					return CreateResult{}, err
 				}
-				compatible, err := compatibleOncePolicy(ctx, tx, existing, pol, zotioKey, collection)
-				if err != nil {
-					return CreateResult{}, err
-				}
-				if compatible {
-					if err := raiseQueueClassTx(ctx, tx, existing, who.QueueClass); err != nil {
-						return CreateResult{}, err
-					}
-					return commitOnceReceipt(ctx, tx, requestID, fingerprint, existing, true)
-				}
-				existing = ""
+				return commitOnceReceipt(ctx, tx, requestID, fingerprint, existing, true)
 			}
 			if existing != "" {
 				return joinLiveJob(ctx, tx, existing, who.QueueClass)
@@ -933,28 +927,22 @@ func (js *Store) VerifyPMCID(ctx context.Context, jobID, pmcid string) error {
 	return err
 }
 
-func liveJobForCanonicalWork(ctx context.Context, tx *sql.Tx, w work.Work) (string, error) {
+func canonicalWorkKey(w work.Work) (string, string) {
 	kind, value, ok := strings.Cut(w.Describe(), ":")
-	if !ok {
-		return "", nil
+	if ok {
+		switch kind {
+		case "doi", "pmid", "pmcid", "arxiv", "isbn", "openalex":
+			return kind, value
+		}
 	}
-	switch kind {
-	case "doi", "pmid", "pmcid", "arxiv", "isbn", "openalex":
-	default:
-		return "", nil
-	}
-	return firstLiveJob(ctx, tx, `
-		SELECT j.id, j.state FROM jobs j
-		JOIN identifiers i ON i.work_request_id = j.work_request_id
-		WHERE i.kind = ? AND i.value = ? AND `+IdentifierNamesWork+`
-		ORDER BY j.created_at DESC`, kind, value)
+	return "", ""
 }
 
 // RecordDuplicateWork notes that jobID now provably names the same work as
 // another job that is still live, and returns that job's id ("" if none).
 //
 // It records; it does not converge. papio deduplicates at submit, where a
-// title-only request correctly matches nothing because liveJobForCanonicalWork
+// title-only request correctly matches nothing because canonicalWorkKey
 // keys on strong identifiers. Enrichment can discover a DOI much later, and at
 // that instant the duplication becomes knowable — but the handle was already
 // issued. ADR-0010 promises a consumer that `existing: true` answers a question
@@ -992,13 +980,8 @@ func (js *Store) RecordDuplicateWork(ctx context.Context, jobID string, w work.W
 }
 
 func liveJobForCanonicalWorkExcept(ctx context.Context, tx *sql.Tx, w work.Work, exclude string) (string, error) {
-	kind, value, ok := strings.Cut(w.Describe(), ":")
-	if !ok {
-		return "", nil
-	}
-	switch kind {
-	case "doi", "pmid", "pmcid", "arxiv", "isbn", "openalex":
-	default:
+	kind, value := canonicalWorkKey(w)
+	if kind == "" {
 		return "", nil
 	}
 	return firstLiveJob(ctx, tx, `
@@ -1012,7 +995,7 @@ func liveJobForCanonicalWorkExcept(ctx context.Context, tx *sql.Tx, w work.Work,
 // work. A force submission is a deliberate second opinion on a verdict those
 // jobs published, so their advisories must not outlive it.
 //
-// Unlike liveJobForCanonicalWork this matches on EVERY strong identifier the
+// Unlike canonicalWorkKey this matches on EVERY strong identifier the
 // request carries, not just Describe's highest-priority one. A request may
 // supply several, so an older PMID-only job is invisible to a DOI-keyed lookup
 // when the replacement supplies both — and it would keep its advisory open with

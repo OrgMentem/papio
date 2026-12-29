@@ -74,9 +74,14 @@ func SearchUnowned(ctx context.Context, source Source, request UnownedRequest, c
 		return result, errors.New("no matching discovery source is configured")
 	}
 	fingerprint := searchFingerprint(params) + ":" + strings.Join(names, ",")
-	cursor := unownedCursor{Fingerprint: fingerprint}
-	if request.Continuation != "" {
-		if len(request.Continuation) > 240000 || !strings.HasPrefix(request.Continuation, "du1.") {
+	var cursor unownedCursor
+	if request.Continuation == "" {
+		cursor.Fingerprint = fingerprint
+	} else {
+		// Each hexadecimal key costs 32 bytes plus quotes and a comma.
+		// Leave room for the backend token and the remaining cursor fields.
+		maxBytes := len("du1.") + base64.RawURLEncoding.EncodedLen(35*UnownedScanCeiling+maxPageTokenBytes+1024)
+		if len(request.Continuation) > maxBytes || !strings.HasPrefix(request.Continuation, "du1.") {
 			return result, ErrInvalidPageToken
 		}
 		data, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(request.Continuation, "du1."))
@@ -126,6 +131,9 @@ func SearchUnowned(ctx context.Context, source Source, request UnownedRequest, c
 				return result, err
 			}
 			page = SourcePage{Source: current.Name(), State: value.State, Works: withSource(value.Works, current.Name()), Next: value.Next}
+		}
+		if err := ctx.Err(); err != nil {
+			return result, err
 		}
 		if errors.Is(page.Err, ErrUnsupportedParams) {
 			unsupported = page.Err

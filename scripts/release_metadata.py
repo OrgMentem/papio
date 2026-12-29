@@ -89,7 +89,7 @@ SEMVER_CORE_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
 
-CHROME_MANIFEST_VERSION_RE = re.compile(r"^\d+(?:\.\d+){0,3}$")
+CHROME_MANIFEST_VERSION_RE = re.compile(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}")
 TOP_LEVEL_VERSION_RE = re.compile(r'^(  "version"\s*:\s*")([^"]+)(")', re.MULTILINE)
 
 
@@ -98,6 +98,23 @@ def semver_core(version: str) -> tuple[int, int, int]:
     if match is None:
         raise ValueError(f"must be x.y.z semver: {version!r}")
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def valid_extension_version(version: str) -> bool:
+    # Chrome bounds each component; the bridge additionally requires x.y.z.
+    return (
+        CHROME_MANIFEST_VERSION_RE.fullmatch(version) is not None
+        and version != "0.0.0"
+        and all(int(part) <= 65535 for part in version.split("."))
+    )
+
+
+def daemon_meets_floor(version: str, floor: str) -> bool:
+    # Match background.ts: only a prerelease at the same stable floor falls short.
+    actual, minimum = semver_core(version), semver_core(floor)
+    if actual != minimum:
+        return actual > minimum
+    return "-" not in version.partition("+")[0] or "-" in floor.partition("+")[0]
 
 
 def read_version(path: Path, name: str) -> str:
@@ -271,6 +288,8 @@ def compat(args: argparse.Namespace) -> None:
     format_failures: list[str] = []
     for name, version in versions.items():
         try:
+            if name in ("manifest", "package") and not valid_extension_version(version):
+                raise ValueError(f"must be a Chrome-compatible x.y.z version: {version!r}")
             parsed_versions[name] = semver_core(version)
         except ValueError as exc:
             format_failures.append(f"{name} {exc}")
@@ -316,7 +335,7 @@ def compat(args: argparse.Namespace) -> None:
         check(
             "extension daemon floor",
             daemon_floor_ready
-            and parsed_versions["MIN_DAEMON_VERSION"] <= parsed_versions["papio"],
+            and daemon_meets_floor(args.papio_version, min_daemon_version),
             f"MIN_DAEMON_VERSION {min_daemon_version} <= papio {args.papio_version}"
             if daemon_floor_ready
             else "cannot compare invalid version",
@@ -359,10 +378,10 @@ def bump_extension(args: argparse.Namespace) -> None:
     each file's formatting is untouched.
     """
     version = args.version
-    if CHROME_MANIFEST_VERSION_RE.fullmatch(version) is None:
+    if not valid_extension_version(version):
         raise SystemExit(
-            "bump-extension: Chrome manifest version must be 1-4 dot-separated "
-            f"integers without prerelease or build suffixes: {version!r}"
+            "bump-extension: expected x.y.z with components from 0 to 65535, "
+            f"no leading zeros, and at least one nonzero component: {version!r}"
         )
     root = Path(args.repo_root)
     updates: list[tuple[Path, str, str, str]] = []

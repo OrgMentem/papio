@@ -9,7 +9,6 @@ import type {
   AdapterSpec,
   ChapterRoute,
   DownloadRule,
-  PageKind,
   PageVerdict,
   WorkEvidenceContract,
 } from "./adapters/types";
@@ -197,15 +196,13 @@ export function planGeneric(
   // An http declared URL is never fetched as http: the daemon refuses the
   // scheme. Offer its https form instead, subject to the same userinfo,
   // public-host, same-origin, and self-reference gates as a native https URL.
-  const upgradeHttp = (raw: string): string | null => {
+  const declaredURL = (raw: string): URL | null => {
     const trimmed = raw.trim();
-    if (!/^http:\/\//i.test(trimmed)) return null;
+    if (!/^http:\/\//i.test(trimmed)) return safeURL(trimmed);
     try {
       const parsed = new URL(trimmed);
-      if (parsed.username !== "" || parsed.password !== "") return null;
-      if (!isPublicHost(parsed.hostname)) return null;
       parsed.protocol = "https:";
-      return parsed.toString();
+      return safeURL(parsed.href);
     } catch {
       return null;
     }
@@ -313,10 +310,8 @@ export function planGeneric(
     return { evidence, candidates: [] };
   }
   evidence.push("e0:citation-doi=present");
-  if (
-    (citationDOIs.length > 0 && !hasCitationDOI) ||
-    (citationDOIs.some((value) => normalizeDOI(value) !== expectedDOI) && !hasCitationDOI && !hasJSONDOI)
-  ) {
+  // A matching tag does not bind a page-wide PDF to one of several works.
+  if (citationDOIs.some((value) => normalizeDOI(value) !== expectedDOI)) {
     evidence.push("e0:citation-doi=mismatch");
     return { evidence, candidates: [] };
   }
@@ -331,7 +326,7 @@ export function planGeneric(
       .map((name) => anchor.getAttribute(name) ?? "")]
       .join(" ").replace(/([a-z])([A-Z])/g, "$1 $2");
     if (!/(?:^|[^a-z])(?:preview|sample|abstract|supplement(?:ary|al)?|full[\s_-]*issue|table[\s_-]*of[\s_-]*contents)(?:[^a-z]|$)/i.test(words)) continue;
-    const parsed = safeURL(anchor.getAttribute("href") ?? "");
+    const parsed = declaredURL(anchor.getAttribute("href") ?? "");
     if (parsed !== null && sameAllowedOrigin(parsed)) partialDocumentURLs.add(parsed.href);
   }
   if (partialDocumentURLs.size > 0) evidence.push("e0:partial-pdf-link=excluded");
@@ -340,11 +335,7 @@ export function planGeneric(
   const declaredURLs = [...citationPDFURLs, ...jsonURLs, ...alternatePDFURLs];
   const declaredSeen = new Set<string>();
   for (const raw of declaredURLs) {
-    let parsed = safeURL(raw);
-    if (parsed === null) {
-      const upgraded = upgradeHttp(raw);
-      if (upgraded !== null) parsed = safeURL(upgraded);
-    }
+    const parsed = declaredURL(raw);
     if (parsed === null || !sameAllowedOrigin(parsed) || parsed.href === page.href || partialDocumentURLs.has(parsed.href)) continue;
     if (declaredSeen.has(parsed.href)) continue;
     declaredSeen.add(parsed.href);
@@ -388,7 +379,7 @@ export function planGeneric(
   const articleSeen = new Set<string>();
   for (const anchor of articleAnchors) {
     const parsed = safeURL(anchor.getAttribute("href") ?? "");
-    if (parsed === null || !routeShape(parsed.pathname) || !sameAllowedOrigin(parsed)) continue;
+    if (parsed === null || parsed.href === page.href || !routeShape(parsed.pathname) || !sameAllowedOrigin(parsed)) continue;
     if (partialDocumentURLs.has(parsed.href)) continue;
     if (declaredSeen.has(parsed.href) || articleSeen.has(parsed.href)) continue;
     articleSeen.add(parsed.href);
@@ -478,53 +469,25 @@ export function planExecution(
     if (rule.kind === "chapter") return rule === chapterRule && !!chapterID;
     return rule.kind !== "article" || !chapterRule;
   };
+  // Readiness and classification must choose the same first rule. A missing
+  // article control cannot let a later wall shorten the article settle budget.
+  const firstMatch = (allowDeferred: boolean) => spec.classify.find((rule) => {
+    if (rule.deferUntilDeadline && !allowDeferred) return false;
+    if (!matchesPage(rule)) return false;
+    if (!rule.all?.length && !rule.any?.length && !rule.textAny?.length) return false;
+    if (rule.all?.length && !rule.all.every(selectorPresent)) return false;
+    if (rule.any?.length && !rule.any.some(selectorPresent)) return false;
+    if (!rule.textAny?.length) return true;
+    const bodyText = ruleText(rule.textSelector);
+    return rule.textAny.some((needle) => bodyText.includes(needle.toLowerCase()));
+  });
   const classify = (allowDeferred: boolean): Classification => {
     const evidence: string[] = [];
     const adapter_id = spec.id;
     const adapter_version = spec.version;
 
-    for (const rule of spec.classify) {
-      const hasAll = Array.isArray(rule.all) && rule.all.length > 0;
-      const hasAny = Array.isArray(rule.any) && rule.any.length > 0;
-      const hasText = Array.isArray(rule.textAny) && rule.textAny.length > 0;
-      if (!hasAll && !hasAny && !hasText) continue;
-      if (rule.deferUntilDeadline === true && !allowDeferred) continue;
-      if (!matchesPage(rule)) continue;
-
-      if (hasAll) {
-        let ok = true;
-        for (const selector of rule.all as string[]) {
-          if (!selectorPresent(selector)) {
-            ok = false;
-            break;
-          }
-        }
-        if (!ok) continue;
-      }
-      if (hasAny) {
-        let ok = false;
-        for (const selector of rule.any as string[]) {
-          if (selectorPresent(selector)) {
-            ok = true;
-            break;
-          }
-        }
-        if (!ok) continue;
-      }
-      if (hasText) {
-        const bodyText = ruleText(rule.textSelector);
-        let ok = false;
-        for (const needle of rule.textAny as string[]) {
-          // Page text is lowercased, so the needle must be too — the readiness
-          // loop compares the same way, and the two must agree on a match.
-          if (bodyText.indexOf(needle.toLowerCase()) !== -1) {
-            ok = true;
-            break;
-          }
-        }
-        if (!ok) continue;
-      }
-
+    const rule = firstMatch(allowDeferred);
+    if (rule) {
       const decisiveRule = "rule:" + rule.kind + " matched";
       evidence.push(decisiveRule);
       const kind = rule.kind === "chapter" ? "article" : rule.kind;
@@ -1271,72 +1234,6 @@ export function planExecution(
       ? { assisted: composed.assisted, verdict: classified.verdict }
       : composed;
   };
-  const selectorsReady = (): PageKind | null => {
-    for (const rule of spec.classify) {
-      const hasAll = Array.isArray(rule.all) && rule.all.length > 0;
-      const hasAny = Array.isArray(rule.any) && rule.any.length > 0;
-      const hasText = Array.isArray(rule.textAny) && rule.textAny.length > 0;
-      if (!hasAll && !hasAny && !hasText) continue;
-      if (rule.deferUntilDeadline === true) continue;
-      if (!matchesPage(rule)) continue;
-      let allReady = true;
-      if (hasAll) {
-        for (const selector of rule.all as string[]) {
-          try {
-            if (root.querySelector(selector) === null) {
-              allReady = false;
-              break;
-            }
-          } catch {
-            allReady = false;
-            break;
-          }
-        }
-      }
-      let anyReady = true;
-      if (hasAny) {
-        anyReady = false;
-        for (const selector of rule.any as string[]) {
-          try {
-            if (root.querySelector(selector) !== null) {
-              anyReady = true;
-              break;
-            }
-          } catch {
-            // An invalid alternative does not make the rule ready.
-          }
-        }
-      }
-      let textReady = true;
-      if (hasText) {
-        textReady = false;
-        const bodyText = ruleText(rule.textSelector);
-        for (const needle of rule.textAny as string[]) {
-          if (bodyText.includes(needle.toLowerCase())) {
-            textReady = true;
-            break;
-          }
-        }
-      }
-      if (!allReady || !anyReady || !textReady) continue;
-      const kind = rule.kind === "chapter" ? "article" : rule.kind;
-      if (kind === "article" && spec.download !== undefined && spec.download.requireKind === "article") {
-        const action = targetFor(spec.download);
-        if ("assisted" in action) continue;
-        if (spec.download.followupSelector !== undefined) {
-          let existing: Element[] = [];
-          try {
-            existing = Array.from(root.querySelectorAll(spec.download.followupSelector));
-          } catch {
-            continue;
-          }
-          if (existing.length !== 0) continue;
-        }
-      }
-      return kind;
-    }
-    return null;
-  };
   if (boundedMs === 0 || root.documentElement === null) return buildPlan(true);
 
   const deferred = Promise.withResolvers<PlanResult>();
@@ -1360,11 +1257,12 @@ export function planExecution(
     }
   };
   const settleWindowMs = Math.min(50, boundedMs);
+  const readyEarly = (): boolean => {
+    const kind = firstMatch(false)?.kind;
+    return kind !== undefined && kind !== "article" && kind !== "chapter";
+  };
   const scheduleWhenReady = (): void => {
-    const readyKind = selectorsReady();
-    // Article readiness is provisional for the full bounded settle period:
-    // earlier login/terms rules may hydrate after the article controls.
-    if (readyKind === null || readyKind === "article") {
+    if (!readyEarly()) {
       if (readyTimer !== undefined) {
         clearTimeout(readyTimer);
         readyTimer = undefined;
@@ -1373,7 +1271,10 @@ export function planExecution(
     }
     if (readyTimer === undefined) {
       readyTimer = setTimeout(
-        () => finish(false),
+        () => {
+          readyTimer = undefined;
+          if (readyEarly()) finish(false);
+        },
         settleWindowMs,
       ) as unknown as number;
     }

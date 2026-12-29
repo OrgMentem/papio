@@ -122,7 +122,8 @@ function renderChart(series: StatsBucket[]): void {
   elements.chart.replaceChildren(...columns);
   elements.chart.setAttribute(
     "aria-label",
-    `Weekly acquisitions over the last ${series.length} weeks: ${total} total, peaking at ${peak} in a week.`,
+    `Weekly acquisitions over the last ${series.length} weeks: ${total} total, peaking at ${peak} in a week.` +
+      (columns.length ? ` ${columns.map((column) => column.title).join("; ")}` : ""),
   );
 
   const first = series.at(0);

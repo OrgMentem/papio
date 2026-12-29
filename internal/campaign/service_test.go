@@ -518,6 +518,9 @@ func TestUnstoredAcknowledgementKeepsTheChunkInflight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	previous := AutoAdvance{StartedAt: manifest.CreatedAt, Failures: 3, LastError: "previous failure", NextAttemptAt: manifest.CreatedAt}
+	manifest.AutoAdvance = &AutoAdvance{}
+	*manifest.AutoAdvance = previous
 	dir := filepath.Dir(path)
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	step, err := SubmitNext(context.Background(), callerFunc(func(ctx context.Context, method string, params, result any) error {
@@ -533,5 +536,8 @@ func TestUnstoredAcknowledgementKeepsTheChunkInflight(t *testing.T) {
 	}
 	if manifest.Chunks[0].State != ChunkInflight {
 		t.Fatalf("chunk state = %s, want %s", manifest.Chunks[0].State, ChunkInflight)
+	}
+	if *manifest.AutoAdvance != previous {
+		t.Fatalf("failed acknowledgement reset the retry backoff: %+v", manifest.AutoAdvance)
 	}
 }

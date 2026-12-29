@@ -502,6 +502,31 @@ test("planGeneric requires an exact normalized DOI before emitting candidates", 
   expect(planGeneric(doc, { doi: "10.1000/wrong" }, { access_mode: "delegated" }).candidates).toEqual([]);
 });
 
+test("planGeneric distinguishes repeated DOI metadata from conflicting works", () => {
+  const doc = parseHTML(
+    '<meta name="citation_doi" content="10.1000/right">' +
+      '<meta name="citation_doi" content="doi:10.1000/RIGHT">' +
+      '<meta name="citation_pdf_url" content="/download/document.pdf">',
+    "https://publisher.example/article",
+  );
+  const plan = () => planGeneric(doc, { doi: "10.1000/right" }, { access_mode: "delegated" });
+  expect(plan().candidates[0]?.url).toBe("https://publisher.example/download/document.pdf");
+  doc.querySelectorAll("meta")[1]!.setAttribute("content", "10.1000/other");
+  const conflict = plan();
+  expect(conflict.candidates).toEqual([]);
+  expect(conflict.evidence).toContain("e0:citation-doi=mismatch");
+});
+
+test("planGeneric skips the download page itself when choosing the article file", () => {
+  const doc = parseHTML(
+    '<meta name="citation_doi" content="10.1000/right">' +
+      '<main><a href="/download/right">Download</a><a href="/right.pdf">PDF</a></main>',
+    "https://publisher.example/download/right",
+  );
+  const plan = planGeneric(doc, { doi: "10.1000/right" }, { access_mode: "delegated" });
+  expect(plan.candidates.map((candidate) => candidate.url)).toEqual(["https://publisher.example/right.pdf"]);
+});
+
 test("planGeneric refuses two article PDF anchors instead of choosing the first", () => {
   const doc = parseHTML(
     '<head><meta name="citation_doi" content="10.1000/right"></head><body><article>' +
@@ -596,6 +621,18 @@ test.each(["Preview PDF", "Download sample PDF", "Abstract PDF", "Download full 
     expect(planned.evidence).toContain("e0:partial-pdf-link=excluded");
   },
 );
+
+test("planGeneric keeps preview exclusions when it upgrades HTTP metadata", () => {
+  const doc = parseHTML(
+    '<meta name="citation_doi" content="10.1000/right">' +
+      '<meta name="citation_pdf_url" content="http://publisher.example/document.pdf">' +
+      '<main><a href="http://publisher.example/document.pdf">Preview PDF</a></main>',
+    "https://publisher.example/article",
+  );
+  const planned = planGeneric(doc, { doi: "10.1000/right" }, { access_mode: "delegated" });
+  expect(planned.candidates).toEqual([]);
+  expect(planned.evidence).toContain("e0:partial-pdf-link=excluded");
+});
 
 test("planGeneric retains a full PDF beside an explicitly labelled preview", () => {
   const doc = parseHTML(
@@ -1115,6 +1152,35 @@ test("planExecution live settling waits for the exact article action target", as
     });
   }
 });
+test("a lower-priority login marker cannot cut short article hydration", async () => {
+  const doc = parseHTML('<main class="article"></main><aside class="login"></aside>', "https://example.test/article");
+  const priorDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  vi.useFakeTimers();
+  Object.assign(globalThis, { document: doc });
+  try {
+    const pending = planExecution(null, {
+      id: "settle-article",
+      version: "1",
+      hosts: ["example.test"],
+      settleTimeoutMs: 250,
+      classify: [
+        { kind: "article", all: [".article"] },
+        { kind: "login", all: [".login"] },
+      ],
+      download: { selector: "a.pdf", requireKind: "article", method: "href", workTarget: { kind: "opaque" } },
+    }, {}, { access_mode: "delegated" });
+    vi.advanceTimersByTime(100);
+    doc.querySelector("main")!.innerHTML = '<a class="pdf" href="/paper.pdf">PDF</a>';
+    vi.advanceTimersByTime(150);
+    const planned = await pending;
+    expect("assisted" in planned ? null : planned.url).toBe("https://example.test/paper.pdf");
+  } finally {
+    if (priorDocument) Object.defineProperty(globalThis, "document", priorDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+    vi.useRealTimers();
+  }
+});
+
 test("planExecution live settling lets an ordered blocking rule win", async () => {
   const win = new Window({ url: "https://example.test/article" });
   win.document.write('<main class="article"><a class="pdf" href="/paper.pdf">PDF</a></main>');

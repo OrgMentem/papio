@@ -161,14 +161,22 @@ func submitNext(ctx context.Context, caller batch.Caller, cfg config.Config, man
 	requests := append([]protocol.WorkRequest(nil), manifest.Works[chunk.Start:chunk.End]...)
 	step := &Step{Chunk: index, Works: works}
 	step.Output, step.SubmitErr = batch.Submit(ctx, caller, cfg.DataDir, requests, SubmitOptions(cfg, manifest))
+	var previous AutoAdvance
 	if step.SubmitErr == nil {
 		chunk.State, chunk.SubmittedBy = ChunkAcknowledged, submitter
-		manifest.AutoAdvance.ClearFailure()
+		if manifest.AutoAdvance != nil {
+			previous = *manifest.AutoAdvance
+			manifest.AutoAdvance.ClearFailure()
+		}
 	}
 	if err := Write(cfg.DataDir, manifest); err != nil {
 		// What is stored is what a later write must keep: a retry state saved
 		// over an acknowledgement that never landed would hide the retry.
 		chunk.State, chunk.SubmittedBy = ChunkInflight, ""
+		if step.SubmitErr == nil && manifest.AutoAdvance != nil {
+			// The scheduler still needs the failure count for its next backoff.
+			*manifest.AutoAdvance = previous
+		}
 		step.PersistErr = fmt.Errorf("campaign %s chunk %d: jobs may already be accepted, but the manifest could not be saved and the chunk stays persisted as inflight; run `papio campaign report %s` to reconcile before retrying: %w", manifest.ID, index, manifest.ID, err)
 	}
 	return step, nil

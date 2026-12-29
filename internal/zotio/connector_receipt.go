@@ -60,9 +60,11 @@ func (s *Service) settleConnectorReceipt(ctx context.Context, plan *Plan, key st
 	// to repeat a save claimed by an older build.
 	if !recorded.receiptRequired {
 		if _, err := s.Store.DB().ExecContext(ledger, `UPDATE exports SET result_json = json_set(result_json, '$.receipt_required', 1)
-			WHERE kind = 'zotio_apply' AND idempotency_key = ? AND json_extract(result_json, '$.status') = 'ambiguous'`, key); err != nil {
+			WHERE kind = 'zotio_apply' AND idempotency_key = ? AND json_extract(result_json, '$.status') = 'ambiguous'
+			  AND COALESCE(json_extract(result_json, '$.applied_at'), '') = ?`, key, recorded.AppliedAt); err != nil {
 			return nil, err
 		}
+		recorded.receiptRequired = true
 	}
 	if err := s.verifyConnectorContent(plan); err != nil {
 		return nil, unconfirmedApplyError(plan.ID, recorded, err.Error())
@@ -71,7 +73,7 @@ func (s *Service) settleConnectorReceipt(ctx context.Context, plan *Plan, key st
 	if err != nil {
 		return nil, unconfirmedApplyError(plan.ID, recorded, err.Error())
 	}
-	if err := s.replaceAmbiguousApply(ledger, key, result); err != nil {
+	if err := s.replaceAmbiguousApply(ledger, key, recorded, result); err != nil {
 		return nil, err
 	}
 	return result, nil

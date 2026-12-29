@@ -12,6 +12,17 @@ import (
 	"papio/internal/work"
 )
 
+func TestMergeDoesNotIndexDiscardedPMID(t *testing.T) {
+	rows := mergeWorks([][]DiscoveredWork{{
+		{Work: work.Work{DOI: "10.1000/a", PMID: "31452104"}},
+		{Work: work.Work{DOI: "10.1000/a", PMID: "31452105"}},
+		{Work: work.Work{PMID: "31452105", Title: "Different paper"}},
+	}})
+	if len(rows) != 2 || rows[0].Work.PMID != "31452104" || rows[1].Work.Title != "Different paper" {
+		t.Fatalf("conflicting PMID hid a distinct work: %+v", rows)
+	}
+}
+
 type fakeSource struct {
 	name  string
 	works []DiscoveredWork

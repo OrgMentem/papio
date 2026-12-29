@@ -292,11 +292,15 @@ func ExtractPageText(ctx context.Context, path string, cap Capability, opt Seman
 		}
 		return PageText{}, err
 	}
-	if last == 0 {
+	if req.PagesTotal == 0 {
+		// Poppler silently clamps -l at EOF. Do not send the missing pages
+		// to OCR when the caller did not know the document length.
 		pages := strings.Count(strings.TrimSuffix(text, "\f"), "\f") + 1
-		last = first + pages - 1
-		if first == 1 {
-			req.PagesTotal = last
+		if last == 0 || pages < last-first+1 {
+			last = first + (pages - 1)
+			if first == 1 {
+				req.PagesTotal = last
+			}
 		}
 	}
 	result := PageText{Text: text, FirstPage: first, LastPage: last, PagesTotal: req.PagesTotal}

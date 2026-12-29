@@ -792,6 +792,12 @@ func TestServeListenerCancelledDuringAcceptBackoffClosesActiveConnection(t *test
 // the handler's context must end, its connection must close, and
 // ServeListener must return once the handler does.
 func TestServeListenerCancelledWithRequestInFlight(t *testing.T) {
+	t.Run("parent cancellation", func(t *testing.T) { stopWithRequestInFlight(t, false) })
+	t.Run("listener close", func(t *testing.T) { stopWithRequestInFlight(t, true) })
+}
+
+func stopWithRequestInFlight(t *testing.T, closeListener bool) {
+	t.Helper()
 	socket := filepath.Join(shortTempDir(t), "s")
 	listener := listenTestEndpoint(t, socket)
 	entered := make(chan struct{})
@@ -827,8 +833,14 @@ func TestServeListenerCancelledWithRequestInFlight(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("handler did not start")
 	}
-	cancel()
-	waitServeListener(t, done, "after cancellation with a request in flight")
+	if closeListener {
+		if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		cancel()
+	}
+	waitServeListener(t, done, "after shutdown with a request in flight")
 	select {
 	case <-handlerCtxDone:
 	default:

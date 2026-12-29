@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 var ErrArtifact = errors.New("artifact_invalid")
@@ -198,9 +199,31 @@ func CleanupStages(ctx context.Context, destination, key string) error {
 }
 
 func cleanupStages(destination, key string) error {
-	paths, err := filepath.Glob(filepath.Join(destination, ".papio-"+key+"-*.partial"))
+	// Open the literal folder: a glob over its full path can select a sibling
+	// instead when the folder name contains brackets.
+	dir, err := os.Open(destination)
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
 		return err
+	}
+	defer func() { _ = dir.Close() }()
+	prefix := ".papio-" + key + "-"
+	var paths []string
+	for {
+		names, err := dir.Readdirnames(256)
+		for _, name := range names {
+			if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".partial") {
+				paths = append(paths, filepath.Join(destination, name))
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
 	}
 	for _, path := range paths {
 		info, err := os.Lstat(path)

@@ -409,6 +409,7 @@ export class SurfaceLifecycle {
     // removing a tracked tab is what onTabRemoved reads as a cancellation.
     if (
       (this.tabTouchEpoch.get(tabID) ?? 0) !== epochAtStart ||
+      this.isManualViewer(tabID, this.tabLedgerCache?.[String(tabID)]) ||
       (!materializationCleanup && findByTab(this.ctx.store(), tabID) !== undefined) ||
       (unledgeredContainer && this.tabLedgerCache?.[String(tabID)] !== undefined)
     )
@@ -1383,7 +1384,7 @@ export class SurfaceLifecycle {
     await this.ctx.surfaceReady();
     const ledger = await this.snapshotTabLedger();
     const record = ledger[String(tabID)];
-    if (record === undefined || surfaceIsCeded(record))
+    if (record === undefined || surfaceIsCeded(record) || this.isManualViewer(tabID, record))
       return { closed: false };
     // handoff_parked says the browser has parked this paper, and a sign-in
     // the operator is working is not parked: it is waiting for them. The
@@ -1416,6 +1417,12 @@ export class SurfaceLifecycle {
     )
       this.ctx.noteFiledPaperClosed(record.job_id, result.removedURL);
     return { closed: result.closed };
+  }
+
+  private isManualViewer(tabID: number, record: SurfaceBirthRecord | undefined): boolean {
+    if (record?.job_id === undefined) return false;
+    const owner = findByJob(this.ctx.store(), record.job_id);
+    return owner?.manual_delivery_required === true && owner.manual_viewer_tab_id === tabID;
   }
 
   /** §2.3: request a one-use close authorization for `bindingID` under

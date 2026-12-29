@@ -594,6 +594,9 @@ func TestDownloadPreservesCancellationError(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("download did not return after cancellation")
 	}
+	if got := body.closes.Load(); got != 1 {
+		t.Fatalf("body Close calls = %d, want 1", got)
+	}
 }
 
 func TestDownloadPreservesBodySizeLimitError(t *testing.T) {
@@ -690,6 +693,7 @@ func TestCallerCancelDuringHeadersIsCancelled(t *testing.T) {
 }
 
 type closeBlockingBody struct {
+	closes    atomic.Int32
 	closeOnce sync.Once
 	closed    chan struct{}
 	started   chan struct{}
@@ -704,6 +708,7 @@ func (b *closeBlockingBody) Read(_ []byte) (int, error) {
 	return 0, errors.New("body closed")
 }
 func (b *closeBlockingBody) Close() error {
+	b.closes.Add(1)
 	b.closeOnce.Do(func() { close(b.closed) })
 	return nil
 }

@@ -729,6 +729,21 @@ test("selecting always mode replaces the previous boolean preference", async () 
   expect(interval.disabled).toBe(false);
 });
 
+test("a failed interval save restores the stored value and reports the error", async () => {
+  const page = await optionsDocument({
+    storageSeed: { "keepalive.interval": 9 },
+    storageSetFails: new Set(["keepalive.interval"]),
+  });
+  const interval = page.document.getElementById("keepalive-interval") as HTMLInputElement;
+  interval.value = "12";
+  interval.dispatchEvent(new Event("change"));
+  await settle();
+  expect(interval.value).toBe("9");
+  expect(interval.disabled).toBe(false);
+  expect((page.document.getElementById("keepalive-mode") as HTMLSelectElement).disabled).toBe(false);
+  expect(page.document.getElementById("keepalive-message")?.textContent).toContain("could not save");
+});
+
 test("off mode disables the unused refresh interval", async () => {
   const page = await optionsDocument();
   const mode = page.document.getElementById("keepalive-mode") as HTMLSelectElement;

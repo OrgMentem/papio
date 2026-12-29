@@ -210,10 +210,12 @@ func NormalizePMID(raw string) (string, error) {
 	return normalized, nil
 }
 
+var isbnSeparators = strings.NewReplacer("-", "", " ", "")
+
 // NormalizeISBN strips hyphens/spaces and validates length (10 or 13); the
 // check digit is not verified here (resolvers treat ISBN as a lookup key).
 func NormalizeISBN(raw string) (string, error) {
-	s := strings.NewReplacer("-", "", " ", "").Replace(strings.TrimSpace(raw))
+	s := isbnSeparators.Replace(strings.TrimSpace(raw))
 	s = strings.ToUpper(s)
 	if !isbnDigitsRE.MatchString(s) {
 		return "", fmt.Errorf("invalid ISBN %q", raw)
@@ -235,11 +237,12 @@ var (
 // does not normalize is dropped rather than guessed at.
 func ISBNsIn(value string) []string {
 	cleaned := isbnParentheticalRE.ReplaceAllString(value, " ")
-	cleaned = isbnLabelRE.ReplaceAllString(cleaned, " ")
+	// Each label starts a new value, even when the cataloguer spaces
+	// the digits and omits punctuation between editions.
+	cleaned = isbnLabelRE.ReplaceAllString(cleaned, ";")
 	var out []string
-	add := func(raw string) {
-		normalized, err := NormalizeISBN(raw)
-		if err == nil && !slices.Contains(out, normalized) {
+	add := func(normalized string) {
+		if !slices.Contains(out, normalized) {
 			out = append(out, normalized)
 		}
 	}
@@ -254,8 +257,10 @@ func ISBNsIn(value string) []string {
 			add(normalized)
 			continue
 		}
-		for _, field := range strings.Fields(part) {
-			add(field)
+		for field := range strings.FieldsSeq(part) {
+			if normalized, err := NormalizeISBN(field); err == nil {
+				add(normalized)
+			}
 		}
 	}
 	return out

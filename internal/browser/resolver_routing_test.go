@@ -25,6 +25,20 @@ func connectResolverBrowsers(t *testing.T, b *Bridge) {
 	runSyncAs(t, b, sessB, hello())
 }
 
+func TestResolverRoutesPastOutdatedHolderWithSameMapping(t *testing.T) {
+	b, jobs, _, _ := newBridge(t)
+	connectResolverBrowsers(t, b)
+	holder := b.arbitration.holderSession()
+	holder.affinity = b.arbitration.pending[sessB].affinity
+	holder.Outdated = true
+
+	id := parkInstitutional(t, jobs, "wr_route_same_mapping", handoffWork(), "east")
+	msgs, _ := runSyncAs(t, b, sessB)
+	if offer := firstOfType(msgs, protocol.MsgJobOffer); offer == nil || offer.JobID != id || !b.arbitration.isHolder(sessB) {
+		t.Fatalf("compatible browser did not receive the east handoff: %+v", msgs)
+	}
+}
+
 func TestResolverRoutesNewWorkToPendingBrowser(t *testing.T) {
 	b, jobs, _, _ := newBridge(t)
 	connectResolverBrowsers(t, b)

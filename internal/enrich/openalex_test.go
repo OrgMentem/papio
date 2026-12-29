@@ -305,6 +305,23 @@ func TestOpenAlexEnrichRejectsISBNAndAmbiguousMatches(t *testing.T) {
 	}
 }
 
+func TestOpenAlexEnrichRejectsConflictingNestedIdentifiers(t *testing.T) {
+	for _, ids := range []string{`{"openalex":"W12346"}`, `{"doi":"10.1000/two"}`} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"results":[{"id":"W12345","doi":"10.1000/one","ids":` + ids + `,
+				"title":"A title","publication_year":2024,"authorships":[{"author":{"display_name":"Jane Smith"}}],
+				"open_access":{"is_oa":true},"locations":[{"is_oa":true,"landing_page_url":"https://example.org/one"}]}]}`))
+		}))
+		enriched, matched, err := NewOpenAlexWithOptions(OpenAlexOptions{
+			BaseURL: server.URL, ContactEmail: "reader@example.org",
+		}).Enrich(context.Background(), work.Work{Title: "A title", Year: 2024, Authors: []string{"Jane Smith"}})
+		server.Close()
+		if err != nil || matched || enriched.OpenAlex != "" || enriched.DOI != "" {
+			t.Fatalf("conflicting ids %s: %+v, matched=%v, err=%v", ids, enriched, matched, err)
+		}
+	}
+}
+
 func TestOpenAlexEnrichRejectsConflictingDOIsForOneWork(t *testing.T) {
 	// One OpenAlex work reported with two conflicting DOIs is ambiguous evidence
 	// and must never be promoted. That is a different refusal path from two

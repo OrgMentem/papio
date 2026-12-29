@@ -4621,6 +4621,11 @@ test("the chevron expands a layout row offering the bulk add", async () => {
   expect(doc.getElementById("header-add-many")?.textContent).toBe("Add all papers in this tab");
   // Focus lands inside the row, so a keyboard user is never stranded.
   expect(doc.activeElement?.id).toBe("header-add-many");
+  doc.activeElement?.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  expect(menu.hidden).toBe(true);
+  expect(doc.activeElement).toBe(more);
+  expect(scans).toBe(0);
+  more.click();
 
   (doc.getElementById("header-add-many") as HTMLButtonElement).click();
   await flushMicrotasks();

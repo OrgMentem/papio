@@ -122,8 +122,12 @@ func (s *Server) ServeListener(ctx context.Context, listener net.Listener) error
 	// synchronously instead of trusting that goroutine to have run: closeAll
 	// is idempotent and safe to run concurrently with itself.
 	stopWatch := context.AfterFunc(ctx, closeAll)
+	// Accept can fail while the parent context is still live. Closing a
+	// connection alone cannot wake a handler waiting on its context.
+	handlerCtx, cancelHandlers := context.WithCancel(ctx)
 	defer func() {
 		stopWatch()
+		cancelHandlers()
 		closeAll()
 		conns.Wait()
 	}()
@@ -178,7 +182,7 @@ func (s *Server) ServeListener(ctx context.Context, listener net.Listener) error
 				delete(active, conn)
 				connMu.Unlock()
 			}()
-			s.serveConn(ctx, conn)
+			s.serveConn(handlerCtx, conn)
 		}(conn)
 	}
 }

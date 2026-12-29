@@ -131,11 +131,17 @@ func (e *OpenAlexEnricher) Enrich(ctx context.Context, requested work.Work) (wor
 		if !matchesOpenAlex(candidate, requested) {
 			continue
 		}
-		openAlexID, err := openAlexIdentifier(candidate)
-		if err != nil {
+		openAlexID, consistent := consistentIdentifier(candidate.ID, candidate.IDs.OpenAlex, work.NormalizeOpenAlex)
+		if !consistent {
+			return requested, false, nil
+		}
+		if openAlexID == "" {
 			continue
 		}
-		doi := openAlexDOI(candidate)
+		doi, consistent := consistentIdentifier(candidate.DOI, candidate.IDs.DOI, work.NormalizeDOI)
+		if !consistent {
+			return requested, false, nil
+		}
 		if previous, exists := seen[openAlexID]; exists {
 			if previous != "" && doi != "" && previous != doi {
 				ambiguous = true
@@ -351,22 +357,18 @@ func givenNamesCorroborate(requested, candidate []string) bool {
 		len(firstCandidate) == 1 && strings.HasPrefix(firstRequested, firstCandidate)
 }
 
-func openAlexIdentifier(candidate openAlexRecord) (string, error) {
-	for _, raw := range []string{candidate.ID, candidate.IDs.OpenAlex} {
-		if normalized, err := work.NormalizeOpenAlex(raw); err == nil {
-			return normalized, nil
+// OpenAlex repeats identifiers in ids. Accept either valid spelling, but
+// never promote a match that supplies two different valid values.
+func consistentIdentifier(primary, nested string, normalize func(string) (string, error)) (string, bool) {
+	first, firstErr := normalize(primary)
+	second, secondErr := normalize(nested)
+	if firstErr != nil {
+		if secondErr != nil {
+			return "", true
 		}
+		return second, true
 	}
-	return "", errors.New("OpenAlex record has no valid work ID")
-}
-
-func openAlexDOI(candidate openAlexRecord) string {
-	for _, raw := range []string{candidate.DOI, candidate.IDs.DOI} {
-		if normalized, err := work.NormalizeDOI(raw); err == nil {
-			return normalized
-		}
-	}
-	return ""
+	return first, secondErr != nil || first == second
 }
 
 func temporaryOpenAlexStatus(resp *http.Response) error {

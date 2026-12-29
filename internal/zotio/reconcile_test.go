@@ -160,6 +160,40 @@ func TestExpiredApplyClaimIsReconciledNotRerun(t *testing.T) {
 	}
 }
 
+func TestStaleReconcilerCannotReopenAnotherAmbiguousAttempt(t *testing.T) {
+	cli := &planCLI{manifest: reconcileManifest, preview: reconcilePreview, apply: reconcileCreated}
+	service, jobID := readyPlanService(t, "", cli)
+	plan := cancelledApply(t, service, cli, jobID)
+	ctx := context.Background()
+	key := applyKey(plan)
+	first, err := service.recordedApply(ctx, key)
+	if err != nil || first == nil {
+		t.Fatalf("first interrupted attempt = %+v, %v", first, err)
+	}
+	advance(service, ambiguousSettleWindow+time.Minute)
+	// Another caller reopens the first attempt and loses the next reply.
+	cancelledApply(t, service, cli, jobID)
+	if _, err := service.settleAmbiguousApply(ctx, plan, key, first); !errors.Is(err, job.ErrConflict) {
+		t.Fatalf("stale reconciliation = %v, want conflict", err)
+	}
+	if _, err := service.Apply(ctx, plan.ID, plan.ConfirmationSHA256); !isUnconfirmed(err) || cli.applyCalls != 2 {
+		t.Fatalf("fresh attempt lost its settle window: err=%v calls=%d", err, cli.applyCalls)
+	}
+}
+
+func TestAmbiguousCreateWithoutValidTimeCannotReopen(t *testing.T) {
+	cli := &planCLI{manifest: reconcileManifest, preview: reconcilePreview, apply: reconcileCreated}
+	service, jobID := readyPlanService(t, "", cli)
+	plan := cancelledApply(t, service, cli, jobID)
+	if _, err := service.Store.DB().Exec(`UPDATE exports SET result_json = json_remove(result_json, '$.applied_at')
+		WHERE idempotency_key = ?`, applyKey(plan)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Apply(context.Background(), plan.ID, plan.ConfirmationSHA256); !isUnconfirmed(err) || cli.applyCalls != 1 {
+		t.Fatalf("undated attempt replayed: err=%v calls=%d", err, cli.applyCalls)
+	}
+}
+
 func TestAmbiguousCreateReconcilesAgainstTheLibrary(t *testing.T) {
 	newService := func(t *testing.T) (*Service, *planCLI, string) {
 		cli := &planCLI{manifest: reconcileManifest, preview: reconcilePreview, apply: reconcileCreated}

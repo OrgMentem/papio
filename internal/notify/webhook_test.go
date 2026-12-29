@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,6 +31,25 @@ type webhookRequest struct {
 	authorization string
 	payload       webhookPayload
 	fields        map[string]json.RawMessage
+}
+
+type webhookResponseClient struct{ body io.ReadCloser }
+
+func (c webhookResponseClient) Do(req *http.Request) (*http.Response, error) {
+	req.Body.Close()
+	return &http.Response{StatusCode: http.StatusOK, Body: c.body}, nil
+}
+
+func TestWebhookDoesNotDownloadLargeAcknowledgement(t *testing.T) {
+	body := strings.NewReader(strings.Repeat("x", 1<<20))
+	sender := NewWebhook("https://example.org", "")
+	sender.Client = webhookResponseClient{io.NopCloser(body)}
+	if err := sender.SendEventResult(context.Background(), Event{Message: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if body.Len() == 0 {
+		t.Fatal("downloaded the entire response even though only the status matters")
+	}
 }
 
 func TestWebhookSendPostsNotification(t *testing.T) {

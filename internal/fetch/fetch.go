@@ -273,16 +273,18 @@ func (d *Downloader) roundTrip(overall context.Context, request *http.Request) (
 }
 
 func (d *Downloader) saveResponse(overall context.Context, resp *http.Response, u *url.URL, quarantinePath string) (result Result, retErr error) {
-	defer closeBody(resp)
 	if err := statusError(resp); err != nil {
+		closeBody(resp)
 		return Result{}, err
 	}
 	if err := contentLengthAllowed(resp, d.policy.MaxBytes); err != nil {
+		closeBody(resp)
 		return Result{}, err
 	}
 
 	f, err := os.OpenFile(quarantinePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
+		closeBody(resp)
 		return Result{}, invalid("unable to create quarantine file")
 	}
 	keep := false
@@ -301,10 +303,6 @@ func (d *Downloader) saveResponse(overall context.Context, resp *http.Response, 
 	// its expiry reads as context.DeadlineExceeded, a timeout.
 	bodyCtx, cancelBody := context.WithTimeout(overall, d.policy.BodyTimeout)
 	defer cancelBody()
-	stopBodyClose := context.AfterFunc(bodyCtx, func() {
-		_ = resp.Body.Close()
-	})
-	defer stopBodyClose()
 
 	hash := sha256.New()
 	var sample []byte
@@ -404,6 +402,7 @@ const pathologicalBodyGrace = 100 * time.Millisecond
 // constant cost.
 type bodyReader struct {
 	body     io.ReadCloser
+	closed   bool
 	requests chan []byte
 	results  chan bodyReadResult
 }
@@ -434,7 +433,12 @@ func newBodyReader(body io.ReadCloser) *bodyReader {
 // stop releases the reader goroutine. A goroutine blocked in Read exits once
 // that read returns, because its result lands in the buffered channel and the
 // closed request channel then ends the loop.
-func (r *bodyReader) stop() { close(r.requests) }
+func (r *bodyReader) stop() {
+	close(r.requests)
+	if !r.closed {
+		_ = r.body.Close()
+	}
+}
 
 // read fills buffer with the next chunk, returning the context's error instead
 // if the context is done first. Only one read is ever outstanding, which is why
@@ -452,11 +456,10 @@ func (r *bodyReader) read(ctx context.Context, buffer []byte) (int, error) {
 	case res := <-r.results:
 		return res.n, res.err
 	case <-ctx.Done():
-		// saveResponse's own context.AfterFunc closes the body here too; this
-		// close keeps the escape self-contained rather than depending on a
-		// caller that a later edit could drop. Close is idempotent for every
-		// body this package reads.
+		// Only the caller with an outstanding read reaches this branch.
+		// An injected body need not support repeated or concurrent Close.
 		_ = r.body.Close()
+		r.closed = true
 		select {
 		case <-r.results:
 		case <-time.After(pathologicalBodyGrace):
