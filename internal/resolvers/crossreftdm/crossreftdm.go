@@ -19,6 +19,7 @@ import (
 	"papio/internal/config"
 	"papio/internal/fetch"
 	"papio/internal/resolver"
+	"papio/internal/resolvers"
 	"papio/internal/work"
 )
 
@@ -130,8 +131,7 @@ func (r *Resolver) lookup(ctx context.Context, doi string) (response, error) {
 		if errors.Is(err, errUnsafeHTTPClient) {
 			return response{}, err
 		}
-		// Custom transports can include credential-bearing request details in errors.
-		return response{}, &resolver.TemporaryError{Err: errors.New("crossref_tdm: request failed")}
+		return response{}, resolvers.RequestFailure(r.Name(), err)
 	}
 	if resp == nil {
 		return response{}, &resolver.TemporaryError{Err: errors.New("crossref_tdm: empty HTTP response")}

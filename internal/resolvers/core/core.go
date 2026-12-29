@@ -18,6 +18,7 @@ import (
 	"papio/internal/config"
 	"papio/internal/fetch"
 	"papio/internal/resolver"
+	"papio/internal/resolvers"
 	"papio/internal/resolvers/authormatch"
 	"papio/internal/work"
 )
@@ -137,9 +138,7 @@ func (r *Resolver) search(ctx context.Context, query string) ([]record, error) {
 		if errors.Is(err, errUnsafeHTTPClient) {
 			return nil, err
 		}
-		// Do not expose transport errors: custom transports can include request
-		// headers in their error text.
-		return nil, &resolver.TemporaryError{Err: errors.New("core: request failed")}
+		return nil, resolvers.RequestFailure(r.Name(), err)
 	}
 	if resp == nil {
 		return nil, &resolver.TemporaryError{Err: errors.New("core: empty HTTP response")}

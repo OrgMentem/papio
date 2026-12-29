@@ -19,6 +19,7 @@ import (
 	"papio/internal/budget"
 	"papio/internal/redact"
 	"papio/internal/resolver"
+	"papio/internal/resolvers"
 	"papio/internal/resolvers/authormatch"
 	"papio/internal/resolvers/oalocation"
 	"papio/internal/sourcegate"
@@ -279,17 +280,13 @@ func wrapFetchClientError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var deferred *budget.ErrDeferred
-	if errors.As(err, &deferred) && deferred.Quota {
-		return &resolver.TemporaryError{Err: err}
-	}
 	var latched *sourcegate.ErrQuotaLatched
 	if errors.As(err, &latched) {
 		return &resolver.TemporaryError{Err: &budget.ErrDeferred{
 			Source: latched.Source, Identity: latched.Identity, Until: latched.Until, Quota: true,
 		}}
 	}
-	return &resolver.TemporaryError{Err: fmt.Errorf("openalex: request failed: %w", err)}
+	return resolvers.RequestFailure("openalex", err)
 }
 
 func (r *Resolver) applyOpenAlexAuth(req *http.Request, anon bool) {

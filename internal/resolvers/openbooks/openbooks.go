@@ -39,8 +39,10 @@ import (
 	"strings"
 	"time"
 
+	"papio/internal/budget"
 	"papio/internal/redact"
 	"papio/internal/resolver"
+	"papio/internal/resolvers"
 	"papio/internal/work"
 )
 
@@ -176,6 +178,13 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 		if err == nil {
 			return
 		}
+		// A source-wide refusal supersedes a previous repository error.
+		var deferred *budget.ErrDeferred
+		var exceeded *budget.ErrExceeded
+		if errors.As(err, &deferred) || errors.As(err, &exceeded) {
+			firstErr = err
+			return
+		}
 		// A retryable failure outranks a permanent one: the permanent one
 		// (a refused network) will recur, the retryable one may not.
 		if _, temporary := resolver.Temporary(err); firstErr == nil || (temporary && !isTemporary(firstErr)) {
@@ -242,8 +251,7 @@ func (l *lookup) getJSON(ctx context.Context, rawURL string, dst any) (found boo
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		// Transport errors can carry the request URL; say nothing about it.
-		return false, &resolver.TemporaryError{Err: errors.New("open_books: request failed")}
+		return false, resolvers.RequestFailure(l.r.Name(), err)
 	}
 	if resp == nil {
 		return false, &resolver.TemporaryError{Err: errors.New("open_books: empty HTTP response")}

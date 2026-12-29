@@ -21,6 +21,7 @@ import (
 
 	"papio/internal/redact"
 	"papio/internal/resolver"
+	"papio/internal/resolvers"
 	"papio/internal/resolvers/authormatch"
 	"papio/internal/work"
 )
@@ -238,7 +239,7 @@ func (r *Resolver) search(ctx context.Context, queryString, resultType string) (
 
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return nil, &resolver.TemporaryError{Err: errors.New("europepmc: request failed")}
+		return nil, resolvers.RequestFailure(r.Name(), err)
 	}
 	if resp == nil {
 		return nil, &resolver.TemporaryError{Err: errors.New("europepmc: empty HTTP response")}

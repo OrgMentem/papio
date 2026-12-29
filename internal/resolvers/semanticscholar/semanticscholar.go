@@ -21,6 +21,7 @@ import (
 
 	"papio/internal/redact"
 	"papio/internal/resolver"
+	"papio/internal/resolvers"
 	"papio/internal/work"
 )
 
@@ -107,7 +108,7 @@ func (r *Resolver) Resolve(ctx context.Context, requested work.Work) ([]resolver
 
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return nil, &resolver.TemporaryError{Err: errors.New("semanticscholar: request failed")}
+		return nil, resolvers.RequestFailure(r.Name(), err)
 	}
 	if resp == nil {
 		return nil, &resolver.TemporaryError{Err: errors.New("semanticscholar: empty HTTP response")}
