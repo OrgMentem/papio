@@ -3771,6 +3771,9 @@ export class Bridge {
   /** Callers that arrive while the single queue drain is opening a tab wait for
    * that drain to settle before inspecting the job's resulting tab. */
   private readonly queuedHandoffDrainWaiters = new Set<() => void>();
+  /** Nested automatic wakes cannot await the drain that invoked them. Keep
+   * each evidence scope separate; undefined denotes an actual global wake. */
+  private readonly pendingHandoffScopes = new Set<string | undefined>();
   /** Pending fallback-release timers, keyed by queued job. Worker-local only. */
   private readonly queuedHandoffTimers = new Map<string, object>();
   /** Forced job IDs awaiting release; consumed by the single active drain so
@@ -16021,6 +16024,8 @@ export class Bridge {
     this.resolverRoutes.delete(jobID);
     this.deliverySessionEvidence.delete(jobID);
     this.offerURLs.delete(jobID);
+    this.queuedHandoffTimers.delete(jobID);
+    this.pendingForcedReleases.delete(jobID);
     this.permissionOffers.delete(jobID);
     this.classifyRetries.delete(jobID);
     this.loginEntityIDs.delete(jobID);
@@ -16072,10 +16077,9 @@ export class Bridge {
     const effectOwner = this.effectGovernorOwner;
     if (effectOwner?.jobID === jobID) this.releaseEffectGovernor(jobID, effectOwner.token, false);
     if (providerKey !== undefined)
-      await this.releaseProviderDrainWhenUnused(providerKey);
+      await this.releaseProviderDrainWhenUnused(providerKey, jobID);
     await this.dropStaleHandoffGroup();
-    if (!this.drainingHandoffDriveQueue && !this.drainingQueuedHandoffs)
-      await this.releaseQueuedHandoffs();
+    await this.releaseQueuedHandoffs();
     // `cancel` is itself an inbound native frame. Never await this correlated
     // request here: its surface_close_response can only arrive through the
     // same serialized inbound FIFO. Run the one-use authorization transaction
@@ -16680,8 +16684,12 @@ export class Bridge {
   }
 
   private wakeEffectGovernor(): void {
-    if (!this.effectGovernorWakePending) return;
     if (this.drainingHandoffDriveQueue || this.drainingQueuedHandoffs) return;
+    if (!this.effectGovernorWakePending) {
+      const next = this.pendingHandoffScopes.values().next();
+      if (!next.done) void this.drainQueuedHandoffs(next.value, undefined, false);
+      return;
+    }
     this.effectGovernorWakePending = false;
     void this.drainPendingFreshHandoffs();
     this.drainPendingSignInReissues();
@@ -16838,15 +16846,17 @@ export class Bridge {
     if (expired.length === 0) return expired;
     await this.update((store) => {
       const providerDrainLeases = { ...(store.providerDrainLeases ?? {}) };
-      for (const providerKey of expired)
+      for (const providerKey of expired) {
         delete providerDrainLeases[providerKey];
+        this.providerDrainLeaseOwners.delete(providerKey);
+        this.providerDrainLeaseJobs.delete(providerKey);
+        this.providerDrainLeaseTimers.delete(providerKey);
+      }
       return { ...store, providerDrainLeases };
     });
-    for (const providerKey of expired) {
-      this.providerDrainLeaseOwners.delete(providerKey);
-      this.providerDrainLeaseJobs.delete(providerKey);
-      this.providerDrainLeaseTimers.delete(providerKey);
-    }
+    // A single timer or opportunistic claim can expire several providers.
+    // Their own timers are now stale, so service every expired provider here.
+    for (const key of expired) await this.acknowledgePendingProviderHandoffs(key);
     return expired;
   }
 
@@ -16862,9 +16872,10 @@ export class Bridge {
         this.providerDrainLeaseTimers.delete(providerKey);
         await this.ready;
         const expired = await this.expireProviderDrainLeases();
-        if (!expired.includes(providerKey)) return;
-        await this.acknowledgePendingProviderHandoffs(providerKey);
-        await this.releaseQueuedHandoffs();
+        if (expired.length > 0) await this.releaseQueuedHandoffs();
+        const live = this.currentProviderDrainLease(providerKey);
+        if (live && !this.providerDrainLeaseTimers.has(providerKey))
+          this.scheduleProviderDrainLeaseExpiry(providerKey, live.expiresAt);
       },
       Math.max(0, expiresAt - this.deps.now()),
     );
@@ -16893,31 +16904,20 @@ export class Bridge {
       return undefined;
     const owner = this.deps.randomUUID();
     const expiresAt = this.deps.now() + PROVIDER_DRAIN_LEASE_MS;
-    let claimed = false;
-    await this.update((store) => {
-      const current = store.providerDrainLeases?.[providerKey];
-      if (
-        current !== undefined &&
-        current.providerKey === providerKey &&
-        Number.isFinite(current.expiresAt) &&
-        current.expiresAt > this.deps.now()
-      ) {
-        return store;
-      }
-      claimed = true;
-      return {
-        ...store,
-        providerDrainLeases: {
-          ...(store.providerDrainLeases ?? {}),
-          [providerKey]: { providerKey, expiresAt },
-        },
-      };
-    });
-    if (!claimed) return undefined;
+    // update applies synchronously. Publish the owner before persistence:
+    // a cancellation or challenge during save must win over this claim.
     this.providerDrainLeaseOwners.set(providerKey, owner);
     this.providerDrainLeaseJobs.set(providerKey, job.job_id);
     this.scheduleProviderDrainLeaseExpiry(providerKey, expiresAt);
-    return owner;
+    await this.update((store) => ({
+      ...store,
+      providerDrainLeases: {
+        ...store.providerDrainLeases,
+        [providerKey]: { providerKey, expiresAt },
+      },
+    }));
+    return this.providerDrainLeaseOwners.get(providerKey) === owner &&
+      this.currentProviderDrainLease(providerKey) !== undefined ? owner : undefined;
   }
 
   private async releaseProviderDrainLease(
@@ -16976,6 +16976,7 @@ export class Bridge {
    * cleared challenge also calls this when its provider document returns. */
   private async clearProviderDrainPark(providerKey: string): Promise<boolean> {
     const lease = this.currentProviderDrainLease(providerKey);
+    if (lease?.parkedReason !== "challenge") return false;
     this.providerDrainLeaseOwners.delete(providerKey);
     this.providerDrainLeaseJobs.delete(providerKey);
     this.providerDrainLeaseTimers.delete(providerKey);
@@ -17013,7 +17014,16 @@ export class Bridge {
 
   private async releaseProviderDrainWhenUnused(
     providerKey: string,
+    removedJobID: string,
   ): Promise<void> {
+    // Siblings need the slot, not the departing job's ordinary lease.
+    // A challenge park, unlike that lease, belongs to the whole provider.
+    const owner = this.providerDrainLeaseOwners.get(providerKey);
+    if (owner !== undefined && this.providerDrainLeaseJobs.get(providerKey) === removedJobID &&
+        this.currentProviderDrainLease(providerKey)?.parkedReason === undefined) {
+      await this.releaseProviderDrainLease(providerKey, owner);
+      return;
+    }
     if (
       this.store.activeJobs.some(
         (job) => this.providerKeyForJob(job) === providerKey,
@@ -17394,8 +17404,15 @@ export class Bridge {
     );
     this.deps.setTimeout(async () => {
       if (this.queuedHandoffTimers.get(jobID) !== token) return;
-      this.queuedHandoffTimers.delete(jobID);
       await this.ready;
+      if (this.queuedHandoffTimers.get(jobID) !== token) return;
+      this.queuedHandoffTimers.delete(jobID);
+      const current = findByJob(this.store, jobID);
+      if (current?.status !== "queued") return;
+      if (current.offered_at !== job.offered_at) {
+        this.scheduleQueuedHandoffRelease(jobID);
+        return;
+      }
       await this.releaseQueuedHandoffs(jobID);
     }, delay);
   }
@@ -17411,6 +17428,7 @@ export class Bridge {
         job.offered_at <= deadline,
     );
     for (const job of due) {
+      if (findByJob(this.store, job.job_id) !== job) continue;
       if (job.requires_auth === true && !this.institutionalAuthGateOpen()) {
         // Slice 0 containment: the 45s fallback may not bypass evidence for
         // institutional authentication work. Park it for explicit
@@ -17421,8 +17439,9 @@ export class Bridge {
         );
         continue;
       }
-      await this.releaseQueuedHandoffs(job.job_id);
+      this.pendingForcedReleases.add(job.job_id);
     }
+    if (due.length > 0) await this.releaseQueuedHandoffs();
   }
 
   /** Startup has no worker-local timer state. A tracked tab already settled
@@ -17543,7 +17562,7 @@ export class Bridge {
       authEvidenceByOrigin: this.withAuthEvidence(s, origin, now),
     }));
     this.emitSessionEvidence("warm_verified", origin, evidence.observedAt);
-    await this.drainQueuedHandoffs(origin, undefined, false);
+    await this.drainQueuedHandoffs(origin, undefined, false, true);
     await this.reloadAuthenticationHandoffs(origin);
   }
 
@@ -17702,23 +17721,65 @@ export class Bridge {
     originScope: string | undefined,
     fallbackJobID: string | undefined,
     forceProvider: boolean,
+    waitForScope = false,
   ): Promise<void> {
-    if (fallbackJobID !== undefined) {
-      const fallback = findByJob(this.store, fallbackJobID);
-      // The operator's explicit inbox-open action may release assisted or
-      // otherwise engagement-gated work once; timers may not.
-      if (
-        fallback !== undefined &&
-        (fallback.engagement_required !== true || forceProvider)
-      ) {
-        this.pendingForcedReleases.add(fallbackJobID);
+    if (forceProvider) {
+      if (fallbackJobID === undefined) return;
+      const requested = findByJob(this.store, fallbackJobID);
+      if (requested?.status !== "queued") return;
+      // Never store inbox authority in the automatic timer set or replay
+      // it on a new offer.
+      while (this.drainingQueuedHandoffs) {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        this.queuedHandoffDrainWaiters.add(resolve);
+        await promise;
+      }
+      if (findByJob(this.store, fallbackJobID) !== requested) return;
+    } else {
+      if (fallbackJobID !== undefined) {
+        const fallback = findByJob(this.store, fallbackJobID);
+        if (fallback?.status === "queued" && !fallback.engagement_required)
+          this.pendingForcedReleases.add(fallbackJobID);
+      }
+      this.pendingHandoffScopes.add(originScope);
+      if (this.drainingQueuedHandoffs || this.drainingHandoffDriveQueue) {
+        // The external keepalive callback reloads tabs after its pass.
+        // Internal wakes may originate inside either drain and must not wait.
+        if (waitForScope) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          this.queuedHandoffDrainWaiters.add(resolve);
+          await promise;
+        }
+        return;
       }
     }
-    if (forceProvider && fallbackJobID !== undefined) {
-      const forced = findByJob(this.store, fallbackJobID);
-      if (forced !== undefined)
-        await this.clearProviderDrainPark(this.providerKeyForJob(forced));
+
+    this.drainingQueuedHandoffs = true;
+    try {
+      if (forceProvider && fallbackJobID !== undefined) {
+        const requested = findByJob(this.store, fallbackJobID);
+        if (requested !== undefined) {
+          await this.clearProviderDrainPark(this.providerKeyForJob(requested));
+          if (findByJob(this.store, fallbackJobID) === requested)
+            await this.drainQueuedPass(undefined, requested);
+        }
+      }
+      while (this.pendingHandoffScopes.size > 0) {
+        const scope = this.pendingHandoffScopes.values().next().value;
+        this.pendingHandoffScopes.delete(scope);
+        await this.drainQueuedPass(scope);
+      }
+    } finally {
+      this.drainingQueuedHandoffs = false;
+      for (const resolve of this.queuedHandoffDrainWaiters) resolve();
+      this.queuedHandoffDrainWaiters.clear();
+      void this.drainAfterPermissionYield();
+      this.wakeEffectGovernor();
     }
+  }
+
+  private async drainQueuedPass(originScope: string | undefined, explicit?: ActiveJob): Promise<void> {
+    const forceProvider = explicit !== undefined;
     const jobOrigin = (job: ActiveJob): string | undefined =>
       this.jobInstitutionOrigin(job);
     const matchesOrigin =
@@ -17727,7 +17788,7 @@ export class Bridge {
         : (job: ActiveJob) => jobOrigin(job) === originScope;
     // Alternate when both queues have work. A blocked fallback must still
     // let the drive FIFO run, even when the provider lease prevents opening.
-    const queuedFirst = this.preferQueuedHandoff && !this.drainingQueuedHandoffs &&
+    const queuedFirst = this.preferQueuedHandoff &&
       !this.control.blocksPositiveEffects() &&
       this.handoffDrives.size < HANDOFF_DRIVE_LIMIT && this.handoffDriveQueue.length > 0 &&
       (this.pendingForcedReleases.size > 0 || this.store.activeJobs.some(
@@ -17745,17 +17806,7 @@ export class Bridge {
         job.engagement_required !== true &&
         this.hasHandoffReleaseEvidence(jobOrigin(job), job.requires_auth),
     );
-    if (!anyQueuedEligible && this.pendingForcedReleases.size === 0) {
-      return;
-    }
-    if (this.drainingQueuedHandoffs) {
-      await new Promise<void>((resolve) =>
-        this.queuedHandoffDrainWaiters.add(resolve),
-      );
-      return;
-    }
-    this.drainingQueuedHandoffs = true;
-    let effectBlocked = false;
+    if (!forceProvider && !anyQueuedEligible && this.pendingForcedReleases.size === 0) return;
     try {
       await this.expireProviderDrainLeases();
       await this.expireChallengeCooldowns();
@@ -17763,12 +17814,12 @@ export class Bridge {
       // stays with that tab until it proves normal, becomes a challenge park,
       // or expires.
       while (this.handoffDrives.size < HANDOFF_DRIVE_LIMIT) {
+        if (!forceProvider && this.control.blocksPositiveEffects()) return;
         let selected: ActiveJob | undefined;
         let forcedJobID: string | undefined;
-        for (const jobID of this.pendingForcedReleases) {
-          // An operator's authority applies only to the requested job.
-          if (forceProvider && jobID !== fallbackJobID) continue;
+        for (const jobID of explicit ? [explicit.job_id] : this.pendingForcedReleases) {
           const forcedJob = findByJob(this.store, jobID);
+          if (explicit && forcedJob !== explicit) return;
           if (forcedJob === undefined) {
             // A removed job is terminal; retire its worker-local marker.
             this.pendingForcedReleases.delete(jobID);
@@ -17817,9 +17868,8 @@ export class Bridge {
             continue;
           }
           if (candidate.requires_auth === true && !forceProvider && this.signInLatched(candidate)) {
-            // One unresolved sign-in per institution. The job stays queued;
-            // the end of that sign-in, a sweep or the operator opens it.
-            this.pendingForcedReleases.delete(jobID);
+            // Keep the due marker: resolving the sibling's latch wakes a
+            // drain, but does not itself supply release evidence.
             continue;
           }
           if (
@@ -17834,8 +17884,8 @@ export class Bridge {
             // the return wakes a drain, and the periodic expiry sweep forces
             // it again. Nothing here parks it for engagement: the operator
             // did not decline anything.
-            this.pendingForcedReleases.delete(jobID);
-            await this.signIn.holdOffer(jobID);
+            if (findByJob(this.store, jobID) === candidate)
+              await this.signIn.holdOffer(jobID);
             continue;
           }
           if (this.challengeCooldownActiveForHosts(candidate.provider_hosts) ||
@@ -17874,9 +17924,8 @@ export class Bridge {
         const providerKey = this.providerKeyForJob(queued);
         const owner = await this.claimProviderDrainLease(queued);
         if (owner === undefined) {
-          // A lease race is a temporary block for an exact forced request;
-          // retain it rather than falling through to opportunistic work.
-          if (forcedJobID !== undefined) return;
+          // Re-select past the new owner without losing the timer marker.
+          if (forceProvider) return;
           continue;
         }
         let opened = false;
@@ -17884,7 +17933,7 @@ export class Bridge {
           const forceSurface =
             forcedJobID === queued.job_id &&
             (forceProvider || queued.requires_auth === true);
-          this.queuedHandoffTimers.delete(queued.job_id);
+          if (findByJob(this.store, queued.job_id) !== queued) continue;
           const url = this.offerURLs.get(queued.job_id);
           if (url === undefined) {
             // Lost worker-local state, not a provider refusal: see
@@ -17898,15 +17947,26 @@ export class Bridge {
           }
           if (!(await this.acknowledgePendingProviderHandoffs(providerKey)))
             return;
+          const current = findByJob(this.store, queued.job_id);
+          if (current?.status !== "queued" || current.offered_at !== queued.offered_at ||
+              this.offerURLs.get(queued.job_id) !== url ||
+              this.providerDrainLeaseOwners.get(providerKey) !== owner ||
+              !this.hasActiveProviderDrainLease(current) ||
+              this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT ||
+              this.challengeCooldownActiveForHosts(current.provider_hosts)) continue;
+          if (!forceProvider && (this.control.blocksPositiveEffects() || this.controlWithholds(current) ||
+              current.engagement_required || !matchesOrigin(current) ||
+              (current.requires_auth && (!this.institutionalAuthGateOpen() || this.signInLatched(current))) ||
+              (forcedJobID === undefined &&
+                !this.hasHandoffReleaseEvidence(jobOrigin(current), current.requires_auth)))) continue;
           const effectToken = this.claimEffectGovernor(queued.job_id);
           if (effectToken === undefined) {
             // Keep the queued offer and release only this provider's drain
             // lease. The global effect owner will wake the drain when its
             // bounded browser consequence settles.
-            effectBlocked = true;
-            await this.releaseProviderDrainLease(providerKey, owner);
             return;
           }
+          this.queuedHandoffTimers.delete(queued.job_id);
           let tabID: number | undefined;
           try {
             tabID = await this.openManagedTab({
@@ -17961,18 +18021,8 @@ export class Bridge {
         }
       }
     } finally {
-      this.drainingQueuedHandoffs = false;
-      for (const resolve of this.queuedHandoffDrainWaiters) resolve();
-      this.queuedHandoffDrainWaiters.clear();
-      void this.drainAfterPermissionYield();
       if (queuedFirst && this.handoffDrives.size < HANDOFF_DRIVE_LIMIT)
         await this.drainHandoffDriveQueue();
-      this.wakeEffectGovernor();
-      // The effect owner can settle during the awaits above. Re-run after the
-      // drain latch clears so a queued offer cannot be stranded by that
-      // narrow release race.
-      if (effectBlocked && this.effectGovernorOwner === undefined)
-        void this.releaseQueuedHandoffs();
     }
   }
   private async reloadAuthenticationHandoffs(
