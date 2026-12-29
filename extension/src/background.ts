@@ -108,6 +108,7 @@ import {
   type WatchManageRequestPayload,
   isWatchManageCommand,
 } from "./protocol";
+import { HandoffScheduler } from "./handoff-scheduler";
 import { PickedPDFs, PickedPDFSaveError } from "./picked-pdf";
 import {
   NativeRequestCorrelation,
@@ -3763,19 +3764,25 @@ export class Bridge {
   private readonly interruptedDrives = new Set<string>();
   /** start() has restored the drive slot and queue from the durable jobs. */
   private queueRestored = false;
-  private handoffDriveDrainChain: Promise<void> = Promise.resolve();
   /** Single reducer state for the papio tab-group's human-attention surface. */
   private handoffGroupDesiredExpanded = false;
   private handoffGroupLastStateChangeAt: number | undefined;
   private handoffGroupUpdateToken: object | undefined;
-  private drainingHandoffDriveQueue = false;
-  private drainingQueuedHandoffs = false;
-  /** Callers that arrive while the single queue drain is opening a tab wait for
-   * that drain to settle before inspecting the job's resulting tab. */
-  private readonly queuedHandoffDrainWaiters = new Set<() => void>();
-  /** Nested automatic wakes cannot await the drain that invoked them. Keep
-   * each evidence scope separate; undefined denotes an actual global wake. */
-  private readonly pendingHandoffScopes = new Set<string | undefined>();
+  private readonly handoffScheduler = new HandoffScheduler<ActiveJob>({
+    drive: () => this.drainHandoffDriveQueueUnlocked(),
+    automatic: scope => this.drainQueuedPass(scope),
+    current: job => findByJob(this.store, job.job_id) === job,
+    explicit: async job => {
+      await this.clearProviderDrainPark(this.providerKeyForJob(job));
+      if (findByJob(this.store, job.job_id) === job)
+        await this.drainQueuedPass(undefined, job);
+    },
+    settled: queue => {
+      if (queue === "drive") this.wakeEffectGovernor();
+      void this.drainAfterPermissionYield();
+      if (queue === "handoff") this.wakeEffectGovernor();
+    },
+  });
   /** Pending fallback-release timers, keyed by queued job. Worker-local only. */
   private readonly queuedHandoffTimers = new Map<string, object>();
   /** Forced job IDs awaiting release; consumed by the single active drain so
@@ -4985,7 +4992,7 @@ export class Bridge {
   }
 
   private async drainAfterPermissionYield(): Promise<void> {
-    if (!this.permissionDrainPending || this.drainingHandoffDriveQueue || this.drainingQueuedHandoffs) return;
+    if (!this.permissionDrainPending || this.handoffScheduler.busy) return;
     this.permissionDrainPending = false;
     if (this.hasCurrentHello() && this.helloRole === "holder") await this.releaseQueuedHandoffs();
   }
@@ -7810,19 +7817,8 @@ export class Bridge {
     }
   }
 
-  private async drainHandoffDriveQueue(): Promise<void> {
-    const queued = this.handoffDriveDrainChain.then(async () => {
-      this.drainingHandoffDriveQueue = true;
-      try {
-        await this.drainHandoffDriveQueueUnlocked();
-      } finally {
-        this.drainingHandoffDriveQueue = false;
-        this.wakeEffectGovernor();
-        void this.drainAfterPermissionYield();
-      }
-    });
-    this.handoffDriveDrainChain = queued.catch(() => undefined);
-    await queued;
+  private drainHandoffDriveQueue(): Promise<void> {
+    return this.handoffScheduler.drive();
   }
 
   /** A challenge/auth stall leaves the exact page available to the operator,
@@ -16785,10 +16781,9 @@ export class Bridge {
   }
 
   private wakeEffectGovernor(): void {
-    if (this.drainingHandoffDriveQueue || this.drainingQueuedHandoffs) return;
+    if (this.handoffScheduler.busy) return;
     if (!this.effectGovernorWakePending) {
-      const next = this.pendingHandoffScopes.values().next();
-      if (!next.done) void this.drainQueuedHandoffs(next.value, undefined, false);
+      this.handoffScheduler.resume();
       return;
     }
     this.effectGovernorWakePending = false;
@@ -17822,55 +17817,14 @@ export class Bridge {
       if (fallbackJobID === undefined) return;
       const requested = findByJob(this.store, fallbackJobID);
       if (requested?.status !== "queued") return;
-      // Never store inbox authority in the automatic timer set or replay
-      // it on a new offer.
-      while (this.drainingQueuedHandoffs) {
-        const { promise, resolve } = Promise.withResolvers<void>();
-        this.queuedHandoffDrainWaiters.add(resolve);
-        await promise;
-      }
-      if (findByJob(this.store, fallbackJobID) !== requested) return;
-    } else {
-      if (fallbackJobID !== undefined) {
-        const fallback = findByJob(this.store, fallbackJobID);
-        if (fallback?.status === "queued" && !fallback.engagement_required)
-          this.pendingForcedReleases.add(fallbackJobID);
-      }
-      this.pendingHandoffScopes.add(originScope);
-      if (this.drainingQueuedHandoffs || this.drainingHandoffDriveQueue) {
-        // The external keepalive callback reloads tabs after its pass.
-        // Internal wakes may originate inside either drain and must not wait.
-        if (waitForScope) {
-          const { promise, resolve } = Promise.withResolvers<void>();
-          this.queuedHandoffDrainWaiters.add(resolve);
-          await promise;
-        }
-        return;
-      }
+      return this.handoffScheduler.release({ explicit: requested });
     }
-
-    this.drainingQueuedHandoffs = true;
-    try {
-      if (forceProvider && fallbackJobID !== undefined) {
-        const requested = findByJob(this.store, fallbackJobID);
-        if (requested !== undefined) {
-          await this.clearProviderDrainPark(this.providerKeyForJob(requested));
-          if (findByJob(this.store, fallbackJobID) === requested)
-            await this.drainQueuedPass(undefined, requested);
-        }
-      }
-      while (this.pendingHandoffScopes.size > 0) {
-        const scope = this.pendingHandoffScopes.values().next().value;
-        this.pendingHandoffScopes.delete(scope);
-        await this.drainQueuedPass(scope);
-      }
-    } finally {
-      this.drainingQueuedHandoffs = false;
-      for (const resolve of this.queuedHandoffDrainWaiters) resolve();
-      this.queuedHandoffDrainWaiters.clear();
-      void this.drainAfterPermissionYield();
-      this.wakeEffectGovernor();
+    if (fallbackJobID !== undefined) {
+      const fallback = findByJob(this.store, fallbackJobID);
+      if (fallback?.status === "queued" && !fallback.engagement_required)
+        this.pendingForcedReleases.add(fallbackJobID);
     }
+    return this.handoffScheduler.release({ scope: originScope, wait: waitForScope });
   }
 
   private async drainQueuedPass(originScope: string | undefined, explicit?: ActiveJob): Promise<void> {
