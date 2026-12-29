@@ -5184,10 +5184,7 @@ export class Bridge {
       if (!pause.ok || pause.paused || !current()) return;
       // The timer that acknowledges offers held behind a provider's lease
       // dies with its worker.
-      for (const job of [...this.store.activeJobs]) {
-        if (job.handoffAckPending === true && !this.hasActiveProviderDrainLease(job))
-          await this.acknowledgePendingProviderHandoffs(this.providerKeyForJob(job));
-      }
+      await this.acknowledgePendingProviderHandoffs();
       if (!current()) return;
       for (const jobID of [...this.interruptedDrives])
         await this.resumeInterruptedDrive(jobID, current);
@@ -5196,7 +5193,12 @@ export class Bridge {
         await this.resumeInterruptedDrive(id, () => current() &&
           this.handoffDrives.get(id) === drive && !drive.observedComplete, drive);
       }
-      if (current()) await this.releaseQueuedHandoffs();
+      if (current()) {
+        // A reconnect may be the first wake after sleep. Rebuild due markers
+        // from the durable clock, even if no timer or alarm ran in between.
+        this.markDueQueuedHandoffs();
+        await this.releaseQueuedHandoffs();
+      }
     } catch (error) {
       console.error("papio: could not resume interrupted work", error);
     }
@@ -7500,7 +7502,7 @@ export class Bridge {
     if (port === null) return;
     let heldForOperator = 0;
     while (
-      this.port === port &&
+      this.port === port && this.holderRole() &&
       this.handoffDrives.size < HANDOFF_DRIVE_LIMIT &&
       this.handoffDriveQueue.length > 0
     ) {
@@ -16902,7 +16904,7 @@ export class Bridge {
     });
     // A single timer or opportunistic claim can expire several providers.
     // Their own timers are now stale, so service every expired provider here.
-    for (const key of expired) await this.acknowledgePendingProviderHandoffs(key);
+    await this.acknowledgePendingProviderHandoffs();
     return expired;
   }
 
@@ -17035,18 +17037,25 @@ export class Bridge {
   }
 
   private async acknowledgePendingProviderHandoffs(
-    providerKey: string,
+    providerKey?: string,
   ): Promise<boolean> {
-    const pending = this.store.activeJobs.filter(
-      (job) =>
-        this.providerKeyForJob(job) === providerKey &&
-        job.handoffAckPending === true,
-    );
-    for (const job of pending) {
-      if (!this.sendJobAccept(job.job_id)) return false;
+    // An expiry sweep can run before hello or while another browser holds
+    // the session. Posting to that port would lose the durable retry bit.
+    // A targeted drain may already hold its own newly claimed lease.
+    let acknowledged: Set<string> | undefined;
+    let complete = true;
+    for (const job of this.store.activeJobs) {
+      if (!job.handoffAckPending || (providerKey === undefined
+        ? this.hasActiveProviderDrainLease(job)
+        : this.providerKeyForJob(job) !== providerKey)) continue;
+      if (!this.hasCurrentHello() || !this.holderRole()) return false;
+      if (!this.sendJobAccept(job.job_id)) {
+        complete = false;
+        continue;
+      }
+      (acknowledged ??= new Set()).add(job.job_id);
     }
-    if (pending.length === 0) return true;
-    const acknowledged = new Set(pending.map((job) => job.job_id));
+    if (!acknowledged) return complete;
     await this.update((store) => ({
       ...store,
       activeJobs: store.activeJobs.map((job) => {
@@ -17055,7 +17064,7 @@ export class Bridge {
         return resumed;
       }),
     }));
-    return true;
+    return complete;
   }
 
   private async releaseProviderDrainWhenUnused(
@@ -17465,29 +17474,18 @@ export class Bridge {
 
   /** MV3 timers die with their worker. The periodic wake checks durable offer
    * times so a cold queue cannot restart its fallback window forever on sleep. */
-  private async releaseExpiredQueuedHandoffs(): Promise<void> {
+  private markDueQueuedHandoffs(): void {
     const deadline = this.deps.now() - QUEUED_HANDOFF_RELEASE_MS;
-    const due = this.store.activeJobs.filter(
-      (job) =>
-        job.status === "queued" &&
-        job.engagement_required !== true &&
-        job.offered_at <= deadline,
-    );
-    for (const job of due) {
-      if (findByJob(this.store, job.job_id) !== job) continue;
-      if (job.requires_auth === true && !this.institutionalAuthGateOpen()) {
-        // Slice 0 containment: the 45s fallback may not bypass evidence for
-        // institutional authentication work. Park it for explicit
-        // engagement instead of forcing a sign-in surface; the inbox action
-        // mints or reuses the route on click.
-        await this.update((s) =>
-          patchJob(s, job.job_id, { engagement_required: true }),
-        );
-        continue;
-      }
-      this.pendingForcedReleases.add(job.job_id);
+    for (const job of this.store.activeJobs) {
+      if (job.status === "queued" && !job.engagement_required &&
+          job.offered_at <= deadline && this.offerURLs.has(job.job_id))
+        this.pendingForcedReleases.add(job.job_id);
     }
-    if (due.length > 0) await this.releaseQueuedHandoffs();
+  }
+
+  private async releaseExpiredQueuedHandoffs(): Promise<void> {
+    this.markDueQueuedHandoffs();
+    if (this.pendingForcedReleases.size > 0) await this.releaseQueuedHandoffs();
   }
 
   /** Startup has no worker-local timer state. A tracked tab already settled
@@ -17826,6 +17824,12 @@ export class Bridge {
 
   private async drainQueuedPass(originScope: string | undefined, explicit?: ActiveJob): Promise<void> {
     const forceProvider = explicit !== undefined;
+    if (!forceProvider && (!this.port || !this.holderRole())) return;
+    // A restored row without its worker-local URL must await a re-offer.
+    // Do not erase its pending acknowledgement or take a lease for it.
+    let deferred: Set<string> | undefined;
+    const runnable = (job: ActiveJob): boolean =>
+      this.offerURLs.has(job.job_id) && !deferred?.has(this.providerKeyForJob(job));
     const jobOrigin = (job: ActiveJob): string | undefined =>
       this.jobInstitutionOrigin(job);
     const matchesOrigin =
@@ -17839,7 +17843,7 @@ export class Bridge {
       this.handoffDrives.size < HANDOFF_DRIVE_LIMIT && this.handoffDriveQueue.length > 0 &&
       (this.pendingForcedReleases.size > 0 || this.store.activeJobs.some(
         job => matchesOrigin(job) && job.status === "queued" && !job.engagement_required &&
-          this.hasHandoffReleaseEvidence(jobOrigin(job), job.requires_auth)));
+          runnable(job) && this.hasHandoffReleaseEvidence(jobOrigin(job), job.requires_auth)));
     if (!queuedFirst) await this.drainHandoffDriveQueue();
     // Signed adapter control (control.ts): releasing a queued handoff opens a
     // tab, which is an effect. The operator's own action (forceProvider) is
@@ -17850,7 +17854,7 @@ export class Bridge {
         matchesOrigin(job) &&
         job.status === "queued" &&
         job.engagement_required !== true &&
-        this.hasHandoffReleaseEvidence(jobOrigin(job), job.requires_auth),
+        runnable(job) && this.hasHandoffReleaseEvidence(jobOrigin(job), job.requires_auth),
     );
     if (!forceProvider && !anyQueuedEligible && this.pendingForcedReleases.size === 0) return;
     try {
@@ -17885,7 +17889,7 @@ export class Bridge {
           }
           // A scoped evidence drain must not consume a forced request for a
           // different resolver profile; leave it for its own unscoped drain.
-          if (!matchesOrigin(forcedJob)) continue;
+          if (!matchesOrigin(forcedJob) || (!forceProvider && !runnable(forcedJob))) continue;
           const candidate = forcedJob;
           if (!forceProvider && this.controlWithholds(candidate)) {
             // Signed adapter control: a suspended adapter's queued job is not
@@ -17950,6 +17954,7 @@ export class Bridge {
               matchesOrigin(job) &&
               job.status === "queued" &&
               job.engagement_required !== true &&
+              runnable(job) &&
               !this.controlWithholds(job) &&
               (job.requires_auth !== true ||
                 (!this.signInLatched(job) &&
@@ -17991,8 +17996,13 @@ export class Bridge {
             );
             continue;
           }
-          if (!(await this.acknowledgePendingProviderHandoffs(providerKey)))
-            return;
+          if (!(await this.acknowledgePendingProviderHandoffs(providerKey))) {
+            if (forceProvider || !this.port || !this.holderRole()) return;
+            // Retry on the next wake, not in a tight loop ahead of peers.
+            (deferred ??= new Set()).add(providerKey);
+            continue;
+          }
+          if (!forceProvider && (!this.port || !this.holderRole())) return;
           const current = findByJob(this.store, queued.job_id);
           if (current?.status !== "queued" || current.offered_at !== queued.offered_at ||
               this.offerURLs.get(queued.job_id) !== url ||

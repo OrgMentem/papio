@@ -21675,6 +21675,60 @@ test("a queued handoff whose slot freed while the port was down opens after the 
   expect(trackedTab(h, "job_port_b")).toBeGreaterThanOrEqual(0);
 });
 
+test("100 papers drain in order after a missed fallback, disconnect and delayed holder promotion", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  const ids = Array.from({ length: 100 }, (_, i) => `job_missed_${i}`);
+  for (const id of ids) await h.port.inbound(jobOffer(id, `${OPENURL}?paper=${id}`));
+  expect(h.tabs.created).toHaveLength(1);
+  await h.port.emitDisconnect();
+  h.clock.now += 60_000; // No alarm or fallback callbacks survive this sleep.
+  await h.bridge.requestCancel(ids[0]!);
+  await h.timers.find(t => t.ms === 1_000)!.fn();
+  const port = h.ports.at(-1)!;
+  await port.inbound(helloAck({ role: "pending" }));
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+  await port.inbound(helloAck({ role: "holder" }));
+  await settle();
+  for (const [i, id] of ids.entries()) {
+    if (i === 0) continue;
+    expect(h.tabs.created).toHaveLength(i + 1);
+    expect(h.tabs.created[i]?.url).toBe(`${OPENURL}?paper=${id}`);
+    expect(findByJob(h.backend.store, id)?.status).toBe("accepted");
+    await h.bridge.requestCancel(id);
+  }
+  expect(h.backend.store.activeJobs).toEqual([]);
+});
+
+test("a failed queued acknowledgement yields to another provider in the same scoped wake", async () => {
+  const h = makeHarness();
+  const hosts = ["first.example", "second.example"];
+  h.backend.store.providerDrainLeases = Object.fromEntries(hosts.map(providerKey =>
+    [providerKey, { providerKey, expiresAt: h.clock.now + 60_000, parkedReason: "challenge" }]));
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  for (const [i, host] of hosts.entries())
+    await h.port.inbound(jobOfferForHosts(`job_ack_${i}`, [host]));
+  const post = h.port.postMessage.bind(h.port);
+  h.port.postMessage = message => {
+    const frame = parseBrowserMessage(message);
+    if (frame.type === "job_accept" && frame.job_id === "job_ack_0")
+      throw new Error("synthetic post failure");
+    post(message);
+  };
+  h.clock.now += 60_000;
+  await h.bridge.recordFreshSessionEvidence(freshEvidence(h, "https://resolver.example.edu"));
+  expect(findByJob(h.backend.store, "job_ack_0")).toMatchObject({ handoffAckPending: true, tab_id: -1 });
+  expect(findByJob(h.backend.store, "job_ack_1")?.status).toBe("accepted");
+  expect(h.tabs.created).toHaveLength(1);
+  h.port.postMessage = post;
+  await h.bridge.requestCancel("job_ack_1");
+  expect(findByJob(h.backend.store, "job_ack_0")?.status).toBe("accepted");
+  expect(findByJob(h.backend.store, "job_ack_0")?.handoffAckPending).toBeUndefined();
+});
+
 test("a restarted worker acknowledges an offer whose provider lease expired during sleep and restores the cooldown timer", async () => {
   const jobID = "job_ack_lost";
   const h = makeHarness({
@@ -21690,6 +21744,10 @@ test("a restarted worker acknowledges an offer whose provider lease expired duri
   };
   h.backend.store.challengeCooldowns = { [cooled]: h.clock.now + 300_000 };
   await h.bridge.start();
+  await h.port.inbound(helloAck({ role: "pending" }));
+  await settle();
+  expect(h.frames().filter(frame => frame.type === "job_accept")).toHaveLength(0);
+  expect(findByJob(h.backend.store, jobID)?.handoffAckPending).toBe(true);
   await h.port.inbound(helloAck());
   await settle();
   expect(h.frames().filter((frame) => frame.type === "job_accept" && frame.job_id === jobID)).toHaveLength(1);
