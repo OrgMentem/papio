@@ -5103,7 +5103,7 @@ export class Bridge {
    * drains (evidence, presence, control, cooldown, slot) still decides.
    * Never await this from the inbound frame chain: it sends correlated
    * requests. */
-  private async resumeInterruptedWork(checkMissedLoads = false): Promise<void> {
+  private async resumeInterruptedWork(checkMissedLoads = false, opening?: HandoffDrive): Promise<void> {
     try {
       await this.ready;
       await this.surfaceReady;
@@ -5120,6 +5120,9 @@ export class Bridge {
       const missed = checkMissedLoads ? [...this.handoffDrives].find(([id, drive]) =>
         !drive.observedComplete && !this.interruptedDrives.has(id) &&
         findByJob(this.store, id)?.status === "accepted") : undefined;
+      // A fresh opening may check only its own drive. It is not a timer
+      // wake for any other institution's queued papers.
+      if (opening && missed?.[1] !== opening) return;
       if (
         missed === undefined &&
         this.interruptedDrives.size === 0 &&
@@ -5131,18 +5134,20 @@ export class Bridge {
         return;
       const pause = await this.requestSystemPause();
       if (!pause.ok || pause.paused || !current()) return;
-      // The timer that acknowledges offers held behind a provider's lease
-      // dies with its worker.
-      await this.acknowledgePendingProviderHandoffs();
-      if (!current()) return;
-      for (const jobID of [...this.interruptedDrives])
-        await this.resumeInterruptedDrive(jobID, current);
+      if (!opening) {
+        // The timer that acknowledges offers held behind a provider's lease
+        // dies with its worker.
+        await this.acknowledgePendingProviderHandoffs();
+        if (!current()) return;
+        for (const jobID of [...this.interruptedDrives])
+          await this.resumeInterruptedDrive(jobID, current);
+      }
       if (missed && current()) {
         const [id, drive] = missed;
         await this.resumeInterruptedDrive(id, () => current() &&
           this.handoffDrives.get(id) === drive && !drive.observedComplete, drive);
       }
-      if (current()) {
+      if (!opening && current()) {
         // Startup already arms each restored fallback. The initial handshake
         // is not a timer wake: do not force unrelated origins ahead of those
         // callbacks. A reconnect can follow sleep with no surviving callback.
@@ -7279,7 +7284,7 @@ export class Bridge {
     if (index >= 0) this.handoffDriveQueue.splice(index, 1);
   }
 
-  private registerHandoffDrive(jobID: string, tabID: number): void {
+  private registerHandoffDrive(jobID: string, tabID: number, justNavigated = false): void {
     // Ownership of a tab is exactly when a claim's identity must become
     // durable, and this is the one place every path announces it. Placed
     // before the bookkeeping returns below: the surface is owned regardless of
@@ -7309,11 +7314,19 @@ export class Bridge {
     // same tab, or any other caller. clearParkedMarker above documents why
     // this must happen at intent, not just here at success.
     this.clearParkedMarker(jobID);
-    this.handoffDrives.set(jobID, { tabID, token: {} });
+    const drive: HandoffDrive = { tabID, token: {} };
+    this.handoffDrives.set(jobID, drive);
     const clock = findByJob(this.store, jobID) as (ActiveJob & DriveClockState) | undefined;
     const deadline = clock?.drive_deadline_at;
     if (deadline === undefined) {
       this.armHandoffDriveTimeout(jobID, tabID);
+      // Chrome can complete a redirect before the new tab has a job.
+      // Give normal events the first turn, without waiting a full minute
+      // for the next keepalive when the only complete event was lost.
+      if (justNavigated) this.deps.setTimeout(() => {
+        if (drive.observedComplete || this.handoffDrives.get(jobID) !== drive) return;
+        return this.resumeInterruptedWork(true, drive);
+      }, 750);
       return;
     }
     // The worker that drove this job died. Keep the rest of its bound. A bound
@@ -7701,7 +7714,7 @@ export class Bridge {
       // into an already-open epoch within lease rather than opening a second.
       if (this.port !== port) return;
       if (!dequeue()) continue;
-      this.registerHandoffDrive(request.jobID, tabID);
+      this.registerHandoffDrive(request.jobID, tabID, mustNavigate);
       this.preferQueuedHandoff = true;
       this.sendJobAccept(request.jobID);
       // Materialization may have finished navigation while another job held
@@ -17926,7 +17939,7 @@ export class Bridge {
             this.pendingForcedReleases.delete(queued.job_id);
             continue;
           }
-          this.registerHandoffDrive(queued.job_id, tabID);
+          this.registerHandoffDrive(queued.job_id, tabID, true);
           this.preferQueuedHandoff = false;
           // Retire the daemon's queued disposition only after winning a slot.
           if (this.handoffDrives.has(queued.job_id) && this.hasCurrentHello() && this.holderRole())
@@ -19814,7 +19827,7 @@ export class Bridge {
           if (existing.handoffAckPending !== true)
             delete refreshed.handoffAckPending;
           await this.upsertJobWithOffer(refreshed, openurl);
-          this.registerHandoffDrive(jobID, tabID);
+          this.registerHandoffDrive(jobID, tabID, true);
           if (existing.handoffAckPending === true) {
             await this.acknowledgePendingProviderHandoffs(providerKey);
           } else {
@@ -19989,7 +20002,7 @@ export class Bridge {
     }
     this.beginProviderDrive(jobID);
     await this.upsertJobWithOffer({ ...makeJob(tabID), ...route } as ActiveJob, openurl);
-    this.registerHandoffDrive(jobID, tabID);
+    this.registerHandoffDrive(jobID, tabID, true);
     this.sendJobAccept(jobID);
     this.wakeEffectGovernor();
   }
@@ -22614,14 +22627,19 @@ export class Bridge {
       this.classifyRetries.delete(jobID);
       return;
     }
-    try {
-      const live = await this.deps.tabs.get(job.tab_id);
-      if (live.id !== job.tab_id) throw new Error("tab identity changed");
-    } catch {
+    const drive = this.handoffDrives.get(jobID);
+    const live = await this.deps.tabs.get(job.tab_id).catch(() => undefined);
+    // A stale tab read must not clear the replacement document's timer.
+    if (expected && this.classifyRetries.get(jobID) !== expected) return;
+    if (live?.id !== job.tab_id || this.port !== port) {
       this.classifyRetries.delete(jobID);
+      if (drive && this.handoffDrives.get(jobID) === drive && drive.tabID === job.tab_id) {
+        this.interruptedDrives.add(jobID);
+        // The new hello may already have run while tabs.get was pending.
+        if (this.port !== null && this.port !== port) void this.resumeInterruptedWork();
+      }
       return;
     }
-    if (this.port !== port || (expected && this.classifyRetries.get(jobID) !== expected)) return;
     await this.reclassifyCurrentProviderPage(jobID, expected?.allowUnregistered === true);
   }
   private async retryFederatedEvidence(

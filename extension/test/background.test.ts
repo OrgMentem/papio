@@ -21334,6 +21334,18 @@ test("a completed download hands the slot on before adoption without losing its 
   expect(trackedTab(woken, "job_third_download")).toBeGreaterThanOrEqual(0);
 });
 
+test("a fast landing missed during tab registration runs before keepalive and only once", async () => {
+  const { h, tab, clicks } = await landedDuringSleep();
+  const probe = h.timers.find(timer => timer.ms === 750)!;
+  h.clock.now += probe.ms;
+  await probe.fn();
+  await settle();
+  expect(clicks).toEqual([tab]);
+  await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  await settle();
+  expect(clicks).toEqual([tab]);
+});
+
 test("a missed load on an ungranted page yields to the FIFO on the next wake", async () => {
   const { h, id, tab, clicks } = await landedDuringSleep();
   h.deps.permissions.contains = async () => false;
@@ -21428,10 +21440,9 @@ test("handoff governor keeps one drive, drains FIFO on settle and timeout", asyn
   expect(h.tabs.list().length).toBe(2);
   expect(h.tabs.created).toHaveLength(2);
 
-  const timeout = h.timers.at(-1);
-  expect(timeout?.ms).toBe(180_000);
-  h.clock.now += 180_000;
-  await timeout?.fn();
+  const timeout = h.timers.filter((timer) => timer.ms === 180_000).at(-1)!;
+  h.clock.now += timeout.ms;
+  await timeout.fn();
   expect(h.tabs.list().length).toBe(3);
   expect(h.tabs.created).toHaveLength(3);
   // The timed-out paper hands its slot on and asks for the operator. It does
@@ -21736,6 +21747,35 @@ test("a classify retry that fires while the port is down runs again after reconn
   await h.ports.at(-1)!.inbound(helloAck());
   await fireRetries();
   expect(clicks).toEqual([tab]);
+});
+
+test("a reconnect during the classification tab read rechecks the same landing under the new holder", async () => {
+  const { h, id, tab, clicks, fireRetries } = await landedDuringSleep();
+  const get = h.deps.tabs.get.bind(h.deps.tabs);
+  const lookup = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const worker = h.bridge as unknown as {
+    scheduleClassifyRetry(jobID: string, kind: string, allowUnregistered: boolean): void;
+  };
+  worker.scheduleClassifyRetry(id, "unknown", true);
+  h.deps.tabs.get = async (tabID) => {
+    h.deps.tabs.get = get;
+    entered.resolve();
+    await lookup.promise;
+    return get(tabID);
+  };
+  const retry = fireRetries();
+  await entered.promise;
+  await h.port.emitDisconnect();
+  await h.timers.find((timer) => timer.ms === 1_000)!.fn();
+  await h.ports.at(-1)!.inbound(helloAck());
+  await settle();
+  lookup.resolve();
+  await retry;
+  expect(clicks).toEqual([]);
+  await fireRetries();
+  expect(clicks).toEqual([tab]);
+  expect(h.tabs.created).toHaveLength(1);
 });
 
 test("a queued handoff whose slot freed while the port was down opens after the holder reconnects", async () => {
