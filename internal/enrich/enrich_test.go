@@ -7,9 +7,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
+	"papio/internal/budget"
 	"papio/internal/resolver"
 	"papio/internal/resolvers/resolvertest"
 	"papio/internal/work"
@@ -176,6 +179,30 @@ func TestEnrichIdentifiesItselfToCrossrefsPolitePool(t *testing.T) {
 	}
 	if mailto := <-got; mailto != "researcher@example.org" {
 		t.Fatalf("mailto = %q, want the configured contact address", mailto)
+	}
+}
+
+type refusedCrossref struct{ err error }
+
+func (c refusedCrossref) Do(req *http.Request) (*http.Response, error) {
+	return nil, &url.Error{Op: "Get", URL: req.URL.String(), Err: c.err}
+}
+
+func TestCrossrefHopRefusalKeepsScheduleWithoutRequestURL(t *testing.T) {
+	gate := &budget.ErrDeferred{Source: "crossref", Until: time.Unix(1800000000, 0)}
+	e := NewWithOptions(Options{Client: refusedCrossref{gate}, ContactEmail: "private@example.org"})
+	_, _, search := e.Enrich(t.Context(), work.Work{Title: "Private title"})
+	_, _, lookup := e.VersionSiblings(t.Context(), "10.1234/private")
+	for path, err := range map[string]error{"search": search, "lookup": lookup} {
+		var deferred *budget.ErrDeferred
+		if !errors.As(err, &deferred) || !deferred.Until.Equal(gate.Until) {
+			t.Errorf("%s lost the cooldown: %v", path, err)
+			continue
+		}
+		var transport *url.Error
+		if errors.As(err, &transport) || strings.Contains(err.Error(), "private") {
+			t.Errorf("%s retained the request URL", path)
+		}
 	}
 }
 

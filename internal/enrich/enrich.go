@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"papio/internal/resolver"
+	"papio/internal/resolvers"
 	"papio/internal/work"
 )
 
@@ -110,7 +111,7 @@ func (e *Enricher) search(ctx context.Context, requested work.Work, correction b
 			}
 			return requested, false, requestCtx.Err()
 		}
-		return requested, false, &resolver.TemporaryError{Err: errors.New("enrich: request failed")}
+		return requested, false, resolvers.RequestFailure("enrich", err)
 	}
 	if resp == nil {
 		return requested, false, &resolver.TemporaryError{Err: errors.New("enrich: empty HTTP response")}
@@ -296,7 +297,7 @@ func (e *Enricher) doiResponse(ctx context.Context, normalized string, verifySou
 			}
 			return nil, requestCtx.Err()
 		}
-		return nil, &resolver.TemporaryError{Err: errors.New("enrich: request failed")}
+		return nil, resolvers.RequestFailure("enrich", err)
 	}
 	if resp == nil {
 		return nil, &resolver.TemporaryError{Err: errors.New("enrich: empty HTTP response")}
