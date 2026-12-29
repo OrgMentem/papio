@@ -165,6 +165,9 @@ func TestSavePublicationInterruptionPreservesPriorBytes(t *testing.T) {
 				t.Fatal("interruption changed prior config")
 			}
 			assertNoConfigTemporaryFiles(t, filepath.Dir(path))
+			if _, err := os.Stat(BackupPath(path)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("interrupted save published a backup: %v", err)
+			}
 			if err := SaveIfUnchanged(cfg, path, snapshot); err != nil {
 				t.Fatalf("retry: %v", err)
 			}
@@ -269,8 +272,8 @@ func assertNoConfigTemporaryFiles(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".config-") || strings.HasSuffix(entry.Name(), ".bak") {
-			t.Fatal("save left plaintext staging/backup file")
+		if strings.HasPrefix(entry.Name(), ".config-") {
+			t.Fatalf("save left plaintext staging file %s", entry.Name())
 		}
 	}
 }

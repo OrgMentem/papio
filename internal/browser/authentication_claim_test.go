@@ -1212,8 +1212,9 @@ func TestAutomaticCandidateOfferForClaimGrantedInstitution(t *testing.T) {
 func TestAutomaticCandidateOfferParksDependentUntilEntitledLanding(t *testing.T) {
 	b, jobs, _, _ := newBridge(t)
 	owner := parkInstitutional(t, jobs, "auto-claim-dep-owner", handoffWork(), "")
-	dependent := parkInstitutional(t, jobs, "auto-claim-dep-dependent", handoffWork(), "")
 	runSync(t, b, authClaimHello(t))
+	// Do not give the dependent a legacy URL offer before its candidate exists.
+	dependent := parkInstitutional(t, jobs, "auto-claim-dep-dependent", handoffWork(), "")
 	seedAuthenticationClaimProfile(t, jobs, "auto-claim-dep-shared")
 	ownerCandidate := explicitMaterializationCandidate(t, jobs, owner, "domain-dep-owner")
 	dependentCandidate := explicitMaterializationCandidate(t, jobs, dependent, "domain-dep-dependent")
@@ -1422,8 +1423,8 @@ func TestChallengeAfterEntitledLandingIsRejectedAndInert(t *testing.T) {
 	b, jobs, _, _ := newBridge(t)
 	ctx := context.Background()
 	owner := parkInstitutional(t, jobs, "challenge-after-landing-owner", handoffWork(), "")
-	dependent := parkInstitutional(t, jobs, "challenge-after-landing-dep", handoffWork(), "")
 	runSync(t, b, authClaimHello(t))
+	dependent := parkInstitutional(t, jobs, "challenge-after-landing-dep", handoffWork(), "")
 	seedAuthenticationClaimProfile(t, jobs, "challenge-after-landing")
 	ownerCandidate := explicitMaterializationCandidate(t, jobs, owner, "domain-challenge-owner")
 	dependentCandidate := explicitMaterializationCandidate(t, jobs, dependent, "domain-challenge-dep")

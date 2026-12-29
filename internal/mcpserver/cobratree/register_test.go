@@ -153,6 +153,14 @@ func TestFacadeSurfaceSearchesAndRunsCommands(t *testing.T) {
 		t.Errorf("command run annotations = %+v, want destructive", hint)
 	}
 
+	t.Run("run command error", func(t *testing.T) {
+		res := callTool(t, c, "papio_command_run", map[string]any{"name": "fail"})
+		if !res.IsError || len(res.Content) != 2 || res.Content[0].(mcplib.TextContent).Text != "partial output" ||
+			res.Content[1].(mcplib.TextContent).Text != "boom" {
+			t.Fatalf("expected separate stdout and error blocks: %+v", res)
+		}
+	})
+
 	t.Run("query filters by name and summary", func(t *testing.T) {
 		res := callTool(t, c, "papio_command_search", map[string]any{"query": "LEAF"})
 		var got []commandSummary
@@ -193,7 +201,6 @@ func TestFacadeSurfaceSearchesAndRunsCommands(t *testing.T) {
 		{name: "run non-object flags", tool: "papio_command_run", args: map[string]any{"name": "visible", "flags": "--limit 3"}, wantErr: true, want: "flags must be an object"},
 		{name: "run unknown flag", tool: "papio_command_run", args: map[string]any{"name": "visible", "flags": map[string]any{"bogus": true}}, wantErr: true, want: "command does not expose --bogus"},
 		{name: "run raw flag in args", tool: "papio_command_run", args: map[string]any{"name": "parent child", "args": "--tag y"}, wantErr: true, want: "raw flag"},
-		{name: "run command error", tool: "papio_command_run", args: map[string]any{"name": "fail"}, wantErr: true, want: "partial output\nboom"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := callTool(t, c, tc.tool, tc.args)

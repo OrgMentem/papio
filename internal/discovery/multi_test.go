@@ -262,10 +262,14 @@ func TestMultiUnsupportedCitationSearchDoesNotRecordBackendFailures(t *testing.T
 				sources := []Source{
 					NewArxivWithOptions(ArxivOptions{}),
 					NewSemanticScholarWithOptions(SemanticScholarOptions{}),
-					NewPubMedWithOptions(PubMedOptions{}),
 				}
 				works := []DiscoveredWork{{Work: work.Work{DOI: "10.1000/related", Title: "Related Work"}}}
 				if selection != "unsupported only" {
+					// PubMed supports related DOI searches. A missing seed is an
+					// empty successful page, not a capability refusal.
+					stub := pubmedFixtures(t)
+					stub.responses["esearch.fcgi"] = esearchXML(0)
+					sources = append(sources, NewPubMedWithOptions(PubMedOptions{Client: stub}))
 					if mode == "partial" {
 						sources = append(sources, &fakeSource{name: "openalex", works: works})
 					} else {

@@ -465,6 +465,9 @@ func TestClaimHeldByARealSignInPastItsDeadlineUntilTheOwnerExits(t *testing.T) {
 		t.Fatalf("lease past its original deadline = %+v, want the owner's", lease)
 	}
 
+	// The store timestamps new unbound reservations with wall time. End
+	// the simulated sign-in before the next poll sweeps those reservations.
+	f.b.now = time.Now
 	f.requireOneWaiterAdmitted(t, f.outcome(t, f.owner, "no_entitlement"))
 }
 
