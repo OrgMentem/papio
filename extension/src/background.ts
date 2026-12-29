@@ -10112,7 +10112,19 @@ export class Bridge {
         }
       }
     }
-    await this.openHandoff(jobID);
+    const offer = this.permissionOffers.get(jobID);
+    const generation = this.portGeneration;
+    const result = await this.openHandoff(jobID);
+    // A paced focus can arrive without a new offer. If it found a full
+    // queue, the daemon would otherwise wait for a page that never opened.
+    // A successful open already acknowledges promotion in the drain.
+    if (result.ok || !job || job.tab_id >= 0 || generation !== this.portGeneration ||
+        !this.hasCurrentHello() || !this.holderRole() || this.materializationCorrelation(jobID)) return;
+    const waiting = findByJob(this.store, jobID);
+    if (waiting?.tab_id !== -1 || waiting.handoffAckPending || waiting.download_initiated ||
+        this.downloads.has(jobID) || this.handoffDrives.has(jobID)) return;
+    if (offer ? offer.accepted && this.permissionOffers.get(jobID) === offer : waiting === job && openurl !== undefined)
+      this.sendJobAccept(jobID);
   }
 
   private nativeFailure(result: NativeRequestResult): BrokerFailure {
@@ -19278,6 +19290,15 @@ export class Bridge {
     }
   }
 
+  // Replacing a tabless job clears its worker-local routing data. Only
+  // restore an identity that this offer supplied and the live job accepts.
+  private offeredRouteID(value: unknown, previous: string | undefined, field: string): string | undefined {
+    if (typeof value !== "string" || !value) return undefined;
+    if (previous === undefined || previous === value) return value;
+    console.error(`papio: ${field} changed for a live job; ignoring the conflicting value`);
+    return undefined;
+  }
+
   private async onJobOffer(msg: BrowserMessage): Promise<void> {
     const jobID = msg.job_id;
     if (jobID === undefined) return;
@@ -19346,42 +19367,14 @@ export class Bridge {
           }
         : undefined;
     const nameRestored = this.rememberInstitutionName(jobID, p["institution_name"]);
-    const loginEntityID = p["login_entity_id"];
     const previousLoginEntityID = this.loginEntityIDs.get(jobID);
-    const loginEntityRestored =
-      typeof loginEntityID === "string" &&
-      loginEntityID.length > 0 &&
-      previousLoginEntityID === undefined;
-    if (typeof loginEntityID === "string" && loginEntityID.length > 0) {
-      if (
-        previousLoginEntityID === undefined ||
-        previousLoginEntityID === loginEntityID
-      ) {
-        this.loginEntityIDs.set(jobID, loginEntityID);
-      } else {
-        // Job identity is immutable. Do not let inconsistent re-offer metadata
-        // split one live login across two institution claims.
-        console.error(
-          "papio: login entity changed for a live job; retaining the original",
-        );
-      }
-    }
-    const proquestAccountID = p["proquest_account_id"];
-    const previousProquestAccountID = this.proquestAccountIDs.get(jobID);
-    if (typeof proquestAccountID === "string" && proquestAccountID.length > 0) {
-      if (
-        previousProquestAccountID === undefined ||
-        previousProquestAccountID === proquestAccountID
-      ) {
-        this.proquestAccountIDs.set(jobID, proquestAccountID);
-      } else {
-        // Resolver account identity is immutable for the same live job, just
-        // like the institution entity ID above.
-        console.error(
-          "papio: ProQuest account id changed for a live job; retaining the original",
-        );
-      }
-    }
+    const loginEntityID = this.offeredRouteID(p["login_entity_id"], previousLoginEntityID, "login entity");
+    const loginEntityRestored = loginEntityID !== undefined && previousLoginEntityID === undefined;
+    if (loginEntityRestored) this.loginEntityIDs.set(jobID, loginEntityID);
+    const proquestAccountID = this.offeredRouteID(
+      p["proquest_account_id"], this.proquestAccountIDs.get(jobID), "ProQuest account id",
+    );
+    if (proquestAccountID !== undefined) this.proquestAccountIDs.set(jobID, proquestAccountID);
 
     // Restart/re-offer dedup normally re-accepts a live tab. A tab-less job
     // without its durable offer URL cannot represent an in-flight download:
@@ -19632,6 +19625,9 @@ export class Bridge {
         access_mode: "delegated",
       };
       if (expected === undefined) delete coldJob.expected;
+      // A warm offer may still be in the drive FIFO. Its URL is about
+      // to go away; do not let that entry retire the new sign-in wait.
+      if (this.queuedDriveJobIDs.has(jobID)) this.releaseHandoffDrive(jobID);
       this.queuedHandoffTimers.delete(jobID);
       this.pendingForcedReleases.delete(jobID);
       await this.upsertJobWithoutOffer(coldJob);
@@ -19668,10 +19664,15 @@ export class Bridge {
     }
     if (existing) {
       if (existing.tab_id < 0) {
-        if (priorOfferURL === undefined) {
-          this.downloads.delete(jobID);
-          await this.removeJobWithOffer(jobID);
-        } else if (priorOfferURL === openurl) {
+        // A legacy offer behind a closed authentication gate kept its URL.
+        // The same URL can now pass admission; merely repeating the queued
+        // acknowledgement leaves the engagement flag set indefinitely.
+        const retryHeld = existing.status === "queued" && existing.engagement_required &&
+          requiresAuth === true && hasReleaseEvidence && this.institutionalAuthGateOpen() &&
+          !existing.download_initiated && !this.downloads.has(jobID) &&
+          !existing.manual_delivery_required && !existing.challenge_blocked &&
+          !this.materializationCorrelation(jobID);
+        if (priorOfferURL === openurl && !retryHeld) {
           if (providerParked || challengeCooldown) {
             await this.update((s) =>
               patchJob(s, jobID, { handoffAckPending: true }),
@@ -19690,10 +19691,9 @@ export class Bridge {
             await this.releaseQueuedHandoffs();
           }
           return;
-        } else {
-          this.downloads.delete(jobID);
-          await this.removeJobWithOffer(jobID);
         }
+        this.downloads.delete(jobID);
+        await this.removeJobWithOffer(jobID);
       } else {
         let live = false;
         let liveTab: TabInfo | undefined;
@@ -19972,9 +19972,11 @@ export class Bridge {
 
     const now = this.deps.now();
     const expiresMs = Date.parse(expiresAt);
-    // Replacement removed the old job, including its worker-local name.
-    // Restore only the name supplied by this same negotiated offer.
-    if (existing) this.rememberInstitutionName(jobID, p["institution_name"]);
+    if (existing) {
+      this.rememberInstitutionName(jobID, p["institution_name"]);
+      if (loginEntityID !== undefined) this.loginEntityIDs.set(jobID, loginEntityID);
+      if (proquestAccountID !== undefined) this.proquestAccountIDs.set(jobID, proquestAccountID);
+    }
     const makeJob = (
       tabID: number,
       status: ActiveJob["status"] = "accepted",
@@ -26165,6 +26167,14 @@ export class Bridge {
       }
       case "login": {
         if (!this.hasDelegatedAuthority(job)) return;
+        // A publisher's institution picker need not be an IdP page. With
+        // no automatic route, leave the tab for the user, not the only
+        // drive slot. A login verdict alone is not a confirmed sign-in wall.
+        if ((!spec.accountIdParam || !this.proquestAccountIDs.has(jobID)) &&
+            (!spec.federatedLogin || !this.loginEntityIDs.has(jobID))) {
+          if (!job.download_initiated) await this.parkFinishedDrive(jobID, this.handoffDrives.get(jobID));
+          return;
+        }
         const effectToken = this.claimEffectGovernor(jobID);
         if (effectToken === undefined) return;
         try {

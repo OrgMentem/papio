@@ -10,6 +10,7 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Keep the queue moving after library sign-in.** When papers share a library session, *papio* no longer waits for another sign-in just because they share it. A real sign-in page still holds other papers at that library.
 - **See why a paper did not reach the model.** `papio jobs get` and `papio jobs show` distinguish an open handoff, a queued paper, a browser check and a model decision. A decision does not prove that the download succeeded.
 - **Recognize a fresh library sign-in.** A later check in the same browser can clear an earlier signed-out page check for `doctor --unattended` and library selection. It cannot override a provider sign-out or share a sign-in.
 - **Keep fetching other papers while a site needs permission.** With a matching extension, a waiting tab can give its place back to the browser queue without losing the paper.

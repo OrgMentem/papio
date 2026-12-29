@@ -354,6 +354,13 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **Continue with the next paper sooner.** The extension checks for pages
+  that finished loading while it was busy. It can start another paper
+  while a download awaits confirmation or a site waits for you to choose
+  a library. A redirect alone no longer counts as a sign-in page.
+- **Keep the library route after a wait.** When the library confirms
+  access, the extension can use the account or sign-in link that *papio*
+  sends again for a queued paper.
 - **A page scan no longer fails on every page.** The scan code read a limit
   that does not exist inside the page, so each scan stopped with "Could not
   scan the page".

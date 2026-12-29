@@ -19760,6 +19760,26 @@ test("session sign-in opens the resolver origin in a foreground tab as fallback"
   ]);
 });
 
+test("a paced focus reports a still-queued paper, then promotes it exactly once when the slot frees", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["handoff_permission_yield_v1"] }));
+  await h.port.inbound(noSignInOffer("job_focus_owner"));
+  const id = "job_focus_waiter";
+  await h.port.inbound(noSignInOffer(id));
+  const before = h.frames().length;
+  const focus = { protocol: "papio-browser/1", type: "handoff_focus", msg_id: "focus_paced_wait", job_id: id, seq: 3, payload: {} };
+  await h.port.inbound(focus);
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+  await h.bridge.requestCancel("job_focus_owner");
+  await h.port.inbound({ ...focus, msg_id: "focus_paced_live", seq: 4 });
+  await settle();
+  expect(h.frames().slice(before).filter(f => f.type === "job_accept" && f.job_id === id).map(f => f.payload))
+    .toEqual([{ disposition: "queued" }, {}]);
+  expect(h.tabs.created.map(t => t.url)).toEqual(["https://open.example.org/job_focus_owner", `https://open.example.org/${id}`]);
+});
+
 test("handoff_focus surfaces the tracked work-window tab without creating another", async () => {
   const h = makeHarness(undefined, { windows: true });
   const jobID = "job_0001a_focus";
@@ -21642,6 +21662,120 @@ async function offerRequiringAuth(
   offer.payload["requires_auth"] = true;
   await h.port.inbound(offer);
 }
+
+test("an unchanged offer can leave a closed sign-in gate when the holder regains authority", async () => {
+  const h = makeHarness({ ...emptyStore(), authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 } });
+  await h.bridge.start();
+  const id = "job_gate_retry";
+  const offer = () => offerRequiringAuth(h, id, ["resolver.example.edu"], OPENURL);
+  await h.port.inbound(helloAck({ features: [], resolver_origins: [EVIDENCED_ORIGIN] }));
+  await offer();
+  await offer();
+  expect(h.tabs.created).toHaveLength(0);
+  await h.port.inbound(helloAck({ features: [AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+  await offer();
+  expect(h.tabs.created.map(t => t.url)).toEqual([OPENURL]);
+  expect(h.frames().filter(f => f.type === "job_accept" && f.job_id === id).at(-1)?.payload).toEqual({});
+});
+
+test("a cold re-offer removes the obsolete warm queue entry but keeps the paper for the next sign-in", async () => {
+  const h = makeHarness({ ...emptyStore(), authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 } });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+  const id = "job_cooled_in_fifo";
+  const offer = () => offerRequiringAuth(h, id, ["resolver.example.edu"], OPENURL);
+  await h.port.inbound(noSignInOffer("job_occupies_fifo"));
+  await offer();
+  await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+  await offer();
+  await h.port.inbound(noSignInOffer("job_after_cold"));
+  await h.bridge.requestCancel("job_occupies_fifo");
+  expect(findByJob(h.backend.store, id)).toMatchObject({ tab_id: -1, engagement_required: true });
+  expect(trackedTab(h, "job_after_cold")).toBeGreaterThanOrEqual(0);
+  await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+  await offer();
+  await h.bridge.requestCancel("job_after_cold");
+  expect(h.tabs.created.filter(t => t.url === OPENURL)).toHaveLength(1);
+});
+
+for (const route of ["account", "federated", "manual"] as const) {
+  test(`a warm re-offer uses the ${route} sign-in route without stranding other papers`, async () => {
+    const h = makeHarness();
+    const id = `job_warm_route_${route}`;
+    const entity = "https://idp.example.edu/entity";
+    const url = `https://${PROVIDER_HOST}/choose`;
+    h.deps.adapterSpecs.push({ ...PROVIDER_ADAPTER, accountIdParam: "accountid",
+      federatedLogin: "https://sp.example/sso?entityID={entityID}" });
+    h.deps.permissions.contains = async () => true;
+    h.deps.scripting.executeScript = async injection => {
+      if (injection.func === assessDrivenPage) return [{ result: { kind: "normal" } }];
+      if (injection.func === planExecution) return plannerResult(injection, { kind: "login" });
+      return [];
+    };
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+    const offer = jobOfferForHosts(id, ["resolver.example.edu", PROVIDER_HOST], OPENURL) as { payload: Record<string, unknown> };
+    offer.payload["requires_auth"] = true;
+    if (route !== "manual") offer.payload["login_entity_id"] = entity;
+    if (route === "account") offer.payload["proquest_account_id"] = "3456";
+    await h.port.inbound(offer);
+    expect(h.tabs.created).toHaveLength(0);
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await h.port.inbound(offer);
+    const tabID = trackedTab(h, id);
+    await h.port.inbound(noSignInOffer("job_next_paper"));
+    await h.tabs.completeNavigation(tabID, url);
+    if (route === "manual") {
+      expect(h.tabs.navigations).toEqual([]);
+      expect(trackedTab(h, "job_next_paper")).toBeGreaterThanOrEqual(0);
+      expect(trackedTab(h, id)).toBe(tabID);
+      expect(h.frames().filter(f => f.type === "auth_pending")).toEqual([]);
+    } else {
+      const target = route === "account" ? `${url}?accountid=3456` : `https://sp.example/sso?entityID=${encodeURIComponent(entity)}`;
+      expect(h.tabs.navigations).toEqual([{ tabID, url: target }]);
+      expect(findByJob(h.backend.store, "job_next_paper")?.tab_id).toBe(-1);
+    }
+  });
+}
+
+test("a batch re-offered after sign-in drains past a library picker and a missing grant without a timer or a cancellation", async () => {
+  const h = makeHarness();
+  const ids = Array.from({ length: 30 }, (_, i) => `job_batch_resume_${i}`);
+  const deniedHost = "denied.example.org";
+  h.deps.permissions.contains = async query => !query.origins.includes(`https://${deniedHost}/*`);
+  h.deps.adapterSpecs.push(PROVIDER_ADAPTER);
+  let picker = -1;
+  h.deps.scripting.executeScript = async injection => {
+    if (injection.func === assessDrivenPage) return [{ result: { kind: "normal" } }];
+    if (injection.func === planExecution)
+      return plannerResult(injection, { kind: injection.target.tabId === picker ? "login" : "no_entitlement" });
+    return [];
+  };
+  await h.bridge.start();
+  await h.port.inbound(helloAck({
+    features: ["handoff_link_v1", AUTH_CLAIM, "handoff_permission_yield_v1"],
+    resolver_origins: [EVIDENCED_ORIGIN],
+  }));
+  for (const cold of [true, false]) {
+    if (!cold) await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    for (const id of ids) await offerRequiringAuth(h, id, ["resolver.example.edu", PROVIDER_HOST], `${OPENURL}&paper=${id}`);
+    expect(h.tabs.created).toHaveLength(cold ? 0 : 1);
+  }
+  picker = trackedTab(h, ids[0]!);
+  for (const [index, id] of ids.entries()) {
+    const tab = trackedTab(h, id);
+    expect(tab).toBeGreaterThanOrEqual(0);
+    await h.tabs.completeNavigation(tab, `https://${index === 1 ? deniedHost : PROVIDER_HOST}/stable/${id}`);
+    await settle();
+  }
+  const frames = h.frames();
+  expect(frames.filter(f => f.type === "job_accept" && !f.payload["disposition"]).map(f => f.job_id)).toEqual(ids);
+  expect(frames.filter(f => f.type === "provider_outcome" && f.payload["outcome"] === "no_entitlement")
+    .map(f => f.job_id)).toEqual(ids.slice(2));
+  expect(trackedTab(h, ids[0]!)).toBe(picker);
+  expect(findByJob(h.backend.store, ids[1]!)?.blocked_provider_host).toBe(deniedHost);
+  expect(h.tabs.created).toHaveLength(ids.length);
+});
 
 async function evidencedInstitutionHarness(
   evidencedOrigin: string,
