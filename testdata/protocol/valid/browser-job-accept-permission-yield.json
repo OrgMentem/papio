@@ -1,0 +1,11 @@
+{
+  "protocol": "papio-browser/1",
+  "type": "job_accept",
+  "msg_id": "msg_permission_yield_001",
+  "job_id": "job_permission_yield_001",
+  "seq": 1,
+  "payload": {
+    "disposition": "queued",
+    "yield_offer_id": "offer_permission_001"
+  }
+}
