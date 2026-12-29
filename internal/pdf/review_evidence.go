@@ -52,24 +52,73 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 	if text.OCRUsed {
 		e.Text += " (OCR)"
 	}
-	// For failed extraction Identity.Evidence is converter diagnostics, which
-	// may name local paths. Only project the matcher's own final explanation.
-	if lines := report.Identity.Evidence; !text.NeedsReview && len(lines) > 0 {
-		e.Detail = reviewLine(lines[len(lines)-1])
-		if report.Identity.Result == IdentityReview && !text.OCRUsed && strings.Contains(text.Excerpt, "\f") &&
-			correctionMarkerIn(strings.Split(typographicFolder.Replace(byline), "\n")) != "" {
-			if page := laterTitleAndDOIPage(text.Excerpt, target); page != 0 {
-				e.Detail = reviewLine(fmt.Sprintf("%s. Page %d also shows the requested title and DOI. Check whether the full article follows the notice.", e.Detail, page))
+	if pages := report.Structural.Pages; pages > 1 {
+		e.Text += fmt.Sprintf("; PDF pages: %d", pages)
+	}
+	if hint := metadataDOIHint(report.Metadata, target.DOI); hint != "" {
+		e.Text += "; " + hint
+	}
+
+	// A conclusive veto can park even a matcher pass. Never present that
+	// pass as the explanation for a blocked file.
+	var advice string
+	switch {
+	case veto.Verdict == VetoAmbiguous:
+		e.Reason = "ambiguous_doi"
+		if len(veto.DOIs) == 1 {
+			advice = "Check the slash count after the DOI prefix. Different counts can identify different works."
+		} else {
+			advice = "Several DOIs appear up front. Check which one belongs to the article."
+		}
+	case veto.Verdict == VetoForeign || e.ForeignDOI:
+		e.Reason = "foreign_doi"
+		advice = "The front DOI is not linked to the request. Compare the title and authors with the citation."
+	case text.NeedsReview:
+		advice = "Check the title and authors on the page image."
+	}
+	// Failed extraction can put local paths in Identity.Evidence.
+	if !text.NeedsReview && !text.OCRUsed && strings.Contains(text.Excerpt, "\f") &&
+		(report.Identity.Result == IdentityReview || veto.Blocks()) {
+		if page := laterTitleAndDOIPage(text.Excerpt, target); page != 0 && (report.Structural.Pages == 0 || page <= report.Structural.Pages) {
+			advice = strings.TrimSpace(fmt.Sprintf("Page %d shows the requested title and DOI. Check for the full article. %s", page, advice))
+		}
+	}
+	if lines := report.Identity.Evidence; !text.NeedsReview && report.Identity.Result == IdentityReview && len(lines) > 0 {
+		advice = strings.TrimSpace(lines[len(lines)-1] + " " + advice)
+	}
+	e.Detail = reviewLine(advice)
+	return e
+}
+
+// Compare whole identifier values only. Never copy arbitrary XMP into an
+// action, or let one matching field hide a second, conflicting claim.
+func metadataDOIHint(fields MetadataFields, requested string) string {
+	if len(fields) == 0 {
+		return ""
+	}
+	want := normalizeDOI(requested)
+	if want == "" {
+		return ""
+	}
+	var same, other bool
+	for _, field := range fields {
+		if doi := normalizeDOI(field.Value); doi != "" {
+			if doi == want {
+				same = true
+			} else {
+				other = true
 			}
 		}
 	}
 	switch {
-	case veto.Verdict == VetoAmbiguous:
-		e.Reason = "ambiguous_doi"
-	case veto.Verdict == VetoForeign || e.ForeignDOI:
-		e.Reason = "foreign_doi"
+	case same && other:
+		return "PDF metadata lists the requested DOI and another DOI"
+	case other:
+		return "PDF metadata lists a different DOI"
+	case same:
+		return "PDF metadata lists the requested DOI"
 	}
-	return e
+	return ""
 }
 
 // A publisher can prepend a notice to the original article. Give the reviewer
@@ -88,6 +137,9 @@ func laterTitleAndDOIPage(excerpt string, target work.Work) int {
 			continue
 		}
 		front, truncated := identityFrontMatter(leaf)
+		if front == "" {
+			continue
+		}
 		// Count possible competitors even at the cut. The requested DOI
 		// itself must have an observed end before we point to this page.
 		_, ids := documentDOIs(front, false)
@@ -99,7 +151,11 @@ func laterTitleAndDOIPage(excerpt string, target work.Work) int {
 				continue
 			}
 		}
-		if _, printed := printedTitleLine(bylineSegments(identityByline(leaf)), title); printed {
+		byline := identityByline(leaf)
+		if correctionMarkerIn(strings.Split(typographicFolder.Replace(byline), "\n")) != "" {
+			continue
+		}
+		if _, printed := printedTitleLine(bylineSegments(byline), title); printed {
 			return page
 		}
 	}

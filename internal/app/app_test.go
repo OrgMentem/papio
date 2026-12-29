@@ -2158,7 +2158,7 @@ func testAcceptedIdentityReviewResumes(t *testing.T, candidateSource, wantVersio
 		t.Fatalf("review action = %+v, %v", actions, err)
 	}
 	reviews, _, err := jobs.ReviewActions(context.Background(), true, "", 1, actions[0].ID)
-	if err != nil || len(reviews) != 1 || reviews[0].ReviewEvidence == nil || reviews[0].ReviewEvidence.Text != "2000 characters" {
+	if err != nil || len(reviews) != 1 || reviews[0].ReviewEvidence == nil || reviews[0].ReviewEvidence.Text != "2000 characters; PDF pages: 2" {
 		t.Fatalf("ordinary parked review evidence = %+v, %v", reviews, err)
 	}
 	if candidateSource != "fixture" {

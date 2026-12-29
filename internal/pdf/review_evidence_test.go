@@ -40,6 +40,84 @@ func TestReviewEvidenceCompoundNotice(t *testing.T) {
 	}
 }
 
+func TestReviewEvidenceCoverCorpus(t *testing.T) {
+	const title = "River sediment transport in spring"
+	const cover = "Publisher cover sheet\n10.1000/cover\n"
+	const article = "RIVER SEDIMENT\ntransport in spring\nhttps://doi.org/10.1000/REQUEST\n"
+	target := work.Work{Title: title, DOI: "10.1000/request"}
+	for _, tc := range []struct {
+		name, tail, hint string
+		pages            int
+		ocr, sparse      bool
+	}{
+		{"wrapped title", article, "Page 2", 2, false, false},
+		{"skip second notice", "Erratum\n" + article + "\f" + article, "Page 3", 3, false, false},
+		{"notice alone", "Erratum\n" + article, "", 2, false, false},
+		{"wrong subtitle", strings.Replace(article, "spring", "winter", 1), "", 2, false, false},
+		{"inconsistent page count", article, "", 1, false, false},
+		{"OCR", article, "", 2, true, false},
+		{"sparse", article, "", 2, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := cover + "\f" + tc.tail
+			report := ValidationReport{
+				Structural: StructuralReport{Pages: tc.pages},
+				Text:       TextReport{Excerpt: text, Chars: int64(len(text)), OCRUsed: tc.ocr, NeedsReview: tc.sparse},
+				Identity:   MatchIdentity(text, target),
+			}
+			veto := CheckConclusiveIdentityOf(text, target, []string{target.DOI})
+			got := ReviewEvidence(target, report, veto)
+			if !veto.Blocks() || got.Reason != "foreign_doi" || !strings.Contains(got.Detail, "not linked") ||
+				strings.Contains(got.Detail, "Page ") != (tc.hint != "") || !strings.Contains(got.Detail, tc.hint) {
+				t.Fatalf("veto %+v, evidence %+v", veto, got)
+			}
+		})
+	}
+}
+
+func TestReviewEvidenceMetadataAndQuality(t *testing.T) {
+	target := work.Work{DOI: "10.1000/request"}
+	for _, tc := range []struct{ value, hint string }{
+		{"https://doi.org/10.1000%2FREQUEST", "lists the requested DOI"},
+		{"doi:10.1000//request", "lists a different DOI"},
+		{"10.1000/request2", "lists a different DOI"},
+		{"10.1000/private</id:identifier><id:identifier>10.1000/request", "requested DOI and another DOI"},
+		{"private note about 10.1000/request", ""},
+	} {
+		fields := parseXMP(`<root xmlns:id="http://purl.org/dc/elements/1.1/"><id:identifier>` + tc.value + `</id:identifier></root>`)
+		report := ValidationReport{
+			Structural: StructuralReport{Pages: 12},
+			Metadata:   fields,
+			Text:       TextReport{NeedsReview: true},
+			Identity:   IdentityDecision{Result: IdentityReview, Evidence: []string{"/private/path"}},
+		}
+		got := ReviewEvidence(target, report, ConclusiveIdentity{})
+		if got.Reason != "no_text" || !strings.Contains(got.Text, "PDF pages: 12") ||
+			!strings.Contains(got.Detail, "page image") || strings.Contains(got.Text+got.Detail, "private") ||
+			strings.Contains(got.Text, "metadata") != (tc.hint != "") || !strings.Contains(got.Text, tc.hint) {
+			t.Errorf("%q: %+v", tc.value, got)
+		}
+	}
+}
+
+func TestReviewEvidenceVetoExplainsMatcherPass(t *testing.T) {
+	target := work.Work{DOI: "10.1000/request"}
+	for _, tc := range []struct{ text, hint string }{
+		{"10.1000//request", "slash count"},
+		{"10.1000/request\n10.1000/other", "Several DOIs"},
+	} {
+		veto := CheckConclusiveIdentity(tc.text, []string{target.DOI})
+		report := ValidationReport{
+			Text:     TextReport{Excerpt: tc.text},
+			Identity: IdentityDecision{Result: IdentityPass, Evidence: []string{"matched"}},
+		}
+		got := ReviewEvidence(target, report, veto)
+		if got.Reason != "ambiguous_doi" || !strings.Contains(got.Detail, tc.hint) || strings.Contains(got.Detail, "matched") {
+			t.Errorf("%q: %+v", tc.text, got)
+		}
+	}
+}
+
 func TestReviewEvidenceDescribesTheDoubtWithoutTheExcerpt(t *testing.T) {
 	target := work.Work{DOI: "10.1000/request", Title: "River sediment transport in spring", Year: 2024}
 	for _, tc := range []struct {
