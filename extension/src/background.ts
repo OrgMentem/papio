@@ -2080,6 +2080,7 @@ interface QueuedHandoffDrive {
 interface HandoffDrive {
   tabID: number;
   token: object;
+  observedComplete?: boolean;
 }
 
 interface PendingMaterializationRequest {
@@ -5151,7 +5152,7 @@ export class Bridge {
    * drains (evidence, presence, control, cooldown, slot) still decides.
    * Never await this from the inbound frame chain: it sends correlated
    * requests. */
-  private async resumeInterruptedWork(): Promise<void> {
+  private async resumeInterruptedWork(checkMissedLoads = false): Promise<void> {
     try {
       await this.ready;
       await this.surfaceReady;
@@ -5163,7 +5164,13 @@ export class Bridge {
         this.lastKnownBrowserHolderGeneration === holder &&
         !this.control.blocksPositiveEffects() && (this.deps.online?.() ?? true);
       if (!current()) return;
+      // A fast navigation can finish before the offer records the tab.
+      // The landing sweep covers awaiting_download, not an untouched accept.
+      const missed = checkMissedLoads ? [...this.handoffDrives].find(([id, drive]) =>
+        !drive.observedComplete && !this.interruptedDrives.has(id) &&
+        findByJob(this.store, id)?.status === "accepted") : undefined;
       if (
+        missed === undefined &&
         this.interruptedDrives.size === 0 &&
         this.handoffDriveQueue.length === 0 &&
         !this.store.activeJobs.some((job) =>
@@ -5182,6 +5189,11 @@ export class Bridge {
       if (!current()) return;
       for (const jobID of [...this.interruptedDrives])
         await this.resumeInterruptedDrive(jobID, current);
+      if (missed && current()) {
+        const [id, drive] = missed;
+        await this.resumeInterruptedDrive(id, () => current() &&
+          this.handoffDrives.get(id) === drive && !drive.observedComplete, drive);
+      }
       if (current()) await this.releaseQueuedHandoffs();
     } catch (error) {
       console.error("papio: could not resume interrupted work", error);
@@ -5190,8 +5202,8 @@ export class Bridge {
 
   /** Read an interrupted drive's page again. The tab event that would have
    * classified it is gone. Works only on the tab the drive holds, only while
-   * papio still owns that tab, and never navigates it. */
-  private async resumeInterruptedDrive(jobID: string, current: () => boolean): Promise<void> {
+   * papio still owns that tab. A missed load goes through normal routing. */
+  private async resumeInterruptedDrive(jobID: string, current: () => boolean, missed?: HandoffDrive): Promise<void> {
     const eligible = (): ActiveJob | undefined => {
       const job = findByJob(this.store, jobID);
       return job !== undefined && job.tab_id >= 0 &&
@@ -5210,13 +5222,13 @@ export class Bridge {
       return;
     }
     const tabID = job.tab_id;
-    const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
     const surface = await this.handoffSurface();
     const record = this.deps.tabLedger === undefined
       ? undefined
       : (await this.surfaces.snapshotTabLedger())[String(tabID)];
+    const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
     if (!current()) return; // Still interrupted: the next live session retries.
-    this.interruptedDrives.delete(jobID);
+    if (!missed) this.interruptedDrives.delete(jobID);
     if (
       eligible()?.tab_id !== tabID || tab?.id !== tabID || tab.pinned === true ||
       (record !== undefined && (surfaceIsCeded(record) || record.job_id !== jobID)) ||
@@ -5224,6 +5236,13 @@ export class Bridge {
       this.classifyRetries.has(jobID)
     )
       return;
+    if (missed) {
+      if (tab.status !== "complete" || !tab.url?.startsWith("https://") || job.status !== "accepted" ||
+        findByJob(this.store, jobID)?.status !== "accepted" ||
+        this.agentLoops.has(jobID) || this.completedDownloadTabs.has(jobID)) return;
+      await this.onTabUpdated(tabID, { status: "complete" }, tab);
+      return;
+    }
     this.scheduleClassifyRetry(jobID, "unknown", true);
   }
 
@@ -7734,6 +7753,18 @@ export class Bridge {
    * clears it whenever the job is genuinely driven again. */
   async parkHandoffForManual(jobID: string): Promise<void> {
     await this.ready;
+    await this.parkReadyHandoff(jobID);
+  }
+
+  // A download can finish after the same paper acquired another drive.
+  // Keep the adoption/steering records; only the matching slot is spent.
+  private async parkFinishedDrive(jobID: string, drive: HandoffDrive | undefined): Promise<void> {
+    if (!drive || this.handoffDrives.get(jobID) !== drive ||
+      findByJob(this.store, jobID)?.tab_id !== drive.tabID || this.downloads.has(jobID)) return;
+    await this.parkReadyHandoff(jobID);
+  }
+
+  private async parkReadyHandoff(jobID: string): Promise<void> {
     const job = findByJob(this.store, jobID);
     this.releaseHandoffDrive(jobID);
     if (job !== undefined && job.tab_id >= 0) {
@@ -15551,7 +15582,7 @@ export class Bridge {
     // Retry an access grant deferred by pause, capacity or an asleep worker.
     void this.resumeGrantedProviders();
     // Retry queued work and drives whose wakeup was lost or came too early.
-    void this.resumeInterruptedWork();
+    void this.resumeInterruptedWork(true);
     // A landing whose twenty-second classify net expired has no other trigger
     // left; see recheckUnclassifiedLandings. Same wake, same not-awaited
     // reason as the two passes above.
@@ -20374,6 +20405,9 @@ export class Bridge {
       }
       return;
     }
+    const drive = this.handoffDrives.get(job.job_id);
+    if (drive?.tabID === tabID && change.status === "complete" && tab.url?.startsWith("https://"))
+      drive.observedComplete = true;
     // The agent owns this tab until it settles its current effect. Resolver,
     // auth-return and signed-viewer routing must not act on the same update.
     if (this.agentLoops.has(job.job_id)) {
@@ -21210,6 +21244,7 @@ export class Bridge {
   private async reportNativeViewerDownloadRequired(
     jobID: string, url: string, tabID: number, spent?: { detail: string; downloadID?: number },
   ): Promise<void> {
+    const drive = this.handoffDrives.get(jobID);
     // The click latch alone does not prove a file exists, but a correlated or
     // completed download does. Check browser history too after a worker nap.
     if (this.downloads.has(jobID) || this.completedDownloadTabs.has(jobID)) return;
@@ -21265,6 +21300,7 @@ export class Bridge {
       // An older strict parser cannot accept the new outcome. Keep its
       // existing diagnostic path and do not pretend it created a task.
       this.handoffOutcomeSent.add(noticeKey);
+      await this.parkFinishedDrive(jobID, drive);
     }
   }
 
@@ -25931,6 +25967,7 @@ export class Bridge {
           // page-side URL has been validated.
           let governorHeld = true;
           let claimedDownload = false;
+          const drive = this.handoffDrives.get(jobID);
           try {
             if (dl.method === "click") {
               claimedDownload = await this.claimDownloadInitiated(jobID, permitted);
@@ -26050,7 +26087,13 @@ export class Bridge {
               "papio: adapter download initiation failed; staying assisted",
               e,
             );
-            this.startAgentAfterRoute(jobID);
+            // A failed URL download has no outstanding click. Do not take
+            // the slot from a fallback that actually started.
+            if (!this.startAgentAfterRoute(jobID) && claimedDownload && dl.method !== "click") {
+              this.releaseEffectGovernor(jobID, effectToken);
+              governorHeld = false;
+              await this.parkFinishedDrive(jobID, drive);
+            }
           } finally {
             if (governorHeld) this.releaseEffectGovernor(jobID, effectToken);
           }
@@ -26813,6 +26856,7 @@ export class Bridge {
     if (n.completing || n.recovery.phase === "deferred" || n.recovery.phase === "retired") return;
     if (delta.state?.current !== "complete" && delta.state?.current !== "interrupted") return;
     n.completing = true;
+    const drive = this.handoffDrives.get(jobID);
     try {
       await n.checking;
       if (delta.state.current === "interrupted" || !(await this.nativeDownloadFresh(jobID, track))) {
@@ -26867,6 +26911,8 @@ export class Bridge {
         if (outcome === "ready") {
           this.completedDownloadTabs.set(jobID, n.tabID);
           await this.closeAfterAdoption(jobID);
+        } else {
+          await this.parkFinishedDrive(jobID, drive);
         }
       }
     } finally { n.completing = false; }
@@ -27196,11 +27242,12 @@ export class Bridge {
       if (state === "interrupted") {
         for (const job of this.store.activeJobs) {
           const track = this.downloads.get(job.job_id);
+          const drive = this.handoffDrives.get(job.job_id);
           if (track?.adapter?.id === delta.id) {
             this.downloads.delete(job.job_id);
             if (this.adapterAttemptCurrent(job.job_id, track.adapter)) {
               await this.update((s) => patchJob(s, job.job_id, { download_initiated: false }));
-              this.startAgentAfterRoute(job.job_id);
+              if (!this.startAgentAfterRoute(job.job_id)) await this.parkFinishedDrive(job.job_id, drive);
             }
             return;
           }
@@ -27225,6 +27272,7 @@ export class Bridge {
               "browser download interrupted",
             );
             await this.retainGenericCandidate(job.job_id, track.generic);
+            await this.parkFinishedDrive(job.job_id, drive);
             return;
           }
           if (track?.delivery === true && track.ids.has(delta.id)) {
@@ -27587,7 +27635,7 @@ export class Bridge {
     const route = this.deliveryRouteFor(owner, track);
     const sessionEvidence = this.deliveryEvidenceFor(owner, track, route);
     const pageHost = await this.deliveryPageHost(owner, item, track);
-    if (track.adapter && this.downloads.get(owner.job_id) !== track) return;
+    if (this.downloads.get(owner.job_id) !== track) return;
     this.send(
       "download_started",
       { download_id: delta.id, filename },
@@ -27627,6 +27675,7 @@ export class Bridge {
     }
     this.completedDownloadTabs.set(owner.job_id, owner.tab_id);
     this.downloads.delete(owner.job_id);
+    await this.parkFinishedDrive(owner.job_id, downloadDrive);
   }
 }
 

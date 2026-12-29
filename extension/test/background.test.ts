@@ -20906,6 +20906,78 @@ test("a refused review preview reports the daemon's reason", async () => {
   });
 });
 
+for (const failure of ["rejected", "interrupted"] as const) {
+  test(`a ${failure} adapter download yields to the next paper without an adoption event`, async () => {
+    const h = await adapterReceiptHarness();
+    await h.port.inbound(noSignInOffer("job_after_adapter"));
+    expect(findByJob(h.backend.store, "job_after_adapter")?.tab_id).toBe(-1);
+    h.downloads.failDownload = failure === "rejected";
+    await startReceiptPlan(h);
+    if (failure === "interrupted") {
+      expect(findByJob(h.backend.store, "job_after_adapter")?.tab_id).toBe(-1);
+      await h.downloads.onChanged.emit({ id: 901, state: { current: "interrupted" } });
+    }
+    expect(findByJob(h.backend.store, receiptJob)?.parked_with_tab).toBe(true);
+    expect(trackedTab(h, "job_after_adapter")).toBeGreaterThanOrEqual(0);
+    expect(h.frames().some(f => f.type === "download_complete")).toBe(false);
+  });
+}
+
+test("a completed download hands the slot on before adoption without losing its tab", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  const id = "job_download_waiting_ack";
+  await h.port.inbound(jobOffer(id));
+  const tabId = trackedTab(h, id);
+  await h.port.inbound(noSignInOffer("job_after_download"));
+  await h.downloads.onCreated.emit({ id: 401, tabId, state: "in_progress" });
+  expect(findByJob(h.backend.store, "job_after_download")?.tab_id).toBe(-1);
+  h.downloads.items.set(401, {
+    id: 401, tabId, state: "complete", filename: "/tmp/article.pdf", fileSize: 12000,
+  });
+  await h.downloads.onChanged.emit({ id: 401, state: { current: "complete" } });
+  expect(h.frames().filter(f => f.type === "download_complete" && f.job_id === id)).toHaveLength(1);
+  expect(findByJob(h.backend.store, id)).toMatchObject({
+    tab_id: tabId, parked_with_tab: true, status: "awaiting_download",
+  });
+  const next = trackedTab(h, "job_after_download");
+  expect(next).toBeGreaterThanOrEqual(0);
+  expect(next).not.toBe(tabId);
+  const woken = restartWorker(h);
+  await woken.bridge.start();
+  await woken.port.inbound(helloAck());
+  await woken.port.inbound(noSignInOffer("job_third_download"));
+  await woken.bridge.requestCancel("job_after_download");
+  expect(trackedTab(woken, "job_third_download")).toBeGreaterThanOrEqual(0);
+});
+
+test("a missed load on an ungranted page yields to the FIFO on the next wake", async () => {
+  const { h, id, tab, clicks } = await landedDuringSleep();
+  h.deps.permissions.contains = async () => false;
+  await h.port.inbound(noSignInOffer("job_after_missed_load"));
+  expect(findByJob(h.backend.store, "job_after_missed_load")?.tab_id).toBe(-1);
+  h.clock.now += 60_000;
+  await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  await settle();
+  expect(findByJob(h.backend.store, id)).toMatchObject({
+    tab_id: tab, blocked_provider_host: PROVIDER_HOST, parked_with_tab: true,
+  });
+  expect(trackedTab(h, "job_after_missed_load")).toBeGreaterThanOrEqual(0);
+  expect(clicks).toEqual([]);
+});
+
+test("a missed load recheck waits for completion and never repeats an effect", async () => {
+  const { h, tab, clicks } = await landedDuringSleep();
+  for (const status of ["loading", "complete", "complete"] as const) {
+    h.tabs.patch(tab, { status });
+    h.clock.now += 60_000;
+    await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+    await settle();
+    expect(clicks).toEqual(status === "loading" ? [] : [tab]);
+  }
+});
+
 test("handoff governor keeps one drive, drains FIFO on settle and timeout", async () => {
   const h = makeHarness({
     ...emptyStore(),
