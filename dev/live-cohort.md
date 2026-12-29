@@ -30,6 +30,11 @@ can leave the queue after the runner records its result, while other papers
 still run. `snapshot_differences` compares those observations with the
 whole run. It does not prove why a paper waited or who took an action.
 
+For ordinary use, run `python3 scripts/cohort-trace.py --recent 100 "$DATA_DIR/papio.db"`.
+This counts distinct jobs and event occurrences separately. A paper can
+reach review and later become ready. The sample includes unfinished jobs.
+It measures recorded activity, not independent PDF verification.
+
 ## Share provider limits between isolated runs
 
 Set `PAPIO_PROVIDER_BUDGET_DIR` to the same absolute directory before
@@ -37,6 +42,14 @@ starting each benchmark daemon and running `live-cohort`. Keep that directory
 outside the disposable job stores. The runner checks the running daemon
 before it submits work. If you leave the variable unset, the runner skips
 that check. Separate job stores alone do not give you separate provider quotas.
+
+With the shared budget enabled, `scripts/live-cohort-check.sh` writes
+`requests.json` beside the report. It counts requests from all clients that
+use the ledger during the run. It includes supported metadata and discovery
+requests, but excludes browser traffic, PDF transfers, token exchanges and
+unmetered sources such as LibKey. Run only one client during the measurement
+if you want to compare request counts per fresh verified paper. A null ratio
+means the run produced no fresh verified paper.
 
 ## Running it
 

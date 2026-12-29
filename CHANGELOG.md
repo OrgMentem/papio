@@ -10,6 +10,10 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Keep provider limits across benchmark runs.** Set `PAPIO_PROVIDER_BUDGET_DIR` on each daemon and runner to share a budget across separate data directories. `live-cohort` checks that the daemon uses the requested budget before submitting papers.
+- **Find the article inside a combined PDF.** Identity reviews now point to later pages with a matching title and DOI. You still decide whether to accept a disputed paper.
+- **Prefer routes that delivered distinct papers.** Repeated downloads of one paper no longer give a library extra weight. Open-access downloads do not count as evidence of library access.
+
 - **Resume the queue after a stalled opening.** If a queued paper never starts after its sign-in reservation expires, other papers can proceed after the sign-in wait.
 
 - **Choose browser access during setup.** `papio init` recommends All-sites access for automatic downloads. Activity distinguishes missing browser permissions from a provider refusing access to a paper.

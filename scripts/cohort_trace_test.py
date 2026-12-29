@@ -7,7 +7,33 @@ import sqlite3
 import tempfile
 import unittest
 
-trace = runpy.run_path(str(Path(__file__).with_name('cohort-trace.py')))['trace']
+module = runpy.run_path(str(Path(__file__).with_name('cohort-trace.py')))
+trace = module['trace']
+
+
+class RequestWindowTest(unittest.TestCase):
+    def test_multiple_identities_and_reset(self):
+        requests = runpy.run_path(str(Path(__file__).with_name('cohort-requests.py')))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = sqlite3.connect(root / 'provider-budget.db')
+            with db:
+                db.execute('CREATE TABLE provider_requests(source, identity, requests)')
+                db.execute("INSERT INTO provider_requests VALUES ('one', 'private', 22)")
+            before = requests['snapshot'](root)
+            with db:
+                db.execute("INSERT INTO provider_requests VALUES ('one', 'other', 3), ('two', 'private', 5)")
+            db.close()
+            after = requests['snapshot'](root)
+            result = requests['compare'](before, after, {'fresh_verified': 2})
+            self.assertEqual(result['by_source'], {'one': 3, 'two': 5})
+            self.assertEqual(result['requests_per_fresh_verified'], 4)
+            self.assertNotIn('private', json.dumps(after))
+            self.assertIsNone(requests['compare'](before, after, {'fresh_verified': 0})['requests_per_fresh_verified'])
+            with self.assertRaisesRegex(ValueError, 'decreased'):
+                requests['compare'](after, before, {'fresh_verified': 2})
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                requests['compare'](before, {'ledger': []}, {'fresh_verified': 2})
 
 
 class TraceTest(unittest.TestCase):
@@ -43,6 +69,18 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(result['snapshot_differences'], [dict(job=1, event='driving', snapshot=0, run=1)])
         self.report['finished_at'] = '2026-01-01T00:00:20.100Z'
         self.assertEqual(trace(self.report, self.db)['run_queued_only'], [1])
+
+    def test_passive_measurement_counts_jobs_separately_from_events(self):
+        with sqlite3.connect(self.db) as db:
+            for job in ('older', 'latest'):
+                db.execute("INSERT INTO events(job_id,kind) VALUES (?, 'job.created')", (job,))
+            for state in ('needs_review', 'private', 'needs_review', 'ready'):
+                db.execute("INSERT INTO events(job_id,kind,detail_json) VALUES ('latest','job.transition',?)",
+                           (json.dumps({'to': state}),))
+        db.close()
+        report = module['recent'](self.db, 1)
+        self.assertEqual(report['jobs_with_event'], {'needs_review': 1, 'ready': 1})
+        self.assertEqual(report['occurrences'], {'needs_review': 2, 'ready': 1})
 
     def test_missing_evidence_is_not_idle(self):
         self.report['results'].append(dict(job_id='absent'))

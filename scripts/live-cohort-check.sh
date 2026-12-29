@@ -105,6 +105,9 @@ trap 'exit 129' HUP
 
 run=$(mktemp -d "$output/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
 echo "Sentinel results: $run"
+if [[ -n ${PAPIO_PROVIDER_BUDGET_DIR:-} ]]; then
+    python3 scripts/cohort-requests.py "$PAPIO_PROVIDER_BUDGET_DIR" >"$run/before.json"
+fi
 # Keep job details and resolver diagnostics in private files. Preserve partial reports.
 go run ./cmd/live-cohort -cohort "$cohort" -resolver "$resolver" -budget "$budget" -json "$@" \
     >"$run/partial.json" 2>"$run/run.log" || {
@@ -119,6 +122,14 @@ if ! jq -e --slurpfile panel "$cohort" '
     exit 1
 fi
 mv "$run/partial.json" "$run/report.json"
+if [[ -n ${PAPIO_PROVIDER_BUDGET_DIR:-} ]]; then
+    python3 scripts/cohort-requests.py "$PAPIO_PROVIDER_BUDGET_DIR" \
+        --compare "$run/before.json" "$run/report.json" >"$run/requests.tmp" || {
+        echo 'Report saved. Cannot measure provider traffic. Do not rerun the panel for this error.' >&2
+        exit 1
+    }
+    mv "$run/requests.tmp" "$run/requests.json"
+fi
 if [[ -n $panel && -z $baseline ]] && ! jq -e '
     .authenticated and .fresh_institutional_verified > 0 and .wrong_accepts == 0 and
     all(.results[] | select(.outcome == "autonomous_ready" or .outcome == "assisted_ready" or .late_completion);

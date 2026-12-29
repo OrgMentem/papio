@@ -19,14 +19,17 @@ import sys
 # Never forward arbitrary database strings (including event names and reasons).
 EVENTS = set('''handoff_offered handoff_reoffered job_accept auth_pending auth_returned
     authentication_claim_reserved authentication_claim_released challenge_cleared
-    error provider_outcome agent_decision_requested agent_decision_completed
+    error provider_outcome agent_decision_requested agent_decision_completed agent_admission
     agent_gate_refused download_started download_complete page_capture
     provider_drive_epoch_started provider_drive_epoch_result sign_in_shared
     institutional_effect_authorized institutional_effect_result'''.split())
 REASONS = set('''bind_deadline reservation_deadline provider_permission_missing
     provider_permission_lost challenge_blocked ui_changed no_entitlement
     budget_exhausted credentials_required model_blocked success unknown
-    job_terminal rate_limited cancelled decision institutional_session_live'''.split())
+    job_terminal rate_limited cancelled decision institutional_session_live
+    backend_feature_missing generic_selected adapter_selected service_selected
+    no_observation no_controls permission_missing permission_unknown loop_started
+    attempt_consumed challenge redirect_loop load_failure lane_wait'''.split())
 
 
 def stamp(value):
@@ -34,6 +37,11 @@ def stamp(value):
 
 
 def classify(kind, detail):
+    if kind == 'job.transition':
+        state = detail.get('to')
+        if state in ('ready', 'needs_review', 'awaiting_human', 'retry_wait', 'cancelled', 'failed'):
+            return state, {}
+        return None
     if kind == 'drive.paced_open':
         return 'paced_open', {}
     event = kind.removeprefix('browser.')
@@ -48,12 +56,40 @@ def classify(kind, detail):
         return 'unknown_accept', {}
     if event == 'download_complete' and 'download_id' not in detail:
         return 'adoption_event', {}
-    fields = {k: detail[k] for k in ('requires_auth', 'bound', 'effect_in_flight')
+    fields = {k: detail[k] for k in ('requires_auth', 'bound', 'effect_in_flight', 'backend_available')
               if isinstance(detail.get(k), bool)}
     for key in ('code', 'reason', 'outcome', 'gate'):
         if isinstance(detail.get(key), str) and detail[key] in REASONS:
             fields[key] = detail[key]
     return event, fields
+
+
+def recent(database, limit):
+    """Sample normal acquisitions. Do not assume a job reached a final state."""
+    if not 1 <= limit <= 500:
+        raise ValueError('choose 1 to 500 recent jobs')
+    with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        rows = db.execute("""
+            SELECT job_id, kind, detail_json FROM events WHERE job_id IN (
+                SELECT job_id FROM events WHERE kind='job.created' AND job_id IS NOT NULL
+                ORDER BY seq DESC LIMIT ?
+            ) AND (kind LIKE 'browser.%' OR kind IN ('job.created', 'job.transition', 'drive.paced_open'))
+        """, (limit,))
+        events = Counter()
+        observed = {}
+        for job, kind, raw in rows:
+            names = observed.setdefault(job, set())
+            if kind == 'job.created':
+                continue
+            event = classify(kind, json.loads(raw) if raw else {})
+            if event:
+                name, _ = event
+                events[name] += 1
+                names.add(name)
+    if not observed:
+        raise ValueError('no retained job creation events')
+    works = Counter(name for names in observed.values() for name in names)
+    return dict(schema=1, sampled_jobs=len(observed), jobs_with_event=works, occurrences=events)
 
 
 def trace(report, database):
@@ -105,11 +141,17 @@ def trace(report, database):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('report', type=Path)
+    parser.add_argument('report', type=Path, nargs='?')
     parser.add_argument('database', type=Path)
+    parser.add_argument('--recent', type=int, help='aggregate the last N jobs without a report or live requests')
     args = parser.parse_args()
+    if (args.report is None) == (args.recent is None):
+        parser.error('supply either REPORT or --recent N before DATABASE')
     try:
-        result = trace(json.loads(args.report.read_text()), args.database)
+        if args.recent is None:
+            result = trace(json.loads(args.report.read_text()), args.database)
+        else:
+            result = recent(args.database, args.recent)
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
         parser.error(str(exc))
     json.dump(result, sys.stdout, indent=2)
