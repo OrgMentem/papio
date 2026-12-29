@@ -3391,7 +3391,7 @@ export class Bridge {
   private readonly pendingMaterializationEffects = new Set<string>();
   private readonly pendingAuthReloads = new Map<
     string,
-    { jobID: string; tabID: number }
+    { tabID: number; url: string; epoch: number }
   >();
   private readonly pendingFreshHandoffs = new Map<
     string,
@@ -16728,28 +16728,26 @@ export class Bridge {
     if (next.done) return;
     const [jobID, pending] = next.value;
     this.pendingAuthReloads.delete(jobID);
-    const current = findByJob(this.store, jobID);
-    if (
-      current?.tab_id !== pending.tabID ||
-      !this.hasDelegatedAuthority(current)
-    )
-      return;
+    await this.reloadSignInDocument(jobID, pending);
+  }
+
+  private async reloadSignInDocument(jobID: string, pending: { tabID: number; url: string; epoch: number }): Promise<void> {
     const token = this.claimEffectGovernor(`auth-reload:${jobID}`);
     if (token === undefined) {
       this.pendingAuthReloads.set(jobID, pending);
       return;
     }
     try {
-      const tab = await this.deps.tabs.get(pending.tabID);
-      // Renavigation fence: a reload wipes anything the operator has typed
-      // into a credential form. Skip the operator-active tab; the evidence
-      // reload is an optimization, and the operator's own progress moves it.
-      if (
-        typeof tab.url === "string" &&
-        isAuthenticationURL(tab.url, current.ezproxy_origin) &&
-        tab.active !== true
-      )
-        await this.deps.tabs.reload(pending.tabID);
+      const tab = await this.deps.tabs.get(pending.tabID).catch(() => undefined);
+      const current = findByJob(this.store, jobID);
+      // Evidence for one wall must not reload the next form, even at the
+      // same URL, or interrupt an automatic redirect through the IdP.
+      if (tab?.url === pending.url && tab.active !== true && tab.status !== "loading" &&
+          (this.staleRecoveryEpochs.get(jobID) ?? 0) === pending.epoch &&
+          current?.tab_id === pending.tabID && this.hasDelegatedAuthority(current) &&
+          !this.authStalledReported.has(jobID) && this.effectGovernorOwner?.token === token &&
+          isAuthenticationURL(tab.url, current.ezproxy_origin))
+        await this.deps.tabs.reload(pending.tabID).catch(() => undefined);
     } finally {
       this.releaseEffectGovernor(`auth-reload:${jobID}`, token, false);
       this.wakeEffectGovernor();
@@ -18056,39 +18054,11 @@ export class Bridge {
         continue;
       }
       try {
+        const epoch = this.staleRecoveryEpochs.get(job.job_id) ?? 0;
         const tab = await this.deps.tabs.get(job.tab_id);
-        if (typeof tab.url !== "string" || !isAuthenticationURL(tab.url, job.ezproxy_origin))
-          continue;
-        const effectToken = this.claimEffectGovernor(
-          `auth-reload:${job.job_id}`,
-        );
-        if (effectToken === undefined) {
-          this.pendingAuthReloads.set(job.job_id, {
-            jobID: job.job_id,
-            tabID: job.tab_id,
-          });
-          continue;
-        }
-        try {
-          const current = findByJob(this.store, job.job_id);
-          // Renavigation fence: fresh read under the held permit — a reload
-          // wipes anything the operator has typed into a credential form.
-          const fresh = await this.deps.tabs.get(job.tab_id);
-          if (
-            current?.tab_id === job.tab_id &&
-            this.hasDelegatedAuthority(current) &&
-            fresh.active !== true
-          ) {
-            await this.deps.tabs.reload(job.tab_id);
-          }
-        } finally {
-          this.releaseEffectGovernor(
-            `auth-reload:${job.job_id}`,
-            effectToken,
-            false,
-          );
-          this.wakeEffectGovernor();
-        }
+        if (typeof tab.url !== "string" || tab.status === "loading" || tab.active === true ||
+            !isAuthenticationURL(tab.url, job.ezproxy_origin)) continue;
+        await this.reloadSignInDocument(job.job_id, { tabID: job.tab_id, url: tab.url, epoch });
       } catch {
         // A closed handoff is handled by the normal tab-removal path.
       }
@@ -20580,6 +20550,9 @@ export class Bridge {
     const page = change.status === "complete" && !nonLanding && (proxyLogin || loginPath || job.status === "auth_pending")
       ? await this.signInPage(tabID) : undefined;
     const credentialSignIn = this.pageShowsCredentialField(page, loginPath);
+    // A credential probe belongs to the document it read. A replacement
+    // form can have the very same URL as the preceding return or refusal.
+    if ((this.staleRecoveryEpochs.get(job.job_id) ?? 0) !== staleRecoveryEpoch) return;
     // Do not record a durable wall for a page the tab already left.
     if ((authURL || credentialSignIn) && (await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url) return;
     if (proxyLogin && change.status === "complete" && !credentialSignIn &&
@@ -20821,7 +20794,7 @@ export class Bridge {
       await this.maybeClassify(job.job_id, host);
     }
   }
-  private scheduleResolverRedriveRetry(jobID: string, tabID: number): void {
+  private scheduleResolverRedriveRetry(jobID: string, tabID: number, landing?: { url: string; epoch: number }): void {
     if (this.resolverRedriveRetryTimers.has(jobID)) return;
     const marker = {};
     this.resolverRedriveRetryTimers.set(jobID, marker);
@@ -20834,15 +20807,15 @@ export class Bridge {
       // below instead: by then the tab is standing on whatever the redrive
       // produced, and classifying it where it stands is the whole point of
       // this net.
-      const openurl = this.federatedReDriven.has(jobID)
-        ? undefined
-        : this.offerURLs.get(jobID);
+      const openurl = landing && !this.federatedReDriven.has(jobID)
+        ? this.offerURLs.get(jobID)
+        : undefined;
       if (job?.tab_id !== tabID || job.status !== "awaiting_download" ||
           job.download_initiated === true || this.downloads.has(jobID)) return;
       // Signed adapter control may have failed or suspended this job's adapter
       // since the timer was set; re-check right before any navigation.
       if (!this.hasDelegatedAuthority(job)) return;
-      if (openurl === undefined) {
+      if (openurl === undefined || !landing) {
         try {
           const tab = await this.deps.tabs.get(tabID);
           const currentURL =
@@ -20854,7 +20827,7 @@ export class Bridge {
         }
         return;
       }
-      await this.redriveResolver(jobID, tabID, openurl);
+      await this.redriveResolver(jobID, tabID, openurl, landing);
     }, CLASSIFY_RETRY_MS);
   }
 
@@ -20912,6 +20885,7 @@ export class Bridge {
     await this.ready;
     const job = findByTab(this.store, tabID) ?? this.jobWaitingInPageTab(tabID);
     if (job === undefined || job.status !== "auth_pending") return;
+    const epoch = this.staleRecoveryEpochs.get(job.job_id);
     const tab = await this.within(this.deps.tabs.get(tabID), AGENT_V2_CALL_MS, undefined);
     if (tab?.url === undefined) return;
     if (isNonLandingURL(tab.url, job.ezproxy_origin)) {
@@ -20920,6 +20894,7 @@ export class Bridge {
       return;
     }
     const page = await this.signInPage(tabID);
+    if (this.staleRecoveryEpochs.get(job.job_id) !== epoch || this.signInSettles.has(tabID)) return;
     if (this.pageShowsCredentialField(page, isSignInPathURL(tab.url, job.ezproxy_origin))) {
       await this.noteSignInSettleOwed(job.job_id, false);
       await this.confirmSignInWait(job);
@@ -21025,6 +21000,7 @@ export class Bridge {
     host: string,
     currentFederatedClassification: boolean,
   ): Promise<boolean> {
+    const epoch = this.staleRecoveryEpochs.get(jobID) ?? 0;
     // The wait ends here unless a commit already ended it; either way the
     // landing on this tab finishes the return.
     if (!(await this.endSignInWait(jobID, tabID, url)) && this.signInReturnLandings.get(jobID) !== tabID) return false;
@@ -21056,7 +21032,7 @@ export class Bridge {
       // A resolver round trip cannot grant site access. Keep the publisher
       // tab for the existing permission-resume path instead.
       if (access !== "entitled" && !(this.deps.adapterSpecs.some(spec => adapterSupportsHost(host, spec)) &&
-        await this.hasEffectiveProviderAccess(host) === false)) return this.redriveResolver(jobID, tabID, openurl);
+        await this.hasEffectiveProviderAccess(host) === false)) return this.redriveResolver(jobID, tabID, openurl, { url, epoch });
       this.federatedLoginOperatorNavigated.delete(jobID);
       this.federatedReDriven.add(jobID);
     }
@@ -21067,23 +21043,25 @@ export class Bridge {
 
   /** A delayed redrive needs the same landing check as an immediate one.
    * Chrome can redirect back to the rendered article without another update. */
-  private async redriveResolver(jobID: string, tabID: number, openurl: string): Promise<boolean> {
+  private async redriveResolver(jobID: string, tabID: number, openurl: string, landing: { url: string; epoch: number }): Promise<boolean> {
     const token = this.claimEffectGovernor(jobID);
     if (token === undefined) {
-      this.scheduleResolverRedriveRetry(jobID, tabID);
+      this.scheduleResolverRedriveRetry(jobID, tabID, landing);
       return false;
     }
     try {
       let landingTab = tabID;
+      const { url } = await this.deps.tabs.get(tabID);
+      const job = findByJob(this.store, jobID);
+      if (url !== landing.url || (this.staleRecoveryEpochs.get(jobID) ?? 0) !== landing.epoch ||
+          this.effectGovernorOwner?.token !== token || this.federatedReDriven.has(jobID) ||
+          job?.tab_id !== tabID || job.status !== "awaiting_download" ||
+          job.download_initiated === true || this.downloads.has(jobID) ||
+          !this.hasDelegatedAuthority(job) || this.offerURLs.get(jobID) !== openurl) return false;
       if (this.deps.tabs.update !== undefined) {
-        const url = (await this.deps.tabs.get(tabID)).url;
-        const job = findByJob(this.store, jobID);
-        if (job?.tab_id !== tabID || job.status !== "awaiting_download" ||
-            job.download_initiated === true || this.downloads.has(jobID) ||
-            !this.hasDelegatedAuthority(job) || this.offerURLs.get(jobID) !== openurl) return false;
         // Updating even to the identical URL discards the article and can
         // restart a provider challenge.
-        if (url === undefined || normalizeManagedTabURL(url) !== normalizeManagedTabURL(openurl))
+        if (normalizeManagedTabURL(url) !== normalizeManagedTabURL(openurl))
           await this.deps.tabs.update(tabID, { url: openurl });
       } else {
         const opened = await this.openManagedTab({
@@ -21093,7 +21071,7 @@ export class Bridge {
           focusExisting: false,
         });
         if (opened === undefined) {
-          this.scheduleResolverRedriveRetry(jobID, tabID);
+          this.scheduleResolverRedriveRetry(jobID, tabID, landing);
           return false;
         }
         landingTab = opened;
@@ -21103,7 +21081,7 @@ export class Bridge {
       this.scheduleResolverRedriveRetry(jobID, landingTab);
       return true;
     } catch {
-      this.scheduleResolverRedriveRetry(jobID, tabID);
+      this.scheduleResolverRedriveRetry(jobID, tabID, landing);
       return false;
     } finally {
       this.releaseEffectGovernor(jobID, token);
@@ -21116,6 +21094,8 @@ export class Bridge {
   private advanceStaleRecoveryEpoch(jobID: string): void {
     const epoch = (this.staleRecoveryEpochs.get(jobID) ?? 0) + 1;
     this.staleRecoveryEpochs.set(jobID, epoch);
+    this.pendingAuthReloads.delete(jobID);
+    if (!this.federatedReDriven.has(jobID)) this.resolverRedriveRetryTimers.delete(jobID);
     this.staleRecoveryAttemptedEpochs.delete(jobID);
     this.staleRecoverySurfacedEpochs.delete(jobID);
     this.staleRecoveryInFlightEpochs.delete(jobID);

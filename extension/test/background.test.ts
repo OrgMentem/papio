@@ -4623,6 +4623,32 @@ test("Slice 0: session evidence reloads parked auth tabs but never the operator-
   expect(h.tabs.reloaded).not.toContain(62);
 });
 
+test("a queued session reload does not interrupt another sign-in document at the same URL", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(jobOffer("job_auth_reload_document"));
+  const tabID = h.backend.store.activeJobs[0]!.tab_id;
+  const url = "https://idp.example.edu/sso";
+  await h.tabs.completeNavigation(tabID, url);
+  h.tabs.seed({ id: tabID, url, active: false, status: "complete" });
+  const worker = h.bridge as unknown as {
+    claimEffectGovernor(id: string): string;
+    releaseEffectGovernor(id: string, token: string): void;
+    reloadAuthenticationHandoffs(origin: undefined): Promise<void>;
+    drainPendingAuthReloads(): Promise<void>;
+  };
+  const token = worker.claimEffectGovernor("other");
+  expect(token).toBeDefined();
+  await worker.reloadAuthenticationHandoffs(undefined);
+  await h.tabs.onUpdated.emit(tabID, { status: "loading" }, { id: tabID, url, status: "loading" });
+  worker.releaseEffectGovernor("other", token);
+  await worker.drainPendingAuthReloads();
+  await settle();
+  expect(h.tabs.reloaded).not.toContain(tabID);
+  await worker.reloadAuthenticationHandoffs(undefined);
+  expect(h.tabs.reloaded).toContain(tabID);
+});
+
 test("Slice 0: repeated sign-in requests reuse the live papio sign-in tab", async () => {
   const origin = "https://resolver.example.edu";
   const h = makeHarness();
@@ -12564,6 +12590,52 @@ test("late tab events cannot reopen or finish another sign-in, but real reauthen
   await h.tabs.completeNavigation(tabID, article);
   expect(h.frames().filter(f => f.type === "auth_pending")).toHaveLength(2);
   expect(h.frames().filter(f => f.type === "auth_returned")).toHaveLength(2);
+});
+
+test("a credential probe from the old document cannot end a replacement sign-in at the same URL", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(jobOffer("job_auth_probe"));
+  const tabID = h.backend.store.activeJobs[0]!.tab_id;
+  await h.tabs.completeNavigation(tabID, "https://idp.example.edu/sso");
+  const url = `https://${PROVIDER_HOST}/login`;
+  const worker = h.bridge as unknown as { signInPage(tabID: number): Promise<undefined> };
+  worker.signInPage = async () => {
+    await h.tabs.onUpdated.emit(tabID, { status: "loading" }, { id: tabID, url, status: "loading" });
+    return undefined;
+  };
+  await h.tabs.completeNavigation(tabID, url);
+  expect(h.frames().filter(f => f.type === "auth_returned")).toHaveLength(0);
+  expect(h.backend.store.activeJobs[0]!.status).toBe("auth_pending");
+});
+
+for (const replacement of ["same URL", "different URL"]) test(`a pending resolver redrive leaves a new document alone: ${replacement}`, async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  const jobID = "job_auth_redrive_replaced";
+  await h.port.inbound(jobOffer(jobID, OPENURL));
+  const tabID = h.backend.store.activeJobs[0]!.tab_id;
+  const worker = h.bridge as unknown as {
+    federatedLoginRouted: Set<string>;
+    claimEffectGovernor(id: string): string;
+    releaseEffectGovernor(id: string, token: string): void;
+  };
+  worker.federatedLoginRouted.add(jobID);
+  await h.tabs.userNavigate(tabID, "https://idp.example.edu/sso");
+  const token = worker.claimEffectGovernor("other");
+  expect(token).toBeDefined();
+  const before = h.timers.length;
+  const url = `https://${PROVIDER_HOST}/article`;
+  await h.tabs.completeNavigation(tabID, url);
+  const retries = h.timers.slice(before).filter(timer => timer.ms === 2_500);
+  expect(retries.length).toBeGreaterThan(0);
+  if (replacement === "same URL")
+    await h.tabs.onUpdated.emit(tabID, { status: "loading" }, { id: tabID, url, status: "loading" });
+  else h.tabs.seed({ id: tabID, url: `${url}/full` });
+  worker.releaseEffectGovernor("other", token);
+  h.tabs.updates.splice(0);
+  for (const timer of retries) await timer.fn();
+  expect(h.tabs.updates.some(update => update.properties.url === OPENURL)).toBe(false);
 });
 
 test("a provider landing that completes an institutional route still classifies when the redrive is a no-op navigation", async () => {
@@ -33436,11 +33508,11 @@ test("a delayed resolver redrive does not navigate once control withholds the jo
   await resolveControl(h, await noneResponse());
   seedOfferURLs(h, { job_ctl_rd_alpha: OPENURL, job_ctl_rd_beta: OPENURL });
   const internals = h.bridge as unknown as {
-    scheduleResolverRedriveRetry(jobID: string, tabID: number): void;
+    scheduleResolverRedriveRetry(jobID: string, tabID: number, landing: { url: string; epoch: number }): void;
   };
   const before = h.timers.length;
-  internals.scheduleResolverRedriveRetry("job_ctl_rd_alpha", 40);
-  internals.scheduleResolverRedriveRetry("job_ctl_rd_beta", 42);
+  internals.scheduleResolverRedriveRetry("job_ctl_rd_alpha", 40, { url: h.tabs.snapshot(40)!.url!, epoch: 0 });
+  internals.scheduleResolverRedriveRetry("job_ctl_rd_beta", 42, { url: h.tabs.snapshot(42)!.url!, epoch: 0 });
   const timers = h.timers.slice(before).filter((timer) => timer.ms === 2_500);
   expect(timers).toHaveLength(2);
 
