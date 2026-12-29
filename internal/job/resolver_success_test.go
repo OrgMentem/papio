@@ -48,6 +48,25 @@ func TestResolverSuccesses(t *testing.T) {
 	}
 }
 
+func TestResolverSuccessesPreferDistinctWorksWithinAMatchTier(t *testing.T) {
+	js := testStore(t)
+	for name, sample := range map[string][2]string{
+		"repeat-one": {"repeat", "one"},
+		"repeat-two": {"repeat", "one"},
+		"broad-one":  {"broad", "one"},
+		"broad-two":  {"broad", "two"},
+		"single":     {"single", "two"},
+		"exact":      {"exact", "target"},
+	} {
+		resolverDownload(t, js, name, sample[0], "10.1234/"+sample[1], "pass", "resolver", "warm")
+	}
+	got, err := js.ResolverSuccesses(context.Background(), work.Work{DOI: "10.1234/target"})
+	if err != nil || got["single"] == 0 || got["repeat"] != got["single"] ||
+		got["broad"] <= got["repeat"] || got["exact"] <= got["broad"] {
+		t.Fatalf("scores = %v, err = %v", got, err)
+	}
+}
+
 func TestResolverSuccessesFollowWinningProfileRevision(t *testing.T) {
 	js := testStore(t)
 	ctx := context.Background()
@@ -60,7 +79,7 @@ func TestResolverSuccessesFollowWinningProfileRevision(t *testing.T) {
 		VALUES (?, 1, ?, 1, 'bytes', ?)`, id, candidate.ID, store.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := js.ResolverSuccesses(ctx, w); err != nil || !maps.Equal(got, map[string]int{"winner": 2}) {
+	if got, err := js.ResolverSuccesses(ctx, w); err != nil || len(got) != 1 || got["winner"] == 0 {
 		t.Fatalf("winning profile scores = %v, err = %v", got, err)
 	}
 	institutionalProfile(t, js, "winner", "changed", "claim")

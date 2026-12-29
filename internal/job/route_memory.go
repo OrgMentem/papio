@@ -97,7 +97,9 @@ func (k RouteMemoryKey) valid() bool {
 // explicit publisher retry), never went back to rediscovery (a transition to
 // resolving, after which open access or another handoff may supply the PDF),
 // and was offered no provider direct GET, whose PDF comes from the publisher
-// and not from the library.
+// and not from the library. An explicit open-access delivery contradicts
+// either witness. A resolver-selected service cannot prove publisher-first
+// success, even if the browser started on the publisher.
 func (js *Store) LibraryFirst(ctx context.Context, key RouteMemoryKey) (bool, error) {
 	if !key.valid() {
 		return false, nil
@@ -109,11 +111,13 @@ func (js *Store) LibraryFirst(ctx context.Context, key RouteMemoryKey) (bool, er
 		JOIN candidates c ON c.id = a.candidate_id AND c.job_id = w.job_id
 		WHERE w.institution_profile = ? AND w.doi_prefix = ? AND a.identity_result IN ('pass','user_confirmed')
 		AND c.source = 'browser' AND a.created_at >= w.updated_at
+		AND c.browser_route IS NOT 'oa'
+		AND (w.route <> ? OR c.browser_route IS NOT 'resolver')
 		AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = w.job_id AND e.at > w.updated_at AND e.at <= a.created_at AND (
 			e.kind = 'job.retry_requested'
 			OR (e.kind = 'job.transition' AND json_extract(e.detail_json, '$.to') = ?)
 			OR (e.kind = 'browser.direct_route' AND json_extract(e.detail_json, '$.phase') = 'offered')))
-		ORDER BY a.created_at DESC, w.job_id DESC LIMIT 1`, key.Profile, key.DOIPrefix, StateResolving).Scan(&route)
+		ORDER BY a.created_at DESC, w.job_id DESC LIMIT 1`, key.Profile, key.DOIPrefix, routeWitnessPublisherFirst, StateResolving).Scan(&route)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

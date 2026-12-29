@@ -81,6 +81,26 @@ test("resolver routing follows the institution-ranked first electronic service",
   expect(await routeResolverService(doc, 0, undefined, { source, follow })).toEqual({ kind: "no_service" });
 });
 
+test("Alma prefers full text over a generic redirect and rechecks the winning service", async () => {
+  const doc = parseHTML(serviceLink("Abstract only", "abstract") + serviceLink("Publisher", "generic") +
+    serviceLink("Full text", "full") + serviceLink("Full-text online", "other"));
+  const source = doc.location.href;
+  const follow = doc.querySelector<HTMLAnchorElement>('a[aria-label^="Full text"]')!.href;
+  expect(await routeResolverService(doc)).toEqual({ kind: "alma", href: follow });
+  doc.body.insertAdjacentHTML("beforeend", serviceLink("Download PDF", "pdf"));
+  expect(await routeResolverService(doc, 0, undefined, { source, follow })).toEqual({ kind: "no_service" });
+  expect(await routeResolverService(doc)).toEqual({ kind: "alma", href: doc.querySelector<HTMLAnchorElement>('a[aria-label^="Download"]')!.href });
+});
+
+test("a spent Alma redirect cannot hide a DOI-bound Primo PDF", async () => {
+  const doc = parseHTML(serviceLink("Publisher", "generic") +
+    `<div data-qa="brief_result_identifier"><nde-highlight><span>DOI: ${doi}</span></nde-highlight></div>
+     <nde-full-display-links><div data-qa="full_display_links_online_links"><a class="anchor-tag-style" href="${direct}">Get PDF</a></div></nde-full-display-links>`);
+  const request = { source: doc.location.href, doi, almaFollowed: true };
+  expect(await routeResolverService(doc, 0, request)).toEqual({ kind: "primo", href: direct });
+  expect(await routeResolverService(doc, 0, { ...request, doi: "10.1000/other", follow: direct })).toEqual({ kind: "no_service" });
+});
+
 test("resolver routing rejects request links and cross-origin lookalikes", async () => {
   const doc = parseHTML(
     `<a href="/discovery/blankIll">Get It from another library</a>` +

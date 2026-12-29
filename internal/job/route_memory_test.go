@@ -299,6 +299,34 @@ func teachLibrary(t *testing.T, js *Store, reqID string, key RouteMemoryKey) {
 
 // Route memory counts an artifact for a witness only when the witness's
 // route, in the witness's attempt, produced it.
+func TestRouteMemoryHonorsDeliveryOverStartingPage(t *testing.T) {
+	ctx := context.Background()
+	js := testStore(t)
+	attach := func(id, sha, route, evidence string) {
+		t.Helper()
+		validatedArtifact(t, js, id, sha, "pass")
+		candidate, err := js.CandidateIDByKey(ctx, id, "browser:sha256:"+sha)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := js.ApplyBrowserDeliveryContextToCandidate(ctx, id, candidate, route, evidence, ""); err != nil || !ok {
+			t.Fatalf("delivery context: applied=%v err=%v", ok, err)
+		}
+	}
+	id := publisherFirstJob(t, js, "refusal", routeMemoryElsevier)
+	if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
+		t.Fatalf("fallback=%v err=%v", fell, err)
+	}
+	attach(id, "open-copy", "oa", "none")
+	assertLibraryFirst(t, js, routeMemoryElsevier, false)
+
+	teachLibrary(t, js, "teacher", routeMemoryElsevier)
+	attach(publisherFirstJob(t, js, "redirect", routeMemoryElsevier), "redirect-copy", "resolver", "warm")
+	assertLibraryFirst(t, js, routeMemoryElsevier, true)
+	attach(publisherFirstJob(t, js, "direct", routeMemoryElsevier), "publisher-copy", "direct", "warm")
+	assertLibraryFirst(t, js, routeMemoryElsevier, false)
+}
+
 func TestRouteMemoryBindsTheArtifactToTheWitnessRouteAndAttempt(t *testing.T) {
 	ctx := context.Background()
 	t.Run("operator redrive replaces the publisher route", func(t *testing.T) {

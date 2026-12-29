@@ -9444,6 +9444,31 @@ test("a resolver return cannot replay Alma even when the service URL rotates", a
   expect(JSON.stringify(h.backend.store)).not.toContain("token=0-private");
 });
 
+test("a resolver return can use Primo once after an Alma redirect", async () => {
+  const h = makeHarness();
+  const offer = jobOffer("job_alma_primo", OPENURL, "delegated") as { payload: Record<string, unknown> };
+  offer.payload["expected"] = { doi: "10.1000/example" };
+  h.deps.adapterSpecs.push(adapters.find((spec) => spec.id === "primo")!);
+  h.deps.permissions.contains = async () => true;
+  const hops: string[] = [];
+  h.deps.scripting.executeScript = async ({ func, args }) => {
+    if (func !== routeResolverService) return [];
+    const primo = args?.[2] as { almaFollowed?: boolean; follow?: string } | undefined;
+    if (args?.[3] || primo?.follow) {
+      hops.push(args?.[3] ? "alma" : "primo");
+      return [{ result: { kind: "routed", service: "Full text" } }];
+    }
+    return [{ result: primo?.almaFollowed
+      ? { kind: "primo", href: "https://doi.org/10.1000/example" }
+      : { kind: "alma", href: "https://resolver.example.edu/view/action/uresolver.do?operation=resolveService" } }];
+  };
+  await h.bridge.start();
+  await h.port.inbound(offer);
+  const tabID = h.backend.store.activeJobs[0]!.tab_id;
+  for (let i = 0; i < 3; i++) await h.tabs.completeNavigation(tabID, OPENURL);
+  expect(hops).toEqual(["alma", "primo"]);
+});
+
 for (const scenario of ["follow", "denied", "revoked", "assisted"] as const) {
   test(`Primo Get PDF checks delegated access and reserves just one hop: ${scenario}`, async () => {
     const h = makeHarness();

@@ -12,8 +12,9 @@ import (
 
 const resolverSuccessLifetime = 30 * 24 * time.Hour
 
-// ResolverSuccesses scores recent institutional downloads by profile. One
-// exact match (2) beats any number of successes for the DOI registrant (1).
+// ResolverSuccesses ranks recent institutional downloads by profile. One
+// exact match beats any number of successes for the DOI registrant. Break
+// ties by distinct works delivered, not repeated downloads of the same work.
 // Route memory alone cannot establish this: it records offers, and a later
 // open-access acquisition can finish the same job.
 func (js *Store) ResolverSuccesses(ctx context.Context, w work.Work) (map[string]int, error) {
@@ -39,7 +40,7 @@ func (js *Store) ResolverSuccesses(ctx context.Context, w work.Work) (map[string
 	now := time.Now()
 	rows, err := js.S.DB().QueryContext(ctx, `
 		SELECT COALESCE(p.configured_name, NULLIF(trim(json_extract(j.policy_json,'$.resolver')), ''), 'default') AS profile,
-		       MAX(CASE WHEN i.value = ? THEN 2 ELSE 1 END)
+		       DENSE_RANK() OVER (ORDER BY MAX(i.value = ?), COUNT(DISTINCT i.value))
 		FROM identifiers i
 		JOIN jobs j ON j.work_request_id = i.work_request_id
 		JOIN job_artifacts a ON a.job_id = j.id AND a.role = 'main' AND a.artifact_sha256 = j.artifact_sha256

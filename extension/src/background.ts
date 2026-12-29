@@ -21828,7 +21828,7 @@ export class Bridge {
       const spec = this.deps.adapterSpecs.find((item) => item.id === "primo");
       const doi = agentDecisionDOI(job.expected?.doi);
       const primo = spec && doi && !job.primo_followed && landingURL.protocol === "https:" &&
-        !this.control.isSuspended(spec) ? { source: currentURL, doi } : undefined;
+        !this.control.isSuspended(spec) ? { source: currentURL, doi, almaFollowed: job.alma_followed === true } : undefined;
       const generation = this.portGeneration;
       const results = await this.deps.scripting.executeScript({
         target: { tabId: job.tab_id },

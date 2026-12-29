@@ -9,12 +9,9 @@ export type ResolverRoute =
   | { kind: "no_service" };
 
 /**
- * Follow the first electronic service selected by the institution's resolver.
- *
- * Alma/Primo orders these links according to the institution's Online Services
- * configuration; this reproduces its direct-linking choice when the institution
- * has disabled automatic direct linking. Same-origin Alma resolveService
- * takes priority. Both routes require a second pass after the worker
+ * Prefer explicit PDF and full-text services, preserving institutional order
+ * within each tier. After one Alma hop, a returning resolver may still offer
+ * a DOI-bound Primo PDF. Both routes require a second pass after the worker
  * reserves the hop and checks the destination grants.
  * Passing a Document keeps the function pure for fixtures; passing null uses the
  * live page and navigates the same tracked tab so job correlation survives.
@@ -22,26 +19,42 @@ export type ResolverRoute =
 export async function routeResolverService(
   input: Document | null,
   renderWaitMs?: number,
-  primo?: { source: string; doi: string; follow?: string },
+  primo?: { source: string; doi: string; follow?: string; almaFollowed?: boolean },
   alma?: { source: string; follow: string },
 ): Promise<ResolverRoute> {
   const page = input ?? document;
   const view = page.defaultView ?? window;
   const pageURL = new URL(page.location?.href ?? view.location.href);
-  const firstService = (): HTMLAnchorElement | undefined =>
-    Array.from(page.querySelectorAll<HTMLAnchorElement>("a[href]")).find((anchor) => {
+  const bestService = (): HTMLAnchorElement | undefined => {
+    let best: HTMLAnchorElement | undefined;
+    let bestRank = -1;
+    for (const anchor of page.querySelectorAll<HTMLAnchorElement>("a[href]")) {
+      let target: URL;
       try {
-        const target = new URL(anchor.href, pageURL);
-        return (
-          target.protocol === "https:" &&
-          target.origin === pageURL.origin &&
-          /\/view\/action\/uresolver\.do$/i.test(target.pathname) &&
-          target.searchParams.get("operation") === "resolveService"
-        );
+        target = new URL(anchor.href, pageURL);
       } catch {
-        return false;
+        continue;
       }
-    });
+      if (target.protocol !== "https:" || target.origin !== pageURL.origin ||
+          target.username || target.password ||
+          !/\/view\/action\/uresolver\.do$/i.test(target.pathname) ||
+          target.searchParams.get("operation") !== "resolveService" ||
+          target.searchParams.getAll("operation").length !== 1) continue;
+
+      // Labels rank already eligible links; they never authorize a URL.
+      const label = `${anchor.getAttribute("aria-label") ?? ""} ${anchor.textContent ?? ""}`
+        .replace(/\s+/g, " ");
+      const rank = /\b(?:abstract only|indexing only|no full[- ]?text|no pdf|table of contents)\b/i.test(label) ? 0
+        : /\bpdf\b/i.test(label) ? 3
+        : /\bfull[- ]?text\b/i.test(label) ? 2 : 1;
+      if (rank === 3) return anchor;
+      if (rank > bestRank) {
+        best = anchor;
+        bestRank = rank;
+      }
+    }
+    return best;
+  };
 
   const hasNoEntitlementMarker = (): boolean => {
     const normalizedText = (element: Element): string =>
@@ -98,7 +111,7 @@ export async function routeResolverService(
     if (input === null) view.location.assign(primo.follow);
     return { kind: "routed", service: "Get PDF" };
   }
-  const candidate = () => firstService() ?? primoLink();
+  const candidate = () => primo?.almaFollowed ? primoLink() ?? bestService() : bestService() ?? primoLink();
   let selected = candidate();
   const waitMs = renderWaitMs ?? (input === null ? 12_000 : 0);
   if (!selected && waitMs > 0) {
