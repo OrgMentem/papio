@@ -101,6 +101,70 @@ func TestSharedRestartKeepsLimitsRequestsAndPacingWithoutJobData(t *testing.T) {
 	}
 }
 
+func TestSharedPacingSeparatesProviderTiersNotKeys(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	a, b := isolatedManager(t, dir, &now), isolatedManager(t, dir, &now)
+	ctx := t.Context()
+	anon := config.Source{Enabled: true, RatePerSec: config.OpenAIREKeylessRatePerSec, Burst: 1}
+	if err := a.Acquire(ctx, config.SourceOpenAIRE, anon, 0); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Second)
+	auth := anon
+	auth.ClientID, auth.ClientSecret = "id", "secret"
+	auth = config.EffectiveSourcePolicy(config.SourceOpenAIRE, auth)
+	if err := b.Acquire(ctx, config.SourceOpenAIRE, auth, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"", "personal"} {
+		anon.APIKey = token
+		var deferred *ErrDeferred
+		if err := a.Acquire(ctx, config.SourceOpenAIRE, anon, 0); !errors.As(err, &deferred) || !deferred.Advisory || deferred.Until.Sub(now) != 60500*time.Millisecond {
+			t.Fatalf("authenticated request changed the anonymous refill: %v", err)
+		}
+	}
+	// Two keys must not multiply the higher tier's burst.
+	auth.Burst, auth.RatePerSec = 1, 0.01
+	auth.APIKey = "one"
+	auth.ClientID, auth.ClientSecret = "", ""
+	if err := a.Acquire(ctx, config.SourcePubMed, auth, 0); err != nil {
+		t.Fatal(err)
+	}
+	auth.APIKey = "two"
+	var deferred *ErrDeferred
+	if err := b.Acquire(ctx, config.SourcePubMed, auth, 0); !errors.As(err, &deferred) || !deferred.Advisory {
+		t.Fatalf("second key minted a fresh burst: %v", err)
+	}
+	auth.APIKey = ""
+	if err := b.Acquire(ctx, config.SourcePubMed, auth, 0); err != nil {
+		t.Fatalf("anonymous tier lost its separate allowance: %v", err)
+	}
+}
+
+func TestSharedPacingClockCorrectionSurvivesRefusalAndRestart(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	m := isolatedManager(t, dir, &now)
+	p := config.Source{Enabled: true, RatePerSec: 0.05, Burst: 1}
+	if err := m.Acquire(ctx, "slow", p, 0); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(-24 * time.Hour)
+	var deferred *ErrDeferred
+	if err := m.Acquire(ctx, "slow", p, 0); !errors.As(err, &deferred) || !deferred.Until.Equal(now.Add(20*time.Second)) {
+		t.Fatalf("clock correction did not preserve the next refill: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(20 * time.Second)
+	if err := isolatedManager(t, dir, &now).Acquire(ctx, "slow", p, 0); err != nil {
+		t.Fatalf("still gated after the refill: %v", err)
+	}
+}
+
 func TestSharedConcurrentLastCredit(t *testing.T) {
 	now := time.Now().UTC()
 	dir := t.TempDir()

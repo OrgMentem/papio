@@ -148,32 +148,49 @@ CREATE TABLE IF NOT EXISTS provider_requests (
  source TEXT NOT NULL, identity TEXT NOT NULL, utc_day TEXT NOT NULL,
  requests INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source, identity, utc_day));`
 
-func takeSharedToken(ctx context.Context, tx *sql.Tx, source, identity string, p config.Source, now time.Time) error {
+// Keep one bucket across credentials within a provider tier. Only the tiers
+// that EffectiveSourcePolicy promotes have a separate allowance. In particular
+// a personal OpenAIRE token must still pace with anonymous requests.
+func sharedBucket(source, identity string, policy config.Source) string {
+	if (source == config.SourceOpenAIRE && policy.HasClientCredentials()) ||
+		(source == config.SourcePubMed && identity != pacingIdentity()) {
+		return source + ":authenticated"
+	}
+	return source
+}
+
+func takeSharedToken(ctx context.Context, tx *sql.Tx, source, identity string, p config.Source, now time.Time) (*ErrDeferred, error) {
+	bucket := sharedBucket(source, identity, p)
 	burst := float64(max(1, p.Burst))
 	var tokens float64
 	var updated string
-	err := tx.QueryRowContext(ctx, `SELECT tokens, updated FROM provider_tokens WHERE source = ?`, source).Scan(&tokens, &updated)
+	err := tx.QueryRowContext(ctx, `SELECT tokens, updated FROM provider_tokens WHERE source = ?`, bucket).Scan(&tokens, &updated)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		tokens = burst
 	case err != nil:
-		return err
+		return nil, err
 	default:
 		last, err := time.Parse(time.RFC3339Nano, updated)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if last.After(now) {
-			now = last
+			// Start timing the next refill from the corrected clock. Preserve
+			// the exact balance, including fractions, even on a refusal.
+			if _, err := tx.ExecContext(ctx, `UPDATE provider_tokens SET updated = ? WHERE source = ?`, store.FormatTime(now), bucket); err != nil {
+				return nil, err
+			}
+			last = now
 		}
 		tokens = math.Min(burst, tokens+now.Sub(last).Seconds()*p.RatePerSec)
 	}
 	if tokens < 1 {
 		seconds := (1 - tokens) / p.RatePerSec
 		wait := time.Duration(math.Ceil(min(seconds, MaxDeferHorizon.Seconds()) * float64(time.Second)))
-		return &ErrDeferred{Source: source, Identity: identity, Advisory: true, Until: now.Add(wait)}
+		return &ErrDeferred{Source: source, Identity: identity, Advisory: true, Until: now.Add(wait)}, nil
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO provider_tokens VALUES(?,?,?) ON CONFLICT(source)
-		DO UPDATE SET tokens=excluded.tokens, updated=excluded.updated`, source, tokens-1, store.FormatTime(now))
-	return err
+		DO UPDATE SET tokens=excluded.tokens, updated=excluded.updated`, bucket, tokens-1, store.FormatTime(now))
+	return nil, err
 }

@@ -689,8 +689,16 @@ func (m *Manager) reservePolicy(ctx context.Context, source, identity string, po
 		}
 	}
 	if policy.RatePerSec > 0 {
-		if err := takeSharedToken(ctx, tx, source, identity, policy, now); err != nil {
+		deferred, err := takeSharedToken(ctx, tx, source, identity, policy, now)
+		if err != nil {
 			return err
+		}
+		if deferred != nil {
+			// Persist any clock correction without debiting a token or cost.
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			return deferred
 		}
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE source_budgets
