@@ -3,6 +3,7 @@ package job
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,6 +82,48 @@ func (js *Store) JobsWithEventHost(ctx context.Context, host string) ([]string, 
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// SharedLoginGateDetail marks an observation identity minted without a login.
+const SharedLoginGateDetail = `{"source":"shared_sign_in"}`
+
+// LoginGateIdle checks the current entry and any subsequent wall in one
+// snapshot. A shared grant can later encounter a real sign-in without
+// changing its occurrence ID. A release only speaks for its own surface.
+func (js *Store) LoginGateIdle(ctx context.Context, gate HumanGateObservation, releasedOwner string) (bool, error) {
+	members, err := json.Marshal(gate.ClaimMemberJobIDs)
+	if err != nil {
+		return false, err
+	}
+	var idle bool
+	err = js.S.DB().QueryRowContext(ctx, `
+		SELECT NOT EXISTS (
+			SELECT 1 FROM authentication_entry_leases
+			WHERE authentication_claim_id=? AND
+			  (state<>'expired' OR COALESCE(owner_binding_id,'')<>'' OR lease_until IS NOT NULL)
+		) AND NOT EXISTS (
+			SELECT 1 FROM events e
+			WHERE e.job_id IN (SELECT value FROM json_each(?))
+			  AND e.job_id<>? AND e.at>=?
+			  AND (e.kind='browser.auth_pending' OR
+			       (e.kind='browser.provider_outcome' AND json_extract(e.detail_json,'$.outcome')='human_auth_required'))
+		)`, gate.ScopeKey, string(members), releasedOwner, gate.UpdatedAt).Scan(&idle)
+	return idle, err
+}
+
+// ReleasedLoginOwner identifies the last owner, not the dependent jobs
+// copied into a shared gate. Do not expire a lease during a status query.
+func (js *Store) ReleasedLoginOwner(ctx context.Context, claimID string) (string, error) {
+	var owner string
+	err := js.S.DB().QueryRowContext(ctx, `
+		SELECT COALESCE(NULLIF(human_owner_id,''), owner_id)
+		FROM authentication_entry_leases
+		WHERE authentication_claim_id=? AND state='expired'
+		  AND COALESCE(owner_binding_id,'')='' AND lease_until IS NULL`, claimID).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return owner, err
 }
 
 // LiveBrowserWork counts what is driving the operator's browser right now: a

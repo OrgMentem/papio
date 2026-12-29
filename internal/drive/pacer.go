@@ -700,8 +700,8 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 		if parseErr != nil || now.Sub(since) >= cfg.EffectiveSignInWait() {
 			continue
 		}
-		// A login gate can outlive the tab that opened it. Only an exact
-		// release after this observation can end its pacing hold. MFA and
+		// A shared grant needs an observation ID even without a login.
+		// A real login can outlive its tab in the gate ledger. MFA and
 		// security challenges retain their independent wait.
 		if gate.GateType == job.HumanGateLogin && gate.ScopeClass == string(job.HumanGateScopeAuthenticationClaim) {
 			lost, err := p.loginSurfaceLost(ctx, gate, since)
@@ -780,10 +780,24 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 }
 
 func (p *Pacer) loginSurfaceLost(ctx context.Context, gate job.HumanGateObservation, since time.Time) (bool, error) {
-	if len(gate.ClaimMemberJobIDs) != 1 {
+	if len(gate.ClaimMemberJobIDs) == 0 {
 		return false, nil
 	}
-	events, err := p.Jobs.JobEventsAfter(ctx, gate.ClaimMemberJobIDs[0], 0)
+	if gate.DetailJSON == job.SharedLoginGateDetail {
+		return p.Jobs.LoginGateIdle(ctx, gate, "")
+	}
+	owner := gate.ClaimMemberJobIDs[0]
+	if len(gate.ClaimMemberJobIDs) > 1 {
+		// Gate membership includes every eligible dependent, not just the
+		// surface that opened the gate. Only an unbound, expired lease
+		// identifies its former owner without guessing from member order.
+		var err error
+		owner, err = p.Jobs.ReleasedLoginOwner(ctx, gate.ScopeKey)
+		if err != nil || owner == "" || !slices.Contains(gate.ClaimMemberJobIDs, owner) {
+			return false, err
+		}
+	}
+	events, err := p.Jobs.JobEventsAfter(ctx, owner, 0)
 	if err != nil {
 		return false, err
 	}
@@ -791,8 +805,15 @@ func (p *Pacer) loginSurfaceLost(ctx context.Context, gate job.HumanGateObservat
 		switch event.Kind {
 		case job.AuthenticationClaimReservedEvent, "browser.auth_pending":
 			return false, nil
+		case "browser.provider_outcome":
+			if event.Detail["outcome"] == "human_auth_required" {
+				return false, nil
+			}
 		case job.AuthenticationClaimReleasedEvent:
-			return event.At.After(since) && event.Detail["claim_id"] == gate.ScopeKey && interruptedSurface(event), nil
+			if !event.At.After(since) || event.Detail["claim_id"] != gate.ScopeKey || !interruptedSurface(event) {
+				return false, nil
+			}
+			return p.Jobs.LoginGateIdle(ctx, gate, owner)
 		}
 	}
 	return false, nil
@@ -898,6 +919,10 @@ func (p *Pacer) nextCandidate(ctx context.Context, now time.Time, backedOff map[
 		}
 		if backedOff[action.JobID] {
 			skipped[SkipBackoff]++
+			continue
+		}
+		if holder, ok := p.Browser.(interface{ PacingHeld(string) bool }); ok && holder.PacingHeld(action.JobID) {
+			skipped["browser_held"]++
 			continue
 		}
 		row, err := p.Jobs.Get(ctx, action.JobID)

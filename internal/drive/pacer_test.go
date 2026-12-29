@@ -516,6 +516,57 @@ func TestAnOldSignInPauseClearsAndAnOperatorResumeHolds(t *testing.T) {
 	}
 }
 
+func TestPacerSharedLoginGate(t *testing.T) {
+	for _, mode := range []string{"shared grant", "shared wall", "live", "released", "renewed sibling", "old release"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t, true)
+			ctx := t.Context()
+			first := h.park("owner", "10.1000/owner", handoffKind)
+			second := h.park("sibling", "10.2000/sibling", handoffKind)
+			h.run()
+			h.settle(first)
+			when := store.Now()
+			detail := `{"source":"auth_pending"}`
+			if mode == "shared grant" || mode == "shared wall" {
+				detail = job.SharedLoginGateDetail
+			} else {
+				if _, err := h.jobs.ReserveAuthenticationEntryLease(ctx, job.AuthenticationEntryLeaseInput{
+					AuthenticationClaimID: "shared", LeaseID: "entry", OwnerID: first,
+					BrowserHolderGeneration: 1, LeaseUntil: time.Now().Add(time.Minute),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if mode != "live" {
+					if err := h.jobs.ExpireAuthenticationEntryLease(ctx, "shared", 1, "entry", job.ClaimReleaseBindDeadline); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "old release" {
+					when = store.Now()
+				}
+			}
+			if err := h.jobs.UpsertHumanGateObservation(ctx, job.HumanGateObservation{
+				ID: "login", GateType: job.HumanGateLogin, ScopeClass: string(job.HumanGateScopeAuthenticationClaim),
+				ScopeKey: "shared", ClaimMemberJobIDs: []string{second, first}, ObservationRevision: 1,
+				Status: job.HumanGateOpen, DetailJSON: detail, CreatedAt: when, UpdatedAt: when,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "shared wall" || mode == "renewed sibling" {
+				h.appendEventAt(second, "browser.auth_pending", h.clock.Add(time.Second))
+			}
+			h.run()
+			want := []string{first}
+			if mode == "shared grant" || mode == "released" {
+				want = append(want, second)
+			}
+			if got := h.browser.openedJobs(); !slices.Equal(got, want) {
+				t.Fatalf("opened %v, want %v; status %+v", got, want, h.status())
+			}
+		})
+	}
+}
+
 func TestPacerLostSignInSurface(t *testing.T) {
 	for _, tc := range []struct {
 		name, claim                    string

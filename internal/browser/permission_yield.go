@@ -18,6 +18,16 @@ type permissionOffer struct {
 	yielded bool
 }
 
+// PacingHeld excludes work the holder already owns from unattended focus.
+// A tabless queue entry can still benefit from a focus. A permission park
+// needs a grant, not another focus request. Explicit opens are unaffected.
+func (b *Bridge) PacingHeld(id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.focusPending[id] || b.offered[id] && !b.queuedOffers[id] ||
+		b.materializationOffered[id].CandidateID != "" || hasSettledDownload(b.pendingDownloads, id)
+}
+
 func (b *Bridge) resumePermissionOffer(msg *protocol.BrowserMessage) {
 	offer, ok := b.permissionOffers[msg.JobID]
 	if ok && msg.Seq > offer.seq {

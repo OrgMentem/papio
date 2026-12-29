@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"papio/internal/app"
+	"papio/internal/drive"
 	"papio/internal/protocol"
 )
 
@@ -17,6 +18,80 @@ func permissionYield(t *testing.T, offer *protocol.BrowserMessage) json.RawMessa
 	return inFrame(t, protocol.MsgJobAccept, offer.JobID, protocol.JobAcceptPayload{
 		Disposition: protocol.JobAcceptDispositionQueued, YieldOfferID: offer.MsgID,
 	})
+}
+
+func TestPacedFocusSkipsOwnedSurfacesDuringSessionRelease(t *testing.T) {
+	for _, authFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("return-first=%t", authFirst), func(t *testing.T) {
+			b, jobs, cfg, _ := newBridge(t)
+			cfg.Drive.Enabled = true
+			pacer := drive.Pacer{Jobs: jobs, Browser: b, Config: cfg}
+			for i := range 32 {
+				parkInstitutional(t, jobs, fmt.Sprintf("mixed-%d", i), handoffWork(), "")
+			}
+			msgs, _ := runSync(t, b, helloWithFeatures(t, "1.2.3", protocol.HandoffPermissionYieldFeature))
+			var offers []*protocol.BrowserMessage
+			for _, msg := range msgs {
+				if msg.Type == protocol.MsgJobOffer {
+					offers = append(offers, msg)
+				}
+			}
+			if len(offers) != 4 {
+				t.Fatalf("initial offers = %d", len(offers))
+			}
+			owner, driving, parked := offers[0], offers[1], offers[2]
+			queue := func(id string) json.RawMessage {
+				return inFrame(t, protocol.MsgJobAccept, id, protocol.JobAcceptPayload{Disposition: "queued"})
+			}
+			frames := []json.RawMessage{queue(driving.JobID), queue(parked.JobID)}
+			auth := func() {
+				frames = append(frames, inFrame(t, protocol.MsgAuthReturned, owner.JobID, map[string]any{"elapsed_ms": 100}))
+			}
+			if authFirst {
+				auth()
+			}
+			frames = append(frames, inFrame(t, protocol.MsgJobAccept, driving.JobID, protocol.JobAcceptPayload{}),
+				permissionYield(t, parked), queue(offers[3].JobID))
+			if !authFirst {
+				auth()
+			}
+			seen := map[string]bool{}
+			for _, offer := range offers {
+				seen[offer.JobID] = true
+			}
+			for range 40 {
+				msgs, _ = runSync(t, b, frames...)
+				frames = nil
+				for _, msg := range msgs {
+					if msg.Type != protocol.MsgJobOffer {
+						continue
+					}
+					if msg.JobID == owner.JobID || msg.JobID == driving.JobID || msg.JobID == parked.JobID {
+						t.Fatalf("replaced active or permission-held offer %s", msg.JobID)
+					}
+					seen[msg.JobID] = true
+					frames = append(frames, queue(msg.JobID))
+				}
+				if len(frames) > 2 {
+					t.Fatal("two active surfaces lost their slots")
+				}
+				if len(frames) == 0 {
+					break
+				}
+			}
+			if len(seen) != 32 || len(frames) != 0 {
+				t.Fatalf("drained %d jobs, %d replies left", len(seen), len(frames))
+			}
+			if err := pacer.RunDue(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			msgs, _ = runSync(t, b)
+			focus := firstOfType(msgs, protocol.MsgHandoffFocus)
+			if focus == nil || focus.JobID != offers[3].JobID || countType(msgs, protocol.MsgJobOffer) != 0 {
+				t.Fatalf("want focus only for oldest tabless sibling, got %v", msgs)
+			}
+		})
+	}
 }
 
 func TestPermissionYieldDrainsThirtyWithoutAuthReoffer(t *testing.T) {

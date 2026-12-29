@@ -190,6 +190,15 @@ func confirmedSharedSignInScene(t *testing.T) *sharedSignInScene {
 	return s
 }
 
+func TestSharedBindDoesNotCreateAPacedLoginWait(t *testing.T) {
+	s := confirmedSharedSignInScene(t)
+	paper := s.open(t, s.waiting[0], 5)
+	gate, found, err := s.b.authenticationClaimCurrentGateOccurrence(t.Context(), paper.bind.AuthenticationClaimID)
+	if err != nil || !found || gate.ID != paper.bind.GateOccurrenceID || gate.DetailJSON != job.SharedLoginGateDetail {
+		t.Fatalf("shared bind occurrence = %+v, found=%v err=%v", gate, found, err)
+	}
+}
+
 // One sign-in carries the institution's other papers on the same resolver route
 // without any adapter reading an article, while the first paper's tab is open.
 func TestConfirmedSignInReleasesEveryParkedPaperOnOneRoute(t *testing.T) {

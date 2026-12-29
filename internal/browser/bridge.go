@@ -2586,7 +2586,7 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 	// with no observation identity (ExtensionLifecycle review, 2026-08-21).
 	var gateOccurrenceID string
 	if authenticationClaimID != "" && profile != nil {
-		gateOccurrenceID, err = b.ensureAuthenticationClaimGateOccurrence(ctx, profile, authenticationClaimID, jobID, p.RequestID)
+		gateOccurrenceID, err = b.ensureAuthenticationClaimGateOccurrence(ctx, profile, authenticationClaimID, jobID, p.RequestID, sharedBy != "")
 		if err != nil || gateOccurrenceID == "" {
 			result.Outcome, result.Detail = "error", "authentication claim gate occurrence is unavailable"
 			return b.frameInstitutionalBind(jobID, result)
@@ -3424,15 +3424,20 @@ func (b *Bridge) authenticationClaimCurrentGateOccurrence(ctx context.Context, c
 // msg_id" rollover rule, ADR-0022 "Human gates are keyed to the
 // occurrence"). Only the arbitration reducer (authenticationClaim) calls
 // this; the observation reducer only ever reads the current occurrence.
-func (b *Bridge) ensureAuthenticationClaimGateOccurrence(ctx context.Context, profile *job.InstitutionProfile, claimID, jobID, requestID string) (string, error) {
+func (b *Bridge) ensureAuthenticationClaimGateOccurrence(ctx context.Context, profile *job.InstitutionProfile, claimID, jobID, requestID string, shared bool) (string, error) {
 	if row, ok, err := b.authenticationClaimCurrentGateOccurrence(ctx, claimID); err != nil {
 		return "", err
 	} else if ok && row.Status == job.HumanGateOpen {
 		return row.ID, nil
 	}
 	observationKey := evidenceObservationID("authentication_claim_grant", requestID, claimID)
-	if err := b.upsertProfileGate(ctx, observationKey, profile.ConfiguredName, jobID, job.HumanGateLogin, job.HumanGateOpen,
-		`{"source":"authentication_claim_request"}`); err != nil {
+	detail := `{"source":"authentication_claim_request"}`
+	if shared {
+		// The binding needs an occurrence for observation fencing, but
+		// this grant did not reserve a sign-in or observe a login wall.
+		detail = job.SharedLoginGateDetail
+	}
+	if err := b.upsertProfileGate(ctx, observationKey, profile.ConfiguredName, jobID, job.HumanGateLogin, job.HumanGateOpen, detail); err != nil {
 		return "", err
 	}
 	row, ok, err := b.authenticationClaimCurrentGateOccurrence(ctx, claimID)
@@ -3504,7 +3509,7 @@ func (b *Bridge) authenticationClaim(ctx context.Context, jobID string, p *proto
 	if b.sharedSignInEvidence(ctx, profile) != "" {
 		// The paper opens on its own surface and takes no slot: nobody is
 		// waiting at a sign-in page to focus instead.
-		occurrenceID, occErr := b.ensureAuthenticationClaimGateOccurrence(ctx, profile, claimID, jobID, requestID)
+		occurrenceID, occErr := b.ensureAuthenticationClaimGateOccurrence(ctx, profile, claimID, jobID, requestID, true)
 		if occErr != nil {
 			return response("error", "gate occurrence state is unavailable")
 		}
@@ -3530,7 +3535,7 @@ func (b *Bridge) authenticationClaim(ctx context.Context, jobID string, p *proto
 		if ownerErr != nil || !ok {
 			return response("error", "authentication entry lease state is unavailable")
 		}
-		occurrenceID, occErr := b.ensureAuthenticationClaimGateOccurrence(ctx, profile, claimID, jobID, requestID)
+		occurrenceID, occErr := b.ensureAuthenticationClaimGateOccurrence(ctx, profile, claimID, jobID, requestID, false)
 		if occErr != nil {
 			return response("error", "gate occurrence state is unavailable")
 		}
@@ -3570,7 +3575,7 @@ func (b *Bridge) authenticationClaim(ctx context.Context, jobID string, p *proto
 			GateOccurrenceID: occurrenceID, DependentCount: &dependents,
 		})
 	}
-	occurrenceID, occErr := b.ensureAuthenticationClaimGateOccurrence(ctx, profile, claimID, jobID, requestID)
+	occurrenceID, occErr := b.ensureAuthenticationClaimGateOccurrence(ctx, profile, claimID, jobID, requestID, false)
 	if occErr != nil {
 		return response("error", "gate occurrence state is unavailable")
 	}
@@ -8981,17 +8986,12 @@ func (b *Bridge) reofferInstitutionalSiblings(ctx context.Context, sourceJobID s
 		if claim != nil {
 			continue
 		}
-		wasOffered := b.offered[candidate.row.ID]
 		if err := b.jobs.RecordEvent(ctx, candidate.row.ID, "browser.handoff_reoffered",
 			map[string]any{"reason": "institutional_session_live"}); err != nil {
 			return err
 		}
-		if wasOffered {
-			delete(b.offered, candidate.row.ID)
-			delete(b.queuedOffers, candidate.row.ID)
-			delete(b.cancelSent, candidate.row.ID)
-			delete(b.cancelAnnounced, candidate.row.ID)
-		}
+		// Keep the old offer until dispatch. A drive, auth or permission
+		// frame later in this same batch can still take ownership of it.
 		available--
 		// An action first released after confirmation already gets the
 		// confirmed turn. A repeated return must not buy it another one.
@@ -12599,8 +12599,14 @@ jobLoop:
 		if (deferReoffers && b.reofferPending[id] || termsPending[id] || operatorClosed[id]) && !b.focusPending[id] {
 			continue
 		}
-		if hasSettledDownload(b.pendingDownloads, id) || b.offered[id] {
+		if hasSettledDownload(b.pendingDownloads, id) {
 			continue
+		}
+		if b.offered[id] {
+			if !b.reofferPending[id] || !b.queuedOffers[id] || inFlight[id] {
+				delete(b.reofferPending, id)
+				continue
+			}
 		}
 		if paused && !b.focusPending[id] {
 			continue
@@ -12781,6 +12787,7 @@ jobLoop:
 						out = append(out, frame)
 						b.noteBrowserOffer(action, protocol.MsgProviderDirectGetRequest)
 						b.offered[id] = true
+						delete(b.queuedOffers, id)
 						delete(b.permissionOffers, id)
 						delete(b.reofferPending, id)
 						slots--
@@ -12807,6 +12814,7 @@ jobLoop:
 		out = append(out, offer)
 		b.noteBrowserOffer(action, protocol.MsgJobOffer)
 		b.offered[row.ID] = true
+		delete(b.queuedOffers, row.ID)
 		delete(b.reofferPending, row.ID)
 		slots--
 	}
