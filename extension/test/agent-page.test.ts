@@ -671,6 +671,39 @@ function budgetPage() {
 const encodedSize = (observation: AgentPageObservation) =>
   new TextEncoder().encode(JSON.stringify({ page: observation.page, text: observation.text, controls: observation.controls })).length;
 
+test("duplicate controls retain nearby rendered text on a long page without exposing field or hidden content", async () => {
+  setup(`<main>${Array.from({ length: 140 }, (_, i) => `<p>Body ${i}</p>`).join("")}
+    <section><p>Article version</p><button>Open</button></section>
+    <section><p>Author version</p><button>Open</button></section>
+    <p id="note">Full text https://example.org/doc?token=SECRET</p>
+    <div hidden id="private">SECRET</div><textarea id="field">SECRET</textarea>
+    <button aria-describedby="private field note">Read</button></main>`);
+  const full = await observe();
+  expect(full.text).toHaveLength(120);
+  expect(full.text.slice(0, 3)).toEqual([
+    "Control 1: near Article version", "Control 2: near Author version",
+    "Control 4: Full text https://example.org/doc",
+  ]);
+  expect(JSON.stringify(full)).not.toContain("SECRET");
+  const small = await observe(900);
+  expect(encodedSize(small)).toBeLessThanOrEqual(900);
+  expect(small.text.some(line => line.startsWith("Control "))).toBe(false);
+});
+
+test("a changed menu relationship invalidates a plan even when labels and page text stay the same", async () => {
+  const win = setup(`<button aria-controls="formats">Formats</button>
+    <div id="formats"><button>Read online</button><button>Download</button></div>
+    <div id="other"><button>Print</button></div>`);
+  const before = await observe();
+  expect(before.text).toContain("Control 1: controls 2, 3");
+  win.document.querySelector("button")!.setAttribute("aria-controls", "other");
+  expect(await run({ op: "click", id: find(before, "Formats").id, revision: before.revision }))
+    .toEqual({ ok: false, reason: "stale" });
+  const after = await observe();
+  expect(after.controls).toEqual(before.controls);
+  expect(after.text).toContain("Control 1: controls 4");
+});
+
 test("budget trims options, then controls, then text, deterministically", async () => {
   setup(budgetPage(), "https://publisher.example/list");
   const full = await observe();

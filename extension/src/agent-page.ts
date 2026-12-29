@@ -480,6 +480,10 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       };
       const media = new Map<Element, { url: URL; file: boolean }>();
       const rawLines: { text: string; tier: number; index: number }[] = [];
+      // Only associate complete rendered lines. Never follow an ARIA reference
+      // back into raw DOM text (hidden nodes, fields and challenge contents).
+      const rendered = new Map<Element, string>();
+      let owner: Element | undefined;
       let buffer = "";
       let bufferHeading = false;
       let bufferContext: Context | undefined;
@@ -494,6 +498,10 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         buffer = "";
         bufferHeading = false;
         bufferContext = undefined;
+        if (line && owner && !context?.ref && !context?.muted && rendered.size < 4000 && !rendered.has(owner)) {
+          rendered.set(owner, line);
+        }
+        owner = undefined;
         if (!line || !context || rawLines.length >= 4000 || rawLines[rawLines.length - 1]?.text === line) return;
         const tier = context.ref ? 5 : heading ? (context.chrome ? 2 : 0)
           : context.overlay || context.alert || (!context.chrome && notice.test(line)) ? 0
@@ -724,7 +732,10 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
             const value = node.textContent ?? "";
             if (way && value.trim()) way.text.push(value);
             if ((!child.inControl || child.heading) && buffer.length < 4000) {
-              if (!bufferContext && value.trim()) bufferContext = context;
+              if (value.trim()) {
+                if (!bufferContext) { bufferContext = context; owner = element; }
+                else if (owner !== element) owner = undefined;
+              }
               buffer += value;
             }
           } else if (node.nodeType === 1) walk(node as Element, child);
@@ -827,6 +838,52 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         targets.set(entry.control.id, entry.element);
         extras.push(entry.extra);
       }
+      // Positions survive a rerender that assigns new opaque ids. Count only
+      // controls the worker sends (it drops selects without options).
+      const visible = keptControls.filter(({ control }) => control.role !== "select" || control.options?.length);
+      const counts = new Map<string, number>();
+      for (const { control } of visible) counts.set(control.label, (counts.get(control.label) ?? 0) + 1);
+      const hints: string[] = [];
+      for (const [index, { element, control }] of visible.entries()) {
+        if (hints.length >= 16) break;
+        const root = element.getRootNode() as Document | ShadowRoot;
+        const description = element.getAttribute("aria-describedby")?.trim().split(/\s+/, 4);
+        const parts: string[] = [];
+        for (const id of description ?? []) {
+          const node = root.getElementById(id);
+          const line = node && rendered.get(node);
+          if (line && !parts.includes(line)) parts.push(line);
+        }
+        if (!parts.length && counts.get(control.label)! > 1) {
+          const sibling = element.previousElementSibling;
+          const line = sibling && rendered.get(sibling);
+          if (line) parts.push(`near ${line}`);
+        }
+        const target = element.getAttribute("aria-controls") || element.getAttribute("popovertarget");
+        if (target) {
+          const panel = root.getElementById(target);
+          if (panel) {
+            const related = visible.flatMap((entry, i) => i !== index && panel.contains(entry.element) ? [i + 1] : []);
+            if (related.length) parts.unshift(`controls ${related.slice(0, 8).join(", ")}`);
+          }
+        }
+        if (!parts.length) continue;
+        const hint = cut(`Control ${index + 1}: ${parts.join("; ")}`, 240);
+        const cost = size(hint) + (text.length || hints.length ? 1 : 0);
+        // Prefer relationships to late body prose, never to controls or notices.
+        if (text.length + hints.length >= 120) {
+          let last = keptLines.length - 1;
+          while (last >= 0 && keptLines[last]!.tier < 3) last--;
+          if (last < 0 || total + cost > maxBytes + size(text[last]) + 1) continue;
+          total -= size(text[last]) + 1;
+          keptLines.splice(last, 1);
+          text.splice(last, 1);
+        }
+        if (total + cost > maxBytes) continue;
+        hints.push(hint);
+        total += cost;
+      }
+      text.unshift(...hints);
       const source = JSON.stringify([current.document, where.href, document.baseURI, doi, gate ?? "", password, page, text, controls, extras]);
       const forms = Array.from(document.forms);
       const usernameForms = usernames.map(field => field.closest("form")).filter(signInForm);
