@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Export a relative, job-numbered timeline from a completed cohort's events.
+
+Usage: python3 scripts/cohort-trace.py REPORT.json DATA/papio.db > trace.json
+Only local files are read. Event order follows the database, not wall-clock time.
+This reconstructs the recorded handoffs, not unobserved DOM or network actions.
+"""
+
+import argparse
+from collections import Counter
+from contextlib import closing
+from datetime import datetime
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+
+# Never forward arbitrary database strings (including event names and reasons).
+EVENTS = set('''handoff_offered handoff_reoffered job_accept auth_pending auth_returned
+    authentication_claim_reserved authentication_claim_released challenge_cleared
+    error provider_outcome agent_decision_requested agent_decision_completed
+    agent_gate_refused download_started download_complete page_capture
+    provider_drive_epoch_started provider_drive_epoch_result sign_in_shared
+    institutional_effect_authorized institutional_effect_result'''.split())
+REASONS = set('''bind_deadline reservation_deadline provider_permission_missing
+    provider_permission_lost challenge_blocked ui_changed no_entitlement
+    budget_exhausted credentials_required model_blocked success unknown
+    job_terminal rate_limited cancelled decision institutional_session_live'''.split())
+
+
+def stamp(value):
+    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+
+def classify(kind, detail):
+    if kind == 'drive.paced_open':
+        return 'paced_open', {}
+    event = kind.removeprefix('browser.')
+    if not kind.startswith('browser.') or event not in EVENTS:
+        return None
+    if event == 'job_accept':
+        disposition = detail.get('disposition')
+        if disposition == 'queued':
+            return ('permission_yield' if detail.get('yield_offer_id') else 'queued'), {}
+        if disposition in (None, '', 'driving'):
+            return 'driving', {}
+        return 'unknown_accept', {}
+    if event == 'download_complete' and 'download_id' not in detail:
+        return 'adoption_event', {}
+    fields = {k: detail[k] for k in ('requires_auth', 'bound', 'effect_in_flight')
+              if isinstance(detail.get(k), bool)}
+    for key in ('code', 'reason', 'outcome', 'gate'):
+        if isinstance(detail.get(key), str) and detail[key] in REASONS:
+            fields[key] = detail[key]
+    return event, fields
+
+
+def trace(report, database):
+    start, end = stamp(report['started_at']), stamp(report['finished_at'])
+    jobs = [r['job_id'] for r in report['results']]
+    if not jobs or not all(isinstance(j, str) and j for j in jobs) or len(set(jobs)) != len(jobs):
+        raise ValueError('need a complete panel with distinct job IDs')
+    if end < start:
+        raise ValueError('negative run duration')
+    index = {job: i for i, job in enumerate(jobs, 1)}
+    counts = [Counter() for _ in jobs]
+    seen = set()
+    timeline = []
+    marks = ','.join('?' for _ in jobs)
+    sql = f'SELECT job_id, at, kind, detail_json FROM events WHERE job_id IN ({marks}) ORDER BY seq'
+    with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        for job, at, kind, payload in db.execute(sql, jobs):
+            when = stamp(at)
+            # Report boundaries have whole-second precision. Include the final second.
+            if when < start or (when if end.microsecond else when.replace(microsecond=0)) > end:
+                continue
+            seen.add(job)
+            detail = json.loads(payload) if payload else {}
+            if not isinstance(detail, dict):
+                raise ValueError('expected an object for event details')
+            entry = classify(kind, detail)
+            if not entry:
+                continue
+            event, fields = entry
+            number = index[job]
+            counts[number - 1][event] += 1
+            timeline.append(dict(ms=round((when-start).total_seconds()*1000), job=number, event=event, **fields))
+    if len(seen) != len(jobs):
+        raise ValueError(f'events missing for {len(jobs)-len(seen)} jobs; check database and retention')
+    # A result freezes at observation, but siblings can keep the run open.
+    # Keep both scopes visible instead of silently overwriting the result.
+    differences = []
+    for i, (row, count) in enumerate(zip(report['results'], counts), 1):
+        snapshot = row.get('browser_queue') or {}
+        for event, key in [('driving', 'driving_accepts'), ('queued', 'queued_accepts'),
+                           ('auth_pending', 'auth_pending'), ('permission_yield', 'permission_yields')]:
+            value = snapshot.get(key)
+            if type(value) is int and value != count[event]:
+                differences.append(dict(job=i, event=event, snapshot=value, run=count[event]))
+    return dict(schema=1, jobs=len(jobs), events=timeline, snapshot_differences=differences,
+                run_queued_only=[i for i, c in enumerate(counts, 1) if c['queued'] and not c['driving']],
+                repeated_auth=[i for i, c in enumerate(counts, 1) if c['auth_pending'] > 1])
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('report', type=Path)
+    parser.add_argument('database', type=Path)
+    args = parser.parse_args()
+    try:
+        result = trace(json.loads(args.report.read_text()), args.database)
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        parser.error(str(exc))
+    json.dump(result, sys.stdout, indent=2)
+    print()
