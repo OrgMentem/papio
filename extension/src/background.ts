@@ -4923,6 +4923,7 @@ export class Bridge {
     if (!job || job.tab_id !== observed.tab_id || job.offered_at !== observed.offered_at ||
         job.generic_drive_epoch?.drive_attempt_id !== observed.generic_drive_epoch?.drive_attempt_id ||
         job.download_initiated || this.downloads.has(jobID)) return;
+    const offer = this.permissionOffers.get(jobID);
     const remembered = rememberBlockedPublisher(host);
     const newHost = !this.currentBlockedProviderHosts().includes(host);
     const driving = this.handoffDrives.get(jobID)?.tabID === job.tab_id;
@@ -4946,7 +4947,7 @@ export class Bridge {
     }));
     // The store changes synchronously. Announce the transition before any
     // await can replace this offer or let another drive reclaim the slot.
-    if (driving && !job.handoffAckPending && this.permissionOffers.get(jobID)?.accepted &&
+    if (driving && !job.handoffAckPending && offer?.accepted &&
         this.hasCurrentHello() && this.helloRole === "holder")
       this.sendJobAccept(jobID);
     await saved;
@@ -4962,7 +4963,8 @@ export class Bridge {
     if (reported) return;
     if (newHost) await this.syncConnectionBadge();
     const prior = await observedPublisherHosts();
-    if (findByJob(this.store, jobID)?.blocked_provider_host !== host) return;
+    if (findByJob(this.store, jobID)?.blocked_provider_host !== host ||
+        this.permissionOffers.get(jobID) !== offer) return;
     // The existing error frame records only the code. Keep the tab live.
     if (this.hasCurrentHello() && this.helloRole === "holder") {
       this.send("error", {
@@ -5371,7 +5373,11 @@ export class Bridge {
         return reusedTabID;
       }
     }
-    if (options.jobId !== undefined) {
+    // A one-use link needs its own private birth record and materialization
+    // callback. A public page left by a previous route cannot supply either.
+    const detachedRoute = job?.requires_auth === true && job.tab_id < 0 &&
+      options.purpose === "handoff" && !options.explicit;
+    if (options.jobId !== undefined && !options.privateLedgerURL) {
       const ledger = await this.surfaces.snapshotTabLedger();
       const ledgerIDs = new Set(
         Object.keys(ledger)
@@ -5412,7 +5418,8 @@ export class Bridge {
           // A provider's child is the provider's page, not a route papio
           // drives; a new drive retires it rather than renavigating it.
           entry.purpose === PROVIDER_CHILD_PURPOSE ||
-          entry.job_id !== options.jobId
+          entry.job_id !== options.jobId ||
+          (detachedRoute && entry.browser_epoch !== this.surfaces.browserEpoch)
         )
           continue;
         const trackedCandidate = findByTab(this.store, candidate.id);
@@ -5437,15 +5444,35 @@ export class Bridge {
           : undefined;
     if (reusable?.id !== undefined) {
       const shouldNavigate =
-        (options.purpose === "redrive" || options.purpose === "reoffer") &&
+        (options.purpose === "redrive" || options.purpose === "reoffer" || detachedRoute) &&
         (reusable.url === undefined ||
           normalizeManagedTabURL(reusable.url) !==
             normalizeManagedTabURL(options.url));
-      try {
-        if (shouldNavigate && this.deps.tabs.update !== undefined) {
-          if (job?.requires_auth === true) await this.markSignInRoute(job.job_id);
+      if (shouldNavigate && job?.requires_auth === true) await this.markSignInRoute(job.job_id);
+      // A tabless route can recover its previous tab from the birth ledger.
+      // A different page in that tab is not evidence that the new route ran.
+      if (detachedRoute) {
+        const surface = await this.handoffSurface();
+        const entry = (await this.surfaces.snapshotTabLedger())[String(reusable.id)];
+        const live = await this.deps.tabs.get(reusable.id).catch(() => undefined);
+        const current = findByJob(this.store, job.job_id);
+        if (!entry || entry.job_id !== job.job_id || entry.browser_epoch !== this.surfaces.browserEpoch ||
+            surfaceIsCeded(entry) || entry.content || live?.id !== reusable.id || live.pinned || live.pendingUrl ||
+            live.url !== reusable.url || this.movedOutOfHandoffSurface(live, surface) ||
+            current?.tab_id !== -1 || current.requires_auth !== true || current.offered_at !== job.offered_at ||
+            this.offerURLs.get(job.job_id) !== options.url || !this.hasDelegatedAuthority(current) ||
+            !this.institutionalAuthGateOpen() || this.signInLatched(current)) return undefined;
+      }
+      if (shouldNavigate) {
+        if (!this.deps.tabs.update) return undefined;
+        // Do not acknowledge a drive on the old page if navigation fails.
+        try {
           await this.deps.tabs.update(reusable.id, { url: options.url });
+        } catch {
+          return undefined;
         }
+      }
+      try {
         if (options.focusExisting !== false) {
           await this.focusManagedTab(reusable.id, {
             ...reusable,
@@ -6064,7 +6091,6 @@ export class Bridge {
     this.signInYieldedDrives.add(jobID);
     this.releaseHandoffDrive(jobID);
     await this.signIn.markYielded(jobID);
-    await this.drainHandoffDriveQueue();
     await this.releaseQueuedHandoffs();
   }
 
@@ -16612,7 +16638,6 @@ export class Bridge {
     this.drainPendingSignInReissues();
     void this.drainPendingAuthReloads();
     void this.drainPendingSessionSignIns();
-    void this.drainHandoffDriveQueue();
     void this.releaseQueuedHandoffs();
     void this.drainPendingMaterializations();
     void this.drainPendingDirectGets();
@@ -19400,6 +19425,17 @@ export class Bridge {
       await this.upsertJobWithOffer(parked, openurl);
       this.sendJobAccept(jobID);
       return;
+    }
+    // A resolver fallback replaces an untested link. It is not permission
+    // to resume the link's page. Run the new route through ordinary admission
+    // (including cold sign-in, presence, and capacity) even after worker sleep.
+    if (existing?.blocked_provider_host && existing.requires_auth === false && requiresAuth === true &&
+        !existing.download_initiated && !this.downloads.has(jobID) &&
+        !existing.challenge_blocked && !existing.manual_delivery_required &&
+        !this.materializationCorrelation(jobID)) {
+      this.releaseHandoffDrive(jobID);
+      this.classifyRetries.delete(jobID);
+      existing = undefined;
     }
     const freshLinks = this.supportsFreshHandoffLinks();
     const offerOrigin = this.offerEvidenceOrigin(

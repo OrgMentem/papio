@@ -9971,6 +9971,57 @@ test("a negotiated permission park needs a fresh offer after sleep and ignores t
     .toEqual([{ disposition: "queued", yield_offer_id: "offer_after_sleep" }, {}]);
 });
 
+for (const mode of ["cold", "warm", "busy", "pinned", "navigation failure"] as const) {
+  test(`a ${mode} resolver fallback replaces the permission park without reviving the old route`, async () => {
+    const id = "job_route_fallback";
+    const resolver = "https://resolver.example.edu";
+    const h = makeHarness({
+      ...emptyStore(),
+      authEvidenceByOrigin: mode === "cold" ? {} : { [resolver]: 1_700_000_000_000 },
+    });
+    installManagedTabLedger(h, {});
+    h.deps.adapterSpecs.push(PROVIDER_ADAPTER);
+    h.deps.permissions.contains = async () => false;
+    await h.bridge.start();
+    await h.port.inbound(helloAck({
+      features: ["handoff_permission_yield_v1", "handoff_link_v1", AUTH_CLAIM],
+      resolver_origins: [resolver],
+    }));
+    await h.port.inbound(noSignInOffer(id));
+    const tab = trackedTab(h, id);
+    if (mode === "busy") await h.port.inbound(noSignInOffer("job_other"));
+    await h.tabs.completeNavigation(tab, `https://${PROVIDER_HOST}/stable/article`);
+    expect(findByJob(h.backend.store, id)?.blocked_provider_host).toBe(PROVIDER_HOST);
+    const url = `${resolver}/openurl?fallback=1`;
+    if (mode === "pinned") h.tabs.seed({ ...h.tabs.snapshot(tab), id: tab, pinned: true });
+    if (mode === "navigation failure") h.deps.tabs.update = async () => { throw new Error("tab closed"); };
+    const before = h.frames().length;
+    await offerRequiringAuth(h, id, ["resolver.example.edu"], url);
+    if (mode === "pinned" || mode === "navigation failure") {
+      expect(h.tabs.navigations).toEqual([]);
+      expect(h.frames().slice(before).filter(f => f.type === "job_accept")).toEqual([]);
+      await h.port.inbound(noSignInOffer("job_after_failed_route"));
+      expect(trackedTab(h, "job_after_failed_route")).toBeGreaterThanOrEqual(0);
+      return;
+    }
+    expect(findByJob(h.backend.store, id)?.blocked_provider_host).toBeUndefined();
+    if (mode !== "warm") {
+      expect(h.tabs.navigations).toEqual([]);
+      expect(findByJob(h.backend.store, id)?.tab_id).toBe(-1);
+      expect(h.frames().filter(f => f.type === "job_accept" && f.job_id === id).at(-1)?.payload)
+        .toEqual({ disposition: "queued" });
+    }
+    if (mode === "cold") {
+      expect(findByJob(h.backend.store, id)?.engagement_required).toBe(true);
+      return;
+    }
+    if (mode === "busy") await h.bridge.requestCancel("job_other");
+    expect(h.tabs.navigations).toEqual([{ tabID: tab, url }]);
+    expect(trackedTab(h, id)).toBe(tab);
+    expect(h.frames().filter(f => f.type === "job_accept" && f.job_id === id).at(-1)?.payload).toEqual({});
+  });
+}
+
 test("a due fallback takes a turn between FIFO drives and releases its provider lease on denial", async () => {
   const { h, access, article } = await permissionPark([], false,
     ["job_fifo_a", "job_fifo_b"], ["job_due_a", "job_due_b"]);
