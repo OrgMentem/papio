@@ -179,6 +179,86 @@ func TestPacerWatchdogRestartsAndRotates(t *testing.T) {
 	}
 }
 
+func TestPacerRotationOnOneClockTick(t *testing.T) {
+	h := newHarness(t, true)
+	first := h.park("wr_first", "10.1000/first", handoffKind)
+	second := h.park("wr_second", "10.1000/second", handoffKind)
+	h.run()
+	if _, err := h.jobs.S.DB().Exec(`UPDATE human_actions SET created_at =
+		(SELECT at FROM events WHERE kind = ?)`, PacedOpenEvent); err != nil {
+		t.Fatal(err)
+	}
+	h.clock = h.clock.Add(h.pacer.Config.Drive.EffectiveJobBackoff())
+	h.run()
+	if got := h.browser.openedJobs(); !slices.Equal(got, []string{first, second}) {
+		t.Fatalf("repeated the first turn on a timestamp tie: %v", got)
+	}
+}
+
+func TestPacerWaitDoesNotDependOnOldPolicy(t *testing.T) {
+	h := newHarness(t, true)
+	first := h.park("wr_first", "10.1000/first", handoffKind)
+	second := h.park("wr_second", "10.1000/second", handoffKind)
+	h.run()
+	if _, err := h.jobs.S.DB().Exec(`UPDATE jobs SET policy_json = '{' WHERE id = ?`, first); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.status().InFlight; got == nil || got.JobID != first {
+		t.Fatalf("lost a live wait: %+v", got)
+	}
+	h.clock = h.clock.Add(h.pacer.Config.Drive.EffectiveSettle())
+	h.run()
+	if got := h.browser.openedJobs(); !slices.Equal(got, []string{first, second}) {
+		t.Fatalf("unreadable policy wedged the drive: %v", got)
+	}
+}
+
+func TestPacerManualRedriveTracksOnlyItsOwnHandoff(t *testing.T) {
+	h := newHarness(t, true)
+	ctx := t.Context()
+	first := h.park("wr_manual", "10.1000/manual", manualDownloadKind)
+	second := h.park("wr_peer", "10.1000/peer", handoffKind)
+	h.run()
+	if got := h.status().InFlight; got == nil || got.JobID != first {
+		t.Fatalf("lost the redriven handoff: %+v", got)
+	}
+	actions, err := h.jobs.ListOpenHumanActionsForJobs(ctx, []string{first})
+	if err != nil || len(actions) != 1 {
+		t.Fatalf("redriven handoff: %+v, %v", actions, err)
+	}
+	if err := h.jobs.ResolveHumanAction(ctx, actions[0].ID, "resolved"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.jobs.OpenHumanAction(ctx, first, handoffKind, "replacement", job.Access(true, "paywall")); err != nil {
+		t.Fatal(err)
+	}
+	h.run()
+	if got := h.browser.openedJobs(); !slices.Equal(got, []string{first, second}) {
+		t.Fatalf("replacement inherited the manual wait: %v", got)
+	}
+}
+
+func TestPacerDoesNotRedriveAReplacementAtTheSameRevision(t *testing.T) {
+	h := newHarness(t, true)
+	ctx := t.Context()
+	id := h.park("wr_manual", "10.1000/manual", manualDownloadKind)
+	next := h.status().Next
+	if err := h.jobs.ResolveHumanAction(ctx, next.ActionID, "resolved"); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := h.jobs.OpenHumanAction(ctx, id, manualDownloadKind, "replacement", job.Access(true, "paywall"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.pacer.open(ctx, h.clock, *next); err != nil {
+		t.Fatal(err)
+	}
+	open, err := h.jobs.ListOpenHumanActionsForJobs(ctx, []string{id})
+	if err != nil || len(open) != 1 || open[0].ID != replacement || len(h.browser.opened) != 0 {
+		t.Fatalf("stale redrive changed the replacement: %+v, %v", open, err)
+	}
+}
+
 func TestPacerRotationOutlivesRecentHistory(t *testing.T) {
 	h := newHarness(t, true)
 	first := h.park("wr_repeat", "10.1000/repeat", handoffKind)

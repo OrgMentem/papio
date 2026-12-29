@@ -308,7 +308,12 @@ func (js *Store) redriveInstitutionalHandoff(ctx context.Context, jobID string, 
 			return 0, err
 		}
 	}
-	detail, err := json.Marshal(map[string]any{"reason": "operator_redrive", "action_id": actionID, "action_revision": actionRevision})
+	// A paced open records the spent action before this transaction. Record
+	// its successor here so a restart can distinguish it from a later handoff.
+	detail, err := json.Marshal(map[string]any{
+		"reason": "operator_redrive", "action_id": actionID, "action_revision": actionRevision,
+		"handoff_action_id": fresh, // zero when the job returned to resolving
+	})
 	if err != nil {
 		return 0, err
 	}

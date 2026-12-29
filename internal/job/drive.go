@@ -50,6 +50,29 @@ func (js *Store) PacingHistory(ctx context.Context, kind string) ([]EventRecord,
 		) ORDER BY seq DESC`, kind, kind)
 }
 
+// PacedHandoffState checks the job and the exact surface in one snapshot.
+// The wait must not depend on decoding a past job's policy or metadata.
+// Older redrives did not record a successor, so only those still match any
+// open handoff on the job.
+func (js *Store) PacedHandoffState(ctx context.Context, jobID string, actionID int64, manual bool) (awaiting, open bool, err error) {
+	err = js.S.DB().QueryRowContext(ctx, `
+		SELECT j.state = 'awaiting_human', EXISTS (
+			SELECT 1 FROM human_actions a
+			WHERE a.job_id = j.id AND a.kind = 'openurl_handoff' AND a.status = 'open'
+			  AND (? = 0 OR a.id = CASE WHEN ? THEN (
+				SELECT COALESCE(json_extract(e.detail_json,'$.handoff_action_id'), a.id)
+				FROM events e WHERE e.job_id = j.id AND e.kind = 'job.retry_requested'
+				  AND json_extract(e.detail_json,'$.reason') = 'operator_redrive'
+				  AND json_extract(e.detail_json,'$.action_id') = ?
+				ORDER BY e.seq DESC LIMIT 1
+			  ) ELSE ? END)
+		) FROM jobs j WHERE j.id = ?`, actionID, manual, actionID, actionID, jobID).Scan(&awaiting, &open)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	return awaiting, open, err
+}
+
 // LatestSystemEvent returns the newest jobless event whose kind is one of
 // kinds. The system rows are reached through the job_id index's NULL prefix.
 func (js *Store) LatestSystemEvent(ctx context.Context, kinds ...string) (EventRecord, bool, error) {

@@ -3,7 +3,6 @@ package drive
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -317,8 +316,8 @@ func (p *Pacer) open(ctx context.Context, now time.Time, next Candidate) error {
 		return err
 	}
 	if next.Action == manualDownloadKind {
-		fresh, err := p.Jobs.RedriveInstitutionalHandoff(ctx, next.JobID, next.revision,
-			p.Config.OpenURLBaseFor, isOAHandoff, false, app.InstitutionalOpenURLHandoffDetail)
+		err := p.Jobs.RedriveFromAction(ctx, next.JobID, next.ActionID, next.revision,
+			p.Config.OpenURLBaseFor, isOAHandoff, app.InstitutionalOpenURLHandoffDetail)
 		if err != nil {
 			// The check and the redrive share one precondition set, so this is
 			// a race with the browser or the operator. The paced open event
@@ -329,12 +328,11 @@ func (p *Pacer) open(ctx context.Context, now time.Time, next Candidate) error {
 			}
 			return err
 		}
-		if fresh == 0 {
-			// The redrive returned the job to resolving: an open-access manual
-			// download, or a library route already proved empty. There is no
-			// handoff to surface; resolving re-derives the open-access handoff,
-			// which the bridge offers like any other, or settles the job.
-			return nil
+		// A spent route can return to resolving without opening a handoff.
+		// Do not focus a later action if the browser already moved on.
+		awaiting, open, err := p.Jobs.PacedHandoffState(ctx, next.JobID, next.ActionID, true)
+		if err != nil || !awaiting || !open {
+			return err
 		}
 	}
 	queued, live, err := OpenHandoffs(ctx, p.Browser, p.Jobs, []string{next.JobID}, Principal)
@@ -703,19 +701,20 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 		block(BlockHolderAbsent)
 	}
 
-	backedOff := map[string]bool{}
-	lastTurn := map[string]string{}
+	lastTurn := map[string]pacedTurn{}
 	for _, open := range opens {
-		if _, seen := lastTurn[open.JobID]; !seen {
-			lastTurn[open.JobID] = store.FormatTime(open.At)
-		}
 		age := now.Sub(eventTime(open, "opened_at"))
 		if age < time.Hour {
 			eval.OpensLastHour++
 		}
-		if age < cfg.EffectiveJobBackoff() {
-			backedOff[open.JobID] = true
+		turn, seen := lastTurn[open.JobID]
+		if !seen {
+			turn.at, turn.seq = store.FormatTime(open.At), open.Seq
 		}
+		if age < cfg.EffectiveJobBackoff() {
+			turn.backedOff = true
+		}
+		lastTurn[open.JobID] = turn
 	}
 	if eval.OpensLastHour >= eval.MaxOpensPerHour {
 		block(BlockRateLimit)
@@ -735,7 +734,7 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 		block(BlockSignInPending)
 	}
 
-	next, err := p.nextCandidate(ctx, now, backedOff, lastTurn, eval.Skipped)
+	next, err := p.nextCandidate(ctx, now, lastTurn, eval.Skipped)
 	if err != nil {
 		return eval, err
 	}
@@ -819,24 +818,16 @@ func (p *Pacer) progress(ctx context.Context, now time.Time, open job.EventRecor
 			queued = false
 		}
 	}
-	row, err := p.Jobs.Get(ctx, open.JobID)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && row.State != job.StateAwaitingHuman) {
+	kind, _ := open.Detail["action"].(string)
+	id, _ := open.Detail["action_id"].(float64)
+	awaiting, active, err := p.Jobs.PacedHandoffState(ctx, open.JobID, int64(id), kind == manualDownloadKind)
+	if err != nil {
+		return nil, "", err
+	}
+	if !awaiting {
 		return nil, "job_departed", nil
 	}
-	if err != nil {
-		return nil, "", err
-	}
-	actions, err := p.Jobs.ListOpenHumanActionsForJobs(ctx, []string{open.JobID})
-	if err != nil {
-		return nil, "", err
-	}
-	kind, _ := open.Detail["action"].(string)
-	id, known := open.Detail["action_id"].(float64)
-	// A manual redrive creates a new handoff. Its original action ID
-	// names the manual download, not the surface the browser receives.
-	if !slices.ContainsFunc(actions, func(a job.HumanAction) bool {
-		return a.Kind == handoffKind && (kind == manualDownloadKind || !known || a.ID == int64(id))
-	}) {
+	if !active {
 		return nil, "action_departed", nil
 	}
 	cfg := p.config().Drive
@@ -894,18 +885,31 @@ func queuedReservationLapsed(events []job.EventRecord, openSeq int64, cutoff tim
 	return false
 }
 
+type pacedTurn struct {
+	at        string
+	seq       int64
+	backedOff bool
+}
+
 // Each attempted open rejoins the tail. A backoff shorter than the time
 // to drain the backlog must not let the same few actions monopolize it.
-func (p *Pacer) nextCandidate(ctx context.Context, now time.Time, backedOff map[string]bool, lastTurn map[string]string, skipped map[string]int) (*Candidate, error) {
+func (p *Pacer) nextCandidate(ctx context.Context, now time.Time, lastTurn map[string]pacedTurn, skipped map[string]int) (*Candidate, error) {
 	actions, err := p.Jobs.ListHumanActions(ctx, true)
 	if err != nil {
 		return nil, err
 	}
 	slices.SortStableFunc(actions, func(a, b job.HumanAction) int {
-		if c := strings.Compare(max(a.CreatedAt, lastTurn[a.JobID]), max(b.CreatedAt, lastTurn[b.JobID])); c != 0 {
+		left, right := lastTurn[a.JobID], lastTurn[b.JobID]
+		if c := strings.Compare(max(a.CreatedAt, left.at), max(b.CreatedAt, right.at)); c != 0 {
 			return c
 		}
+		// A coarse clock can stamp both actions and the first turn alike.
+		// Untouched jobs (seq zero) still precede jobs that took a turn.
 		switch {
+		case left.seq < right.seq:
+			return -1
+		case left.seq > right.seq:
+			return 1
 		case a.ID < b.ID:
 			return -1
 		case a.ID > b.ID:
@@ -940,7 +944,7 @@ func (p *Pacer) nextCandidate(ctx context.Context, now time.Time, backedOff map[
 			skipped[SkipDuplicateOnJob]++
 			continue
 		}
-		if backedOff[action.JobID] {
+		if lastTurn[action.JobID].backedOff {
 			skipped[SkipBackoff]++
 			continue
 		}
