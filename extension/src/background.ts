@@ -275,11 +275,15 @@ import {
 } from "./surface-lifecycle";
 import { ToastDelivery } from "./toast-delivery";
 import {
+  downloadRoute, isDownloadRoute, pendingJobFor, trackedJobFor, pendingGrabIDFor, trackedGrabFor,
+} from "./download-tracking";
+import {
   SignInLifecycle,
   type PresenceState,
   type SignInReissueFence,
   type SignInSurfaceStorage,
 } from "./signin-surface";
+import { checkSignInReissue, clearSignInReissue, type SignInRouteState } from "./signin-reissue";
 
 export const NATIVE_HOST = "com.orgmentem.papio";
 const CHROME_PDF_VIEWER_HOST = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
@@ -1802,41 +1806,6 @@ interface AgentJobState {
   agent_lane_wait?: { key: string; until: number };
 }
 
-/** "One unresolved sign-in per institution", persisted on the job. */
-interface SignInRouteState {
-  /** Set when papio opens or renavigates a requires-auth job's route;
-   * cleared when its tab settles on a page that is not a sign-in page. */
-  signin_route_at?: number | undefined;
-  /** The last top-frame commit in the waiting tab after its wait began:
-   * the sign-in made progress. */
-  signin_progress_at?: number | undefined;
-  /** This wait already re-issued its route once from a dead
-   * identity-provider page. */
-  signin_dead_reissued?: true | undefined;
-  /** This sign-in occurrence already removed its dead identity-provider
-   * host's cookies, by the dead-page re-issue or the stale-request re-drive:
-   * at most one removal per occurrence across both. */
-  signin_cookies_cleared?: true | undefined;
-  /** An unconfirmed agent wait or a terminal error after the one reissue.
-   * Keep the tab for the person without holding the institution's latch.
-   * A new sign-in page confirms the wait again. */
-  signin_unconfirmed?: true | undefined;
-  /** The wait began at an IdP URL. A completed page off the IdP can
-   * recover a missed commit, unlike a wait on a publisher form or a
-   * daemon-held park that may still show the original provider page. */
-  signin_idp_wait?: true | undefined;
-  /** A second wait on the same offer can be a relay cycling through
-   * different tickets. Require a quiet landing before another return. */
-  signin_repeat?: true | undefined;
-  /** The waiting tab committed a page off the identity provider and its
-   * settle check has not decided yet. The check's timer dies with the worker;
-   * recoverSignInWaits starts it again while this stands. */
-  signin_settle_owed?: true | undefined;
-  /** A stale re-issue was decided and the route has not navigated yet: the
-   * surface as it looked then. Kept until the navigation, or until the
-   * surface no longer matches. */
-  signin_reissue?: SignInReissueFence | undefined;
-}
 
 /** The provider-drive bound, persisted on the job that holds the slot. Its
  * timer dies with the worker; the clock must not, or a worker that keeps
@@ -2446,39 +2415,6 @@ function parseExpected(
   };
 }
 
-/** Compare only the stable, non-secret part of a provider download URL.
- * Chrome may normalize a signed query before onDeterminingFilename fires. */
-function sameDownloadRoute(a: string, b: string): boolean {
-  try {
-    const left = new URL(a);
-    const right = new URL(b);
-    return left.origin === right.origin && left.pathname === right.pathname;
-  } catch {
-    return false;
-  }
-}
-
-/** The origin-and-pathname key `sameDownloadRoute` compares, with the query and
- * fragment dropped. A provider delivery URL signs its query, so this is the only
- * part of it that may be written to extension storage. */
-function downloadRoute(url: string): string | undefined {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
-      return undefined;
-    return `${parsed.origin}${parsed.pathname}`;
-  } catch {
-    return undefined;
-  }
-}
-
-/** True when a persisted value is a route this worker generation may act on: a
- * bare origin and path. Anything carrying a query, a fragment, credentials or a
- * non-web scheme was not written by `downloadRoute`, so it is rejected rather
- * than used as a steering key or re-persisted. */
-function isDownloadRoute(value: string): boolean {
-  return downloadRoute(value) === value;
-}
 
 function directEnvelopePath(
   pathname: string,
@@ -6187,35 +6123,13 @@ export class Bridge {
     await this.releaseQueuedHandoffs();
   }
 
-  /** Whether the decided re-issue may navigate `tabID` now. A surface that
-   * changed since the decision ends it: the operator moved the tab, looked at
-   * it, or has it in front of them. Every other no keeps it for
-   * recoverSignInWaits: the operator is away (a form loaded for nobody goes
-   * stale again), this session does not hold the bridge, or signed control
-   * withholds navigation. */
-  private async signInReissueAllowed(
-    jobID: string,
-    tabID: number,
-    fence: SignInReissueFence,
-  ): Promise<boolean> {
-    if (!(await this.signIn.operatorPresent())) return false;
-    let tab: TabInfo;
-    try {
-      tab = await this.deps.tabs.get(tabID);
-    } catch {
-      // A tab that is gone fails the fence once its removal is recorded.
-      return false;
-    }
-    // Typing into a tab that is already selected produces no activation and
-    // no navigation, so the fence cannot see it, and a reload would overwrite
-    // what the operator is entering. A tab in front of the operator is theirs
-    // to refresh; this repair is for the tab they are not looking at (same
-    // shape as drainPendingAuthReloads).
-    const stale = typeof tab.url === "string" && isAuthenticationURL(tab.url, findByJob(this.store, jobID)?.ezproxy_origin) &&
-      !(await this.tabInFrontOfOperator(tab)) &&
-      (await this.signIn.reissueFenceHolds(jobID, tabID, fence));
+  private async signInReissueAllowed(jobID: string, tabID: number, fence: SignInReissueFence): Promise<boolean> {
+    const decision = await checkSignInReissue(
+      this.signIn, this.deps, () => findByJob(this.store, jobID)?.ezproxy_origin, jobID, tabID, fence,
+    );
+    if (decision === "retry") return false;
     const job = findByJob(this.store, jobID);
-    if (!stale || job?.tab_id !== tabID || job.access_mode !== "delegated") {
+    if (decision === "cancel" || job?.tab_id !== tabID || job.access_mode !== "delegated") {
       await this.clearSignInReissue(jobID, fence);
       return false;
     }
@@ -6223,29 +6137,7 @@ export class Bridge {
   }
 
   private async clearSignInReissue(jobID: string, fence: SignInReissueFence): Promise<void> {
-    const cleared: SignInRouteState = { signin_reissue: undefined };
-    await this.update((s) => {
-      const held = (findByJob(s, jobID) as SignInRouteState | undefined)?.signin_reissue;
-      return held?.opened_at === fence.opened_at && held.last_navigation_at === fence.last_navigation_at &&
-        held.activity_at === fence.activity_at
-        ? patchJob(s, jobID, cleared as Partial<ActiveJob>)
-        : s;
-    });
-  }
-
-  /** Whether `tab` is selected in a focused, on-screen window. Unknown reads
-   * as in front: the operator may be there. */
-  private async tabInFrontOfOperator(tab: TabInfo): Promise<boolean> {
-    if (tab.active !== true) return false;
-    const windows = this.deps.windows;
-    if (windows === undefined || tab.windowId === undefined) return true;
-    try {
-      const win = await windows.get(tab.windowId);
-      if (win.state === "minimized") return false;
-      return win.focused !== false;
-    } catch {
-      return true;
-    }
+    await this.update((s) => clearSignInReissue(s, jobID, fence));
   }
 
   /** The operator came back to a sign-in tab whose form is presumed dead
@@ -15096,58 +14988,24 @@ export class Bridge {
   }
 
   private pendingJobFor(item: DownloadItemLike): string | undefined {
-    const observed = [item.url, item.finalUrl].filter(
-      (v): v is string => typeof v === "string",
-    );
-    const jobs = new Set<string>();
-    for (const [pendingURL, jobID] of this.pendingDownloadURLs) {
-      if (
-        observed.some(
-          (url) => url === pendingURL || sameDownloadRoute(url, pendingURL),
-        )
-      ) {
-        jobs.add(jobID);
-      }
-    }
-    return jobs.size === 1 ? jobs.values().next().value : undefined;
+    return pendingJobFor(item, this.pendingDownloadURLs);
   }
 
-  /** downloads.download may resolve with the ID before Chrome asks extensions
-   * to determine the filename. IDs are exact and contain no provider secret. */
   private trackedJobFor(downloadID: number): string | undefined {
-    let matched: string | undefined;
-    for (const [jobID, track] of this.downloads) {
-      if (!track.ids.has(downloadID)) continue;
-      if (matched !== undefined && matched !== jobID) return undefined;
-      matched = jobID;
-    }
-    return matched;
+    return trackedJobFor(downloadID, this.downloads);
   }
+
   private pendingGrabIDFor(item: DownloadItemLike): string | undefined {
-    const observed = [item.url, item.finalUrl].filter(
-      (value): value is string => typeof value === "string",
-    );
-    for (const [pendingURL, pending] of this.pendingGrabDownloadURLs) {
-      if (
-        observed.some(
-          (url) => url === pendingURL || sameDownloadRoute(url, pendingURL),
-        )
-      ) {
-        return pending.grabID;
-      }
-    }
-    return undefined;
+    return pendingGrabIDFor(item, this.pendingGrabDownloadURLs);
   }
+
   private pendingGrabFor(item: DownloadItemLike): PdfGrabTrack | undefined {
     const grabID = this.pendingGrabIDFor(item);
-    if (grabID === undefined) return undefined;
-    return this.grabDownloads.get(grabID);
+    return grabID === undefined ? undefined : this.grabDownloads.get(grabID);
   }
+
   private trackedGrabFor(downloadID: number): string | undefined {
-    for (const [grabID, track] of this.grabDownloads) {
-      if (track.ids.has(downloadID)) return grabID;
-    }
-    return undefined;
+    return trackedGrabFor(downloadID, this.grabDownloads);
   }
   /** A delegated click-adapter job whose `download_initiated` latch is live on
    * the download's tab. Host-wide `correlate()` is broader and survives tab
