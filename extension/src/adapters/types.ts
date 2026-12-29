@@ -193,9 +193,9 @@ export interface AdapterSpec {
   excludedHosts?: string[];
   /** Domains that serve this provider's PDF bytes but are never provider
    * pages (ScienceDirect's signed viewer on sciencedirectassets.com). Each
-   * covers its subdomains. They are requested with every grant of the
-   * provider's own hosts, so the browser lets papio act on that PDF response,
-   * and they never select this adapter. */
+   * covers its subdomains. The provider switch includes them so the browser
+   * lets papio act on that PDF response. Exact site grants do not include
+   * them, and they never select this adapter. */
   deliveryHosts?: string[];
   /** Ordered rules; first match wins. */
   classify: ClassifyRule[];
@@ -256,8 +256,7 @@ export function adapterSupportsHost(host: string, spec: AdapterSpec): boolean {
   return spec.hosts.some(matches) && !(spec.excludedHosts ?? []).some(matches);
 }
 
-/** The origins of a provider's delivery hosts, requested and revoked together
- * with every grant of the provider's own hosts. */
+/** Extra origins requested and revoked by the provider switch. */
 export function deliveryOrigins(spec: AdapterSpec): string[] {
   return (spec.deliveryHosts ?? []).map((host) => `https://*.${host.toLowerCase()}/*`);
 }

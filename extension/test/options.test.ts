@@ -372,6 +372,84 @@ test("a batch survives cancellation and restart without retaining papers or aski
   expect(submit.disabled).toBe(true);
 });
 
+test("a refresh preserves a focused selection but drops sites now covered by a broader grant", async () => {
+  const page = await optionsDocument({
+    storageSeed: { [BLOCKED_PUBLISHERS]: ["a.press.example", "keep.example"] },
+  });
+  const doc = page.document;
+  for (const box of doc.querySelectorAll<HTMLInputElement>("#publisher-sites input")) {
+    box.click();
+    box.focus();
+  }
+  page.grantedOrigins.add("https://*.press.example/*");
+  page.notifyAdded();
+  await settle();
+  expect(doc.activeElement?.getAttribute("aria-label")).toBe("Select keep.example");
+  doc.querySelector<HTMLButtonElement>("#allow-selected")!.click();
+  expect(page.permissionRequests).toEqual([["https://keep.example/*"]]);
+  await settle();
+  expect(doc.getElementById("publisher-review")?.hidden).toBe(true);
+});
+
+test("a partial grant leaves only the missing site selected for retry", async () => {
+  const page = await optionsDocument({
+    storageSeed: { [BLOCKED_PUBLISHERS]: ["first.example", "second.example"] },
+  });
+  const doc = page.document;
+  for (const box of doc.querySelectorAll<HTMLInputElement>("#publisher-sites input")) box.click();
+  const request = chrome.permissions.request;
+  chrome.permissions.request = (async () => {
+    page.grantedOrigins.add("https://first.example/*");
+    return true;
+  }) as typeof request;
+  const submit = doc.querySelector<HTMLButtonElement>("#allow-selected")!;
+  submit.click();
+  await settle();
+  expect(doc.getElementById("publisher-message")?.textContent).toContain("still missing for https://second.example/*");
+  chrome.permissions.request = request;
+  submit.click();
+  expect(page.permissionRequests).toEqual([["https://second.example/*"]]);
+  await settle();
+});
+
+test("a stale blocker never turns a library or manifest grant into a publisher revoke", async () => {
+  const page = await optionsDocument({
+    origins: ["https://library.example/*", "https://required.example/*"],
+    manifestHosts: ["https://required.example/*"],
+    storageSeed: { [STORAGE_KEY]: {
+      version: MANAGED_STATE_VERSION, activeJobs: [], resolverOrigins: ["https://library.example"],
+      blockedProviderHosts: ["library.example", "required.example"],
+    } },
+  });
+  expect(page.document.querySelector("#publisher-sites button")).toBeNull();
+  expect(page.document.getElementById("publisher-review")?.hidden).toBe(true);
+});
+
+test("failed blocker history reads leave stored names intact and report an incomplete review", async () => {
+  const page = await optionsDocument({
+    storageSeed: { [BLOCKED_PUBLISHERS]: ["old.example"] },
+    storageGetFails: new Set([BLOCKED_PUBLISHERS]),
+  });
+  await rememberBlockedPublisher("next.example");
+  expect(page.storageValues[BLOCKED_PUBLISHERS]).toEqual(["old.example"]);
+  expect(page.document.getElementById("publisher-message")?.textContent).toContain("Could not load all site history");
+});
+
+test("a failed grant history read cannot replace evidence of an earlier grant", async () => {
+  const first = await optionsDocument({ origins: ["https://lost.example/*"] });
+  const unavailable = new Set(["papio_publisher_grants_v1"]);
+  const page = await optionsDocument({
+    storageSeed: { ...first.storageValues, [BLOCKED_PUBLISHERS]: ["lost.example"] },
+    origins: ["https://new.example/*"], storageGetFails: unavailable,
+  });
+  await observePublisherGrants();
+  expect(page.document.getElementById("publisher-sites")?.textContent).toContain("Grant history unavailable");
+  unavailable.clear();
+  page.notifyAdded();
+  await settle();
+  expect(siteAction(page, "lost.example")?.textContent).toBe("Restore");
+});
+
 test("one host groups live papers and keeps the selection after a refusal", async () => {
   const host = "waiting.example";
   const activeJobs = ["First paper", "Second paper"].map((title, i) => ({

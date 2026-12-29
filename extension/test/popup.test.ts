@@ -66,6 +66,7 @@ import {
   SESSION_STATE_MESSAGE,
 } from "../src/popup";
 import { ACKNOWLEDGEMENT_FAILURES } from "../src/page-inject";
+import { missingPublishers } from "../src/publisher-grants";
 import type { ActiveJob, JobStatus } from "../src/state";
 import {
   PDF_GRAB_REFUSAL_REASONS,
@@ -1556,7 +1557,7 @@ test("a popup restore requests only the lost host during the click and checks ef
   });
   renderNeedsAttention(doc, [], [host, "waiting.example", "covered.press.example", "bad.example/path"],
     undefined, [], undefined, undefined, [], {
-      observed: new Set([host, "covered.press.example"]), origins: ["https://*.press.example/*"],
+      observed: new Set([host, "covered.press.example"]), missing: new Set([`https://${host}/*`, "https://waiting.example/*"]),
     });
   const buttons = Array.from(doc.querySelectorAll<HTMLButtonElement>("#needs-you-list .needs-you-item button"));
   expect(buttons.map((button) => button.textContent)).toEqual(["Restore", "Allow"]);
@@ -1590,7 +1591,7 @@ test("provider grant requests the exact normalized https origin and rejects path
   expect(requested).toEqual([{ origins: ["https://journals.sagepub.com/*"] }]);
 });
 
-test("provider grant for ScienceDirect also requests its PDF delivery host", async () => {
+test("a first popup grant cannot add a PDF delivery wildcard to the named site", async () => {
   const requested: unknown[] = [];
   Object.assign(globalThis, {
     chrome: {
@@ -1605,7 +1606,7 @@ test("provider grant for ScienceDirect also requests its PDF delivery host", asy
   });
 
   expect(await grantProviderAccess("www.sciencedirect.com")).toBe(true);
-  expect(requested).toEqual([{ origins: ["https://www.sciencedirect.com/*", "https://*.sciencedirectassets.com/*"] }]);
+  expect(requested).toEqual([{ origins: ["https://www.sciencedirect.com/*"] }]);
 });
 
 test("a first grant the browser did not apply is not reported as allowed", async () => {
@@ -4851,10 +4852,30 @@ test("browser blockers keep their three row classes in order and invent no Downl
   expect(doc.getElementById("needs-you-section")?.textContent).not.toMatch(/download/i);
 });
 
+test("the popup counts a job-only blocker after a grant lapses but skips covered or library sites", () => {
+  const doc = popupDocument();
+  Object.assign(globalThis, { chrome: { runtime: { getManifest: () => ({ host_permissions: ["https://required.example/*"] }) } } });
+  const jobs = [job({ blocked_provider_host: "paper.example", expected: { title: "Waiting paper" } })];
+  const store = {
+    activeJobs: jobs,
+    blockedProviderHosts: ["required.example", "library.example", "a.covered.example"],
+    resolverOrigins: ["https://library.example"],
+  };
+  const observed = new Set(["paper.example"]);
+  const access = missingPublishers(store, ["https://*.covered.example/*"], ["old.example"], observed);
+  renderNeedsAttention(doc, jobs, access.blocked, undefined, [], undefined, undefined, [], { ...access, observed });
+  expect(doc.getElementById("needs-you-more-sites")?.textContent).toContain("Review access for 2 sites");
+  expect(doc.querySelector(".needs-you-detail")?.textContent).toContain("Waiting paper");
+  expect(doc.querySelector("#needs-you-list button")?.textContent).toBe("Restore");
+  const covered = missingPublishers(store, ["https://*/*"], ["old.example"], observed);
+  renderNeedsAttention(doc, jobs, covered.blocked, undefined, [], undefined, undefined, [], { ...covered, observed });
+  expect(doc.getElementById("needs-you-section")?.hidden).toBe(true);
+});
+
 test("previously blocked sites offer one review without reviving a cancelled paper", () => {
   const doc = popupDocument();
   renderNeedsAttention(doc, [], [], undefined, [], undefined, undefined, [], {
-    origins: [], observed: new Set(), missing: 2,
+    observed: new Set(), missing: new Set(["https://a.example/*", "https://b.example/*"]),
   });
   expect(doc.getElementById("needs-you-section")?.hidden).toBe(false);
   expect(doc.getElementById("needs-you-more-sites")?.textContent).toContain("Review access for 2 sites");

@@ -2,7 +2,7 @@
 // Options page: source and library-resolver host permission grant/revoke. The
 // button click is the user gesture chrome.permissions.request requires.
 // Selecting the daemon's `delegated` access mode never grants a Chrome permission
-// by itself — that only happens here, explicitly.
+// by itself. The options page and popup request access on a user gesture.
 
 import {
   migrateManagedState,
@@ -21,7 +21,7 @@ import {
 import { renderPapio } from "./dom";
 import {
   BLOCKED_PUBLISHERS, blockedPublishers, missingPublishers,
-  coveredByManifest, coveringPattern, individualSites, observedPublisherHosts, rememberPublisherSites,
+  coveredByManifest, coveringPattern, individualSites, readPublisherGrants, rememberPublisherSites,
 } from "./publisher-grants";
 import { adapters, deliveryOrigins, type AdapterSpec } from "./adapters/types";
 export {
@@ -890,30 +890,43 @@ function updateSelection(): void {
   allowSelected.textContent = count ? `Allow selected (${count})` : "Allow selected";
 }
 
-allowSelected.addEventListener("click", async () => {
-  const origins = selectedOrigins();
-  if (!origins.length || changingSite) return;
+// Keep the browser call inside the click/submit gesture. The worker handles
+// onAdded and resumes waiting pages; no settings action opens a paper tab.
+async function applySiteChange(origins: string[], revoke: boolean): Promise<PermissionSnapshot | undefined> {
+  if (changingSite || !origins.length) return;
   changingSite = true;
   publisherSubmit.disabled = true;
   allowSelected.disabled = true;
   for (const control of publisherList.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button")) control.disabled = true;
-  publisherNotice("Waiting for the browser to confirm access…", false);
+  publisherNotice(revoke ? `Removing ${origins[0]}…` : "Waiting for the browser to confirm access…", false);
   try {
-    await chrome.permissions.request({ origins });
+    if (revoke) await chrome.permissions.remove({ origins });
+    else await chrome.permissions.request({ origins });
   } catch {
-    // Check actual coverage even when the browser rejects the request.
+    // Browsers can reject, resolve false, or change only some permissions.
   }
   changingSite = false;
-  const current = await renderPermissionLists();
+  return renderPermissionLists();
+}
+
+allowSelected.addEventListener("click", async () => {
+  const origins = selectedOrigins();
+  const current = await applySiteChange(origins, false);
   if (!current) return;
   const missing = origins.filter((origin) => !coveringPattern(origin, current.origins));
-  if (missing.length) publisherNotice(`Access is still missing for ${missing.length} of ${origins.length} selected sites. Check browser settings or try again.`);
-  else publisherNotice("The browser allows all selected sites.", false);
+  if (missing.length) {
+    publisherNotice(missing.length === 1
+      ? `Access is still missing for ${missing[0]}. Check browser settings or try again.`
+      : `Access is still missing for ${missing.length} of ${origins.length} selected sites. Check browser settings or try again.`);
+  } else publisherNotice("The browser allows all selected sites.", false);
+  if (document.activeElement === document.body) {
+    (selections.get(missing[0] ?? "") ?? publisherInput).focus({ preventScroll: true });
+  }
 });
 
-function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | undefined, observed: Set<string>, history: string[]): void {
+function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | undefined, observed: Set<string> | undefined, history: string[]): void {
   const focused = document.activeElement;
-  const focusOrigin = focused instanceof HTMLButtonElement ? focused.dataset.origin : undefined;
+  const focusOrigin = focused instanceof HTMLButtonElement || focused instanceof HTMLInputElement ? focused.dataset.origin : undefined;
   const selected = new Set(selectedOrigins());
   selections.clear();
   publisherList.replaceChildren();
@@ -926,24 +939,24 @@ function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | u
     papers.set(host, labels);
   }
   const live = store?.blockedProviderHosts ?? [];
-  const missing = store ? missingPublishers([...papers.keys(), ...live, ...history, ...observed], current.origins, current.libraries) : [];
-  review.hidden = missing.length === 0;
-  document.getElementById("missing-count")!.textContent = `Missing access to ${missing.length} ${missing.length === 1 ? "site" : "sites"}`;
-  const sites = new Set(missing);
+  const sites = store ? missingPublishers(store, current.origins, history, observed ?? new Set<string>()).missing : new Set<string>();
+  review.hidden = sites.size === 0;
+  document.getElementById("missing-count")!.textContent = `Missing access to ${sites.size} ${sites.size === 1 ? "site" : "sites"}`;
   if (store) {
     const allowed = individualSites(current.origins, current.libraries);
-    for (const host of live) {
-      const normalized = publisherHost(host);
-      if (normalized && coveringPattern(`https://${normalized}/*`, current.origins)) sites.add(`https://${normalized}/*`);
+    // Show effective wildcard coverage, but only offer Revoke for the
+    // individual publisher grants below, never for a resolver or manifest host.
+    for (const origin of individualSites(live.map((host) => `https://${host}/*`), current.libraries)) {
+      if (coveringPattern(origin, current.origins, true)) sites.add(origin);
     }
     for (const origin of allowed) sites.add(origin);
-    void rememberPublisherSites(observed, allowed);
+    if (observed) void rememberPublisherSites(observed, allowed);
   }
   for (const origin of sites) {
     const granted = current.origins.includes(origin);
     const broader = coveringPattern(origin, current.origins, true);
     const host = new URL(origin).hostname;
-    const restore = !granted && !broader && observed.has(host);
+    const restore = !granted && !broader && observed?.has(host);
     const item = document.createElement("li");
     const meta = document.createElement("div");
     const label = document.createElement("span");
@@ -955,12 +968,14 @@ function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | u
     else if (granted) status.textContent = "Allowed";
     else {
       status.classList.add("waiting");
-      status.textContent = restore ? "Previously allowed. Access is now missing." : "No previous grant recorded.";
+      status.textContent = restore ? "Previously allowed. Access is now missing."
+        : observed ? "No previous grant recorded." : "Grant history unavailable.";
       const labels = papers.get(host);
       if (labels) status.textContent += ` Needed for ${labels.length} ${labels.length === 1 ? "paper" : "papers"}: ${labels.join("; ")}`;
       else if (history.includes(host) || live.includes(host)) status.textContent += " Previously blocked.";
       const box = document.createElement("input");
       box.type = "checkbox";
+      box.dataset.origin = origin;
       box.checked = selected.has(origin);
       box.disabled = changingSite;
       box.setAttribute("aria-label", `Select ${host}`);
@@ -982,31 +997,17 @@ function renderPublisherSites(current: PermissionSnapshot, store: StoreShape | u
     button.disabled = changingSite;
     button.addEventListener("click", () => void changeSite(origin, granted));
     item.append(button);
-    if (origin === focusOrigin) button.focus({ preventScroll: true });
+    if (origin === focusOrigin) {
+      const control = focused instanceof HTMLInputElement ? selections.get(origin) ?? button : button;
+      control.focus({ preventScroll: true });
+    }
   }
   updateSelection();
   previewPublisher();
 }
 
-// Keep the request in the click/submit gesture. The worker already listens
-// for onAdded and resumes the specific waiting tabs; never open another tab.
 async function changeSite(origin: string, revoke: boolean): Promise<void> {
-  if (changingSite) return;
-  changingSite = true;
-  publisherNotice(revoke ? `Removing ${origin}…` : `Waiting for the browser to allow ${origin}…`, false);
-  publisherSubmit.disabled = true;
-  allowSelected.disabled = true;
-  for (const control of publisherList.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button")) control.disabled = true;
-  const request = { origins: [origin] };
-  try {
-    if (revoke) await chrome.permissions.remove(request);
-    else await chrome.permissions.request(request);
-  } catch {
-    // Browser refusals can reject or resolve false. Re-read actual access in
-    // either case, including a remove that succeeded without changing it.
-  }
-  changingSite = false;
-  const current = await renderPermissionLists();
+  const current = await applySiteChange([origin], revoke);
   if (!current) return;
   const granted = current.origins.includes(origin);
   const broader = coveringPattern(origin, current.origins, true);
@@ -1060,7 +1061,7 @@ async function renderPermissionLists(
   const [permissions, store, observed, history] = await Promise.all([
     chrome.permissions.getAll().catch(() => undefined),
     readOptionsStore().catch(() => undefined),
-    observedPublisherHosts(),
+    readPublisherGrants().catch(() => undefined),
     blockedPublishers(),
   ]);
   if (generation !== permissionGeneration) return;
@@ -1089,8 +1090,9 @@ async function renderPermissionLists(
     libraries: store ? libraryPatterns(store) : [],
   };
   snapshot = store ? permissionSnapshot : undefined;
-  renderPublisherSites(permissionSnapshot, store, observed, history);
+  renderPublisherSites(permissionSnapshot, store, observed, history ?? []);
   if (!store) publisherNotice("Could not load individual sites. Reload settings to try again.");
+  else if (!history || !observed) publisherNotice("Could not load all site history. Reload settings to try again.");
   if (allSitesList instanceof HTMLUListElement) {
     render(allSitesList, ALL_SITES_SOURCES, permissionSnapshot);
   }

@@ -57,7 +57,7 @@ import type { AdapterControlNotice } from "./control";
 import { formatShare, parseStatsReply, type AcquisitionStats } from "./stats";
 import { renderZoteroAutoFetch, requestZoteroAutoFetch } from "./zotero-auto-fetch";
 import { deliveryOriginsForHost, providerViewerPDFURL } from "./adapters/types";
-import { blockedPublishers, coveringPattern, missingPublishers, observedPublisherHosts } from "./publisher-grants";
+import { blockedPublishers, missingPublishers, observedPublisherHosts } from "./publisher-grants";
 
 export { collectPageMetadata, renderInPageAcknowledgement };
 export type { InPageAcknowledgementKind, PageProbeResult };
@@ -2074,9 +2074,9 @@ export function renderNeedsAttention(
   onFocus: (jobID: string) => Promise<void> = openHandoff,
   authStalledJobs: readonly string[] = [],
   onRetry: (jobID: string) => Promise<void> = retryAuthStalled,
-  onGrantProvider: (host: string, restore: boolean) => Promise<boolean> = grantProviderAccess,
+  onGrantProvider: (host: string) => Promise<boolean> = grantProviderAccess,
   authDemand: readonly SessionAuthDemand[] = [],
-  publisherAccess?: { origins: readonly string[]; observed: ReadonlySet<string>; missing?: number } | null,
+  publisherAccess?: { observed: ReadonlySet<string>; missing: ReadonlySet<string> } | null,
 ): void {
   const section = doc.getElementById("needs-you-section");
   const heading = doc.getElementById("needs-you-heading");
@@ -2102,7 +2102,7 @@ export function renderNeedsAttention(
   // paper ends, and must not push a useful grant into the overflow.
   const blocked = [...new Set(blockedProviderHosts.map(publisherHost))]
     .filter(
-      (host): host is string => !!host && (!publisherAccess || !coveringPattern(`https://${host}/*`, publisherAccess.origins)),
+      (host): host is string => !!host && (!publisherAccess || publisherAccess.missing.has(`https://${host}/*`)),
     )
     .sort((a, b) => Number(papersByHost.has(b)) - Number(papersByHost.has(a)));
   // A paper parked on missing site access is not waiting for a sign-in, and
@@ -2133,7 +2133,7 @@ export function renderNeedsAttention(
     0,
     Math.max(0, 3 - visibleChallenges.length - visibleStalled.length),
   );
-  const reviewCount = publisherAccess?.missing ?? blocked.length;
+  const reviewCount = publisherAccess?.missing.size ?? blocked.length;
   const paperOverflow =
     challengeJobs.length - visibleChallenges.length +
     stalled.length - visibleStalled.length;
@@ -2219,6 +2219,7 @@ export function renderNeedsAttention(
       continue;
     }
     const restore = publisherAccess?.observed.has(host) ?? false;
+    const delivery = deliveryOriginsForHost(host);
     appendBlockerRow(doc, list, {
       operationKey: `provider:${host}`,
       ownerKey: host,
@@ -2226,11 +2227,13 @@ export function renderNeedsAttention(
       detail,
       reason: restore
         ? `Previously allowed. Restore HTTPS access to ${host} only.`
-        : "papio needs your permission to reach this source.",
+        : delivery.length
+          ? `Allow HTTPS access to ${host} only. For separate PDF delivery access, use the provider switch in Settings.`
+          : "papio needs your permission to reach this source.",
       idleLabel: restore ? "Restore" : "Allow",
       pendingLabel: restore ? "Restoring…" : "Allowing…",
       run: async () => {
-        const granted = await onGrantProvider(host, restore);
+        const granted = await onGrantProvider(host);
         return granted
           ? { text: "Allowed", tone: "success" }
           : { text: "Not allowed — try again, or check site access in Settings", tone: "degraded" };
@@ -3233,8 +3236,7 @@ function renderLiveAcquisition(
   title.hidden = knownTitle === "";
   const onJobTab =
     currentTabID !== undefined && Number.isFinite(job.tab_id) && job.tab_id === currentTabID;
-  // The worker drops a host from the list on a grant but keeps the job's
-  // marker until it resumes, so only both together mean access is missing.
+  // A job marker alone can outlive a grant until the worker resumes it.
   const siteAccessMissing =
     delivery === undefined &&
     job.status !== "auth_pending" &&
@@ -4519,9 +4521,10 @@ export async function refresh(): Promise<void> {
   // Drop operation state whose owner is gone. An error persists until the
   // researcher retries it or its owner disappears — never merely because the
   // next poll happened.
+  const blocked = publisherAccess?.blocked ?? store.blockedProviderHosts ?? [];
   const liveOwners = new Set<string>([
     ...store.activeJobs.map((job) => job.job_id),
-    ...(store.blockedProviderHosts ?? []),
+    ...blocked,
     ...(session?.stalledAuthJobs ?? []),
     "open-inbox",
     "leftover-tabs",
@@ -4561,7 +4564,7 @@ export async function refresh(): Promise<void> {
     popupActivity,
     {},
     session,
-    store,
+    publisherAccess ? { ...store, blockedProviderHosts: blocked } : store,
   );
   renderInstitutionSession(document, session, openInstitutionSignIn, store.activeJobs);
   renderAdapterControlNotice(document, session?.adapterControl);
@@ -4570,12 +4573,12 @@ export async function refresh(): Promise<void> {
   renderNeedsAttention(
     document,
     store.activeJobs,
-    store.blockedProviderHosts,
+    blocked,
     openHandoff,
     session?.stalledAuthJobs ?? [],
     retryAuthStalled,
-    async (host, restore) => {
-      const granted = await grantProviderAccess(host, restore);
+    async (host) => {
+      const granted = await grantProviderAccess(host);
       // The repaint must not decide the result: a failed read would report a
       // completed grant as a failure.
       if (granted) refresh().catch((e) => console.debug("papio: popup refresh failed", e));
@@ -4730,27 +4733,21 @@ async function readPublisherAccess(store: StoreShape) {
     const [permissions, observed, history] = await Promise.all([
       chrome.permissions.getAll(), observedPublisherHosts(), blockedPublishers(),
     ]);
-    const origins = permissions.origins ?? [];
-    const libraries = (store.resolverOrigins ?? []).map((origin) => `${origin}/*`);
-    const missing = missingPublishers([...(store.blockedProviderHosts ?? []), ...history, ...observed], origins, libraries);
-    return { origins, observed, missing: missing.length };
+    return { observed, ...missingPublishers(store, permissions.origins ?? [], history ?? [], observed) };
   } catch {
     return null;
   }
 }
 
-export async function grantProviderAccess(host: string, restore = false): Promise<boolean> {
+export async function grantProviderAccess(host: string): Promise<boolean> {
   const normalized = publisherHost(host);
   if (!normalized) return false;
-  const origin = `https://${normalized}/*`;
-  // A provider's delivery hosts (ScienceDirect's signed PDF viewer) come with
-  // a first grant, or the browser never shows papio that PDF response. A
-  // restore asks for no delivery domains or wildcards.
-  const origins = restore ? [origin] : [origin, ...deliveryOriginsForHost(normalized)];
+  // Only the provider switch lists and requests separate delivery domains.
+  const origins = [`https://${normalized}/*`];
   // Keep the request first, inside the click. Its result alone does not prove
   // that the browser now allows this site.
   await chrome.permissions.request({ origins }).catch(() => false);
-  return chrome.permissions.contains({ origins: [origin] });
+  return chrome.permissions.contains({ origins });
 }
 
 export async function openOptions(): Promise<void> {
