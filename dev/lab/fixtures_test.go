@@ -62,6 +62,13 @@ func (c collection) serve(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return fmt.Errorf("unexpected %s %s%s", r.Method, r.Host, r.URL.Path)
 	}
+	// The extension's keepalive opens the resolver origin independently of
+	// any paper. It supplies neither an article nor evidence of sign-in.
+	if r.Host == "resolver.test" && r.RequestURI == "/" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, err := fmt.Fprint(w, "<!doctype html><title>Library</title>")
+		return err
+	}
 	if r.URL.Path == "/favicon.ico" {
 		w.WriteHeader(204)
 		return nil
@@ -85,6 +92,17 @@ func TestFixtureRejectsUnattributedAndBypassedDownloads(t *testing.T) {
 		w := httptest.NewRecorder()
 		err := papers.serve(w, httptest.NewRequest(http.MethodGet, path, nil))
 		return w, err
+	}
+	for _, path := range []string{"/resolve", "/?doi=" + doi} {
+		if _, err := request("https://resolver.test" + path); err == nil {
+			t.Fatalf("unattributed resolver request passed: %s", path)
+		}
+	}
+	landing := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Host = "resolver.test"
+	if err := papers.serve(landing, req); err != nil || landing.Code != http.StatusOK || len(papers[doi].hits) != 0 {
+		t.Fatalf("keepalive reached a paper route: %v %d %v", err, landing.Code, papers[doi].hits)
 	}
 	if _, err := request(publisher + "/paper.pdf?doi=10.9999/missing"); err == nil {
 		t.Fatal("unattributed download did not report a traffic error")
