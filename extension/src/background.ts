@@ -1818,6 +1818,10 @@ interface SignInRouteState {
    * the tab for the person, but proves no wall: it holds no institution's
    * latch and records no wall until its page asks for credentials. */
   signin_unconfirmed?: true | undefined;
+  /** The wait began at an IdP URL. A completed page off the IdP can
+   * recover a missed commit, unlike a wait on a publisher form or a
+   * daemon-held park that may still show the original provider page. */
+  signin_idp_wait?: true | undefined;
   /** The waiting tab committed a page off the identity provider and its
    * settle check has not decided yet. The check's timer dies with the worker;
    * recoverSignInWaits starts it again while this stands. */
@@ -5787,7 +5791,7 @@ export class Bridge {
 
   /** A sign-in page for this job stands in `pageTabID`: its own surface, or a
    * child tab the article agent opened. The one sequence every path takes:
-   * the institution's wall recorded and its evidence dropped, `auth_pending`
+   * a settled wall recorded without dropping evidence, `auth_pending`
    * once, the attempt charged, the tab brought forward, and the drive slot
    * yielded, because the wait is a person's. The job's binding stays with
    * its own surface; the wait, its renewal and its end read the page tab.
@@ -5798,35 +5802,43 @@ export class Bridge {
    * records no wall and holds no institution's latch (`signin_unconfirmed`),
    * so the institution's next papers are woken now, not when this tab moves.
    * Its page asking for credentials later confirms it (confirmSignInWait). */
-  private async enterSignInWait(jobID: string, pageTabID: number, confirmed = true, observedURL?: string): Promise<void> {
+  private async enterSignInWait(jobID: string, pageTabID: number, confirmed = true, observedURL?: string, settled = true): Promise<void> {
     const job = findByJob(this.store, jobID);
     if (job === undefined) return;
-    // First, before any step that can fail: a sign-in page proves that this
-    // institution's route does not pass without one, whatever a keep-alive
-    // probe of the library site says. The wall stays until a tracked
-    // entitled landing (signInWallStands), so no probe, before or after
-    // this, waives presence for a sibling. The evidence itself stays: with
-    // the operator present it still releases work, as it always did.
     const origin = this.jobInstitutionOrigin(job);
-    if (origin !== undefined && confirmed) await this.recordSignInWall(origin);
     if (pageTabID !== job.tab_id) {
       this.signInPageTabs.set(jobID, pageTabID);
       await this.signIn.notePageTab(jobID, pageTabID);
     }
-    // Loading, title and complete can all await the same wall write. Only
+    // Loading, title and complete can all race the same redirect. Only
     // the first handler still on that page starts the wait and charges it.
     if (observedURL !== undefined && (await this.deps.tabs.get(pageTabID).catch(() => undefined))?.url !== observedURL) return;
     const live = findByJob(this.store, jobID);
     if (!live || live.tab_id !== job.tab_id || live.offered_at !== job.offered_at) return;
+    // A loading IdP hop holds the latch immediately. Only a settled
+    // wall (the same evidence as wall_observed) vetoes presence waivers
+    // after the wait ends. Never erase a previous wall on a redirect.
+    const wall = confirmed && settled && origin !== undefined ? this.recordSignInWall(origin) : undefined;
     if (live.status !== "auth_pending") {
-      const unconfirmed: SignInRouteState = { signin_unconfirmed: confirmed ? undefined : true };
-      await this.update((s) => patchJob(s, jobID, { status: "auth_pending", auth_started_ms: this.deps.now(), ...unconfirmed } as Partial<ActiveJob>));
+      const route: SignInRouteState = {
+        signin_unconfirmed: confirmed ? undefined : true,
+        signin_idp_wait: observedURL && isAuthenticationURL(observedURL, live.ezproxy_origin) ? true : undefined,
+      };
+      await Promise.all([wall, this.update((s) => patchJob(s, jobID, {
+        status: "auth_pending", auth_started_ms: this.deps.now(), ...route,
+      } as Partial<ActiveJob>))]);
       this.send("auth_pending", {}, jobID);
       await this.noteAuthAttempt(jobID, job.tab_id);
       await this.surfaceWorkTab(pageTabID);
       if (!confirmed) await this.wakeSignInSiblings(origin, jobID, false);
-    } else if (confirmed) await this.confirmSignInWait(live);
-    await this.yieldDriveForSignIn(jobID);
+    } else {
+      await Promise.all([wall, confirmed ? this.confirmSignInWait(live) : undefined]);
+    }
+    // A warm redirect can return while the tab is being surfaced. Do
+    // not yield the drive that the provider landing just took back.
+    const waiting = findByJob(this.store, jobID);
+    if (waiting?.status === "auth_pending" && waiting.tab_id === job.tab_id && waiting.offered_at === job.offered_at)
+      await this.yieldDriveForSignIn(jobID);
   }
 
   /** The page of an unconfirmed sign-in wait asks for credentials after all
@@ -6237,7 +6249,7 @@ export class Bridge {
       if (job.signin_reissue !== undefined) this.signInEvent(this.reissueSignInRoute(jobID));
       if (job.status !== "auth_pending" || this.agentLoops.has(jobID)) continue;
       const deadPageOwed = job.signin_progress_at !== undefined && job.signin_dead_reissued !== true;
-      if (job.signin_settle_owed !== true && !deadPageOwed) continue;
+      if (job.signin_settle_owed !== true && !deadPageOwed && !job.signin_idp_wait) continue;
       const pageTab = this.signInPageTabs.get(jobID) ?? job.tab_id;
       // A check whose timer still runs in this worker needs no second one.
       if (this.signInSettles.has(pageTab)) continue;
@@ -6247,12 +6259,18 @@ export class Bridge {
       // provider page may be one the person is using.
       const staleRequest = deadPageOwed && tab.status !== "loading" && isAuthenticationURL(tab.url, job.ezproxy_origin) &&
         detectAuthFailure(tab.url, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? "");
-      if (job.signin_settle_owed !== true && !staleRequest) continue;
+      const missedReturn = job.signin_idp_wait && tab.status === "complete" &&
+        tab.url.startsWith("https://") && !isNonLandingURL(tab.url, job.ezproxy_origin);
+      if (job.signin_settle_owed !== true && !staleRequest && !missedReturn) continue;
       if (running === undefined) {
         const pause = await this.requestSystemPause();
         running = pause.ok && !pause.paused;
       }
       if (!running) return;
+      const current = findByJob(this.store, jobID);
+      if (current?.status !== "auth_pending" || current.auth_started_ms !== job.auth_started_ms ||
+        (this.signInPageTabs.get(jobID) ?? current.tab_id) !== pageTab || this.signInSettles.has(pageTab) ||
+        this.agentLoops.has(jobID) || !this.hasDelegatedAuthority(current) || !this.hasCurrentHello() || !this.holderRole()) continue;
       if (staleRequest) await this.reissueDeadSignInPage(job, pageTab, tab.url, true);
       else await this.onSignInCommit(pageTab, tab.url);
     }
@@ -20634,14 +20652,14 @@ export class Bridge {
       // Only an identity-provider page, or a page that shows a credential
       // field, starts a sign-in wait. Loading an unregistered provider is
       // ordinary navigation, not an IdP visit.
-      if (authURL || credentialSignIn) await this.enterSignInWait(job.job_id, tabID, true, url);
+      if (authURL || credentialSignIn) await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled);
       return;
     }
     // The offer names its EZproxy as a provider host, so the proxy's own login
     // form is "on the provider". It is still a sign-in: wait for the person. A
     // rejected password posts back to `/login` without the destination.
     if (job.ezproxy_origin && (authURL || credentialSignIn)) {
-      await this.enterSignInWait(job.job_id, tabID, true, url);
+      await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled);
       return;
     }
     let currentFederatedClassification = false;
@@ -20883,7 +20901,7 @@ export class Bridge {
           // The tab settled on a page that is not a sign-in page: this job no
           // longer holds its institution's latch.
           ...({ signin_route_at: undefined, signin_progress_at: undefined, signin_dead_reissued: undefined, signin_cookies_cleared: undefined,
-            signin_unconfirmed: undefined, signin_settle_owed: undefined, signin_reissue: undefined } satisfies SignInRouteState),
+            signin_unconfirmed: undefined, signin_idp_wait: undefined, signin_settle_owed: undefined, signin_reissue: undefined } satisfies SignInRouteState),
         }),
       );
     } catch (error) {

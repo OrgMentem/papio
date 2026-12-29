@@ -6403,8 +6403,8 @@ test("a pending session leaves a cut-short re-issue to its own promotion", async
   expect(linkRequests()).toHaveLength(1);
 });
 
-for (const landing of ["provider page", "identity provider"] as const)
-  test(`a sign-in whose settle check died with the worker ${landing === "provider page" ? "ends once" : "keeps waiting"} when the tab stands on the ${landing}`, async () => {
+for (const landing of ["provider page", "identity provider", "provider without commit"] as const)
+  test(`a sign-in whose settle check died with the worker ${landing === "identity provider" ? "keeps waiting" : "ends once"} when the tab stands on the ${landing}`, async () => {
     const suffix = landing.split(" ")[0]!;
     const ids = {
       jobID: `job_signin_settle_${suffix}`,
@@ -6418,11 +6418,13 @@ for (const landing of ["provider page", "identity provider"] as const)
     const { tabID } = await signInAtIdP(h, ids);
     // The tab commits the provider page; the worker stops inside the bound.
     const article = `https://${PROVIDER_HOST}/stable/article`;
-    await h.webNavigation.onCommitted.emit({ tabId: tabID, frameId: 0, url: article });
+    if (landing !== "provider without commit")
+      await h.webNavigation.onCommitted.emit({ tabId: tabID, frameId: 0, url: article });
     await settle();
     expect(findByJob(h.backend.store, ids.jobID)?.status).toBe("auth_pending");
+    const returned = landing !== "identity provider";
     h.tabs.patch(tabID, {
-      url: landing === "provider page" ? article : "https://idp.example.edu/mfa",
+      url: returned ? article : "https://idp.example.edu/mfa",
       status: "complete",
     });
 
@@ -6438,12 +6440,12 @@ for (const landing of ["provider page", "identity provider"] as const)
     await next.alarms.onAlarm.emit({ name: "papio-keepalive" });
     await settle();
     const checks = next.timers.slice(armed).filter((timer) => timer.ms === 3_000);
-    expect(checks).toHaveLength(landing === "provider page" ? 1 : 0);
+    expect(checks).toHaveLength(returned ? 1 : 0);
     for (const check of checks) await check.fn();
     await settle();
-    expect(next.frames().filter((frame) => frame.type === "auth_returned")).toHaveLength(landing === "provider page" ? 1 : 0);
+    expect(next.frames().filter((frame) => frame.type === "auth_returned")).toHaveLength(returned ? 1 : 0);
     expect(findByJob(next.backend.store, ids.jobID)).toMatchObject({
-      status: landing === "provider page" ? "awaiting_download" : "auth_pending", tab_id: tabID,
+      status: returned ? "awaiting_download" : "auth_pending", tab_id: tabID,
     });
     expect(next.tabs.removed).not.toContain(tabID);
   });
@@ -34085,6 +34087,43 @@ test("one sign-in per institution: a second requires-auth paper gets no tab at i
   await settle();
   expect(next.tabs.created).toHaveLength(2);
   expect(next.tabs.created[1]?.url).toBe("https://open.example.org/job_one_signin_open");
+});
+
+test("one sign-in per institution: a loading-only IdP redirect holds siblings only until return", async () => {
+  const first = "job_transient_idp";
+  const second = "job_after_transient_idp";
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, first, { windows: true, idle: true });
+  await h.idle!.set("idle");
+  await offerRequiringAuth(h, first, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  const tabID = findByJob(h.backend.store, first)!.tab_id;
+  await h.tabs.userNavigate(tabID, ONE_SIGNIN_IDP);
+  await offerRequiringAuth(h, second, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+  await h.tabs.completeNavigation(tabID, ONE_SIGNIN_LANDING);
+  await h.bridge.requestCancel(first);
+  await settle();
+  expect(findByJob(h.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+});
+
+test("a warm return during sign-in surfacing keeps the resumed provider drive", async () => {
+  const h = makeHarness();
+  h.deps.permissions.contains = async () => true;
+  await h.bridge.start();
+  const jobID = "job_warm_return_race";
+  await h.port.inbound(jobOffer(jobID));
+  const tabID = findByJob(h.backend.store, jobID)!.tab_id;
+  const bridge = h.bridge as unknown as {
+    surfaceWorkTab(tabID: number): Promise<void>;
+    handoffDrives: Map<string, unknown>;
+  };
+  bridge.surfaceWorkTab = async () => {
+    await h.tabs.completeNavigation(tabID, ONE_SIGNIN_LANDING);
+  };
+  await h.tabs.userNavigate(tabID, ONE_SIGNIN_IDP);
+  await settle();
+  expect(h.frames().filter(frame => frame.type === "auth_returned")).toHaveLength(1);
+  expect(bridge.handoffDrives.has(jobID)).toBe(true);
 });
 
 test("one sign-in per institution: a generic publisher landing cannot waive presence for the next paper", async () => {
