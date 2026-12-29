@@ -22237,9 +22237,9 @@ export class Bridge {
         (live.status !== "accepted" && live.status !== "awaiting_download") ||
         live.download_initiated === true || this.downloads.has(jobID)) return;
       const refusal = `Adapter plan refused: ${refused.assisted}`;
-      const toAgent = this.agentActionsV2Negotiated() &&
-        (refused.verdict.kind === "article" || refused.verdict.kind === "unknown") &&
-        (live.unknown_count ?? 0) >= 1 && this.deps.now() - (live.last_unknown_ms ?? 0) >= unknownGraceMs(spec);
+      const toAgent = (refused.verdict.kind === "article" || refused.verdict.kind === "unknown") &&
+        (live.unknown_count ?? 0) >= 1 && this.deps.now() - (live.last_unknown_ms ?? 0) >= unknownGraceMs(spec) &&
+        this.canUseAgentAfterRoute(live);
       let captureDiagnostic: ObservationCaptureDiagnostic | undefined;
       await this.recordUnknown(live, host, spec, toAgent, refusal,
         (diagnostic) => { captureDiagnostic = diagnostic; });
@@ -22956,18 +22956,21 @@ export class Bridge {
     return !this.isFirefox() && (this.store.daemonFeatures ?? []).includes(AGENT_ACTIONS_V2_FEATURE);
   }
 
+  // Some routes must check v2 before clearing the download latch. Report
+  // their capability refusal even when they never call startAgentFallback.
+  private canUseAgentAfterRoute(job: ActiveJob): boolean {
+    if (this.agentActionsV2Negotiated()) return true;
+    this.noteAgentAdmission(job, this.agentFallbackAvailability() === "backend_feature_missing"
+      ? "backend_feature_missing" : "v2_feature_missing");
+    return false;
+  }
+
   /** Spec 1.4: with v2, a deterministic effect that refused or failed, or a
    * download that returned HTML, hands the drive to the agent. True when the
    * agent took it; otherwise the caller keeps today's behaviour. */
   private startAgentAfterRoute(jobID: string, held?: GenericHeldResult): boolean {
     const job = findByJob(this.store, jobID);
-    if (!job) return false;
-    if (!this.agentActionsV2Negotiated()) {
-      this.noteAgentAdmission(job, this.agentFallbackAvailability() === "backend_feature_missing"
-        ? "backend_feature_missing" : "v2_feature_missing");
-      return false;
-    }
-    return this.startAgentFallback(job, held) === true;
+    return job !== undefined && this.canUseAgentAfterRoute(job) && this.startAgentFallback(job, held) === true;
   }
 
   /** Spec 3.3: a diagnostic notice with no reply, sent only to a daemon that
@@ -23037,6 +23040,11 @@ export class Bridge {
     const reportDetail = (): string => held === undefined ? exitDetail : `${held.detail}; ${exitDetail}`;
     const unavailableDetail = "Article agent fallback is unavailable; the decision backend did not return a usable response.";
     const budgetDetail = "Article agent fallback exhausted its decision or time budget.";
+    let decisionStop: "budget_exhausted" | "backend_unavailable" | undefined;
+    const stopDecision = (reason: "budget_exhausted" | "backend_unavailable") => {
+      decisionStop = reason;
+      exitDetail = reason === "budget_exhausted" ? budgetDetail : unavailableDetail;
+    };
     const blockedDetail = "Article agent fallback stopped because the decision backend reported BLOCKED; operator review is required.";
     const domDetails: Record<AgentDOMRefusalReason, string> = {
       identity_invalid: "the expected DOI is invalid; article identity could not be verified.",
@@ -23076,7 +23084,7 @@ export class Bridge {
     const downloaded = () => (track?.ids.size ?? 0) > 0;
     const authorized = (allowReceipt = false): boolean => {
       const current = sameEpoch();
-      if (this.deps.now() >= deadline) exitDetail = budgetDetail;
+      if (this.deps.now() >= deadline) stopDecision("budget_exhausted");
       return current !== undefined && this.agentLoops.get(jobID) === token &&
         this.handoffDrives.get(jobID) === drive && drive !== undefined &&
         this.portGeneration === generation && this.agentFallbackAvailable() &&
@@ -23318,7 +23326,7 @@ export class Bridge {
         start.payload?.["revision"] === epoch.revision;
       if (!authorized()) return;
       if (!started) {
-        if (start.kind !== "response") exitDetail = unavailableDetail;
+        if (start.kind !== "response") stopDecision("backend_unavailable");
         else laneWait = this.mayWaitForEffectLane(jobID, key, start.payload);
         if (start.kind === "response") this.noteAgentAdmission(job, laneWait ? "lane_wait" : "epoch_refused");
         return;
@@ -23408,8 +23416,9 @@ export class Bridge {
           strategy: "generic", revision: epoch.revision, observation,
         }, { jobID });
         if (!authorized()) return;
-        if (result.kind !== "response" || result.payload?.["outcome"] === "unavailable" || result.payload === undefined) { exitDetail = unavailableDetail; return; }
-        if (result.payload["outcome"] === "exhausted") { exitDetail = budgetDetail; return; }
+        if (result.kind !== "response" || result.payload?.["outcome"] === "unavailable" || result.payload === undefined)
+          return stopDecision("backend_unavailable");
+        if (result.payload["outcome"] === "exhausted") return stopDecision("budget_exhausted");
         if (result.payload["observation_revision"] !== observation.revision || result.payload["outcome"] !== "decision") return;
         const choice = result.payload["choice"];
         if (choice === "BLOCKED") { exitDetail = blockedDetail; return; }
@@ -23583,7 +23592,7 @@ export class Bridge {
         await pause();
         if (downloaded() || !authorized()) return;
       }
-      if (authorized()) exitDetail = budgetDetail;
+      if (authorized()) stopDecision("budget_exhausted");
     } finally {
       const pending = this.agentNavigations.get(jobID);
       if (pending) {
@@ -23597,8 +23606,7 @@ export class Bridge {
           if (track !== undefined && this.downloads.get(jobID) === track) this.downloads.delete(jobID);
           if (sameEpoch()) {
             if (started && documentID === undefined) this.noteAgentAdmission(job, "no_observation");
-            if (exitDetail === budgetDetail) this.noteAgentAdmission(job, "budget_exhausted");
-            if (exitDetail === unavailableDetail) this.noteAgentAdmission(job, "backend_unavailable");
+            if (decisionStop) this.noteAgentAdmission(job, decisionStop);
             if (providerRefused) this.noteAgentAdmission(job, "provider_block");
           }
           if (started) await this.sendGenericEpochResult(jobID, epoch, "unknown", reportDetail());
@@ -25071,6 +25079,7 @@ export class Bridge {
       !negotiatedFeatures.includes(PROVIDER_DRIVE_EPOCH_FEATURE) ||
       !negotiatedFeatures.includes(EFFECT_PERMIT_FEATURE)
     ) {
+      this.noteAgentAdmission(latest, "drive_features_missing");
       if (
         this.genericCandidateAuthorized(
           this.store,
@@ -25196,7 +25205,7 @@ export class Bridge {
         );
         // With agent actions v2 the started epoch goes to the agent, which
         // replays its start and owes the daemon this one result.
-        if (this.agentActionsV2Negotiated()) {
+        if (this.canUseAgentAfterRoute(latest)) {
           await this.update((s) => patchJob(s, jobID, { download_initiated: false }));
           if (this.startAgentAfterRoute(jobID, { outcome: "unknown", detail: "browser download initiation failed" })) return;
         }
@@ -27398,7 +27407,7 @@ export class Bridge {
         // With agent actions v2 the agent takes this page (spec 1.4). The
         // daemon hears of the HTML only when it does not, so the route does
         // not move on while the agent drives the page.
-        if (this.agentActionsV2Negotiated()) {
+        if (this.canUseAgentAfterRoute(owner)) {
           await this.update((s) => patchJob(s, owner.job_id, { download_initiated: false }));
           if (this.startAgentAfterRoute(owner.job_id)) return;
         }

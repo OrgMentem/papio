@@ -415,6 +415,17 @@ test("admission: an adapter plan the planner refused starts the v2 loop once its
   expect(h.of("provider_outcome")).toHaveLength(0);
 });
 
+for (const [features, reason] of [
+  [[admission], "backend_feature_missing"],
+  [[...v1Features, admission], "v2_feature_missing"],
+] as const) test(`admission: settled adapter refusal reports ${reason} without a fallback`, async () => {
+  const h = await harness({ features: [...features], adapters: [adapter], plan: refusedPlan });
+  await h.classify();
+  expect(admissions(h)).toEqual([{ ...epoch, reason: "adapter_selected" }, { ...epoch, reason }]);
+  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+  expect(h.of("provider_outcome")).toHaveLength(1);
+});
+
 test("admission: an adapter plan refused inside its render window waits for the window", async () => {
   const h = await harness({ adapters: [adapter], plan: refusedPlan });
   await h.update(store => ({ ...store, activeJobs: store.activeJobs.map(entry => ({ ...entry, last_unknown_ms: 1_700_000_000_000 })) }));

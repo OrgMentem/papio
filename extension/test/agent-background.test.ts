@@ -502,7 +502,10 @@ for (const knownAdapter of [false, true]) test(`${knownAdapter ? "known unknown"
 });
 
 for (const outcome of ["unavailable", "exhausted", "stale"] as const) test(`${outcome} returns a specific operator detail and settles the epoch`, async () => {
-  const h = await harness(); await h.classify(); await h.started(); await h.decide(outcome); await h.settle();
+  const h = await harness({ features: [...features, "agent_admission_v1"] });
+  await h.classify(); await h.started(); await h.decide(outcome); await h.settle();
+  expect(h.frames.filter(frame => frame.type === "agent_admission_v1").map(frame => frame.payload["reason"])).toEqual(
+    outcome === "stale" ? ["loop_started"] : ["loop_started", outcome === "exhausted" ? "budget_exhausted" : "backend_unavailable"]);
   const detail = h.frames.find(frame => frame.type === "provider_outcome")?.payload["detail"];
   expect(detail).toContain(outcome === "exhausted" ? "budget" : outcome === "unavailable" ? "backend" : "stale");
   expect(h.counts().actions).toBe(0);

@@ -13,6 +13,7 @@ import (
 	"papio/internal/acquisitionagent"
 	"papio/internal/job"
 	"papio/internal/protocol"
+	"papio/internal/store"
 	"papio/internal/work"
 )
 
@@ -508,31 +509,46 @@ func (b *Bridge) drainAgentDecisions(ctx context.Context, sessionID string) ([]j
 // the durable tuple and deduplicate across reconnects and worker restarts.
 func (b *Bridge) agentAdmission(ctx context.Context, sessionID, jobID string, p *protocol.AgentAdmissionV1Payload) error {
 	holder := b.arbitration.holderSession()
-	if holder == nil || holder.ID != sessionID || !slices.Contains(holder.Features, protocol.MsgAgentAdmissionV1) {
+	if holder == nil || holder.ID != sessionID || holder.Outdated ||
+		compareVersion(holder.ExtensionVersion, WideHelloAckMinExtensionVersion) < 0 ||
+		!slices.Contains(holder.Features, protocol.MsgAgentAdmissionV1) {
 		return nil
 	}
-	events, err := b.jobs.Events(ctx, jobID)
-	if err != nil {
-		return err
-	}
-	tuple := providerDriveEpochKey(p.DriveAttemptID, p.Ordinal, p.Strategy, p.Revision)
-	current, _, applied, superseded, _ := providerDriveEpochState(events, tuple)
-	if current != tuple || applied || superseded {
-		return nil
-	}
-	for _, event := range events {
-		if event["kind"] != "browser.agent_admission" {
-			continue
-		}
-		d, _ := event["detail"].(map[string]any)
-		if stringDetail(d, "drive_attempt_id") == p.DriveAttemptID && int64(intDetail(d, "ordinal")) == p.Ordinal && stringDetail(d, "reason") == p.Reason {
-			return nil
-		}
-	}
-	return b.jobs.S.AppendEvent(ctx, jobID, "browser.agent_admission", map[string]any{
+	detail, err := json.Marshal(map[string]any{
 		"reason": p.Reason, "drive_attempt_id": p.DriveAttemptID, "ordinal": p.Ordinal,
 		"backend_available": b.agentBackend != nil && !b.agentClosed,
 	})
+	if err != nil {
+		return err
+	}
+	// A retry can commit outside b.mu before the next offer exists. Check the
+	// attempt and append in one statement, reading only the latest offer's tail.
+	_, err = b.jobs.S.DB().ExecContext(ctx, `
+		WITH offer AS (
+			SELECT job_id, seq, detail_json FROM events
+			WHERE job_id = ? AND kind = 'browser.provider_drive_epoch_offered'
+			ORDER BY seq DESC LIMIT 1
+		)
+		INSERT INTO events (job_id, at, kind, detail_json)
+		SELECT o.job_id, ?, 'browser.agent_admission', ? FROM offer o JOIN jobs j ON j.id = o.job_id
+		WHERE j.state = ?
+		  AND json_extract(o.detail_json, '$.drive_attempt_id') = ?
+		  AND json_extract(o.detail_json, '$.ordinal') = ?
+		  AND json_extract(o.detail_json, '$.strategy') = 'generic'
+		  AND json_extract(o.detail_json, '$.revision') = ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM events e WHERE e.job_id = o.job_id AND e.seq > o.seq AND (
+				e.kind = 'job.retry_requested'
+				OR (e.kind = 'browser.agent_admission' AND json_extract(e.detail_json, '$.reason') = ?)
+				OR (e.kind IN ('browser.provider_drive_epoch_superseded', 'browser.provider_drive_epoch_result')
+					AND json_extract(e.detail_json, '$.drive_attempt_id') = ?
+					AND json_extract(e.detail_json, '$.ordinal') = ?
+					AND json_extract(e.detail_json, '$.strategy') = 'generic'
+					AND json_extract(e.detail_json, '$.revision') = ?)
+			)
+		  )`, jobID, store.Now(), string(detail), job.StateAwaitingHuman, p.DriveAttemptID, p.Ordinal, p.Revision,
+		p.Reason, p.DriveAttemptID, p.Ordinal, p.Revision)
+	return err
 }
 
 // agentGate records an agent_gate_v2 notice. It needs the current holder,

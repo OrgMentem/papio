@@ -1065,6 +1065,32 @@ func TestAgentAdmissionNegotiatedWithoutBackend(t *testing.T) {
 	}
 }
 
+func TestAgentAdmissionIgnoresClosedAttempt(t *testing.T) {
+	for _, kind := range []string{"job.retry_requested", "browser.provider_drive_epoch_superseded", "browser.provider_drive_epoch_result", "cancel"} {
+		t.Run(kind, func(t *testing.T) {
+			b, jobs, _, _ := newBridge(t)
+			runSync(t, b, helloWithFeatures(t, "1.2.3", protocol.MsgAgentAdmissionV1))
+			id := park(t, jobs, "closed-admission", handoffWork())
+			effectPermitOffer(t, jobs, id, "agent-drive", "agent-domain")
+			ctx := context.Background()
+			if kind == "cancel" {
+				if err := jobs.Cancel(ctx, id, job.TerminalReasonBrowserCancelled); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := jobs.RecordEvent(ctx, id, kind, map[string]any{
+				"drive_attempt_id": "agent-drive", "ordinal": 0, "strategy": "generic", "revision": "1",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			p := protocol.AgentAdmissionV1Payload{DriveAttemptID: "agent-drive", Strategy: "generic", Revision: "1", Reason: "permission_missing"}
+			runSync(t, b, inFrame(t, protocol.MsgAgentAdmissionV1, id, p))
+			if got := agentEvents(t, jobs, id, "browser.agent_admission"); len(got) != 0 {
+				t.Fatalf("late notice after %s: %v", kind, got)
+			}
+		})
+	}
+}
+
 func gateNotice(gate string) protocol.AgentGateV2Payload {
 	p := protocol.AgentGateV2Payload{DriveAttemptID: "agent-gate-drive", Ordinal: 0, Strategy: "generic", Revision: "1", Gate: gate}
 	if gate == protocol.AgentGateModelBlocked {
