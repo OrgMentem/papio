@@ -1977,11 +1977,23 @@ function agentV2HistoryBack(): boolean {
 function agentV2Scrub(text: string): string {
   return text.replace(/(\S*[/.]\S*?)[?#]\S*/g, "$1");
 }
-/** What the model sees of a document, without the revision's per-document
- * salt and without control ids, which restart in each document: a reload that
- * shows the same page has the same view. Kept in the worker, never sent. */
-function agentV2View(observed: AgentPageObservation): string {
-  return JSON.stringify([observed.page, observed.text, observed.controls.map(({ id: _id, ...control }) => control)]);
+/** Build the model's view once. Its local comparison key omits the revision
+ * and control ids, so a reload of the same page does not count as progress. */
+function agentV2View(observed: AgentPageObservation) {
+  const page = { ...observed.page, title: agentV2Scrub(observed.page.title), http_status: 0 };
+  const text = observed.text.map(agentV2Scrub);
+  // The wire drops empty selects and only offers options on selects. Count
+  // and compare exactly those controls, not the unfiltered DOM snapshot.
+  const controls = observed.controls.flatMap((control): AgentControlV2[] => {
+    const { options, ...rest } = control;
+    const label = agentV2Scrub(rest.label);
+    if (control.role !== "select") return [{ ...rest, label }];
+    return options?.length ? [{ ...rest, label, options: options.map(agentV2Scrub) }] : [];
+  });
+  const stableText = observed.hintKeys?.length
+    ? [...observed.hintKeys.map(agentV2Scrub), ...text.slice(observed.hintKeys.length)] : text;
+  const content = JSON.stringify([page, stableText, controls.map(({ id: _id, ...control }) => control)]);
+  return { page, text, controls, content };
 }
 
 /** Fixed local gate names only; never include page data in a skip diagnostic. */
@@ -22393,7 +22405,7 @@ export class Bridge {
       return;
     }
     await this.finishClassificationVerdict(
-      jobID,
+      currentJob,
       spec,
       plan,
       host,
@@ -22404,7 +22416,7 @@ export class Bridge {
   }
 
   private async finishClassificationVerdict(
-    jobID: string,
+    classified: ActiveJob,
     spec: AdapterSpec,
     plan: Plan,
     host: string,
@@ -22412,9 +22424,10 @@ export class Bridge {
     providerLeaseOwner: string | undefined,
     permitted?: ProviderReplayCheck,
   ): Promise<void> {
+    const jobID = classified.job_id;
     let releasedProviderLease = false;
     try {
-      await this.applyVerdict(jobID, spec, plan, host, permitted);
+      await this.applyVerdict(classified, spec, plan, host, permitted);
     } finally {
       if (providerLeaseOwner !== undefined) {
         await this.releaseProviderDrainLease(providerKey, providerLeaseOwner);
@@ -23762,17 +23775,17 @@ export class Bridge {
     const children = new Set<number>();
     // What each observation showed the model (agentV2View): the tab, the
     // host and path, and the view.
-    type View = { tabID: number; place: string; content: string; controls: AgentPageObservation["controls"] };
+    type View = { tabID: number; place: string; content: string; controls: AgentControlV2[] };
     const changedView = (before: View, after: View): string => {
       const delta = after.controls.length - before.controls.length;
       const changes: string[] = [];
       if (delta) changes.push(`${delta > 0 ? "+" : ""}${delta} control${Math.abs(delta) === 1 ? "" : "s"}`);
-      for (const [index, control] of after.controls.entries()) {
+      for (const control of after.controls) {
         if (control.expanded === undefined) continue;
-        const previous = before.controls[index];
+        const previous = before.controls.find(entry => entry.id === control.id);
         if (previous?.role !== control.role || previous.label !== control.label ||
             previous.expanded === undefined || previous.expanded === control.expanded) continue;
-        changes.push(`control ${index + 1} ${control.expanded ? "expanded" : "collapsed"}`);
+        changes.push(`control ${control.id} ${control.expanded ? "expanded" : "collapsed"}`);
         if (changes.length === 3) break;
       }
       return changes.length ? `page changed: ${changes.join(", ")}` : "page changed";
@@ -23783,11 +23796,9 @@ export class Bridge {
     // `pending` until then.
     const history: string[] = [];
     let pending = undefined as { key: string; view: View } | undefined;
-    // The last dispatched action and the view it acted on, for the repeat
-    // bound (AGENT_V2_REPEAT_LIMIT): `stalls` counts, for each action on each
-    // control, the dispatches since the bound document last changed that
-    // left it as it was.
-    let acted = undefined as { signature: string; view: View } | undefined;
+    // Count unchanged dispatches per action and control since the last
+    // change to the bound document.
+    let acted: string | undefined;
     const stalls = new Map<string, number>();
     // Click, open and save_pdf can all resolve to the same file. A failed
     // transfer is evidence for another route, not three more identical GETs.
@@ -24500,7 +24511,14 @@ export class Bridge {
           return;
         }
         const where = bound.url === undefined ? "" : `${bound.url.hostname}${bound.url.pathname}`;
-        const seen: View = { tabID: bound.tabID, place: where, content: agentV2View(observed), controls: observed.controls };
+        const { page: location, text, controls, content } = agentV2View(observed);
+        const seen: View = { tabID: bound.tabID, place: where, content, controls };
+        // A redirect or stale reply can change the view without dispatching
+        // an action. Its old control positions no longer identify this page.
+        if (view && (seen.tabID !== view.tabID || seen.place !== view.place || seen.content !== view.content)) {
+          stalls.clear();
+          acted = undefined;
+        }
         if (pending !== undefined) {
           const before = pending.view;
           record(`${pending.key} -> ${seen.tabID !== before.tabID ? `opened ${where} in a new tab; now viewing it`
@@ -24526,35 +24544,21 @@ export class Bridge {
         // The repeat bound: the action the model chose last left the bound
         // document as it was (same tab, host and path, and view).
         if (acted !== undefined) {
-          const before = acted.view;
-          if (seen.tabID !== before.tabID || seen.place !== before.place || seen.content !== before.content) stalls.clear();
-          else {
-            const count = (stalls.get(acted.signature) ?? 0) + 1;
-            stalls.set(acted.signature, count);
-            if (count === AGENT_V2_REPEAT_LIMIT - 1) {
-              const last = history.pop();
-              record(`${last ? `${agentV2Text(last, 110)}. ` : ""}No progress twice. Another unchanged repeat ends this attempt. Choose a different route.`);
-            }
-            if (count >= AGENT_V2_REPEAT_LIMIT) {
-              stopAt("budget_exhausted", "failed", undefined, { detail: AGENT_V2_REPEAT_DETAIL });
-              return;
-            }
+          const count = (stalls.get(acted) ?? 0) + 1;
+          stalls.set(acted, count);
+          if (count === AGENT_V2_REPEAT_LIMIT - 1) {
+            const last = history.pop();
+            record(`${last ? `${agentV2Text(last, 110)}. ` : ""}No progress twice. Another unchanged repeat ends this attempt. Choose a different route.`);
+          }
+          if (count >= AGENT_V2_REPEAT_LIMIT) {
+            stopAt("budget_exhausted", "failed", undefined, { detail: AGENT_V2_REPEAT_DETAIL });
+            return;
           }
           acted = undefined;
         }
         const observation: AgentObservationV2 = {
           revision: observed.revision, doi, title,
-          page: { ...observed.page, title: agentV2Scrub(observed.page.title), http_status: 0 },
-          text: observed.text.map(agentV2Scrub),
-          // The wire's role rules: a select carries at least one option and
-          // no other role carries any. A select whose options were all
-          // trimmed offers nothing to choose and is left out.
-          controls: observed.controls.flatMap((control): AgentControlV2[] => {
-            const { options, ...rest } = control;
-            const label = agentV2Scrub(rest.label);
-            if (control.role !== "select") return [{ ...rest, label }];
-            return (options?.length ?? 0) > 0 ? [{ ...rest, label, options: options!.map(agentV2Scrub) }] : [];
-          }),
+          page: location, text, controls,
           history: [...history],
           text_sources: [...AGENT_TEXT_SOURCES],
         };
@@ -24628,7 +24632,7 @@ export class Bridge {
           stopAt("model_blocked", AGENT_V2_BLOCKER_FOLLOW_UP[blocker], blocked);
           return;
         }
-        acted = { signature: signatureOf(action, observation), view: seen };
+        acted = signatureOf(action, observation);
         if (!(await dispatch(action, observation))) return;
       }
     } finally {
@@ -25766,17 +25770,26 @@ export class Bridge {
   }
 
   private async applyVerdict(
-    jobID: string,
+    classified: ActiveJob,
     spec: AdapterSpec,
     plan: Plan,
     host: string,
     permitted?: ProviderReplayCheck,
   ): Promise<void> {
+    const jobID = classified.job_id;
     const job = findByJob(this.store, jobID);
     if (!job) return;
     if (this.agentLoops.has(jobID)) return;
     const verdict = plan.verdict;
     const av = spec.version;
+    // A delayed classification-only verdict must not reset a successor's
+    // render window or spend its offer on the previous article.
+    if (verdict.kind === "article" && spec.download === undefined) {
+      const previous = classified.generic_drive_epoch;
+      const current = job.generic_drive_epoch;
+      if (job.tab_id !== classified.tab_id || (previous !== current && (!previous || !current ||
+          this.genericEpochKey(jobID, previous) !== this.genericEpochKey(jobID, current)))) return;
+    }
     if (verdict.kind !== "unknown" && (job.unknown_count ?? 0) !== 0) {
       // Any decisive verdict breaks the unknown streak.
       await this.update((s) => patchJob(s, jobID, { unknown_count: 0 }));
@@ -25823,6 +25836,7 @@ export class Bridge {
           const current = findByJob(this.store, jobID);
           if (current?.tab_id === job.tab_id && current.generic_drive_epoch && job.generic_drive_epoch &&
               this.genericEpochKey(jobID, current.generic_drive_epoch) === this.genericEpochKey(jobID, job.generic_drive_epoch) &&
+              (current.status === "accepted" || current.status === "awaiting_download") &&
               !this.queuedDriveJobIDs.has(jobID) && !current.challenge_blocked && !current.needs_terms_consent) {
             this.startAgentAfterRoute(jobID);
           }

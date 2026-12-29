@@ -463,6 +463,77 @@ for (const [layout, route] of Object.entries(routes)) {
   }
 }
 
+test("a classification-only article cannot spend a replacement offer while the planner is running", async () => {
+  let changed: Promise<void> | undefined;
+  const h = await harness({ adapters: [adapter], plan: () => {
+    changed = h.update(store => ({ ...store, activeJobs: store.activeJobs.map(job => ({
+      ...job, generic_drive_epoch: { ...localEpoch, ordinal: localEpoch.ordinal + 1 },
+    })) }));
+    return plan("article", null);
+  } });
+  await h.classify();
+  await changed;
+  await flush();
+  expect(h.job()?.generic_drive_epoch?.ordinal).toBe(localEpoch.ordinal + 1);
+  expect(h.job()?.unknown_count).toBe(1);
+  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+  expect(h.pageCalls).toHaveLength(0);
+});
+
+test("a menu that moves as it expands reports only the controls the model can see", async () => {
+  const h = await harness({ html: `<main><button aria-expanded="false" aria-controls="panel">Formats</button><div id="panel"></div></main>` });
+  const button = h.win.document.querySelector("button")!;
+  button.addEventListener("click", () => {
+    button.insertAdjacentHTML("beforebegin", `<select aria-label="Empty"></select><button>Cite</button>`);
+    button.setAttribute("aria-expanded", "true");
+    h.win.document.getElementById("panel")!.innerHTML = "<button>Read</button>";
+  });
+  const first = await firstDecision(h);
+  const menu = controlID(first, "Formats");
+  await h.answer(first, { kind: "click", control: menu });
+  const second = await h.decisionAfterWaits(2);
+  expect(observationOf(second).history).toEqual([`click ${menu} -> page changed: +2 controls, control ${menu} expanded`]);
+  expect(observationOf(second).text).toContain(`Control ${menu}: controls ${controlID(second, "Read")}`);
+  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("a redirect during a decision clears the previous page's repeat budget at the same control position", async () => {
+  const h = await harness({ html: "<main><button>More</button></main>" });
+  let frame = await firstDecision(h);
+  for (let n = 2; n <= 3; n++) {
+    await h.answer(frame, { kind: "click", control: controlID(frame, "More") });
+    frame = await h.decisionAfterWaits(n);
+  }
+  expect(observationOf(frame).history.at(-1)).toContain("different route");
+  h.tabs.patch(tabID, { url: `https://${host}/next` });
+  h.win.document.querySelector("button")!.textContent = "Continue";
+  await h.answer(frame, { kind: "click", control: controlID(frame, "More") });
+  const next = await h.decision(4);
+  await h.answer(next, { kind: "click", control: controlID(next, "Continue") });
+  const after = await h.decisionAfterWaits(5);
+  expect(observationOf(after).history.at(-1)).toBe(`click ${controlID(next, "Continue")} -> no page change`);
+  await h.answer(after, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("rerendered control ids in menu hints do not reset an unchanged attempt", async () => {
+  const html = `<button aria-controls="panel">Formats</button><div id="panel"><button>Read</button></div>`;
+  const h = await harness({ html: `<main>${html}</main>` });
+  const main = h.win.document.querySelector("main")!;
+  main.addEventListener("click", () => { main.innerHTML = html; });
+  let frame = await firstDecision(h);
+  for (let n = 1; n <= 3; n++) {
+    const control = controlID(frame, "Formats");
+    expect(observationOf(frame).text).toContain(`Control ${control}: controls ${controlID(frame, "Read")}`);
+    await h.answer(frame, { kind: "click", control });
+    await h.tick();
+    if (n < 3) frame = await h.decision(n + 1);
+  }
+  await h.settle();
+  expect(gates(h).map(gate => gate.payload["gate"])).toEqual(["budget_exhausted"]);
+});
+
 test("identical sibling buttons have separate repeat budgets and a warning before exhaustion", async () => {
   const h = await harness({ features: [...v2Features, admission], html: `<main><button>More</button><button>More</button></main>` });
   let frame = await firstDecision(h);

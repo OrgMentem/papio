@@ -681,8 +681,8 @@ test("duplicate controls retain nearby rendered text on a long page without expo
   const full = await observe();
   expect(full.text).toHaveLength(120);
   expect(full.text.slice(0, 3)).toEqual([
-    "Control 1: near Article version", "Control 2: near Author version",
-    "Control 4: Full text https://example.org/doc",
+    `Control ${full.controls[0]!.id}: near Article version`, `Control ${full.controls[1]!.id}: near Author version`,
+    `Control ${find(full, "Read").id}: Full text https://example.org/doc`,
   ]);
   expect(JSON.stringify(full)).not.toContain("SECRET");
   const small = await observe(900);
@@ -695,13 +695,13 @@ test("a changed menu relationship invalidates a plan even when labels and page t
     <div id="formats"><button>Read online</button><button>Download</button></div>
     <div id="other"><button>Print</button></div>`);
   const before = await observe();
-  expect(before.text).toContain("Control 1: controls 2, 3");
+  expect(before.text).toContain(`Control ${find(before, "Formats").id}: controls ${find(before, "Read online").id}, ${find(before, "Download").id}`);
   win.document.querySelector("button")!.setAttribute("aria-controls", "other");
   expect(await run({ op: "click", id: find(before, "Formats").id, revision: before.revision }))
     .toEqual({ ok: false, reason: "stale" });
   const after = await observe();
   expect(after.controls).toEqual(before.controls);
-  expect(after.text).toContain("Control 1: controls 4");
+  expect(after.text).toContain(`Control ${find(after, "Formats").id}: controls ${find(after, "Print").id}`);
 });
 
 test("budget trims options, then controls, then text, deterministically", async () => {

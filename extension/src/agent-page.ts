@@ -52,6 +52,8 @@ export interface AgentPageObservation {
   ok: true;
   page: AgentPageLocation;
   text: string[];
+  /** Leading relationship lines without volatile ids, for local progress comparisons only. */
+  hintKeys?: string[];
   controls: ControlV2[];
   revision: string;
   gate?: AgentPageGate;
@@ -408,6 +410,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
     interface Snapshot {
       page: AgentPageLocation;
       text: string[];
+      hintKeys: string[];
       controls: ControlV2[];
       gate?: AgentPageGate;
       hasPassword: boolean;
@@ -624,16 +627,17 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           // PDF.js resolves its file parameter against the viewer, not the
           // article. Only unwrap an unambiguous same-origin PDF. Keep other
           // viewers as navigations and apply the article checks to both URLs.
-          if (/\/viewer\.html$/i.test(url.pathname) && url.searchParams.has("file")) {
+          const viewer = /\/viewer\.html$/i.test(url.pathname) && url.searchParams.has("file");
+          if (viewer) {
             const files = url.searchParams.getAll("file");
             if (files.length !== 1 || !files[0]) return;
             let source: URL;
             try { source = new URL(files[0], url); } catch { return; }
-            if (source.protocol !== "https:" || source.origin !== url.origin || source.username || source.password || wrongFile(source)) return;
-            if (/\.pdf$/i.test(source.pathname)) url = source;
+            if (source.protocol !== "https:" || source.username || source.password || wrongFile(source)) return;
+            if (source.origin === url.origin && /\.pdf$/i.test(source.pathname)) url = source;
           }
           const type = element.getAttribute("type")?.split(";", 1)[0]?.trim().toLowerCase();
-          const file = type === "application/pdf" || type === "application/x-pdf" || /\.pdf$/i.test(url.pathname);
+          const file = (!viewer && (type === "application/pdf" || type === "application/x-pdf")) || /\.pdf$/i.test(url.pathname);
           if (!file && !/\b(?:pdf|epdf)\b/i.test(name) && !/\/(?:e?pdf|pdfviewer)(?:\/|$)/i.test(url.pathname)) return;
           let id = current.ids.get(element);
           if (!id) { id = `c${++current.next}`; current.ids.set(element, id); }
@@ -850,12 +854,13 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         targets.set(entry.control.id, entry.element);
         extras.push(entry.extra);
       }
-      // Positions survive a rerender that assigns new opaque ids. Count only
-      // controls the worker sends (it drops selects without options).
+      // The daemon can trim controls before presenting them to the model.
+      // Name ids in hints, but compare positions across rerenders locally.
       const visible = keptControls.filter(({ control }) => control.role !== "select" || control.options?.length);
       const counts = new Map<string, number>();
       for (const { control } of visible) counts.set(control.label, (counts.get(control.label) ?? 0) + 1);
       const hints: string[] = [];
+      const hintKeys: string[] = [];
       for (const [index, { element, control }] of visible.entries()) {
         if (hints.length >= 16) break;
         const root = element.getRootNode() as Document | ShadowRoot;
@@ -872,15 +877,20 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           if (line) parts.push(`near ${line}`);
         }
         const target = element.getAttribute("aria-controls") || element.getAttribute("popovertarget");
-        if (target) {
-          const panel = root.getElementById(target);
-          if (panel) {
-            const related = visible.flatMap((entry, i) => i !== index && panel.contains(entry.element) ? [i + 1] : []);
-            if (related.length) parts.unshift(`controls ${related.slice(0, 8).join(", ")}`);
+        const panel = target && root.getElementById(target);
+        const related: number[] = [];
+        if (panel) {
+          for (const [i, entry] of visible.entries()) {
+            if (i !== index && panel.contains(entry.element)) related.push(i);
+            if (related.length === 8) break;
           }
         }
-        if (!parts.length) continue;
-        const hint = cut(`Control ${index + 1}: ${parts.join("; ")}`, 240);
+        if (!parts.length && !related.length) continue;
+        const relation = related.length ? `controls ${related.map(i => visible[i]!.control.id).join(", ")}${parts.length ? "; " : ""}` : "";
+        // An id gaining a digit on a rerender can shorten the displayed
+        // description. Keep the local comparison independent of that width.
+        const descriptionText = cut(parts.join("; "), 240);
+        const hint = cut(`Control ${control.id}: ${relation}${descriptionText}`, 240);
         const cost = size(hint) + (text.length || hints.length ? 1 : 0);
         // Prefer relationships to late body prose, never to controls or notices.
         if (text.length + hints.length >= 120) {
@@ -893,6 +903,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         }
         if (total + cost > maxBytes) continue;
         hints.push(hint);
+        hintKeys.push(`${index}:${related.join(",")}:${descriptionText}`);
         total += cost;
       }
       text.unshift(...hints);
@@ -906,7 +917,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         Array.from(only.elements).some(field => (field.localName === "button" && !/^(?:button|reset)$/i.test(field.getAttribute("type") ?? "")) ||
           /^(?:submit|image)$/i.test(field.getAttribute("type") ?? ""));
       return {
-        page, text, controls, hasPassword: password, hasUsername: usernameForms.length > 0, usernameOnlyForm, source, targets, media,
+        page, text, hintKeys, controls, hasPassword: password, hasUsername: usernameForms.length > 0, usernameOnlyForm, source, targets, media,
         all: new Map(found.map(entry => [entry.element, entry.control])),
         ...(gate ? { gate } : {}),
       };
@@ -943,6 +954,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           current.observed = { revision, source: snap.source, maxBytes, doi, targets: snap.targets };
           return {
             ok: true, page: snap.page, text: snap.text, controls: snap.controls, revision,
+            ...(snap.hintKeys.length ? { hintKeys: snap.hintKeys } : {}),
             ...(snap.gate ? { gate: snap.gate } : {}), has_password: snap.hasPassword,
             has_username: snap.hasUsername, username_only_form: snap.usernameOnlyForm,
           };

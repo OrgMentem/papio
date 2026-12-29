@@ -101,6 +101,19 @@ test("publisher: an embedded PDF.js file resolves against its viewer without dis
   expect(JSON.stringify(h.frames)).not.toContain("PRIVATE");
 });
 
+test("publisher: keep an explicit PDF viewer as a navigation when its file is on another origin", async () => {
+  const viewer = `https://${host}/reader/viewer.html?file=https://other.example/paper.pdf`;
+  const h = await harness({ html: `<main><iframe title="PDF viewer" src="${viewer}"></iframe></main>`,
+    sites: { [viewer]: "<main><button>Formats</button></main>" } });
+  const first = await firstDecision(h);
+  expect(observationOf(first).controls[0]?.pdf).toBeUndefined();
+  await h.answer(first, { kind: "open", control: controlID(first, "Open PDF viewer") });
+  const second = await h.decision(2);
+  expect(observationOf(second).controls.map(c => c.label)).toEqual(["Formats"]);
+  expect(h.downloads.started).toHaveLength(0);
+  expect(JSON.stringify(h.frames)).not.toContain("other.example");
+});
+
 test("publisher: a denied frame host, a hidden frame and a related PDF cannot start a download", async () => {
   const h = await harness({ denied: ["files.example"], html: `<main><iframe src="https://files.example/current.pdf"></iframe>
     <embed hidden type="application/pdf" src="/hidden.pdf"><section aria-label="Related"><iframe src="/other.pdf"></iframe></section></main>` });
