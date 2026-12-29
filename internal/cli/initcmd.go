@@ -1202,13 +1202,15 @@ func writeBrowserInstructions(out io.Writer, cfg config.Config) {
 	fmt.Fprintln(out, "Browser setup:")
 	fmt.Fprintln(out, "  Use the browser profile where you sign in to your library.", browserProfileHint)
 	if cfg.Browser.ExtensionID == defaultChromeExtensionID {
-		fmt.Fprintf(out, "  Chrome: install papio — https://chromewebstore.google.com/detail/papio/%s — then grant host permissions on its Details page for publisher sites you use.\n", defaultChromeExtensionID)
+		fmt.Fprintf(out, "  Chrome: install papio — https://chromewebstore.google.com/detail/papio/%s\n", defaultChromeExtensionID)
 	} else if cfg.Browser.ExtensionID != "" {
 		fmt.Fprintln(out, "  Chrome: development build configured — load it unpacked from chrome://extensions (docs: guide/getting-started).")
 	}
 	if cfg.Browser.FirefoxExtensionID == defaultFirefoxExtensionID {
-		fmt.Fprintln(out, "  Firefox: install papio — https://addons.mozilla.org/firefox/addon/papio/ — then grant resolver and publisher access on its options page.")
+		fmt.Fprintln(out, "  Firefox: install papio — https://addons.mozilla.org/firefox/addon/papio/")
 	} else if cfg.Browser.FirefoxExtensionID != "" {
 		fmt.Fprintln(out, "  Firefox: non-default add-on ID configured — load the build via about:debugging (docs: guide/getting-started).")
 	}
+	fmt.Fprintln(out, "  For automatic downloads, we recommend Settings → All-sites access in each library profile.")
+	fmt.Fprintln(out, "  This allows papio to read and change data on every HTTPS site. For narrower access, choose sites under Provider access.")
 }

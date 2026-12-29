@@ -354,6 +354,7 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **Find site access at the top of Settings.** Choose All sites for automatic downloads or keep individual site permissions. The popup now links to both choices even when only one site needs access.
 - **Continue with the next paper sooner.** The extension checks for pages
   that finished loading while it was busy. It can start another paper
   while a download awaits confirmation or a site waits for you to choose

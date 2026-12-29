@@ -888,6 +888,13 @@ one. Pin a tab, or move it out of *papio*'s window or tab group, to keep it. A
 toast with **Reopen** gives back the tabs of filed papers. See
 [When papio closes its tabs](../concepts/browser-handoff.md#when-papio-closes-its-tabs).
 
+For automatic downloads, we recommend **Settings → All-sites access**.
+Turn on **All sites** once per profile and confirm the browser prompt.
+This allows *papio* to read and change data on every HTTPS site in the profile,
+including separate PDF hosts. You still need to sign in to your library.
+Your subscription determines which papers you can read.
+
+For selective access, leave **All sites** off.
 Before you retry a batch, open **Settings → Provider access** or choose
 **Review access** in the popup. Each missing site appears once, with the papers
 that still need it. The browser remembers blocked hostnames after a restart or

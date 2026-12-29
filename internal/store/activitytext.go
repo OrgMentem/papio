@@ -67,9 +67,9 @@ func ActivityText(kind string, detail map[string]any) string {
 		if code := activityDetailString(detail, "code"); code != "" {
 			switch code {
 			case "provider_permission_missing":
-				return "Site access missing. Open the papio extension to allow this site."
+				return "Browser permission missing. In papio Settings, enable All-sites access or allow this site under Provider access."
 			case "provider_permission_lost":
-				return "Site access lost. Open the papio extension to restore access."
+				return "Browser permission lost. Restore site access in papio Settings in this browser profile."
 			}
 			return clampActivityText(fmt.Sprintf("Browser reported an error (%s)", code))
 		}
@@ -78,6 +78,9 @@ func ActivityText(kind string, detail map[string]any) string {
 		return "Diagnostic page captured"
 	case "browser.provider_outcome":
 		if outcome := activityDetailString(detail, "outcome"); outcome != "" {
+			if outcome == "no_entitlement" {
+				return "The provider reports no access to this paper through this route. Browser permissions cannot grant a subscription."
+			}
 			return clampActivityText(fmt.Sprintf("Provider outcome: %s", strings.ReplaceAll(outcome, "_", " ")))
 		}
 		return "Provider outcome reported"

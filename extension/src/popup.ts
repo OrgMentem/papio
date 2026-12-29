@@ -2251,7 +2251,7 @@ export function renderNeedsAttention(
     list.append(more);
   };
   if (paperOverflow > 0) appendOverflow("needs-you-more-papers", `${paperOverflow} more in inbox`, openInbox);
-  if (reviewCount > 1 || reviewCount > visibleBlocked.length) {
+  if (reviewCount > 0) {
     appendOverflow(
       "needs-you-more-sites",
       `Review access for ${reviewCount} ${reviewCount === 1 ? "site" : "sites"} in Settings`,
@@ -2259,7 +2259,7 @@ export function renderNeedsAttention(
         const manifest = chrome.runtime.getManifest();
         const path = manifest.options_ui?.page ?? manifest.options_page;
         if (!path) return openOptions();
-        await chrome.tabs.create({ url: chrome.runtime.getURL(`${path}#provider-access`) });
+        await chrome.tabs.create({ url: chrome.runtime.getURL(`${path}#site-access`) });
         window.close();
       },
     );
