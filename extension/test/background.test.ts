@@ -13659,7 +13659,7 @@ const CAPTURE_LIMIT = 100 * 1024 * 1024;
 const SIGNED_PDF = new TextEncoder().encode("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
 
 /** Two delegated ScienceDirect handoffs on a Firefox with the stream capture. */
-async function captureHarness(opts: { chrome?: boolean; hostGranted?: boolean; clickAdapter?: boolean; viewerCaptureRecord?: boolean } = {}) {
+async function captureHarness(opts: { chrome?: boolean; hostGranted?: boolean; clickAdapter?: boolean; viewerCaptureRecord?: boolean; managedViewer?: boolean } = {}) {
   const job = (jobID: string, tabID: number): ActiveJob => ({
     job_id: jobID, tab_id: tabID, offered_at: 1_700_000_000_000, expires_at: 1_800_000_000_000,
     status: "auth_pending", provider_hosts: ["www.sciencedirect.com"], access_mode: "delegated",
@@ -13667,7 +13667,8 @@ async function captureHarness(opts: { chrome?: boolean; hostGranted?: boolean; c
     ...(opts.clickAdapter === true ? { adapter_id: "sciencedirect" } : {}),
   });
   const h = makeHarness({ ...emptyStore(), activeJobs: [job("job_rule_a", 100), job("job_rule_b", 200)] },
-    opts.chrome === true ? undefined : { firefox: true });
+    opts.chrome === true ? undefined : { firefox: true, windows: opts.managedViewer === true });
+  if (opts.managedViewer) installManagedTabLedger(h, {});
   const web = new FakeWebRequest();
   h.deps.webRequest = web;
   const rules = new FakeSessionRules();
@@ -13691,8 +13692,27 @@ async function captureHarness(opts: { chrome?: boolean; hostGranted?: boolean; c
   h.tabs.seed({ id: 200, url: "https://www.sciencedirect.com/science/article/pii/B" });
   await h.bridge.start();
   await h.port.onMessage.emit(helloAck({ daemon_version: CURRENT_DAEMON,
-    features: opts.viewerCaptureRecord === true ? ["native_viewer_download_v2"] : ["native_viewer_download_v1"] }));
+    features: [opts.viewerCaptureRecord === true ? "native_viewer_download_v2" : "native_viewer_download_v1",
+      ...(opts.managedViewer ? ["surface_close_v1"] : [])],
+    ...(opts.managedViewer ? { browser_holder_generation: 1 } : {}) }));
   await settle();
+  if (opts.managedViewer) {
+    const internals = h.bridge as unknown as {
+      tabLedgerCache: Record<string, SurfaceBirthRecord>;
+      browserEpoch: string;
+      update: (fn: (s: StoreShape) => StoreShape) => Promise<void>;
+    };
+    h.windows!.live.set(1, { id: 1, state: "minimized", focused: false });
+    h.tabs.patch(100, { active: false, windowId: 1, url: SIGNED_VIEWER });
+    h.tabs.seed({ id: 101, active: false, windowId: 1, url: OPENURL });
+    for (const id of [100, 101]) {
+      internals.tabLedgerCache[String(id)] = fakeBirthRecord({
+        binding_id: `binding-viewer-${id}`, tab_hint: id, job_id: "job_rule_a",
+        browser_epoch: internals.browserEpoch, created_at: h.clock.now,
+      });
+    }
+    await internals.update(s => ({ ...s, workWindowID: 1 }));
+  }
   const notices = () => h.frames().filter(f =>
     (f.type === "provider_outcome" && f.payload["outcome"] === "native_viewer_download_required") ||
     (f.type === "error" && f.payload["code"] === "native_viewer_download_required"));
@@ -13791,7 +13811,8 @@ for (const failure of ["truncated", "error", "not_pdf"] as const) {
 
 for (const failure of ["filter", "object URL"] as const) {
   test(`Firefox offers a manual download once when ${failure} creation fails`, async () => {
-    const { h, web, notices } = await captureHarness({ viewerCaptureRecord: true });
+    const { h, web, notices } = await captureHarness({ viewerCaptureRecord: true, managedViewer: true });
+    const from = h.port.posted.length;
     if (failure === "filter") {
       web.filterResponseData = () => { throw new Error("filter unavailable"); };
     } else {
@@ -13810,6 +13831,12 @@ for (const failure of ["filter", "object URL"] as const) {
     expect(h.downloads.started).toEqual([]);
     expect(h.frames().filter(f => f.type === "viewer_capture")).toEqual([]);
     expect(notices().map(f => f.job_id)).toEqual(["job_rule_a"]);
+    const [request] = await answerCloseRequests(h, from, 1, "unclaimed");
+    expect(request?.["binding_id"]).toBe("binding-viewer-101");
+    expect(h.tabs.removed).toContain(101);
+    expect(h.tabs.snapshot(100)).toBeDefined();
+    const restored = migrateManagedState(h.backend.store);
+    expect(findByJob(restored, "job_rule_a")).toMatchObject({ tab_id: -1, manual_viewer_tab_id: 100 });
   });
 }
 

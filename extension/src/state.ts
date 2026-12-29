@@ -273,6 +273,8 @@ export interface ActiveJob {
   download_initiated?: boolean;
   /** Viewer-download notice: only a fresh explicit Send PDF may bind a download. */
   manual_delivery_required?: boolean;
+  /** Keep this job's viewer open for Send PDF, without restoring drive authority. */
+  manual_viewer_tab_id?: number;
   adapter_id?: string;
   /** Consecutive `unknown` classification streak, and the epoch-ms of the
    * streak's first observation, for the 2×(≥5s apart) ui_changed debounce. */
@@ -1417,7 +1419,12 @@ function migratedJob(value: ActiveJob): ActiveJob {
   if (typeof value.fresh_handoff === "boolean")
     migrated.fresh_handoff = value.fresh_handoff;
   if (value.claim_identity_known === true) migrated.claim_identity_known = true;
-  if (value.manual_delivery_required === true) migrated.manual_delivery_required = true;
+  if (value.manual_delivery_required === true) {
+    migrated.manual_delivery_required = true;
+    const viewer = value.manual_viewer_tab_id;
+    if (typeof viewer === "number" && Number.isInteger(viewer) && viewer >= 0)
+      migrated.manual_viewer_tab_id = viewer;
+  }
   if (typeof value.download_initiated === "boolean")
     migrated.download_initiated = value.download_initiated;
   const unknownCount = value.unknown_count;
