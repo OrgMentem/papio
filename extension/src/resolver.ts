@@ -4,6 +4,7 @@
 export type ResolverRoute =
   | { kind: "routed"; service: string }
   | { kind: "primo"; href: string }
+  | { kind: "alma"; href: string }
   | { kind: "no_entitlement" }
   | { kind: "no_service" };
 
@@ -13,8 +14,8 @@ export type ResolverRoute =
  * Alma/Primo orders these links according to the institution's Online Services
  * configuration; this reproduces its direct-linking choice when the institution
  * has disabled automatic direct linking. Same-origin Alma resolveService
- * takes priority. A Primo Get PDF link requires a second, authorized pass
- * in the tracked tab after the worker checks the destination grants.
+ * takes priority. Both routes require a second pass after the worker
+ * reserves the hop and checks the destination grants.
  * Passing a Document keeps the function pure for fixtures; passing null uses the
  * live page and navigates the same tracked tab so job correlation survives.
  */
@@ -22,6 +23,7 @@ export async function routeResolverService(
   input: Document | null,
   renderWaitMs?: number,
   primo?: { source: string; doi: string; follow?: string },
+  alma?: { source: string; follow: string },
 ): Promise<ResolverRoute> {
   const page = input ?? document;
   const view = page.defaultView ?? window;
@@ -122,10 +124,13 @@ export async function routeResolverService(
   }
 
   if (typeof selected === "string") return { kind: "primo", href: selected };
+  const href = new URL(selected.href, pageURL).href;
+  if (!alma) return { kind: "alma", href };
+  if (page.location.href !== alma.source || href !== alma.follow) return { kind: "no_service" };
   const service = (selected.getAttribute("aria-label") ?? selected.textContent ?? "full text")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 160);
-  if (input === null) view.location.assign(selected.href);
+  if (input === null) view.location.assign(href);
   return { kind: "routed", service };
 }

@@ -9392,6 +9392,32 @@ test("a tracked resolver landing routes its electronic service only with origin 
   expect(injectedWithoutPermission).toBe(false);
 });
 
+test("a resolver return cannot replay Alma even when the service URL rotates", async () => {
+  const h = makeHarness();
+  const service = "https://resolver.example.edu/view/action/uresolver.do?operation=resolveService";
+  let scans = 0;
+  const navigations: unknown[] = [];
+  h.deps.permissions.contains = async () => true;
+  h.deps.scripting.executeScript = async ({ func, args }) => {
+    if (func !== routeResolverService) return [];
+    if (!args?.[3]) {
+      return [{ result: { kind: "alma", href: `${service}&token=${scans++}-private` } }];
+    }
+    navigations.push({ route: args[3], reserved: h.backend.store.activeJobs[0]?.alma_followed });
+    return [{ result: { kind: "routed", service: "Full text" } }];
+  };
+  await h.bridge.start();
+  await h.port.inbound(jobOffer("job_alma_return"));
+  const tabID = h.backend.store.activeJobs[0]!.tab_id;
+  await h.tabs.completeNavigation(tabID, OPENURL);
+  for (let i = 1; i <= 6; i++) {
+    await h.tabs.completeNavigation(tabID, `https://resolver.example.edu/openurl?return=${i % 3}`);
+  }
+  expect(scans).toBe(7);
+  expect(navigations).toEqual([{ route: { source: OPENURL, follow: `${service}&token=0-private` }, reserved: true }]);
+  expect(JSON.stringify(h.backend.store)).not.toContain("token=0-private");
+});
+
 for (const scenario of ["follow", "denied", "revoked", "assisted"] as const) {
   test(`Primo Get PDF checks delegated access and reserves just one hop: ${scenario}`, async () => {
     const h = makeHarness();

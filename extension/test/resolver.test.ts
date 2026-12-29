@@ -69,10 +69,16 @@ test("resolver routing follows the institution-ranked first electronic service",
       serviceLink("ProQuest Central", "second"),
   );
 
-  await expect(routeResolverService(doc)).resolves.toEqual({
+  const follow = doc.querySelector<HTMLAnchorElement>("a[aria-label]")!.href;
+  const source = doc.location.href;
+  expect(await routeResolverService(doc)).toEqual({ kind: "alma", href: follow });
+  expect(await routeResolverService(doc, 0, undefined, { source: source + "other", follow })).toEqual({ kind: "no_service" });
+  await expect(routeResolverService(doc, 0, undefined, { source, follow })).resolves.toEqual({
     kind: "routed",
     service: "JSTOR scholarly archive - (Opens in a new tab)",
   });
+  doc.querySelector("a[aria-label]")!.remove();
+  expect(await routeResolverService(doc, 0, undefined, { source, follow })).toEqual({ kind: "no_service" });
 });
 
 test("resolver routing rejects request links and cross-origin lookalikes", async () => {
@@ -119,10 +125,7 @@ test("resolver routing prioritizes a valid service over a no-entitlement marker"
     `<li>No full text available</li>` + serviceLink("JSTOR scholarly archive", "first"),
   );
 
-  await expect(routeResolverService(doc)).resolves.toEqual({
-    kind: "routed",
-    service: "JSTOR scholarly archive - (Opens in a new tab)",
-  });
+  await expect(routeResolverService(doc)).resolves.toMatchObject({ kind: "alma" });
 });
 
 test("resolver routing waits for Primo NDE's asynchronously rendered service list", async () => {
@@ -132,8 +135,5 @@ test("resolver routing waits for Primo NDE's asynchronously rendered service lis
     doc.body.insertAdjacentHTML("beforeend", serviceLink("JSTOR scholarly archive", "late"));
   }, 10);
 
-  await expect(result).resolves.toEqual({
-    kind: "routed",
-    service: "JSTOR scholarly archive - (Opens in a new tab)",
-  });
+  await expect(result).resolves.toMatchObject({ kind: "alma" });
 });

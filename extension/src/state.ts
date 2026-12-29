@@ -214,6 +214,8 @@ export interface ActiveJob {
   landing_rechecked_ms?: number;
   /** One Primo record hop per offer, including after a worker restart. */
   primo_followed?: boolean;
+  /** One Alma service hop per offer, independent of the Primo record hop. */
+  alma_followed?: boolean;
   /** Expected work identity from the job offer, supplied as the expected work
    * passed to `planExecution`. Resolver-declared hints only — never an IdP
    * value. */
@@ -1362,6 +1364,7 @@ function migratedJob(value: ActiveJob): ActiveJob {
   if (isFiniteNumber(value.landing_rechecked_ms))
     migrated.landing_rechecked_ms = value.landing_rechecked_ms;
   if (value.primo_followed === true) migrated.primo_followed = true;
+  if (value.alma_followed === true) migrated.alma_followed = true;
   const expectedRaw = value.expected;
   if (isRecord(expectedRaw)) {
     const expected: NonNullable<ActiveJob["expected"]> = {};
