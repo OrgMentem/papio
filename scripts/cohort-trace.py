@@ -29,17 +29,28 @@ REASONS = set('''bind_deadline reservation_deadline provider_permission_missing
     job_terminal rate_limited cancelled decision institutional_session_live
     backend_feature_missing generic_selected adapter_selected service_selected
     no_observation no_controls permission_missing permission_unknown loop_started
-    attempt_consumed challenge redirect_loop load_failure lane_wait'''.split())
+    attempt_consumed challenge redirect_loop load_failure lane_wait
+    stale exhausted unavailable challenge_required consent_required payment_required
+    human_action_required backend_unavailable navigation_failed download_timeout
+    save_failed authority_lost page_binding_failed'''.split())
 
 
 def stamp(value):
+    # The store uses nine fractional digits. Python 3.9 and 3.10 accept
+    # only three or six, and datetime retains at most six on all versions.
+    if value.endswith('Z') and '.' in value:
+        whole, fraction = value[:-1].split('.')
+        if not fraction.isdigit():
+            raise ValueError('invalid timestamp fraction')
+        value = whole + '.' + fraction[:6].ljust(6, '0') + 'Z'
     return datetime.fromisoformat(value.replace('Z', '+00:00'))
 
 
 def classify(kind, detail):
     if kind == 'job.transition':
         state = detail.get('to')
-        if state in ('ready', 'needs_review', 'awaiting_human', 'retry_wait', 'cancelled', 'failed'):
+        if state in ('ready', 'imported', 'needs_review', 'awaiting_human', 'retry_wait',
+                     'cancelled', 'failed', 'unavailable'):
             return state, {}
         return None
     if kind == 'drive.paced_open':
@@ -98,20 +109,26 @@ def recent(database, limit):
 
 def trace(report, database):
     start, end = stamp(report['started_at']), stamp(report['finished_at'])
+    whole_second_end = '.' not in report['finished_at']
     if end < start:
         raise ValueError('negative run duration')
     index = {}
     unsubmitted = []
     for number, row in enumerate(report['results'], 1):
         job = row.get('job_id')
-        if not job and row.get('outcome') in ('submit_failed', 'submit_ambiguous', 'cancelled'):
+        corrected = row.get('corrected_job_id')
+        before_submit = (row.get('outcome') == 'timed_out' and
+                         row.get('stop_detail') == 'run cancelled before this work was submitted')
+        if not job and not corrected and (before_submit or row.get('outcome') in (
+                'submit_failed', 'submit_ambiguous', 'cancelled')):
             unsubmitted.append(number)
             continue
-        if not isinstance(job, str) or not job or job in index:
-            raise ValueError(f'missing or duplicate job ID at row {number}')
-        index[job] = number
-    if not index:
-        raise ValueError('no job IDs to trace')
+        for identifier in (job, corrected) if corrected else (job,):
+            if not isinstance(identifier, str) or not identifier or identifier in index:
+                raise ValueError(f'missing or duplicate job ID at row {number}')
+            index[identifier] = number
+    if not index and not unsubmitted:
+        raise ValueError('no result rows to trace')
     counts = [Counter() for _ in report['results']]
     seen = set()
     timeline = []
@@ -121,9 +138,12 @@ def trace(report, database):
         for job, at, kind, payload in db.execute(sql, tuple(index)):
             when = stamp(at)
             # Report boundaries have whole-second precision. Include the final second.
-            if when < start or (when if end.microsecond else when.replace(microsecond=0)) > end:
+            if when < start or (when.replace(microsecond=0) if whole_second_end else when) > end:
                 continue
             seen.add(job)
+            if kind == 'job.created':
+                # Legacy creation details contain Go escapes, not JSON.
+                continue
             detail = json.loads(payload) if payload else {}
             if not isinstance(detail, dict):
                 raise ValueError('expected an object for event details')
@@ -132,7 +152,13 @@ def trace(report, database):
                 continue
             event, fields = entry
             number = index[job]
-            counts[number - 1][event] += 1
+            # Keep the predecessor in the timeline, but compare the snapshot
+            # only with the replacement job that supplied its queue counters.
+            corrected = report['results'][number - 1].get('corrected_job_id')
+            if corrected and job != corrected:
+                fields['predecessor'] = True
+            else:
+                counts[number - 1][event] += 1
             timeline.append(dict(ms=round((when-start).total_seconds()*1000), job=number, event=event, **fields))
     if len(seen) != len(index):
         raise ValueError(f'events missing for {len(index)-len(seen)} jobs; check database and retention')
@@ -141,6 +167,9 @@ def trace(report, database):
     differences = []
     for i, (row, count) in enumerate(zip(report['results'], counts), 1):
         if not row.get('job_id'):
+            continue
+        if row.get('outcome') == 'timed_out' and not row.get('final_state') and not row.get('late_completion'):
+            # An interrupted or unreadable poll did not observe the queue.
             continue
         snapshot = row.get('browser_queue') or {}
         for event, key in [('driving', 'driving_accepts'), ('queued', 'queued_accepts'),

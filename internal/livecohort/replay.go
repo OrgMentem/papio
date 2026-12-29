@@ -67,7 +67,10 @@ func DecodeHistory(data []byte) (HistoricalRun, error) {
 		}
 		seen[r.Key] = true
 		e := evidence.Results[i]
-		if e.Spent == nil || e.Queue.Requests == nil || e.Queue.Decisions == nil {
+		// On interruption or an unreadable final poll the runner still emits
+		// zero-valued fields. Only a job snapshot establishes measured usage.
+		unobserved := r.Outcome == TimedOut && r.FinalState == "" && !r.LateCompletion
+		if unobserved || e.Spent == nil || e.Queue.Requests == nil || e.Queue.Decisions == nil {
 			h.missing[r.Key] = true
 		}
 	}
@@ -137,7 +140,9 @@ func (u *Usage) finish() {
 }
 
 func freshMatch(r Result) bool {
-	return r.Outcome.ready() && r.Verdict != VerdictWrongAccept && r.VerifiedFullText && !r.Cached && !r.LateCompletion && auditDigest.MatchString(r.ArtifactSHA256) && r.Audit != nil && r.Audit.Bytes == AuditIntact && r.Audit.Identity == AuditMatch
+	return r.JobID != "" && r.Outcome.ready() && r.Verdict != VerdictWrongAccept &&
+		r.VerifiedFullText && !r.Cached && !r.LateCompletion && auditDigest.MatchString(r.ArtifactSHA256) &&
+		r.Audit != nil && r.Audit.Bytes == AuditIntact && r.Audit.Identity == AuditMatch
 }
 
 func observation(r Result, missing bool) Observation {

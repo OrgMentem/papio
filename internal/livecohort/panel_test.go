@@ -73,6 +73,20 @@ func TestSelectPanelResume(t *testing.T) {
 	}
 }
 
+func TestResumeDoesNotRepeatAJobWithMissingOriginalID(t *testing.T) {
+	source := panelFixture("owned", "corrected", "unsubmitted")
+	r := panelReport(source)
+	for i := range r.Results {
+		r.Results[i].StopDetail = "run cancelled before this work was submitted"
+	}
+	r.Results[0].CreatedByRun = true
+	r.Results[1].CorrectedJobID = "replacement"
+	p, err := SelectPanel(source, &r, PanelOptions{Resume: true})
+	if err != nil || len(p.Cohort.Works) != 1 || p.Cohort.Works[0].Key != "unsubmitted" {
+		t.Fatalf("unsafe resume: %+v, %v", p, err)
+	}
+}
+
 func TestSelectPanelCumulativeResume(t *testing.T) {
 	source := panelFixture("first", "second", "third", "fourth", "fifth")
 	first := panelReport(panelFixture("first", "second", "third"))

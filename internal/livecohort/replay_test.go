@@ -33,6 +33,7 @@ func TestReplayStopsAndCosts(t *testing.T) {
 	first := historical(t, "z", "01", r)
 	r.JobID = "j2"
 	r.Outcome = TimedOut
+	r.FinalState = "resolving"
 	r.StopDetail = ""
 	r.PermissionError = ""
 	r.BrowserQueue = queueProgress{DrivingAccepts: 1, ModelRequests: 3, ModelDecisions: 1, DownloadStarts: 2, DownloadCompletions: 1}
@@ -40,6 +41,7 @@ func TestReplayStopsAndCosts(t *testing.T) {
 	second := historical(t, "y", "02", r)
 	r.JobID = "j3"
 	r.Outcome = AutonomousReady
+	r.FinalState = "ready"
 	r.VerifiedFullText = true
 	r.ArtifactSHA256 = strings.Repeat("a", 64)
 	r.Audit = &PDFAudit{Bytes: AuditIntact, Identity: AuditMatch}
@@ -73,6 +75,33 @@ func TestReplayStopsAndCosts(t *testing.T) {
 	u := h.Preview(bench.Cohort{Works: []bench.Work{{Key: "a"}, {Key: "c"}}})
 	if u.Samples != 1 || u.Spend != 0.25 || u.Requests != 2 || !slices.Equal(u.Unknown, []string{"c"}) {
 		t.Fatal(u)
+	}
+}
+
+func TestReplayInterruptedPollDoesNotReplaceMeasuredUsage(t *testing.T) {
+	r := Result{Key: "a", Request: "a", Expected: bench.AutonomousReady, Outcome: TimedOut,
+		JobID: "first", FinalState: "resolving", SpentUSD: 0.25, BrowserQueue: queueProgress{ModelRequests: 2}}
+	first := historical(t, "first", "01", r)
+	r.JobID, r.FinalState, r.SpentUSD, r.BrowserQueue = "second", "", 0, queueProgress{}
+	r.StopDetail = "run cancelled before this job settled"
+	h, err := ReplayHistory([]HistoricalRun{first, historical(t, "second", "02", r)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := h.Timeline[1].Efficiency; u.Samples != 0 || !slices.Equal(u.Unknown, []string{"a"}) {
+		t.Fatalf("treated a missing poll as free: %+v", u)
+	}
+	if u := h.Preview(panelFixture("a")); u.Spend != 0.25 || u.Requests != 2 {
+		t.Fatalf("lost earlier usage: %+v", u)
+	}
+}
+
+func TestReplayCannotCreditAnUnconfirmedJob(t *testing.T) {
+	r := Result{Key: "a", Request: "a", Expected: bench.AutonomousReady, Outcome: AutonomousReady,
+		VerifiedFullText: true, ArtifactSHA256: strings.Repeat("a", 64), Audit: &PDFAudit{Bytes: AuditIntact, Identity: AuditMatch}}
+	h, err := ReplayHistory([]HistoricalRun{historical(t, "one", "01", r)}, nil)
+	if err != nil || !slices.Equal(h.NoFreshMatch, []string{"a"}) || !slices.Equal(h.NeverSubmitted, []string{"a"}) {
+		t.Fatal(h, err)
 	}
 }
 

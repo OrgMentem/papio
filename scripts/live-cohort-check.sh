@@ -77,7 +77,10 @@ if [[ -n $baseline ]]; then
             .park_settle == (if $mode == "" then "1m0s" else "15m0s" end) and
             (.skipped | length) == 0 and (.journal_failures | length) == 0 and
             .measured == ($panel[0].works | length) and
-            all(.results[]; .auto_import == false) and
+            all(.results[]; .auto_import == false and .created_by_run == true and
+                (.request_id | test("^[^[:space:]]+$")) and (.job_id | test("^[^[:space:]]+$"))) and
+            ([.results[].request_id] | unique | length) == .measured and
+            ([.results[] | .job_id, (.corrected_job_id // empty)] | length == (unique | length)) and
             ([.results[] | [.key, .expected_class]] | sort) ==
                 ([$panel[0].works[] | [.key, .expected_class]] | sort))
     ' "$baseline" >/dev/null 2>&1; then
@@ -105,6 +108,15 @@ trap 'exit 129' HUP
 
 run=$(mktemp -d "$output/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
 echo "Sentinel results: $run"
+if [[ -n $baseline ]]; then
+    # The display keys can stay the same when a citation or its source changes.
+    # Validate the full digest offline before opening the provider window.
+    go run ./cmd/live-cohort-replay -cohort "$cohort" -panel-only "$baseline" \
+        >/dev/null 2>"$run/baseline.log" || {
+        echo "Cannot validate the baseline. See $run/baseline.log. No jobs submitted." >&2
+        exit 2
+    }
+fi
 if [[ -n ${PAPIO_PROVIDER_BUDGET_DIR:-} ]]; then
     python3 scripts/cohort-requests.py "$PAPIO_PROVIDER_BUDGET_DIR" >"$run/before.json"
 fi
@@ -139,7 +151,7 @@ if [[ -n $panel && -z $baseline ]] && ! jq -e '
     exit 1
 fi
 if [[ -n $baseline ]]; then
-    go run ./cmd/live-cohort-compare -baseline "$baseline" -current "$run/report.json" \
+    go run ./cmd/live-cohort-compare -cohort "$cohort" -baseline "$baseline" -current "$run/report.json" \
         >"$run/comparison.txt" 2>"$run/compare.log" || {
         echo "Comparison returned nonzero. See $run/comparison.txt and $run/compare.log" >&2
         exit 1
