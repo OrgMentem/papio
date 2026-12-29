@@ -21273,6 +21273,45 @@ test("a missed load recheck waits for completion and never repeats an effect", a
   }
 });
 
+test("an article loop spanning the deadline yields to other sites without losing a late download", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  const id = "job_long_article";
+  await h.port.inbound(jobOffer(id));
+  const tabId = trackedTab(h, id);
+  const deadline = h.timers.find(t => t.ms === 180_000)!;
+  await h.port.inbound(noSignInOffer("job_next_site"));
+  const last = jobOfferForHosts("job_last_site", ["last.example.org"], "https://last.example.org/article") as {
+    payload: Record<string, unknown>;
+  };
+  last.payload["requires_auth"] = false;
+  await h.port.inbound(last);
+  const loops = Reflect.get(h.bridge, "agentLoops");
+  const loop = Promise.withResolvers<void>();
+  loops.set(id, loop);
+  h.clock.now += deadline.ms;
+  const expiry = deadline.fn();
+  await settle();
+  expect(h.tabs.created).toHaveLength(1);
+  await h.downloads.onCreated.emit({ id: 402, tabId, state: "in_progress" });
+  loops.delete(id);
+  loop.resolve();
+  await expiry;
+  expect(findByJob(h.backend.store, id)).toMatchObject({ tab_id: tabId, parked_with_tab: true });
+  const next = trackedTab(h, "job_next_site");
+  expect(next).toBeGreaterThanOrEqual(0);
+  expect(findByJob(h.backend.store, "job_last_site")?.tab_id).toBe(-1);
+  h.downloads.items.set(402, {
+    id: 402, tabId, state: "complete", filename: "/tmp/article.pdf", fileSize: 12000,
+  });
+  await h.downloads.onChanged.emit({ id: 402, state: { current: "complete" } });
+  expect(h.frames().filter(f => f.type === "download_complete" && f.job_id === id)).toHaveLength(1);
+  expect(findByJob(h.backend.store, "job_last_site")?.tab_id).toBe(-1);
+  await h.bridge.parkHandoffForManual("job_next_site");
+  expect(trackedTab(h, "job_last_site")).toBeGreaterThanOrEqual(0);
+});
+
 test("handoff governor keeps one drive, drains FIFO on settle and timeout", async () => {
   const h = makeHarness({
     ...emptyStore(),

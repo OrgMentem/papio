@@ -3431,7 +3431,7 @@ export class Bridge {
   private keepaliveAlarmInFlight = false;
   private keepaliveAlarmHandledAt = 0;
   private readonly downloads = new Map<string, DownloadTrack>();
-  private readonly agentLoops = new Map<string, object>();
+  private readonly agentLoops = new Map<string, { promise: Promise<void> }>();
   /** Running v2 loops' watches on their bound tabs, by loop token. */
   private readonly agentV2Watches = new Map<object, AgentV2Watch>();
   /** One offscreen document at a time: PDF saves wait in this chain. */
@@ -7374,10 +7374,20 @@ export class Bridge {
     void this.update((s) => patchJob(s, jobID, clock as Partial<ActiveJob>));
     this.deps.setTimeout(async () => {
       if (this.handoffDriveTimeouts.get(jobID) !== token) return;
-      if (this.agentLoops.has(jobID)) return; // The bounded article loop owns this drive until it settles.
-      const signIn = await this.tabIsSignInSurface(tabID);
-      if (this.handoffDriveTimeouts.get(jobID) !== token) return;
-      this.handoffDriveTimeouts.delete(jobID);
+      // The bounded article loop owns the drive while it runs. Do not lose
+      // the only deadline if it returns without parking or replacing the drive.
+      let signIn: boolean;
+      for (;;) {
+        const loop = this.agentLoops.get(jobID);
+        if (loop) {
+          await loop.promise;
+          if (this.handoffDriveTimeouts.get(jobID) !== token) return;
+          continue;
+        }
+        signIn = await this.tabIsSignInSurface(tabID);
+        if (this.handoffDriveTimeouts.get(jobID) !== token) return;
+        if (!this.agentLoops.has(jobID)) break;
+      }
       if (signIn) {
         await this.yieldDriveForSignIn(jobID);
         return;
@@ -7404,10 +7414,10 @@ export class Bridge {
           await this.parkHandoffForManual(jobID);
           return;
         }
-        if (await this.liveViewerChild(jobID)) {
-          // Not a sign-in surface, and the operator is still working the
-          // paper in an armed viewer child. Release the spent drive slot;
-          // the surface and the job's status stay the operator's.
+        const viewer = await this.liveViewerChild(jobID);
+        if (this.handoffDriveTimeouts.get(jobID) !== token) return;
+        if (this.downloads.has(jobID) || viewer) {
+          // Keep the tab and its correlation for a late download.
           await this.parkHandoffForManual(jobID);
           return;
         } else {
@@ -7454,7 +7464,7 @@ export class Bridge {
         // closed the tab meanwhile signInHeld rightly did nothing, and this
         // drive must not keep the slot for a tab that is gone.
         this.releaseHandoffDrive(jobID);
-        await this.drainHandoffDriveQueue();
+        await this.releaseQueuedHandoffs();
         return;
       }
       await this.parkHandoffForManual(jobID);
@@ -23080,13 +23090,14 @@ export class Bridge {
     if (!v2 && this.isFirefox() && !(this.store.daemonFeatures ?? []).includes(NATIVE_CLICK_ADOPTION_FEATURE)) return "native_adoption_unavailable";
     const key = this.genericEpochKey(job.job_id, epoch);
     if ((job as ActiveJob & AgentJobState).agent_fallback_attempt === key) return "attempt_consumed";
-    const token = {};
+    const token = Promise.withResolvers<void>();
     this.agentLoops.set(job.job_id, token);
     void (v2 ? this.runAgentLoopV2(job, epoch, key, token, held) : this.runAgentFallback(job, epoch, key, token, held)).catch(() => {
       // No page error text is safe diagnostic material for the daemon.
       console.error("papio: agent fallback stopped; operator action retained");
     }).finally(() => {
       if (this.agentLoops.get(job.job_id) === token) this.agentLoops.delete(job.job_id);
+      token.resolve();
     });
     return true;
   }
@@ -24799,7 +24810,7 @@ export class Bridge {
     this.deps.setTimeout(() => {
       void this.retryAfterEffectLane(jobID, key);
     }, AGENT_LANE_RETRY_MS);
-    await this.drainHandoffDriveQueue();
+    await this.releaseQueuedHandoffs();
   }
 
   private async retryAfterEffectLane(jobID: string, key: string): Promise<void> {
@@ -26592,7 +26603,7 @@ export class Bridge {
       // retain the durable handoff for the daemon's cancellation/re-offer path
       // but never emit a second provider outcome from the dead-tab retry.
       await this.update((s) => patchJob(s, job.job_id, { tab_id: -1 }));
-      await this.drainHandoffDriveQueue();
+      await this.releaseQueuedHandoffs();
 
       return;
     }
@@ -26635,7 +26646,7 @@ export class Bridge {
       // The browser download is independent of the source tab. Keep its exact
       // correlation and pending record alive when the operator closes the PDF.
       await this.update((s) => patchJob(s, job.job_id, { tab_id: -1 }));
-      await this.drainHandoffDriveQueue();
+      await this.releaseQueuedHandoffs();
       return;
     }
     // Once the user is past authentication (awaiting_download), a closed tab is
