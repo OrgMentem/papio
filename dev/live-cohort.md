@@ -66,6 +66,37 @@ work. If it cannot prove the prior request did not create a job, it skips the
 work and names the request ID. Do not delete the journal to clear an ambiguous
 submission; inspect the named request first.
 
+## Replay reports and plan a panel offline
+
+`live-cohort-replay` reads local JSON files. It never contacts the daemon.
+Keep the output private. Put flags before the report paths.
+
+```sh
+go run ./cmd/live-cohort-replay dev/scratch/before.json dev/scratch/after.json
+go run ./cmd/live-cohort-replay -cohort "$SOURCE" -resume -limit 5 "$FIRST" "$SECOND"
+(umask 077; set -C; go run ./cmd/live-cohort-replay -cohort "$SOURCE" \
+  -outcome timed_out -limit 3 -panel-only "$LAST" > dev/scratch/timeouts.json)
+```
+
+The timeline orders runs by start time. Check each work's stop reason,
+permission error, gate refusals and coverage gaps. Counters cannot establish
+event order or prove that a gate caused the final stop. An offer alone
+does not show that the browser acted.
+
+Supply `-cohort` to check each panel against its source and find missing works.
+Use `-key` repeatedly to select specific works. `-outcome` targets the latest
+run. `-resume` excludes results and skips from every supplied report except
+confirmed cancellations before submission. Keep the submission journal.
+For rotation, pass `next_offset` as `-offset` with the same filters and source.
+`-panel-only` emits a cohort instead of the analysis.
+
+The preview sums the latest complete usage records for each selected key
+from jobs without cache hits. Check `unknown_keys` before using that subtotal.
+Requests count model reservations. Recorded job spend does not predict a
+price ceiling. The efficiency ratio includes failed attempts and counts only
+fresh, on-time verified PDFs that pass the independent audit and expectation
+safety check. A null ratio means no such match in the sample.
+
 ## Compare institutions and check for regressions
 
 The private panel combines 30 past failures with 18 public controls.
@@ -151,8 +182,10 @@ To compare two complete reports offline:
 go run ./cmd/live-cohort-compare -baseline dev/scratch/before.json -current dev/scratch/after.json
 ```
 
-Use distinct runs with the same resolver, panel, timing and submission
-policy. The panel digest covers each full request, expectation, key and
+Use distinct runs and request IDs with the same resolver, panel, timing and
+submission policy. Add `-cohort "$PANEL"` to either comparison mode to check
+both reports against the complete panel. Without it, both reports can omit
+the same work. The panel digest covers each full request, expectation, key and
 source in key order. Older reports without the digest and timing fields
 cannot establish a match. Keep them for diagnosis only. The script checks
 settings and work keys before submission. The full comparison runs

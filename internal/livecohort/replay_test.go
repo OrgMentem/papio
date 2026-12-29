@@ -1,0 +1,121 @@
+// Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+
+package livecohort
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+
+	"papio/internal/bench"
+)
+
+func historical(t *testing.T, id, day string, rows ...Result) HistoricalRun {
+	t.Helper()
+	at := "2026-01-" + day + "T00:00:00Z"
+	for i := range rows {
+		rows[i].Verdict = rows[i].ExpectedVerdict()
+	}
+	data, err := json.Marshal(Report{RunID: id, CohortID: "test", StartedAt: at, FinishedAt: at, Measured: len(rows), Results: rows, WrongAccepts: 999})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := DecodeHistory(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestReplayStopsAndCosts(t *testing.T) {
+	r := Result{Key: "a", Request: "a", Expected: bench.AutonomousReady, Outcome: HumanBoundary, JobID: "j1", StopDetail: "sign_in", PermissionError: "provider_permission_missing", BrowserQueue: queueProgress{Offers: 1, Reoffers: 4, QueuedAccepts: 2, QueuedOnly: true, AuthPending: 2}, AuthReturns: 1}
+	first := historical(t, "z", "01", r)
+	r.JobID = "j2"
+	r.Outcome = TimedOut
+	r.StopDetail = ""
+	r.PermissionError = ""
+	r.BrowserQueue = queueProgress{DrivingAccepts: 1, ModelRequests: 3, ModelDecisions: 1, DownloadStarts: 2, DownloadCompletions: 1}
+	r.SpentUSD = 0.15
+	second := historical(t, "y", "02", r)
+	r.JobID = "j3"
+	r.Outcome = AutonomousReady
+	r.VerifiedFullText = true
+	r.ArtifactSHA256 = strings.Repeat("a", 64)
+	r.Audit = &PDFAudit{Bytes: AuditIntact, Identity: AuditMatch}
+	r.BrowserQueue = queueProgress{ModelRequests: 2, ModelDecisions: 2}
+	r.SpentUSD = 0.25
+	other := Result{Key: "b", Request: "b", JobID: "j4", Outcome: Failed, Expected: bench.AutonomousReady, BrowserQueue: queueProgress{Offers: 2, ModelRequests: 4}}
+	third := historical(t, "x", "03", r, other)
+	r.Cached = true
+	r.JobID = "j5"
+	r.SpentUSD = 0
+	r.BrowserQueue = queueProgress{}
+	last := historical(t, "w", "04", r)
+	h, err := ReplayHistory([]HistoricalRun{last, second, third, first}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := h.Timeline[0].Stops[0]
+	b := h.Timeline[1].Stops[0]
+	c := h.Timeline[2]
+	if a.Reason != "sign_in" || a.Permission == "" || !slices.Contains(a.Gaps, "queued_not_driving") || !slices.Contains(a.Gaps, "more_auth_waits_than_returns") || a.Queue.DrivingAccepts != 0 {
+		t.Fatalf("queue: %+v", a)
+	}
+	for _, gap := range []string{"requests_without_decision", "downloads_without_completion", "download_without_ready"} {
+		if !slices.Contains(b.Gaps, gap) {
+			t.Fatalf("missing %s: %+v", gap, b)
+		}
+	}
+	if !slices.Contains(c.Stops[1].Gaps, "offer_without_accept") || c.WrongAccepts != 0 || c.Efficiency.FreshMatches != 1 || *c.Efficiency.RequestsPerMatch != 6 || h.Timeline[1].Efficiency.RequestsPerMatch != nil || !slices.Equal(h.NoFreshMatch, []string{"b"}) {
+		t.Fatal(h)
+	}
+	u := h.Preview(bench.Cohort{Works: []bench.Work{{Key: "a"}, {Key: "c"}}})
+	if u.Samples != 1 || u.Spend != 0.25 || u.Requests != 2 || !slices.Equal(u.Unknown, []string{"c"}) {
+		t.Fatal(u)
+	}
+}
+
+func TestReplayAuditAndLateControls(t *testing.T) {
+	r := Result{Key: "a", Request: "a", Expected: bench.AutonomousReady, Outcome: AutonomousReady, JobID: "j1", VerifiedFullText: true, ArtifactSHA256: strings.Repeat("b", 64), Audit: &PDFAudit{Bytes: AuditIntact, Identity: AuditMismatch}}
+	late := r
+	late.Key = "b"
+	late.Expected = bench.HonestUnavailable
+	late.Outcome = TimedOut
+	late.LateCompletion = true
+	late.Audit = nil
+	late.JobID = "j2"
+	h, err := ReplayHistory([]HistoricalRun{historical(t, "one", "01", r, late)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := h.Timeline[0]
+	if s.WrongAccepts != 1 || s.Efficiency.FreshMatches != 0 || !slices.Contains(s.Stops[0].Gaps, "audit_mismatch") || !slices.Contains(s.Stops[1].Gaps, "late_completion") || !slices.Contains(s.Stops[1].Gaps, "missing_audit") {
+		t.Fatal(s)
+	}
+}
+
+func TestReplayLegacyAndInvalid(t *testing.T) {
+	const data = `{"run_id":"one","cohort_id":"test","started_at":"2026-01-01T12:00:00Z","finished_at":"2026-01-01T12:01:00Z","measured":1,"results":[{"job_id":"j","key":"a","request":"a","outcome":"failed","expected_class":"autonomous_ready","verdict":"missed"}]}`
+	r, err := DecodeHistory([]byte(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := ReplayHistory([]HistoricalRun{r}, nil)
+	if err != nil || !slices.Equal(h.Timeline[0].Efficiency.Unknown, []string{"a"}) {
+		t.Fatal(h, err)
+	}
+	for old, replacement := range map[string]string{"missed": "met", "failed": "future", "12:01": "11:00", `"measured":1`: `"measured":2`} {
+		if _, err := DecodeHistory([]byte(strings.Replace(data, old, replacement, 1))); err == nil {
+			t.Fatal(old)
+		}
+	}
+	if _, err := ReplayHistory([]HistoricalRun{r, r}, nil); err == nil {
+		t.Fatal("duplicate run")
+	}
+	changed := r.Results[0]
+	changed.Request = "different"
+	if _, err := ReplayHistory([]HistoricalRun{r, historical(t, "two", "02", changed)}, nil); err == nil {
+		t.Fatal("different identity")
+	}
+}

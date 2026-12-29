@@ -29,6 +29,7 @@ func TestProfileCoverage(t *testing.T) {
 			row := r.Results[1]
 			row.Key = fmt.Sprintf("work-%d", i)
 			row.Request, row.JobID = "doi:"+row.Key, r.RunID+row.Key
+			row.RequestID = r.RunID + "-req-" + row.Key
 			row.Cached = i >= 4 || i == 2 && r == &a || i == 3 && r == &b
 			r.Results = append(r.Results, row)
 		}
@@ -38,7 +39,7 @@ func TestProfileCoverage(t *testing.T) {
 	b.Results[2].BrowserRoute, b.Results[2].SessionEvidence = "", ""
 	b.Results[2], b.Results[3] = b.Results[3], b.Results[2]
 	var out bytes.Buffer
-	if err := compareReports(&out, a, b, true); err != nil {
+	if err := compareReports(&out, a, b, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
@@ -65,13 +66,16 @@ func TestProfileMismatch(t *testing.T) {
 		"panel":           func(_, b *livecohort.Report) { b.PanelSHA256 = strings.Repeat("c", 64) },
 		"request":         func(_, b *livecohort.Report) { b.Results[1].Request = "other" },
 		"job reuse":       func(a, b *livecohort.Report) { b.Results[1].JobID = a.Results[1].JobID },
+		"request reuse":   func(a, b *livecohort.Report) { b.Results[1].RequestID = a.Results[1].RequestID },
+		"forced":          func(a, b *livecohort.Report) { a.Force, b.Force = true, true },
+		"auto import":     func(a, b *livecohort.Report) { a.Results[1].AutoImport, b.Results[1].AutoImport = true, true },
 		"audit":           func(_, b *livecohort.Report) { b.Results[1].Audit = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, b := profileReports()
 			change(&a, &b)
 			var out bytes.Buffer
-			if err := compareReports(&out, a, b, true); err == nil || out.Len() != 0 {
+			if err := compareReports(&out, a, b, true, nil); err == nil || out.Len() != 0 {
 				t.Fatalf("invalid comparison: %v %s", err, out.String())
 			}
 		})

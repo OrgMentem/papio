@@ -4,6 +4,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -21,12 +24,12 @@ func testReport(run, started, finished string) livecohort.Report {
 			{
 				Key: "negative", Request: "doi:absent", Expected: bench.HonestUnavailable,
 				Outcome: livecohort.Unavailable, Verdict: livecohort.VerdictMet,
-				JobID: run + "-negative", CreatedByRun: true, Resolver: "A",
+				JobID: run + "-negative", RequestID: run + "-req-negative", CreatedByRun: true, Resolver: "A",
 			},
 			{
 				Key: "article", Request: "doi:example", Expected: bench.AutonomousReady,
 				Outcome: livecohort.AutonomousReady, Verdict: livecohort.VerdictMet,
-				JobID: run + "-article", CreatedByRun: true, Resolver: "A", ElapsedSeconds: 4,
+				JobID: run + "-article", RequestID: run + "-req-article", CreatedByRun: true, Resolver: "A", ElapsedSeconds: 4,
 				VerifiedFullText: true, ArtifactSHA256: strings.Repeat("b", 64),
 				Audit:    &livecohort.PDFAudit{Bytes: livecohort.AuditIntact, Identity: livecohort.AuditMatch},
 				Producer: "adapter", Interventions: []job.Intervention{},
@@ -41,6 +44,53 @@ func authenticate(reports ...*livecohort.Report) {
 		r.AuthEvidence = "library A"
 		r.Results[1].BrowserRoute = "resolver"
 		r.Results[1].SessionEvidence = "warm"
+	}
+}
+
+func TestCompareAgainstCohort(t *testing.T) {
+	c := bench.Cohort{
+		SchemaVersion: bench.CohortSchemaVersion, ID: "panel",
+		Works: []bench.Work{
+			{Key: "article", Request: bench.Request{DOI: "example", Title: "Original"}, ExpectedClass: bench.AutonomousReady},
+			{Key: "negative", Request: bench.Request{DOI: "absent"}, ExpectedClass: bench.HonestUnavailable},
+		},
+	}
+	h := sha256.New()
+	for _, work := range c.Works {
+		if err := json.NewEncoder(h).Encode(work); err != nil {
+			t.Fatal(err)
+		}
+	}
+	digest := fmt.Sprintf("%x", h.Sum(nil))
+	for _, paired := range []bool{false, true} {
+		a, b := profileReports()
+		if !paired {
+			b.Resolver, b.AuthEvidence = a.Resolver, a.AuthEvidence
+			for i := range b.Results {
+				b.Results[i].Resolver = a.Resolver
+			}
+		}
+		a.PanelSHA256, b.PanelSHA256 = digest, digest
+		var out bytes.Buffer
+		if err := compareReports(&out, a, b, paired, &c); err != nil {
+			t.Fatalf("paired=%t: valid reports in reverse key order: %v", paired, err)
+		}
+		reject := func(problem string) {
+			t.Helper()
+			out.Reset()
+			if err := compareReports(&out, a, b, paired, &c); err == nil || out.Len() != 0 {
+				t.Fatalf("paired=%t: %s: %v %s", paired, problem, err, out.String())
+			}
+		}
+		c.Works[0].Request.Title = "Changed"
+		reject("same display DOI but different citation")
+		c.Works[0].Request.Title = "Original"
+		a.Results[1].Request, b.Results[1].Request = "doi:other", "doi:other"
+		reject("both reports substitute the same work")
+		a.Results[1].Request, b.Results[1].Request = "doi:example", "doi:example"
+		a.Results, b.Results = a.Results[1:], b.Results[1:]
+		a.Measured, b.Measured = 1, 1
+		reject("both reports omit the same control")
 	}
 }
 
@@ -129,10 +179,13 @@ func TestCompare(t *testing.T) {
 		{"unsubmitted baseline", func(b, _ *livecohort.Report) {
 			b.Results[1] = livecohort.Result{
 				Key: "article", Request: "doi:example", Expected: bench.AutonomousReady,
-				Outcome: livecohort.SubmitFailed, Verdict: livecohort.VerdictMissed,
+				Outcome: livecohort.SubmitFailed, Verdict: livecohort.VerdictMissed, RequestID: "before-req-article",
 			}
 		}, "complete baseline", false},
 		{"reused job", func(b, r *livecohort.Report) { r.Results[1].JobID = b.Results[1].JobID }, "reuses measured job", false},
+		{"reused request", func(b, r *livecohort.Report) { r.Results[1].RequestID = b.Results[0].RequestID }, "reuses request_id", false},
+		{"missing request", func(_, r *livecohort.Report) { r.Results[1].RequestID = "" }, "invalid request_id", false},
+		{"blank job", func(_, r *livecohort.Report) { r.Results[1].JobID = " " }, "invalid job ID", false},
 		{"verified without digest", func(_, r *livecohort.Report) { r.Results[1].ArtifactSHA256 = "" }, "artifact digest", false},
 		{"delivered without receipt", func(_, r *livecohort.Report) { r.Results[1].Delivered = true }, "delivery conflicts", false},
 		{"skip", func(_, r *livecohort.Report) { r.Skipped = []livecohort.Skip{{Key: "extra", Reason: "existing job"}} }, "existing job", false},
@@ -174,7 +227,7 @@ func TestCompare(t *testing.T) {
 			after := testReport("after", "2026-12-08T10:00:00Z", "2026-12-08T10:10:00Z")
 			tc.change(&before, &after)
 			var out bytes.Buffer
-			err := compareReports(&out, before, after, false)
+			err := compareReports(&out, before, after, false, nil)
 			if err != nil {
 				out.WriteString(err.Error())
 			}

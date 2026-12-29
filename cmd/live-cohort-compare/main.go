@@ -20,11 +20,21 @@ import (
 func main() {
 	baseline := flag.String("baseline", "", "earlier live-cohort JSON report")
 	current := flag.String("current", "", "new live-cohort JSON report")
+	cohortPath := flag.String("cohort", "", "also verify both complete reports against this papio-bench-cohort/1 file")
 	pairedProfiles := flag.Bool("paired-profiles", false, "compare fresh coverage across two distinct authenticated resolver profiles")
 	flag.Parse()
 	if flag.NArg() != 0 || *baseline == "" || *current == "" {
 		flag.Usage()
 		os.Exit(2)
+	}
+	var cohort *bench.Cohort
+	if *cohortPath != "" {
+		c, err := bench.LoadCohort(*cohortPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		cohort = &c
 	}
 	var before, after livecohort.Report
 	for _, input := range []struct {
@@ -40,19 +50,19 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	if err := compareReports(os.Stdout, before, after, *pairedProfiles); err != nil {
+	if err := compareReports(os.Stdout, before, after, *pairedProfiles, cohort); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-// index checks one report. jobs spans both reports: a job measured twice is
-// not a second observation.
-func index(r livecohort.Report, jobs map[string]bool) (map[string]livecohort.Result, error) {
+// Both ID sets span the two runs. A second job for the same submission
+// does not establish a second independent observation.
+func index(r livecohort.Report, jobs, requests map[string]bool) (map[string]livecohort.Result, error) {
 	if len(r.Skipped) > 0 {
 		return nil, fmt.Errorf("run %q skipped %q: %s; resolve skipped work before comparing", r.RunID, r.Skipped[0].Key, r.Skipped[0].Reason)
 	}
-	if r.RunID == "" || r.CohortID == "" || r.Measured == 0 || r.Measured != len(r.Results) || len(r.JournalFailures) != 0 {
+	if strings.TrimSpace(r.RunID) == "" || strings.TrimSpace(r.CohortID) == "" || r.Measured == 0 || r.Measured != len(r.Results) || len(r.JournalFailures) != 0 {
 		return nil, fmt.Errorf("run %q: incomplete report or journal failure; inspect the run and submission journal", r.RunID)
 	}
 	started, startErr := time.Parse(time.RFC3339, r.StartedAt)
@@ -73,6 +83,9 @@ func index(r livecohort.Report, jobs map[string]bool) (map[string]livecohort.Res
 	if r.Authenticated && (strings.TrimSpace(r.Resolver) == "" || strings.TrimSpace(r.AuthEvidence) == "") {
 		return nil, fmt.Errorf("run %q: an authenticated report needs a named resolver and auth evidence", r.RunID)
 	}
+	if r.Authenticated && r.Force {
+		return nil, fmt.Errorf("run %q: authenticated runs cannot force submissions", r.RunID)
+	}
 	budget, _ := time.ParseDuration(r.PerWorkBudget)
 	rows := make(map[string]livecohort.Result, r.Measured)
 	for _, row := range r.Results {
@@ -82,9 +95,22 @@ func index(r livecohort.Report, jobs map[string]bool) (map[string]livecohort.Res
 		if problem := rowProblem(row, r.Resolver, budget); problem != "" {
 			return nil, fmt.Errorf("run %q: invalid work %q: %s", r.RunID, row.Key, problem)
 		}
+		if r.Authenticated && row.AutoImport {
+			return nil, fmt.Errorf("run %q: authenticated work %q cannot request auto-import", r.RunID, row.Key)
+		}
+		if row.RequestID == "" || strings.TrimSpace(row.RequestID) != row.RequestID {
+			return nil, fmt.Errorf("run %q: work %q has a missing or invalid request_id", r.RunID, row.Key)
+		}
+		if requests[row.RequestID] {
+			return nil, fmt.Errorf("run %q: work %q reuses request_id %q", r.RunID, row.Key, row.RequestID)
+		}
+		requests[row.RequestID] = true
 		for _, id := range []string{row.JobID, row.CorrectedJobID} {
 			if id == "" {
 				continue
+			}
+			if strings.TrimSpace(id) != id {
+				return nil, fmt.Errorf("run %q: work %q has an invalid job ID", r.RunID, row.Key)
 			}
 			if jobs[id] {
 				return nil, fmt.Errorf("run %q: work %q reuses measured job %q", r.RunID, row.Key, id)
@@ -99,7 +125,7 @@ func index(r livecohort.Report, jobs map[string]bool) (map[string]livecohort.Res
 // rowProblem names the first contradiction that makes a row unusable. A bad
 // result is not a contradiction; compare alerts on those.
 func rowProblem(row livecohort.Result, resolver string, budget time.Duration) string {
-	if row.Key == "" || row.Request == "" {
+	if strings.TrimSpace(row.Key) == "" || strings.TrimSpace(row.Request) == "" {
 		return "missing key or request"
 	}
 	switch row.Expected {
@@ -183,17 +209,28 @@ func producerEvidence(row *livecohort.Result) string {
 	return b.String()
 }
 
-func compareReports(w io.Writer, before, after livecohort.Report, pairedProfiles bool) error {
-	jobs := make(map[string]bool, len(before.Results)+len(after.Results))
+func compareReports(w io.Writer, before, after livecohort.Report, pairedProfiles bool, cohort *bench.Cohort) error {
+	n := len(before.Results) + len(after.Results)
+	jobs, requests := make(map[string]bool, n), make(map[string]bool, n)
 	if before.RunID == after.RunID {
 		return fmt.Errorf("both reports are run %q; use distinct runs", before.RunID)
 	}
-	old, err := index(before, jobs)
+	old, err := index(before, jobs, requests)
 	if err != nil {
 		return err
 	}
-	if _, err := index(after, jobs); err != nil {
+	if _, err := index(after, jobs, requests); err != nil {
 		return err
+	}
+	if cohort != nil {
+		for _, r := range []*livecohort.Report{&before, &after} {
+			if len(cohort.Works) != len(r.Results) {
+				return fmt.Errorf("run %q: measured %d of %d cohort works; compare complete panels", r.RunID, len(r.Results), len(cohort.Works))
+			}
+			if err := livecohort.ValidatePanel(*cohort, *r); err != nil {
+				return fmt.Errorf("run %q: %w", r.RunID, err)
+			}
+		}
 	}
 	// index validated both timestamps.
 	baselineEnd, _ := time.Parse(time.RFC3339, before.FinishedAt)
