@@ -34,6 +34,22 @@ func (js *Store) EventsOfKind(ctx context.Context, kind string, limit int) ([]Ev
 		WHERE kind = ? ORDER BY seq DESC LIMIT ?`, kind, limit)
 }
 
+// PacingHistory keeps the recent stream for hourly accounting and shared
+// sign-in evidence. Older turns still determine the queue position of open
+// actions, even when the backlog exceeds the recent window.
+func (js *Store) PacingHistory(ctx context.Context, kind string) ([]EventRecord, error) {
+	return js.queryEvents(ctx, `
+		WITH recent AS (SELECT seq FROM events WHERE kind = ? ORDER BY seq DESC LIMIT 1000)
+		SELECT seq, COALESCE(job_id,''), at, kind, detail_json FROM events
+		WHERE seq IN (
+			SELECT seq FROM recent
+			UNION
+			SELECT (SELECT e.seq FROM events e WHERE e.job_id = a.job_id AND e.kind = ?
+			        ORDER BY e.seq DESC LIMIT 1)
+			  FROM human_actions a WHERE a.status = 'open' AND (SELECT COUNT(*) FROM recent) = 1000
+		) ORDER BY seq DESC`, kind, kind)
+}
+
 // LatestSystemEvent returns the newest jobless event whose kind is one of
 // kinds. The system rows are reached through the job_id index's NULL prefix.
 func (js *Store) LatestSystemEvent(ctx context.Context, kinds ...string) (EventRecord, bool, error) {

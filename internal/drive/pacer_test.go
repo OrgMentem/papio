@@ -143,6 +143,76 @@ func (h *harness) eventKinds(jobID string) []string {
 	return kinds
 }
 
+func TestPacerWatchdogRestartsAndRotates(t *testing.T) {
+	h := newHarness(t, true)
+	ctx := context.Background()
+	first := h.park("wr_one", "10.1000/one", handoffKind)
+	second := h.park("wr_two", "10.1000/two", handoffKind)
+	third := h.park("wr_three", "10.1000/three", handoffKind)
+	h.run()
+	cfg := h.pacer.Config
+	h.pacer = &Pacer{Jobs: h.jobs, Config: cfg, Browser: h.browser, Now: func() time.Time { return h.clock }}
+	h.clock = h.clock.Add(cfg.Drive.EffectiveSettle() - time.Nanosecond)
+	h.run()
+	if got := h.browser.openedJobs(); !slices.Equal(got, []string{first}) {
+		t.Fatalf("restart lost the wait: %v", got)
+	}
+	h.clock = h.clock.Add(time.Nanosecond)
+	h.run()
+	h.settle(first) // A late answer cannot release the second paper.
+	h.run()
+	if got := h.browser.openedJobs(); !slices.Equal(got, []string{first, second}) {
+		t.Fatalf("late answer changed ownership: %v", got)
+	}
+	if err := h.jobs.Cancel(ctx, second, job.TerminalReasonCancelledByUser); err != nil {
+		t.Fatal(err)
+	}
+	h.clock = h.clock.Add(cfg.Drive.EffectiveJobBackoff() + time.Hour)
+	h.run()
+	if got := h.browser.openedJobs(); !slices.Equal(got, []string{first, second, third}) {
+		t.Fatalf("oldest job monopolized the drive: %v", got)
+	}
+	opens, err := h.jobs.EventsOfKind(ctx, PacedOpenEvent, 3)
+	if err != nil || len(opens) != 3 || opens[0].Detail["wake_reason"] != "job_departed" ||
+		opens[1].Detail["wake_reason"] != "settle_elapsed" || opens[1].Detail["previous_open_seq"] != float64(opens[2].Seq) {
+		t.Fatalf("wake history = %+v, %v", opens, err)
+	}
+}
+
+func TestPacerRotationOutlivesRecentHistory(t *testing.T) {
+	h := newHarness(t, true)
+	first := h.park("wr_repeat", "10.1000/repeat", handoffKind)
+	second := h.park("wr_wait", "10.1000/wait", handoffKind)
+	h.run()
+	other := h.park("wr_other", "10.1000/other", handoffKind)
+	_, err := h.jobs.S.DB().Exec(`WITH RECURSIVE n(i) AS (
+		VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+		INSERT INTO events(job_id, at, kind, detail_json) SELECT ?, ?, ?, '{}' FROM n`,
+		other, store.Now(), PacedOpenEvent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.clock = h.clock.Add(h.pacer.Config.Drive.EffectiveJobBackoff() + time.Hour)
+	h.run()
+	if got := h.browser.openedJobs(); !slices.Equal(got, []string{first, second}) {
+		t.Fatalf("lost old turn outside recent window: %v", got)
+	}
+}
+
+func TestPacerReplacedActionDoesNotInheritWait(t *testing.T) {
+	h := newHarness(t, true)
+	first := h.park("wr_replace", "10.1000/replace", handoffKind)
+	second := h.park("wr_peer", "10.1000/peer", handoffKind)
+	h.run()
+	if _, err := h.jobs.S.DB().Exec(`UPDATE human_actions SET id = id + 100 WHERE job_id = ?`, first); err != nil {
+		t.Fatal(err)
+	}
+	h.run()
+	if got := h.browser.openedJobs(); !slices.Equal(got, []string{first, second}) {
+		t.Fatalf("stale wait blocked peer: %v", got)
+	}
+}
+
 func TestPacerIsOffByDefault(t *testing.T) {
 	h := newHarness(t, false)
 	id := h.park("wr_off", "10.1000/off", "openurl_handoff")

@@ -1301,7 +1301,7 @@ func (js *Store) transition(ctx context.Context, jobID, from, to string, detail 
 	now := store.Now()
 	// A parked or terminal job is owned by nobody: release the lease so the
 	// scheduler can re-claim it when it becomes runnable again.
-	releaseLease := releasesLease(to)
+	releaseLease := releasesLease(to) || cfg.staleBefore != ""
 
 	tx, err := js.S.DB().BeginTx(ctx, nil)
 	if err != nil {
@@ -1326,9 +1326,10 @@ func (js *Store) transition(ctx context.Context, jobID, from, to string, detail 
 		        selected_candidate_id = COALESCE(?, selected_candidate_id),
 		        lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END,
 		        lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
-		 WHERE id = ? AND state = ? AND acquisition_disposition = 'active' AND (? = '' OR updated_at = ?)`,
+		 WHERE id = ? AND state = ? AND acquisition_disposition = 'active' AND (? = '' OR updated_at = ?)
+		   AND (? = '' OR lease_expires_at IS NULL OR lease_expires_at < ?)`,
 		to, now, nullable(cfg.retryAt), nullable(cfg.terminalReason), nullable(cfg.artifactSHA), cfg.candidateID,
-		releaseLease, releaseLease, jobID, from, cfg.revision, cfg.revision)
+		releaseLease, releaseLease, jobID, from, cfg.revision, cfg.revision, cfg.staleBefore, cfg.staleBefore)
 	if err != nil {
 		return err
 	}
@@ -1831,6 +1832,8 @@ type transitionCfg struct {
 	candidateID    any
 	// revision, when set, is the updated_at the job must still have.
 	revision string
+	// Recovery must not rewind a lease renewed since the startup scan.
+	staleBefore string
 }
 
 // TransitionOpt customizes a transition.
@@ -2302,7 +2305,8 @@ func (js *Store) RecoverStale(ctx context.Context) ([]string, error) {
 			}
 			continue
 		}
-		if err := js.Transition(ctx, s.id, s.state, StateResolving, map[string]any{"reason": "crash_recovery"}); err != nil {
+		if err := js.Transition(ctx, s.id, s.state, StateResolving, map[string]any{"reason": "crash_recovery"},
+			func(cfg *transitionCfg) { cfg.staleBefore = now }); err != nil {
 			if errors.Is(err, ErrConflict) {
 				continue // moved on concurrently; this pass did not rewind it
 			}

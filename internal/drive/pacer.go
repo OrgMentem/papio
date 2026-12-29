@@ -3,6 +3,7 @@ package drive
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"papio/internal/config"
 	"papio/internal/job"
 	"papio/internal/notify"
+	"papio/internal/store"
 	"papio/internal/syspause"
 )
 
@@ -171,6 +173,8 @@ type Candidate struct {
 	Reason       string `json:"reason"`
 	WaitingSince string `json:"waiting_since"`
 	revision     int64
+	previousOpen int64
+	wakeReason   string
 }
 
 // evaluation is Status plus the facts RunDue acts on.
@@ -307,7 +311,8 @@ func (p *Pacer) RunDue(ctx context.Context) error {
 func (p *Pacer) open(ctx context.Context, now time.Time, next Candidate) error {
 	if err := p.Jobs.RecordEvent(ctx, next.JobID, PacedOpenEvent, map[string]any{
 		"action_id": next.ActionID, "action": next.Action, "reason": next.Reason,
-		"opened_at": now.UTC().Format(time.RFC3339Nano),
+		"opened_at": store.FormatTime(now), "previous_open_seq": next.previousOpen,
+		"wake_reason": next.wakeReason,
 	}); err != nil {
 		return err
 	}
@@ -371,42 +376,6 @@ func (p *Pacer) recordStall(ctx context.Context, now time.Time, open job.EventRe
 		}
 	}
 	return p.Jobs.RecordEvent(ctx, open.JobID, SignInStalledEvent, detail)
-}
-
-// signInStalled reports whether a paced open is stuck at an institutional
-// sign-in: since the open, the browser reported auth_pending, never
-// auth_returned after it, and nothing else, and the current uninterrupted
-// auth_pending interval is older than sign_in_wait. A sign-in that returned
-// ends its interval, so a later auth_pending starts a fresh wait.
-func (p *Pacer) signInStalled(ctx context.Context, now time.Time, open job.EventRecord) (bool, error) {
-	after, err := p.Jobs.JobEventsAfter(ctx, open.JobID, open.Seq)
-	if err != nil {
-		return false, err
-	}
-	var firstPending time.Time
-	returned := false
-	for _, event := range after {
-		switch {
-		case settleKinds[event.Kind] || interruptedSurface(event):
-			return false, nil
-		case event.Kind == "browser.auth_pending":
-			if firstPending.IsZero() {
-				firstPending = event.At
-			}
-			returned = false
-		case event.Kind == "browser.auth_returned":
-			returned = true
-			firstPending = time.Time{}
-		}
-	}
-	if firstPending.IsZero() || returned || now.Sub(firstPending) < p.config().Drive.EffectiveSignInWait() {
-		return false, nil
-	}
-	row, err := p.Jobs.Get(ctx, open.JobID)
-	if err != nil || row.State != job.StateAwaitingHuman {
-		return false, nil
-	}
-	return true, nil
 }
 
 // sharedSignInEvidence reports whether the institution's shared sign-in,
@@ -657,19 +626,20 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 		eval.PausedAt = eventTime(latest, "paused_at").UTC().Format(time.RFC3339)
 	}
 
-	opens, err := p.Jobs.EventsOfKind(ctx, PacedOpenEvent, 1000)
+	opens, err := p.Jobs.PacingHistory(ctx, PacedOpenEvent)
 	if err != nil {
 		return eval, err
 	}
 	// A stalled sign-in on the newest paced open is that paper's problem:
 	// RunDue settles it and cools its route. Only the shared evidence below
 	// pauses the whole drive.
+	wake := "initial"
 	if len(opens) > 0 {
-		stalled, err := p.signInStalled(ctx, now, opens[0])
+		eval.InFlight, wake, err = p.progress(ctx, now, opens[0])
 		if err != nil {
 			return eval, err
 		}
-		if stalled {
+		if wake == "sign_in_wait_elapsed" {
 			eval.stalled = &opens[0]
 		}
 	}
@@ -734,7 +704,11 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 	}
 
 	backedOff := map[string]bool{}
+	lastTurn := map[string]string{}
 	for _, open := range opens {
+		if _, seen := lastTurn[open.JobID]; !seen {
+			lastTurn[open.JobID] = store.FormatTime(open.At)
+		}
 		age := now.Sub(eventTime(open, "opened_at"))
 		if age < time.Hour {
 			eval.OpensLastHour++
@@ -746,15 +720,8 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 	if eval.OpensLastHour >= eval.MaxOpensPerHour {
 		block(BlockRateLimit)
 	}
-	if len(opens) > 0 {
-		inFlight, err := p.inFlight(ctx, now, opens[0])
-		if err != nil {
-			return eval, err
-		}
-		if inFlight != nil {
-			eval.InFlight = inFlight
-			block(BlockInFlight)
-		}
+	if eval.InFlight != nil {
+		block(BlockInFlight)
 	}
 
 	claims, permits, err := p.Jobs.LiveBrowserWork(ctx, now)
@@ -768,13 +735,18 @@ func (p *Pacer) evaluate(ctx context.Context, now time.Time) (evaluation, error)
 		block(BlockSignInPending)
 	}
 
-	next, err := p.nextCandidate(ctx, now, backedOff, eval.Skipped)
+	next, err := p.nextCandidate(ctx, now, backedOff, lastTurn, eval.Skipped)
 	if err != nil {
 		return eval, err
 	}
 	eval.Next = next
 	if next == nil {
 		block(BlockNoEligibleJob)
+	} else {
+		next.wakeReason = wake
+		if len(opens) > 0 {
+			next.previousOpen = opens[0].Seq
+		}
 	}
 	return eval, nil
 }
@@ -819,65 +791,75 @@ func (p *Pacer) loginSurfaceLost(ctx context.Context, gate job.HumanGateObservat
 	return false, nil
 }
 
-// inFlight reports whether the newest paced open still occupies the browser:
-// it queued a surface, the browser has not answered it, the job is still
-// parked on the action that was opened, and the settle bound has not passed.
-func (p *Pacer) inFlight(ctx context.Context, now time.Time, open job.EventRecord) (*InFlight, error) {
-	openedAt := eventTime(open, "opened_at")
-	if now.Sub(openedAt) >= p.config().Drive.EffectiveSettle() {
-		return nil, nil
-	}
+// progress reconstructs the paced wait after a restart. It releases only
+// the pacer's turn, never a claim, effect, human gate or provider cooldown.
+func (p *Pacer) progress(ctx context.Context, now time.Time, open job.EventRecord) (*InFlight, string, error) {
 	after, err := p.Jobs.JobEventsAfter(ctx, open.JobID, open.Seq)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	// A queued acknowledgement holds no drive slot. A later offer, drive
-	// or sign-in supersedes it. Live claims, effects and human gates still
-	// block independently in evaluate.
+	var pending time.Time
 	queued := false
 	for _, event := range after {
 		if settleKinds[event.Kind] || interruptedSurface(event) {
-			return nil, nil
+			return nil, event.Kind, nil
 		}
 		switch event.Kind {
 		case "browser.job_accept":
 			queued = event.Detail["disposition"] == job.JobAcceptDispositionQueued
-		case "browser.handoff_offered", "browser.auth_pending", "browser.auth_returned", "browser.download_started":
+		case "browser.auth_pending":
+			if pending.IsZero() {
+				pending = event.At
+			}
+			queued = false
+		case "browser.auth_returned":
+			pending = time.Time{}
+			queued = false
+		case "browser.handoff_offered", "browser.download_started":
 			queued = false
 		}
 	}
+	row, err := p.Jobs.Get(ctx, open.JobID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && row.State != job.StateAwaitingHuman) {
+		return nil, "job_departed", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	actions, err := p.Jobs.ListOpenHumanActionsForJobs(ctx, []string{open.JobID})
+	if err != nil {
+		return nil, "", err
+	}
+	kind, _ := open.Detail["action"].(string)
+	id, known := open.Detail["action_id"].(float64)
+	// A manual redrive creates a new handoff. Its original action ID
+	// names the manual download, not the surface the browser receives.
+	if !slices.ContainsFunc(actions, func(a job.HumanAction) bool {
+		return a.Kind == handoffKind && (kind == manualDownloadKind || !known || a.ID == int64(id))
+	}) {
+		return nil, "action_departed", nil
+	}
+	cfg := p.config().Drive
+	if !pending.IsZero() && now.Sub(pending) >= cfg.EffectiveSignInWait() {
+		return nil, "sign_in_wait_elapsed", nil
+	}
 	if queued {
-		return nil, nil
+		return nil, "browser_queued", nil
+	}
+	openedAt := eventTime(open, "opened_at")
+	if now.Sub(openedAt) >= cfg.EffectiveSettle() {
+		return nil, "settle_elapsed", nil
 	}
 	if slices.ContainsFunc(after, reservationDeadline) {
 		events, err := p.Jobs.JobEventsAfter(ctx, open.JobID, 0)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		if queuedReservationLapsed(events, open.Seq, now.Add(-p.config().Drive.EffectiveSignInWait())) {
-			return nil, nil
-		}
-	}
-	row, err := p.Jobs.Get(ctx, open.JobID)
-	if err != nil || row.State != job.StateAwaitingHuman {
-		// A job that disappeared or moved on no longer holds the browser.
-		return nil, nil
-	}
-	actions, err := p.Jobs.ListOpenHumanActionsForJobs(ctx, []string{open.JobID})
-	if err != nil {
-		return nil, err
-	}
-	stillOpen := false
-	for _, action := range actions {
-		if action.Kind == handoffKind {
-			stillOpen = true
+		if queuedReservationLapsed(events, open.Seq, now.Add(-cfg.EffectiveSignInWait())) {
+			return nil, "reservation_lapsed", nil
 		}
 	}
-	if !stillOpen {
-		return nil, nil
-	}
-	action, _ := open.Detail["action"].(string)
-	return &InFlight{JobID: open.JobID, Action: action, OpenedAt: openedAt.UTC().Format(time.RFC3339)}, nil
+	return &InFlight{JobID: open.JobID, Action: kind, OpenedAt: openedAt.UTC().Format(time.RFC3339)}, "", nil
 }
 
 func reservationDeadline(event job.EventRecord) bool {
@@ -912,15 +894,15 @@ func queuedReservationLapsed(events []job.EventRecord, openSeq int64, cutoff tim
 	return false
 }
 
-// nextCandidate walks open actions oldest first and returns the first one the
-// pacer may open. skipped counts what it passed over on the way.
-func (p *Pacer) nextCandidate(ctx context.Context, now time.Time, backedOff map[string]bool, skipped map[string]int) (*Candidate, error) {
+// Each attempted open rejoins the tail. A backoff shorter than the time
+// to drain the backlog must not let the same few actions monopolize it.
+func (p *Pacer) nextCandidate(ctx context.Context, now time.Time, backedOff map[string]bool, lastTurn map[string]string, skipped map[string]int) (*Candidate, error) {
 	actions, err := p.Jobs.ListHumanActions(ctx, true)
 	if err != nil {
 		return nil, err
 	}
 	slices.SortStableFunc(actions, func(a, b job.HumanAction) int {
-		if c := strings.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+		if c := strings.Compare(max(a.CreatedAt, lastTurn[a.JobID]), max(b.CreatedAt, lastTurn[b.JobID])); c != 0 {
 			return c
 		}
 		switch {

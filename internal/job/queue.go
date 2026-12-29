@@ -136,8 +136,8 @@ type queueSelection struct {
 // heldMu.
 func (js *Store) selectRunnable(ctx context.Context, owner string) (*queueSelection, error) {
 	now := store.Now()
-	// Each class offers up to 32 rows so that jobs a live local worker still
-	// holds behind an expired-looking lease cannot hide the ones after them.
+	// At most len(held) candidates can have a live local owner. Look one
+	// further in every class, even after a clock jump expires every lease.
 	rows, err := js.S.DB().QueryContext(ctx, `
 		SELECT id, lease_owner, queue_class, since, waiting FROM (
 			SELECT id, lease_owner, queue_class, `+queuedSince+` AS since,
@@ -146,8 +146,8 @@ func (js *Store) selectRunnable(ctx context.Context, owner string) (*queueSelect
 			         PARTITION BY queue_class
 			         ORDER BY `+queuedSince+` ASC, rowid ASC) AS place
 			  FROM jobs WHERE `+runnablePredicate+`)
-		 WHERE place <= 32
-		 ORDER BY queue_class, place`, now, now, now, now)
+		 WHERE place <= ?
+		 ORDER BY queue_class, place`, now, now, now, now, len(js.held)+1)
 	if err != nil {
 		return nil, err
 	}

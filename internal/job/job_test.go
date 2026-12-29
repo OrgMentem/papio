@@ -229,6 +229,25 @@ func TestRecoverStaleRewindsMidflightToResolving(t *testing.T) {
 	if row.State != StateResolving {
 		t.Fatalf("state after recovery = %s, want resolving (bearer URLs are memory-only)", row.State)
 	}
+	if row.LeaseOwner != "" || row.LeaseExpiresAt != "" {
+		t.Fatalf("rewind retained owner %q until %q", row.LeaseOwner, row.LeaseExpiresAt)
+	}
+
+	// A second recovery scan races a replacement worker's lease.
+	cutoff := store.Now()
+	if got, err := js.Claim(ctx, id, "replacement", time.Hour); err != nil || got == nil {
+		t.Fatalf("replacement claim = %v, %v", got, err)
+	}
+	if err := js.Transition(ctx, id, StateResolving, StateFetching, nil); err != nil {
+		t.Fatal(err)
+	}
+	err = js.Transition(ctx, id, StateFetching, StateResolving, nil, func(cfg *transitionCfg) { cfg.staleBefore = cutoff })
+	if !IsConflict(err) {
+		t.Fatalf("stale rewind = %v, want conflict", err)
+	}
+	if got, err := js.Get(ctx, id); err != nil || got.State != StateFetching || got.LeaseOwner != "replacement" {
+		t.Fatalf("replacement lost ownership: %v, %v", got, err)
+	}
 }
 
 func TestRecoveredResolvingJobIsImmediatelyClaimable(t *testing.T) {

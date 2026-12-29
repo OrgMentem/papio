@@ -58,6 +58,58 @@ func classOf(t *testing.T, js *Store, id string) QueueClass {
 	return class
 }
 
+func TestHundredPaperQueuePastLiveOwnersAndRestart(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	var held []string
+	for i := range 40 {
+		id := queueWork(t, js, fmt.Sprintf("live-%d", i), QueueNormal)
+		row, err := js.Claim(ctx, id, fmt.Sprintf("owner-%d", i), time.Hour)
+		if err != nil || row == nil {
+			t.Fatalf("claim %d: %v, %v", i, row, err)
+		}
+		held = append(held, id)
+	}
+	queueExec(t, js, `UPDATE jobs SET lease_expires_at = ?`, store.FormatTime(time.Unix(1, 0)))
+	ready := map[string]QueueClass{}
+	for i := range 60 {
+		class := queueClasses[i%len(queueClasses)]
+		id := queueWork(t, js, fmt.Sprintf("mixed-%d", i), class)
+		ready[id] = class
+	}
+	cancelled := held[0]
+	if err := js.Cancel(ctx, cancelled, TerminalReasonCancelledByUser); err != nil {
+		t.Fatal(err)
+	}
+	first := map[QueueClass]int{}
+	for turn := 1; len(ready) > 0; turn++ {
+		if turn == 12 {
+			ready[queueWork(t, js, "late", QueueInteractive)] = QueueInteractive
+		}
+		row := claimAndPark(t, js)
+		class, ok := ready[row.ID]
+		if !ok {
+			t.Fatalf("turn %d stole or repeated %s", turn, row.ID)
+		}
+		if first[class] == 0 {
+			first[class] = turn
+		}
+		delete(ready, row.ID)
+	}
+	if first[QueueNormal] > maxInteractiveStreak+1 || first[QueueBackground] > (maxInteractiveStreak+1)*(maxNormalStreak+1) {
+		t.Fatalf("first turns: %v", first)
+	}
+	if row, err := js.ClaimNext(ctx, "idle", time.Minute); err != nil || row != nil {
+		t.Fatalf("live owners lost work: %v, %v", row, err)
+	}
+	restarted := &Store{S: js.S}
+	for _, want := range held[1:] {
+		if got := claimAndPark(t, restarted).ID; got != want {
+			t.Fatalf("restart claimed %s, want %s", got, want)
+		}
+	}
+}
+
 func TestInteractiveJobPassesAnOlderBacklog(t *testing.T) {
 	js := testStore(t)
 	for i := range 50 {
