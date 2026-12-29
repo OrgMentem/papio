@@ -25708,6 +25708,69 @@ describe("generic settled-unknown acquisition", () => {
     h.clock.now += 6_000;
     await h.tabs.completeNavigation(tabID, `https://${PROVIDER_HOST}/article`);
   }
+  async function stalledAssessment() {
+    const h = makeHarness();
+    h.deps.permissions.contains = async () => true;
+    await h.bridge.start();
+    await h.port.inbound(helloAck());
+    const id = "job_stuck_read";
+    await h.port.inbound(noSignInOffer(id));
+    const tab = trackedTab(h, id);
+    await h.tabs.completeNavigation(tab, `https://${PROVIDER_HOST}/article`);
+    const read = Promise.withResolvers<{ result: unknown }[]>();
+    const entered = Promise.withResolvers<void>();
+    const plans: number[] = [];
+    h.deps.scripting.executeScript = async (injection) => {
+      if (injection.func === assessDrivenPage) {
+        entered.resolve();
+        return read.promise;
+      }
+      if (injection.func === planGeneric) plans.push(injection.target.tabId);
+      return [];
+    };
+    await h.port.inbound(noSignInOffer("job_after_read"));
+    expect(findByJob(h.backend.store, "job_after_read")?.tab_id).toBe(-1);
+    h.clock.now += 6_000;
+    const from = h.timers.length;
+    const retry = h.timers.find(t => t.ms === 2_500)!.fn();
+    await entered.promise;
+    const expire = async () => {
+      h.clock.now += 20_000;
+      await h.timers.slice(from).find(t => t.ms === 20_000)!.fn();
+      await retry;
+      await settle();
+    };
+    return { h, id, tab, read, plans, expire };
+  }
+
+  test("a hung page assessment yields the drive and its late answer cannot start a download", async () => {
+    const { h, id, tab, read, plans, expire } = await stalledAssessment();
+    await expire();
+    expect(trackedTab(h, "job_after_read")).toBeGreaterThanOrEqual(0);
+    expect(findByJob(h.backend.store, id)).toMatchObject({ tab_id: tab, parked_with_tab: true });
+    read.resolve([{ result: { kind: "normal" } }]);
+    await settle();
+    expect(plans).toEqual([]);
+    expect(h.downloads.started).toEqual([]);
+    expect(h.tabs.removed).not.toContain(tab);
+  });
+
+  test("a hung page assessment cannot park a download that started during the read", async () => {
+    const { h, id, tab, read, expire } = await stalledAssessment();
+    await h.downloads.onCreated.emit({ id: 403, tabId: tab, state: "in_progress" });
+    await expire();
+    expect(findByJob(h.backend.store, id)?.parked_with_tab).not.toBe(true);
+    expect(findByJob(h.backend.store, "job_after_read")?.tab_id).toBe(-1);
+    read.resolve([{ result: { kind: "provider_block" } }]);
+    await settle();
+    h.downloads.items.set(403, {
+      id: 403, tabId: tab, state: "complete", filename: "/tmp/article.pdf", fileSize: 12000,
+    });
+    await h.downloads.onChanged.emit({ id: 403, state: { current: "complete" } });
+    expect(h.frames().filter(f => f.type === "download_complete" && f.job_id === id)).toHaveLength(1);
+    expect(trackedTab(h, "job_after_read")).toBeGreaterThanOrEqual(0);
+  });
+
   test("a generic PDF candidate can download after an authentication return", async () => {
     const h = makeHarness();
     const url = `https://${PROVIDER_HOST}/paper.pdf`;

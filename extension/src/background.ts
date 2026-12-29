@@ -22095,11 +22095,38 @@ export class Bridge {
       }
       const currentJob = findByJob(this.store, job.job_id);
       if (currentJob === undefined) return;
-      // A host papio has no adapter for can refuse the browser too. That is a
-      // provider block, not a coverage gap for the generic path or the agent.
-      if ((await this.currentDrivenPageAssessment(currentJob)) === "provider_block") {
+      // Chrome can report "complete" but leave executeScript pending on an
+      // occluded tab. Bound this read, not the sign-in or a subsequent effect.
+      const drive = this.handoffDrives.get(jobID);
+      const epoch = this.staleRecoveryEpochs.get(jobID);
+      const assessment = await this.within(
+        this.currentDrivenPageAssessment(currentJob), AGENT_V2_CALL_MS, "timeout" as const,
+      );
+      const latest = findByJob(this.store, jobID);
+      if (latest?.tab_id !== currentJob.tab_id || latest.status !== currentJob.status ||
+          this.handoffDrives.get(jobID) !== drive || this.staleRecoveryEpochs.get(jobID) !== epoch ||
+          this.permissionOffers.get(jobID) !== observedOffer || latest.download_initiated ||
+          this.downloads.has(jobID) || this.agentLoops.has(jobID)) return;
+      if (assessment === "timeout") {
+        if (drive?.tabID === latest.tab_id && latest.status !== "auth_pending" &&
+            !this.signInPageTabs.has(jobID) && this.holderRole() && this.hasCurrentHello() &&
+            !(latest as ActiveJob & GenericJobState).generic_evaluated) {
+          this.noteAgentAdmission(latest, "no_observation");
+          this.classifyRetries.delete(jobID);
+          await this.parkReadyHandoff(jobID);
+        }
+        return;
+      }
+      // An unregistered host can still refuse the browser or show a challenge.
+      if (assessment === "provider_block") {
         this.noteAgentAdmission(currentJob, "provider_block");
         await this.confirmThenReportProviderBlock(currentJob, host, live.url);
+        return;
+      }
+      if (assessment === "challenge" || assessment === "redirect_loop") {
+        this.noteAgentAdmission(currentJob, assessment);
+        await this.confirmThenBlockChallenge(currentJob, host,
+          assessment === "challenge" ? "cloudflare" : "redirect_loop", live.url);
         return;
       }
       const captured = await this.recordUnknown(currentJob, host);
