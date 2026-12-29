@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -57,10 +58,13 @@ func TestSmallPaperRejected(t *testing.T) {
 
 type collection map[string]*fixture
 
-func (c collection) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (c collection) serve(w http.ResponseWriter, r *http.Request) error {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return fmt.Errorf("unexpected %s %s%s", r.Method, r.Host, r.URL.Path)
+	}
 	if r.URL.Path == "/favicon.ico" {
 		w.WriteHeader(204)
-		return
+		return nil
 	}
 	doi := r.URL.Query().Get("doi")
 	if r.Host == "resolver.test" {
@@ -68,10 +72,46 @@ func (c collection) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f := c[doi]
 	if f == nil {
-		http.NotFound(w, r)
-		return
+		return fmt.Errorf("unexpected %s %s%s for DOI %q", r.Method, r.Host, r.URL.Path, doi)
 	}
 	f.ServeHTTP(w, r)
+	return nil
+}
+
+func TestFixtureRejectsUnattributedAndBypassedDownloads(t *testing.T) {
+	const doi = "10.9999/lab.redirect01"
+	papers := collection{doi: {name: "redirect", doi: doi, pdf: paper(doi, 48), hits: map[string]int{}}}
+	request := func(path string) (*httptest.ResponseRecorder, error) {
+		w := httptest.NewRecorder()
+		err := papers.serve(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w, err
+	}
+	if _, err := request(publisher + "/paper.pdf?doi=10.9999/missing"); err == nil {
+		t.Fatal("unattributed download did not report a traffic error")
+	}
+	if w, err := request(publisher + "/redirect?doi=" + doi); err != nil || w.Code != http.StatusNotFound {
+		t.Fatalf("redirect before handoff: got %d, %v", w.Code, err)
+	}
+	w, err := request(resolver + "?rft_id=info:doi/" + doi)
+	if err != nil || w.Code != http.StatusFound {
+		t.Fatalf("resolver: got %d, %v", w.Code, err)
+	}
+	if w, err = request(w.Header().Get("Location")); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("article: got %d, %v", w.Code, err)
+	}
+	for _, path := range []string{"/viewer", "/paper.pdf"} {
+		if w, err := request(publisher + path + "?doi=" + doi); err != nil || w.Code != http.StatusNotFound {
+			t.Fatalf("bypass via %s: got %d, %v", path, w.Code, err)
+		}
+	}
+	w, err = request(publisher + "/redirect?doi=" + doi)
+	if err != nil || w.Code != http.StatusFound {
+		t.Fatalf("redirect: got %d, %v", w.Code, err)
+	}
+	w, err = request(publisher + w.Header().Get("Location"))
+	if err != nil || w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), papers[doi].pdf) {
+		t.Fatalf("redirect target: got %d, %v", w.Code, err)
+	}
 }
 
 type fixture struct {
@@ -98,6 +138,14 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		status = 302
 		w.Header().Set("Location", publisher+"/article?doi="+f.doi)
 	case "publisher.test/article", "publisher.test/viewer":
+		if r.URL.Path == "/article" && f.hits["GET resolver.test/resolve 302"] == 0 {
+			status = 404
+			break
+		}
+		if r.URL.Path == "/viewer" && (f.name != "viewer" || f.hits["GET publisher.test/article 200"] == 0) {
+			status = 404
+			break
+		}
 		target := "/paper.pdf"
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if r.URL.Path == "/article" && f.name == "viewer" {
@@ -110,9 +158,26 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		target += "?doi=" + f.doi
 		body = []byte(fmt.Sprintf(`<!doctype html><title>%s</title><meta name="citation_doi" content="%s"><meta name="citation_title" content="%s"><meta name="citation_pdf_url" content="%s%s"><h1>%s</h1><a href="%s">Download PDF</a>`, title, f.doi, title, publisher, target, title, target))
 	case "publisher.test/redirect":
+		if f.name != "redirect" || f.hits["GET publisher.test/article 200"] == 0 {
+			status = 404
+			break
+		}
 		status = 302
 		w.Header().Set("Location", "/paper.pdf?doi="+f.doi)
 	case "publisher.test/paper.pdf":
+		// A later probe of the landing page must not make an earlier
+		// direct download look like a successful redirect or viewer flow.
+		via := "GET publisher.test/article 200"
+		switch f.name {
+		case "redirect":
+			via = "GET publisher.test/redirect 302"
+		case "viewer":
+			via = "GET publisher.test/viewer 200"
+		}
+		if r.Method == http.MethodGet && f.hits[via] == 0 {
+			status = 404
+			break
+		}
 		w.Header().Set("Content-Type", "application/pdf")
 		body = f.pdf
 	default:

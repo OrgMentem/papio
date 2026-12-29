@@ -1,10 +1,15 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+
+//go:build darwin
+
 package lab
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -12,13 +17,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"papio/internal/artifact"
 	"papio/internal/config"
 	"papio/internal/job"
 	"papio/internal/pdf"
@@ -42,8 +50,20 @@ func writeJSON(t *testing.T, path string, v any) {
 
 // Unpacked Chromium IDs use the first 128 bits of the canonical path digest.
 func bundle(t *testing.T, root string) (string, string) {
+	// Resolve the script's /tmp alias, but never follow a build directory
+	// or manifest link out to a developer's unpacked extension.
+	tmp, err := filepath.EvalSymlinks("/tmp")
+	must(t, err)
 	path, err := filepath.EvalSymlinks(root + "/extension")
 	must(t, err)
+	if ok, _ := filepath.Match(tmp+"/papio-lab.????????/extension", path); !ok {
+		t.Fatalf("not a private lab build: %s", path)
+	}
+	info, err := os.Lstat(path + "/manifest.json")
+	must(t, err)
+	if !info.Mode().IsRegular() {
+		t.Fatal("expected a private manifest file")
+	}
 	digest := sha256.Sum256([]byte(path))
 	id := []byte(fmt.Sprintf("%x", digest[:16]))
 	for i, c := range id {
@@ -59,18 +79,27 @@ func bundle(t *testing.T, root string) (string, string) {
 	return path, string(id)
 }
 
-const policy = `(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*") (remote unix-socket))`
+// Neither papio process needs IP access, even to local services.
+const policy = `(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote unix-socket))`
 
-func launch(t *testing.T, home, bin string, args ...string) {
+func launch(t *testing.T, cancel context.CancelCauseFunc, home, bin string, args ...string) {
 	t.Helper()
 	cmd := exec.Command(bin, args...)
+	cmd.Dir = home
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "PAPIO_CONFIG_DIR=" + home, "TMPDIR=" + home, "GOMAXPROCS=2"}
 	cmd.Stderr = os.Stderr
 	cmd.Stdout = os.Stdout
 	must(t, cmd.Start())
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		cancel(fmt.Errorf("%s stopped: %v", bin, err))
+		done <- err
+	}()
 	t.Cleanup(func() {
+		// Reap descendants even if the group leader already exited.
+		defer syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		if cmd.Process.Signal(syscall.SIGTERM) != nil {
 			t.Errorf("%s stopped: %v", bin, <-done)
 			return
@@ -78,7 +107,7 @@ func launch(t *testing.T, home, bin string, args ...string) {
 		select {
 		case <-done:
 		case <-time.After(12 * time.Second):
-			cmd.Process.Kill()
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			<-done
 			t.Errorf("%s failed to stop", bin)
 		}
@@ -101,11 +130,17 @@ func reportPermits(t *testing.T, db *store.Store) {
 	must(t, rows.Err())
 }
 
+// A stray LAB_ROOT in the environment must never opt a normal go test into
+// rewriting a manifest or launching a browser.
+var labRoot = flag.String("lab-root", "", "private build directory from scripts/lab.sh")
+
 func TestAcquisition(t *testing.T) {
-	root := os.Getenv("LAB_ROOT")
+	root := *labRoot
 	if root == "" {
 		t.Skip("run scripts/lab.sh")
 	}
+	run, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
 	ext, id := bundle(t, root)
 	scenarios := []string{"direct", "redirect", "viewer"}
 	runs := scenarios
@@ -120,8 +155,12 @@ func TestAcquisition(t *testing.T) {
 	}
 	for _, name := range runs {
 		t.Run(name, func(t *testing.T) {
-			home := root + "/" + name
-			must(t, os.Mkdir(home, 0700))
+			ctx, cancel := context.WithCancelCause(run)
+			t.Cleanup(func() { cancel(nil) })
+			must(t, context.Cause(ctx))
+			home, err := os.MkdirTemp(root, name+"-")
+			must(t, err)
+			t.Cleanup(func() { must(t, os.RemoveAll(home)) })
 			profile := home + "/profile"
 			downloads := home + "/Downloads"
 			must(t, os.MkdirAll(downloads+"/papio", 0700))
@@ -130,13 +169,16 @@ func TestAcquisition(t *testing.T) {
 			wrapper := fmt.Sprintf("#!/bin/sh\nexec /usr/bin/sandbox-exec -p '%s' '%s/papio-native-host' \"$@\"\n", policy, root)
 			must(t, os.WriteFile(home+"/host", []byte(wrapper), 0700))
 			writeJSON(t, profile+"/NativeMessagingHosts/"+host+".json", map[string]any{"name": host, "type": "stdio", "description": "lab", "path": home + "/host", "allowed_origins": []string{"chrome-extension://" + id + "/"}})
-			data := storetest.DataDir(t)
-			cfg := fmt.Sprintf("access_mode = 'delegated'\ndata_dir = '%s'\n[browser]\nextension_id = '%s'\nopenurl_base_url = '%s'\ndownload_adoption_root = '%s/papio'\n", data, id, resolver, downloads)
+			data := home + "/data"
+			must(t, os.Mkdir(data, 0700))
+			must(t, storetest.Seed(data))
+			cfg := fmt.Sprintf("access_mode = 'delegated'\ndata_dir = '%s'\n[notify]\nenabled = false\n[browser]\nextension_id = '%s'\nopenurl_base_url = '%s'\ndownload_adoption_root = '%s/papio'\n", data, id, resolver, downloads)
 			must(t, os.WriteFile(home+"/config.toml", []byte(cfg), 0600))
-			ctx := t.Context()
 			db, err := store.Open(ctx, data)
 			must(t, err)
 			t.Cleanup(func() { must(t, db.Close()) })
+			files, err := artifact.New(data)
+			must(t, err)
 			jobs := &job.Store{S: db}
 			papers := collection{}
 			pending := map[string]*fixture{}
@@ -163,7 +205,12 @@ func TestAcquisition(t *testing.T) {
 				must(t, err)
 				pending[jid] = f
 			}
-			server := httptest.NewTLSServer(papers)
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := papers.serve(w, r); err != nil {
+					t.Error(err)
+					http.NotFound(w, r)
+				}
+			}))
 			t.Cleanup(func() {
 				server.Close()
 				for _, f := range papers {
@@ -171,9 +218,22 @@ func TestAcquisition(t *testing.T) {
 				}
 			})
 			pin := sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
-			launch(t, home, "/usr/bin/sandbox-exec", "-p", policy, root+"/papio", "daemon")
+			launch(t, cancel, home, "/usr/bin/sandbox-exec", "-p", policy, root+"/papio", "daemon")
+			// The host must connect to this daemon, never race it to start one.
+			for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+				must(t, context.Cause(ctx))
+				conn, err := net.DialTimeout("unix", data+"/papio.sock", time.Second)
+				if err == nil {
+					must(t, conn.Close())
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("lab daemon not ready: %v", err)
+				}
+			}
 			// Chrome cannot nest its own sandbox inside sandbox-exec on macOS.
 			// Reject non-fixture requests locally, including CONNECT and literal IPs.
+			var tunnels sync.WaitGroup
 			sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodConnect || (r.Host != "resolver.test:443" && r.Host != "publisher.test:443") {
 					t.Logf("blocked %s %s", r.Method, r.Host)
@@ -186,19 +246,29 @@ func TestAcquisition(t *testing.T) {
 					return
 				}
 				defer up.Close()
+				// Server.Close stops tracking a connection at Hijack.
+				tunnels.Add(1)
+				defer tunnels.Done()
 				client, rw, err := w.(http.Hijacker).Hijack()
 				if err != nil {
 					t.Error(err)
 					return
 				}
-				defer client.Close()
+				closeTunnel := func() { client.Close(); up.Close() }
+				defer context.AfterFunc(t.Context(), closeTunnel)()
 				t.Logf("fixture CONNECT %s", r.Host)
 				fmt.Fprint(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
-				go func() { io.Copy(up, rw.Reader); up.Close() }()
+				copied := make(chan struct{})
+				go func() { io.Copy(up, rw.Reader); up.Close(); close(copied) }()
 				io.Copy(client, up)
+				closeTunnel()
+				<-copied
 			}))
-			t.Cleanup(sink.Close)
-			launch(t, home, os.Getenv("LAB_CHROME"), "--headless=new", "--user-data-dir="+profile,
+			t.Cleanup(func() {
+				sink.Close()
+				tunnels.Wait()
+			})
+			launch(t, cancel, home, os.Getenv("LAB_CHROME"), "--headless=new", "--user-data-dir="+profile,
 				"--load-extension="+ext, "--disable-extensions-except="+ext, "--no-first-run",
 				"--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
 				"--disable-sync", "--disable-quic", "--proxy-server="+sink.URL,
@@ -210,6 +280,7 @@ func TestAcquisition(t *testing.T) {
 				"--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(pin[:]), "about:blank")
 			nextReport := time.Now().Add(25 * time.Second)
 			for deadline := time.Now().Add(75*time.Second + time.Duration(count)*15*time.Second); len(pending) > 0; time.Sleep(500 * time.Millisecond) {
+				must(t, context.Cause(ctx))
 				if time.Now().After(nextReport) {
 					reportPermits(t, db)
 					nextReport = time.Now().Add(time.Minute)
@@ -224,6 +295,10 @@ func TestAcquisition(t *testing.T) {
 						}
 						a, err := jobs.GetArtifact(ctx, want)
 						must(t, err)
+						if a == nil {
+							t.Fatalf("%s missing artifact %s", f.doi, want)
+						}
+						must(t, files.Verify(want))
 						if a.IdentityResult != "pass" {
 							t.Fatalf("identity %s", a.IdentityResult)
 						}
@@ -244,10 +319,15 @@ func TestAcquisition(t *testing.T) {
 			// changing the lease or inferring a producer from the PDF.
 			if !t.Failed() {
 				for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-					var total, live int
-					must(t, db.DB().QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE status != 'settled') FROM effect_permits`).Scan(&total, &live))
+					var total, live, covered int
+					must(t, db.DB().QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE status != 'settled'),
+						count(DISTINCT job_id) FROM effect_permits`).Scan(&total, &live, &covered))
 					if live == 0 {
+						if covered != count {
+							t.Fatalf("effect permits cover %d of %d jobs", covered, count)
+						}
 						t.Logf("effect_permits settled=%d outstanding=0", total)
+						must(t, os.WriteFile(root+"/completed", nil, 0600))
 						break
 					}
 					if time.Now().After(deadline) {
