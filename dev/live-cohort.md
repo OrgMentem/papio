@@ -14,6 +14,35 @@ and never tried. On 2026-09-19 the live store showed the cost of that blind
 spot: the last successful import was 2026-08-27, twenty-three days earlier, and
 no automated check had noticed.
 
+## Exercise the browser offline
+
+On macOS, start with the local lab. It uses Chrome for Testing, a temporary
+profile, a separate daemon and a private build of the extension. It does
+not install anything in your normal browser. You need `sandbox-exec`, Bun,
+Go, `pdftotext`, `pdfinfo` and the cached build dependencies. Set
+`LAB_CHROME` to the Chrome for Testing executable if Puppeteer's cache
+does not contain it.
+
+```sh
+scripts/lab.sh -run '^TestAcquisition$/^direct$'
+scripts/lab.sh
+LAB_BATCH=30 scripts/lab.sh
+```
+
+The default run checks a direct PDF link, a download redirect and an HTML
+viewer page. It also checks that the validator rejects a short file.
+The batch uses one browser for 30 distinct papers, ten per route. Each
+paper starts at an OpenURL handoff that needs no sign-in. The lab checks
+that the daemon reaches `ready`, accepts the identity and records the
+expected file digest. Traffic counts cover the paper routes only.
+
+The resolver and publisher run on loopback. The browser proxy rejects
+other destinations. The lab turns off graphics acceleration and background
+throttling in its own Chrome process. It does not reproduce the delays
+that a hidden browser window can cause. These tests do not measure
+discovery, institutional sign-in, publisher availability, model quality
+or live acquisition rates.
+
 ## Inspect the previous run first
 
 Use the report and the event database from the same run. The exporter opens
