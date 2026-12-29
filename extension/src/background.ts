@@ -1200,6 +1200,8 @@ export interface DownloadItemLike {
 }
 export interface DownloadDeltaLike {
   id: number;
+  fileSize?: { current?: number | undefined } | undefined;
+  totalBytes?: { current?: number | undefined } | undefined;
   state?: { current?: string | undefined } | undefined;
   filename?: { current?: string | undefined } | undefined;
   error?: { current?: string | undefined } | undefined;
@@ -1726,6 +1728,7 @@ interface AdapterDownload {
 }
 interface DownloadTrack {
   ids: Set<number>;
+  completion?: "waiting" | "settled" | { refresh: boolean };
   ambiguous: boolean;
   directOffer: boolean;
   /** True for a popup-initiated delivery download. This is deliberately
@@ -21509,16 +21512,19 @@ export class Bridge {
     if (track.ids.size > 1) track.ambiguous = true;
     if (findByJob(this.store, jobID)?.download_initiated !== true)
       await this.update(s => patchJob(s, jobID, { download_initiated: true }));
-    // An expired grant can fail before download() resolves; its onChanged
-    // delta then found no tracked id. Re-read the item once it is tracked.
-    let item: DownloadItemLike | undefined;
-    try {
-      [item] = await this.deps.downloads.search({ id });
-    } catch {
-      return; // onChanged still reports a later interruption.
-    }
-    if (item?.state === "interrupted")
-      await this.failViewerRefetch(jobID, track, id, "the browser download of the viewer URL was interrupted");
+    await this.reconcileViewerDownload(jobID, track, id);
+  }
+
+  /** A small viewer file can finish before download() returns its ID.
+   * Replay the terminal event only against the track that initiated it. */
+  private async reconcileViewerDownload(jobID: string, track: DownloadTrack, id: number): Promise<void> {
+    const found = await this.deps.downloads.search({ id }).catch(() => []);
+    const item = found[0];
+    if (found.length !== 1 || item?.id !== id ||
+      (item.state !== "complete" && item.state !== "interrupted")) return;
+    if (track.viewerRefetch?.captured) this.revokeViewerCaptureURL(id);
+    if (this.downloads.get(jobID) !== track || !track.ids.has(id)) return;
+    await this.onDownloadChanged({ id, state: { current: item.state } });
   }
 
   /** Save Firefox's copy of a signed viewer response under the job. Same
@@ -21599,17 +21605,7 @@ export class Bridge {
       this.viewerCapture.settle(jobID, "saved");
       if (findByJob(this.store, jobID)?.download_initiated !== true)
         await this.update(s => patchJob(s, jobID, { download_initiated: true }));
-      // A download can end before download() resolves; its onChanged delta
-      // then found no tracked id. Re-read the item once it is tracked.
-      let item: DownloadItemLike | undefined;
-      try {
-        [item] = await this.deps.downloads.search({ id });
-      } catch {
-        return; // onChanged still reports a later interruption.
-      }
-      if (item?.state === "interrupted" || item?.state === "complete") this.revokeViewerCaptureURL(id);
-      if (item?.state === "interrupted")
-        await this.failViewerRefetch(jobID, track, id, "saving the captured viewer PDF was interrupted");
+      await this.reconcileViewerDownload(jobID, track, id);
     } finally {
       this.releaseEffectGovernor(jobID, effectToken);
     }
@@ -21740,6 +21736,7 @@ export class Bridge {
         conflictAction: "uniquify",
         saveAs: false,
       });
+      if (this.completedDownloadTabs.has(jobID)) return;
       const track = this.downloads.get(jobID) ?? {
         ids: new Set<number>(),
         ambiguous: false,
@@ -21749,6 +21746,7 @@ export class Bridge {
       if (track.ids.size > 1) track.ambiguous = true;
       if (!track.ambiguous && institutional) track.institutional = institutional;
       this.downloads.set(jobID, track);
+      await this.reconcileViewerDownload(jobID, track, id);
     } catch (e) {
       console.error(
         "papio: PDF-viewer download initiation failed; staying assisted",
@@ -21777,14 +21775,7 @@ export class Bridge {
   ): Promise<void> {
     if (url === undefined) return;
     if (openerTabId !== undefined && this.store.activeJobs.some(job => job.tab_id === openerTabId && this.agentLoops.has(job.job_id))) return;
-    const isPDF = this.isPDFNavigationURL(url);
-    let host: string;
-    try {
-      host = new URL(url).hostname;
-    } catch {
-      return;
-    }
-    if (!isPDF) return;
+    if (!this.isPDFNavigationURL(url)) return;
 
     // Prefer the opener correlation; a recovered ledger id is authoritative
     // when Chrome loses openerTabId during a cross-origin PDF navigation.
@@ -21800,38 +21791,16 @@ export class Bridge {
       if (this.isFirefoxClickDownload(j) && !(this.viewerCapture.available() && requiresNativeViewerDownload(url))) return false;
       if (j.status !== "accepted" && j.status !== "awaiting_download" && j.status !== "auth_pending")
         return false;
-      const openerMatches =
-        this.hasDelegatedAuthority(j) &&
-        openerTabId !== undefined &&
-        (j.tab_id === openerTabId || openerLedgerEntry?.job_id === j.job_id);
-      const packagedCDNMatch =
-        openerTabId === undefined &&
-        this.hasRecordedProviderCDNRelationship(j, host);
-      return openerMatches || packagedCDNMatch;
+      if (!this.hasDelegatedAuthority(j)) return false;
+      const recorded = ledger[String(viewerTabId)]?.job_id;
+      const armed = this.store.viewerChildTabs?.[String(viewerTabId)];
+      if ((recorded && recorded !== j.job_id) || (armed && armed !== j.job_id)) return false;
+      return openerTabId === undefined
+        ? recorded === j.job_id || armed === j.job_id
+        : j.tab_id === openerTabId || openerLedgerEntry?.job_id === j.job_id;
     });
-    const job =
-      candidates.length === 1
-        ? candidates[0]
-        : candidates.find((j) => j.tab_id === openerTabId);
+    const job = candidates.length === 1 ? candidates[0] : undefined;
     if (!job) return;
-    // A signed viewer answers once, and that answer is the job's only viewer
-    // attempt. Only a tab papio can tie to this job may spend it, fail it or
-    // close the job's surface: one its handoff tab opened (the opener, or the
-    // provider-child ledger entry written from the child's first update,
-    // which outlives Chrome dropping openerTabId on the cross-origin hop), or
-    // one armed as its viewer child. The CDN relation alone matches every
-    // ScienceDirect PDF the operator opens while the handoff runs, so it
-    // still adopts a reusable CDN file but never a signed viewer.
-    if (
-      requiresNativeViewerDownload(url) &&
-      !(openerTabId !== undefined && (job.tab_id === openerTabId || openerLedgerEntry?.job_id === job.job_id)) &&
-      ledger[String(viewerTabId)]?.job_id !== job.job_id &&
-      this.store.viewerChildTabs?.[String(viewerTabId)] !== job.job_id
-    )
-      return;
-    // The viewer is this paper's surface even when Chrome dropped the opener
-    // on a cross-origin PDF navigation and only the ledger or CDN relation
-    // proved it. The job's own tab keeps whatever authority it already has.
     if (viewerTabId !== job.tab_id && this.deps.tabLedger !== undefined)
       await this.surfaces.recordProviderChild(viewerTabId, job.job_id);
     // Viewer adoption starts a browser download, so it participates in the
@@ -21886,6 +21855,7 @@ export class Bridge {
         conflictAction: "uniquify",
         saveAs: false,
       });
+      if (this.completedDownloadTabs.has(job.job_id)) return;
       const track = this.downloads.get(job.job_id) ?? {
         ids: new Set<number>(),
         ambiguous: false,
@@ -21899,6 +21869,7 @@ export class Bridge {
           patchJob(s, job.job_id, { download_initiated: true }),
         );
       }
+      await this.reconcileViewerDownload(job.job_id, track, id);
     } catch (e) {
       console.error(
         "papio: viewer-tab PDF adoption failed; staying assisted",
@@ -22091,24 +22062,6 @@ export class Bridge {
       (candidate) => candidate.id === job.adapter_id,
     );
     return spec?.download?.method === "click";
-  }
-
-  /** The only openerless viewer relationship shipped in the extension is the
-   * ScienceDirect provider -> science-direct-assets CDN redirect. It is valid
-   * only while this exact delegated job has an active drive marker. It names
-   * no tab, so it may adopt a reusable CDN file but never a signed viewer:
-   * see maybeAdoptViewerTab. */
-  private hasRecordedProviderCDNRelationship(
-    job: ActiveJob,
-    host: string,
-  ): boolean {
-    if (!this.hasDelegatedAuthority(job)) return false;
-    if (!host.toLowerCase().endsWith(".sciencedirectassets.com")) return false;
-    const providerKnown =
-      job.provider_hosts.some((candidate) =>
-        hostMatches(candidate, ["sciencedirect.com"]),
-      ) || job.adapter_id === "sciencedirect";
-    return providerKnown && this.handoffDrives.has(job.job_id);
   }
 
   /** A manual browser download may originate from an offer host or from a
@@ -27370,7 +27323,8 @@ export class Bridge {
         }
       }
     }
-    if (state !== "complete") {
+    const metadata = state === undefined && (delta.filename || delta.fileSize || delta.totalBytes);
+    if (state !== "complete" && !metadata) {
       if (state === "interrupted") {
         for (const job of this.store.activeJobs) {
           const track = this.downloads.get(job.job_id);
@@ -27451,20 +27405,41 @@ export class Bridge {
         break;
       }
     }
-    if (!owner || !track) return;
+    if (!owner || !track || (metadata && !track.completion)) return;
+    // A complete event can precede the final filename or size. Coalesce
+    // events during search, but do not lose a correction to its snapshot.
+    if (track.completion === "settled") return;
+    if (typeof track.completion === "object") {
+      track.completion.refresh = true;
+      return;
+    }
+    const pending = { refresh: false };
+    track.completion = pending;
+    do {
+      pending.refresh = false;
+      await this.finishDownloadedFile(owner, track, delta);
+    } while (pending.refresh && track.completion === pending && this.downloads.get(owner.job_id) === track);
+    if (track.completion === pending) track.completion = "waiting";
+  }
+
+  private async finishDownloadedFile(owner: ActiveJob, track: DownloadTrack, delta: DownloadDeltaLike): Promise<void> {
     if (track.agentDocument) {
       await track.agentDocument.checking;
       if (!(await this.agentNavigationDownloadFresh(owner.job_id, track))) return;
     }
     if (track.ambiguous || track.ids.size !== 1) return; // zero or multiple matches: stay with the user
     const downloadDrive = this.handoffDrives.get(owner.job_id);
-    const found = await this.deps.downloads.search({ id: delta.id });
+    const found = await this.deps.downloads.search({ id: delta.id }).catch(() => []);
     const item = found[0];
-    if (track.adapter && (found.length !== 1 || item?.id !== delta.id || item.state !== "complete" ||
-      item.exists === false || this.downloads.get(owner.job_id) !== track)) return;
-    if (track.agentDocument && (!item || !this.agentNavigationReceiptCurrent(track, item) ||
+    if (this.downloads.get(owner.job_id) !== track || track.ambiguous || track.ids.size !== 1 ||
+      !track.ids.has(delta.id) || !findByJob(this.store, owner.job_id)) return;
+    if (found.length !== 1 || item?.id !== delta.id || item.exists === false ||
+      (item.state !== "complete" && (track.adapter || item.state !== undefined))) {
+      return;
+    }
+    if (track.agentDocument && (!this.agentNavigationReceiptCurrent(track, item) ||
       !(await this.agentNavigationDownloadFresh(owner.job_id, track)))) return;
-    const mime = item?.mime?.split(";", 1)[0]?.trim().toLowerCase();
+    const mime = item.mime?.split(";", 1)[0]?.trim().toLowerCase();
     if (track.generic !== undefined && mime !== "application/pdf") {
       await this.discardDownload(owner.job_id, delta.id);
       // A running v2 loop keeps its attempt: the body becomes a history line
@@ -27665,6 +27640,15 @@ export class Bridge {
       }
       return;
     }
+    // Failure classification above needs no file metadata. A success does:
+    // do not spend a generic epoch until we can also report the file.
+    const rawName = item.filename || delta.filename?.current || "";
+    const filename = rawName.split(/[\\/]/).pop() ?? "";
+    const size = item.fileSize === -1 || item.fileSize === undefined
+      ? (item.totalBytes === -1 ? undefined : item.totalBytes) ?? item.bytesReceived ?? 0
+      : item.fileSize;
+    if (!filename || !Number.isSafeInteger(size) || size < 1) return;
+    track.completion = "settled";
     if (track.generic !== undefined) {
       const result = await this.sendGenericEpochResult(
         owner.job_id,
@@ -27693,11 +27677,6 @@ export class Bridge {
         }),
       );
     }
-    if (!item) return;
-    const rawName = item.filename ?? delta.filename?.current ?? "";
-    const filename = rawName.split(/[\\/]/).pop() ?? "";
-    const size = item.fileSize ?? item.totalBytes ?? item.bytesReceived ?? 0;
-    if (filename.length === 0 || size < 1) return; // cannot form a valid frame; leave to the user
 
     if (track.directEpoch !== undefined) {
       let finalHost = "";
@@ -27767,7 +27746,7 @@ export class Bridge {
     const route = this.deliveryRouteFor(owner, track);
     const sessionEvidence = this.deliveryEvidenceFor(owner, track, route);
     const pageHost = await this.deliveryPageHost(owner, item, track);
-    if (this.downloads.get(owner.job_id) !== track) return;
+    if (this.downloads.get(owner.job_id) !== track || track.ambiguous || track.ids.size !== 1) return;
     this.send(
       "download_started",
       { download_id: delta.id, filename },

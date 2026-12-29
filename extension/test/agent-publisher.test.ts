@@ -83,6 +83,24 @@ test("publisher: a script builds the menu on click; its viewer reveals an embedd
   expect(JSON.stringify(h.frames)).not.toMatch(/VIEWERSECRET|FILESECRET/);
 });
 
+test("publisher: an embedded PDF.js file resolves against its viewer without disclosing the query", async () => {
+  const h = await harness({ html: `<main>
+    <iframe src="/reader/viewer.html?file=files%2Fpaper.pdf%3Fticket%3DPRIVATE"></iframe>
+    <iframe src="/reader/viewer.html?file=/supplement.pdf"></iframe>
+    <iframe src="/reader/viewer.html?file=https://other.example/paper.pdf"></iframe>
+    <iframe src="/reader/viewer.html?file=/one.pdf&amp;file=/two.pdf"></iframe>
+    <iframe src="/reader/viewer.html?file=/doi/10.1234/another.pdf"></iframe>
+    <embed type="application/x-pdf; charset=binary" src="/stream">
+  </main>` });
+  const first = await firstDecision(h);
+  const controls = observationOf(first).controls;
+  expect(controls.map(c => c.href)).toEqual([`${host}/reader/files/paper.pdf`, `${host}/stream`]);
+  await h.answer(first, { kind: "save_pdf", control: controls[0]!.id });
+  await until(() => h.downloads.started.length === 1);
+  expect(h.downloads.started[0]?.url).toBe(`https://${host}/reader/files/paper.pdf?ticket=PRIVATE`);
+  expect(JSON.stringify(h.frames)).not.toContain("PRIVATE");
+});
+
 test("publisher: a denied frame host, a hidden frame and a related PDF cannot start a download", async () => {
   const h = await harness({ denied: ["files.example"], html: `<main><iframe src="https://files.example/current.pdf"></iframe>
     <embed hidden type="application/pdf" src="/hidden.pdf"><section aria-label="Related"><iframe src="/other.pdf"></iframe></section></main>` });

@@ -621,7 +621,19 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           try { url = new URL(raw, document.baseURI); } catch { return; }
           const name = `${element.getAttribute("title") ?? ""} ${element.getAttribute("aria-label") ?? ""}`;
           if (url.protocol !== "https:" || url.username || url.password || wrongFile(url) || secondary.test(name)) return;
-          const file = /^application\/pdf\b/i.test(element.getAttribute("type") ?? "") || /\.pdf$/i.test(url.pathname);
+          // PDF.js resolves its file parameter against the viewer, not the
+          // article. Only unwrap an unambiguous same-origin PDF. Keep other
+          // viewers as navigations and apply the article checks to both URLs.
+          if (/\/viewer\.html$/i.test(url.pathname) && url.searchParams.has("file")) {
+            const files = url.searchParams.getAll("file");
+            if (files.length !== 1 || !files[0]) return;
+            let source: URL;
+            try { source = new URL(files[0], url); } catch { return; }
+            if (source.protocol !== "https:" || source.origin !== url.origin || source.username || source.password || wrongFile(source)) return;
+            if (/\.pdf$/i.test(source.pathname)) url = source;
+          }
+          const type = element.getAttribute("type")?.split(";", 1)[0]?.trim().toLowerCase();
+          const file = type === "application/pdf" || type === "application/x-pdf" || /\.pdf$/i.test(url.pathname);
           if (!file && !/\b(?:pdf|epdf)\b/i.test(name) && !/\/(?:e?pdf|pdfviewer)(?:\/|$)/i.test(url.pathname)) return;
           let id = current.ids.get(element);
           if (!id) { id = `c${++current.next}`; current.ids.set(element, id); }

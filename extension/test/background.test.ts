@@ -12941,6 +12941,42 @@ test("auth_returned origin_hint carries a configured resolver origin", async () 
   });
 });
 
+for (const timing of ["after", "during"] as const) {
+  test(`late file metadata ${timing} completion search reports one download`, async () => {
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(jobOffer("job_late_file"));
+    const tabId = h.backend.store.activeJobs[0]!.tab_id;
+    const id = 903;
+    await h.downloads.onCreated.emit({ id, tabId, state: "in_progress" });
+    h.downloads.items.set(id, { id, tabId, state: "complete", fileSize: -1 });
+    const finish = async () => {
+      h.downloads.items.set(id, { id, tabId, state: "complete", filename: "/tmp/late paper.pdf",
+        fileSize: -1, totalBytes: -1, bytesReceived: 4096 });
+      await h.downloads.onChanged.emit({ id, filename: { current: "/tmp/late paper.pdf" } });
+    };
+    const search = h.deps.downloads.search.bind(h.deps.downloads);
+    h.deps.downloads.search = async query => {
+      const snapshot = await search(query);
+      if (query.id === id && timing === "during") {
+        h.deps.downloads.search = search;
+        await finish();
+      }
+      return snapshot;
+    };
+    const complete = () => h.downloads.onChanged.emit({ id, state: { current: "complete" } });
+    await Promise.all([complete(), complete()]);
+    if (timing === "after") {
+      expect(h.frames().some(f => f.type === "download_started")).toBe(false);
+      await finish();
+    }
+    await complete();
+    expect(h.frames().filter(f => f.type === "download_complete").map(f => f.payload)).toEqual([
+      { filename: "late paper.pdf", size_bytes: 4096, download_id: id },
+    ]);
+  });
+}
+
 test("a job-tab download completes to a basename-only frame; unrelated tab ignored", async () => {
   const h = makeHarness();
   await h.bridge.start();
@@ -14383,10 +14419,8 @@ test("Firefox captures the signed viewer of an article reached by a sign-in that
 });
 
 test("Chrome adopts the article's CDN PDF viewer after a sign-in that outlived the drive", async () => {
-  const { h, ids } = await signInOutlivesDrive({ firefox: false });
-  // ScienceDirect hands its PDF to the CDN in a tab with no opener: only a
-  // live drive for this paper relates that viewer to it.
-  h.tabs.seed({ id: 9115, url: "about:blank" });
+  const { h, ids, tabID } = await signInOutlivesDrive({ firefox: false });
+  h.tabs.seed({ id: 9115, url: "about:blank", openerTabId: tabID });
   await h.tabs.completeNavigation(9115, "https://content.sciencedirectassets.com/77/paper.pdf");
   await settle();
   expect(h.downloads.started.map((download) => download.filename)).toEqual([`papio/${ids.jobID}/paper.pdf`]);
@@ -14662,7 +14696,7 @@ for (const scenario of ["unrelated", "assisted", "downloaded", "search_failed", 
   });
 }
 
-test("a CDN PDF viewer is adopted for one uniquely driven accepted job", async () => {
+test("a CDN PDF viewer needs tab provenance even with one uniquely driven accepted job", async () => {
   // Model an unsigned CDN file; the named pdf.sciencedirectassets.com viewer
   // requires native delivery and is covered above.
   const h = makeHarness({
@@ -14688,6 +14722,9 @@ test("a CDN PDF viewer is adopted for one uniquely driven accepted job", async (
     "https://content.sciencedirectassets.com/77/paper.pdf",
   );
 
+  expect(h.downloads.started).toEqual([]);
+  h.tabs.seed({ id: 102, url: "about:blank", openerTabId: 100 });
+  await h.tabs.completeNavigation(102, "https://content.sciencedirectassets.com/77/paper.pdf");
   expect(h.downloads.started).toEqual([
     {
       url: "https://content.sciencedirectassets.com/77/paper.pdf",
@@ -14898,6 +14935,24 @@ test("Firefox keeps the CDN viewer adoption path disabled for click adapters", a
 
   expect(h.downloads.started).toEqual([]);
 });
+
+for (const child of [true, false]) {
+  test(`viewer download finishes before the API returns its ID: child=${child}`, async () => {
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(jobOffer("job_early_viewer"));
+    const tabID = h.backend.store.activeJobs[0]!.tab_id;
+    if (child) h.tabs.seed({ id: 912, openerTabId: tabID, url: "about:blank" });
+    h.downloads.afterCreate = async id => {
+      h.downloads.items.set(id, { id, state: "complete", filename: "/tmp/paper.pdf", fileSize: 512, mime: "application/pdf" });
+      await h.downloads.onChanged.emit({ id, state: { current: "complete" } });
+    };
+    await h.tabs.completeNavigation(child ? 912 : tabID, `https://${PROVIDER_HOST}/reader/paper.pdf`);
+    expect(h.frames().filter(f => f.type === "download_complete").map(f => f.payload)).toEqual([
+      { filename: "paper.pdf", size_bytes: 512, download_id: 901 },
+    ]);
+  });
+}
 
 test("a PDF-viewer tab starts one download and leaves the adopted viewer open", async () => {
   const h = makeHarness();
