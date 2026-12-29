@@ -26231,6 +26231,33 @@ describe("generic settled-unknown acquisition", () => {
     expect(h.backend.store.activeJobs[0]?.adapter_id).toBeUndefined();
   });
 
+  test.each(["complete", "interrupted"] as const)("a generic download can be %s before the API returns its ID", async (state) => {
+    const h = makeHarness();
+    const id = "job_early_generic";
+    const url = `https://${PROVIDER_HOST}/download/paper.pdf`;
+    h.downloads.afterCreate = async (downloadID) => {
+      const filename = h.downloads.started[0]!.filename;
+      // A second download has the same URL and tab, not the API's ID.
+      for (const other of [902, downloadID]) {
+        await h.downloads.onCreated.emit({ id: other, tabId: trackedTab(h, id), url });
+        if (other === 902 || state === "complete") await finishReceiptDownload(h, other, filename);
+        else await h.downloads.onChanged.emit({ id: other, state: { current: "interrupted" } });
+      }
+      expect(h.frames().some(f => f.type === "download_complete")).toBe(false);
+    };
+    await reachUnknown(h, id, "delegated", {
+      evidence: ["e0:citation-doi=exact"],
+      candidates: [{ strategy_id: "generic-citation-pdf/1", strategy_version: "1", url }],
+    });
+    const completed = h.frames().filter(f => f.type === "download_complete");
+    expect(completed.map(f => f.payload["download_id"])).toEqual(state === "complete" ? [901] : []);
+    if (state === "complete") expect(completed[0]?.payload["producer"]).toMatchObject({
+      effect_kind: "generic_drive", drive_attempt_id: "generic-test-epoch-1", ordinal: 0,
+    });
+    expect(findByJob(h.backend.store, id)?.generic_terminal).toBe(true);
+    expect(h.downloads.started).toHaveLength(1);
+  });
+
   test("a declared citation URL downloads once and records its strategy", async () => {
     const h = makeHarness();
     await reachUnknown(h, "job_generic_citation", "delegated", {

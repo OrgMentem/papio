@@ -1732,6 +1732,8 @@ interface AdapterDownload {
 }
 interface DownloadTrack {
   ids: Set<number>;
+  /** Only the download ID returned by this API call can join the track. */
+  apiBound?: true;
   completion?: "waiting" | "settled" | { refresh: boolean };
   ambiguous: boolean;
   directOffer: boolean;
@@ -25277,34 +25279,13 @@ export class Bridge {
         )
       )
         return;
-      this.pendingDownloadURLs.set(candidate.url, jobID);
       try {
-        const downloadID = await this.deps.downloads.download({
+        await this.startTrackedDownload(jobID, { generic: { candidates, index, epoch: claimedEpoch } }, {
           url: candidate.url,
           filename: jobDownloadFilename(jobID),
           conflictAction: "uniquify",
           saveAs: false,
         });
-        this.downloads.set(jobID, {
-          ids: new Set([downloadID]),
-          ambiguous: false,
-          directOffer: false,
-          generic: { candidates, index, epoch: claimedEpoch },
-        });
-        await this.update((s) => ({
-          ...s,
-          activeJobs: s.activeJobs.map((entry) =>
-            entry.job_id === jobID
-              ? ({
-                  ...entry,
-                  generic_drive_epoch: {
-                    ...claimedEpoch,
-                    in_flight_download_id: downloadID,
-                  },
-                } as ActiveJob)
-              : entry,
-          ),
-        }));
       } catch (error) {
         console.error(
           "papio: generic download initiation failed; retaining candidate",
@@ -25338,8 +25319,6 @@ export class Bridge {
             } as ActiveJob;
           }),
         }));
-      } finally {
-        this.pendingDownloadURLs.delete(candidate.url);
       }
     } finally {
       try {
@@ -25729,9 +25708,10 @@ export class Bridge {
 
   /** An onCreated match by URL, host or tab is not a receipt. Until the API
    * returns, keep this job out of inference and retain early terminal events. */
-  private async startAdapterDownload(jobID: string, adapter: AdapterDownload,
+  private async startTrackedDownload(jobID: string,
+    source: { adapter: AdapterDownload } | { generic: GenericDownloadAttempt },
     options: Parameters<BridgeDeps["downloads"]["download"]>[0]): Promise<void> {
-    const track: DownloadTrack = { ids: new Set(), ambiguous: false, directOffer: false, adapter };
+    const track: DownloadTrack = { ids: new Set(), ambiguous: false, directOffer: false, apiBound: true, ...source };
     this.downloads.set(jobID, track);
     this.apiDownloadsStarting++;
     let id: number | undefined;
@@ -25747,19 +25727,27 @@ export class Bridge {
       this.downloads.delete(jobID);
       return;
     }
-    if (early?.state === "interrupted") {
-      this.downloads.delete(jobID);
-      throw new Error("adapter download interrupted");
-    }
-    adapter.id = id;
-    track.ids.add(id);
-    if (early?.state === "complete") {
-      // Submission succeeded. A failed lookup must not start another route.
-      try {
-        await this.onDownloadChanged({ id, state: { current: "complete" } });
-      } catch (error) {
-        console.error("papio: failed to report an early adapter download", error);
+    if (track.adapter) {
+      if (early?.state === "interrupted") {
+        this.downloads.delete(jobID);
+        throw new Error("adapter download interrupted");
       }
+      track.adapter.id = id;
+    }
+    track.ids.add(id);
+    // The browser has already started the download. A storage or reporting
+    // failure here must not send the job down another acquisition route.
+    if (track.generic) {
+      const epoch = track.generic.epoch;
+      await this.update(store => {
+        const current = findByJob(store, jobID)?.generic_drive_epoch;
+        if (!current || this.genericEpochKey(jobID, current) !== this.genericEpochKey(jobID, epoch)) return store;
+        return patchJob(store, jobID, { generic_drive_epoch: { ...current, in_flight_download_id: id } });
+      }).catch(error => console.error("papio: failed to persist the download ID", error));
+    }
+    if (early && this.downloads.get(jobID) === track) {
+      await this.onDownloadChanged({ id, state: { current: early.state } })
+        .catch(error => console.error("papio: failed to report an early download", error));
     }
   }
 
@@ -26096,7 +26084,7 @@ export class Bridge {
               saveAs: false as const,
             };
             if (adapter !== undefined) {
-              await this.startAdapterDownload(jobID, adapter, options);
+              await this.startTrackedDownload(jobID, { adapter }, options);
               return;
             }
             this.pendingDownloadURLs.set(url, jobID);
@@ -26688,7 +26676,7 @@ export class Bridge {
     if (this.apiDownloadsStarting > 0 && item.byExtensionId !== undefined) return undefined;
     const job = this.correlateInferred(item);
     const track = job && this.downloads.get(job.job_id);
-    return track?.agentSave !== undefined || track?.adapter !== undefined ? undefined : job;
+    return track?.agentSave !== undefined || track?.apiBound ? undefined : job;
   }
 
   private correlateInferred(item: DownloadItemLike): ActiveJob | undefined {
