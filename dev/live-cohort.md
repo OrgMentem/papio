@@ -63,6 +63,35 @@ can leave the queue after the runner records its result, while other papers
 still run. `snapshot_differences` compares those observations with the
 whole run. It does not prove why a paper waited or who took an action.
 
+`queued_only` explains each paper whose report snapshot says `queued_only`.
+A snapshot counts only the current attempt, and a retry starts a new one.
+A paper that drove, failed and rejoined the queue therefore also reads as
+queued only. `kind` separates these cases:
+
+- `never_drove`: the run has no driving acknowledgement for the paper.
+- `drove_before_snapshot`: it drove before the snapshot, usually in an
+  earlier attempt.
+- `drove_after_snapshot`: it first drove after the runner recorded its result.
+- `drove_after_cancel`: it first drove at or after its cancellation. Do not
+  count this as progress.
+
+`last_wait_ms` runs from the last queued acknowledgement before the snapshot
+to the next drive, the cancellation or the end of the run.
+
+`drives` lists each driving acknowledgement. `queued_peers` counts the other
+papers in the queue at that moment. `end` and `held_ms` give the recorded
+event that normally ends a drive. The store does not record when the browser
+releases its drive slot. A drive without `end` has `timeout_like` when another
+drive follows. True means that the next drive started 175 to 200 seconds
+later, which matches the browser's three-minute limit. This is an inference.
+Look for a `handoff_parked` close at that time in the daemon log.
+
+`claims` gives the first and last write of each browser claim, not the phases
+between them. `paced_opens` starts with the second paced open. It lists the
+claims that ended since the previous one. A live claim can block the pacer,
+but the store does not record the blocker, so a match does not prove the cause.
+An empty slot with papers in the queue also has no recorded reason.
+
 For ordinary use, run `python3 scripts/cohort-trace.py --recent 100 "$DATA_DIR/papio.db"`.
 This counts distinct jobs and event occurrences separately. A paper can
 reach review and later become ready. The sample includes unfinished jobs.
