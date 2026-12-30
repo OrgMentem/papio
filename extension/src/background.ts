@@ -3411,6 +3411,9 @@ export class Bridge {
   private readonly apiStarts = new Set<symbol>();
   /** Filename questions held until one of `apiStarts` returns. */
   private readonly heldFilenames = new Set<() => void>();
+  /** Downloads created while one of `apiStarts` was pending, by ID, with the
+   * inferred binding each would take if it is not papio's own. */
+  private readonly undecidedDownloads = new Map<number, (byExtensionId: string | undefined) => Promise<void>>();
   private readonly apiEarlyTerminals = new Map<number, { state: "complete" | "interrupted"; owned: boolean }>();
   private readonly agentNavigations = new Map<string, AgentNavigation>();
   /** Fresh on every worker life. Persisted numeric download IDs never regain
@@ -15200,13 +15203,16 @@ export class Bridge {
     const exactJob = exactJobID
       ? findByJob(this.store, exactJobID)
       : undefined;
+    // papio's own download, before its call returned: a route that also fits
+    // an armed grab or a waiting job says nothing about whose it is.
+    const unproven = this.mayBeStartingAPIDownload(item);
     const grabID = this.trackedGrabFor(item.id);
     const grab =
-      grabID === undefined
-        ? this.pendingGrabFor(item)
-        : this.grabDownloads.get(grabID);
+      grabID !== undefined
+        ? this.grabDownloads.get(grabID)
+        : unproven ? undefined : this.pendingGrabFor(item);
     const base = (item.filename ?? "").split(/[\\/]/).pop() ?? "";
-    const conflict = this.downloadGrabConflict(item);
+    const conflict = unproven ? undefined : this.downloadGrabConflict(item);
     if (conflict !== undefined) {
       // Same-tab delegated click job and armed grab both match; neither may
       // steer. Firefox never reaches this listener.
@@ -15257,7 +15263,7 @@ export class Bridge {
     recheck();
     await this.within(promise, API_DOWNLOAD_NAME_HOLD_MS, undefined);
     this.heldFilenames.delete(recheck);
-    return this.trackedJobFor(item.id) === undefined
+    return (this.trackedJobFor(item.id) ?? this.trackedGrabFor(item.id)) === undefined
       ? undefined
       : this.downloadFilenameSuggestion(item);
   }
@@ -15326,6 +15332,12 @@ export class Bridge {
       return this.onDownloadChanged(delta);
     });
     this.deps.downloads.onDeterminingFilename?.addListener((item, suggest) => {
+      const undecided = this.undecidedDownloads.get(item.id);
+      this.undecidedDownloads.delete(item.id);
+      // Chrome names papio here at the latest. Its own download binds by the
+      // ID its call returns; any other takes its inferred owner now.
+      if (item.byExtensionId === undefined || item.byExtensionId !== this.deps.runtimeID)
+        void undecided?.(item.byExtensionId).catch((error) => console.error("papio: download binding failed", error));
       let answer: Promise<{ filename: string; conflictAction: "uniquify" } | undefined>;
       if (this.hydrated) {
         const suggestion = this.downloadFilenameSuggestion(item);
@@ -27183,6 +27195,18 @@ export class Bridge {
     // A supplement is not any job's paper, so no correlation below may see it.
     if (this.supplements.filenameFor(item) !== undefined) return;
     if (this.isFirefox() && await this.onNativeDownloadCreated(item)) return;
+    // Chrome's onCreated does not say which extension started a download, so
+    // while an API call is pending this may be its download. An inferred owner
+    // waits until the filename question, or the end of the download, tells.
+    if (this.apiStarts.size > 0 && (this.trackedJobFor(item.id) ?? this.pendingJobFor(item) ??
+      this.trackedGrabFor(item.id) ?? this.viewerRules.viewerRuleBinding(item)) === undefined) {
+      this.undecidedDownloads.set(item.id, (byExtensionId) => this.bindCreatedDownload({ ...item, byExtensionId }));
+      return;
+    }
+    await this.bindCreatedDownload(item);
+  }
+
+  private async bindCreatedDownload(item: DownloadItemLike): Promise<void> {
     const agentJob = !this.isFirefox() ? this.correlate(item) : undefined;
     const agentTrack = agentJob && this.downloads.get(agentJob.job_id);
     if (agentJob && agentTrack?.agentDocument) {
@@ -27425,6 +27449,14 @@ export class Bridge {
     await this.ready;
     // A saved PDF's blob and offscreen document live until its download ends.
     if (delta.state?.current === "complete" || delta.state?.current === "interrupted") {
+      const undecided = this.undecidedDownloads.get(delta.id);
+      this.undecidedDownloads.delete(delta.id);
+      if (undecided !== undefined && this.trackedJobFor(delta.id) === undefined) {
+        // It ended with no filename question; the finished record names papio.
+        const found = await this.deps.downloads.search({ id: delta.id }).catch(() => []);
+        const by = found[0]?.byExtensionId;
+        if ((by === undefined || by !== this.deps.runtimeID) && this.trackedJobFor(delta.id) === undefined) await undecided(by);
+      }
       const release = this.agentPDFSaves.get(delta.id);
       if (release !== undefined) {
         this.agentPDFSaves.delete(delta.id);

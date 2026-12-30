@@ -15775,6 +15775,132 @@ describe("single-use signed delivery URL composition", () => {
   });
 });
 
+describe("download ownership while another job's API download is starting", () => {
+  const own = "papio-test-id";
+  const apiJob = "job_api_starting";
+  const otherJob = "job_other_waiting";
+  const routeURL = (token: string) => silverchairSignedPDFURL("/paper.pdf", token);
+
+  // Chrome 158: onCreated names no extension, tab or referrer, even for
+  // papio's own download. Only the filename question carries byExtensionId.
+  async function pendingStart(rival: "job" | "grab") {
+    const job = (jobID: string, tabID: number, host: string): ActiveJob => ({
+      job_id: jobID, tab_id: tabID, offered_at: 1_700_000_000_000, expires_at: 1_800_000_000_000,
+      status: "accepted", access_mode: "delegated", provider_hosts: [host], download_initiated: true,
+    });
+    const h = makeHarness({ ...emptyStore(), activeJobs: [
+      job(apiJob, 100, "publisher.example"),
+      ...(rival === "job" ? [job(otherJob, 200, SILVERCHAIR_SIGNED_HOST)] : []),
+    ] });
+    h.deps.runtimeID = own;
+    h.tabs.seed({ id: 100, url: "https://publisher.example/article" });
+    h.tabs.seed({ id: 200, url: "https://other.example/article" });
+    await helloPdfGrabCapable(h);
+    const grab = rival === "grab"
+      ? await armSignedViewerGrab(h, { pathname: "/paper.pdf", grabID: "grab-rival", steeringPath: "papio/grabs/rival001/", tokenChar: "a" })
+      : undefined;
+    const api = Promise.withResolvers<number>();
+    h.deps.downloads.download = () => api.promise;
+    const started: Promise<unknown> = Reflect.get(h.bridge, "startTrackedDownload")
+      .call(h.bridge, apiJob, {}, { url: routeURL("b") });
+    const ids = (map: "downloads" | "grabDownloads", key: string): number[] =>
+      [...((Reflect.get(h.bridge, map) as Map<string, { ids: Set<number> }>).get(key)?.ids ?? [])];
+    const created = (id: number, token: string) => {
+      const item: DownloadItemLike = { id, url: routeURL(token), finalUrl: routeURL(token), referrer: "", filename: "", state: "in_progress" };
+      h.downloads.items.set(id, item);
+      return h.downloads.onCreated.emit(item);
+    };
+    const named = async (id: number, byExtensionId?: string) => {
+      const item = { ...h.downloads.items.get(id)!, filename: "paper.pdf", ...(byExtensionId === undefined ? {} : { byExtensionId }) };
+      h.downloads.items.set(id, item);
+      const names: (string | undefined)[] = [];
+      await h.downloads.onDeterminingFilename.emit(item, (s) => names.push((s as typeof s | undefined)?.filename));
+      await settle();
+      return names;
+    };
+    const completed = async (id: number, path: string) => {
+      h.downloads.items.set(id, { ...h.downloads.items.get(id)!, filename: `/Users/x/Downloads/${path}`,
+        fileSize: 1_500_000, mime: "application/pdf", state: "complete" });
+      await h.downloads.onChanged.emit({ id, state: { current: "complete" } });
+      await settle();
+    };
+    const completions = () => h.frames().filter((f) => f.type === "download_complete").map((f) => [f.job_id, f.payload["download_id"]]);
+    return { h, grab, api, started, ids, created, named, completed, completions };
+  }
+
+  test.each(["job", "grab"] as const)("papio's own download stays with the API call that returns its ID, not a rival %s on the same route", async (rival) => {
+    const s = await pendingStart(rival);
+    await s.created(701, "b");
+    s.api.resolve(701);
+    await s.started;
+    expect(await s.named(701, own)).toEqual([`papio/${apiJob}/paper.pdf`]);
+    expect(s.ids("downloads", apiJob)).toEqual([701]);
+    expect(s.ids("downloads", otherJob)).toEqual([]);
+    expect(s.ids("grabDownloads", "grab-rival")).toEqual([]);
+    await s.completed(701, `papio/${apiJob}/paper.pdf`);
+    expect(s.completions()).toEqual([[apiJob, 701]]);
+  });
+
+  test("a filename question that precedes the ID never gives papio's own download to an armed grab", async () => {
+    const s = await pendingStart("grab");
+    await s.created(701, "b");
+    const names: (string | undefined)[] = [];
+    await s.h.downloads.onDeterminingFilename.emit(
+      { ...s.h.downloads.items.get(701)!, filename: "paper.pdf", byExtensionId: own },
+      (s) => names.push((s as typeof s | undefined)?.filename));
+    await settle();
+    expect(names).toEqual([]);
+    s.api.resolve(701);
+    await s.started;
+    await settle();
+    expect(names).toEqual([`papio/${apiJob}/paper.pdf`]);
+    expect(s.ids("grabDownloads", "grab-rival")).toEqual([]);
+  });
+
+  test("the user's own download on the same route goes to the waiting job at once, and the API download to its own", async () => {
+    const s = await pendingStart("job");
+    await s.created(801, "a");
+    await s.created(701, "b");
+    // The API call has still not returned: nothing here waits for it.
+    expect(await s.named(801)).toEqual([`papio/${otherJob}/paper.pdf`]);
+    await s.completed(801, `papio/${otherJob}/paper.pdf`);
+    expect(s.completions()).toEqual([[otherJob, 801]]);
+    s.api.resolve(701);
+    await s.started;
+    expect(await s.named(701, own)).toEqual([`papio/${apiJob}/paper.pdf`]);
+    await s.completed(701, `papio/${apiJob}/paper.pdf`);
+    expect(s.completions()).toEqual([[otherJob, 801], [apiJob, 701]]);
+  });
+
+  test("the user's own download on the same route goes to the armed grab at once", async () => {
+    const s = await pendingStart("grab");
+    await s.created(801, "a");
+    await s.created(701, "b");
+    expect(await s.named(801)).toEqual([`${s.grab!.steeringPath}paper.pdf`]);
+    expect(s.ids("grabDownloads", "grab-rival")).toEqual([801]);
+    s.api.resolve(701);
+    await s.started;
+    expect(await s.named(701, own)).toEqual([`papio/${apiJob}/paper.pdf`]);
+    expect(s.ids("grabDownloads", "grab-rival")).toEqual([801]);
+    expect(s.ids("downloads", apiJob)).toEqual([701]);
+  });
+
+  test("another extension's download on the same route is given to nobody while the API call is pending", async () => {
+    const s = await pendingStart("job");
+    await s.created(801, "a");
+    expect(await s.named(801, "other-extension")).toEqual([]);
+    expect(s.ids("downloads", otherJob)).toEqual([]);
+    expect(s.ids("downloads", apiJob)).toEqual([]);
+  });
+
+  test("a user's download that ends with no filename question still reaches the waiting job", async () => {
+    const s = await pendingStart("job");
+    await s.created(801, "a");
+    await s.completed(801, `papio/${otherJob}/paper.pdf`);
+    expect(s.completions()).toEqual([[otherJob, 801]]);
+  });
+});
+
 describe("click-adapter job vs armed grab ambiguity", () => {
   function downloadOwnership(h: Harness): {
     jobTrack: (jobID: string) => Set<number> | undefined;
