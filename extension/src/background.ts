@@ -1338,10 +1338,17 @@ export interface CookieRemoval {
   partitionKey?: CookiePartitionKeyLike;
 }
 
+/** The ID and the filename question both follow the response headers, so the ID
+ * is at most moments away. Chrome's own limit for an answer is longer. */
+const API_DOWNLOAD_NAME_HOLD_MS = 2_000;
+
 export interface BridgeDeps {
   /** Firefox can expose an ignored filename event. Its runtime API identifies
    * the browser independently of that compatibility stub. */
   firefox?: boolean;
+  /** chrome.runtime.id: Chrome names it as `byExtensionId` on papio's own
+   * downloads. */
+  runtimeID?: string;
   connectNative(name: string): NativePort;
   manifestVersion: string;
   randomUUID(): string;
@@ -3401,7 +3408,9 @@ export class Bridge {
   /** ID-bound downloads whose `downloads.download` has not returned yet, and
    * the terminal events Chrome sent for ids nobody knew yet (with whether the
    * receipt path already owned the id then). */
-  private apiDownloadsStarting = 0;
+  private readonly apiStarts = new Set<symbol>();
+  /** Filename questions held until one of `apiStarts` returns. */
+  private readonly heldFilenames = new Set<() => void>();
   private readonly apiEarlyTerminals = new Map<number, { state: "complete" | "interrupted"; owned: boolean }>();
   private readonly agentNavigations = new Map<string, AgentNavigation>();
   /** Fresh on every worker life. Persisted numeric download IDs never regain
@@ -15230,6 +15239,34 @@ export class Bridge {
     };
   }
 
+  /** Chrome does not promise to return the ID of an API download before it asks
+   * for the filename. Hold papio's own download until that ID comes,
+   * the calls in flight when Chrome asked have returned, or the bound passes.
+   * Only the exact ID steers it; anything else keeps the name Chrome has. */
+  private async startedDownloadSuggestion(
+    item: DownloadItemLike,
+  ): Promise<{ filename: string; conflictAction: "uniquify" } | undefined> {
+    if (!this.mayBeStartingAPIDownload(item)) return undefined;
+    const starts = [...this.apiStarts];
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const recheck = (): void => {
+      if (this.trackedJobFor(item.id) !== undefined ||
+        !starts.some((start) => this.apiStarts.has(start))) resolve();
+    };
+    this.heldFilenames.add(recheck);
+    recheck();
+    await this.within(promise, API_DOWNLOAD_NAME_HOLD_MS, undefined);
+    this.heldFilenames.delete(recheck);
+    return this.trackedJobFor(item.id) === undefined
+      ? undefined
+      : this.downloadFilenameSuggestion(item);
+  }
+
+  private mayBeStartingAPIDownload(item: DownloadItemLike): boolean {
+    return this.apiStarts.size > 0 && item.byExtensionId !== undefined &&
+      item.byExtensionId === this.deps.runtimeID;
+  }
+
   private bindListeners(): void {
     if (this.listenersBound) return;
     this.listenersBound = true;
@@ -15289,13 +15326,18 @@ export class Bridge {
       return this.onDownloadChanged(delta);
     });
     this.deps.downloads.onDeterminingFilename?.addListener((item, suggest) => {
-      const determine = (): void => {
-        const suggestion = this.downloadFilenameSuggestion(item);
-        if (suggestion !== undefined) suggest(suggestion);
-      };
+      let answer: Promise<{ filename: string; conflictAction: "uniquify" } | undefined>;
       if (this.hydrated) {
-        determine();
-        return;
+        const suggestion = this.downloadFilenameSuggestion(item);
+        if (suggestion !== undefined) {
+          suggest(suggestion);
+          return;
+        }
+        if (!this.mayBeStartingAPIDownload(item)) return;
+        answer = this.startedDownloadSuggestion(item);
+      } else {
+        answer = this.ready.then(() =>
+          this.downloadFilenameSuggestion(item) ?? this.startedDownloadSuggestion(item));
       }
       // Chrome can wake an MV3 worker with this event. Listener registration
       // must stay synchronous, but the persisted manual-download window is not
@@ -15310,15 +15352,14 @@ export class Bridge {
             },
           ) => void
         )();
-      void this.ready
-        .then(() => {
-          const suggestion = this.downloadFilenameSuggestion(item);
+      void answer
+        .then((suggestion) => {
           if (suggestion === undefined) releaseWithoutChange();
           else suggest(suggestion);
         })
         .catch((error) => {
           console.error(
-            "papio: download filename correlation could not hydrate",
+            "papio: download filename correlation failed",
             error,
           );
           releaseWithoutChange();
@@ -24994,10 +25035,13 @@ export class Bridge {
     return savedID;
   }
 
-  private finishAPIStart(id: number | undefined) {
+  /** The caller binds the ID before it yields, so a held filename sees it. */
+  private finishAPIStart(start: symbol, id: number | undefined) {
     const early = id === undefined ? undefined : this.apiEarlyTerminals.get(id);
-    if (--this.apiDownloadsStarting === 0) this.apiEarlyTerminals.clear();
+    this.apiStarts.delete(start);
+    if (this.apiStarts.size === 0) this.apiEarlyTerminals.clear();
     else if (id !== undefined) this.apiEarlyTerminals.delete(id);
+    for (const recheck of this.heldFilenames) queueMicrotask(recheck);
     return early;
   }
 
@@ -25016,14 +25060,15 @@ export class Bridge {
     if (exactURL) this.pendingDownloadURLs.set(url, jobID);
     let id: number | undefined;
     let early: { state: "complete" | "interrupted"; owned: boolean } | undefined;
-    this.apiDownloadsStarting++;
+    const start = Symbol();
+    this.apiStarts.add(start);
     try {
       id = await this.within(this.deps.downloads.download({
         url, filename: jobDownloadFilename(jobID), conflictAction: "uniquify", saveAs: false,
       }), AGENT_V2_CALL_MS, undefined);
     } finally {
       if (exactURL) this.pendingDownloadURLs.delete(url);
-      early = this.finishAPIStart(id);
+      early = this.finishAPIStart(start, id);
     }
     if (id === undefined) return "not_started";
     const savedID = id;
@@ -25853,13 +25898,14 @@ export class Bridge {
     options: Parameters<BridgeDeps["downloads"]["download"]>[0]): Promise<DownloadTrack | undefined> {
     const track: DownloadTrack = { ids: new Set(), ambiguous: false, directOffer: false, apiBound: true, ...source };
     this.downloads.set(jobID, track);
-    this.apiDownloadsStarting++;
+    const start = Symbol();
+    this.apiStarts.add(start);
     let id: number | undefined;
     let early;
     try {
       id = await this.deps.downloads.download(options);
     } finally {
-      early = this.finishAPIStart(id);
+      early = this.finishAPIStart(start, id);
       if (id === undefined && this.downloads.get(jobID) === track) this.downloads.delete(jobID);
     }
     if (this.downloads.get(jobID) !== track) return;
@@ -26824,7 +26870,7 @@ export class Bridge {
   /** While an ID-bound API call starts, no job infers an extension download.
    * The requesting job takes only the returned ID, never a similar download. */
   private correlate(item: DownloadItemLike): ActiveJob | undefined {
-    if (this.apiDownloadsStarting > 0 && item.byExtensionId !== undefined) return undefined;
+    if (this.apiStarts.size > 0 && item.byExtensionId !== undefined) return undefined;
     const job = this.correlateInferred(item);
     const track = job && this.downloads.get(job.job_id);
     return track?.agentSave !== undefined || track?.apiBound ? undefined : job;
@@ -27383,7 +27429,7 @@ export class Bridge {
       if (release !== undefined) {
         this.agentPDFSaves.delete(delta.id);
         await release();
-      } else if (this.apiDownloadsStarting > 0) {
+      } else if (this.apiStarts.size > 0) {
         // The pending API call settles its own ID once download() returns.
         this.apiEarlyTerminals.set(delta.id, { state: delta.state.current, owned: this.trackedJobFor(delta.id) !== undefined });
       }
@@ -29389,6 +29435,7 @@ function realDeps(): BridgeDeps {
   const firefoxWebRequest = firefox ? firefoxGlobal.browser?.webRequest : undefined;
   return {
     firefox,
+    runtimeID: chrome.runtime.id,
     connectNative: (name) => {
       const port = chrome.runtime.connectNative(name);
       return {

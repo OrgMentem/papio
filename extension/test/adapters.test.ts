@@ -2183,6 +2183,10 @@ class FakeEmitter<A extends unknown[]> {
   async emit(...a: A): Promise<void> {
     await Promise.all(this.cbs.map((cb) => cb(...a)));
   }
+  /** The listeners' own return values, for an event whose reply matters. */
+  dispatch(...a: A): unknown[] {
+    return this.cbs.map((cb) => cb(...a));
+  }
 }
 
 class FakePort implements NativePort {
@@ -2217,9 +2221,10 @@ class FakeDownloads {
   readonly onCreated = new FakeEmitter<[DownloadItemLike]>();
   readonly onChanged = new FakeEmitter<[DownloadDeltaLike]>();
   readonly onDeterminingFilename = new FakeEmitter<
-    [DownloadItemLike, (s: { filename: string; conflictAction: "uniquify" }) => void]
+    [DownloadItemLike, (s?: { filename: string; conflictAction: "uniquify" }) => void]
   >();
   readonly items = new Map<number, DownloadItemLike>();
+  /** Chrome asks for the filename before download() returns the ID. */
   determineBeforeReturn = false;
   emitOnCreated = false;
   crossOriginRedirect: string | undefined = undefined;
@@ -2242,6 +2247,7 @@ class FakeDownloads {
       // matches the pending offer) and does NOT wait for the async handler
       // before asking for a filename — so do not await here. This makes the
       // test exercise the synchronous ID binding, not the post-await one.
+      // Chrome names byExtensionId only later, on the filename question.
       void this.onCreated.emit({
         id,
         url: options.url,
@@ -2252,13 +2258,15 @@ class FakeDownloads {
     }
     this.items.set(id, {
       id,
+      byExtensionId: "papio-extension-id",
       url: this.crossOriginRedirect ?? options.url.replace("TOKEN=ephemeral", "TOKEN=normalized"),
       finalUrl: this.crossOriginRedirect ?? "https://media.proquest.com/redirected/out.pdf",
       filename: "/Users/test/Downloads/out.pdf",
       fileSize: 12345,
       state: "in_progress",
     });
-    if (this.determineBeforeReturn) await this.determine(id);
+    // Chrome returns the ID whether or not the filename has been settled.
+    if (this.determineBeforeReturn) void this.determine(id);
     return id;
   }
   async removeFile(_downloadID: number): Promise<void> {}
@@ -2269,10 +2277,14 @@ class FakeDownloads {
     const item = this.items.get(id);
     if (!item) throw new Error(`unknown fake download ${id}`);
     let relative = (item.filename ?? "").split(/[\\/]/).pop() ?? "";
-    await this.onDeterminingFilename.emit(item, (s) => {
-      relative = s.filename;
+    // A listener that returns true keeps the name open until it calls suggest.
+    const answered = Promise.withResolvers<void>();
+    const replies = this.onDeterminingFilename.dispatch(item, (s) => {
+      if (s !== undefined) relative = s.filename;
+      answered.resolve();
     });
-    this.items.set(id, { ...item, filename: `/Users/test/Downloads/${relative}` });
+    if (replies.includes(true)) await answered.promise;
+    this.items.set(id, { ...this.items.get(id)!, filename: `/Users/test/Downloads/${relative}` });
   }
   /** The browser commits the terminal state to its record before onChanged. */
   async complete(id: number): Promise<void> {
@@ -2714,6 +2726,7 @@ function makeMapHarness(specs: AdapterSpec[] = [SPEC]): MapHarness {
     },
   };
   const deps: BridgeDeps = {
+    runtimeID: "papio-extension-id",
     connectNative: () => port,
     manifestVersion: "0.1.0",
     randomUUID: () => crypto.randomUUID(),
@@ -3502,6 +3515,84 @@ test("filename steering also handles determination before the download ID return
   expect(h.downloads.items.get(701)?.filename).toBe(
     "/Users/test/Downloads/papio/job_early_name_0001/out.pdf",
   );
+});
+
+/** One adapter job whose downloads.download call has started and not returned. */
+async function pendingAPIStart(jobID: string) {
+  const h = makeMapHarness();
+  h.scripting.verdict = { kind: "article", adapter_id: "proquest", adapter_version: "0.3.1", evidence: [] };
+  const api = Promise.withResolvers<number>();
+  const called = Promise.withResolvers<string>();
+  h.downloads.download = (options) => {
+    called.resolve(options.url);
+    return api.promise;
+  };
+  await h.bridge.start();
+  await h.port.inbound(offer(jobID, { title: EXPECTED_TITLE }));
+  const landed = landOnProvider(h, jobID);
+  const url = await called.promise;
+  const ask = (id: number, byExtensionId?: string) => {
+    const names: (string | undefined)[] = [];
+    const answered = Promise.withResolvers<void>();
+    const held = h.downloads.onDeterminingFilename.dispatch(
+      { id, url, filename: "out.pdf", state: "in_progress", ...(byExtensionId === undefined ? {} : { byExtensionId }) },
+      (s) => {
+        names.push(s?.filename);
+        answered.resolve();
+      },
+    ).includes(true);
+    return { held, names, answered: answered.promise };
+  };
+  return { h, api, landed, ask };
+}
+
+test("while an API download starts, only papio's own downloads are held and only the returned ID is steered", async () => {
+  const { api, landed, ask } = await pendingAPIStart("job_held_name_0001");
+  // The same address, downloaded by the user or by another extension.
+  for (const other of [ask(810), ask(811, "other-extension")]) {
+    expect(other.held).toBe(false);
+    expect(other.names).toEqual([]);
+  }
+  const unrelated = ask(812, "papio-extension-id");
+  const own = ask(813, "papio-extension-id");
+  expect([unrelated.held, own.held]).toEqual([true, true]);
+  api.resolve(813);
+  await Promise.all([landed, unrelated.answered, own.answered]);
+  expect(unrelated.names).toEqual([undefined]);
+  expect(own.names).toEqual(["papio/job_held_name_0001/out.pdf"]);
+});
+
+test("a rejected API start releases the held filename unchanged", async () => {
+  const { api, landed, ask } = await pendingAPIStart("job_held_fail_0001");
+  const own = ask(820, "papio-extension-id");
+  api.reject(new Error("download blocked"));
+  await Promise.all([landed, own.answered]);
+  expect(own.names).toEqual([undefined]);
+});
+
+test("a held filename is released once when the API ID never comes in time", async () => {
+  const { h, api, landed, ask } = await pendingAPIStart("job_held_late_0001");
+  const from = h.timers.length;
+  const own = ask(830, "papio-extension-id");
+  const bound = h.timers.slice(from);
+  expect(bound).toHaveLength(1);
+  await bound[0]!.fn();
+  await own.answered;
+  expect(own.names).toEqual([undefined]);
+  api.resolve(830);
+  await landed;
+  expect(own.names).toEqual([undefined]);
+});
+
+test("a held filename does not wait for another job's API start", async () => {
+  const { h, api, landed, ask } = await pendingAPIStart("job_held_pair_0001");
+  h.downloads.download = () => new Promise<number>(() => {});
+  void Reflect.get(h.bridge, "startTrackedDownload").call(h.bridge, "job_held_pair_0002", {},
+    { url: "https://unrelated.example/slow.pdf" });
+  const own = ask(840, "papio-extension-id");
+  api.resolve(840);
+  await Promise.all([landed, own.answered]);
+  expect(own.names).toEqual(["papio/job_held_pair_0001/out.pdf"]);
 });
 
 test("classification is gated on an optional-host-permission grant", async () => {
