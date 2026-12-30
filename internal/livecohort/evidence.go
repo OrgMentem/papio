@@ -81,6 +81,7 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 	r.AuthReturns, r.AuthToReadySecs, r.PermissionError = 0, nil, ""
 	r.BrowserQueue = queueProgress{}
 	r.AgentGateRefusals = nil
+	r.Measurement = r.measure(detail)
 	q := &r.BrowserQueue
 	var usage modelUsage
 	if r.CorrectedJobID != "" {

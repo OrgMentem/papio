@@ -74,6 +74,9 @@ type Result struct {
 	// own citation. Nil means that no audit ran, not that it passed.
 	Audit *PDFAudit `json:"independent_audit,omitempty"`
 
+	// Measurement is nil when no event history was read, as on old reports.
+	Measurement *Measurement `json:"measurement,omitempty"`
+
 	Interventions []job.Intervention `json:"producer_interventions"`
 	// UntriedCandidates is nil when no inspector ran. A pointer, not a zero
 	// int, because "papio had none left" and "nobody looked" are opposite
@@ -93,7 +96,10 @@ type Result struct {
 	originalSpend   float64
 	originalModel   modelUsage
 	originalActions []string
-	submittedAt     time.Time
+	// originalMeasurement is the corrected job's history, kept until the
+	// replacement's own is read.
+	originalMeasurement *Measurement
+	submittedAt         time.Time
 	// parkedSince is when this job was FIRST seen in a parking state, so a
 	// parked sighting can be confirmed before it is recorded. Zeroed again
 	// if the job leaves that state, which is the case this field exists for.
@@ -154,6 +160,7 @@ type GradeSummary struct {
 // Report is one complete live-cohort measurement.
 type Report struct {
 	BrowserQueue        queueSummary   `json:"browser_queue"`
+	Metrics             Metrics        `json:"metrics"`
 	ModelAcrossAttempts modelSummary   `json:"model_across_attempts"`
 	ModelAdmission      map[string]int `json:"model_admission,omitempty"`
 	AgentGateRefusals   map[string]int `json:"agent_gate_refusals,omitempty"`
@@ -242,6 +249,7 @@ func (r *Report) summarize() {
 	grades := map[string][]int64{}
 	stops := map[string]int{}
 	r.Measured = len(r.Results)
+	r.Metrics = Measure(r.Results)
 	for i := range r.Results {
 		row := &r.Results[i]
 		r.BrowserQueue.add(row)
@@ -388,6 +396,14 @@ func (r Report) Render(w io.Writer) error {
 	}
 	fmt.Fprintf(&b, "spend              $%.4f\n\n", r.TotalSpentUSD)
 
+	// A report from before these metrics has none; it did not measure zero.
+	if r.Metrics.Rows > 0 {
+		b.WriteString("WORKS AND EVIDENCE\n")
+		if err := r.Metrics.Render(&b); err != nil {
+			return err
+		}
+		b.WriteByte('\n')
+	}
 	b.WriteString("GRADES (elapsed seconds)\n")
 	for _, g := range r.Grades {
 		fmt.Fprintf(&b, "  %-26s %d   p50=%d  p95=%d\n", g.Label, g.Count, g.P50Seconds, g.P95Seconds)

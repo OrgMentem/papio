@@ -94,6 +94,55 @@ func TestCompareAgainstCohort(t *testing.T) {
 	}
 }
 
+func TestCompareRendersMetrics(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		paired, alerts bool
+	}{{"strict", false, false}, {"alert", false, true}, {"paired profiles", true, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := testReport("before", "2026-12-01T10:00:00Z", "2026-12-01T10:10:00Z")
+			after := testReport("after", "2026-12-08T10:00:00Z", "2026-12-08T10:10:00Z")
+			if tc.paired {
+				before, after = profileReports()
+			}
+			for _, r := range []*livecohort.Report{&before, &after} {
+				for i := range r.Results {
+					r.Results[i].Request = "doi:10.5555/" + r.Results[i].Key
+				}
+			}
+			if tc.alerts {
+				after.Results[1].Audit = nil
+			}
+			joined := append(append([]livecohort.Result{}, before.Results...), after.Results...)
+			if m := livecohort.Measure(joined); m.Rows != 4 || m.RequestedWorks != 2 || m.RepeatedRows != 2 {
+				t.Fatalf("a paired work counted twice: %+v", m)
+			}
+			var want bytes.Buffer
+			for _, arm := range []struct {
+				name string
+				rows []livecohort.Result
+			}{{"baseline", before.Results}, {"current", after.Results}, {"combined", joined}} {
+				fmt.Fprintf(&want, "%s metrics:\n", arm.name)
+				if err := livecohort.Measure(arm.rows).Render(&want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out bytes.Buffer
+			if err := compareReports(&out, before, after, tc.paired, nil); (err != nil) != tc.alerts {
+				t.Fatal(err)
+			}
+			if !strings.HasSuffix(out.String(), want.String()) {
+				t.Fatalf("got %s\nwant suffix %s", out.String(), want.String())
+			}
+			out.Reset()
+			after.Results[1].Request = "doi:10.5555/other"
+			if err := compareReports(&out, before, after, tc.paired, nil); err == nil || out.Len() != 0 {
+				t.Fatalf("described a mismatched pair: %v %s", err, out.String())
+			}
+		})
+	}
+}
+
 func TestCompare(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

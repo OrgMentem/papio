@@ -27,10 +27,12 @@ import (
 	"testing"
 	"time"
 
+	"papio/internal/app"
 	"papio/internal/artifact"
 	"papio/internal/config"
 	"papio/internal/job"
 	"papio/internal/pdf"
+	"papio/internal/routes"
 	"papio/internal/store"
 	"papio/internal/store/storetest"
 	"papio/internal/work"
@@ -74,7 +76,7 @@ func bundle(t *testing.T, root string) (string, string) {
 	b, err := os.ReadFile(path + "/manifest.json")
 	must(t, err)
 	must(t, json.Unmarshal(b, &manifest))
-	manifest["host_permissions"] = []string{"https://resolver.test/*", "https://publisher.test/*", "https://idp.test/*"}
+	manifest["host_permissions"] = []string{"https://resolver.test/*", "https://publisher.test/*", "https://idp.test/*", "https://*.proxy.test/*"}
 	manifest["optional_host_permissions"] = []string{"https://ungranted.test/*"}
 	writeJSON(t, path+"/manifest.json", manifest)
 	return path, string(id)
@@ -225,9 +227,24 @@ func (l *lab) state(t *testing.T, r *http.Request) error {
 	return nil
 }
 
+// labConfig is what one lab adds to the shared daemon setup.
+type labConfig struct {
+	root    string // keys before the first table
+	browser string // [browser] keys, then whole tables
+	policy  string // the daemon's sandbox; empty means the shared one
+}
+
 // start queues every paper before the browser connects. Order is offer order.
 func start(t *testing.T, run context.Context, root, ext, id, name, extra string, queue []*fixture) *lab {
 	t.Helper()
+	return startWith(t, run, root, ext, id, name, labConfig{browser: extra}, queue)
+}
+
+func startWith(t *testing.T, run context.Context, root, ext, id, name string, lc labConfig, queue []*fixture) *lab {
+	t.Helper()
+	if lc.policy == "" {
+		lc.policy = policy
+	}
 	ctx, cancel := context.WithCancelCause(run)
 	t.Cleanup(func() { cancel(nil) })
 	must(t, context.Cause(ctx))
@@ -245,7 +262,7 @@ func start(t *testing.T, run context.Context, root, ext, id, name, extra string,
 	data := home + "/data"
 	must(t, os.Mkdir(data, 0700))
 	must(t, storetest.Seed(data))
-	cfg := fmt.Sprintf("access_mode = 'delegated'\ndata_dir = '%s'\n[notify]\nenabled = false\n[browser]\nextension_id = '%s'\nopenurl_base_url = '%s'\ndownload_adoption_root = '%s/papio'\n%s", data, id, resolver, downloads, extra)
+	cfg := fmt.Sprintf("%saccess_mode = 'delegated'\ndata_dir = '%s'\n[notify]\nenabled = false\n[browser]\nextension_id = '%s'\nopenurl_base_url = '%s'\ndownload_adoption_root = '%s/papio'\n%s", lc.root, data, id, resolver, downloads, lc.browser)
 	must(t, os.WriteFile(home+"/config.toml", []byte(cfg), 0600))
 	db, err := store.Open(ctx, data)
 	must(t, err)
@@ -291,7 +308,7 @@ func start(t *testing.T, run context.Context, root, ext, id, name, extra string,
 		}
 	})
 	pin := sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
-	launch(t, cancel, home, "/usr/bin/sandbox-exec", "-p", policy, root+"/papio", "daemon")
+	launch(t, cancel, home, "/usr/bin/sandbox-exec", "-p", lc.policy, root+"/papio", "daemon")
 	// The host must connect to this daemon, never race it to start one.
 	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		must(t, context.Cause(ctx))
@@ -354,21 +371,46 @@ func start(t *testing.T, run context.Context, root, ext, id, name, extra string,
 	return l
 }
 
-// submit starts at the real handoff boundary. Never queue online discovery.
+// submit starts at the real handoff boundary. Never queue online discovery:
+// only a fixture with a loopback listing may stay queued.
 func (l *lab) submit(t *testing.T, f *fixture) string {
 	t.Helper()
-	jid, err := l.jobs.CreateRequest(l.ctx, "wr_"+strings.TrimPrefix(f.doi, doiPrefix), work.Work{DOI: f.doi, Title: title}, "", "", job.Policy{AccessMode: config.ModeDelegated, DesiredVersion: "any", FetchMaxBytes: 1 << 20}, nil, job.PrincipalUnknown)
+	_, label, _ := strings.Cut(f.doi, "lab.")
+	jid, err := l.jobs.CreateRequest(l.ctx, "wr_"+label, work.Work{DOI: f.doi, Title: title}, "", "", job.Policy{AccessMode: config.ModeDelegated, DesiredVersion: "any", FetchMaxBytes: 1 << 20}, nil, job.PrincipalUnknown)
 	must(t, err)
-	states := []string{job.StateQueued, job.StateResolving, job.StateFetching, job.StateAwaitingHuman}
-	for i, s := range states[1:] {
-		must(t, l.jobs.Transition(l.ctx, jid, states[i], s, map[string]any{"reason": "institutional_handoff"}))
+	if f.handoff != listedHandoff {
+		l.park(t, jid, f)
 	}
-	_, err = l.jobs.OpenHumanAction(l.ctx, jid, "openurl_handoff", "handoff available", job.Access(f.auth, ""))
-	must(t, err)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.pending[jid] = f
 	return jid
+}
+
+// park opens the fixture's first browser route, as an exhausted pass does.
+func (l *lab) park(t *testing.T, jid string, f *fixture) {
+	t.Helper()
+	states := []string{job.StateQueued, job.StateResolving, job.StateFetching}
+	for i, s := range states[1:] {
+		must(t, l.jobs.Transition(l.ctx, jid, states[i], s, map[string]any{"reason": "institutional_handoff"}))
+	}
+	if f.handoff == openHandoff {
+		must(t, l.jobs.ParkOpenAccessHandoff(l.ctx, jid, job.StateFetching, app.OABrowserHandoffActionDetail(f.landing()),
+			map[string]any{"reason": "open_access_browser_handoff"}))
+		return
+	}
+	must(t, l.jobs.Transition(l.ctx, jid, job.StateFetching, job.StateAwaitingHuman, map[string]any{"reason": "institutional_handoff"}))
+	detail, access := "handoff available", job.Access(f.auth, "")
+	if f.handoff == publisherHandoff {
+		recorded, err := l.jobs.RecordPublisherFirstOffer(l.ctx, jid, routes.GenericPublisherFirstAdapter, job.RouteMemoryKey{})
+		must(t, err)
+		if !recorded {
+			t.Fatal("the publisher-first offer was already spent")
+		}
+		detail, access = job.PublisherFirstHandoffDetail, job.Access(true, "paywall")
+	}
+	_, err := l.jobs.OpenHumanAction(l.ctx, jid, "openurl_handoff", detail, access)
+	must(t, err)
 }
 
 // verify checks a ready job against the exact bytes its fixture served.

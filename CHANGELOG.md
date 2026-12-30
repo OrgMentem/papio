@@ -10,6 +10,10 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Count distinct papers across runs.** Cohort reports now separate papers
+  from download counts, and requests for help from explicit commands.
+  They also show how long jobs spent at each stage.
+
 - **Compare DOI spellings in review.** If a PDF prints an extra slash or
   omits one, *papio* can check both spellings with Crossref against the
   title and authors you supplied. You still decide whether to accept the PDF.

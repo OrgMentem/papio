@@ -93,7 +93,10 @@ func DecodeHistory(data []byte) (HistoricalRun, error) {
 // Replay orders snapshots, never individual events. Counters within a row have
 // no timestamps and can span several routes; only the stop names a cause.
 type Replay struct {
-	latest         map[string]Result
+	latest map[string]Result
+	// Metrics covers the rows of every supplied run, not the reports' own
+	// totals: works and jobs repeat across runs, and old reports have none.
+	Metrics        Metrics    `json:"metrics"`
 	Timeline       []Snapshot `json:"timeline"`
 	NeverSubmitted []string   `json:"no_confirmed_job,omitempty"`
 	NoFreshMatch   []string   `json:"positive_without_fresh_audited_match,omitempty"`
@@ -244,6 +247,7 @@ func ReplayHistory(runs []HistoricalRun, source *bench.Cohort) (Replay, error) {
 		}
 		return strings.Compare(a.RunID, b.RunID)
 	})
+	var rows []Result
 	seen := map[string]bool{}
 	works := map[string]bench.ExpectedClass{}
 	requests := map[string]string{}
@@ -272,6 +276,7 @@ func ReplayHistory(runs []HistoricalRun, source *bench.Cohort) (Replay, error) {
 				works[skip.Key] = ""
 			}
 		}
+		rows = append(rows, h.Results...)
 		counts := map[string]int{}
 		for _, r := range h.Results {
 			if requests[r.Key] != "" && (requests[r.Key] != r.Request || works[r.Key] != r.Expected) {
@@ -313,6 +318,7 @@ func ReplayHistory(runs []HistoricalRun, source *bench.Cohort) (Replay, error) {
 			out.NoFreshMatch = append(out.NoFreshMatch, k)
 		}
 	}
+	out.Metrics = Measure(rows)
 	slices.Sort(out.NeverSubmitted)
 	slices.Sort(out.NoFreshMatch)
 	return out, nil

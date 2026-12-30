@@ -57,6 +57,7 @@ func observeJob(ctx context.Context, opts Options, row *Result) (*api.JobDetailV
 					row.originalModel.observe(event)
 				}
 				row.originalActions = allActionKinds(detail.Actions)
+				row.originalMeasurement = measureJob(detail)
 				row.parkedSince = time.Time{}
 				return child, nil
 			}

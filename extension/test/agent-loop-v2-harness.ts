@@ -160,9 +160,16 @@ export async function harness(options: HarnessOptions = {}) {
   // The offscreen document, run through its real message handler.
   const blobs = new Set<string>();
   let blobCount = 0;
-  const offscreenState = { open: options.offscreenLeftOpen === true, created: 0, closed: 0, blobs };
+  /** Every PDF handed over for saving, kept after its URL is revoked. */
+  const pdfs: Blob[] = [];
+  const offscreenState = { open: options.offscreenLeftOpen === true, created: 0, closed: 0, blobs, pdfs };
   const handler = offscreenSaveHandler("papio-extension-id", {
-    create: () => { const blob = `blob:chrome-extension://papio-extension-id/${++blobCount}`; blobs.add(blob); return blob; },
+    create: (made) => {
+      const blob = `blob:chrome-extension://papio-extension-id/${++blobCount}`;
+      blobs.add(blob);
+      pdfs.push(made);
+      return blob;
+    },
     revoke: (blob) => { blobs.delete(blob); },
   });
   const deps: BridgeDeps = {
@@ -286,17 +293,40 @@ export async function harness(options: HarnessOptions = {}) {
     pages.set(child, makePage(address, sites[address] ?? "<title>Blank</title><main><p>Blank</p></main>"));
     await tabs.onUpdated.emit(child, { status: "complete" }, tabs.snapshot(child)!);
   };
+  const classify = (at: string = host) => Reflect.get(bridge, "maybeClassify").call(bridge, jobID, at) as Promise<void>;
+  const started = async (after = 0, tuple: typeof epoch = epoch) => {
+    const frame = await request("provider_drive_epoch_start_request", after);
+    await reply(frame, "provider_drive_epoch_start_result", { ...tuple, outcome: "started" });
+  };
+  /** The attempt ended, its follow-up included. */
+  const loopEnded = () => until(() => !(Reflect.get(bridge, "agentLoops") as Map<string, unknown>).has(jobID));
+  /** The job's next route under the next drive tuple, already loaded in its
+   * tab: the state after the daemon's successor offer. Which route the daemon
+   * offers is its own choice, tested in Go. Returns the frame index at which
+   * this drive begins, for `settle`. */
+  const driveNext = async (tuple: typeof epoch, address: string, html: string): Promise<number> => {
+    const drives = Reflect.get(bridge, "handoffDrives") as Map<string, unknown>;
+    await loopEnded();
+    await until(() => !drives.has(jobID));
+    const after = frames.length;
+    const { hostname } = new URL(address);
+    sites[address] = html;
+    pages.set(tabID, makePage(address, html));
+    tabs.seed({ id: tabID, url: address, status: "complete" });
+    const next: ActiveJob = { ...job, offered_at: now, expires_at: now + 3600_000, provider_hosts: [hostname],
+      generic_drive_epoch: { ...tuple, attempt_count: 0 }, last_unknown_ms: now - 10_000 };
+    await update(store => ({ ...store, activeJobs: [...store.activeJobs.filter(entry => entry.job_id !== jobID), next] }));
+    drives.set(jobID, { tabID, token: {} });
+    await classify(hostname);
+    await started(after, tuple);
+    return after;
+  };
   return {
     bridge, backend, frames, win, pages, tabs, webNavigation, downloads, timers, pageCalls, update, inbound, reply, request, decision, decisionAfterWaits, answer, of,
-    arrive, pageOpens, expire, offscreen: offscreenState, sites,
-    classify: () => Reflect.get(bridge, "maybeClassify").call(bridge, jobID, host) as Promise<void>,
-    started: async (after = 0) => {
-      const frame = await request("provider_drive_epoch_start_request", after);
-      await reply(frame, "provider_drive_epoch_start_result", { ...epoch, outcome: "started" });
-    },
-    settle: async (after = 0) => {
+    arrive, pageOpens, expire, offscreen: offscreenState, sites, classify, started, loopEnded, driveNext,
+    settle: async (after = 0, tuple: typeof epoch = epoch) => {
       const frame = await request("provider_drive_epoch_result_request", after);
-      await reply(frame, "provider_drive_epoch_result", { ...epoch, outcome: "applied" });
+      await reply(frame, "provider_drive_epoch_result", { ...tuple, outcome: "applied" });
       await flush();
       return frame;
     },

@@ -36,6 +36,19 @@ paper starts at an OpenURL handoff that needs no sign-in. The lab checks
 that the daemon reaches `ready`, accepts the identity and records the
 expected file digest. Traffic counts cover the paper routes only.
 
+Run the six trial cases offline with these commands:
+
+```sh
+scripts/lab.sh -run '^TestTrial$'
+(cd extension && bun test test/agent-trial.test.ts)
+```
+
+The browser lab checks a sign-in return, two routes to the same PDF,
+a failed open link that appears again, a DOI with an extra slash and a
+password prompt. It uses synthetic pages and a fresh profile for each
+request. The extension tests supply decisions to the action loop. They
+check the order of clicks, waits and downloads without calling a model.
+
 Run the queue cases after a change to handoff offers, drive slots or
 sign-in waits. They take about 10 minutes, longer on a loaded machine.
 
@@ -191,6 +204,39 @@ go run ./cmd/live-cohort-replay -cohort "$SOURCE" -resume -limit 5 "$FIRST" "$SE
 (umask 077; set -C; go run ./cmd/live-cohort-replay -cohort "$SOURCE" \
   -outcome timed_out -limit 3 -panel-only "$LAST" > dev/scratch/timeouts.json)
 ```
+
+To count distinct papers across different panels, use the offline totals:
+
+```sh
+go run ./cmd/live-cohort-replay -metrics-only "$FIRST" "$SECOND"
+```
+
+Read `arms` for the separate runs and `combined` for their union. This
+mode does not pair rows or compare outcomes. It rejects repeated runs,
+jobs and request IDs. For a matched comparison, use `live-cohort-compare`.
+
+- `requested_works` counts distinct identifiers, not row labels. Title-only
+  requests stay in `unidentified_rows`. One slash and two slashes after
+  the DOI registrant can name different papers.
+- `verified_works` counts distinct works with verified files. `exact_pdfs`
+  counts distinct file digests. Two copies of the same PDF for the same
+  work count as two verified rows, one work and one file.
+- `fresh_audited_works` requires a fresh file and an independent match.
+  Keep `cached_only_works` separate.
+- `human_boundary_rows` counts requests for help. A sign-in return or a
+  request for help does not prove that anyone acted. Check `observed_actions`
+  for commands such as a review decision or a manual PDF supply.
+  A person or an agent can issue the same command.
+- `stages` gives the sum of observed milliseconds across jobs, not elapsed
+  time for the run. Concurrent jobs can overlap. Check `partial_rows`
+  and `unmeasured_rows` before comparing totals. Older reports have no
+  measurements of stage time or operator actions.
+
+For one work, inspect `results[].measurement.stage_ms`. The clock covers
+retries and follows a correction to the replacement job. Each interval
+belongs to one stage. A missing stage has no measurement. If the last
+stage stays open, the clock stops at the last observation and `partial`
+marks the result as a lower bound.
 
 The timeline orders runs by start time. Check each work's stop reason,
 permission error, gate refusals and coverage gaps. Counters cannot establish

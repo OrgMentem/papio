@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -209,6 +210,23 @@ func producerEvidence(row *livecohort.Result) string {
 	return b.String()
 }
 
+// renderMetrics describes each run and their union. The caller must validate
+// both reports first; these counts add no pass or fail condition.
+func renderMetrics(w io.Writer, before, after []livecohort.Result) error {
+	for _, arm := range []struct {
+		name string
+		rows []livecohort.Result
+	}{{"baseline", before}, {"current", after}, {"combined", slices.Concat(before, after)}} {
+		if _, err := fmt.Fprintf(w, "%s metrics:\n", arm.name); err != nil {
+			return err
+		}
+		if err := livecohort.Measure(arm.rows).Render(w); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func compareReports(w io.Writer, before, after livecohort.Report, pairedProfiles bool, cohort *bench.Cohort) error {
 	n := len(before.Results) + len(after.Results)
 	jobs, requests := make(map[string]bool, n), make(map[string]bool, n)
@@ -260,7 +278,10 @@ func compareReports(w io.Writer, before, after livecohort.Report, pairedProfiles
 		if !after.Authenticated || strings.TrimSpace(before.Resolver) == strings.TrimSpace(after.Resolver) {
 			return errors.New("paired profiles require distinct authenticated resolvers")
 		}
-		return profileCoverage(w, old, after.Results)
+		if err := profileCoverage(w, old, after.Results); err != nil {
+			return err
+		}
+		return renderMetrics(w, before.Results, after.Results)
 	}
 	if before.Resolver != after.Resolver {
 		return errors.New("resolver changed; use runs with the same settings")
@@ -333,6 +354,9 @@ func compareReports(w io.Writer, before, after livecohort.Report, pairedProfiles
 			prev.Delivered, row.Delivered, row.ImportStatus, row.ImportReason, strings.Join(reasons, "; "))
 	}
 	var problems []error
+	if err := renderMetrics(w, before.Results, after.Results); err != nil {
+		problems = append(problems, err)
+	}
 	if alerts > 0 {
 		problems = append(problems, fmt.Errorf("%d work(s) need investigation", alerts))
 	}

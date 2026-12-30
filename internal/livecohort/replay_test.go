@@ -4,6 +4,7 @@ package livecohort
 
 import (
 	"encoding/json"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -180,6 +181,37 @@ func TestReplayInterruptedPollDoesNotReplaceMeasuredUsage(t *testing.T) {
 	}
 	if u := h.Preview(panelFixture("a")); u.Spend != 0.25 || u.Requests != 2 {
 		t.Fatalf("lost earlier usage: %+v", u)
+	}
+}
+
+func TestReplayMeasuresAcrossRuns(t *testing.T) {
+	r := metricRow("a", "doi:10.5555/one", "j1", AutonomousReady)
+	r.VerifiedFullText, r.ArtifactSHA256 = true, strings.Repeat("a", 64)
+	r.Audit = &PDFAudit{Bytes: AuditIntact, Identity: AuditMatch}
+	r.Measurement = &Measurement{StageMS: map[string]int64{"driving": 40}, Actions: map[string]int{"manual_supply": 1}}
+	first := historical(t, "one", "01", r)
+	// A later run reuses the PDF, and its report predates measurements.
+	r.JobID, r.Cached, r.Measurement = "j2", true, nil
+	second := historical(t, "two", "02", r)
+	first.Metrics = Metrics{Rows: 999}
+	h, err := ReplayHistory([]HistoricalRun{second, first}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct{ Metrics Metrics }
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	want := Metrics{Rows: 2, RequestedWorks: 1, RepeatedRows: 1, VerifiedRows: 2, VerifiedWorks: 1, ExactPDFs: 1,
+		FreshAuditedWorks: 1, MeasuredRows: 1, UnmeasuredRows: 1,
+		Stages:  []StageTotal{{Stage: "driving", Jobs: 1, TotalMS: 40}},
+		Actions: []ActionTotal{{Action: "manual_supply", Jobs: 1, Count: 1}}}
+	if !reflect.DeepEqual(decoded.Metrics, want) {
+		t.Fatalf("got %+v, want %+v", decoded.Metrics, want)
 	}
 }
 

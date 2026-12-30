@@ -4,6 +4,7 @@ package lab
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -59,7 +60,8 @@ func TestSmallPaperRejected(t *testing.T) {
 
 const doiPrefix = "10.9999/lab."
 
-var fixtureHosts = map[string]bool{"resolver.test:443": true, "publisher.test:443": true, "idp.test:443": true, "ungranted.test:443": true}
+var fixtureHosts = map[string]bool{"resolver.test:443": true, "publisher.test:443": true, "idp.test:443": true, "ungranted.test:443": true,
+	"proxy.test:443": true, "publisher-test.proxy.test:443": true}
 
 func newFixture(name string, i int) *fixture {
 	doi := fmt.Sprintf("%s%s%02d", doiPrefix, name, i)
@@ -90,6 +92,9 @@ func (c collection) serve(w http.ResponseWriter, r *http.Request) error {
 	doi := r.URL.Query().Get("doi")
 	if r.Host == "resolver.test" && r.URL.Path != "/session" {
 		doi = strings.TrimPrefix(r.URL.Query().Get("rft_id"), "info:doi/")
+	}
+	if r.Host == "proxy.test" {
+		doi = strings.TrimPrefix(r.URL.Query().Get("url"), "https://doi.org/")
 	}
 	f := c[doi]
 	if f == nil {
@@ -151,6 +156,19 @@ func signedIn(r *http.Request) bool {
 	return err == nil && c.Value == "synthetic"
 }
 
+// handoff is the browser route a paper starts on.
+type handoff int
+
+const (
+	libraryHandoff   handoff = iota
+	publisherHandoff         // the DOI through the institution's proxy, before the library
+	openHandoff              // an open-access landing page
+	listedHandoff            // stays queued; the daemon finds the open page in a loopback listing
+)
+
+// page replaces one default route: a redirect when location is set, else HTML.
+type page struct{ location, body string }
+
 // auth sends the paper through the library's sign-in. signIn is how long the
 // synthetic person takes; zero means nobody ever finishes. hold delays the
 // article response, as a slow publisher does.
@@ -161,6 +179,11 @@ type fixture struct {
 	signIn    time.Duration
 	direct    bool // the sign-in returns to the publisher, not the library
 	hold      time.Duration
+	pdfHold   time.Duration // delays the PDF response in the same way
+	handoff   handoff
+	land      string          // overrides where a finished route lands
+	pages     map[string]page // by host and path
+	want      map[string]int  // when set, the exact traffic the paper may cause
 	pdf       []byte
 	mu        sync.Mutex
 	hits      map[string]int
@@ -168,9 +191,16 @@ type fixture struct {
 }
 
 func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/article" && f.hold > 0 {
+	var hold time.Duration
+	switch r.URL.Path {
+	case "/article":
+		hold = f.hold
+	case "/paper.pdf":
+		hold = f.pdfHold
+	}
+	if hold > 0 {
 		select {
-		case <-time.After(f.hold):
+		case <-time.After(hold):
 		case <-r.Context().Done():
 			return
 		}
@@ -179,8 +209,29 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	route := r.Host + r.URL.Path
 	w.Header().Set("Cache-Control", "no-store")
-	status := 200
-	var body []byte
+	status, body := f.respond(w, r, route)
+	key := fmt.Sprintf("%s %s %d", r.Method, route, status)
+	f.hits[key]++
+	if f.hits[key] > 4 {
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	w.WriteHeader(status)
+	n, _ := w.Write(body)
+	f.bytes += n
+}
+
+// respond sets the headers of one route. The caller holds f.mu.
+func (f *fixture) respond(w http.ResponseWriter, r *http.Request, route string) (status int, body []byte) {
+	status = 200
+	if custom, ok := f.pages[route]; ok {
+		if custom.location != "" {
+			w.Header().Set("Location", custom.location)
+			return 302, nil
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		return status, []byte(custom.body)
+	}
 	switch route {
 	case "resolver.test/resolve":
 		if r.URL.Query().Get("rft_id") != "info:doi/"+f.doi {
@@ -268,22 +319,23 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		status = 404
 	}
-	key := fmt.Sprintf("%s %s %d", r.Method, route, status)
-	f.hits[key]++
-	if f.hits[key] > 4 {
-		w.WriteHeader(http.StatusTooManyRequests)
-		return
-	}
-	w.WriteHeader(status)
-	n, _ := w.Write(body)
-	f.bytes += n
+	return status, body
 }
 
 func (f *fixture) landing() string {
+	if f.land != "" {
+		return f.land
+	}
 	if f.name == "ungranted" {
 		return "https://ungranted.test/article?doi=" + f.doi
 	}
 	return publisher + "/article?doi=" + f.doi
+}
+
+func (f *fixture) traffic() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return maps.Clone(f.hits)
 }
 
 func (f *fixture) runnable() bool {
@@ -292,6 +344,12 @@ func (f *fixture) runnable() bool {
 
 func (f *fixture) check(t *testing.T) {
 	t.Logf("%s traffic: %v response_body_bytes=%d", f.doi, f.hits, f.bytes)
+	if f.want != nil {
+		if !maps.Equal(f.hits, f.want) {
+			t.Errorf("%s traffic %v, want exactly %v", f.doi, f.hits, f.want)
+		}
+		return
+	}
 	if !f.runnable() {
 		if f.hits["GET publisher.test/paper.pdf 200"] != 0 {
 			t.Error("a blocked paper reached a PDF")
