@@ -3444,6 +3444,10 @@ export class Bridge {
    * landing still owes the rest of finalizeAuthReturn: session evidence, the
    * federated redrive, classification. Value: the tab that returned. */
   private readonly signInReturnLandings = new Map<string, number>();
+  /** Landings seen before the daemon named this session's libraries, by job
+   * and site: a library landing often moves on to a publisher at once.
+   * replayEarlyLandings records them at the holder's hello_ack. */
+  private readonly earlyLandings = new Map<string, Map<string, { url: string; now: number; landedAfter: number }>>();
   /** A sign-in page shown in a tab other than the job's own surface (a child
    * tab the article agent opened). The wait, its renewal and its end follow
    * that tab; the job's binding stays with its own surface. Mirrored durably
@@ -16174,6 +16178,7 @@ export class Bridge {
     this.resolverRedriveRetryTimers.delete(jobID);
     this.signInPageTabs.delete(jobID);
     this.signInReturnLandings.delete(jobID);
+    this.earlyLandings.delete(jobID);
     this.wallRenewedAt.delete(jobID);
     this.wallLeases.delete(jobID);
     this.handoffOutcomeSent.delete(`${jobID}:stale_sso`);
@@ -17248,17 +17253,37 @@ export class Bridge {
       this.jobInstitutionOrigin(live) !== origin || live.expected?.doi !== job.expected?.doi ||
       !(live.requires_auth === true || this.libraryRoute(live))) return;
     this.emitSessionEvidence("warm_verified", origin, observedAt);
+    if (access === "entitled" && grant && grant === this.claimGrants.get(job.job_id))
+      void this.emitClaimObservation(job.job_id, job.tab_id, "entitled_landing", true);
+    await this.recordEntitledLanding(origin, job.job_id, observedAt);
+    return access;
+  }
+
+  /** A tracked landing proved that this institution's route passes. Record it
+   * and give the institution's waiting papers their turn. The proof ends only
+   * a wall met no later than `landedAfter`: a page read can finish after
+   * another paper met a new sign-in page, and that wall still stands. */
+  private async recordEntitledLanding(
+    origin: string,
+    jobID: string,
+    observedAt: number,
+    landedAfter = observedAt,
+  ): Promise<void> {
     await this.update((s) => {
       const signInWallsByOrigin = { ...s.signInWallsByOrigin };
-      delete signInWallsByOrigin[origin];
-      return { ...s, signInWallsByOrigin, lastAuthReturnedAt: observedAt,
-        authEvidenceByOrigin: this.withAuthEvidence(s, origin, observedAt) };
+      const wallAt = signInWallsByOrigin[origin];
+      if (wallAt !== undefined && wallAt <= landedAfter) delete signInWallsByOrigin[origin];
+      return {
+        ...s,
+        lastAuthReturnedAt: observedAt,
+        authEvidenceByOrigin: this.withAuthEvidence(s, origin, observedAt),
+        signInWallsByOrigin,
+      };
     });
-    if (access === "entitled" && grant && grant === this.claimGrants.get(job.job_id) &&
-      generation === this.portGeneration && findByJob(this.store, job.job_id)?.tab_id === job.tab_id)
-      void this.emitClaimObservation(job.job_id, job.tab_id, "entitled_landing", true);
+    // The end of the sign-in wait asked the held candidates before this wall
+    // was gone. They have no offer URL, so the queue drain never sees them.
+    await this.wakeSignInSiblings(origin, jobID, false);
     await this.drainQueuedHandoffs(origin, undefined, false);
-    return access;
   }
 
   /** A tracked landing can request a resolver check. It does not prove
@@ -17302,12 +17327,14 @@ export class Bridge {
    * evidence map, pruning any entry (including this same origin's prior
    * value) that has already aged past AUTH_EVIDENCE_TTL_MS. Keeps
    * store.authEvidenceByOrigin bounded across a long-lived profile instead
-   * of accumulating one entry per resolver ever seen. */
+   * of accumulating one entry per resolver ever seen. A late observation
+   * never replaces a newer one. */
   private withAuthEvidence(
     store: StoreShape,
     origin: string,
-    now: number,
+    observedAt: number,
   ): Record<string, number> {
+    const now = this.deps.now();
     const merged: Record<string, number> = {};
     for (const [existingOrigin, at] of Object.entries(
       store.authEvidenceByOrigin ?? {},
@@ -17315,7 +17342,7 @@ export class Bridge {
       const age = now - at;
       if (age >= 0 && age <= AUTH_EVIDENCE_TTL_MS) merged[existingOrigin] = at;
     }
-    merged[origin] = now;
+    merged[origin] = Math.max(observedAt, merged[origin] ?? observedAt);
     return merged;
   }
 
@@ -17334,15 +17361,28 @@ export class Bridge {
    *
    * The resolver probe is requested on every accepted institutional landing.
    * Recent release evidence may still release work immediately, but it must
-   * never suppress the fresh check that updates the popup's session verdict. */
+   * never suppress the fresh check that updates the popup's session verdict.
+   *
+   * `landedAfter` is the latest time known to precede the landing. A caller
+   * that did not see the landing happen must not pass the present time. */
   private async recordInstitutionalSession(
     job: ActiveJob,
     rawURL: string,
     now: number,
+    landedAfter = now,
   ): Promise<boolean> {
     if (!this.isInstitutionalSessionLanding(job, rawURL)) return false;
     const origin = this.jobInstitutionOrigin(job);
-    if (origin === undefined) return false;
+    if (origin === undefined) {
+      if (!this.hasCurrentHello()) {
+        const site = new URL(rawURL).origin;
+        const landings = this.earlyLandings.get(job.job_id) ?? new Map();
+        // The startup look at a settled tab knows less than its own landing.
+        if ((landings.get(site)?.landedAfter ?? -Infinity) <= landedAfter) landings.set(site, { url: rawURL, now, landedAfter });
+        this.earlyLandings.set(job.job_id, landings);
+      }
+      return false;
+    }
     // §2.2.1 auth_returned (Slice 3): a RETURN, so only after this surface
     // met a sign-in wall. The route's first landing is often the provider
     // itself, before any wall, and that landing proves no sign-in. The report
@@ -17372,21 +17412,30 @@ export class Bridge {
     ) {
       return true;
     }
-    await this.update((s) => {
-      // A tracked entitled landing: this institution's route is proven to
-      // pass, so a wall met earlier no longer withholds the presence waiver.
-      const signInWallsByOrigin = { ...s.signInWallsByOrigin };
-      delete signInWallsByOrigin[origin];
-      return {
-        ...s,
-        lastAuthReturnedAt: now,
-        authEvidenceByOrigin: this.withAuthEvidence(s, origin, now),
-        signInWallsByOrigin,
-      };
-    });
-    await this.drainQueuedHandoffs(origin, undefined, false);
+    await this.recordEntitledLanding(origin, job.job_id, now, landedAfter);
     await this.reloadAuthenticationHandoffs(origin);
     return true;
+  }
+
+  /** A worker that wakes for a landing handles it before hello_ack, when no
+   * library is known yet. Without this the proof is lost: nothing repeats the
+   * landing, and its institution's wall outlives the finished sign-in. A
+   * sign-in page met after the landing could not record its wall either, so
+   * its wait is what shows that the landing is no longer the last word. */
+  private async replayEarlyLandings(): Promise<void> {
+    await this.ready;
+    for (const [jobID, landings] of [...this.earlyLandings]) {
+      if (!this.hasCurrentHello() || !this.holderRole()) return;
+      this.earlyLandings.delete(jobID);
+      for (const { url, now, landedAfter } of landings.values()) {
+        const job = findByJob(this.store, jobID);
+        if (job === undefined) break;
+        const origin = this.jobInstitutionOrigin(job);
+        if (this.store.activeJobs.some((other) => other.status === "auth_pending" &&
+          (other.auth_started_ms ?? 0) > landedAfter && this.jobInstitutionOrigin(other) === origin)) continue;
+        await this.recordInstitutionalSession(job, url, now, landedAfter);
+      }
+    }
   }
 
   // An untested library route does not pre-emptively require a sign-in. That
@@ -17587,6 +17636,8 @@ export class Bridge {
             job,
             tab.url,
             this.deps.now(),
+            // The page may have stood here since before another paper's wall.
+            job.auth_started_ms ?? job.offered_at,
           ));
         if (institutionalSession) return;
         if (typeof tab.url === "string" && !isNonLandingURL(tab.url)) {
@@ -17669,11 +17720,11 @@ export class Bridge {
    * below always pass no origin); recordInstitutionalSession's warm-landing
    * path does the same for its own, narrower kind of evidence.
    *
-   * Sibling resume for institutional work now rides the daemon (Slice 3):
-   * a parked dependent's browser_candidates row stays eligible and the
-   * daemon's own scheduler re-offers it once the claim it was waiting on
-   * resolves — this method has nothing left to nudge locally beyond the
-   * origin-scoped queue/reload above. */
+   * Sibling resume for institutional work rides the daemon (Slice 3): a
+   * parked dependent's browser_candidates row stays eligible and the daemon's
+   * own scheduler re-offers it once the claim it was waiting on resolves. A
+   * candidate this browser already holds for presence is asked again here:
+   * nothing else tells it that the session is live. */
   async recordFreshSessionEvidence(
     evidence: FreshSessionEvidence,
   ): Promise<void> {
@@ -17692,6 +17743,7 @@ export class Bridge {
       authEvidenceByOrigin: this.withAuthEvidence(s, origin, now),
     }));
     this.emitSessionEvidence("warm_verified", origin, evidence.observedAt);
+    await this.wakeSignInSiblings(origin, undefined, false);
     await this.drainQueuedHandoffs(origin, undefined, false, true);
     await this.reloadAuthenticationHandoffs(origin);
   }
@@ -17795,13 +17847,14 @@ export class Bridge {
     await this.update((s) => patchJob(s, jobID, route as Partial<ActiveJob>));
   }
 
-  /** A job's sign-in resolved or went away: the jobs of its institution that
-   * waited on it are asked again, under every gate (presence, evidence, the
+  /** A job's sign-in resolved or went away, or its institution's session
+   * proved live: the jobs of its institution that waited are asked again,
+   * under every gate (presence, evidence, the
    * wall, the drive slot). A held institutional candidate is rescheduled;
    * with `drain`, the drive queue and the queue drain, awaited so that a
    * later scoped drain (a tracked landing's) runs after this one, never
    * folded into it. */
-  private async wakeSignInSiblings(origin: string | undefined, exceptJobID: string, drain = true): Promise<void> {
+  private async wakeSignInSiblings(origin: string | undefined, exceptJobID: string | undefined, drain = true): Promise<void> {
     if (origin === undefined) return;
     // A candidate waits as "accepted" or "queued", with or without its
     // scaffold; scheduleMaterialization ignores one already navigated.
@@ -19222,6 +19275,7 @@ export class Bridge {
         if (this.helloRole === "holder") {
           void this.resumeGrantedProviders();
           void this.resumeInterruptedWork();
+          this.signInEvent(this.replayEarlyLandings());
         }
         this.signInEvent(this.recoverSignInWaits());
         // Resume only after this serialized handler yields; a correlated
@@ -21789,6 +21843,8 @@ export class Bridge {
         "papio: PDF-viewer download initiation failed; staying assisted",
         e,
       );
+      const drive = this.handoffDrives.get(jobID);
+      if (!this.startAgentAfterRoute(jobID)) await this.parkFinishedDrive(jobID, drive);
     } finally {
       this.releaseEffectGovernor(jobID, effectToken);
     }
@@ -22137,7 +22193,8 @@ export class Bridge {
         latch === this.genericEpochKey(jobID, job.generic_drive_epoch)) {
         // A dead worker cannot recover its DOM observations. Existing exact-ID
         // downloads reconcile normally; otherwise leave this attempt human.
-        if (!this.downloads.has(jobID)) {
+        // An attempt whose PDF is with the daemon was not lost.
+        if (!this.downloads.has(jobID) && !this.completedDownloadTabs.has(jobID)) {
           const lost = job.generic_drive_epoch;
           const detail = (job as ActiveJob & AgentJobState).agent_fallback_detail ??
             "Article agent fallback stopped after a worker restart; operator action is required.";
@@ -22266,11 +22323,14 @@ export class Bridge {
           assessment === "challenge" ? "cloudflare" : "redirect_loop", live.url);
         return;
       }
+      // The check passed. The page needs a drive again before it is read.
+      if (assessment === "normal" && currentJob.challenge_blocked === true &&
+          !(await this.clearChallengeBlock(currentJob))) return;
       const captured = await this.recordUnknown(currentJob, host);
       if ((!missingAdapterAfterAuth || this.agentFallbackAvailable()) && await this.runGenericOnSettledUnknown(currentJob)) return;
       const agentStart = this.startAgentFallback(findByJob(this.store, job.job_id) ?? currentJob);
       const reportAgentSkip = async (reason: true | AgentFallbackSkipReason): Promise<void> => {
-        if (reason === true) return;
+        if (reason === true || await this.skipWithoutDrive(jobID, reason)) return;
         const outcomeKey = `${job.job_id}:ui_changed`;
         if (this.handoffOutcomeSent.has(outcomeKey)) return;
         this.handoffOutcomeSent.add(outcomeKey);
@@ -22479,7 +22539,9 @@ export class Bridge {
         (live.status !== "accepted" && live.status !== "awaiting_download") ||
         live.download_initiated === true || this.downloads.has(jobID)) return;
       const refusal = `Adapter plan refused: ${refused.assisted}`;
-      const toAgent = (refused.verdict.kind === "article" || refused.verdict.kind === "unknown") &&
+      // A sign-in or refusal page that names no work cannot run its own
+      // branch either. Terms stay with the recorded consent.
+      const toAgent = ["article", "unknown", "login", "no_entitlement"].includes(refused.verdict.kind) &&
         (live.unknown_count ?? 0) >= 1 && this.deps.now() - (live.last_unknown_ms ?? 0) >= unknownGraceMs(spec) &&
         this.canUseAgentAfterRoute(live);
       let captureDiagnostic: ObservationCaptureDiagnostic | undefined;
@@ -23181,7 +23243,6 @@ export class Bridge {
     const v2 = this.agentActionsV2Negotiated();
     const epoch = job.generic_drive_epoch;
     if (!this.hasDelegatedAuthority(job)) return "access_mode_not_delegated";
-    if (!this.handoffDrives.has(job.job_id)) return "drive_unavailable";
     if (job.tab_id < 0) return "tab_unavailable";
     if (job.status !== "accepted" && job.status !== "awaiting_download" && job.status !== "auth_pending") return "job_state_ineligible";
     if (job.generic_terminal === true) return "attempt_terminal";
@@ -23191,6 +23252,8 @@ export class Bridge {
     if (!v2 && this.isFirefox() && !(this.store.daemonFeatures ?? []).includes(NATIVE_CLICK_ADOPTION_FEATURE)) return "native_adoption_unavailable";
     const key = this.genericEpochKey(job.job_id, epoch);
     if ((job as ActiveJob & AgentJobState).agent_fallback_attempt === key) return "attempt_consumed";
+    // Last: this alone means that the attempt can still run on a later turn.
+    if (!this.handoffDrives.has(job.job_id)) return "drive_unavailable";
     const token = Promise.withResolvers<void>();
     this.agentLoops.set(job.job_id, token);
     void (v2 ? this.runAgentLoopV2(job, epoch, key, token, held) : this.runAgentFallback(job, epoch, key, token, held)).catch(() => {
@@ -23224,6 +23287,20 @@ export class Bridge {
   private startAgentAfterRoute(jobID: string, held?: GenericHeldResult): boolean {
     const job = findByJob(this.store, jobID);
     return job !== undefined && this.canUseAgentAfterRoute(job) && this.startAgentFallback(job, held) === true;
+  }
+
+  /** A classification can outlive its drive: a queued retry, or a page that
+   * changed after a park. It must not end the paper as drift. An unspent
+   * attempt takes a drive again or queues for one; a spent one has already
+   * reported its own result, and the daemon may have offered its successor. */
+  private async skipWithoutDrive(jobID: string, reason: AgentFallbackSkipReason): Promise<boolean> {
+    if (this.handoffDrives.has(jobID)) return false;
+    if (reason === "attempt_terminal" || reason === "attempt_consumed") return true;
+    const job = findByJob(this.store, jobID);
+    if (reason !== "drive_unavailable" || job?.manual_delivery_required || job?.engagement_required) return false;
+    // The queue re-reads the retained page itself when the turn comes.
+    if (await this.resumeHandoffAfterManual(jobID)) this.scheduleClassifyRetry(jobID, "unknown", true);
+    return true;
   }
 
   /** Spec 3.3: a diagnostic notice with no reply, sent only to a daemon that
@@ -23953,6 +24030,11 @@ export class Bridge {
       return changes.length ? `page changed: ${changes.join(", ")}` : "page changed";
     };
     let view = undefined as View | undefined;
+    // The address of a bound document that never finished its load but can be
+    // read. One slow resource must not end an attempt. The next action makes
+    // the loop wait again, because it may have started a navigation.
+    let unfinished: string | undefined;
+    const stillLoading = (tab: TabInfo): boolean => tab.status === "loading" && unfinished !== tab.url;
     // One line per step, oldest dropped first. An action's outcome shows only
     // at the next observation, so its key and the view it acted on wait in
     // `pending` until then.
@@ -23975,6 +24057,7 @@ export class Bridge {
       if (history.length > AGENT_V2_LIMITS.historyLines) history.shift();
     };
     const leave = (key: string): void => {
+      unfinished = undefined;
       if (view !== undefined) pending = { key, view };
     };
     const stopAt = (gate: AgentGateName, next: AgentV2FollowUp = "failed", blocked?: AgentV2Stop["blocked"],
@@ -24110,7 +24193,7 @@ export class Bridge {
           continue;
         }
         if (tab?.url === undefined) return stopAt("page_binding_failed");
-        if (tab.status === "loading" && !settled) {
+        if (stillLoading(tab) && !settled) {
           settled = true;
           if (!(await awaitPageReady(AGENT_V2_NAVIGATION_MS))) return false;
           continue;
@@ -24118,7 +24201,20 @@ export class Bridge {
         if (isNonLandingURL(tab.url, job.ezproxy_origin)) return stopAt("credentials_required", "sign_in");
         let url: URL;
         try { url = new URL(tab.url); } catch { return stopAt("page_binding_failed"); }
-        if (tab.status === "loading") return stopAt("navigation_failed");
+        if (stillLoading(tab)) {
+          const readiness = (await this.within(this.deps.scripting.executeScript({ target: { tabId: bound.tabID }, func: agentPageReadiness }),
+            AGENT_V2_CALL_MS, []))[0]?.result as AgentPageReadiness | undefined;
+          if (!authorized()) return false;
+          if (operatorNavigated) return stopAt("authority_lost");
+          if (readiness === undefined || readiness.readyState === "loading") return stopAt("navigation_failed");
+          // The new address never answered, so the tab still shows the page
+          // the action left. The model chooses another route from there.
+          if (tab.pendingUrl !== undefined && pending !== undefined) {
+            record(`${pending.key} -> the page did not load`);
+            pending = undefined;
+          }
+          unfinished = tab.url;
+        }
         if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return stopAt("page_binding_failed");
         const allowed = await permitted(url);
         if (!authorized()) return false;
@@ -24195,7 +24291,7 @@ export class Bridge {
         if (receipt()) return true;
         if (!authorized()) return false;
         const tab = await liveTab();
-        if (tab === undefined || tab.status === "loading" || tab.url !== bound.url?.href || openedChild !== undefined) break;
+        if (tab === undefined || stillLoading(tab) || tab.url !== bound.url?.href || openedChild !== undefined) break;
         const live = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
         if (receipt()) return true;
         if (pageTimedOut) return stopAt("page_binding_failed");
@@ -24261,7 +24357,7 @@ export class Bridge {
         if (operatorNavigated) return stopAt("authority_lost");
         const tab = await liveTab();
         if (!authorized()) return false;
-        if (tab === undefined || tab.status === "loading" || tab.url !== from || openedChild !== undefined) return "changed";
+        if (tab === undefined || stillLoading(tab) || tab.url !== from || openedChild !== undefined) return "changed";
         const live = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
         if (receipt()) return "changed";
         if (pageTimedOut) return stopAt("page_binding_failed");
@@ -25677,12 +25773,13 @@ export class Bridge {
     }));
   }
 
-  /** A generic candidate that downloaded HTML leaves the article page itself
-   * as the only lead, so the article agent gets the drive. Its epoch is still
-   * started: the agent replays that exact start and owes the daemon the one
-   * terminal result. Settling HTML first would spend the tuple, leaving the
-   * agent nothing to start and the drive with no provider outcome. */
-  private async handGenericHtmlToAgent(
+  /** A generic candidate that downloaded HTML, or whose transfer broke, leaves
+   * the article page itself as the only lead, so the article agent gets the
+   * drive. Its epoch is still started: the agent replays that exact start and
+   * owes the daemon the one terminal result. Settling it first would spend the
+   * tuple, leaving the agent nothing to start and the drive with no provider
+   * outcome. */
+  private async handGenericToAgent(
     jobID: string,
     track: GenericDownloadAttempt,
     held: GenericHeldResult,
@@ -26341,11 +26438,15 @@ export class Bridge {
       case "login": {
         if (!this.hasDelegatedAuthority(job)) return;
         // A publisher's institution picker need not be an IdP page. With
-        // no automatic route, leave the tab for the user, not the only
-        // drive slot. A login verdict alone is not a confirmed sign-in wall.
+        // no automatic route, the agent reads it: it can choose the library's
+        // sign-in link, and a page that asks for credentials still stops it
+        // for the user. Without the agent, leave the tab for the user, not
+        // the only drive slot. A login verdict alone is not a confirmed
+        // sign-in wall.
         if ((!spec.accountIdParam || !this.proquestAccountIDs.has(jobID)) &&
             (!spec.federatedLogin || !this.loginEntityIDs.has(jobID))) {
-          if (!job.download_initiated) await this.parkFinishedDrive(jobID, this.handoffDrives.get(jobID));
+          const drive = this.handoffDrives.get(jobID);
+          if (!job.download_initiated && !this.startAgentAfterRoute(jobID)) await this.parkFinishedDrive(jobID, drive);
           return;
         }
         const effectToken = this.claimEffectGovernor(jobID);
@@ -26518,6 +26619,7 @@ export class Bridge {
     reason: AgentFallbackSkipReason | undefined,
     captureDiagnostic: ObservationCaptureDiagnostic | undefined,
   ): Promise<void> {
+    if (reason !== undefined && await this.skipWithoutDrive(jobID, reason)) return;
     const evidence = this.genericEvidence.get(jobID) ?? [];
     const detail = captureOutcomeDetail(
       [prefix ?? "", reason === undefined ? "" : AGENT_FALLBACK_SKIP_DETAIL[reason],
@@ -27531,10 +27633,12 @@ export class Bridge {
           }
           if (track?.apiBound && !track.generic && !track.viewerRefetch && track.ids.has(delta.id)) {
             // A plain viewer or legacy adapter has no receipt or successor.
-            // Keep the tab, but do not hold the queue behind a dead transfer.
+            // The agent can look for another route. Without it, keep the tab,
+            // but do not hold the queue behind a dead transfer.
             this.downloads.delete(job.job_id);
             await this.update(s => patchJob(s, job.job_id, { download_initiated: false }));
-            await this.parkFinishedDrive(job.job_id, drive);
+            if (delta.error?.current === "USER_CANCELED" || !this.startAgentAfterRoute(job.job_id))
+              await this.parkFinishedDrive(job.job_id, drive);
             return;
           }
           if (track?.viewerRefetch !== undefined && track.ids.has(delta.id)) {
@@ -27551,11 +27655,14 @@ export class Bridge {
               track.agentV2({ kind: "interrupted" });
               return;
             }
+            const held = { outcome: "cancelled", detail: "browser download interrupted" };
+            if (delta.error?.current !== "USER_CANCELED" && this.canUseAgentAfterRoute(job) &&
+              await this.handGenericToAgent(job.job_id, track.generic, held) === true) return;
             await this.sendGenericEpochResult(
               job.job_id,
               track.generic.epoch,
-              "cancelled",
-              "browser download interrupted",
+              held.outcome,
+              held.detail,
             );
             await this.retainGenericCandidate(job.job_id, track.generic);
             await this.parkFinishedDrive(job.job_id, drive);
@@ -27681,7 +27788,7 @@ export class Bridge {
       }
       let agentSkip: AgentFallbackSkipReason | undefined;
       if (outcome === "html") {
-        const agentStart = await this.handGenericHtmlToAgent(owner.job_id, track.generic, { outcome, detail });
+        const agentStart = await this.handGenericToAgent(owner.job_id, track.generic, { outcome, detail });
         if (agentStart === true) return;
         agentSkip = agentStart;
       }

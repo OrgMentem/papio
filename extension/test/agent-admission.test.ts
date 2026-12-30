@@ -1,0 +1,247 @@
+// Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+// Papers that took a browser drive and then left it with no decision, or
+// after one, without a page that refused them.
+import { afterEach, expect, test } from "bun:test";
+import type { BridgeDeps } from "../src/background";
+import { agentPageReadiness } from "../src/agent-dom";
+import type { GenericCandidate } from "../src/plan";
+import {
+  adapter, cleanup, controlID, epoch, firstDecision, flush, gates, harness, host, jobID, observationOf, tabID, until, type Harness,
+  type HarnessOptions,
+} from "./agent-loop-v2-harness";
+
+afterEach(cleanup);
+
+const pdf = `https://${host}/article/one.pdf`;
+const candidate: GenericCandidate = { strategy_id: "generic-citation-pdf/1", strategy_version: "1", url: pdf } as GenericCandidate;
+const depsOf = (h: Harness) => Reflect.get(h.bridge, "deps") as BridgeDeps;
+const outcomes = (h: Harness) => h.of("provider_outcome").map(frame => frame.payload["outcome"]);
+
+/** The page reports this ready state; undefined means it never answers. */
+function readyState(h: Harness, state: "loading" | "interactive"): void {
+  const scripting = depsOf(h).scripting;
+  const run = scripting.executeScript.bind(scripting);
+  scripting.executeScript = async injection => injection.func === agentPageReadiness
+    ? [{ result: { readyState: state, textLength: 100 } }] : run(injection);
+}
+
+/** Pass the loop's one-second waits until `done`. */
+async function waits(h: Harness, done: () => boolean): Promise<void> {
+  for (let turn = 0; turn < 150 && !done(); turn++) {
+    await until(() => done() || h.timers.some(timer => timer.ms === 1000));
+    if (!done()) await h.tick();
+  }
+  expect(done()).toBe(true);
+}
+
+// --- a page whose load event never comes ------------------------------------
+
+for (const state of ["interactive", "loading"] as const)
+  test(`a page that never finishes its load ${state === "interactive" ? "is read once its document is parsed" : "stops the attempt while its document is unparsed"}`, async () => {
+    const target = "https://publisher.example/article/full";
+    const h = await harness({ autoNavigate: false, sites: { [target]: "<title>Full text</title><main><p>Body.</p><button type=\"button\">Accept</button></main>" } });
+    const first = await firstDecision(h);
+    readyState(h, state);
+    await h.answer(first, { kind: "goto", url: target });
+    await until(() => h.tabs.navigations.length === 1);
+    await h.arrive(tabID, target);
+    h.tabs.patch(tabID, { status: "loading" });
+    if (state === "loading") {
+      await waits(h, () => gates(h).length > 0);
+      expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["navigation_failed"]);
+      return;
+    }
+    await waits(h, () => h.of("agent_decide_request_v2").length === 2);
+    const second = await h.decision(2);
+    expect(observationOf(second).page).toMatchObject({ host: "publisher.example", path: "/article/full" });
+    expect(observationOf(second).history).toEqual(["goto -> navigated to publisher.example/article/full"]);
+    // The accepted document costs no second load wait before the action.
+    const before = h.now();
+    await h.answer(second, { kind: "click", control: controlID(second, "Accept") });
+    await until(() => h.pageCalls.some(call => call.op === "click"));
+    expect(h.now()).toBe(before);
+    expect(gates(h)).toHaveLength(0);
+  });
+
+test("a navigation that never answers returns the model to the page it left", async () => {
+  const h = await harness({ autoNavigate: false });
+  const first = await firstDecision(h);
+  readyState(h, "interactive");
+  await h.answer(first, { kind: "goto", url: "https://publisher.example/slow" });
+  await until(() => h.tabs.navigations.length === 1);
+  h.tabs.patch(tabID, { url: `https://${host}/article/one?session=QSECRET#frag`, status: "loading", pendingUrl: "https://publisher.example/slow" });
+  await waits(h, () => h.of("agent_decide_request_v2").length === 2);
+  const second = await h.decision(2);
+  expect(observationOf(second).page.host).toBe(host);
+  expect(observationOf(second).history).toEqual(["goto -> the page did not load"]);
+  expect(gates(h)).toHaveLength(0);
+});
+
+test("a stuck load that the person navigated away from still ends the attempt", async () => {
+  const h = await harness({ autoNavigate: false });
+  const first = await firstDecision(h);
+  readyState(h, "interactive");
+  await h.arrive(tabID, "https://elsewhere.example/", { transitionType: "typed" });
+  h.tabs.patch(tabID, { status: "loading" });
+  await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") });
+  await waits(h, () => gates(h).length > 0);
+  expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["authority_lost"]);
+  expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
+});
+
+// --- a deterministic download that broke ------------------------------------
+
+/** The deterministic candidate holds its started permit and its download. */
+async function candidateDownload(options: HarnessOptions = {}): Promise<Harness> {
+  const h = await harness({ genericCandidates: [candidate], ...options });
+  const classified = h.classify();
+  await h.started();
+  await classified;
+  await until(() => h.downloads.started.length === 1);
+  await flush();
+  return h;
+}
+
+test("an interrupted candidate download hands its permit to the agent, which settles it once", async () => {
+  const h = await candidateDownload();
+  const after = h.frames.length;
+  await h.downloads.onChanged.emit({ id: 901, state: { current: "interrupted" }, error: { current: "NETWORK_FAILED" } });
+  await h.started(after);
+  const first = await h.decision(1);
+  expect(h.drives().has(jobID)).toBe(true);
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(0);
+  // The same permit, not a second one.
+  expect(h.of("provider_drive_epoch_start_request").map(frame => frame.payload["ordinal"])).toEqual([0, 0]);
+  expect(h.downloads.started).toHaveLength(1);
+  await h.answer(first, { kind: "blocked", blocker: "other" });
+  expect((await h.settle()).payload).toMatchObject({ ...epoch, outcome: "unknown" });
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
+});
+
+for (const [name, options, error] of [
+  ["the person cancelled it", {}, "USER_CANCELED"],
+  ["the daemon has no agent actions v2", { features: ["agent_fallback_v1", "provider_drive_epoch_v1", "effect_permit_v1"] }, "NETWORK_FAILED"],
+] as const)
+  test(`an interrupted candidate download settles as cancelled when ${name}, and no late retry reports drift`, async () => {
+    const h = await candidateDownload(options as HarnessOptions);
+    const ended = h.downloads.onChanged.emit({ id: 901, state: { current: "interrupted" }, error: { current: error } });
+    expect((await h.settle()).payload["outcome"]).toBe("cancelled");
+    await ended;
+    expect(h.drives().has(jobID)).toBe(false);
+    // The classify retry that was pending when the download broke.
+    await h.classify();
+    await flush();
+    expect(outcomes(h)).toEqual([]);
+    expect(h.of("agent_decide_request_v2")).toHaveLength(0);
+  });
+
+for (const ending of ["is interrupted", "is refused by the browser"] as const)
+  test(`a PDF address whose download ${ending} goes to the agent`, async () => {
+    const h = await harness();
+    h.tabs.patch(tabID, { url: pdf });
+    h.downloads.failDownload = ending === "is refused by the browser";
+    await h.tabs.onUpdated.emit(tabID, { status: "complete" }, h.tabs.snapshot(tabID)!);
+    expect(h.downloads.started).toHaveLength(1);
+    if (ending === "is interrupted")
+      await h.downloads.onChanged.emit({ id: 901, state: { current: "interrupted" }, error: { current: "SERVER_FORBIDDEN" } });
+    await h.started();
+    await h.decision(1);
+    expect(h.drives().has(jobID)).toBe(true);
+  });
+
+test("a PDF address whose download the browser refuses frees the drive without the agent", async () => {
+  const h = await harness({ features: ["provider_drive_epoch_v1", "effect_permit_v1"] });
+  h.tabs.patch(tabID, { url: pdf });
+  h.downloads.failDownload = true;
+  await h.tabs.onUpdated.emit(tabID, { status: "complete" }, h.tabs.snapshot(tabID)!);
+  await flush();
+  expect(h.drives().has(jobID)).toBe(false);
+  expect(outcomes(h)).toEqual([]);
+});
+
+// --- classification without a drive -----------------------------------------
+
+test("a page read after its drive was released takes a drive again instead of reporting drift", async () => {
+  const h = await harness();
+  h.drives().clear();
+  await h.classify();
+  await flush();
+  expect(outcomes(h)).toEqual([]);
+  expect(h.drives().has(jobID)).toBe(true);
+  await h.fire(2_500);
+  await h.started();
+  await h.decision(1);
+});
+
+test("a page read while another paper drives waits for its turn instead of reporting drift", async () => {
+  const h = await harness();
+  h.drives().clear();
+  h.drives().set("job_other", { tabID: 5, token: {} });
+  await h.classify();
+  await flush();
+  expect(outcomes(h)).toEqual([]);
+  expect([...h.drives().keys()]).toEqual(["job_other"]);
+  expect((Reflect.get(h.bridge, "queuedDriveJobIDs") as Set<string>).has(jobID)).toBe(true);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(0);
+});
+
+test("an unregistered page whose security check has passed goes to the agent", async () => {
+  const h = await harness({ job: { challenge_blocked: true, challenge_host: host, challenge_kind: "cloudflare" } });
+  const scripting = depsOf(h).scripting;
+  const run = scripting.executeScript.bind(scripting);
+  scripting.executeScript = async injection => injection.func.name === "assessDrivenPage"
+    ? [{ result: { kind: "normal" } }] : run(injection);
+  h.drives().clear();
+  await h.classify();
+  await flush();
+  expect(h.job()?.challenge_blocked).toBeUndefined();
+  if (h.of("provider_drive_epoch_start_request").length === 0) await h.fire(2_500);
+  await h.started();
+  await h.decision(1);
+  expect(gates(h)).toHaveLength(0);
+  expect(outcomes(h)).toEqual([]);
+});
+
+test("a finished PDF that waits for the daemon is not reported as a lost attempt", async () => {
+  const h = await harness({ job: { agent_fallback_attempt: `${jobID}\u0000${epoch.drive_attempt_id}\u00000\u0000generic\u00001`, generic_terminal: true } as never });
+  Reflect.get(h.bridge, "completedDownloadTabs").set(jobID, tabID);
+  await h.classify();
+  await flush();
+  expect(gates(h)).toHaveLength(0);
+  expect(outcomes(h)).toEqual([]);
+});
+
+// --- an adapter that ends without an effect ---------------------------------
+
+const loginPlan = { verdict: { kind: "login" }, method: null, target_ref: null, url: null };
+
+for (const plan of [loginPlan, { verdict: { kind: "login" }, assisted: "declared work evidence is missing" }])
+  test(`a publisher sign-in page with ${"assisted" in plan ? "no work evidence" : "no automatic route"} goes to the agent`, async () => {
+    const h = await harness({ adapters: [adapter], plan: () => plan });
+    await h.classify();
+    await h.started();
+    const first = await h.decision(1);
+    expect(outcomes(h)).toEqual([]);
+    await h.answer(first, { kind: "blocked", blocker: "no_access" });
+    await h.settle();
+    expect(outcomes(h)).toEqual(["no_entitlement"]);
+  });
+
+test("a publisher sign-in page that asks for a password still waits for the person", async () => {
+  const h = await harness({ adapters: [adapter], plan: () => loginPlan,
+    html: "<title>Sign in</title><main><input aria-label=\"Email\"><input type=\"password\" aria-label=\"Password\"><button type=\"button\">Sign in</button></main>" });
+  await h.classify();
+  await h.started();
+  await until(() => h.job()?.status === "auth_pending");
+  expect(h.of("agent_decide_request_v2")).toHaveLength(0);
+  expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["credentials_required"]);
+  expect(h.drives().has(jobID)).toBe(false);
+});
+
+test("a publisher sign-in page frees the drive when the agent is not available", async () => {
+  const h = await harness({ adapters: [adapter], plan: () => loginPlan, features: ["provider_drive_epoch_v1", "effect_permit_v1"] });
+  await h.classify();
+  await flush();
+  expect(h.drives().has(jobID)).toBe(false);
+  expect(outcomes(h)).toEqual([]);
+});

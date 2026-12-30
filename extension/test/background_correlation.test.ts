@@ -130,6 +130,29 @@ test("agent decisions use one attempt on transport failure and time out after 45
   await expect(regular).resolves.toEqual({ kind: "timeout" });
 });
 
+test("a slow PDF check can answer on a later poll without repeating the pick", async () => {
+  for (const [kind, response] of [
+    ["pdf_grab_suggest_request", "pdf_grab_suggest_response"],
+    ["pdf_grab_confirm_request", "pdf_grab_confirm_response"],
+  ] as const) {
+    const h = makeHarness();
+    const pending = h.correlation.request(kind, { grab_id: "grab_slow" });
+    await afterPrepare();
+    // The ordinary request deadline expires before a 30 s validation ends.
+    const ordinary = h.correlation.request("stats_request", {});
+    await afterPrepare();
+    h.timerDelays.forEach((delay, i) => {
+      if (delay <= 31_000) h.timers[i]!();
+    });
+    await expect(ordinary).resolves.toEqual({ kind: "timeout" });
+    h.correlation.handleInbound(inbound(response, {
+      request_id: h.sent[0]!.payload.request_id, grab_id: "grab_slow",
+    }));
+    await expect(pending).resolves.toMatchObject({ kind: "response", payload: { grab_id: "grab_slow" } });
+    expect(h.sent.filter(message => message.type === kind)).toHaveLength(1);
+  }
+});
+
 test("a duplicate supplied request ID fails before a second send", async () => {
   const h = makeHarness();
   const first = h.correlation.request(

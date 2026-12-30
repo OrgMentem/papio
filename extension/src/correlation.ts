@@ -21,6 +21,9 @@ import { ADAPTER_CONTROL_GATE } from "./control";
 import { PDF_GRAB_FEATURE, PDF_GRAB_SUGGEST_FEATURE } from "./deliver";
 
 const REQUEST_TIMEOUT_MS = 15_000;
+// A whole-file check can outlast an ordinary request. Keep the correlation
+// alive for the poll that carries the result, without replaying a mutation.
+const PDF_CHECK_TIMEOUT_MS = 60_000;
 
 /**
  * The reply types a correlated request may name. `BrowserMessageType` is too
@@ -82,7 +85,7 @@ const REQUEST_POLICIES = {
   },
   native_download_import_request_v1: {
     responseType: "native_download_import_result_v1", feature: NATIVE_CLICK_ADOPTION_FEATURE,
-    operation: "mutation", transport: "single_attempt", timeoutMs: 60_000,
+    operation: "mutation", transport: "single_attempt", timeoutMs: PDF_CHECK_TIMEOUT_MS,
   },
   agent_decide_request_v1: {
     responseType: "agent_decide_result_v1",
@@ -195,7 +198,7 @@ const REQUEST_POLICIES = {
     feature: UNAVAILABLE_RECOVERY_FEATURE,
     operation: "mutation",
     transport: "single_attempt",
-    timeoutMs: 60_000,
+    timeoutMs: PDF_CHECK_TIMEOUT_MS,
   },
   activity_request: {
     responseType: "activity_response",
@@ -283,12 +286,14 @@ const REQUEST_POLICIES = {
     feature: PDF_GRAB_SUGGEST_FEATURE,
     operation: "read",
     transport: "retry_once",
+    timeoutMs: PDF_CHECK_TIMEOUT_MS,
   },
   pdf_grab_confirm_request: {
     responseType: "pdf_grab_confirm_response",
     feature: PDF_GRAB_SUGGEST_FEATURE,
     operation: "mutation",
     transport: "single_attempt",
+    timeoutMs: PDF_CHECK_TIMEOUT_MS,
   },
   work_acquire: {
     responseType: "work_acquire_ack",

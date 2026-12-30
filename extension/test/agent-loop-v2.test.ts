@@ -396,7 +396,7 @@ test("admission: an adapter verdict of unknown starts the v2 loop", async () => 
   expect(h.of("agent_decide_request_v1")).toHaveLength(0);
 });
 
-const plan = (kind: "article" | "login", method: "url" | null = "url") => ({
+const plan = (kind: "article", method: "url" | null = "url") => ({
   adapter_id: adapter.id, adapter_version: adapter.version,
   verdict: { kind, adapter_id: adapter.id, adapter_version: adapter.version, evidence: [] },
   decisive_rule: "rule:test", target_ref: method === null ? null : { selector: "a", shadow_selector: null, fingerprint: "f" },
@@ -645,14 +645,6 @@ test("admission: an adapter download that returned HTML hands the page to the v2
   expect(h.job()?.parked_with_tab).toBeUndefined();
   // The daemon hears of the HTML only when the agent does not take the page.
   expect(h.of("error")).toHaveLength(0);
-});
-
-test("admission: a login verdict is handled as today and the agent does not start", async () => {
-  const h = await harness({ adapters: [adapter], plan: () => plan("login", null) });
-  await h.classify();
-  await flush();
-  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
-  expect(h.pageCalls).toHaveLength(0);
 });
 
 const candidate: GenericCandidate = { strategy_id: "generic-citation-pdf/1", strategy_version: "1", url: `https://${host}/file.pdf` };

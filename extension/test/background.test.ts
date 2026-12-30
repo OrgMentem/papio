@@ -5810,7 +5810,7 @@ const CLAIM_SURFACE_FEATURES = [
   "surface_close_v1",
 ];
 
-for (const scenario of ["agent", "adapter", "closed login panel", "visible password", "affiliation", "other institution", "wrong work", "no resolver", "open access", "late banner", "different DOI route", "permission revoked", "name restored after landing"] as const) {
+for (const scenario of ["agent", "adapter", "closed login panel", "visible password", "affiliation", "other institution", "wrong work", "no resolver", "open access", "late banner", "different DOI route", "permission revoked", "name restored after landing", "newer wall"] as const) {
   test(`publisher access evidence: ${scenario}`, async () => {
     const ids = { jobID: "job_access", candidateID: "cand_access", claimID: "claim_access", bindingID: "bind_access" };
     const origin = "https://resolver.example.edu";
@@ -5880,6 +5880,12 @@ for (const scenario of ["agent", "adapter", "closed login panel", "visible passw
         return plannerResult(injection, { kind: "unknown" });
       }
       if (func.name !== "publisherAccess") return [];
+      // Another paper meets a sign-in page while this page is being read.
+      if (scenario === "newer wall") {
+        h.clock.now += 1_000;
+        await (Reflect.get(h.bridge, "recordSignInWall") as (origin: string) => Promise<void>).call(h.bridge, origin);
+        h.backend.store.authEvidenceByOrigin = { "https://other.example.edu": h.clock.now };
+      }
       const run = new Function("document", "location", "NodeFilter", "getComputedStyle", "args", `return (${shipped ?? func.toString()})(...args)`);
       const result = run(doc, win.location, win.NodeFilter, () => ({ visibility: "visible" }), args);
       return [{ result }];
@@ -5903,7 +5909,10 @@ for (const scenario of ["agent", "adapter", "closed login panel", "visible passw
     } else {
       expect(warm.map(frame => frame.payload["origin_hint"])).toEqual([origin]);
     }
-    expect(observations.includes("entitled_landing")).toBe(["agent", "adapter", "closed login panel", "name restored after landing"].includes(scenario));
+    expect(observations.includes("entitled_landing")).toBe(["agent", "adapter", "closed login panel", "name restored after landing", "newer wall"].includes(scenario));
+    expect(h.backend.store.signInWallsByOrigin?.[origin] !== undefined).toBe(scenario === "newer wall");
+    // This late read leaves another institution's newer evidence alone.
+    if (scenario === "newer wall") expect(h.backend.store.authEvidenceByOrigin?.["https://other.example.edu"]).toBe(h.clock.now);
     await win.happyDOM.close();
   });
 }
@@ -35673,6 +35682,135 @@ test("one sign-in per institution: a generic publisher landing cannot waive pres
   await settle();
   expect(h.tabs.created).toHaveLength(2);
   expect(findByJob(h.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+});
+
+const HELD_CANDIDATE = {
+  jobID: "job_held_candidate",
+  candidateID: "cand_held_candidate",
+  claimID: "claim_held_candidate",
+  bindingID: "bind_held_candidate",
+};
+
+/** An institution with session evidence, nobody at the browser, and a daemon
+ * that offers URL-free candidates. */
+async function unattendedCandidateHarness(evidence: boolean): Promise<Harness> {
+  const h = makeHarness(
+    { ...emptyStore(), ...(evidence ? { authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 } } : {}) },
+    { windows: true, idle: true },
+  );
+  h.deps.permissions.contains = async () => true;
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  await h.port.inbound(helloAck({
+    features: [...CLAIM_SURFACE_FEATURES, "institution_name_v1"], resolver_origins: [EVIDENCED_ORIGIN], browser_holder_generation: 1,
+  }));
+  await h.idle!.set("idle");
+  return h;
+}
+
+const heldCandidateClaims = (h: Harness) => h.frames().filter((frame) =>
+  frame.type === "institutional_claim_request" && frame.job_id === HELD_CANDIDATE.jobID).length;
+
+for (const landing of ["library", "slow library", "named publisher", "publisher"] as const)
+  test(`one sign-in per institution: a held candidate ${landing === "publisher" ? "stays held" : "takes its turn at once"} when the sign-in lands on a ${landing} page with nobody present`, async () => {
+    const h = await unattendedCandidateHarness(true);
+    const first = { jobID: "job_first", candidateID: "cand_first", claimID: "claim_first", bindingID: "bind_first" };
+    const tabID = await navigatedClaimSurface(h, first, OPENURL, OPEN_AUTH_OFFER_HOSTS);
+    if (landing === "named publisher") {
+      const named = claimSurfaceOffer(first, OPEN_AUTH_OFFER_HOSTS, "2030-01-02T00:00:00Z") as { payload: Record<string, unknown> };
+      named.payload["institution_name"] = "Example University";
+      await h.port.inbound(named);
+      h.deps.adapterSpecs.push(PROVIDER_ADAPTER);
+      h.deps.scripting.executeScript = async ({ func }) => func.name === "publisherAccess" ? [{ result: "entitled" }] : [];
+    }
+    await h.tabs.completeNavigation(tabID, ONE_SIGNIN_IDP);
+    await settle();
+    expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBeDefined();
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(0);
+
+    const url = landing.endsWith("library") ? `${EVIDENCED_ORIGIN}/article` : ONE_SIGNIN_LANDING;
+    if (landing === "slow library") {
+      // The page commits, but its load does not end within the settle time.
+      await h.tabs.userNavigate(tabID, url);
+      await settle();
+      await h.timers.filter((timer) => timer.ms === 3_000).at(-1)!.fn();
+      await settle();
+      expect(findByJob(h.backend.store, first.jobID)?.status).toBe("awaiting_download");
+    }
+    await h.tabs.completeNavigation(tabID, url);
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(landing === "publisher" ? 0 : 1);
+  });
+
+for (const landing of ["after the wall", "after the wall and on to the publisher", "before a new sign-in page", "before another paper's wall"] as const) {
+  const resolved = landing.startsWith("after the wall");
+  test(`a library landing ${landing}, seen by a restarted worker before the daemon answers, ${resolved ? "gives the held candidate its turn" : "does not end that wall"}`, async () => {
+    const h = await unattendedCandidateHarness(true);
+    const first = { jobID: "job_first", candidateID: "cand_first", claimID: "claim_first", bindingID: "bind_first" };
+    const tabID = await navigatedClaimSurface(h, first, OPENURL, OPEN_AUTH_OFFER_HOSTS);
+    const article = `${EVIDENCED_ORIGIN}/article`;
+    await h.tabs.completeNavigation(tabID, landing === "before another paper's wall" ? article : ONE_SIGNIN_IDP);
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+    await settle();
+    h.clock.now += 60_000;
+    const wall = landing === "before another paper's wall" ? h.clock.now : h.clock.now - 60_000;
+    h.backend.store.signInWallsByOrigin = { [EVIDENCED_ORIGIN]: wall };
+    const next = restartWorker(h);
+    await next.bridge.start();
+    if (landing !== "before another paper's wall") await next.tabs.completeNavigation(tabID, article);
+    await settle();
+    next.clock.now += 1_000;
+    if (landing === "after the wall and on to the publisher") await next.tabs.completeNavigation(tabID, ONE_SIGNIN_LANDING);
+    if (landing === "before a new sign-in page") {
+      await next.tabs.completeNavigation(tabID, ONE_SIGNIN_IDP);
+      await settle();
+      expect(findByJob(next.backend.store, first.jobID)?.status).toBe("auth_pending");
+    }
+    await settle();
+    const claimsBefore = heldCandidateClaims(next);
+    await next.port.inbound(helloAck({
+      features: CLAIM_SURFACE_FEATURES, resolver_origins: [EVIDENCED_ORIGIN], browser_holder_generation: 1,
+    }));
+    await settle();
+    expect(next.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN] === undefined).toBe(resolved);
+    if (landing === "before another paper's wall") expect(next.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(wall);
+    expect(heldCandidateClaims(next)).toBe(claimsBefore + (resolved ? 1 : 0));
+    if (landing === "before a new sign-in page") {
+      expect(findByJob(next.backend.store, first.jobID)?.status).toBe("auth_pending");
+      expect(next.signInRecords.current).toHaveProperty(first.jobID);
+    }
+  });
+}
+
+test("a held candidate takes its turn when a resolver check finds the session live, but not while a wall stands or after the operator closed it", async () => {
+  for (const hold of ["none", "wall", "closed"] as const) {
+    const h = await unattendedCandidateHarness(false);
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(0);
+    expect(h.signInRecords.current).toMatchObject({ [HELD_CANDIDATE.jobID]: { phase: "offered" } });
+    if (hold === "wall") h.backend.store.signInWallsByOrigin = { [EVIDENCED_ORIGIN]: h.clock.now };
+    if (hold === "closed") {
+      const { signIn } = h.bridge as unknown as {
+        signIn: { serialize(change: (records: Record<string, { phase: string }>) => void): Promise<void> };
+      };
+      await signIn.serialize((records) => { records[HELD_CANDIDATE.jobID]!.phase = "closed"; });
+    }
+
+    // A second held paper must not open beside the first. A paper whose
+    // sign-in the operator closed holds nobody back.
+    const next = "job_held_next";
+    await h.port.inbound(claimSurfaceOffer(
+      { jobID: next, candidateID: "cand_held_next", claimID: "claim_held_next", bindingID: "bind_held_next" }, OPEN_AUTH_OFFER_HOSTS));
+    await settle();
+
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(hold === "none" ? 1 : 0);
+    expect(h.frames().some((frame) => frame.type === "institutional_claim_request" && frame.job_id === next)).toBe(hold === "closed");
+  }
 });
 
 for (const ending of ["closed", "cancelled"] as const)
