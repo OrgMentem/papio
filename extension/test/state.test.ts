@@ -263,6 +263,56 @@ test("materialization migration preserves only validated institutional effect id
     expect(malformed.materializations).toBeUndefined();
   }
 });
+
+test("unused route recovery retains only an exact permit even after cancellation removes the job", () => {
+  const route = {
+    claim_id: "claim_0001", binding_id: "binding_0001", tab_id: 407,
+    route_issuance_ordinal: 8, effect_ordinal: 7, institutional_request_id: "request_000001",
+  };
+  const store = migrateManagedState({
+    activeJobs: [],
+    unusedInstitutionalRoutes: {
+      job_valid: { ...route, url: "https://resolver.example.edu/private" },
+      job_bad_tab: { ...route, tab_id: -1 },
+      job_no_effect: { ...route, effect_ordinal: 0 },
+      job_no_request: { ...route, institutional_request_id: undefined },
+      job_bad_claim: { ...route, claim_id: "https://secret.example" },
+    },
+  });
+  expect(store.unusedInstitutionalRoutes).toEqual({ job_valid: route });
+});
+
+test("a lost route reply keeps its original scaffold and advances only on an exact unused result", () => {
+  const jobID = "job_lost_route";
+  const correlation: MaterializationCorrelation = {
+    job_id: jobID, candidate_id: "candidate_0001", materialization_kind: "browser_tab",
+    candidate_expires_at: "2030-01-01T00:00:00Z", phase: "bound", tab_id: 407,
+    claim_id: "claim_0001", binding_id: "binding_0001", route_issuance_ordinal: 7, effect_ordinal: 6,
+  };
+  const prepared = reduceMaterialization({ ...emptyStore(), materializations: { [jobID]: correlation } }, jobID, {
+    type: "route_prepared", track_unused: true, institutional_request_id: "request_0001", expected_effect_ordinal: 6,
+  });
+  const recovered = migrateManagedState(prepared);
+  const route = recovered.unusedInstitutionalRoutes?.[jobID];
+  if (!route) throw new Error("lost the write-ahead receipt");
+  expect(route).toEqual({
+    claim_id: "claim_0001", binding_id: "binding_0001", tab_id: 407,
+    institutional_request_id: "request_0001", route_issuance_ordinal: 8, effect_ordinal: 7,
+  });
+  expect(recovered.materializations?.[jobID]).toMatchObject(correlation);
+  expect(reduceMaterialization(recovered, jobID, { type: "reconcile_tab", tab_id: 408 })).toBe(recovered);
+  for (const mismatch of [{ tab_id: 408 }, { route_issuance_ordinal: 9 }, { effect_ordinal: 8 }, { institutional_request_id: "request_0002" }]) {
+    const wrong = { ...route, ...mismatch };
+    const stale = { ...recovered, unusedInstitutionalRoutes: { [jobID]: wrong } };
+    expect(reduceMaterialization(stale, jobID, { type: "unused", route: wrong })).toBe(stale);
+  }
+  const settled = reduceMaterialization(recovered, jobID, { type: "unused", route });
+  expect(settled.materializations?.[jobID]).toEqual({ ...correlation, route_issuance_ordinal: 8, effect_ordinal: 7 });
+  const cleared = reduceMaterialization(recovered, jobID, { type: "clear" });
+  expect(migrateManagedState(cleared).unusedInstitutionalRoutes?.[jobID]).toEqual(route);
+  expect(reduceMaterialization(cleared, jobID, { type: "unused", route }).materializations).toBeUndefined();
+});
+
 test("migration scrubs every legacy URL, claim hash, and global terms authority", () => {
   const sentinel = "https://secret.example.edu/private?token=sentinel#fragment";
   const migrated = migrateManagedState({

@@ -2328,6 +2328,63 @@ func TestInstitutionalMaterializationPayloadsRoundTripAndDisposition(t *testing.
 	}
 }
 
+func TestInstitutionalNavigatedUnusedPermit(t *testing.T) {
+	const job = "job_inst_001"
+	request := InstitutionalNavigatedRequestPayload{
+		RequestID: "request_001", ClaimID: "claim_001", BindingID: "bind_001", TabID: 7,
+		RouteIssuanceOrdinal: 2, EffectOrdinal: 5, InstitutionalRequestID: "inst_req_001",
+	}
+	if _, present := protocolPayloadMap(t, request)["not_dispatched"]; present {
+		t.Fatal("ordinary navigation must omit not_dispatched for older peers")
+	}
+	request.NotDispatched = true
+	response := InstitutionalNavigatedResponsePayload{
+		RequestID: request.RequestID, Outcome: "unused", ClaimID: request.ClaimID, BindingID: request.BindingID,
+	}
+	for typ, payload := range map[string]any{
+		MsgInstitutionalNavigatedRequest:  &request,
+		MsgInstitutionalNavigatedResponse: &response,
+	} {
+		raw := institutionalFrame(t, typ, job, payload)
+		msg, err := DecodeBrowserMessage(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", typ, err)
+		}
+		if !reflect.DeepEqual(msg.Payload, payload) {
+			t.Fatalf("%s decoded as %#v, want %#v", typ, msg.Payload, payload)
+		}
+		if _, err := DecodeBrowserMessageWithLegacyInstitutionalNavigation(raw); err == nil {
+			t.Fatalf("legacy decoder accepted %s for an unused permit", typ)
+		}
+	}
+
+	req := protocolPayloadMap(t, request)
+	for _, value := range []any{false, nil, "true", 1} {
+		req["not_dispatched"] = value
+		expectFrameRejected(t, institutionalFrame(t, MsgInstitutionalNavigatedRequest, job, req), fmt.Sprintf("not_dispatched=%#v", value))
+	}
+	req["not_dispatched"] = true
+	for _, bad := range []map[string]any{
+		withFields(req, "effect_ordinal", nil),
+		withFields(req, "institutional_request_id", nil),
+		withFields(req, "route_issuance_ordinal", 0),
+		withFields(req, "not_dispatched", nil, "NOT_DISPATCHED", true),
+	} {
+		expectFrameRejected(t, institutionalFrame(t, MsgInstitutionalNavigatedRequest, job, bad), fmt.Sprint(bad))
+	}
+
+	resp := protocolPayloadMap(t, response)
+	for _, bad := range []map[string]any{
+		withFields(resp, "claim_id", nil),
+		withFields(resp, "binding_id", nil),
+		withFields(resp, "detail", ""),
+		withFields(resp, "detail", "not a failure"),
+		withFields(resp, "outcome", "stale"),
+	} {
+		expectFrameRejected(t, institutionalFrame(t, MsgInstitutionalNavigatedResponse, job, bad), fmt.Sprint(bad))
+	}
+}
+
 func TestInstitutionalNavigatedLegacyDecoderIsExplicitAndPaired(t *testing.T) {
 	env := map[string]any{
 		"protocol": BrowserProtocolVersion,
@@ -2353,12 +2410,9 @@ func TestInstitutionalNavigatedLegacyDecoderIsExplicitAndPaired(t *testing.T) {
 	if _, err := DecodeBrowserMessageWithLegacyInstitutionalNavigation(raw); err != nil {
 		t.Fatalf("legacy cleanup decoder rejected old shape: %v", err)
 	}
-	for _, field := range []string{"effect_ordinal", "institutional_request_id"} {
+	for field, value := range map[string]any{"effect_ordinal": 1, "institutional_request_id": "inst_req_legacy", "not_dispatched": true} {
 		payload := env["payload"].(map[string]any)
-		payload[field] = map[string]any{"effect_ordinal": 1}["effect_ordinal"]
-		if field == "institutional_request_id" {
-			payload[field] = "inst_req_legacy"
-		}
+		payload[field] = value
 		mutated, marshalErr := json.Marshal(env)
 		if marshalErr != nil {
 			t.Fatal(marshalErr)

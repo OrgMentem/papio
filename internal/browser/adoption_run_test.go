@@ -96,9 +96,135 @@ func countAcks(msgs []*protocol.BrowserMessage, id string) (n int) {
 	return n
 }
 
-// The result frame settles the drive's permit, which lets the scan in the same
-// Sync take the finished file. Its reply used to wait for that validation, and
-// the native host sends no other paper's frame until it has the reply.
+// claimedDriveDownload starts the generic tuple from a materialization
+// offer. The worker still owns the navigated tab when it reports success.
+func claimedDriveDownload(t *testing.T, b *Bridge, jobs *job.Store) (string, *job.ArtifactProducerIdentity, json.RawMessage) {
+	t.Helper()
+	ctx := t.Context()
+	runSync(t, b, helloWithFeatures(t, "0.21.0", institutionalMaterializationFeature, effectPermitFeature, providerDriveEpochV1Feature))
+	id := parkInstitutional(t, jobs, "claimed-download", handoffWork(), "")
+	if n, live, err := b.FocusHandoffs(ctx, []string{id}); err != nil || !live || n != 1 {
+		t.Fatalf("focus: queued=%d live=%v err=%v", n, live, err)
+	}
+	msgs, _ := runSync(t, b)
+	msg := firstOfType(msgs, protocol.MsgInstitutionalCandidateOffer)
+	if msg == nil || msg.JobID != id {
+		t.Fatalf("no candidate offer for %s: %v", id, msgs)
+	}
+	offer := msg.Payload.(*protocol.InstitutionalCandidateOfferPayload)
+	if offer.DriveOrdinal == nil {
+		t.Fatal("candidate offer lacked a generic epoch")
+	}
+	binding := bindCandidate(t, b, id, offer.CandidateID, "claimed-download", 73)
+	claim, err := jobs.MaterializationClaimByBindingID(ctx, binding)
+	if err != nil || claim == nil {
+		t.Fatalf("claim: %+v %v", claim, err)
+	}
+	generation := b.arbitration.generation()
+	ordinal, err := jobs.IssueMaterializationRoute(ctx, claim.ID, binding, generation, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.AcknowledgeMaterializationNavigation(ctx, claim.ID, binding, generation, ordinal, 73); err != nil {
+		t.Fatal(err)
+	}
+	if got := startOutcome(t, b, id, &protocol.ProviderDriveEpochStartRequestPayload{
+		DriveAttemptID: offer.DriveAttemptID, Ordinal: *offer.DriveOrdinal, Strategy: offer.DriveStrategy, Revision: offer.DriveRevision,
+	}); got != "started" {
+		t.Fatalf("generic epoch start = %s", got)
+	}
+	producer := &job.ArtifactProducerIdentity{
+		Kind: job.GenericDrive, DriveAttemptID: offer.DriveAttemptID, Ordinal: offer.DriveOrdinal,
+		Strategy: offer.DriveStrategy, Revision: offer.DriveRevision,
+	}
+	return id, producer, inFrame(t, protocol.MsgProviderDriveEpochResultRequest, id, protocol.ProviderDriveEpochResultRequestPayload{
+		RequestID: "claimed-download-success", DriveAttemptID: offer.DriveAttemptID, Ordinal: *offer.DriveOrdinal,
+		Strategy: offer.DriveStrategy, Revision: offer.DriveRevision, Outcome: "success",
+	})
+}
+
+func TestClaimedDriveResultLeavesDownloadForWorker(t *testing.T) {
+	b, jobs, cfg, _ := newBridge(t)
+	id, producer, success := claimedDriveDownload(t, b, jobs)
+	now := time.Now()
+	b.now = func() time.Time { return now }
+	path := filepath.Join(cfg.EffectiveAdoptionRoot(), id, "paper.pdf")
+	writeFixturePDF(t, path)
+	digest, err := fileDigest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Scheduling alone can take longer than the entire receipt window.
+	b.scheduleEligibleCandidates = func(ctx context.Context, limit int, cursor job.CandidateScheduleCursor) (job.CandidateSchedulePage, error) {
+		now = now.Add(claimedDownloadGrace + time.Second)
+		return jobs.ScheduleEligibleBrowserCandidates(ctx, limit, cursor)
+	}
+	msgs := syncWithin(t, b, testSessionID, success)
+	b.scheduleEligibleCandidates = nil
+	result := firstOfType(msgs, protocol.MsgProviderDriveEpochResult)
+	if result == nil || result.Payload.(*protocol.ProviderDriveEpochResultPayload).Outcome != "applied" {
+		t.Fatalf("result = %+v, want applied", result)
+	}
+	if firstOfType(msgs, protocol.MsgCancel) != nil || jobState(t, jobs, id) != job.StateAwaitingHuman {
+		t.Fatal("the result poll took the file or cancelled the worker before it could report")
+	}
+	if live, err := jobs.LiveEffectPermit(t.Context()); err != nil || live != nil {
+		t.Fatalf("waiting for the report retained the lane: %+v %v", live, err)
+	}
+	if err := b.SweepAdoptions(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SweepTerminalAdoptions(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	msgs = syncWithin(t, b, testSessionID, inFrame(t, protocol.MsgDownloadStarted, id, map[string]any{
+		"download_id": 5, "filename": "paper.pdf",
+	}))
+	if firstOfType(msgs, protocol.MsgCancel) != nil || jobState(t, jobs, id) != job.StateAwaitingHuman {
+		t.Fatal("the sweep or start poll preempted download_complete")
+	}
+
+	entered, release := stallValidation(t, b)
+	msgs = syncWithin(t, b, testSessionID, inFrame(t, protocol.MsgDownloadComplete, id, map[string]any{
+		"download_id": 5, "filename": "paper.pdf", "size_bytes": 535, "producer": producer,
+	}))
+	awaitValidation(t, entered)
+	if countAcks(msgs, id) != 0 || firstOfType(msgs, protocol.MsgCancel) != nil {
+		t.Fatal("the worker lost the download while validation was running")
+	}
+	close(release)
+	b.adoptionRuns.Wait()
+	if countAcks(syncWithin(t, b, testSessionID), id) != 1 || jobState(t, jobs, id) != job.StateReady {
+		t.Fatal("the worker did not receive an ack for the ready file")
+	}
+	got, err := jobs.ArtifactProducerForArtifact(t.Context(), id, "paper.pdf", digest)
+	if err != nil || !artifactProducersMatch(got, producer) {
+		t.Fatalf("producer for the exact file = %+v, want %+v: %v", got, producer, err)
+	}
+}
+
+func TestClaimedDriveDiscardedReplyReleasesDownload(t *testing.T) {
+	ctx := t.Context()
+	b, jobs, cfg, _ := newBridge(t)
+	id, _, success := claimedDriveDownload(t, b, jobs)
+	writeFixturePDF(t, filepath.Join(cfg.EffectiveAdoptionRoot(), id, "paper.pdf"))
+	// A later malformed frame discards the batch after the permit settles.
+	if _, err := b.Sync(ctx, testSessionID, false, []json.RawMessage{success, json.RawMessage(`{}`)}); err == nil {
+		t.Fatal("invalid batch returned a reply")
+	}
+	if live, err := jobs.LiveEffectPermit(ctx); err != nil || live != nil {
+		t.Fatalf("discarding the reply left a live permit: %+v %v", live, err)
+	}
+	if err := b.SweepAdoptions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := jobState(t, jobs, id); got != job.StateReady {
+		t.Fatalf("sweep waited for a receipt the worker cannot send: %s", got)
+	}
+}
+
+// Without a materialization claim, the result releases the file for the
+// same poll to scan. Its validation must not hold the native host.
 func TestDriveResultReplyDoesNotWaitForValidation(t *testing.T) {
 	b, jobs, cfg, _ := newBridge(t)
 	const session = "permit-test-holder"

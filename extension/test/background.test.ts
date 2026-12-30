@@ -1770,6 +1770,7 @@ test("hello is the first outgoing frame with a valid msg_id and seq 0", async ()
     "native_viewer_download_v2",
     "institutional_materialization_v1",
     "institutional_route_auth_v1",
+    "institutional_route_unused_v1",
     "institution_name_v1",
     "adapter_download_receipt_v1",
     "surface_presence_v1",
@@ -23234,6 +23235,24 @@ test("the operator's explicit open still opens a held sign-in while the browser 
   expect(h.tabs.created.map((tab) => tab.url)).toEqual([OPENURL]);
 });
 
+test("one explicit open covers both the scaffold and its sign-in route while idle", async () => {
+  const h = makeHarness(undefined, { windows: true, idle: true });
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  await h.port.inbound(helloAck({
+    features: [...CLAIM_SURFACE_FEATURES, "institutional_route_unused_v1"],
+    resolver_origins: [EVIDENCED_ORIGIN],
+    browser_holder_generation: 1,
+  }));
+  await h.idle!.set("idle");
+  const { signIn } = h.bridge as unknown as { signIn: SignInLifecycle };
+  await signIn.markExplicit(HELD_CANDIDATE.jobID, true);
+  const tab = await navigatedClaimSurface(h, HELD_CANDIDATE, OPENURL, OPEN_AUTH_OFFER_HOSTS,
+    { candidate: true, issued: true });
+  expect(h.tabs.snapshot(tab)?.url).toBe(OPENURL);
+  expect(await signIn.explicitlyOpened(HELD_CANDIDATE.jobID)).toBe(false);
+});
+
 test("an evidenced institutional candidate offer that arrives while the browser is idle starts its claim at once", async () => {
   const ids = {
     jobID: "job_signin_offer_live",
@@ -37802,6 +37821,739 @@ for (const failure of ["returns nothing", "throws"] as const)
     expect(findByJob(h.backend.store, id)).toMatchObject({ tab_id: tab, parked_with_tab: true });
     expect(h.tabs.removed).not.toContain(tab);
   });
+
+describe("delegated presence after a sign-in download", () => {
+  const owner = "job_return_owner";
+  const peer = "job_return_waiting";
+  const otherOrigin = "https://other.example.edu";
+  const hello = (generation = 1, agent = false) => helloAck({
+    features: [...CLAIM_SURFACE_FEATURES, "institutional_route_unused_v1", "provider_drive_epoch_v1", ...(agent ? ["agent_actions_v2"] : [])],
+    resolver_origins: [EVIDENCED_ORIGIN, otherOrigin], browser_holder_generation: generation,
+  });
+  const pdf = `https://${PROVIDER_HOST}/download/paper.pdf`;
+  const filename = jobDownloadFilename(owner);
+
+  async function returned(source: "generic" | "manual" | "agent" = "generic", blob?: {
+    beforeID(h: Harness, id: number): Promise<void>;
+    release(): Promise<void>;
+  }, greeting = hello(1, source === "agent")) {
+    const h = makeHarness({
+      ...emptyStore(), authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 },
+    }, { windows: true, idle: true });
+    installManagedTabLedger(h, {});
+    h.deps.permissions.contains = async () => true;
+    stubCorrelatedRequests(h.bridge, async (type, payload) => ({
+      kind: "response", payload: {
+        ...payload as Record<string, unknown>,
+        outcome: type === "provider_drive_epoch_start_request" ? "started" : "applied",
+      },
+    }));
+    await h.bridge.start();
+    await h.port.inbound(greeting);
+    await h.idle!.set("idle");
+    let tab: number;
+    if (source === "agent") {
+      tab = await navigatedClaimSurface(h, {
+        jobID: owner, candidateID: "cand_return_owner", claimID: "claim_return_owner", bindingID: "bind_return_owner",
+      }, OPENURL, OPEN_AUTH_OFFER_HOSTS);
+    } else {
+      const offer = jobOfferForHosts(owner, OPEN_AUTH_OFFER_HOSTS) as { payload: Record<string, unknown> };
+      Object.assign(offer.payload, {
+        requires_auth: true, expected: { doi: "10.1000/generic" },
+        drive_attempt_id: "return-test-attempt", drive_ordinal: 0, drive_strategy: "generic", drive_revision: "1",
+      });
+      await h.port.inbound(offer);
+      tab = trackedTab(h, owner);
+    }
+    await h.tabs.completeNavigation(tab, ONE_SIGNIN_IDP);
+    await settle();
+    expect(findByJob(h.backend.store, owner)?.status).toBe("auth_pending");
+    const wall = h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN];
+    expect(wall).toBe(h.clock.now);
+    h.clock.now += 1_000;
+    const returnedAt = h.clock.now;
+    h.deps.scripting.executeScript = async ({ func }) => func === planGeneric && source === "generic" ? [{ result: {
+      evidence: ["e0:citation-doi=exact"],
+      candidates: [{ strategy_id: "generic-citation-pdf/1", strategy_version: "1", url: pdf }],
+    } }] : [];
+    await h.tabs.completeNavigation(tab, ONE_SIGNIN_LANDING);
+    await settle();
+    expect(h.frames().filter(frame => frame.type === "auth_returned").map(frame => frame.job_id)).toEqual([owner]);
+    h.clock.now += 6_000;
+    if (source === "generic") {
+      await h.tabs.completeNavigation(tab, ONE_SIGNIN_LANDING);
+      await settle();
+      expect(h.downloads.started.map(entry => entry.url)).toEqual([pdf]);
+    } else if (source === "agent") {
+      // Enter at the v2 loop's armed receipt. The API, browser events,
+      // epoch result and download_complete all take the production path.
+      const job = findByJob(h.backend.store, owner)!;
+      const track = {
+        ids: new Set<number>(), ambiguous: false, directOffer: false,
+        agentReceipt: {
+          generation: Reflect.get(h.bridge, "portGeneration"), holderGeneration: 1, tabID: tab,
+          doi: job.expected!.doi, drive: Reflect.get(h.bridge, "handoffDrives").get(owner),
+        },
+        generic: { candidates: [], index: 0, epoch: job.generic_drive_epoch },
+      };
+      Reflect.get(h.bridge, "downloads").set(owner, track);
+      await Reflect.get(h.bridge, "update").call(h.bridge, (store: StoreShape) =>
+        patchJob(store, owner, { download_initiated: true }));
+      if (blob) h.downloads.afterCreate = id => blob.beforeID(h, id);
+      const url = blob ? "blob:chrome-extension://papio/returned-paper" : pdf;
+      expect(await Reflect.get(h.bridge, "startAgentDownload").call(h.bridge, owner, track, url, blob?.release)).toBe(901);
+    }
+    return { h, tab, wall, returnedAt };
+  }
+
+  test("the drive queue fences a pass earned during its idle read through the tab lookup", async () => {
+    const { h } = await returned();
+    await finishReceiptDownload(h, 901, filename);
+    await h.port.inbound({ protocol: "papio-browser/1", type: "ack", msg_id: "queue_adoption", job_id: owner, seq: 4, payload: {} });
+    await settle();
+    // Hold the effect lane so the offer enters the drive FIFO while present.
+    const governor = h.bridge as unknown as {
+      claimEffectGovernor(id: string): string | undefined;
+      releaseEffectGovernor(id: string, token: string): void;
+    };
+    const token = governor.claimEffectGovernor("other");
+    expect(token).toBeDefined();
+    const idle = h.idle!;
+    idle.state = "active";
+    await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    expect(findByJob(h.backend.store, peer)).toMatchObject({ status: "accepted", tab_id: -1 });
+    idle.state = "idle";
+    const reading = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<PresenceState>();
+    const original = idle.queryState.bind(idle);
+    idle.queryState = () => {
+      idle.queryState = original;
+      reading.resolve();
+      return answer.promise;
+    };
+    governor.releaseEffectGovernor("other", token!);
+    await reading.promise;
+    // The probe joins the busy drain. Its evidence commits before the
+    // presence answer, but its promise waits for that drain to finish.
+    const probe = h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await settle();
+    const query = h.tabs.query.bind(h.tabs);
+    let signedOut = false;
+    h.tabs.query = async (options) => {
+      if (!signedOut && Object.keys(options).length === 0) {
+        signedOut = true;
+        await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+      }
+      return query(options);
+    };
+    answer.resolve("idle");
+    await probe;
+    await settle();
+    expect(signedOut).toBe(true);
+    expect(h.tabs.created).toHaveLength(1);
+    expect(trackedTab(h, peer)).toBe(-1);
+    expect(Reflect.get(findByJob(h.backend.store, peer)!, "signin_route_at")).toBeUndefined();
+    await idle.set("active");
+    expect(trackedTab(h, peer)).toBeGreaterThanOrEqual(0);
+    expect(h.tabs.created).toHaveLength(2);
+  });
+
+  test("a session without unused route returns waits for presence instead of borrowing the pass", async () => {
+    const { h } = await returned("generic", undefined, helloAck({
+      features: [...CLAIM_SURFACE_FEATURES, "provider_drive_epoch_v1"],
+      resolver_origins: [EVIDENCED_ORIGIN, otherOrigin], browser_holder_generation: 1,
+    }));
+    await finishReceiptDownload(h, 901, filename);
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(0);
+    expect(trackedTab(h, HELD_CANDIDATE.jobID)).toBe(-1);
+    await h.idle!.set("active");
+    expect(heldCandidateClaims(h)).toBe(1);
+  });
+
+  for (const boundary of ["bind", "lost route reply", "route reservation", "lost return reply", "recipient cancellation", "after dispatch"] as const)
+    test(`the scaffold settles only its exact permit when the pass ends: ${boundary}`, async () => {
+      let { h } = await returned();
+      await finishReceiptDownload(h, 901, filename);
+      await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+      const { jobID, candidateID, claimID, bindingID } = HELD_CANDIDATE;
+      const expiry = new Date(h.clock.now + 60_000).toISOString();
+      await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS, expiry));
+      const claim = await h.port.waitForFrame("institutional_claim_request");
+      const claimed = institutionalClaimResponse(jobID, candidateID, claimID, bindingID) as { payload: Record<string, unknown> };
+      claimed.payload["request_id"] = claim.payload["request_id"];
+      await h.port.inbound(claimed);
+      const bind = await h.port.waitForFrame("institutional_bind_request");
+      const tabID = bind.payload["tab_id"] as number;
+      const scaffold = h.tabs.snapshot(tabID)!.url;
+      const bound = institutionalBindResponse(jobID, claimID, bindingID) as { payload: Record<string, unknown> };
+      Object.assign(bound.payload, {
+        request_id: bind.payload["request_id"], authentication_claim_id: `auth_${claimID}`, gate_occurrence_id: `occ_${claimID}`,
+      });
+      if (boundary === "bind") await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+      const beforeBind = h.timers.length;
+      await h.port.inbound(bound);
+      const unspent = `${OPENURL}&held=1`;
+      const url = `${OPENURL}&resumed=1`;
+      const issue = (request: BrowserMessage, seq: number, ordinal: number, address: string) => h.port.inbound({
+        protocol: "papio-browser/1", type: "institutional_route_response", msg_id: `held_route_${seq}`, job_id: jobID, seq,
+        payload: {
+          request_id: request.payload["request_id"], outcome: "issued", claim_id: claimID, binding_id: bindingID,
+          route_issuance_ordinal: ordinal, effect_ordinal: ordinal,
+          institutional_request_id: request.payload["institutional_request_id"], url: address,
+        },
+      });
+      let issued: BrowserMessage | undefined;
+      if (boundary !== "bind") {
+        issued = await h.port.waitForFrame("institutional_route_request");
+        if (boundary === "after dispatch") {
+          const update = h.tabs.update.bind(h.tabs);
+          h.tabs.update = async (id, properties) => {
+            if (properties.url === url) await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+            return update(id, properties);
+          };
+          await issue(issued, 5, 1, url);
+          const dispatched = await h.port.waitForFrame("institutional_navigated_request");
+          expect(dispatched.payload["not_dispatched"]).toBeUndefined();
+          expect(h.tabs.snapshot(tabID)?.url).toBe(url);
+          expect(h.backend.store.unusedInstitutionalRoutes).toBeUndefined();
+          return;
+        }
+        const requestID = issued.payload["institutional_request_id"];
+        if (typeof requestID !== "string") throw new Error("missing institutional request ID");
+        const tuple = {
+          tab_id: tabID, binding_id: bindingID, claim_id: claimID, route_issuance_ordinal: 1,
+          effect_ordinal: 1, institutional_request_id: requestID,
+        };
+        let cleanup: Promise<void> | undefined;
+        let receipt: BrowserMessage;
+        const release = Promise.withResolvers<void>();
+        if (boundary === "lost route reply") {
+          expect(h.backend.store.unusedInstitutionalRoutes?.[jobID]).toEqual(tuple);
+          await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+          const timeout = h.timers.slice(beforeBind).find(timer => timer.ms === 15_000);
+          if (!timeout) throw new Error("missing route timeout");
+          h.clock.now += timeout.ms;
+          await timeout.fn();
+          const probe = await h.port.waitForFrame("institutional_navigated_request");
+          expect(probe.payload).toMatchObject({ ...tuple, not_dispatched: true });
+          const beforeRetry = h.timers.length;
+          const beforeFrames = h.port.posted.length;
+          await h.port.inbound({
+            protocol: "papio-browser/1", type: "institutional_navigated_response", msg_id: "return_error", job_id: jobID, seq: 5,
+            payload: { request_id: probe.payload["request_id"], outcome: "error" },
+          });
+          await settle();
+          expect(h.backend.store.materializations?.[jobID]).toMatchObject({ phase: "bound", tab_id: tabID });
+          expect(h.backend.store.materializations?.[jobID]?.effect_ordinal).toBeUndefined();
+          expect(h.backend.store.unusedInstitutionalRoutes?.[jobID]).toEqual(tuple);
+          const retry = h.timers.slice(beforeRetry).find(timer => timer.ms === 1_000);
+          if (!retry) throw new Error("missing unused report retry");
+          h.clock.now += retry.ms;
+          await retry.fn();
+          receipt = await h.port.waitForFrame("institutional_navigated_request", beforeFrames);
+          // The original URL arriving after timeout is not an authorization.
+          await issue(issued, 6, 1, unspent);
+        } else {
+          const writing = Promise.withResolvers<void>();
+          const resume = Promise.withResolvers<void>();
+          const save = h.backend.save.bind(h.backend);
+          h.backend.save = async store => {
+            const job = findByJob(store, jobID);
+            if (job && Reflect.get(job, "signin_route_at") !== undefined) {
+              h.backend.save = save;
+              writing.resolve();
+              await resume.promise;
+            }
+            await save(store);
+          };
+          await issue(issued, 5, 1, unspent);
+          await writing.promise;
+          if (boundary === "recipient cancellation") {
+            const forgetting = Promise.withResolvers<void>();
+            const signIn = Reflect.get(h.bridge, "signIn");
+            const forget = signIn.forgetJob.bind(signIn);
+            signIn.forgetJob = async (id: string) => {
+              forgetting.resolve();
+              await release.promise;
+              return forget(id);
+            };
+            cleanup = h.port.inbound(daemonCancel(jobID, 6));
+            await forgetting.promise;
+            resume.resolve();
+          } else {
+            const revoked = h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+            resume.resolve();
+            await revoked;
+          }
+          receipt = await h.port.waitForFrame("institutional_navigated_request");
+        }
+        expect(receipt.payload).toMatchObject({ ...tuple, not_dispatched: true });
+        release.resolve();
+        await cleanup;
+        await settle();
+        expect(h.backend.store.unusedInstitutionalRoutes?.[jobID]).toEqual(tuple);
+        expect(h.tabs.updates.some(change => change.properties.url === unspent)).toBe(false);
+        if (boundary === "lost return reply") {
+          // The daemon accepted the return, but the worker never saw the
+          // answer. The new worker has neither a pass nor operator presence.
+          h.backend.store = migrateManagedState(h.backend.store);
+          h = restartWorker(h);
+          await h.bridge.start();
+          await h.port.inbound(hello());
+          const reconcile = await h.port.waitForFrame("institutional_reconcile_request");
+          await h.port.inbound(nativeResult("institutional_reconcile_response", {
+            request_id: reconcile.payload["request_id"], outcome: "reconciled",
+            claims: [{ claim_id: claimID, binding_id: bindingID, candidate_id: candidateID, phase: "bound", tab_id: tabID }],
+          }));
+          receipt = await h.port.waitForFrame("institutional_navigated_request");
+          expect(receipt.payload).toMatchObject({ ...tuple, not_dispatched: true });
+          // Even a live operator and a bound claim do not acknowledge the
+          // receipt. Only the exact unused response allows a new request.
+          await h.idle!.set("active");
+          expect(h.frames().filter(frame => frame.type === "institutional_route_request")).toHaveLength(1);
+          await h.idle!.set("idle");
+        }
+        await h.port.inbound({
+          protocol: "papio-browser/1", type: "institutional_navigated_response", msg_id: "held_unused", job_id: jobID, seq: 7,
+          payload: { request_id: receipt.payload["request_id"], outcome: "unused", claim_id: claimID, binding_id: bindingID },
+        });
+        await settle();
+        expect(h.backend.store.unusedInstitutionalRoutes).toBeUndefined();
+        if (boundary === "recipient cancellation") {
+          await h.idle!.set("active");
+          expect(findByJob(h.backend.store, jobID)).toBeUndefined();
+          expect(h.backend.store.materializations?.[jobID]).toBeUndefined();
+          expect(h.frames().filter(frame => frame.type === "institutional_route_request")).toHaveLength(1);
+          return;
+        }
+      }
+      await settle();
+      expect(h.tabs.snapshot(tabID)?.url).toBe(scaffold);
+      expect(h.backend.store.materializations?.[jobID]).toMatchObject({
+        phase: "bound", tab_id: tabID, binding_id: bindingID, claim_id: claimID,
+      });
+      expect(Reflect.get(findByJob(h.backend.store, jobID)!, "signin_route_at")).toBeUndefined();
+      expect(h.frames().some(frame => frame.type === "institutional_navigated_request" && !frame.payload["not_dispatched"])).toBe(false);
+      expect(h.frames().filter(frame => frame.type === "institutional_route_request")).toHaveLength(issued ? 1 : 0);
+      // The offer has expired, but the grant we already bound is still live.
+      h.clock.now += 60_001;
+      const before = h.port.posted.length;
+      await h.idle!.set("active");
+      const route = await h.port.waitForFrame("institutional_route_request", before);
+      const ordinal = issued ? 2 : 1;
+      expect(route.payload["expected_effect_ordinal"]).toBe(ordinal - 1);
+      if (issued) {
+        expect(route.payload["request_id"]).not.toBe(issued.payload["request_id"]);
+        expect(route.payload["institutional_request_id"]).not.toBe(issued.payload["institutional_request_id"]);
+      }
+      await h.windows!.onBoundsChanged.emit({ id: 1, state: "normal" });
+      await issue(route, 8, ordinal, url);
+      const navigated = await h.port.waitForFrame("institutional_navigated_request", before);
+      expect(navigated.payload).toMatchObject({
+        tab_id: tabID, route_issuance_ordinal: ordinal, effect_ordinal: ordinal,
+        institutional_request_id: route.payload["institutional_request_id"],
+      });
+      expect(navigated.payload["not_dispatched"]).toBeUndefined();
+      expect(heldCandidateClaims(h)).toBe(1);
+      expect(h.frames().filter(frame => frame.type === "institutional_bind_request")).toHaveLength(1);
+      expect(h.frames().filter(frame => frame.type === "institutional_route_request")).toHaveLength(ordinal);
+      expect(h.tabs.updates.some(change => change.properties.url === unspent)).toBe(false);
+      expect(h.tabs.created).toHaveLength(2);
+      expect(h.tabs.updates.filter(update => update.properties.url === url).map(update => update.id)).toEqual([tabID]);
+    });
+
+  test("an unused direct route cannot waive presence for a replacement resolver route", async () => {
+    const { jobID, candidateID, claimID, bindingID } = HELD_CANDIDATE;
+    const tabID = 907;
+    const scaffold = `chrome-extension://test/dist/materialize.html#${bindingID}`;
+    let h = makeHarness({
+      ...emptyStore(),
+      activeJobs: [{
+        ...materializationActiveJob(jobID), provider_hosts: OPEN_AUTH_OFFER_HOSTS, tab_id: tabID, requires_auth: false,
+      }],
+      materializations: {
+        [jobID]: {
+          job_id: jobID, candidate_id: candidateID, materialization_kind: "browser_tab",
+          candidate_expires_at: "2030-01-01T00:00:00Z", phase: "bound", tab_id: tabID,
+          binding_id: bindingID, claim_id: claimID, lease_until: "2030-01-01T00:05:00Z",
+          browser_holder_generation: 1, route_issuance_ordinal: 6, effect_ordinal: 3,
+        },
+      },
+    }, { idle: true });
+    h.idle!.state = "idle";
+    h.tabs.seed({ id: tabID, url: scaffold, active: false });
+    await h.bridge.start();
+    await h.port.inbound(hello());
+    await drainReconcileRequests(h);
+    const request = await h.port.waitForFrame("institutional_route_request");
+    expect(request.payload["expected_effect_ordinal"]).toBe(3);
+    const requestID = request.payload["institutional_request_id"];
+    if (typeof requestID !== "string") throw new Error("missing institutional request ID");
+    const tuple = {
+      claim_id: claimID, binding_id: bindingID, route_issuance_ordinal: 7, effect_ordinal: 4,
+      institutional_request_id: requestID,
+    };
+    await h.port.inbound({
+      protocol: "papio-browser/1", type: "institutional_route_response", msg_id: "resolver_route", job_id: jobID, seq: 5,
+      payload: { ...tuple, request_id: request.payload["request_id"], outcome: "issued", requires_auth: true, url: OPENURL },
+    });
+    const unused = await h.port.waitForFrame("institutional_navigated_request");
+    expect(unused.payload).toMatchObject({ ...tuple, tab_id: tabID, not_dispatched: true });
+    expect(h.tabs.snapshot(tabID)?.url).toBe(scaffold);
+    expect(findByJob(h.backend.store, jobID)?.requires_auth).toBe(true);
+    await h.port.inbound({
+      protocol: "papio-browser/1", type: "institutional_navigated_response", msg_id: "resolver_unused", job_id: jobID, seq: 6,
+      payload: { request_id: unused.payload["request_id"], outcome: "unused", claim_id: claimID, binding_id: bindingID },
+    });
+    await settle();
+    expect(h.frames().filter(frame => frame.type === "institutional_route_request")).toHaveLength(1);
+
+    const before = h.port.posted.length;
+    await h.idle!.set("active");
+    const next = await h.port.waitForFrame("institutional_route_request", before);
+    expect(next.payload["expected_effect_ordinal"]).toBe(4);
+    // Lose the worker, not just its timer. Recovery needs neither the URL
+    // nor another acquire, even if the next handshake lacks the capability.
+    h.idle!.state = "idle";
+    h.backend.store = migrateManagedState(h.backend.store);
+    h = restartWorker(h);
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ features: CLAIM_SURFACE_FEATURES, browser_holder_generation: 1 }));
+    const reconcile = await h.port.waitForFrame("institutional_reconcile_request");
+    await h.port.inbound(nativeResult("institutional_reconcile_response", {
+      request_id: reconcile.payload["request_id"], outcome: "reconciled",
+      claims: [{ claim_id: claimID, binding_id: bindingID, candidate_id: candidateID, phase: "route_issued", tab_id: tabID }],
+    }));
+    await settle();
+    expect(h.port.posted.map(parseBrowserMessage).some(frame =>
+      frame.type === "institutional_navigated_request" || frame.type === "institutional_route_request")).toBe(false);
+    h = restartWorker(h);
+    await h.bridge.start();
+    await h.port.inbound(hello());
+    const recovery = await h.port.waitForFrame("institutional_navigated_request");
+    expect(recovery.payload).toMatchObject({
+      claim_id: claimID, binding_id: bindingID, tab_id: tabID, not_dispatched: true,
+      institutional_request_id: next.payload["institutional_request_id"], route_issuance_ordinal: 8, effect_ordinal: 5,
+    });
+    expect(h.frames().filter(frame => frame.type === "institutional_route_request")).toHaveLength(2);
+    expect(h.tabs.snapshot(tabID)?.url).toBe(scaffold);
+  });
+
+  test("an absent permit on a lost request leaves the same key for a gated retry", async () => {
+    const { jobID, candidateID, claimID, bindingID } = HELD_CANDIDATE;
+    const tabID = 908;
+    const requestID = "lost_request_01";
+    const h = makeHarness({
+      ...emptyStore(),
+      activeJobs: [{ ...materializationActiveJob(jobID), tab_id: tabID, requires_auth: true }],
+      materializations: {
+        [jobID]: {
+          job_id: jobID, candidate_id: candidateID, materialization_kind: "browser_tab",
+          candidate_expires_at: "2030-01-01T00:00:00Z", phase: "bound", tab_id: tabID,
+          binding_id: bindingID, claim_id: claimID, lease_until: "2030-01-01T00:05:00Z",
+          browser_holder_generation: 1, institutional_request_id: requestID, expected_effect_ordinal: 0,
+        },
+      },
+      unusedInstitutionalRoutes: {
+        [jobID]: {
+          claim_id: claimID, binding_id: bindingID, tab_id: tabID, institutional_request_id: requestID,
+          route_issuance_ordinal: 1, effect_ordinal: 1,
+        },
+      },
+    }, { idle: true });
+    h.idle!.state = "idle";
+    h.tabs.seed({ id: tabID, url: `chrome-extension://test/dist/materialize.html#${bindingID}`, active: false });
+    await h.bridge.start();
+    await h.port.inbound(hello());
+    const report = await h.port.waitForFrame("institutional_navigated_request");
+    await drainReconcileRequests(h);
+    const before = h.timers.length;
+    await h.port.inbound({
+      protocol: "papio-browser/1", type: "institutional_navigated_response", msg_id: "unused_stale", job_id: jobID, seq: 7,
+      payload: { request_id: report.payload["request_id"], outcome: "stale" },
+    });
+    await settle();
+    const retry = h.timers.slice(before).find(timer => timer.ms === 1_000);
+    if (!retry) throw new Error("missing gated retry");
+    h.clock.now += retry.ms;
+    await retry.fn();
+    await settle();
+    expect(h.frames().some(frame => frame.type === "institutional_route_request")).toBe(false);
+    expect(h.backend.store.materializations?.[jobID]).toMatchObject({
+      phase: "bound", tab_id: tabID, institutional_request_id: requestID, expected_effect_ordinal: 0,
+    });
+    await h.idle!.set("active");
+    const request = await h.port.waitForFrame("institutional_route_request");
+    expect(request.payload).toMatchObject({ institutional_request_id: requestID, expected_effect_ordinal: 0 });
+  });
+
+  test("a decisive probe after the agent's PDF and adoption wakes an ordinary offer without clearing the wall", async () => {
+    const { h, wall, returnedAt } = await returned("agent");
+    await finishReceiptDownload(h, 901, filename);
+    expect(h.frames().find(frame => frame.type === "download_complete")?.payload).toMatchObject({
+      download_id: 901, producer: { effect_kind: "generic_drive", drive_attempt_id: "attempt-001" },
+    });
+    await h.port.inbound({ protocol: "papio-browser/1", type: "ack", msg_id: "return_adoption", job_id: owner, seq: 4, payload: {} });
+    expect(findByJob(h.backend.store, owner)).toBeUndefined();
+    // The terminal-materialization sweep also sends cancel for ready jobs.
+    await h.port.inbound(daemonCancel(owner, 5));
+    await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    // Neither the original warm evidence nor a delayed answer from the
+    // moment of return is a post-return observation.
+    await h.bridge.recordFreshSessionEvidence({ ...freshEvidence(h, EVIDENCED_ORIGIN), observedAt: returnedAt });
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, otherOrigin));
+    await settle();
+    expect(findByJob(h.backend.store, peer)).toMatchObject({ tab_id: -1, status: "queued" });
+    h.clock.now += 4 * 60_000;
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await settle();
+    expect(trackedTab(h, peer)).toBeGreaterThanOrEqual(0);
+    expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(wall);
+    expect(h.tabs.reloaded).toEqual([]);
+    await offerRequiringAuth(h, "job_return_next", OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    expect(trackedTab(h, "job_return_next")).toBe(-1);
+  });
+
+  test("a generic PDF after the probe wakes a held candidate only on the worker's exact download ID", async () => {
+    const { h, wall } = await returned();
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+    await settle();
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN, "live_tab"));
+    // A different ID can complete with the right name. It is not our call.
+    await finishReceiptDownload(h, 902, filename);
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(0);
+    await finishReceiptDownload(h, 901, filename);
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(1);
+    expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(wall);
+    // A sign-out while the claim is in flight must win over the earlier pass.
+    const request = h.frames().find(frame => frame.type === "institutional_claim_request")!;
+    const { jobID, candidateID, claimID, bindingID } = HELD_CANDIDATE;
+    const reply = institutionalClaimResponse(jobID, candidateID, claimID, bindingID) as { payload: Record<string, unknown> };
+    reply.payload["request_id"] = request.payload["request_id"];
+    await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+    await h.port.inbound(reply);
+    await settle();
+    expect(h.backend.store.materializations?.[jobID]).toMatchObject({ phase: "claimed", tab_id: -1 });
+    expect(h.tabs.created).toHaveLength(1);
+  });
+
+  test("a manual PDF in the returned tab and an adoption ack cannot waive presence", async () => {
+    const { h, tab } = await returned("manual");
+    await h.downloads.onCreated.emit({ id: 903, tabId: tab, url: pdf });
+    await finishReceiptDownload(h, 903, filename);
+    expect(h.frames().some(frame => frame.type === "download_complete" && frame.job_id === owner)).toBe(true);
+    await h.port.inbound({ protocol: "papio-browser/1", type: "ack", msg_id: "return_manual", job_id: owner, seq: 4, payload: {} });
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    await settle();
+    expect(findByJob(h.backend.store, peer)).toMatchObject({ tab_id: -1, status: "queued" });
+  });
+
+  test("the accepted generic PDF cannot help a probe that crosses sign-out", async () => {
+    const { h } = await returned();
+    await finishReceiptDownload(h, 901, filename);
+    await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    const allowed = Promise.withResolvers<boolean>();
+    h.deps.permissions.contains = () => allowed.promise;
+    const probing = h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    h.deps.permissions.contains = async () => true;
+    await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+    allowed.resolve(true);
+    await probing;
+    // Even a later live observation cannot revive a pre-logout transfer.
+    h.clock.now += 1_000;
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await settle();
+    expect(findByJob(h.backend.store, peer)).toMatchObject({ tab_id: -1, status: "queued" });
+  });
+
+  test("a non-PDF completion does not open the queue even with a matching name and ID", async () => {
+    const { h } = await returned();
+    h.downloads.items.set(901, { id: 901, state: "complete", filename, fileSize: 91, mime: "text/html" });
+    await h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(0);
+  });
+
+  for (const change of ["new wall", "sign-out", "cancel", "rejected result", "takeover", "new holder"] as const)
+    test(`a delayed generic success after ${change} does not waive presence`, async () => {
+      const { h, tab } = await returned();
+      const pending = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      stubCorrelatedRequests(h.bridge, async (type, payload) => {
+        if (type === "provider_drive_epoch_result_request") {
+          pending.resolve();
+          await resume.promise;
+        }
+        return { kind: "response", payload: {
+          ...payload as Record<string, unknown>, outcome: change === "rejected result" ? "stale" : "applied",
+        } };
+      });
+      const done = finishReceiptDownload(h, 901, filename);
+      await pending.promise;
+      if (change === "new wall") await Reflect.get(h.bridge, "recordSignInWall").call(h.bridge, EVIDENCED_ORIGIN);
+      if (change === "sign-out") await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+      if (change === "cancel") await h.port.inbound(daemonCancel(owner, 3));
+      if (change === "takeover") h.tabs.patch(tab, { pinned: true });
+      if (change === "new holder") await h.port.inbound(hello(2));
+      resume.resolve();
+      await done;
+      h.clock.now += 1_000;
+      await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+      await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+      await settle();
+      expect(findByJob(h.backend.store, peer)).toMatchObject({ tab_id: -1, status: "queued" });
+    });
+
+  for (const change of ["restart", "expiry", "cancel", "denied resolver permission"] as const)
+    test(`a fresh probe cannot reuse the completed PDF after ${change}`, async () => {
+      let { h } = await returned();
+      await finishReceiptDownload(h, 901, filename);
+      if (change === "restart") {
+        h = restartWorker(h);
+        await h.bridge.start();
+        await h.port.inbound(hello());
+      } else if (change === "expiry") h.clock.now += 30 * 60_000;
+      else if (change === "cancel") await h.bridge.requestCancel(owner);
+      else h.deps.permissions.contains = async () => false;
+      await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+      h.deps.permissions.contains = async () => true;
+      await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+      await settle();
+      expect(heldCandidateClaims(h)).toBe(0);
+    });
+
+  for (const early of ["exact ID", "same blob, different ID"] as const)
+    test(`an agent save with an early terminal event and ack waits for the API ID: ${early}`, async () => {
+      let releases = 0;
+      const reports = (h: Harness) => h.frames().filter(frame => frame.job_id === owner && frame.type === "download_complete");
+      const { h, wall } = await returned("agent", {
+        release: async () => { releases++; },
+        async beforeID(h, id) {
+          const first = early === "exact ID" ? id : id + 1;
+          await h.downloads.onCreated.emit({ ...h.downloads.items.get(id)!, id: first });
+          await finishReceiptDownload(h, first, filename);
+          await h.port.inbound({ protocol: "papio-browser/1", type: "ack", msg_id: "early_ack", job_id: owner, seq: 7, payload: {} });
+          await settle();
+          expect(reports(h)).toEqual([]);
+          expect(trackedTab(h, owner)).toBeGreaterThanOrEqual(0);
+        },
+      });
+      if (early !== "exact ID") {
+        expect(reports(h)).toEqual([]);
+        expect(releases).toBe(0);
+        await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+        await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+        await settle();
+        expect(trackedTab(h, peer)).toBe(-1);
+        await finishReceiptDownload(h, 901, filename);
+      }
+      expect(reports(h).map(frame => frame.payload["download_id"])).toEqual([901]);
+      expect(reports(h)[0]!.payload["producer"]).toMatchObject({ effect_kind: "generic_drive", drive_attempt_id: "attempt-001" });
+      await finishReceiptDownload(h, 901, filename);
+      expect(reports(h)).toHaveLength(1);
+      expect(releases).toBe(1);
+      await h.port.inbound({ protocol: "papio-browser/1", type: "ack", msg_id: "adopted_blob", job_id: owner, seq: 8, payload: {} });
+      expect(findByJob(h.backend.store, owner)).toBeUndefined();
+      if (early === "exact ID") {
+        await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+        await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+      }
+      await settle();
+      expect(trackedTab(h, peer)).toBeGreaterThanOrEqual(0);
+      expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(wall);
+    });
+
+  test("an exact viewer save without an accepted generic result or adapter receipt cannot waive presence", async () => {
+    const { h, tab, wall } = await returned("manual");
+    await h.tabs.completeNavigation(tab, pdf);
+    await settle();
+    expect(h.downloads.started.map(entry => entry.url)).toEqual([pdf]);
+    await finishReceiptDownload(h, 901, filename);
+    expect(h.frames().filter(frame => frame.type === "download_complete" && frame.job_id === owner)
+      .map(frame => frame.payload)).toEqual([{ download_id: 901, filename: "paper.pdf", size_bytes: 91 }]);
+    await h.port.inbound({ protocol: "papio-browser/1", type: "ack", msg_id: "adopted_viewer", job_id: owner, seq: 4, payload: {} });
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    await settle();
+    expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(wall);
+    expect(findByJob(h.backend.store, peer)).toMatchObject({ tab_id: -1, status: "queued" });
+  });
+
+  test("a replacement that first requires auth loses its borrowed pass during tab lookup", async () => {
+    const { h } = await returned("generic", undefined, helloAck({
+      features: [...CLAIM_SURFACE_FEATURES.filter(feature => feature !== "handoff_link_v1"), "provider_drive_epoch_v1"],
+      resolver_origins: [EVIDENCED_ORIGIN, otherOrigin], browser_holder_generation: 1,
+    }));
+    await finishReceiptDownload(h, 901, filename);
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    const stale: ActiveJob = {
+      job_id: peer, tab_id: 4242, status: "accepted", offered_at: h.clock.now - 1000,
+      expires_at: h.clock.now + 60_000, provider_hosts: ["other.example.edu"],
+      access_mode: "assisted", institution_origin: otherOrigin,
+    };
+    await Reflect.get(h.bridge, "update").call(h.bridge, (store: StoreShape) =>
+      ({ ...store, activeJobs: [...store.activeJobs, stale] }));
+    const query = h.tabs.query.bind(h.tabs);
+    let signedOut = false;
+    h.tabs.query = async options => {
+      if (!signedOut && Object.keys(options).length === 0) {
+        signedOut = true;
+        await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+      }
+      return query(options);
+    };
+    await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    expect(signedOut).toBe(true);
+    expect(h.tabs.created).toHaveLength(1);
+    expect(findByJob(h.backend.store, peer)).toMatchObject({
+      status: "queued", tab_id: -1, requires_auth: true, access_mode: "delegated",
+      institution_origin: EVIDENCED_ORIGIN, offered_at: h.clock.now,
+    });
+  });
+
+  test("cancel revokes every pending opening for the recipient but leaves a sibling's pass intact", async () => {
+    const { h } = await returned();
+    await finishReceiptDownload(h, 901, filename);
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    const recipient: ActiveJob = {
+      job_id: peer, tab_id: -1, status: "accepted", offered_at: h.clock.now,
+      expires_at: h.clock.now + 60_000, provider_hosts: OPEN_AUTH_OFFER_HOSTS,
+      requires_auth: true, access_mode: "delegated", institution_origin: EVIDENCED_ORIGIN,
+    };
+    const sibling = { ...recipient, job_id: "job_return_sibling" };
+    await Reflect.get(h.bridge, "update").call(h.bridge, (store: StoreShape) =>
+      ({ ...store, activeJobs: [...store.activeJobs, recipient, sibling] }));
+    const fence = (job: ActiveJob): (() => boolean) => Reflect.get(h.bridge, "signInPassFence").call(h.bridge, job);
+    const first = fence(recipient), second = fence(recipient), other = fence(sibling);
+    expect([first(), second(), other()]).toEqual([true, true, true]);
+    const forgetting = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const signIn = Reflect.get(h.bridge, "signIn");
+    const forget = signIn.forgetJob.bind(signIn);
+    signIn.forgetJob = async (id: string) => {
+      forgetting.resolve();
+      await resume.promise;
+      return forget(id);
+    };
+    const cancelled = h.port.inbound(daemonCancel(peer, 6));
+    await forgetting.promise;
+    try {
+      expect([first(), second(), fence(recipient)(), other()]).toEqual([false, false, false, true]);
+    } finally {
+      resume.resolve();
+      await cancelled;
+    }
+    expect(other()).toBe(true);
+  });
+});
 
 describe("held sign-in wake recovery", () => {
   for (const wake of ["onBoundsChanged", "onCreated", "keepalive"] as const)

@@ -333,11 +333,33 @@ Consequences, by owner:
    the first form of this amendment, which trusted library-site evidence and
    had no per-institution latch, opened four sign-in tabs for one institution
    (`dev/live-cohort.md`, "Agent actions v2: first live runs").
+
+   *Amended 2026-12-30, opening after sign-in:* Approval on another device
+   can leave the browser idle. In delegated mode only, the worker may open
+   the next handoff without waiting for the operator to return. The wall
+   still stands.
+
+   The paper that met the latest wall must return from the identity provider.
+   *papio* must then confirm a successful PDF download by the exact browser
+   download ID on the generic path or by the packaged adapter's receipt.
+   An independent check of the exact resolver origin must also find a live
+   session after the return. Either event can come first, but a late reply
+   to an earlier check does not count.
+
+   The exception lasts at most 30 minutes from the return in the same worker
+   and holder generation. A new wall, sign-out or cancellation of the live
+   job ends it. Normal cleanup after adoption does not.
+
+   Only the presence check for opening changes. The worker grants no
+   entitlement, reloads no page and still allows only one unresolved sign-in.
+
    *Amended 2026-12-30:* the wait can start on a stale request.
    A confirmed stale request can use the same single retry even before
    the first redirect. Other errors require progress and a readable page
-   that names the failure. A code prompt or a request for phone approval
-   keeps the wait open. A silent redirect alone proves no failure.
+   that names the failure. A silent redirect alone proves no failure.
+
+   A code prompt or a request for phone approval keeps the wait open.
+
    *Amended 2026-12-11, second note:* that one re-issue failed again, because
    an identity provider whose own session cookie is old answers every later
    sign-in with the same stale page until that host's cookies go. Immediately

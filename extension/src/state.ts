@@ -381,6 +381,12 @@ export interface MaterializationCorrelation {
   retry_after?: number;
 }
 
+/** A receipt survives cancellation of the job and its scaffold. No route URL
+ * or authority to navigate belongs in this outbox. */
+export type UnusedInstitutionalRoute = Required<Pick<MaterializationCorrelation,
+  "claim_id" | "binding_id" | "tab_id" | "route_issuance_ordinal" | "effect_ordinal" | "institutional_request_id"
+>>;
+
 export type MaterializationEvent =
   | { type: "offer"; correlation: MaterializationCorrelation }
   | { type: "claiming" }
@@ -399,6 +405,7 @@ export type MaterializationEvent =
       type: "route_prepared";
       institutional_request_id: string;
       expected_effect_ordinal: number;
+      track_unused?: true;
     }
   | {
       type: "route_issued";
@@ -408,6 +415,8 @@ export type MaterializationEvent =
     }
   | { type: "navigating" }
   | { type: "navigated" }
+  | { type: "return_unused"; route: UnusedInstitutionalRoute }
+  | { type: "unused"; route: UnusedInstitutionalRoute }
   | { type: "retry_route"; tab_id?: number }
   | { type: "retry_claim"; attempt: number; retry_after?: number }
   | { type: "retry_bind"; attempt: number; retry_after?: number }
@@ -548,6 +557,8 @@ const MATERIALIZATION_TRANSITIONS: Readonly<
   route_issued: ["bound"],
   navigating: ["route_issued"],
   navigated: ["navigating", "navigated"],
+  return_unused: ["route_issued", "navigating"],
+  unused: ["bound", "route_issued"],
   retry_route: ["route_issued", "navigating", "failed"],
   retry_claim: ["offered", "claiming", "failed"],
   retry_bind: ["claimed", "bound"],
@@ -710,7 +721,10 @@ export function reduceMaterialization(
       next.tab_id = event.tab_id;
       break;
     case "reconcile_tab":
-      if (!Number.isInteger(event.tab_id) || event.tab_id < 0) return store;
+      // An issued permit names its original tab, even if a duplicate
+      // scaffold for the binding appears on the next handshake.
+      if (current.phase === "route_issued" || store.unusedInstitutionalRoutes?.[jobID] ||
+          !Number.isInteger(event.tab_id) || event.tab_id < 0) return store;
       next.tab_id = event.tab_id;
       break;
     case "scaffold_lost":
@@ -723,8 +737,9 @@ export function reduceMaterialization(
       delete next.retry_after;
       delete next.retry_attempts;
       break;
-    case "route_prepared":
+    case "route_prepared": {
       if (
+        store.unusedInstitutionalRoutes?.[jobID] ||
         !validMaterializationID(event.institutional_request_id) ||
         !Number.isSafeInteger(event.expected_effect_ordinal) ||
         event.expected_effect_ordinal < 0
@@ -732,7 +747,29 @@ export function reduceMaterialization(
         return store;
       next.institutional_request_id = event.institutional_request_id;
       next.expected_effect_ordinal = event.expected_effect_ordinal;
+      // Write ahead of the native call. If the worker dies here, only an
+      // exact unused result can confirm that the daemon spent these ordinals.
+      if (event.track_unused) {
+        const routeOrdinal = (current.route_issuance_ordinal ?? 0) + 1;
+        const effectOrdinal = event.expected_effect_ordinal + 1;
+        if (!current.claim_id || !current.binding_id || current.tab_id < 0 ||
+            current.route_replay_ordinal !== undefined ||
+            event.expected_effect_ordinal !== (current.effect_ordinal ?? 0) ||
+            !Number.isSafeInteger(routeOrdinal) || !Number.isSafeInteger(effectOrdinal)) return store;
+        store = {
+          ...store,
+          unusedInstitutionalRoutes: {
+            ...store.unusedInstitutionalRoutes,
+            [jobID]: {
+              claim_id: current.claim_id, binding_id: current.binding_id, tab_id: current.tab_id,
+              institutional_request_id: event.institutional_request_id,
+              route_issuance_ordinal: routeOrdinal, effect_ordinal: effectOrdinal,
+            },
+          },
+        };
+      }
       break;
+    }
     case "route_issued": {
       if (
         !Number.isInteger(event.route_issuance_ordinal) ||
@@ -758,6 +795,33 @@ export function reduceMaterialization(
       next.effect_ordinal = event.effect_ordinal;
       delete next.route_replay_ordinal;
       next.phase = "route_issued";
+      break;
+    }
+    case "return_unused":
+    case "unused": {
+      const route = event.route;
+      if (current.claim_id !== route.claim_id || current.binding_id !== route.binding_id ||
+          current.tab_id !== route.tab_id || current.institutional_request_id !== route.institutional_request_id) return store;
+      if (current.phase === "bound") {
+        if (store.unusedInstitutionalRoutes?.[jobID] !== route || current.route_replay_ordinal !== undefined ||
+            current.expected_effect_ordinal !== (current.effect_ordinal ?? 0) ||
+            route.effect_ordinal !== (current.effect_ordinal ?? 0) + 1 ||
+            route.route_issuance_ordinal !== (current.route_issuance_ordinal ?? 0) + 1) return store;
+        next.route_issuance_ordinal = route.route_issuance_ordinal;
+        next.effect_ordinal = route.effect_ordinal;
+      } else if (current.route_issuance_ordinal !== route.route_issuance_ordinal ||
+                 current.effect_ordinal !== route.effect_ordinal) return store;
+      // A final fence can fail during the navigating save. Recovery must
+      // never mistake that write for a dispatched navigation.
+      next.phase = event.type === "return_unused" ? "route_issued" : "bound";
+      if (event.type === "unused") {
+        // The daemon consumed both ordinals. Only the request key retires.
+        delete next.institutional_request_id;
+        delete next.expected_effect_ordinal;
+        delete next.route_replay_ordinal;
+        delete next.retry_attempts;
+        delete next.retry_after;
+      }
       break;
     }
     case "navigating":
@@ -854,6 +918,8 @@ export function reduceMaterialization(
     activeJobs: store.activeJobs.map((job) => {
       if (job.job_id !== jobID) return job;
       const boundJob = tabSync ? { ...job, tab_id: tabID } : job;
+      // Retire the sign-in reservation in the same save as its receipt.
+      if (event.type === "return_unused") return { ...boundJob, signin_route_at: undefined };
       if (navigationAuthorized && job.status === "queued")
         return { ...boundJob, status: "accepted", engagement_required: false };
       // `auth_pending` is the record that THIS surface met a sign-in wall, and
@@ -908,6 +974,8 @@ export interface StoreShape {
   /** URL-free daemon claim/binding ledger for explicit browser-tab
    * materialization. Response URLs are intentionally absent. */
   materializations?: Record<string, MaterializationCorrelation>;
+  /** Exact undispatched requests by job, including jobs since cancelled. */
+  unusedInstitutionalRoutes?: Record<string, UnusedInstitutionalRoute>;
   /** URL-free terms effect correlations. No URL, path, or provider text is
    * persisted; only opaque daemon-minted IDs and the deterministic authority
    * digest survive restart. */
@@ -1677,6 +1745,22 @@ function migratedMaterializations(
   return Object.keys(out).length === 0 ? undefined : out;
 }
 
+function migratedUnusedRoutes(value: unknown): StoreShape["unusedInstitutionalRoutes"] {
+  if (!isRecord(value)) return undefined;
+  const out: Record<string, UnusedInstitutionalRoute> = {};
+  for (const [jobID, route] of Object.entries(value)) {
+    if (!validMaterializationID(jobID) || !isRecord(route)) continue;
+    const { claim_id, binding_id, tab_id, route_issuance_ordinal, effect_ordinal, institutional_request_id } = route;
+    if (!validMaterializationID(claim_id) || !validMaterializationID(binding_id) ||
+        !validMaterializationID(institutional_request_id) ||
+        !isFiniteNumber(tab_id) || !Number.isSafeInteger(tab_id) || tab_id < 0 ||
+        !isFiniteNumber(route_issuance_ordinal) || !Number.isSafeInteger(route_issuance_ordinal) || route_issuance_ordinal < 1 ||
+        !isFiniteNumber(effect_ordinal) || !Number.isSafeInteger(effect_ordinal) || effect_ordinal < 1) continue;
+    out[jobID] = { claim_id, binding_id, tab_id, route_issuance_ordinal, effect_ordinal, institutional_request_id };
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 function migratedString(value: unknown): string | null | undefined {
   if (value === null) return null;
   return typeof value === "string" && !isURLLike(value) ? value : undefined;
@@ -1755,6 +1839,8 @@ function migratedState(raw: UnknownRecord): StoreShape {
   const materializations = migratedMaterializations(raw.materializations);
   if (materializations !== undefined)
     output.materializations = materializations;
+  const unusedRoutes = migratedUnusedRoutes(raw.unusedInstitutionalRoutes);
+  if (unusedRoutes !== undefined) output.unusedInstitutionalRoutes = unusedRoutes;
   const termsEffects = migratedTermsEffects(raw.termsEffects);
   if (termsEffects !== undefined) output.termsEffects = termsEffects;
   const blockedProviderHosts = migratedHosts(raw.blockedProviderHosts);

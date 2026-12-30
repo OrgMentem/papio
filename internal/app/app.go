@@ -1048,16 +1048,20 @@ func rankEvidenceWithUpgrades(rankEvidence string, c resolver.Candidate) string 
 }
 
 // landingSeed is a landing page worth checking for citation_pdf_url,
-// captured in fetchCandidates from a candidate that just failed
-// permanently. It carries enough of the parent candidate to build a
-// fetchable derivative without re-running source policy or budget lookups:
-// the derived candidate is the same observation reached a second way, not a
-// new one.
+// captured in fetchCandidates after a failure, suppression or deferred
+// identity review. Each source keeps its own budget and provenance.
 type landingSeed struct {
-	landingURL  string
-	parent      resolver.Candidate
-	parentKey   string
-	candidateID int64 // nonzero while a failed parent still needs settlement
+	parent          resolver.Candidate
+	parentKey       string
+	candidateID     int64 // nonzero while a failed parent still needs settlement
+	reviewAlternate bool  // the parent's file-specific claims do not apply
+}
+
+// A landing read belongs to the pass, not to the first source that asked for
+// it. Cache misses and failures too. Never persist the advertised URL.
+type landingRead struct {
+	pdfURL    string
+	retryable bool
 }
 
 // landingDerivedEventKind durably records that a landing page produced a
@@ -1077,55 +1081,47 @@ const landingReadEventKind = "job.landing_read"
 // time. One GET per unique landing URL per pass; fetchCandidates calls this
 // first to re-derive pending candidates (see rederivableLandingSeeds), then
 // whenever the queue drains with new permanent failures, including failures
-// from the sibling and LibKey hops. A hit inserts a
-// derived candidate that inherits its parent's source, access basis,
-// version, reuse license and identity confidence, so ranking, budgets and
-// source policy still apply to it exactly as they did to the parent — this
-// is the same candidate reached a second way, never a new resolver source.
-func (s *Service) expandLandingSeeds(ctx context.Context, row *job.Row, live map[string]resolver.Candidate, seeds []landingSeed, plan *retryPlan) (bool, error) {
+// from the sibling and LibKey hops. A failed link may have another route
+// to the same copy. After an identity review, however, the page offers an
+// alternative copy, not evidence of its version or reuse license.
+func (s *Service) expandLandingSeeds(ctx context.Context, row *job.Row, live map[string]resolver.Candidate, seeds []landingSeed, reads map[string]landingRead, plan *retryPlan) (bool, error) {
 	if len(seeds) == 0 {
 		return false, nil
-	}
-	// Only resolver-produced candidates reappear in live every pass — a
-	// landing-derived one never does, because no resolver ever produces it
-	// (see rederivableLandingSeeds, which re-adds it from the durable
-	// landing_derived event instead). So tried is scoped to this pass only:
-	// it guards a citation_pdf_url tag that just points back at a URL
-	// already live this pass, resolver-supplied or derived earlier in this
-	// same loop. What actually stops this job from re-deriving and
-	// re-inserting the same dead link on every future pass forever is
-	// InsertCandidates' (job_id, url_key) dedupe in the store, not this map.
-	tried := make(map[string]bool, len(live))
-	for _, c := range live {
-		tried[c.URL] = true
 	}
 	inserted := false
 	for _, seed := range seeds {
 		if err := s.Pause.Check(ctx); err != nil {
 			return inserted, err
 		}
-		pdfURL, err := s.LandingReader.PDFURLFor(ctx, seed.landingURL)
-		if ctx.Err() != nil {
-			return inserted, ctx.Err()
+		read, cached := reads[seed.parent.Landing]
+		if !cached {
+			pdfURL, err := s.LandingReader.PDFURLFor(ctx, seed.parent.Landing)
+			if ctx.Err() != nil {
+				return inserted, ctx.Err()
+			}
+			if delay, temporary := resolver.Temporary(err); temporary {
+				read.retryable = true
+				plan.observeCandidateTemporary(s.Now(), delay, s.RetryDelay)
+			} else if err == nil {
+				// Cache the page, not route eligibility. The live candidate
+				// key below deduplicates the upgraded URL per source.
+				read.pdfURL = pdfURL
+			}
+			reads[seed.parent.Landing] = read
 		}
-		delay, temporary := resolver.Temporary(err)
 		if err := s.Jobs.RecordEvent(ctx, row.ID, landingReadEventKind, map[string]any{
-			"parent_url_key": seed.parentKey, "retryable": temporary,
+			"parent_url_key": seed.parentKey, "retryable": read.retryable, "review_alternate": seed.reviewAlternate,
 		}); err != nil {
 			return inserted, err
 		}
-		if temporary {
-			plan.observeCandidateTemporary(s.Now(), delay, s.RetryDelay)
-		}
-		if err != nil {
-			// Conflicting tags are permanent; an unreadable page is not.
-			continue
-		}
-		if pdfURL == "" || tried[pdfURL] {
+		if read.pdfURL == "" {
 			continue
 		}
 		derived := seed.parent
-		derived.URL = pdfURL
+		derived.URL = read.pdfURL
+		if seed.reviewAlternate {
+			derived.Version, derived.ReuseLicense = resolver.VersionUnknown, "unknown"
+		}
 		// The binding is about the parent's file. This is a different one.
 		derived.ISBNBinding = nil
 		derived.Landing = ""
@@ -1134,8 +1130,12 @@ func (s *Service) expandLandingSeeds(ctx context.Context, row *job.Row, live map
 		derived.RequestHeaders = nil
 		persisted, derivedLive := candidateRows(row, []resolver.Candidate{derived},
 			[]string{"derived=citation_pdf_url url_key=" + seed.parentKey})
+		if _, exists := live[persisted[0].URLKey]; exists {
+			continue // another parent from this source already supplied this route
+		}
 		n, err := s.Jobs.InsertCandidatesWithEvent(ctx, row.ID, persisted, landingDerivedEventKind, map[string]any{
 			"derived": "citation_pdf_url", "parent_url_key": seed.parentKey, "url_key": persisted[0].URLKey,
+			"review_alternate": seed.reviewAlternate,
 		})
 		if err != nil {
 			return inserted, err
@@ -1149,7 +1149,6 @@ func (s *Service) expandLandingSeeds(ctx context.Context, row *job.Row, live map
 		// find nothing, and mark a perfectly revivable candidate skipped.
 		for key, c := range derivedLive {
 			live[key] = c
-			tried[c.URL] = true
 		}
 		if n == 0 {
 			continue
@@ -1201,9 +1200,17 @@ func (s *Service) rederivableLandingSeeds(ctx context.Context, row *job.Row, liv
 		return nil, nil, err
 	}
 	pendingDerived := make(map[string]bool)
-	pendingReads := make(map[string]bool)
-	seenLanding := make(map[string]bool)
+	pendingReads := make(map[string]bool) // parent key -> whether this is a review alternate
+	seeded := make(map[string]bool)
 	var seeds []landingSeed
+	addSeed := func(parentKey string, alternate bool) {
+		parent, ok := live[parentKey]
+		if !ok || seeded[parentKey] {
+			return
+		}
+		seeded[parentKey] = true
+		seeds = append(seeds, landingSeed{parent: parent, parentKey: parentKey, reviewAlternate: alternate})
+	}
 	for _, event := range events {
 		kind, _ := event["kind"].(string)
 		if kind != landingDerivedEventKind && kind != landingReadEventKind {
@@ -1211,8 +1218,13 @@ func (s *Service) rederivableLandingSeeds(ctx context.Context, row *job.Row, liv
 		}
 		detail, _ := event["detail"].(map[string]any)
 		parentKey, _ := detail["parent_url_key"].(string)
+		alternate, _ := detail["review_alternate"].(bool)
 		if kind == landingReadEventKind {
-			pendingReads[parentKey], _ = detail["retryable"].(bool)
+			if retryable, _ := detail["retryable"].(bool); retryable {
+				pendingReads[parentKey] = alternate
+			} else {
+				delete(pendingReads, parentKey)
+			}
 			continue
 		}
 		derivedKey, _ := detail["url_key"].(string)
@@ -1237,20 +1249,10 @@ func (s *Service) rederivableLandingSeeds(ctx context.Context, row *job.Row, liv
 			continue // already acquired, invalid, or skipped: settled, not our concern
 		}
 		pendingDerived[derivedKey] = true
-		parent, ok := live[parentKey]
-		if !ok || seenLanding[parent.Landing] {
-			continue // this pass's resolvers no longer reproduce the parent, or it is already seeded
-		}
-		seenLanding[parent.Landing] = true
-		seeds = append(seeds, landingSeed{landingURL: parent.Landing, parent: parent, parentKey: parentKey})
+		addSeed(parentKey, alternate)
 	}
-	for parentKey, pending := range pendingReads {
-		parent, ok := live[parentKey]
-		if !pending || !ok || seenLanding[parent.Landing] {
-			continue
-		}
-		seenLanding[parent.Landing] = true
-		seeds = append(seeds, landingSeed{landingURL: parent.Landing, parent: parent, parentKey: parentKey})
+	for parentKey, alternate := range pendingReads {
+		addSeed(parentKey, alternate)
 	}
 	return seeds, pendingDerived, nil
 }
@@ -2429,7 +2431,27 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 	libKeyTried := false
 	hopTried := false
 	landingSeeds := make([]landingSeed, 0, 1)
-	seenLanding := map[string]bool{}
+	landingReads := make(map[string]landingRead)
+	// Ordinary failed or suppressed links share one recovery route. A
+	// review must neither claim that route nor lose its own source's chance
+	// to fetch the alternative if the other source's gate closes.
+	ordinaryLanding := make(map[string]bool)
+	seedLanding := func(stored *job.Candidate, candidate resolver.Candidate, settleID int64, alternate bool) bool {
+		if s.LandingReader == nil || candidate.AccessBasis != resolver.AccessOpen || candidate.Landing == "" {
+			return false
+		}
+		if !alternate {
+			if ordinaryLanding[candidate.Landing] {
+				return false
+			}
+			ordinaryLanding[candidate.Landing] = true
+		}
+		landingSeeds = append(landingSeeds, landingSeed{
+			parent: candidate, parentKey: stored.URLKey, candidateID: settleID, reviewAlternate: alternate,
+		})
+		return true
+	}
+	reviewed := make(map[reviewRequest]reviewObservation)
 	skips := suppressionSummary{}
 	// Every park or exhaustion this pass reaches reads the summary from ctx
 	// (s.park, parkForRetry, the delivery and review parks); the map is
@@ -2455,12 +2477,7 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 		if err := noteOARoute(stored, candidate); err != nil {
 			return err
 		}
-		if candidate.Landing != "" && !seenLanding[candidate.Landing] {
-			seenLanding[candidate.Landing] = true
-			landingSeeds = append(landingSeeds, landingSeed{
-				landingURL: candidate.Landing, parent: candidate, parentKey: stored.URLKey,
-			})
-		}
+		seedLanding(stored, candidate, 0, false)
 		return nil
 	}
 	// R9 probe revival: a due probe resets exactly one suppressed candidate
@@ -2474,9 +2491,7 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 	// landing-derived candidate an earlier pass inserted that is still
 	// pending or retryable (see rederivableLandingSeeds for why this can't
 	// wait for the exhaustion boundary below: that row is next out of
-	// NextPendingCandidate, not last). seenLanding is pre-marked so a
-	// same-pass candidate failure sharing that landing URL never issues a
-	// second GET for it.
+	// NextPendingCandidate, not last). Later batches reuse these reads.
 	pendingDerived := map[string]bool{}
 	if s.LandingReader != nil {
 		reseeds, derived, err := s.rederivableLandingSeeds(ctx, row, live)
@@ -2485,9 +2500,11 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 		}
 		pendingDerived = derived
 		for _, seed := range reseeds {
-			seenLanding[seed.landingURL] = true
+			if !seed.reviewAlternate {
+				ordinaryLanding[seed.parent.Landing] = true
+			}
 		}
-		if _, err := s.expandLandingSeeds(ctx, row, live, reseeds, &plan); err != nil {
+		if _, err := s.expandLandingSeeds(ctx, row, live, reseeds, landingReads, &plan); err != nil {
 			return err
 		}
 	}
@@ -2507,9 +2524,8 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			// resolver link) and still parked 38 times over 3 days because an
 			// unrelated resolver gate kept declaring the pass "not exhausted
 			// yet". Drain each batch before the next hop or retry decision.
-			// seenLanding spans all batches, so a later hop adds only new pages.
 			if s.LandingReader != nil && len(landingSeeds) > 0 {
-				ok, err := s.expandLandingSeeds(ctx, row, live, landingSeeds, &plan)
+				ok, err := s.expandLandingSeeds(ctx, row, live, landingSeeds, landingReads, &plan)
 				if err != nil {
 					return err
 				}
@@ -2629,6 +2645,17 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			if err := recordSuppressedSkip(attempt, stored, candidate, verdict.host); err != nil {
 				return err
 			}
+			continue
+		}
+		request, interchangeable := publicReviewRequest(stored, candidate)
+		if interchangeable && reviewed[request].repeated {
+			// No request, cost or probe. ResetCandidates can still try this
+			// source on a fresh pass; its landing belongs to this source.
+			s.releaseUnspentProbe(verdict, passProbes)
+			if err := s.Jobs.MarkCandidate(ctx, stored.ID, "retryable"); err != nil {
+				return err
+			}
+			seedLanding(stored, candidate, 0, true)
 			continue
 		}
 		if err := s.Jobs.ReserveCost(ctx, row.ID, stored.Source, stored.CostUSD, row.Policy.MaxCostUSD); err != nil {
@@ -2783,13 +2810,10 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 				// since Unpaywall and OpenAlex, per the verified incident, can
 				// both return the SAME dead link and therefore the same landing
 				// page.
-				if s.LandingReader != nil && candidate.AccessBasis == resolver.AccessOpen && candidate.Landing != "" && !seenLanding[candidate.Landing] {
-					seenLanding[candidate.Landing] = true
-					landingSeeds = append(landingSeeds, landingSeed{
-						landingURL: candidate.Landing, parent: candidate, parentKey: stored.URLKey, candidateID: stored.ID,
-					})
-				} else if err := s.Jobs.MarkCandidate(ctx, stored.ID, "invalid"); err != nil {
-					return err
+				if !seedLanding(stored, candidate, stored.ID, false) {
+					if err := s.Jobs.MarkCandidate(ctx, stored.ID, "invalid"); err != nil {
+						return err
+					}
 				}
 			}
 			continue
@@ -2809,8 +2833,12 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			return err
 		}
 
-		accepted, parked, candidateReview, err := s.validateFetchCandidate(ctx, row, stored, result, candidate.BoundISBN())
+		accepted, parked, candidateReview, err := s.validateFetchCandidate(ctx, row, stored, result, candidate.BoundISBN(), deferredReview != nil)
+		if interchangeable {
+			reviewed[request] = reviewed[request].observe(result.SHA256, candidateReview)
+		}
 		if candidateReview != nil {
+			seedLanding(stored, candidate, 0, true)
 			if deferredReview == nil {
 				deferredReview = candidateReview
 			} else if candidateReview.binding.QuarantinePath != deferredReview.binding.QuarantinePath {
@@ -5075,7 +5103,7 @@ func (s *Service) materializeDeferredIdentityReview(ctx context.Context, jobID s
 }
 
 func (s *Service) validateCandidate(ctx context.Context, row *job.Row, stored *job.Candidate, result fetch.Result, leaseOwners ...*string) (accepted, parked bool, err error) {
-	return s.validateCandidateWithReview(ctx, row, stored, result, nil,
+	return s.validateCandidateWithReview(ctx, row, stored, result, nil, false,
 		func(ctx context.Context, row *job.Row, review *candidateIdentityReview) (bool, error) {
 			if review.spellings != nil {
 				s.explainDOISpellings(ctx, row, review)
@@ -5096,9 +5124,9 @@ func (s *Service) validateCandidate(ctx context.Context, row *job.Row, stored *j
 // materialize the returned review before any non-success exit. binding is the
 // live candidate's repository ISBN binding, nil for any source that has none.
 func (s *Service) validateFetchCandidate(
-	ctx context.Context, row *job.Row, stored *job.Candidate, result fetch.Result, binding *resolver.ISBNBinding,
+	ctx context.Context, row *job.Row, stored *job.Candidate, result fetch.Result, binding *resolver.ISBNBinding, hasReview bool,
 ) (accepted, parked bool, deferred *candidateIdentityReview, err error) {
-	accepted, parked, err = s.validateCandidateWithReview(ctx, row, stored, result, binding,
+	accepted, parked, err = s.validateCandidateWithReview(ctx, row, stored, result, binding, hasReview,
 		func(ctx context.Context, row *job.Row, review *candidateIdentityReview) (bool, error) {
 			// Keep the candidate in its durable fetching status until this pass
 			// either binds the review or discards it for a later outcome.
@@ -5117,6 +5145,7 @@ func (s *Service) validateCandidateWithReview(
 	stored *job.Candidate,
 	result fetch.Result,
 	binding *resolver.ISBNBinding,
+	hasReview bool,
 	onIdentityReview identityReviewHandler,
 	leaseOwners ...*string,
 ) (accepted, parked bool, err error) {
@@ -5188,6 +5217,14 @@ func (s *Service) validateCandidateWithReview(
 			detail["validation_stage"] = "structural_cross_check"
 		case report.Payload.OK && !report.Structural.Valid:
 			detail["validation_stage"] = "structural_worker"
+		}
+		if hasReview {
+			// An incomplete check cannot replace a review bound to a file.
+			// Keep the failure evidence and try any remaining candidates.
+			if !reviewNamesBytes {
+				_ = os.Remove(result.TempPath)
+			}
+			return false, false, s.Jobs.Transition(ctx, row.ID, job.StateValidating, job.StateFetching, detail)
 		}
 		if err := s.Jobs.ParkWithHumanAction(ctx, row.ID, job.StateValidating, job.StateNeedsReview,
 			"validation_error", "PDF validation could not complete within configured bounds",

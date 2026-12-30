@@ -877,26 +877,13 @@ func (js *Store) ClaimMaterialization(ctx context.Context, in MaterializationCla
 		return nil, ErrMaterializationStale
 	}
 
-	// Expired claims no longer occupy the one-live-claim slot unless an
-	// institutional effect was authorized for the claim. The durable permit
-	// remains the at-most-once history after settlement; until an artifact
-	// winner closes the claim, retiring it could mint a fresh claim and repeat
-	// the provider navigation.
+	// Only an explicit unused return proves a settled permit did not
+	// navigate. All other permits keep the candidate owned until a winner.
 	var expiringBindingID sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT binding_id FROM materialization_claims
-		WHERE candidate_id=? AND phase IN ('claimed','bound','route_issued','navigated')
-		  AND lease_until IS NOT NULL AND lease_until <= ?
-		  AND NOT EXISTS (SELECT 1 FROM effect_permits p
-		    WHERE p.claim_id=materialization_claims.id)`,
-		in.CandidateID, now).Scan(&expiringBindingID); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE materialization_claims SET phase='abandoned', updated_at=?
-		WHERE candidate_id=? AND phase IN ('claimed','bound','route_issued','navigated')
-		  AND lease_until IS NOT NULL AND lease_until <= ?
-		  AND NOT EXISTS (SELECT 1 FROM effect_permits p
-		    WHERE p.claim_id=materialization_claims.id)`,
-		now, in.CandidateID, now); err != nil {
+	if err := tx.QueryRowContext(ctx, `UPDATE materialization_claims AS m
+		SET phase='abandoned', updated_at=?
+		WHERE candidate_id=? AND `+expirableMaterializationClaim+` RETURNING binding_id`,
+		now, in.CandidateID, now).Scan(&expiringBindingID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
 	if expiringBindingID.Valid {
@@ -1216,8 +1203,8 @@ func (js *Store) ReleaseUnconsumedMaterializationClaim(ctx context.Context, cand
 }
 
 // ReleaseUnroutedMaterializationClaim gives back a claim whose surface was
-// built but never issued a route: the daemon refused the route, and the
-// extension closes the scaffold. Like ReleaseUnconsumedMaterializationClaim it
+// built but never navigated: the daemon refused the route, and the extension
+// closes the scaffold. Like ReleaseUnconsumedMaterializationClaim it
 // returns the candidate to 'eligible' only without an artifact winner, so the
 // scheduler offers it again.
 func (js *Store) ReleaseUnroutedMaterializationClaim(ctx context.Context, claimID, candidateID string) error {
@@ -1227,15 +1214,26 @@ func (js *Store) ReleaseUnroutedMaterializationClaim(ctx context.Context, claimI
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := store.Now()
-	res, err := tx.ExecContext(ctx, `UPDATE materialization_claims SET phase='abandoned', lease_until=?, updated_at=?
+	var bindingID string
+	err = tx.QueryRowContext(ctx, `UPDATE materialization_claims AS m
+		SET phase='abandoned', lease_until=?, updated_at=?
 		WHERE id=? AND candidate_id=? AND phase IN ('claimed','bound')
-		  AND route_issuance_ordinal=0 AND effect_ordinal=0
-		  AND NOT EXISTS (SELECT 1 FROM effect_permits p WHERE p.claim_id=materialization_claims.id)`,
-		now, now, claimID, candidateID)
+		  AND ((route_issuance_ordinal=0 AND effect_ordinal=0)
+		    OR (phase='bound' AND effect_ordinal>0 AND route_issuance_ordinal>0
+		      AND EXISTS (SELECT 1 FROM effect_permits p
+		        WHERE p.claim_id=m.id AND p.effect_ordinal=m.effect_ordinal)))
+		  AND `+noSpentInstitutionalPermit+` RETURNING binding_id`,
+		now, now, claimID, candidateID).Scan(&bindingID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if affected, err := res.RowsAffected(); err != nil || affected == 0 {
+	if err := consumeCloseAuthorizationsTx(ctx, tx, []string{bindingID}, now); err != nil {
+		return err
+	}
+	if err := releaseEntryLeasesForBindingsTx(ctx, tx, []string{bindingID}, ClaimReleaseSurfaceRetired, now); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE browser_candidates SET status='eligible', updated_at=?
@@ -1397,9 +1395,9 @@ func bindMaterializationTx(ctx context.Context, q dbtx, claimID, bindingID strin
 	return nil
 }
 
-// IssueMaterializationRoute advances the route issuance ordinal for a newly
-// bound claim and replays the existing ordinal for an already issued or
-// navigated claim. In both cases the candidate's snapshotted institution
+// IssueMaterializationRoute issues or replays a pre-permit route. Once the
+// claim has an effect ordinal, only the permit transaction may replay it.
+// In both cases the candidate's snapshotted institution
 // profile revision must still be the active revision of the same profile.
 // Routes are intentionally not represented; only their issuance ordinal is
 // durable. expectedOrdinal is the last ordinal observed by the caller; the
@@ -1415,7 +1413,7 @@ func (js *Store) IssueMaterializationRoute(ctx context.Context, claimID, binding
 	res, err := tx.ExecContext(ctx, `UPDATE materialization_claims
 		SET phase='route_issued', route_issuance_ordinal=route_issuance_ordinal+1, updated_at=?
 		WHERE id=? AND binding_id=? AND browser_holder_generation=?
-		  AND phase='bound' AND route_issuance_ordinal=?
+		  AND phase='bound' AND route_issuance_ordinal=? AND effect_ordinal=0
 		  AND (lease_until IS NULL OR lease_until > ?)
 		  AND EXISTS (
 			SELECT 1 FROM browser_candidates c
@@ -1455,7 +1453,7 @@ func (js *Store) IssueMaterializationRoute(ctx context.Context, claimID, binding
 		JOIN browser_candidates c ON c.id=m.candidate_id
 		JOIN institution_profiles p ON p.id=c.institution_profile_id
 		WHERE m.id=? AND m.binding_id=? AND m.browser_holder_generation=?
-		  AND m.phase IN ('route_issued','navigated')
+		  AND m.phase IN ('route_issued','navigated') AND m.effect_ordinal=0
 		  AND m.route_issuance_ordinal=?
 		  AND (m.lease_until IS NULL OR m.lease_until > ?)
 		  AND p.tombstoned_at IS NULL
@@ -1477,6 +1475,8 @@ func (js *Store) IssueMaterializationRoute(ctx context.Context, claimID, binding
 	return ordinal, nil
 }
 
+// AcknowledgeMaterializationNavigation handles only pre-permit routes.
+// A historical unused return leaves the old phase intact, not navigable.
 func (js *Store) AcknowledgeMaterializationNavigation(ctx context.Context, claimID, bindingID string, holderGeneration, routeOrdinal, tabID int64) error {
 	if tabID < 0 {
 		return ErrMaterializationStale
@@ -1484,7 +1484,8 @@ func (js *Store) AcknowledgeMaterializationNavigation(ctx context.Context, claim
 	now := store.Now()
 	res, err := js.S.DB().ExecContext(ctx, `UPDATE materialization_claims SET phase='navigated', updated_at=?
 		WHERE id=? AND binding_id=? AND browser_holder_generation=? AND route_issuance_ordinal=?
-		  AND tab_id=? AND phase IN ('route_issued','navigated') AND (lease_until IS NULL OR lease_until > ?)
+		  AND tab_id=? AND phase IN ('route_issued','navigated') AND effect_ordinal=0
+		  AND (lease_until IS NULL OR lease_until > ?)
 		  AND EXISTS (
 			SELECT 1 FROM browser_candidates c
 			JOIN institution_profiles p ON p.id=c.institution_profile_id
@@ -1622,6 +1623,10 @@ func (js *Store) RenewMaterializationClaim(ctx context.Context, claimID string, 
 	return nil
 }
 
+const expirableMaterializationClaim = `m.phase IN ('claimed','bound','route_issued','navigated')
+	AND m.lease_until IS NOT NULL AND m.lease_until <= ?
+	AND ` + noSpentInstitutionalPermit
+
 // ReconcileMaterializationClaims fences expired claims in one transaction and
 // returns the rows it retired. Unexpired claims, including those from an older
 // holder generation, are never stolen by reconciliation.
@@ -1632,10 +1637,7 @@ func (js *Store) ReconcileMaterializationClaims(ctx context.Context, now time.Ti
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, claimSelect+` WHERE phase IN ('claimed','bound','route_issued','navigated')
-		AND lease_until IS NOT NULL AND lease_until <= ?
-		AND NOT EXISTS (SELECT 1 FROM effect_permits p WHERE p.claim_id=materialization_claims.id)
-		ORDER BY id`, stamp)
+	rows, err := tx.QueryContext(ctx, claimSelect+` AS m WHERE `+expirableMaterializationClaim+` ORDER BY id`, stamp)
 	if err != nil {
 		return nil, err
 	}
@@ -1654,11 +1656,11 @@ func (js *Store) ReconcileMaterializationClaims(ctx context.Context, now time.Ti
 		return nil, err
 	}
 	_ = rows.Close()
-	if _, err := tx.ExecContext(ctx, `UPDATE materialization_claims SET phase='abandoned', updated_at=?
-		WHERE phase IN ('claimed','bound','route_issued','navigated')
-		  AND lease_until IS NOT NULL AND lease_until <= ?
-		  AND NOT EXISTS (SELECT 1 FROM effect_permits p WHERE p.claim_id=materialization_claims.id)`, stamp, stamp); err != nil {
-		return nil, err
+	if len(expired) != 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE materialization_claims AS m
+			SET phase='abandoned', updated_at=? WHERE `+expirableMaterializationClaim, stamp, stamp); err != nil {
+			return nil, err
+		}
 	}
 	retiredBindings := make([]string, len(expired))
 	for i, c := range expired {
@@ -1671,9 +1673,7 @@ func (js *Store) ReconcileMaterializationClaims(ctx context.Context, now time.Ti
 	if err := releaseEntryLeasesForBindingsTx(ctx, tx, retiredBindings, ClaimReleaseClaimExpired, stamp); err != nil {
 		return nil, err
 	}
-	// Claims protected by any authorized institutional effect remain live
-	// after its permit settles and after their diagnostic lease expires. The
-	// candidate stays owned until the artifact winner closes the claim.
+	// Expiry never retires a claim whose permit may have navigated.
 	if _, err := tx.ExecContext(ctx, `UPDATE browser_candidates SET status='eligible', updated_at=?
 		WHERE status IN ('claimed','materializing')
 		  AND NOT EXISTS (SELECT 1 FROM materialization_claims WHERE candidate_id=browser_candidates.id
@@ -1701,9 +1701,8 @@ func (js *Store) ReconcileMaterializationClaims(ctx context.Context, now time.Ti
 // already delivered in this session, which costs one extra poll and makes the
 // worst case "the row lives 2s longer".
 //
-// ReconcileMaterializationClaims and AbandonStaleMaterializations both decline
-// to touch a claim that has ANY effect_permits row, which keeps an authorized
-// institutional effect from being yanked mid-flight. For a terminal job that
+// ReconcileMaterializationClaims declines to touch a claim that may have
+// navigated, even after the permit settles. For a terminal job that
 // guard has nothing left to protect and makes the claim immortal: the lease can
 // expire, the tab can be closed, the browser can restart, and the row stays
 // `navigated` forever. Measured live on 2026-08-21: eleven claims on cancelled

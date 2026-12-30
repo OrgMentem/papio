@@ -810,6 +810,14 @@ func settleArtifactProducerTx(ctx context.Context, tx *sql.Tx, jobID string, pro
 			}
 		} else if permit.Status != Settled {
 			return false, ErrEffectPermitStale
+		} else if permit.Kind == Institutional {
+			returned, err := institutionalPermitReturned(ctx, tx, permit.ID)
+			if err != nil {
+				return false, err
+			}
+			if returned {
+				return false, ErrEffectPermitStale
+			}
 		}
 		return true, nil
 	}
@@ -890,7 +898,8 @@ func (js *Store) SettleEffectPermit(ctx context.Context, in EffectPermitSettleIn
 		}
 		var detail map[string]json.RawMessage
 		if unmarshalErr := json.Unmarshal([]byte(raw), &detail); unmarshalErr != nil ||
-			!permitResultIdentityMatches(p, ev.Kind, detail) {
+			!permitResultIdentityMatches(p, ev.Kind, detail) ||
+			(p.Kind == Institutional && string(detail["outcome"]) == `"unused"`) {
 			return nil, EffectPermitSettleStale, ErrEffectPermitStale
 		}
 	}
@@ -1181,6 +1190,16 @@ func (js *Store) ReconcileEffectPermit(ctx context.Context, obs EffectPermitObse
 		next = Held
 	}
 	now := store.Now()
+	// A positive observation preserves occupancy, but the route is no
+	// longer safe to return or dispatch again. Keep this distinction across
+	// reconnects; held alone also describes a lost authorization reply.
+	if next == Held && p.Kind == Institutional {
+		if err := appendUniqueArtifactEvent(ctx, tx, p.JobID, now, EffectPermitEvent{
+			Kind: "browser.institutional_effect_observed", Detail: map[string]any{"permit_id": p.ID},
+		}); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE effect_permits SET status=?,updated_at=? WHERE id=? AND status IN ('held','unknown_completion')`, string(next), now, p.ID); err != nil {
 		return nil, err
 	}
@@ -1269,6 +1288,23 @@ func (in InstitutionalEffectPermitAcquireInput) validate() error {
 	}
 	return nil
 }
+
+// Even historical unused receipts must still name the same eligible attempt.
+const institutionalRouteCandidate = `c.status IN ('claimed','materializing')
+	AND p.tombstoned_at IS NULL AND p.revision=c.institution_profile_revision
+	AND NOT EXISTS (SELECT 1 FROM artifact_winners w
+		WHERE w.job_id=c.job_id AND w.job_attempt_revision=c.job_attempt_revision)
+	AND c.job_attempt_revision = 1 + (SELECT COUNT(*) FROM events e
+		WHERE e.job_id=c.job_id AND e.kind='job.retry_requested')`
+
+const institutionalRouteAuthority = institutionalRouteCandidate + `
+	AND NOT EXISTS (SELECT 1 FROM daemon_authority_key d WHERE d.singleton=1
+		AND (d.fenced_through_generation>=m.browser_holder_generation
+		  OR d.holder_generation>m.browser_holder_generation))
+	AND EXISTS (SELECT 1 FROM jobs j JOIN human_actions h ON h.job_id=j.id
+		WHERE j.id=c.job_id AND j.state='awaiting_human'
+		  AND h.kind='openurl_handoff' AND h.status='open')`
+
 func (js *Store) AcquireInstitutionalEffectPermit(ctx context.Context, in InstitutionalEffectPermitAcquireInput) (*EffectPermit, EffectPermitAcquireOutcome, error) {
 	if e := in.validate(); e != nil {
 		return nil, EffectPermitStaleOutcome, e
@@ -1305,6 +1341,14 @@ func (js *Store) AcquireInstitutionalEffectPermit(ctx context.Context, in Instit
 			// AcquireEffectPermit: the first commit may have landed while its
 			// response was lost.
 			outcome = EffectPermitAcquired
+		} else if p.Status == Settled {
+			returned, err := institutionalPermitReturned(ctx, tx, p.ID)
+			if err != nil {
+				return nil, EffectPermitStaleOutcome, err
+			}
+			if returned {
+				return nil, EffectPermitStaleOutcome, ErrEffectPermitStale
+			}
 		}
 		if e = tx.Commit(); e != nil {
 			return nil, EffectPermitStaleOutcome, e
@@ -1317,29 +1361,15 @@ func (js *Store) AcquireInstitutionalEffectPermit(ctx context.Context, in Instit
 		return nil, EffectPermitStaleOutcome, errors.New("institutional effect permit lease must be in the future")
 	}
 	var candidateJob, domain, phase, lease string
-	var claimHolder, claimAttempt, ordinal int64
-	e = tx.QueryRowContext(ctx, `SELECT c.job_id,c.safety_domain_id,m.browser_holder_generation,c.job_attempt_revision,m.effect_ordinal,m.phase,COALESCE(m.lease_until,'')
+	var claimHolder, claimAttempt, ordinal, handoffID int64
+	e = tx.QueryRowContext(ctx, `SELECT c.job_id,c.safety_domain_id,m.browser_holder_generation,c.job_attempt_revision,m.effect_ordinal,m.phase,COALESCE(m.lease_until,''),h.id
 		FROM materialization_claims m
 		JOIN browser_candidates c ON c.id=m.candidate_id
 		JOIN institution_profiles p ON p.id=c.institution_profile_id
-		WHERE m.id=? AND m.binding_id=?
-		  AND p.tombstoned_at IS NULL
-		  AND p.revision=c.institution_profile_revision
-		  AND EXISTS (
-			SELECT 1 FROM jobs j
-			 WHERE j.id=c.job_id
-			   AND j.state='awaiting_human'
-			   AND EXISTS (
-				 SELECT 1 FROM human_actions h
-				  WHERE h.job_id=j.id
-				    AND h.kind='openurl_handoff'
-				    AND h.status='open'
-			   )
-		  )
-		  AND c.job_attempt_revision = 1 + (
-			SELECT COUNT(*) FROM events e
-			 WHERE e.job_id=c.job_id AND e.kind='job.retry_requested'
-		  )`, in.ClaimID, in.BindingID).Scan(&candidateJob, &domain, &claimHolder, &claimAttempt, &ordinal, &phase, &lease)
+		JOIN human_actions h ON h.job_id=c.job_id AND h.kind='openurl_handoff' AND h.status='open'
+		WHERE m.id=? AND m.binding_id=? AND `+institutionalRouteAuthority+`
+		ORDER BY h.id DESC LIMIT 1`,
+		in.ClaimID, in.BindingID).Scan(&candidateJob, &domain, &claimHolder, &claimAttempt, &ordinal, &phase, &lease, &handoffID)
 	if errors.Is(e, sql.ErrNoRows) {
 		return nil, EffectPermitStaleOutcome, ErrEffectPermitStale
 	}
@@ -1379,43 +1409,28 @@ func (js *Store) AcquireInstitutionalEffectPermit(ctx context.Context, in Instit
 	}
 	now := store.Now()
 	newOrd := in.ExpectedEffectOrdinal + 1
-	res, e := tx.ExecContext(ctx, `UPDATE materialization_claims
+	var tabID, routeOrdinal int64
+	e = tx.QueryRowContext(ctx, `UPDATE materialization_claims AS m
 		SET effect_ordinal=?,route_issuance_ordinal=route_issuance_ordinal+1,phase='route_issued',updated_at=?
 		WHERE id=? AND binding_id=? AND browser_holder_generation=?
 		  AND phase='bound' AND effect_ordinal=?
 		  AND (lease_until IS NULL OR lease_until>?)
+		  AND (m.effect_ordinal=0 OR `+noSpentInstitutionalPermit+`)
 		  AND EXISTS (
 			SELECT 1
 			FROM browser_candidates c
 			JOIN institution_profiles p ON p.id=c.institution_profile_id
-			WHERE c.id=materialization_claims.candidate_id
+			WHERE c.id=m.candidate_id
 			  AND c.job_id=? AND c.safety_domain_id=?
-			  AND c.job_attempt_revision=?
-			  AND p.tombstoned_at IS NULL
-			  AND p.revision=c.institution_profile_revision
-			  AND EXISTS (
-				SELECT 1 FROM jobs j
-				 WHERE j.id=c.job_id
-				   AND j.state='awaiting_human'
-				   AND EXISTS (
-					 SELECT 1 FROM human_actions h
-					  WHERE h.job_id=j.id
-					    AND h.kind='openurl_handoff'
-					    AND h.status='open'
-				   )
-			  )
-			  AND c.job_attempt_revision = 1 + (
-				SELECT COUNT(*) FROM events e
-				 WHERE e.job_id=c.job_id AND e.kind='job.retry_requested'
-			  )
-		  )`,
+			  AND c.job_attempt_revision=? AND `+institutionalRouteAuthority+`)
+		RETURNING tab_id,route_issuance_ordinal`,
 		newOrd, now, in.ClaimID, in.BindingID, in.BrowserHolderGeneration,
-		in.ExpectedEffectOrdinal, now, in.JobID, in.SafetyDomainID, in.JobAttemptRevision)
+		in.ExpectedEffectOrdinal, now, in.JobID, in.SafetyDomainID, in.JobAttemptRevision).Scan(&tabID, &routeOrdinal)
+	if errors.Is(e, sql.ErrNoRows) {
+		return nil, EffectPermitStaleOutcome, ErrEffectPermitStale
+	}
 	if e != nil {
 		return nil, EffectPermitStaleOutcome, e
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return nil, EffectPermitStaleOutcome, ErrEffectPermitStale
 	}
 	if in.Handoff != nil {
 		action := *in.Handoff
@@ -1428,13 +1443,28 @@ func (js *Store) AcquireInstitutionalEffectPermit(ctx context.Context, in Instit
 			}
 			return nil, EffectPermitStaleOutcome, e
 		}
+		handoffID = action.ID
 	}
 	id := NewID("permit")
 	_, e = tx.ExecContext(ctx, `INSERT INTO effect_permits(id,job_id,job_attempt_revision,browser_holder_generation,safety_domain_id,effect_kind,slot_index,claim_id,binding_id,effect_ordinal,institutional_request_id,status,lease_until,created_at,updated_at) VALUES(?,?,?,?,?,?,0,?,?,?,?,'held',?,?,?)`, id, in.JobID, in.JobAttemptRevision, in.BrowserHolderGeneration, in.SafetyDomainID, string(Institutional), in.ClaimID, in.BindingID, newOrd, in.InstitutionalRequestID, store.FormatTime(in.LeaseUntil), now, now)
 	if e != nil {
 		return nil, EffectPermitStaleOutcome, e
 	}
-	if e = appendPermitEvent(ctx, tx, in.JobID, now, in.Authorization); e != nil {
+	// Bind proof to the physical tab at issuance. The claim can later move
+	// to a replacement tab without changing its binding or either ordinal.
+	auth := EffectPermitEvent{Kind: in.Authorization.Kind, Detail: make(map[string]any, len(in.Authorization.Detail)+8)}
+	for key, value := range in.Authorization.Detail {
+		auth.Detail[key] = value
+	}
+	auth.Detail["permit_id"] = id
+	auth.Detail["handoff_id"] = handoffID
+	auth.Detail["claim_id"] = in.ClaimID
+	auth.Detail["binding_id"] = in.BindingID
+	auth.Detail["institutional_request_id"] = in.InstitutionalRequestID
+	auth.Detail["effect_ordinal"] = newOrd
+	auth.Detail["route_issuance_ordinal"] = routeOrdinal
+	auth.Detail["tab_id"] = tabID
+	if e = appendPermitEvent(ctx, tx, in.JobID, now, auth); e != nil {
 		return nil, EffectPermitStaleOutcome, e
 	}
 	if e = tx.Commit(); e != nil {
@@ -1448,33 +1478,26 @@ func institutionalEffectPermitReplayCurrent(ctx context.Context, tx *sql.Tx, per
 	if permit == nil || permit.EffectOrdinal == nil {
 		return false, nil
 	}
+	issue, err := institutionalRouteIssueTx(ctx, tx, permit.ID, in.Authorization.Kind)
+	if err != nil {
+		return false, err
+	}
 	var current int
-	err := tx.QueryRowContext(ctx, `SELECT 1
+	err = tx.QueryRowContext(ctx, `SELECT 1
 		FROM materialization_claims m
 		JOIN browser_candidates c ON c.id=m.candidate_id
 		JOIN institution_profiles p ON p.id=c.institution_profile_id
+		JOIN human_actions h ON h.job_id=c.job_id AND h.kind='openurl_handoff' AND h.status='open'
 		WHERE m.id=? AND m.binding_id=? AND m.browser_holder_generation=?
-		  AND m.phase IN ('route_issued','navigated') AND m.effect_ordinal=?
+		  AND m.phase='route_issued' AND m.effect_ordinal=?
+		  AND m.tab_id=? AND m.route_issuance_ordinal=? AND h.id=?
 		  AND c.job_id=? AND c.safety_domain_id=? AND c.job_attempt_revision=?
-		  AND p.tombstoned_at IS NULL
-		  AND p.revision=c.institution_profile_revision
-		  AND EXISTS (
-			SELECT 1 FROM jobs j
-			 WHERE j.id=c.job_id
-			   AND j.state='awaiting_human'
-			   AND EXISTS (
-				 SELECT 1 FROM human_actions h
-				  WHERE h.job_id=j.id
-				    AND h.kind='openurl_handoff'
-				    AND h.status='open'
-			   )
-		  )
-		  AND c.job_attempt_revision = 1 + (
-			SELECT COUNT(*) FROM events e
-			 WHERE e.job_id=c.job_id AND e.kind='job.retry_requested'
-		  )`,
+		  AND `+institutionalRouteAuthority+`
+		  AND NOT EXISTS (SELECT 1 FROM effect_permits p JOIN events e ON `+institutionalPermitEvidence+`
+			WHERE p.id=?)`,
 		in.ClaimID, in.BindingID, in.BrowserHolderGeneration, *permit.EffectOrdinal,
-		in.JobID, in.SafetyDomainID, in.JobAttemptRevision).Scan(&current)
+		issue.tabID, issue.routeOrdinal, issue.handoffID,
+		in.JobID, in.SafetyDomainID, in.JobAttemptRevision, permit.ID).Scan(&current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

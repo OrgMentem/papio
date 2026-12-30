@@ -97,6 +97,7 @@ import {
   SURFACE_CLOSE_FEATURE,
   ACQUISITION_PAUSE_FEATURE,
   INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE,
+  INSTITUTIONAL_ROUTE_UNUSED_FEATURE,
   type AuthenticationClaimResponsePayload,
   type ClaimObservationPayload,
   type AdapterControlResponsePayload,
@@ -155,6 +156,7 @@ import {
   type MaterializationCorrelation,
   type MaterializationEvent,
   type MaterializationPhase,
+  type UnusedInstitutionalRoute,
   type PageIdentity,
   type StateBackend,
   type StoreShape,
@@ -324,6 +326,22 @@ type SessionRoute = SignInRouteState & {
   signin_unbound_wall_at?: number | undefined;
 };
 type SessionJob = ActiveJob & SessionRoute;
+
+/** One worker, holder and settled wall. Object identity fences callbacks even
+ * when a new wall and the old one have the same millisecond timestamp. */
+interface SignInPass {
+  origin: string;
+  wallAt: number;
+  holder: number;
+  owner: string;
+  offeredAt: number;
+  bindingID: string | undefined;
+  tabID: number;
+  returnedAt?: number;
+  probeAt?: number;
+  downloaded?: true;
+  retired?: true;
+}
 
 function signInLandingBound(job: SessionJob): number {
   return Math.max(job.offered_at, job.signin_observed_at ?? 0, job.signin_route_at ?? 0,
@@ -1790,6 +1808,8 @@ interface AdapterDownload {
 }
 interface DownloadTrack {
   ids: Set<number>;
+  /** The pass at dispatch and the ID the browser returned for that call. */
+  returnDownload?: { pass: SignInPass; apiID: number };
   /** Only the exact ID can join an API download or a detached receipt. */
   apiBound?: true;
   completion?: "waiting" | "settled" | { refresh: boolean };
@@ -1853,8 +1873,7 @@ interface DownloadTrack {
    * `navigation` is the address an `open`/`goto` loaded, which a direct
    * attachment reports as its download URL. */
   agentSource?: { url: string; tabID: number; dispatchedAt: number; originOnly: boolean; navigation?: string };
-  /** v2 save_pdf: while set, only the save's own download (bound by its
-   * exact URL and returned id) joins the job; nothing inferred does. */
+  /** v2 save_pdf: only the returned ID joins the job, never a URL match. */
   agentSave?: { url: string; id?: number };
 }
 /** Local loop bookkeeping on the existing persisted job, never authority. */
@@ -2180,6 +2199,7 @@ interface PendingMaterializationRequest {
   candidateID?: string;
   claimID?: string;
   bindingID?: string;
+  retainForCleanup: boolean;
   resolve(message: BrowserMessage | undefined): void;
 }
 
@@ -4146,6 +4166,7 @@ export class Bridge {
   private readonly materializationReruns = new Set<string>();
   /** Jobs removed while a detached materialization run is between awaits. */
   private readonly cancelledMaterializationJobs = new Set<string>();
+  private readonly unusedRouteReturns = new Set<UnusedInstitutionalRoute>();
   private portGeneration = 0;
   private helloAckGeneration = -1;
   private helloSentGeneration = -1;
@@ -5416,6 +5437,7 @@ export class Bridge {
     url: string,
     surfaceFallback: boolean,
     onTabMaterialized?: (tabID: number) => void,
+    allowed?: () => boolean,
   ): Promise<number | undefined> {
     let materialized: number | undefined;
     const report = (tabID: number): void => {
@@ -5434,7 +5456,7 @@ export class Bridge {
         // The browser will reject malformed handoff URLs through the normal path.
       }
       const opened = this.workTabChain.then(() =>
-        this.openWorkWindowTab(url, needsVisibleWindow(targetAdapter), report),
+        this.openWorkWindowTab(url, needsVisibleWindow(targetAdapter), report, allowed),
       );
       this.workTabChain = opened.catch(() => undefined);
       try {
@@ -5446,7 +5468,7 @@ export class Bridge {
     }
     if (surface === "tab-group") {
       const opened = this.workTabChain.then(() =>
-        this.openTabGroupTab(url, report),
+        allowed && !allowed() ? undefined : this.openTabGroupTab(url, report),
       );
       this.workTabChain = opened.catch(() => undefined);
       try {
@@ -5457,6 +5479,7 @@ export class Bridge {
       }
     }
     try {
+      if (allowed && !allowed()) return;
       const tabID = (
         await this.deps.tabs.create({ url, active: surfaceFallback })
       ).id;
@@ -5475,19 +5498,28 @@ export class Bridge {
    * two inbox clicks before the first create resolves. */
   private async openManagedTab(
     options: OpenManagedTabOptions,
+    allowed?: () => boolean,
   ): Promise<number | undefined> {
+    const job = allowed && options.jobId ? findByJob(this.store, options.jobId) : undefined;
     const queued = this.managedTabChain.then(() =>
-      this.openManagedTabUnlocked(options),
+      allowed && !allowed() ? undefined : this.openManagedTabUnlocked(options, allowed),
     );
     this.managedTabChain = queued.then(
       () => undefined,
       () => undefined,
     );
-    return queued;
+    if (!allowed || !job) return queued;
+    const tabID = await queued;
+    // A revoked opening may already have reserved its route. Release the
+    // latch outside the tab chain: a sibling may need that chain to open.
+    if (tabID === undefined && !allowed() && findByJob(this.store, job.job_id)?.offered_at === job.offered_at)
+      await this.settleSignInRoute(job.job_id);
+    return tabID;
   }
 
   private async openManagedTabUnlocked(
     options: OpenManagedTabOptions,
+    allowed?: () => boolean,
   ): Promise<number | undefined> {
     const job =
       options.jobId === undefined
@@ -5627,6 +5659,7 @@ export class Bridge {
             this.offerURLs.get(job.job_id) !== options.url || !this.hasDelegatedAuthority(current) ||
             !this.institutionalAuthGateOpen() || this.signInLatched(current)) return undefined;
       }
+      if (allowed && !allowed()) return;
       if (shouldNavigate) {
         if (!this.deps.tabs.update) return undefined;
         // Do not acknowledge a drive on the old page if navigation fails.
@@ -5670,6 +5703,7 @@ export class Bridge {
       options.url,
       options.surfaceFallback ?? true,
       options.onTabMaterialized,
+      allowed,
     );
     if (tabID === undefined) return undefined;
     await this.recordManagedTab(options.jobId, tabID);
@@ -5840,7 +5874,10 @@ export class Bridge {
     await this.surfaceReady;
     await this.signIn.presenceChanged(state);
     // A re-issue decided at an earlier return may still wait for the operator.
-    if (state === "active") await this.recoverSignInWaits();
+    if (state === "active") {
+      this.wakeHeldScaffolds();
+      await this.recoverSignInWaits();
+    }
   }
 
   /** A top-frame navigation in a tab: progress for a sign-in surface, and,
@@ -6007,7 +6044,7 @@ export class Bridge {
     // wall (the same evidence as wall_observed) vetoes presence waivers
     // after the wait ends. Never erase a previous wall on a redirect.
     const wallAt = confirmed && settled ? observedAt : undefined;
-    const wall = wallAt !== undefined && origin !== undefined ? this.recordSignInWall(origin, wallAt) : undefined;
+    const wall = wallAt !== undefined && origin !== undefined ? this.recordSignInWall(origin, wallAt, live) : undefined;
     const seen: SessionRoute = shown !== undefined && isAuthenticationURL(shown, live.ezproxy_origin)
       ? { signin_idp_wait: true } : confirmed && shown !== undefined ? { signin_form_wait: true } : {};
     if (wallAt !== undefined) {
@@ -6050,16 +6087,26 @@ export class Bridge {
     const confirmed: SignInRouteState = { signin_unconfirmed: undefined };
     await this.update((s) => patchJob(s, job.job_id, confirmed as Partial<ActiveJob>));
     const origin = this.jobInstitutionOrigin(job);
-    if (origin !== undefined) await this.recordSignInWall(origin);
+    if (origin !== undefined) await this.recordSignInWall(origin, this.deps.now(), job);
   }
 
   /** A job of `origin` met a sign-in page: record the wall (pruning walls
    * past SIGN_IN_WALL_TTL_MS). */
-  private async recordSignInWall(origin: string, observedAt = this.deps.now()): Promise<void> {
+  private async recordSignInWall(origin: string, observedAt = this.deps.now(), owner?: ActiveJob): Promise<void> {
     const now = this.deps.now();
     const prior = this.store.signInWallsByOrigin?.[origin];
     if (now < observedAt || now - observedAt >= SIGN_IN_WALL_TTL_MS ||
-        (prior !== undefined && prior <= now && prior >= observedAt)) return;
+        (prior !== undefined && prior <= now && prior > observedAt)) return;
+    this.signInPasses.delete(origin);
+    const holder = this.lastKnownBrowserHolderGeneration;
+    if (owner?.requires_auth && this.hasDelegatedAuthority(owner) && holder !== undefined &&
+        this.materializationHolder() && this.knownResolverOrigins().includes(origin)) {
+      this.signInPasses.set(origin, {
+        origin, wallAt: observedAt, holder, owner: owner.job_id, offeredAt: owner.offered_at,
+        bindingID: this.materializationCorrelation(owner.job_id)?.binding_id, tabID: owner.tab_id,
+      });
+    }
+    if (prior === observedAt) return;
     await this.update((s) => {
       const signInWallsByOrigin: Record<string, number> = {};
       for (const [other, at] of Object.entries(s.signInWallsByOrigin ?? {}))
@@ -7257,6 +7304,7 @@ export class Bridge {
     url: string,
     visible: boolean,
     onTabMaterialized?: (tabID: number) => void,
+    allowed?: () => boolean,
   ): Promise<number | undefined> {
     const windows = this.deps.windows;
     if (windows === undefined) return undefined;
@@ -7267,6 +7315,7 @@ export class Bridge {
         if (visible && win.state === "minimized") {
           await windows.update(existing, { focused: false, state: "normal" });
         }
+        if (allowed && !allowed()) return;
         const tabID = (
           await this.deps.tabs.create({
             url,
@@ -7281,6 +7330,7 @@ export class Bridge {
         // fall through and recreate.
       }
     }
+    if (allowed && !allowed()) return;
     const created = await windows.create({
       url,
       focused: false,
@@ -7787,6 +7837,7 @@ export class Bridge {
         continue;
       }
       let tabID = job.tab_id >= 0 ? job.tab_id : undefined;
+      let openingAllowed: (() => boolean) | undefined;
       if (request.laneRetry) {
         if (!this.hasCurrentHello() || this.controlResolutionPending()) return;
         // A retry can wait behind other jobs long after its timer fired.
@@ -7883,12 +7934,14 @@ export class Bridge {
           continue;
         }
         const offer = this.permissionOffers.get(request.jobID);
-        const present = await this.presenceAllowsHandoff(job);
+        const gate = await this.presenceAllowsHandoff(job);
+        if (typeof gate === "function") openingAllowed = gate;
         if (this.port !== port || !this.holderRole()) return;
         if (this.handoffDriveQueue[0] !== request || findByJob(this.store, request.jobID) !== job ||
             !this.institutionalAuthGateOpen() || this.signInLatched(job) || this.controlWithholds(job)) continue;
         if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT) break;
-        if (!present) {
+        if (openingAllowed && !openingAllowed()) continue;
+        if (gate === "presence") {
           // ADR-0028 amendment 2026-10-14 item 2: a sign-in surface is not
           // created while the operator is away, unless the institution's
           // session is known to be live. The entry keeps its place in
@@ -8008,7 +8061,7 @@ export class Bridge {
               ...(request.focusExisting !== undefined
                 ? { focusExisting: request.focusExisting }
                 : {}),
-            });
+            }, openingAllowed);
           } catch (error) {
             console.error("papio: queued handoff tab creation failed", error);
           }
@@ -8023,6 +8076,7 @@ export class Bridge {
         continue;
       }
       if (tabID === undefined) {
+        if (openingAllowed && !openingAllowed()) continue;
         await this.parkUndrivableHandoff(request.jobID, "tab creation failed");
         continue;
       }
@@ -8822,6 +8876,7 @@ export class Bridge {
   /** Cancel an active job on user request (popup cancel button). */
   async requestCancel(jobID: string): Promise<void> {
     await this.ready;
+    this.discardSignInPass(jobID);
     const job = findByJob(this.store, jobID);
     if (!job) return;
     this.send("provider_outcome", { outcome: "cancelled" }, jobID);
@@ -11591,7 +11646,7 @@ export class Bridge {
     this.materializationOfflineTimers.delete(jobID);
     this.materializationRuns.delete(jobID);
     const pending = this.pendingMaterializationRequests.filter(
-      (request) => request.jobID === jobID,
+      (request) => request.jobID === jobID && !request.retainForCleanup,
     );
     for (const request of pending) {
       const index = this.pendingMaterializationRequests.indexOf(request);
@@ -11775,6 +11830,10 @@ export class Bridge {
     const pending: PendingMaterializationRequest = {
       responseType,
       requestID,
+      // A cancelled recipient can still receive an in-flight grant. Keep
+      // the waiter so the run can return it, and keep the return's waiter.
+      retainForCleanup: payload["not_dispatched"] === true ||
+        (requestType === "institutional_route_request" && this.unusedRouteNegotiated()),
       ...(jobID !== undefined ? { jobID } : {}),
       ...correlation,
       resolve,
@@ -11851,6 +11910,88 @@ export class Bridge {
     return this.hasCurrentHello() && this.holderRole() && this.store.connectionStatus !== "session_elsewhere";
   }
 
+  private unusedRouteNegotiated(): boolean {
+    const features = this.store.daemonFeatures;
+    return this.materializationHolder() && !!features?.includes(INSTITUTIONAL_ROUTE_UNUSED_FEATURE) &&
+      features.includes(INSTITUTIONAL_MATERIALIZATION_FEATURE) && features.includes(EFFECT_PERMIT_FEATURE);
+  }
+
+  /** Only the run that has not called tabs.update can make this receipt.
+   * Save it independently of the job: cancellation can remove the scaffold
+   * while storage or the native reply is outstanding. */
+  private async returnUnusedRoute(jobID: string, route: UnusedInstitutionalRoute): Promise<void> {
+    const job: SessionJob | undefined = findByJob(this.store, jobID);
+    const reserved = job?.signin_route_at !== undefined &&
+      this.materializationCorrelation(jobID)?.institutional_request_id === route.institutional_request_id;
+    await this.update(store => {
+      const waiting = reduceMaterialization(store, jobID, { type: "return_unused", route });
+      return {
+        ...waiting,
+        unusedInstitutionalRoutes: { ...store.unusedInstitutionalRoutes, [jobID]: route },
+      };
+    });
+    this.signInEvent(this.sendUnusedRoute(jobID, route));
+    if (reserved && job.status !== "auth_pending")
+      await this.wakeSignInSiblings(this.jobInstitutionOrigin(job), jobID);
+  }
+
+  /** Consume the write-ahead record in the same save as the daemon's
+   * answer. A delayed reply must not remove a newer request. */
+  private async finishUnusedRoute(jobID: string, route: UnusedInstitutionalRoute, event?: MaterializationEvent): Promise<void> {
+    await this.update(store => {
+      if (store.unusedInstitutionalRoutes?.[jobID] !== route) return store;
+      const next = event ? reduceMaterialization(store, jobID, event) : store;
+      const unusedInstitutionalRoutes = { ...next.unusedInstitutionalRoutes };
+      delete unusedInstitutionalRoutes[jobID];
+      if (Object.keys(unusedInstitutionalRoutes).length) return { ...next, unusedInstitutionalRoutes };
+      const { unusedInstitutionalRoutes: _empty, ...rest } = next;
+      return rest;
+    });
+  }
+
+  /** This is cleanup, not another effect. Do not wait for presence, a live
+   * offer, or the governor. A reconnect retries the same opaque tuple. */
+  private async sendUnusedRoute(jobID: string, route: UnusedInstitutionalRoute, attempt = 0): Promise<void> {
+    if (!this.unusedRouteNegotiated() || this.store.unusedInstitutionalRoutes?.[jobID] !== route ||
+        this.unusedRouteReturns.has(route)) return;
+    this.unusedRouteReturns.add(route);
+    try {
+      const response = await this.requestMaterializationResponse(
+        "institutional_navigated_request", "institutional_navigated_response",
+        { ...route, not_dispatched: true }, jobID,
+        { claimID: route.claim_id, bindingID: route.binding_id },
+      );
+      if (this.store.unusedInstitutionalRoutes?.[jobID] !== route) return;
+      const outcome = response?.payload["outcome"];
+      if (outcome !== "unused" && outcome !== "stale" && outcome !== "not_eligible") {
+        const delay = Math.min(MATERIALIZATION_RETRY_COOLDOWN_MS, MATERIALIZATION_RETRY_BASE_MS * 2 ** attempt);
+        this.deps.setTimeout(() => this.signInEvent(this.sendUnusedRoute(jobID, route, attempt + 1)), delay);
+        return;
+      }
+      const current = this.materializationCorrelation(jobID);
+      if (outcome !== "unused" && current?.institutional_request_id === route.institutional_request_id) {
+        // A lost request may never have reached the daemon. Stale is not
+        // proof of issuance or release. Keep the original key and ordinals
+        // for an ordinary, gated retry only on the same live binding.
+        if (outcome === "stale" && current.phase === "bound" && this.materializationGrantLive(current) &&
+            current.claim_id === route.claim_id && current.binding_id === route.binding_id && current.tab_id === route.tab_id &&
+            !this.cancelledMaterializationJobs.has(jobID)) {
+          await this.finishUnusedRoute(jobID, route);
+          if (this.materializationCorrelation(jobID)?.institutional_request_id === route.institutional_request_id)
+            await this.retryMaterializationAfterResponseLoss(jobID, "route");
+          return;
+        }
+        await this.clearMaterializationWorkflow(jobID);
+        await this.removeMaterializationTab(route.tab_id);
+      }
+      await this.finishUnusedRoute(jobID, route, outcome === "unused" ? { type: "unused", route } : undefined);
+      if (this.materializationCorrelation(jobID) && !this.cancelledMaterializationJobs.has(jobID))
+        void this.scheduleMaterialization(jobID, true);
+    } finally {
+      this.unusedRouteReturns.delete(route);
+    }
+  }
+
   private materializationGrantLive(correlation: MaterializationCorrelation): boolean {
     // The offer deadline limits claiming. Bind uses the grant's own lease
     // and holder generation, which can change during a tabless wait.
@@ -11862,6 +12003,7 @@ export class Bridge {
   private async materializeScaffold(
     jobID: string,
     correlation: MaterializationCorrelation,
+    openingAllowed?: () => boolean,
   ): Promise<{ tabID?: number; reliable: boolean }> {
     if (this.cancelledMaterializationJobs.has(jobID))
       return { reliable: false };
@@ -11957,7 +12099,7 @@ export class Bridge {
     // is a member of the work window or papio tab group: closeOwnedTab's
     // ownership gate (inWorkWindow || inPapioGroup) would otherwise refuse
     // to ever remove it, even after a fully authorized close.
-    const createdID = await this.openBrokerTab(scaffoldURL, false);
+    const createdID = await this.openBrokerTab(scaffoldURL, false, undefined, openingAllowed);
     if (createdID === undefined) return { reliable: false };
     await this.applyMaterialization(jobID, {
       type: "scaffolded",
@@ -12066,15 +12208,18 @@ export class Bridge {
     this.scheduleMaterialization(jobID, true);
   }
 
-  private async runMaterialization(jobID: string): Promise<void> {
+  private async runMaterialization(jobID: string, openingAllowed?: () => boolean): Promise<void> {
     await this.surfaceReady;
-    if (this.cancelledMaterializationJobs.has(jobID)) return;
+    if (this.cancelledMaterializationJobs.has(jobID) || this.store.unusedInstitutionalRoutes?.[jobID]) return;
     let correlation = this.materializationCorrelation(jobID);
     if (correlation === undefined || correlation.phase === "navigated") return;
     if (this.materializationHeldByControl(jobID)) return;
+    // Presence can hold an already-bound scaffold past the offer deadline.
+    // Its grant, not another claim on the offer, authorizes the resume.
     if (
-      (correlation.binding_id === undefined || (correlation.tab_id >= 0 && correlation.phase !== "claimed")) &&
-      this.materializationRetryExpiry(correlation, "claim") === undefined
+      this.materializationRetryExpiry(correlation, "claim") === undefined &&
+      (correlation.binding_id === undefined ||
+        (correlation.tab_id >= 0 && correlation.phase !== "claimed" && !this.materializationGrantLive(correlation)))
     ) {
       await this.applyMaterialization(jobID, { type: "failed" });
       return;
@@ -12159,8 +12304,13 @@ export class Bridge {
       // The operator can leave while the daemon answers the claim. Keep the
       // grant tabless: the run's finally sends a claimed job back through
       // scheduling, which records the hold and releases the lane to peers.
-      if (findByJob(this.store, jobID)?.requires_auth !== false &&
-          (await this.candidatePresenceGate(jobID)) !== "open") return;
+      if (findByJob(this.store, jobID)?.requires_auth !== false) {
+        const gate = await this.candidatePresenceGate(jobID);
+        if (gate !== "open" && typeof gate !== "function") return;
+        // A later gate can add a fence, never exchange the pass that
+        // authorized the claim for another one in the same run.
+        if (typeof gate === "function") openingAllowed ??= gate;
+      }
       if (!this.materializationCurrent(jobID, claimCandidateID)) return;
     }
     correlation = this.materializationCorrelation(jobID);
@@ -12195,7 +12345,9 @@ export class Bridge {
         if (tabID >= 0) await this.removeMaterializationTab(tabID);
         return;
       }
-      const scaffold = await this.materializeScaffold(jobID, correlation);
+      if (openingAllowed && !openingAllowed()) return;
+      const scaffold = await this.materializeScaffold(jobID, correlation, openingAllowed);
+      if (scaffold.tabID === undefined && openingAllowed && !openingAllowed()) return;
       if (!this.materializationCurrent(jobID, correlation.candidate_id) ||
           this.materializationCorrelation(jobID)?.binding_id !== correlation.binding_id) return;
       if (!scaffold.reliable) {
@@ -12317,23 +12469,6 @@ export class Bridge {
       const navigationClaimID = correlation.claim_id;
       const navigationBindingID = correlation.binding_id;
       const navigationTabID = correlation.tab_id;
-      let providerNavigation = false;
-      try {
-        const tab =
-          this.deps.tabs.get === undefined
-            ? undefined
-            : await this.deps.tabs.get(navigationTabID);
-        const tabURL = tab?.url;
-        const scaffoldBase = this.deps.runtimeGetURL?.(MATERIALIZE_PAGE_PATH);
-        providerNavigation =
-          tab?.id === navigationTabID &&
-          typeof tabURL === "string" &&
-          /^https:\/\//u.test(tabURL) &&
-          (scaffoldBase === undefined ||
-            !tabURL.startsWith(`${scaffoldBase}#`));
-      } catch {
-        providerNavigation = false;
-      }
       const legacyCleanup =
         (this.store.daemonFeatures ?? []).includes(
           INSTITUTIONAL_MATERIALIZATION_FEATURE,
@@ -12393,33 +12528,54 @@ export class Bridge {
     const routeCandidateID = correlation.candidate_id;
     const routeClaimID = correlation.claim_id;
     const routeBindingID = correlation.binding_id;
-    if (!(this.store.daemonFeatures ?? []).includes(EFFECT_PERMIT_FEATURE))
-      return;
-    if (
-      correlation.institutional_request_id === undefined ||
-      correlation.expected_effect_ordinal === undefined
-    ) {
-      await this.applyMaterialization(jobID, {
-        type: "route_prepared",
-        institutional_request_id: this.deps.randomUUID().replace(/-/g, ""),
-        expected_effect_ordinal: correlation.effect_ordinal ?? 0,
-      });
-      correlation = this.materializationCorrelation(jobID);
-    }
-    const institutionalRequestID = correlation?.institutional_request_id;
-    const expectedEffectOrdinal = correlation?.expected_effect_ordinal;
-    if (
-      institutionalRequestID === undefined ||
-      expectedEffectOrdinal === undefined
-    )
+    const currentTabID = correlation.tab_id;
+    if (!this.deps.tabs.update || !(this.store.daemonFeatures ?? []).includes(EFFECT_PERMIT_FEATURE))
       return;
     // One route at a time per institution: a scaffold bound while another
     // paper's route has not settled waits for it (wakeSignInSiblings).
-    // Materializations run one at a time, so no other one marks its route
-    // between this check and the navigation below.
     const routeJob = findByJob(this.store, jobID);
     if (routeJob !== undefined && (await this.materializationLatched(routeJob))) return;
-    const routeResponse = await this.materializationRPC(
+    const boundHere = () => {
+      const current = this.materializationCorrelation(jobID);
+      return this.materializationCurrent(jobID, routeCandidateID) && current?.phase === "bound" &&
+        current.claim_id === routeClaimID && current.binding_id === routeBindingID && current.tab_id === currentTabID;
+    };
+    if (!boundHere() || this.store.unusedInstitutionalRoutes?.[jobID]) return;
+    if (openingAllowed && !openingAllowed()) {
+      this.materializationReruns.add(jobID);
+      return;
+    }
+    const generation = this.portGeneration;
+    const canReturnUnused = this.unusedRouteNegotiated();
+    const prepared = correlation.institutional_request_id !== undefined && correlation.expected_effect_ordinal !== undefined;
+    const institutionalRequestID = prepared ? correlation.institutional_request_id! : this.deps.randomUUID().replace(/-/g, "");
+    const expectedEffectOrdinal = prepared ? correlation.expected_effect_ordinal! : correlation.effect_ordinal ?? 0;
+    // A legacy replay or a replacement after tabs.update failed is not
+    // proof of no dispatch. Only a fresh acquire has known next ordinals.
+    const trackUnused = canReturnUnused && correlation.route_replay_ordinal === undefined &&
+      expectedEffectOrdinal === (correlation.effect_ordinal ?? 0);
+    if (!prepared || trackUnused) {
+      await this.applyMaterialization(jobID, {
+        type: "route_prepared", institutional_request_id: institutionalRequestID,
+        expected_effect_ordinal: expectedEffectOrdinal, ...(trackUnused ? { track_unused: true as const } : {}),
+      });
+    }
+    const { unusedInstitutionalRoutes } = this.store;
+    const pending = trackUnused ? unusedInstitutionalRoutes?.[jobID] : undefined;
+    if (trackUnused && pending?.institutional_request_id !== institutionalRequestID) return;
+    // Do not cross a reconnect or a revoked pass during the write. No
+    // request went out, so there is nothing to report in this case.
+    if (!boundHere() || this.portGeneration !== generation || !this.materializationHolder() ||
+        !this.store.daemonFeatures?.includes(INSTITUTIONAL_MATERIALIZATION_FEATURE) ||
+        !this.store.daemonFeatures.includes(EFFECT_PERMIT_FEATURE) ||
+        (canReturnUnused && !this.unusedRouteNegotiated()) ||
+        this.materializationCorrelation(jobID)?.institutional_request_id !== institutionalRequestID ||
+        (openingAllowed && !openingAllowed())) {
+      if (pending) await this.finishUnusedRoute(jobID, pending);
+      if (boundHere() && (this.portGeneration !== generation || openingAllowed)) this.materializationReruns.add(jobID);
+      return;
+    }
+    const routeResponse = await this.requestMaterializationResponse(
       "institutional_route_request",
       "institutional_route_response",
       {
@@ -12432,14 +12588,14 @@ export class Bridge {
       { claimID: routeClaimID, bindingID: routeBindingID },
       institutionalRequestID,
     );
-    const currentAfterRoute = this.materializationCorrelation(jobID);
-    if (
-      !this.materializationCurrent(jobID, routeCandidateID) ||
-      currentAfterRoute?.claim_id !== routeClaimID ||
-      currentAfterRoute?.binding_id !== routeBindingID
-    )
-      return;
+    const routeCurrent = () => boundHere() &&
+      this.materializationCorrelation(jobID)?.institutional_request_id === institutionalRequestID;
     if (routeResponse === undefined) {
+      if (pending) {
+        this.signInEvent(this.sendUnusedRoute(jobID, pending));
+        return;
+      }
+      if (!routeCurrent()) return;
       await this.retryMaterializationAfterResponseLoss(jobID, "route");
       return;
     }
@@ -12457,7 +12613,7 @@ export class Bridge {
       routeOrdinal < 1 ||
       typeof effectOrdinal !== "number" ||
       !Number.isSafeInteger(effectOrdinal) ||
-      effectOrdinal < 1 ||
+      effectOrdinal !== expectedEffectOrdinal + 1 ||
       responseInstitutionalRequestID !== institutionalRequestID ||
       (correlation!.route_issuance_ordinal !== undefined &&
         (routeOrdinal < correlation!.route_issuance_ordinal ||
@@ -12467,6 +12623,16 @@ export class Bridge {
       !/^https:\/\//u.test(freshURL)
     ) {
       const routeOutcome = routePayload["outcome"];
+      if (pending) {
+        if (routeOutcome === "error" || routeOutcome === "issued") {
+          // Authorization can commit before the daemon fails to build
+          // its reply. Resolve that ambiguity without another acquire.
+          this.signInEvent(this.sendUnusedRoute(jobID, pending));
+          return;
+        }
+        await this.finishUnusedRoute(jobID, pending);
+      }
+      if (!routeCurrent()) return;
       if (
         routeOutcome === "stale" ||
         routeOutcome === "not_eligible" ||
@@ -12479,28 +12645,41 @@ export class Bridge {
       }
       return;
     }
-    await this.applyMaterialization(jobID, {
+    const navigationCurrent = (phase: "route_issued" | "navigating") => {
+      const current = this.materializationCorrelation(jobID);
+      return this.materializationCurrent(jobID, routeCandidateID) &&
+        current?.phase === phase && current.claim_id === routeClaimID && current.binding_id === routeBindingID &&
+        current.route_issuance_ordinal === routeOrdinal && current.effect_ordinal === effectOrdinal &&
+        current.institutional_request_id === institutionalRequestID && current.tab_id === currentTabID;
+    };
+    // Capture the tuple from the grant, not a later snapshot of a job that
+    // cancellation may already have removed or a new offer replaced.
+    const permit = {
+      claim_id: routeClaimID, binding_id: routeBindingID, tab_id: currentTabID,
+      route_issuance_ordinal: routeOrdinal, effect_ordinal: effectOrdinal,
+      institutional_request_id: institutionalRequestID,
+    };
+    const notDispatched = async () => {
+      if (pending) return this.returnUnusedRoute(jobID, permit);
+      // A legacy acquire or replay has no write-ahead proof for this tab.
+      if (navigationCurrent("navigating") || navigationCurrent("route_issued")) {
+        await this.applyMaterialization(jobID, { type: "retry_route" });
+        await this.settleSignInRoute(jobID);
+      }
+    };
+    if (!routeCurrent()) return notDispatched();
+    const issued: MaterializationEvent = {
       type: "route_issued",
       route_issuance_ordinal: routeOrdinal,
       effect_ordinal: effectOrdinal,
       institutional_request_id: institutionalRequestID,
-    });
-    correlation = this.materializationCorrelation(jobID);
-    if (
-      correlation === undefined ||
-      correlation.phase !== "route_issued" ||
-      correlation.candidate_id !== routeCandidateID ||
-      correlation.claim_id !== routeClaimID ||
-      correlation.binding_id !== routeBindingID ||
-      correlation.tab_id < 0
-    )
-      return;
-    const navigationCandidateID = correlation.candidate_id;
-    const navigationClaimID = correlation.claim_id;
-    const navigationBindingID = correlation.binding_id;
-    const navigationOrdinal = correlation.route_issuance_ordinal;
-    if (navigationOrdinal === undefined) return;
-    if (this.materializationHeldByControl(jobID)) return;
+    };
+    if (pending) await this.finishUnusedRoute(jobID, pending, issued);
+    else await this.applyMaterialization(jobID, issued);
+    const mayDispatch = (phase: "route_issued" | "navigating") =>
+      navigationCurrent(phase) && (!canReturnUnused || this.unusedRouteNegotiated()) &&
+      !this.materializationHeldByControl(jobID) && (!openingAllowed || openingAllowed());
+    if (!mayDispatch("route_issued")) return notDispatched();
     // A URL-free candidate first reveals its proxy in this one-use reply.
     // Retain only the origin, before navigation, including across worker restarts.
     const active = findByJob(this.store, jobID);
@@ -12514,61 +12693,37 @@ export class Bridge {
           ...(requiresAuth !== undefined ? { requires_auth: requiresAuth } : {}),
         }));
     }
-    await this.applyMaterialization(jobID, { type: "navigating" });
-    const currentTabID = correlation.tab_id;
-    const beforeUpdate = this.materializationCorrelation(jobID);
-    if (
-      !this.materializationCurrent(jobID, navigationCandidateID) ||
-      beforeUpdate?.claim_id !== navigationClaimID ||
-      beforeUpdate?.binding_id !== navigationBindingID ||
-      beforeUpdate?.route_issuance_ordinal !== navigationOrdinal ||
-      beforeUpdate?.tab_id !== currentTabID
-    )
-      return;
-    // Control can change during the awaits above; check again at the last
-    // moment before the tab is navigated.
-    if (this.materializationHeldByControl(jobID)) {
-      // `navigating` is already persisted but the tab was never navigated. The
-      // navigation-recovery branch would report it navigated while the tab
-      // still shows the scaffold, so step back to the resumable pre-route
-      // phase (retry_route keeps the permit identity and marks the issued
-      // ordinal for replay); the resumed run re-requests the route.
-      await this.applyMaterialization(jobID, { type: "retry_route" });
-      return;
+    if (!mayDispatch("route_issued")) return notDispatched();
+    // Only a direct offer skipped presence on entry. If it expired, check
+    // the replacement resolver route now. For an existing sign-in offer,
+    // surfaceOpened already consumed this run's one-use explicit open.
+    // mayDispatch still rechecks a borrowed pass up to the navigation.
+    const issuedJob = findByJob(this.store, jobID);
+    if (active?.requires_auth === false && issuedJob?.requires_auth === true) {
+      if (await this.materializationLatched(issuedJob)) return notDispatched();
+      const gate = await this.candidatePresenceGate(jobID);
+      if (gate !== "open" && typeof gate !== "function") return notDispatched();
+      if (typeof gate === "function") openingAllowed ??= gate;
+      if (!mayDispatch("route_issued")) return notDispatched();
     }
-    // Idempotent for a tab already announced; covers a run that resumed past
-    // the bind after a worker restart.
-    await this.signIn.surfaceOpened(jobID, currentTabID, navigationBindingID);
+    // Keep the scaffold pre-dispatch through the reservation writes. Only
+    // the final navigating save can arm a fast provider completion.
+    await this.signIn.surfaceOpened(jobID, currentTabID, routeBindingID);
+    if (!mayDispatch("route_issued")) return notDispatched();
+    if (findByJob(this.store, jobID)?.requires_auth === true) await this.markSignInRoute(jobID);
+    if (!mayDispatch("route_issued")) return notDispatched();
+    await this.applyMaterialization(jobID, { type: "navigating" });
+    if (!mayDispatch("navigating")) return notDispatched();
     const activeDrive = findByJob(this.store, jobID);
-    if (
-      activeDrive?.tab_id === currentTabID &&
-      activeDrive.generic_drive_epoch !== undefined
-    ) {
-      // Register before navigation: a fast provider page can complete while
-      // the correlated navigated acknowledgement is still in flight.
+    if (activeDrive?.tab_id === currentTabID && activeDrive.generic_drive_epoch !== undefined) {
+      // Register synchronously before dispatch: completion can beat the ack.
       this.beginProviderDrive(jobID);
       this.registerHandoffDrive(jobID, currentTabID);
     }
     try {
-      if (this.deps.tabs.update === undefined) {
-        this.releaseHandoffDrive(jobID);
-        await this.removeMaterializationTab(currentTabID);
-        await this.applyMaterialization(jobID, { type: "scaffold_lost" });
-        return;
-      }
-      // This navigation holds the institution's latch until the page settles.
-      if (findByJob(this.store, jobID)?.requires_auth === true) await this.markSignInRoute(jobID);
       await this.deps.tabs.update(currentTabID, { url: freshURL });
     } catch {
-      const currentAfterFailure = this.materializationCorrelation(jobID);
-      if (
-        !this.materializationCurrent(jobID, navigationCandidateID) ||
-        currentAfterFailure?.claim_id !== navigationClaimID ||
-        currentAfterFailure?.binding_id !== navigationBindingID ||
-        currentAfterFailure?.route_issuance_ordinal !== navigationOrdinal ||
-        currentAfterFailure?.tab_id !== currentTabID
-      )
-        return;
+      if (!navigationCurrent("navigating")) return;
       // The scaffold can disappear between route issuance and navigation.
       // Never replay against that tab: remove it, preserve the claim/binding
       // and ordinal while marking the scaffold absent, then the post-run wake
@@ -12579,54 +12734,15 @@ export class Bridge {
       await this.settleSignInRoute(jobID);
       return;
     }
-    correlation = this.materializationCorrelation(jobID);
-    const legacyCleanup =
-      (this.store.daemonFeatures ?? []).includes(
-        INSTITUTIONAL_MATERIALIZATION_FEATURE,
-      ) &&
-      !(this.store.daemonFeatures ?? []).includes(EFFECT_PERMIT_FEATURE);
-    if (
-      correlation?.effect_ordinal === undefined ||
-      correlation?.institutional_request_id === undefined
-    ) {
-      if (!legacyCleanup) return;
-    }
-    if (
-      !this.materializationCurrent(jobID, navigationCandidateID) ||
-      correlation?.phase !== "navigating" ||
-      correlation.claim_id !== navigationClaimID ||
-      correlation.binding_id !== navigationBindingID ||
-      correlation.route_issuance_ordinal !== navigationOrdinal ||
-      correlation.tab_id !== currentTabID
-    )
-      return;
-    const navigationPayload: Record<string, unknown> = {
-      claim_id: navigationClaimID,
-      binding_id: navigationBindingID,
-      route_issuance_ordinal: navigationOrdinal,
-      tab_id: currentTabID,
-    };
-    if (!legacyCleanup) {
-      navigationPayload.effect_ordinal = correlation.effect_ordinal!;
-      navigationPayload.institutional_request_id =
-        correlation.institutional_request_id!;
-    }
+    if (!navigationCurrent("navigating")) return;
     const navigatedResponse = await this.materializationRPC(
       "institutional_navigated_request",
       "institutional_navigated_response",
-      navigationPayload,
+      permit,
       jobID,
-      { claimID: navigationClaimID, bindingID: navigationBindingID },
+      { claimID: routeClaimID, bindingID: routeBindingID },
     );
-    const currentAfterNavigated = this.materializationCorrelation(jobID);
-    if (
-      !this.materializationCurrent(jobID, navigationCandidateID) ||
-      currentAfterNavigated?.claim_id !== navigationClaimID ||
-      currentAfterNavigated?.binding_id !== navigationBindingID ||
-      currentAfterNavigated?.route_issuance_ordinal !== navigationOrdinal ||
-      currentAfterNavigated?.tab_id !== currentTabID
-    )
-      return;
+    if (!navigationCurrent("navigating")) return;
     if (navigatedResponse === undefined) {
       await this.retryMaterializationAfterResponseLoss(jobID, "navigated");
     } else {
@@ -12652,7 +12768,11 @@ export class Bridge {
     const gate = await this.signIn.offerGate(jobID);
     if (gate !== "presence") return gate;
     const job = findByJob(this.store, jobID);
-    return job && this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job)) ? "open" : gate;
+    const permission = job ? this.sessionOpeningGate(job) : gate;
+    if (typeof permission !== "function") return permission;
+    // Only the borrowed pass can be revoked mid-opening. Without a way to
+    // return its permit, wait for presence or ordinary resolver evidence.
+    return this.unusedRouteNegotiated() ? () => this.unusedRouteNegotiated() && permission() : "presence";
   }
 
   private async scheduleMaterialization(
@@ -12662,7 +12782,21 @@ export class Bridge {
     // Stop before the workflow, not only before its frames: materializing opens
     // a real browser tab to bind, and a pending session that cannot claim would
     // leave that tab orphaned with nothing to attach it to.
-    if (!this.materializationHolder()) return;
+    if (!this.materializationHolder() || this.store.unusedInstitutionalRoutes?.[jobID]) return;
+    // A worker can stop after saving the grant but before saving its
+    // return. Only route_issued proves dispatch never began. Never infer
+    // this from a tab URL or a navigating record.
+    const issued = this.materializationCorrelation(jobID);
+    if (issued?.phase === "route_issued" && !this.materializationRuns.has(jobID) &&
+        !this.cancelledMaterializationJobs.has(jobID) && this.unusedRouteNegotiated() &&
+        issued.claim_id && issued.binding_id && issued.tab_id >= 0 && issued.route_issuance_ordinal &&
+        issued.effect_ordinal && issued.institutional_request_id) {
+      return this.returnUnusedRoute(jobID, {
+        claim_id: issued.claim_id, binding_id: issued.binding_id, tab_id: issued.tab_id,
+        route_issuance_ordinal: issued.route_issuance_ordinal, effect_ordinal: issued.effect_ordinal,
+        institutional_request_id: issued.institutional_request_id,
+      });
+    }
     // Signed adapter control: scaffold, claim and navigation are autonomous
     // effects. Remember the job; onControlChanged re-schedules it.
     if (this.materializationHeldByControl(jobID)) return;
@@ -12717,18 +12851,23 @@ export class Bridge {
     // closed until they open it by name. Nothing here is a clock.
     const gated = this.materializationCorrelation(jobID);
     const gatedJob = findByJob(this.store, jobID);
-    if (gated !== undefined && gated.tab_id < 0 && gatedJob?.requires_auth !== false) {
+    let openingAllowed: (() => boolean) | undefined;
+    // A bound scaffold is still pre-navigation. A retry needs a new
+    // decision, but recovery of a dispatched navigation only sends its ack.
+    if (gated !== undefined && gated.phase !== "navigating" && gated.phase !== "navigated" &&
+        gatedJob?.requires_auth !== false) {
       // One unresolved sign-in per institution: the candidate waits; the end
       // of the other sign-in wakes it (wakeSignInSiblings).
       if (gatedJob !== undefined && (await this.materializationLatched(gatedJob))) return;
       let gate = await this.candidatePresenceGate(jobID);
       if (gate === "presence") {
-        await this.signIn.holdOffer(jobID);
+        if (gated.tab_id < 0) await this.signIn.holdOffer(jobID);
         // A return can precede the write. Consume one fresh answer here,
         // not a recursive wake. A new close always outranks a waiver.
         gate = await this.candidatePresenceGate(jobID);
       }
-      if (gate !== "open") return;
+      if (typeof gate === "function") openingAllowed = gate;
+      else if (gate !== "open") return;
       if (!this.materializationHolder() || this.materializationCorrelation(jobID)?.candidate_id !== gated.candidate_id ||
           (gatedJob !== undefined && (await this.materializationLatched(gatedJob)))) return;
     }
@@ -12767,7 +12906,7 @@ export class Bridge {
       return;
     }
     this.pendingMaterializationEffects.delete(jobID);
-    const run = this.runMaterialization(jobID)
+    const run = this.runMaterialization(jobID, openingAllowed)
       .catch((error) =>
         console.error("papio: institutional materialization failed", error),
       )
@@ -12857,7 +12996,7 @@ export class Bridge {
       }
       const chosen =
         candidates.find((tab) => tab.id === correlation.tab_id) ??
-        candidates[0];
+        (correlation.phase === "route_issued" || this.store.unusedInstitutionalRoutes?.[jobID] ? undefined : candidates[0]);
       if (chosen?.id === undefined) {
         if (correlation.tab_id >= 0) {
           bindings.push({
@@ -15719,6 +15858,7 @@ export class Bridge {
     });
     this.deps.windows?.onFocusChanged?.addListener((windowID) => {
       this.signInEvent(this.signIn.windowFocused(windowID));
+      if (windowID >= 0) this.signInEvent(this.ready.then(() => this.wakeHeldScaffolds()));
     });
     const windowVisible = (win: WindowInfo): void => {
       if (win.state !== "minimized") this.signInEvent(this.wakeHeldOffers());
@@ -16173,6 +16313,7 @@ export class Bridge {
     this.port = port;
     this.portGeneration += 1;
     this.permissionOffers.clear();
+    this.signInPasses.clear();
     this.helloAckGeneration = -1;
     this.helloRole = undefined;
     this.helloDeniedGeneration = -1;
@@ -16233,6 +16374,7 @@ export class Bridge {
             NATIVE_VIEWER_DOWNLOAD_V2_FEATURE,
             INSTITUTIONAL_MATERIALIZATION_FEATURE,
             "institutional_route_auth_v1",
+            INSTITUTIONAL_ROUTE_UNUSED_FEATURE,
             INSTITUTION_NAME_FEATURE,
             ADAPTER_DOWNLOAD_RECEIPT_FEATURE,
             SURFACE_PRESENCE_FEATURE,
@@ -16553,6 +16695,8 @@ export class Bridge {
     closeDisposition: SurfaceCloseDisposition = "job_inactive",
     manualViewer?: ActiveJob,
   ): Promise<void> {
+    this.discardSignInPass(jobID);
+    this.signInPassRecipients.set(jobID, null);
     this.destroyDeliveryChoicesForJob(jobID);
     const signInSurface = await this.signIn.forgetJob(jobID);
     const job = findByJob(this.store, jobID);
@@ -16621,6 +16765,7 @@ export class Bridge {
       // Publish the manual viewer before any close or reconcile can see a detached job.
       return manualViewer === undefined ? cleared : upsertJob(cleared, manualViewer);
     });
+    this.signInPassRecipients.delete(jobID);
     // The drains below run with the slot and the lease free.
     await this.wakeSignInSiblings(latchOrigin, jobID, false);
     // A v2 attempt still waiting on the daemon for this job holds the
@@ -16778,6 +16923,7 @@ export class Bridge {
    * which fires only on a real committed change — never on a preserved
    * verdict, so a closed tab or an unreadable page cannot revoke. */
   async revokeAuthEvidence(origin: string): Promise<void> {
+    this.signInPasses.delete(origin);
     this.authRevocations.set(origin, { at: this.deps.now() });
     if (!this.hydrated) await this.ready;
     await this.update((s) => {
@@ -17726,7 +17872,10 @@ export class Bridge {
     await this.update((s) => {
       const signInWallsByOrigin = { ...s.signInWallsByOrigin };
       const wallAt = signInWallsByOrigin[origin];
-      if (wallAt !== undefined && wallAt <= landedAfter) delete signInWallsByOrigin[origin];
+      if (wallAt !== undefined && wallAt <= landedAfter) {
+        delete signInWallsByOrigin[origin];
+        this.signInPasses.delete(origin);
+      }
       return {
         ...s,
         lastAuthReturnedAt: Math.max(s.lastAuthReturnedAt ?? observedAt, observedAt),
@@ -18038,10 +18187,21 @@ export class Bridge {
         : owner.tab_id;
     if (tabID < 0) return undefined;
     try {
+      const surface = track.returnDownload && await this.handoffSurface();
       const tab = await this.deps.tabs.get(tabID);
+      // Reuse the provenance read. A paper can still deliver its file after
+      // a move or takeover, but it cannot stand for the next sign-in.
+      if (surface) {
+        const record = this.surfaces.tabLedgerCache?.[String(tabID)];
+        if (tab.id !== owner.tab_id || tab.pinned || this.movedOutOfHandoffSurface(tab, surface) ||
+            (this.deps.tabLedger && (!record || surfaceIsCeded(record) || record.content ||
+              record.job_id !== owner.job_id || record.browser_epoch !== this.surfaces.browserEpoch)))
+          delete track.returnDownload;
+      }
       if (typeof tab.url !== "string") return undefined;
       return sanitizePageHost(tab.url);
     } catch {
+      delete track.returnDownload;
       return undefined;
     }
   }
@@ -18194,6 +18354,7 @@ export class Bridge {
     evidence: FreshSessionEvidence,
   ): Promise<void> {
     const { origin } = evidence;
+    const pass = this.signInPasses.get(origin);
     const revocation = this.authRevocations.get(origin);
     const generation = this.portGeneration;
     const holder = this.lastKnownBrowserHolderGeneration;
@@ -18215,6 +18376,8 @@ export class Bridge {
       authEvidenceByOrigin: this.withAuthEvidence(s, origin, observedAt),
     }));
     if (!current()) return;
+    if (pass?.returnedAt !== undefined && observedAt > pass.returnedAt && this.currentSignInPass(pass))
+      pass.probeAt = Math.max(pass.probeAt ?? observedAt, observedAt);
     this.emitSessionEvidence("warm_verified", origin, evidence.observedAt);
     await this.wakeSignInSiblings(origin, undefined, false);
     await this.drainQueuedHandoffs(origin, undefined, false, true);
@@ -18236,6 +18399,58 @@ export class Bridge {
     await this.drainQueuedHandoffs(undefined, fallbackJobID, forceProvider);
   }
 
+  // Do not reconstruct this exception from persisted timing, evidence or
+  // receipts. A completed download may outlive its paper (normal adoption).
+  private readonly signInPasses = new Map<string, SignInPass>();
+  // All openings for one recipient share a token. During asynchronous
+  // removal, null prevents another drain from borrowing the pass again.
+  private readonly signInPassRecipients = new Map<string, symbol | null>();
+
+  private discardSignInPass(jobID: string): void {
+    if (this.signInPassRecipients.get(jobID) !== null) this.signInPassRecipients.delete(jobID);
+    for (const [origin, pass] of this.signInPasses)
+      if (pass.owner === jobID && !pass.retired) this.signInPasses.delete(origin);
+  }
+
+  private currentSignInPass(pass: SignInPass): boolean {
+    return this.signInPasses.get(pass.origin) === pass &&
+      this.store.signInWallsByOrigin?.[pass.origin] === pass.wallAt &&
+      this.lastKnownBrowserHolderGeneration === pass.holder && this.materializationHolder() &&
+      this.signInWallStands(pass.origin) && this.knownResolverOrigins().includes(pass.origin);
+  }
+
+  private ownerSignInPass(job: SessionJob): SignInPass | undefined {
+    if (!this.signInPasses.size || !job.requires_auth || job.tab_id < 0 || job.expires_at <= this.deps.now() ||
+        job.challenge_blocked || job.needs_terms_consent || job.manual_delivery_required ||
+        job.signin_revoked_tab === job.tab_id || !this.hasDelegatedAuthority(job)) return;
+    const origin = this.jobInstitutionOrigin(job);
+    const pass = origin && this.signInPasses.get(origin);
+    if (pass && !pass.downloaded && pass.owner === job.job_id && pass.offeredAt === job.offered_at &&
+        pass.tabID === job.tab_id && pass.bindingID === this.materializationCorrelation(job.job_id)?.binding_id &&
+        this.currentSignInPass(pass)) return pass;
+  }
+
+  private returnDownloadPass(jobID: string, track: DownloadTrack): SignInPass | undefined {
+    // A viewer save has an API ID but no generic result or adapter receipt.
+    if (!this.signInPasses.size || !(track.generic || track.adapter)) return;
+    const job = findByJob(this.store, jobID);
+    if (!job || (job.status !== "awaiting_download" && job.status !== "accepted")) return;
+    const pass = this.ownerSignInPass(job);
+    if (pass?.returnedAt !== undefined) return pass;
+  }
+
+  private completeReturnDownload(pass: SignInPass): void {
+    const job = findByJob(this.store, pass.owner);
+    if (job?.status !== "awaiting_download" || this.ownerSignInPass(job) !== pass) return;
+    pass.downloaded = true;
+    // If the probe won the race, this is the last piece. A completed
+    // transfer can have already yielded its drive, so wake both queues.
+    if (pass.probeAt !== undefined) {
+      this.signInEvent(this.wakeSignInSiblings(pass.origin, pass.owner, false));
+      this.signInEvent(this.drainQueuedHandoffs(pass.origin, undefined, false, true));
+    }
+  }
+
   /** The one rule for opening a requires-auth job while the operator is away
    * (ADR-0028 amendment 2026-10-14, item 2). Presence guards against a
    * sign-in page that opens with nobody there and goes stale. A job whose
@@ -18250,8 +18465,38 @@ export class Bridge {
    * (containment, the one unresolved sign-in per institution, drive slot,
    * effect governor, cooldowns, leases, the daemon's claim) still applies
    * where this is consulted. */
-  private sessionLiveWaivesPresence(origin: string | undefined): boolean {
-    return this.hasHandoffReleaseEvidence(origin, true) && (origin === undefined || !this.signInWallStands(origin));
+  private sessionLiveWaivesPresence(origin: string | undefined, openingMode?: ActiveJob["access_mode"]): boolean {
+    if (!origin || !this.hasHandoffReleaseEvidence(origin, true)) return false;
+    if (!this.signInWallStands(origin)) return true;
+    // Only opening delegated work can spend the pair. A reload still needs
+    // the wall to be gone. Later probes cannot extend an old return.
+    const pass = this.signInPasses.get(origin);
+    if (openingMode !== "delegated" || !pass?.downloaded || pass.returnedAt === undefined ||
+        pass.probeAt === undefined || pass.probeAt <= pass.returnedAt || !this.currentSignInPass(pass)) return false;
+    const now = this.deps.now();
+    return now >= pass.probeAt && now - pass.returnedAt <= AUTH_EVIDENCE_TTL_MS;
+  }
+
+  /** Keep the exact waiver through storage, the tab queue and window lookup.
+   * An intervening wall, logout or cancellation wins up to browser dispatch. */
+  private signInPassFence(job: ActiveJob, origin = this.jobInstitutionOrigin(job)): (() => boolean) | undefined {
+    if (!origin || !job.requires_auth || !this.signInPasses.has(origin) ||
+        !this.sessionLiveWaivesPresence(origin, job.access_mode)) return;
+    const pass = this.signInPasses.get(origin);
+    const { job_id: jobID, offered_at: offeredAt } = job;
+    let recipient = this.signInPassRecipients.get(jobID);
+    if (recipient === null) return () => false;
+    if (recipient === undefined) {
+      recipient = Symbol();
+      this.signInPassRecipients.set(jobID, recipient);
+    }
+    return () => {
+      const live = findByJob(this.store, jobID);
+      return this.signInPassRecipients.get(jobID) === recipient &&
+        this.signInPasses.get(origin) === pass && live?.offered_at === offeredAt &&
+        live.requires_auth === true && this.hasDelegatedAuthority(live) && this.jobInstitutionOrigin(live) === origin &&
+        this.sessionLiveWaivesPresence(origin, live.access_mode) && !this.signInLatched(live);
+    };
   }
 
   /** A job of `origin` met a sign-in page and no tracked entitled landing of
@@ -18355,10 +18600,12 @@ export class Bridge {
         job.status === "queued" &&
         job.requires_auth === true &&
         job.engagement_required !== true &&
-        !this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job)) &&
+        !this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job), job.access_mode) &&
         inScope(job),
     );
-    if (waiting.length === 0) return "open";
+    // No presence read: each waiver must still stand when the caller picks
+    // the job. A sign-out can win even this one promise turn.
+    if (waiting.length === 0) return "presence";
     if (await this.signIn.operatorPresent()) return "open";
     for (const job of waiting) await this.signIn.holdOffer(job.job_id);
     // A return before the holds were recorded woke none of them.
@@ -18380,7 +18627,7 @@ export class Bridge {
       if (this.signInLatched(job)) return "sign_in";
       if (auth !== "open") {
         if (!this.institutionalAuthGateOpen()) return "session_gate";
-        if (auth !== undefined && !this.sessionLiveWaivesPresence(origin)) return auth;
+        if (auth !== undefined && !this.sessionLiveWaivesPresence(origin, job.access_mode)) return auth;
       }
     }
     if (needsEvidence && !this.hasHandoffReleaseEvidence(origin, job.requires_auth))
@@ -18460,6 +18707,21 @@ export class Bridge {
     }
   }
 
+  /** A bound scaffold has an open surface record, not a tabless offer.
+   * Its durable pre-navigation phase is the wake marker. Never resend an
+   * in-flight request or repeat an already dispatched navigation. */
+  private wakeHeldScaffolds(): void {
+    const entries = this.store.materializations;
+    if (!entries || !this.materializationHolder() || this.deps.online?.() === false) return;
+    for (const jobID in entries) {
+      const entry = entries[jobID];
+      if (entry && entry.tab_id >= 0 && (entry.phase === "bound" || entry.phase === "route_issued" || entry.phase === "claimed") &&
+          !this.materializationRuns.has(jobID) && !this.pendingMaterializationEffects.has(jobID) &&
+          findByJob(this.store, jobID)?.requires_auth !== false)
+        void this.scheduleMaterialization(jobID);
+    }
+  }
+
   /** A browser wake is a hint, never authority. Only re-ask outstanding
    * candidates; a running claim does not need a replay. The two handoff
    * queues share one drain, even when many papers waited for this return. */
@@ -18468,6 +18730,7 @@ export class Bridge {
     await this.surfaceReady;
     const held = jobIDs ?? await this.signIn.heldOffers();
     if (!this.hasCurrentHello() || !this.holderRole() || this.deps.online?.() === false) return;
+    if (jobIDs === undefined) this.wakeHeldScaffolds();
     let drain = false;
     for (const jobID of held) {
       const candidate = this.materializationCorrelation(jobID);
@@ -18488,23 +18751,32 @@ export class Bridge {
     if (drain) await this.releaseQueuedHandoffs();
   }
 
+  /** Decide and capture the authorizing pass in the same turn, including
+   * when the probe or download finished during a presence read. */
+  private sessionOpeningGate(job: ActiveJob): "open" | "presence" | (() => boolean) {
+    const origin = this.jobInstitutionOrigin(job);
+    if (this.sessionLiveWaivesPresence(origin)) return "open";
+    return this.signInPassFence(job, origin) ?? "presence";
+  }
+
   /** The return or the institution's clearance can race the hold write.
    * Recheck once in the same pass: a changing idle answer must not enqueue
    * an unbounded chain of drains. Initial offers already wrote their hold. */
-  private async presenceAllowsHandoff(job: ActiveJob, held = false): Promise<boolean> {
-    if (this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job))) return true;
+  private async presenceAllowsHandoff(job: ActiveJob, held = false): Promise<"open" | "presence" | (() => boolean)> {
+    const gate = this.sessionOpeningGate(job);
+    if (gate !== "presence") return gate;
     if (!held) {
-      if ((await this.signIn.presenceGate(job.job_id)) === "open") return true;
-      if (findByJob(this.store, job.job_id) !== job) return false;
+      if ((await this.signIn.presenceGate(job.job_id)) === "open") return "open";
+      if (findByJob(this.store, job.job_id) !== job) return "presence";
       await this.signIn.holdOffer(job.job_id);
     }
-    return (await this.signIn.presenceGate(job.job_id)) === "open" ||
-      this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job));
+    if ((await this.signIn.presenceGate(job.job_id)) === "open") return "open";
+    return this.sessionOpeningGate(job);
   }
 
   private async recheckPresenceHold(jobID: string): Promise<void> {
     const job = findByJob(this.store, jobID);
-    if (job && await this.presenceAllowsHandoff(job, true))
+    if (job && (await this.presenceAllowsHandoff(job, true)) !== "presence")
       this.signInEvent(this.wakeHeldOffers([jobID]));
   }
 
@@ -18599,6 +18871,7 @@ export class Bridge {
         }
         let selected: ActiveJob | undefined;
         let forcedJobID: string | undefined;
+        let openingAllowed: (() => boolean) | undefined;
         for (const jobID of explicit ? [explicit.job_id] : this.pendingForcedReleases) {
           const forcedJob = findByJob(this.store, jobID);
           if (explicit && forcedJob !== explicit) return;
@@ -18659,11 +18932,9 @@ export class Bridge {
             continue;
           }
           const offer = this.permissionOffers.get(jobID);
-          if (
-            candidate.requires_auth === true &&
-            !forceProvider &&
-            !(await this.presenceAllowsHandoff(candidate))
-          ) {
+          const gate = !forceProvider && candidate.requires_auth === true
+            ? await this.presenceAllowsHandoff(candidate) : "open";
+          if (gate === "presence" || (typeof gate === "function" && !gate())) {
             // ADR-0028 amendment 2026-10-14 item 2: no sign-in tab while the
             // operator is away, unless the institution's session is known to
             // be live. The job stays queued and is held durably;
@@ -18684,6 +18955,7 @@ export class Bridge {
           }
           selected = candidate;
           forcedJobID = jobID;
+          if (typeof gate === "function") openingAllowed = gate;
           break;
         }
         // A blocked timer keeps its marker but cannot stall other providers.
@@ -18708,7 +18980,8 @@ export class Bridge {
 
         const queued = selected;
         const reliedOnSession = !forceProvider && queued.requires_auth === true &&
-          this.sessionLiveWaivesPresence(jobOrigin(queued));
+          this.sessionLiveWaivesPresence(jobOrigin(queued), queued.access_mode);
+        if (reliedOnSession && forcedJobID === undefined) openingAllowed = this.signInPassFence(queued);
         const providerKey = this.providerKeyForJob(queued);
         const owner = await this.claimProviderDrainLease(queued);
         if (owner === undefined) {
@@ -18746,8 +19019,8 @@ export class Bridge {
           if (!forceProvider && (!this.port || !this.holderRole())) return;
           // A wall can appear while we await the provider acknowledgement.
           // Do not spend the earlier waiver. Re-select under the current gates.
-          if (reliedOnSession && !this.sessionLiveWaivesPresence(jobOrigin(queued))) continue;
           const current = findByJob(this.store, queued.job_id);
+          if (reliedOnSession && (!current || !this.sessionLiveWaivesPresence(jobOrigin(current), current.access_mode))) continue;
           if (current?.status !== "queued" || current.offered_at !== queued.offered_at ||
               this.offerURLs.get(queued.job_id) !== url ||
               this.providerDrainLeaseOwners.get(providerKey) !== owner ||
@@ -18776,13 +19049,14 @@ export class Bridge {
               purpose: "handoff",
               ...(forceProvider ? { explicit: true } : {}),
               surfaceFallback: forceSurface,
-            });
+            }, openingAllowed);
           } catch (e) {
             console.error("papio: queued handoff tab creation failed", e);
           } finally {
             this.releaseEffectGovernor(queued.job_id, effectToken, false);
           }
           if (tabID === undefined) {
+            if (openingAllowed && !openingAllowed()) continue;
             this.pendingForcedReleases.delete(queued.job_id);
             await this.parkUndrivableHandoff(
               queued.job_id,
@@ -19768,6 +20042,8 @@ export class Bridge {
         await this.onDevReload(msg);
         return;
       case "hello_ack": {
+        if (msg.payload.role === "pending" || msg.payload.browser_holder_generation !== this.lastKnownBrowserHolderGeneration)
+          this.signInPasses.clear();
         const version =
           typeof msg.payload.daemon_version === "string"
             ? msg.payload.daemon_version
@@ -19883,6 +20159,9 @@ export class Bridge {
           // unconditionally, right after the handoff_link_v1 block below,
           // doubling every institutional_reconcile_request the daemon saw.
           void (async () => {
+            await this.ready;
+            for (const [jobID, route] of Object.entries(this.store.unusedInstitutionalRoutes ?? {}))
+              if (!this.materializationRuns.has(jobID)) this.signInEvent(this.sendUnusedRoute(jobID, route));
             await this.reconcileMaterializationTabs();
             for (const [jobID, entry] of Object.entries(
               this.store.materializations ?? {},
@@ -20036,6 +20315,7 @@ export class Bridge {
         // offer/handoff flow. Reporting that as "daemon isn't reachable" sent
         // the researcher to `papio daemon status`, which answers "ok".
         if (msg.payload.code === "session_busy") {
+          this.signInPasses.clear();
           if (
             this.helloSentGeneration === this.portGeneration &&
             this.helloAckGeneration !== this.portGeneration
@@ -20150,6 +20430,12 @@ export class Bridge {
     // discard that stale record so this offer recreates the real browser work.
     let existing = findByJob(this.store, jobID);
     let returnedBeforeOffer = false;
+    if (existing && (offeredAccessMode === "assisted" || requiresAuth === false ||
+        (priorOfferURL !== undefined && priorOfferURL !== openurl) ||
+        (expected !== undefined && expected.doi !== existing.expected?.doi) ||
+        (institutionOrigin !== undefined && institutionOrigin !== this.jobInstitutionOrigin(existing)))) {
+      this.discardSignInPass(jobID);
+    }
     if (offeredEpoch !== undefined && existing !== undefined) {
       await this.update((s) => ({
         ...s,
@@ -20430,6 +20716,7 @@ export class Bridge {
           patchJob(s, jobID, { requires_auth: requiresAuth }),
         );
       }
+      existing = findByJob(this.store, jobID);
     }
     if (existing) {
       if (existing.tab_id < 0) {
@@ -20477,6 +20764,20 @@ export class Bridge {
           live = false;
         }
         if (!live) {
+          // Bind both the presence decision and its dispatch fence to the
+          // replacement, not the record restored for the missing tab.
+          const offeredAt = this.deps.now();
+          const expiresMs = Date.parse(expiresAt);
+          const replacement: ActiveJob = {
+            ...existing,
+            tab_id: -1,
+            offered_at: offeredAt,
+            expires_at: Number.isNaN(expiresMs) ? offeredAt : expiresMs,
+            provider_hosts: providerHosts,
+            access_mode: authorityMode,
+            parked_with_tab: false,
+          };
+          if (offerOrigin !== undefined) replacement.institution_origin = offerOrigin;
           if (requiresAuth === true && !this.institutionalAuthGateOpen()) {
             // Slice 0 containment: never autonomously recreate a sign-in
             // surface for a job whose tab is gone. Park for explicit
@@ -20485,13 +20786,9 @@ export class Bridge {
             // already demoted to the tabless cold park above).
             await this.upsertJobWithOffer(
               {
-                ...existing,
-                tab_id: -1,
+                ...replacement,
                 status: "queued",
-                offered_at: this.deps.now(),
-                provider_hosts: providerHosts,
                 engagement_required: true,
-                parked_with_tab: false,
               },
               openurl,
             );
@@ -20503,7 +20800,7 @@ export class Bridge {
           if (
             requiresAuth === true &&
             (latched ||
-              (!this.sessionLiveWaivesPresence(offerOrigin) &&
+              (!this.sessionLiveWaivesPresence(offerOrigin, authorityMode) &&
                 (await this.signIn.presenceGate(jobID)) !== "open"))
           ) {
             // ADR-0028 amendment 2026-10-14 item 2: without a live session
@@ -20512,12 +20809,8 @@ export class Bridge {
             // an unresolved sign-in holds it too (signInLatched).
             await this.upsertJobWithOffer(
               {
-                ...existing,
-                tab_id: -1,
+                ...replacement,
                 status: "queued",
-                offered_at: this.deps.now(),
-                provider_hosts: providerHosts,
-                parked_with_tab: false,
               },
               openurl,
             );
@@ -20528,12 +20821,24 @@ export class Bridge {
             if (!latched) await this.recheckPresenceHold(jobID);
             return;
           }
+          const openingAllowed = this.signInPassFence(replacement, offerOrigin);
+          await this.upsertJobWithOffer(replacement, openurl);
           const recoveredTabID = await this.openManagedTab({
             url: openurl,
             jobId: jobID,
             purpose: "reoffer",
             focusExisting: false,
-          });
+          }, openingAllowed);
+          if (recoveredTabID === undefined && openingAllowed && !openingAllowed()) {
+            if (findByJob(this.store, jobID)?.offered_at !== offeredAt) return;
+            await this.update(s => patchJob(s, jobID, { status: "queued" }));
+            await this.signIn.holdOffer(jobID);
+            this.scheduleQueuedHandoffRelease(jobID);
+            this.sendJobAccept(jobID);
+            this.reportQueueHold(jobID, "presence");
+            await this.recheckPresenceHold(jobID);
+            return;
+          }
           if (recoveredTabID !== undefined) {
             live = true;
             liveTab = { id: recoveredTabID, url: openurl };
@@ -20803,7 +21108,7 @@ export class Bridge {
     // open lifts the hold. Nothing parks it for engagement; nobody declined.
     const holdForOperator =
       requiresAuth === true &&
-      !this.sessionLiveWaivesPresence(offerOrigin) &&
+      !this.sessionLiveWaivesPresence(offerOrigin, authorityMode) &&
       (await this.signIn.presenceGate(jobID)) !== "open";
     // One unresolved sign-in per institution: while another job of this
     // institution waits at a sign-in page or has not yet settled after its
@@ -20880,15 +21185,19 @@ export class Bridge {
     // exists: the record carries the reservation into openManagedTab's
     // serialized check, so a concurrent open of a sibling sees it.
     const route: SignInRouteState = requiresAuth === true ? { signin_route_at: this.deps.now() } : {};
-    if (requiresAuth === true)
-      await this.upsertJobWithOffer({ ...makeJob(-1, "accepted"), ...route } as ActiveJob, openurl);
+    let openingAllowed: (() => boolean) | undefined;
+    if (requiresAuth === true) {
+      const opening = { ...makeJob(-1, "accepted"), ...route };
+      openingAllowed = this.signInPassFence(opening, offerOrigin);
+      await this.upsertJobWithOffer(opening, openurl);
+    }
     let tabID: number | undefined;
     try {
       tabID = await this.openManagedTab({
         url: openurl,
         jobId: jobID,
         purpose: "handoff",
-      });
+      }, openingAllowed);
     } catch (e) {
       console.error("papio: tab creation failed; rejecting job", e);
     } finally {
@@ -20897,6 +21206,16 @@ export class Bridge {
     }
     if (tabID === undefined) {
       this.wakeEffectGovernor();
+      if (openingAllowed && !openingAllowed()) {
+        if (findByJob(this.store, jobID)?.offered_at !== now) return;
+        await this.upsertJobWithOffer(makeJob(-1, "queued"), openurl);
+        await this.signIn.holdOffer(jobID);
+        this.scheduleQueuedHandoffRelease(jobID);
+        this.sendJobAccept(jobID);
+        this.reportQueueHold(jobID, "presence");
+        await this.recheckPresenceHold(jobID);
+        return;
+      }
       await this.parkUndrivableHandoff(jobID, "tab creation failed");
       return;
     }
@@ -20975,6 +21294,7 @@ export class Bridge {
   private async onCancel(msg: BrowserMessage): Promise<void> {
     const jobID = msg.job_id;
     if (jobID === undefined) return;
+    this.discardSignInPass(jobID);
     this.agentNavigations.get(jobID)?.stop();
     this.downloads.delete(jobID);
     this.completedDownloadTabs.delete(jobID);
@@ -21013,6 +21333,9 @@ export class Bridge {
    * decision, 2026-09-23), and the reopen toast gives it back on request. */
   private async closeAfterAdoption(jobID: string | undefined): Promise<void> {
     if (jobID === undefined) return;
+    // A job-only ack cannot belong to a save we have not reported yet.
+    // Keep its owner until the API ID and the terminal event agree.
+    if (this.downloads.get(jobID)?.agentSave) return;
     const isDelivery =
       this.deliveryJobs.has(jobID) ||
       this.store.pendingDelivery?.job_id === jobID;
@@ -21029,6 +21352,12 @@ export class Bridge {
       await this.removeJobWithOffer(jobID);
       return;
     }
+    // The daemon also sends cancel to retire terminal materializations,
+    // including a filed paper. Only detach a pass already proved by its own
+    // completed transfer. The ack itself cannot establish a download.
+    for (const pass of this.signInPasses.values())
+      if (pass.downloaded && pass.owner === jobID && pass.tabID === this.completedDownloadTabs.get(jobID))
+        pass.retired = true;
     this.toasts.noteFiledJob(jobID);
     await this.supplements.mainAcknowledged(jobID);
     const materialization = this.materializationCorrelation(jobID);
@@ -21878,6 +22207,7 @@ export class Bridge {
     const job = findByJob(this.store, jobID);
     if (!job || job.status !== "auth_pending" || (this.signInPageTabs.get(jobID) ?? job.tab_id) !== tabID) return false;
     const childLanding = job.tab_id !== tabID;
+    const pass = (job as SessionJob).signin_unconfirmed ? undefined : this.ownerSignInPass(job);
     this.classifyRetries.delete(jobID);
     this.signInSettles.delete(tabID);
     const started = job.auth_started_ms ?? this.deps.now();
@@ -21905,7 +22235,11 @@ export class Bridge {
     // onRemoved consumes this marker synchronously, before its first await.
     // A close during persistence wins over the stale provider landing.
     if (!this.authReturnsInFlight.delete(tabID)) return false;
-    this.send("auth_returned", { elapsed_ms: elapsed }, jobID);
+    if (this.send("auth_returned", { elapsed_ms: elapsed }, jobID) && pass &&
+        pass.returnedAt === undefined && this.currentSignInPass(pass)) {
+      pass.tabID = tabID;
+      pass.returnedAt = this.deps.now();
+    }
     this.signInReturnLandings.set(jobID, tabID);
     this.signInPageTabs.delete(jobID);
     // A sign-in that outlived the drive timeout comes back to a paper whose
@@ -25180,6 +25514,7 @@ export class Bridge {
         armed.ids.clear();
         delete armed.completion;
         delete armed.agentSave;
+        delete armed.returnDownload;
         downloadEvent = event;
       };
       track = armed;
@@ -26229,17 +26564,13 @@ export class Bridge {
 
   /** The one download an agent save starts: the offscreen blob of the bytes
    * save_pdf read (with its `release`), or the live address of an explicit
-   * PDF download anchor. While it starts nothing inferred joins the job. A
-   * blob URL is private to this save, so it names the download before its
-   * id is known. A provider address is not: another download of the same
-   * address or route is never taken for this one, so it binds by the id
-   * downloads.download returns alone. A terminal event Chrome sends before
-   * download() returns is settled here. The URL never leaves the worker. */
+   * PDF download anchor. Even a private blob must wait for the API ID:
+   * reporting by URL lets adoption retire the owner before we know which
+   * download finished. Replay only the returned ID's early terminal event. */
   private async startAgentDownload(jobID: string, track: DownloadTrack, url: string,
     release?: () => Promise<void>): Promise<number | "not_started" | "interrupted" | "claimed"> {
-    const exactURL = release !== undefined;
     track.agentSave = { url };
-    if (exactURL) this.pendingDownloadURLs.set(url, jobID);
+    const pass = this.returnDownloadPass(jobID, track);
     let id: number | undefined;
     let early: { state: "complete" | "interrupted"; owned: boolean } | undefined;
     const start = Symbol();
@@ -26249,24 +26580,18 @@ export class Bridge {
         url, filename: jobDownloadFilename(jobID), conflictAction: "uniquify", saveAs: false,
       }), AGENT_V2_CALL_MS, undefined);
     } finally {
-      if (exactURL) this.pendingDownloadURLs.delete(url);
       early = this.finishAPIStart(start, id);
     }
-    if (id === undefined) return "not_started";
+    if (id === undefined || this.downloads.get(jobID) !== track) return "not_started";
     const savedID = id;
-    // An exact binding of another job or a Send PDF grab took this id before
-    // it was known (only a provider address can be matched so): never share.
-    if (this.trackedGrabFor(savedID) !== undefined ||
-      [...this.downloads].some(([other, entry]) => other !== jobID && entry.ids.has(savedID))) return "claimed";
-    // Chrome can finish before download() returns. An interruption or a
-    // completed file rejected by the receipt hook must not rejoin the job.
-    if (early?.state === "interrupted" || (early?.owned && !track.ids.has(savedID))) {
-      await release?.();
-      return early.owned ? savedID : "interrupted";
-    }
+    // Another owner may already have reported and retired this ID.
+    if (early?.owned || this.trackedGrabFor(savedID) !== undefined) return "claimed";
+    for (const entry of this.downloads.values()) if (entry.ids.has(savedID)) return "claimed";
+    if (early?.state === "interrupted" && !release) return "interrupted";
     track.agentSave = { url, id: savedID };
     track.ids.add(savedID);
     if (track.ids.size !== 1) track.ambiguous = true;
+    if (pass && !track.ambiguous) track.returnDownload = { pass, apiID: savedID };
     // finishAPIStart stopped collecting early terminals. Hand cleanup to
     // onDownloadChanged before the first await: the file can finish while
     // storage writes the ID. Never re-arm a release that already ran.
@@ -26288,8 +26613,9 @@ export class Bridge {
         this.genericEpochKey(jobID, current.generic_drive_epoch) !== this.genericEpochKey(jobID, generic)) return store;
       return patchJob(store, jobID, { generic_drive_epoch: { ...current.generic_drive_epoch, in_flight_download_id: savedID } });
     }), AGENT_V2_CALL_MS, undefined);
-    // Complete before the job knew its id: run the completion now.
-    if (early !== undefined && !early.owned) await this.onDownloadChanged({ id: savedID, state: { current: "complete" } });
+    // The receipt hook also returns an interrupted blob to the agent loop.
+    if (early && this.downloads.get(jobID) === track && track.ids.has(savedID))
+      await this.onDownloadChanged({ id: savedID, state: { current: early.state } });
     return savedID;
   }
 
@@ -27090,6 +27416,7 @@ export class Bridge {
     source: Pick<DownloadTrack, "adapter" | "generic" | "viewerRefetch" | "institutional">,
     options: Parameters<BridgeDeps["downloads"]["download"]>[0]): Promise<DownloadTrack | undefined> {
     const track: DownloadTrack = { ids: new Set(), ambiguous: false, directOffer: false, apiBound: true, ...source };
+    const pass = this.returnDownloadPass(jobID, track);
     this.downloads.set(jobID, track);
     const start = Symbol();
     this.apiStarts.add(start);
@@ -27114,6 +27441,7 @@ export class Bridge {
       track.adapter.id = id;
     }
     track.ids.add(id);
+    if (pass) track.returnDownload = { pass, apiID: id };
     void this.settleSignInRoute(jobID);
     // The browser has already started the download. A storage or reporting
     // failure here must not send the job down another acquisition route.
@@ -27782,6 +28110,8 @@ export class Bridge {
   // A quit or window close counts as an operator close per ADR-0028: the browser cannot distinguish them.
   private async onTabRemoved(tabID: number): Promise<void> {
     const authReturnInterrupted = this.authReturnsInFlight.delete(tabID);
+    for (const [origin, pass] of this.signInPasses)
+      if (!pass.downloaded && pass.tabID === tabID) this.signInPasses.delete(origin);
     for (const pending of this.agentNavigations.values()) {
       if (pending.tabID === tabID) pending.stop();
     }
@@ -29242,7 +29572,7 @@ export class Bridge {
       this.supplements.collect(owner.job_id, owner.tab_id, owner.expected?.doi);
     const producer = this.artifactProducer(track);
     const receipt = producer === undefined ? this.adapterReceipt(owner.job_id, track, item, delta.id, size) : undefined;
-    this.send(
+    const reported = this.send(
       "download_complete",
       {
         download_id: delta.id,
@@ -29270,6 +29600,18 @@ export class Bridge {
     }
     this.completedDownloadTabs.set(owner.job_id, owner.tab_id);
     this.downloads.delete(owner.job_id);
+    const download = track.returnDownload;
+    if (download?.apiID === delta.id && reported && item.state === "complete" && mime === "application/pdf" &&
+        (receipt || producer?.effect_kind === "generic_drive")) {
+      // The generic branch above required the daemon to accept this exact
+      // successful result. A stale attempt must not teach its successor.
+      const live = findByJob(this.store, owner.job_id);
+      const epoch = live?.generic_drive_epoch;
+      if (live && this.sameAgentOffer(owner, live) && (receipt || (epoch && track.generic &&
+          this.genericEpochKey(owner.job_id, epoch) === this.genericEpochKey(owner.job_id, track.generic.epoch)))) {
+        this.completeReturnDownload(download.pass);
+      }
+    }
     await this.parkFinishedDrive(owner.job_id, downloadDrive);
   }
 }

@@ -66,9 +66,13 @@ so only the queue can move the others.
 
 - `return`: a sign-in ends on the library's page. The returned paper must
   drive before the waiting papers, and every other paper must follow.
-- `away`: a sign-in ends on the publisher and the browser reports an idle
-  operator. Papers that need the session must wait, then drive when the
-  operator returns. Here `queued` with no drive is a deliberate hold.
+- `away`: the browser reports an idle operator. The sign-in returns to the
+  publisher, *papio* downloads the first PDF and a probe confirms the
+  library session. Four waiting papers and one later paper must finish
+  while the operator stays idle.
+- `probe-only`: the operator stays idle and the probe confirms the session,
+  but the publisher refuses the first paper. Papers that need the session
+  must wait for the operator to return.
 - `wall`: nobody finishes the sign-in. Papers that need none must finish,
   and no second sign-in may open.
 
@@ -122,6 +126,36 @@ after an action. Check `attempts[].findings` for recorded evidence and
 unknowns. A different page does not prove that a click caused navigation.
 Check `queue_holds` for the event that ended a hold before treating it as
 the reason a job stopped.
+
+Run `jq '.losses' "$PRIVATE_DIR/trace.json"` to inspect two kinds of delay.
+`summary` counts jobs and groups identity reviews by reason. `--job` shows
+the same evidence for one report row.
+
+- `presence_never_drove` lists jobs with no driving acknowledgement whose
+  last hold still said `presence` at cancellation or run end. `duration_ms`
+  measures time since that report. It does not prove the condition lasted.
+
+  A browser claim must span the report and identify one profile, revision
+  and holder generation. Otherwise `profile_link` says `unknown`.
+  `warm_verified_ms` and `signed_out_ms` show when the daemon received
+  matching probes after the report, up to cancellation or run end.
+  A warm probe alone does not show that *papio* could skip the presence
+  check or that the check caused the delay.
+
+- `verify_identity` shows the last such review per job, even if cleanup
+  cancelled it. `duration_ms` ends when the action closes or the run ends.
+  After a correction, the trace uses only action records to identify
+  which job had a review.
+
+  The reason comes from the review evidence. Missing or unfamiliar reasons
+  read `unknown`. A review does not mean that the PDF was wrong.
+
+  `validations` counts the reports that `validation_reports` retains for
+  `identity_review` and `conclusive_doi_mismatch` during the run. Three
+  reports for one digest count as two duplicates. Three distinct digests
+  count as none. Rechecking one candidate replaces its previous report.
+
+  A missing table gives `null`. The trace never opens a PDF.
 
 `queued_only` explains each paper whose report snapshot says `queued_only`.
 A snapshot counts only the current attempt, and a retry starts a new one.

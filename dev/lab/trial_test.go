@@ -71,7 +71,7 @@ func TestTrial(t *testing.T) {
 			if f.handoff == listedHandoff {
 				index = listing(t, f).URL
 			}
-			l := startWith(t, run, root, ext, id, arm.name, trialConfig(t, arm.browser, index), []*fixture{f})
+			l := startWith(t, run, root, ext, id, arm.name, trialConfig(t, arm.browser, "", index), []*fixture{f})
 			t.Cleanup(func() { l.timeline(t) })
 			c := trial{lab: l, paper: f}
 			for jid := range l.pending {

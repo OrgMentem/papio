@@ -700,6 +700,8 @@ export const SURFACE_CLOSE_FEATURE = "surface_close_v1" as const;
 export const WATCH_MANAGE_FEATURE = "watch_manage_v1" as const;
 export const INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE =
   "institutional_authentication_claim_v1" as const;
+export const INSTITUTIONAL_ROUTE_UNUSED_FEATURE =
+  "institutional_route_unused_v1" as const;
 
 export type EffectPermitKind =
   "generic_drive" | "direct_get" | "pdf_grab" | "terms" | "institutional";
@@ -1750,6 +1752,8 @@ export interface InstitutionalNavigatedRequestPayload {
   effect_ordinal: number;
   institutional_request_id: string;
   tab_id: number;
+  /** Return the permit only if the worker never called tabs.update. */
+  not_dispatched?: true;
 }
 export interface InstitutionalNavigatedResponsePayload {
   outcome: InstitutionalMaterializationOutcome;
@@ -1949,6 +1953,7 @@ export type InstitutionalMaterializationOutcome =
   | "bound"
   | "issued"
   | "acknowledged"
+  | "unused"
   | "reconciled"
   | "stale"
   | "not_eligible"
@@ -3993,6 +3998,7 @@ function institutionalOutcome(
       "bound",
       "issued",
       "acknowledged",
+      "unused",
       "reconciled",
       "stale",
       "not_eligible",
@@ -7450,26 +7456,22 @@ function validatePayload(
       break;
     }
     case "institutional_navigated_request": {
-      const hasEffectOrdinal = "effect_ordinal" in p;
-      const hasInstitutionalRequestID = "institutional_request_id" in p;
-      if (allowLegacy && (hasEffectOrdinal || hasInstitutionalRequestID))
-        fail(
-          `${type} legacy cleanup must not carry effect_ordinal or institutional_request_id`,
-        );
-      const legacy = allowLegacy;
       requireFields<InstitutionalNavigatedRequestPayload>(p, type, {
         request_id: "required",
         claim_id: "required",
         binding_id: "required",
         route_issuance_ordinal: "required",
-        effect_ordinal: legacy ? "forbidden" : "required",
-        institutional_request_id: legacy ? "forbidden" : "required",
+        effect_ordinal: allowLegacy ? "forbidden" : "required",
+        institutional_request_id: allowLegacy ? "forbidden" : "required",
         tab_id: "required",
+        not_dispatched: allowLegacy ? "forbidden" : "optional",
       });
       institutionalID(p, "claim_id", type);
       institutionalID(p, "binding_id", type);
-      int(p, "route_issuance_ordinal", type, 0);
-      if (!legacy) {
+      if ("not_dispatched" in p && p["not_dispatched"] !== true)
+        fail(`${type}.not_dispatched must be true when present`);
+      int(p, "route_issuance_ordinal", type, p["not_dispatched"] ? 1 : 0);
+      if (!allowLegacy) {
         int(p, "effect_ordinal", type, 1);
         institutionalID(p, "institutional_request_id", type);
       }
@@ -7490,14 +7492,17 @@ function validatePayload(
       institutionalOutcomeOneOf(outcome, type, [
         "feature_disabled",
         "acknowledged",
+        "unused",
         "stale",
         "not_eligible",
         "error",
       ]);
-      if (outcome === "acknowledged") {
+      if (allowLegacy && outcome === "unused")
+        fail(`${type} legacy cleanup cannot report an unused permit`);
+      if (outcome === "acknowledged" || outcome === "unused") {
         institutionalID(p, "claim_id", type);
         institutionalID(p, "binding_id", type);
-        if ("detail" in p) fail(`${type}.acknowledged must not carry detail`);
+        if ("detail" in p) fail(`${type}.${outcome} must not carry detail`);
       } else {
         if ("claim_id" in p || "binding_id" in p)
           fail(`${type}.${outcome} must not carry claim_id or binding_id`);

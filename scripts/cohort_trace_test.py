@@ -144,7 +144,7 @@ class TraceTest(unittest.TestCase):
 
     def test_hold_in_the_final_second_does_not_end_before_it_starts(self):
         with sqlite3.connect(self.db) as db:
-            for job, second in (('other', '20.4'), ('private', '20.9996')):
+            for job, second in (('other', '20.4'), ('private', '20.999999999')):
                 db.execute('INSERT INTO events(job_id, at, kind, detail_json) VALUES (?,?,?,?)',
                            (job, f'2026-01-01T00:00:{second}Z', 'browser.queue_hold', '{"reason": "pause"}'))
         db.close()
@@ -263,6 +263,157 @@ class TraceTest(unittest.TestCase):
                          [(1, 'drive_slot'), (2, 'pause'), (1, 'effect_lane')])
         self.assertEqual(result['snapshot_differences'], [dict(job=1, event='queue_hold', snapshot=1, run=2)])
         self.assertEqual(result['drives'], [dict(job=1, ms=10_000, queued_peers=0)])
+
+    def test_losses_link_only_probes_during_a_last_never_driven_presence_hold(self):
+        jobs = ['private-' + str(i) for i in range(6)]
+        with sqlite3.connect(self.db) as db:
+            db.execute('''CREATE TABLE browser_candidates(
+                id, job_id, institution_profile_id, institution_profile_revision, job_attempt_revision)''')
+            db.execute('''CREATE TABLE materialization_claims(
+                candidate_id, phase, created_at, updated_at, browser_holder_generation)''')
+            db.execute('''CREATE TABLE profile_evidence(institution_profile_id, institution_profile_revision,
+                browser_holder_generation, source, verdict, daemon_received_at)''')
+            # A different profile, a claim that ended too early and two conflicting holders.
+            for candidate, job, profile, generation, end in [
+                    (1, jobs[0], 'private-one', 5, '09'), (2, jobs[1], 'private-two', 5, '09'),
+                    (3, jobs[2], 'private-one', 5, '00'), (4, jobs[3], 'private-one', 5, '09'),
+                    (5, jobs[3], 'private-one', 6, '09'), (6, jobs[0], 'private-old', 8, '09')]:
+                db.execute('INSERT INTO browser_candidates VALUES (?,?,?,2,?)',
+                           (candidate, job, profile, 2 if candidate == 1 else 1))
+                db.execute("""INSERT INTO materialization_claims VALUES
+                    (?, 'abandoned', '2026-01-01T00:00:00Z', ?, ?)""",
+                           (candidate, f'2026-01-01T00:{end}:01Z', generation))
+            for minute, revision, generation, source, verdict in [
+                    (0, 2, 5, 'probe', 'warm_verified'), (1, 1, 5, 'probe', 'signed_out'),
+                    (2, 2, 6, 'probe', 'warm_verified'), (3, 2, 5, 'provider_outcome', 'warm_verified'),
+                    (4, 2, 5, 'probe', 'warm_verified'), (5, 2, 5, 'probe', 'private-code'),
+                    (6, 2, 5, 'probe', 'warm_verified'), (7, 2, 5, 'probe', 'signed_out'),
+                    (9, 2, 5, 'probe', 'signed_out')]:
+                db.execute("INSERT INTO profile_evidence VALUES ('private-one',?,?,?,?,?)",
+                           (revision, generation, source, verdict, f'2026-01-01T00:0{minute}:00Z'))
+        db.close()
+        result = self.queue_run([(job, 450) for job in jobs], [
+            (jobs[4], 1, 'job_accept', {}), (jobs[4], 2, 'job.retry_requested', {}),
+            (jobs[0], 3, 'job.retry_requested', {}),
+            *[(job, 10, 'job_accept', dict(disposition='queued')) for job in jobs],
+            *[(job, 20, 'queue_hold', dict(reason='presence')) for job in jobs],
+            (jobs[5], 30, 'queue_hold', dict(reason='private-code')),
+            *[(job, 500, 'job.transition', dict(to='cancelled')) for job in jobs]])
+        self.assertNotIn('private', json.dumps(result))
+        losses = result['losses']
+        self.assertEqual(losses['summary']['presence_never_drove'], 4)
+        one, two, stale, conflict = losses['presence_never_drove']
+        self.assertEqual([(c['job'], c['duration_ms'], c['status']) for c in losses['presence_never_drove']],
+                         [(i, 480_000, 'open_at_cancel') for i in range(1, 5)])
+        self.assertEqual(one['warm_verified_ms'], [240_000, 360_000])
+        self.assertEqual(one['signed_out_ms'], [420_000])
+        self.assertEqual((two['profile_link'], two['warm_verified_ms'], two['signed_out_ms']), ('recorded', [], []))
+        for case in (stale, conflict):
+            self.assertEqual(case['profile_link'], 'unknown')
+            self.assertNotIn('warm_verified_ms', case)
+
+    def test_presence_links_claims_and_probes_before_rounding_to_milliseconds(self):
+        with sqlite3.connect(self.db) as db:
+            db.executescript("""
+                INSERT INTO events(job_id, at, kind, detail_json) VALUES
+                    ('other', '2026-01-01T00:00:10.123456100Z', 'browser.queue_hold', '{"reason":"presence"}'),
+                    ('other', '2026-01-01T00:00:11.123456100Z', 'job.transition', '{"to":"cancelled"}');
+                CREATE TABLE browser_candidates(id, job_id, institution_profile_id, institution_profile_revision);
+                INSERT INTO browser_candidates VALUES (1, 'other', 'profile', 1);
+                CREATE TABLE materialization_claims(candidate_id, phase, created_at, updated_at, browser_holder_generation);
+                INSERT INTO materialization_claims VALUES
+                    (1, 'abandoned', '2026-01-01T00:00:08Z', '2026-01-01T00:00:10.123456099Z', 1),
+                    (1, 'abandoned', '2026-01-01T00:00:10.123456100Z', '2026-01-01T00:00:12Z', 2);
+                CREATE TABLE profile_evidence(institution_profile_id, institution_profile_revision,
+                    browser_holder_generation, source, verdict, daemon_received_at);
+            """)
+            for verdict, second in [('signed_out', '10.123456100'), ('warm_verified', '10.123456900'),
+                                    ('signed_out', '11.123456100'), ('warm_verified', '11.123456101')]:
+                db.execute("INSERT INTO profile_evidence VALUES ('profile',1,2,'probe',?,?)",
+                           (verdict, f'2026-01-01T00:00:{second}Z'))
+        db.close()
+        hold, = trace(self.report, self.db)['losses']['presence_never_drove']
+        self.assertEqual(hold['profile_link'], 'recorded')
+        self.assertEqual(hold['warm_verified_ms'], [10_123])
+        self.assertEqual(hold['signed_out_ms'], [11_123])
+
+    def test_corrected_review_belongs_only_to_jobs_with_actions(self):
+        self.report['results'] = [dict(job_id='private', corrected_job_id='other',
+                                       stop_detail='verify_identity+sign_in')]
+        self.assertEqual(trace(self.report, self.db)['losses']['verify_identity'], [])
+        with sqlite3.connect(self.db) as db:
+            db.execute('CREATE TABLE human_actions(job_id, kind, status, created_at, review_evidence)')
+            db.execute("""INSERT INTO human_actions VALUES
+                ('private', 'verify_identity', 'resolved', '2026-01-01T00:00:05Z', '{"reason":"foreign_doi"}')""")
+        losses = trace(self.report, self.db)['losses']
+        self.assertEqual(losses['summary']['verify_identity'], 1)
+        review, = losses['verify_identity']
+        self.assertEqual((review['job'], review['predecessor'], review['reason']), (1, True, 'foreign_doi'))
+        with db:
+            db.execute("""INSERT INTO human_actions VALUES
+                ('other', 'verify_identity', 'open', '2026-01-01T00:00:10Z', '{"reason":"no_text"}')""")
+        db.close()
+        reviews = trace(self.report, self.db)['losses']['verify_identity']
+        self.assertEqual([(r['job'], r.get('predecessor', False), r['reason']) for r in reviews],
+                         [(1, True, 'foreign_doi'), (1, False, 'no_text')])
+
+    def test_losses_distinguish_cancelled_reviews_repeated_bytes_and_distinct_files(self):
+        reasons = ['title_mismatch', 'title_mismatch', 'ambiguous_doi', 'foreign_doi']
+        jobs = ['private-' + str(i) for i in range(4)]
+        with sqlite3.connect(self.db) as db:
+            db.execute('CREATE TABLE human_actions(id INTEGER PRIMARY KEY, job_id, kind, status, created_at, resolved_at, review_evidence)')
+            db.execute('CREATE TABLE validation_reports(job_id, candidate_id, sha256, outcome, recorded_at, document)')
+            for job, reason, copies in zip(jobs, reasons, ['aaa', 'b', 'c', 'def']):
+                db.execute("""INSERT INTO human_actions VALUES (NULL, ?, 'verify_identity', 'cancelled',
+                    '2026-01-01T00:02:00Z', '2026-01-01T00:09:00Z', ?)""",
+                           (job, json.dumps(dict(reason=reason, detail='private text', requested_title='private title'))))
+                outcome = 'identity_review' if reason == 'title_mismatch' else 'conclusive_doi_mismatch'
+                for i, digest in enumerate(copies):
+                    db.execute("""INSERT INTO validation_reports VALUES
+                        (?,?,?,?,'2026-01-01T00:01:00Z','private text')""", (job, i, 'private-' + digest, outcome))
+            db.execute("""INSERT INTO validation_reports VALUES
+                (?, 10, 'private-pass', 'pass', '2026-01-01T00:01:30Z', ''),
+                (?, 11, 'private-late', 'identity_review', '2026-01-01T00:11:00Z', '')""", (jobs[0], jobs[0]))
+            db.execute("""INSERT INTO human_actions VALUES
+                (NULL, ?, 'unsafe_pdf', 'open', '2026-01-01T00:03:00Z', NULL, '{}'),
+                (NULL, ?, 'verify_identity', 'open', '2026-01-01T00:11:00Z', NULL, '{}')""", (jobs[0], jobs[0]))
+        db.close()
+        result = self.queue_run([(job, 200) for job in jobs], [
+            *[(job, 120, 'job.transition', dict(to='needs_review')) for job in jobs],
+            *[(job, 540, 'job.transition', dict(to='cancelled')) for job in jobs]])
+        self.assertNotIn('private', json.dumps(result))
+        losses = result['losses']
+        self.assertEqual(losses['summary']['verify_identity'], 4)
+        self.assertEqual(losses['summary']['reviews_by_reason'], dict(title_mismatch=2, ambiguous_doi=1, foreign_doi=1))
+        rows = losses['verify_identity']
+        self.assertEqual([(r['job'], r['reason'], r['status'], r['duration_ms']) for r in rows],
+                         [(i, reason, 'cancelled', 420_000) for i, reason in enumerate(reasons, 1)])
+        self.assertEqual(rows[0]['validations'], dict(reports=3, distinct_digests=1, duplicates=2, missing_digests=0))
+        self.assertEqual(rows[3]['validations'], dict(reports=3, distinct_digests=3, duplicates=0, missing_digests=0))
+
+    def test_losses_unknown_review_codes_and_missing_optional_tables(self):
+        self.report['results'][0]['stop_detail'] = 'verify_identity'
+        row, = trace(self.report, self.db)['losses']['verify_identity']
+        self.assertEqual((row['reason'], row['status'], row['validations']), ('unknown', 'unknown', None))
+        with sqlite3.connect(self.db) as db:
+            db.execute('CREATE TABLE human_actions(id INTEGER PRIMARY KEY, job_id, kind, status, created_at, resolved_at)')
+            db.execute("""INSERT INTO human_actions VALUES
+                (1, 'private', 'verify_identity', 'cancelled', '2026-01-01T00:00:05Z', '2026-01-01T00:00:10Z')""")
+            db.execute("""INSERT INTO events(job_id, at, kind, detail_json) VALUES
+                ('other', '2026-01-01T00:00:10Z', 'browser.queue_hold', '{"reason":"presence"}')""")
+        result = trace(self.report, self.db)
+        self.assertEqual(result['losses']['presence_never_drove'][0]['profile_link'], 'unknown')
+        self.assertEqual(result['losses']['verify_identity'][0]['duration_ms'], 5_000)
+        with db:
+            db.execute('ALTER TABLE human_actions ADD COLUMN review_evidence')
+            db.execute("""UPDATE human_actions SET review_evidence='{"reason":"private-code"}', status='private-status'""")
+            db.execute("""INSERT INTO human_actions VALUES
+                (2, 'other', 'verify_identity', 'open', '2026-01-01T00:00:15Z', NULL, 'private malformed JSON')""")
+        db.close()
+        result = trace(self.report, self.db)
+        self.assertNotIn('private', json.dumps(result))
+        self.assertEqual(result['losses']['summary']['reviews_by_reason'], {'unknown': 2})
+        self.assertEqual([r['status'] for r in result['losses']['verify_identity']], ['unknown', 'open_at_run_end'])
 
     def test_silent_drive_is_timeout_like_but_an_observed_end_is_not(self):
         result = self.queue_run([('a', 500), ('b', 500), ('c', 500)], [

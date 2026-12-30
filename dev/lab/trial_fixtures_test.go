@@ -233,11 +233,11 @@ func listing(t *testing.T, f *fixture) *httptest.Server {
 // discovery. index, when set, is the one source left: a loopback listing. The
 // daemon may then reach that one port. It never gets a name lookup, so the
 // DOI registry check that precedes a refusal cannot leave this machine.
-func trialConfig(t *testing.T, browser, index string) labConfig {
+func trialConfig(t *testing.T, browser, drive, index string) labConfig {
 	t.Helper()
 	lc := labConfig{policy: policy + `(deny network-outbound (literal "/private/var/run/mDNSResponder"))`}
 	var b strings.Builder
-	b.WriteString(browser + "[drive]\nenabled = true\n[zotio]\nexecutable = ''\n")
+	b.WriteString(browser + "[drive]\nenabled = true\n" + drive + "[zotio]\nexecutable = ''\n")
 	for _, name := range config.SourceNames() {
 		if index == "" || name != config.SourceUnpaywall {
 			fmt.Fprintf(&b, "[sources.%s]\nenabled = false\n", name)

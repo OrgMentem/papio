@@ -134,14 +134,26 @@ func TestValidatePipelineNativeRecovery(t *testing.T) {
 	front := pipelineTarget.Title + "\nAda Lovelace\n2026\ndoi:10.1234/abc.9\n"
 	article := pipelineDocument(front)
 	disordered := pipelineDocument("Scholarly validation deterministic identity article\n")
+	column := strings.Repeat("Side column text\n", 150)
+	shifted := column + article
+	subtitle := strings.Replace(article, pipelineTarget.Title, pipelineTarget.Title+": A Replication", 1)
+	wrapped := strings.Replace(subtitle, ": A Replication", ":\nA Replication", 1)
+	reference := "Coastal erosion in summer\n" + column + "1  References\n" + front
+	rawReference := "Coastal erosion in summer\n1  References\n" + front + column
+	datedDOI := "10.1234/abc.2026"
+	older := strings.Replace(strings.Replace(article, "2026", "2022", 1), pipelineTarget.DOI, datedDOI, 1)
+	reordered := pipelineDocument(pipelineTarget.Title + "\nAda Lovelace\ndoi:" + datedDOI + "\n" + column + "2022\n")
+	lateDate := pipelineDocument(pipelineTarget.Title + "\n" + column + "Ada Lovelace\ndoi:" + datedDOI + "\n2022\n")
+	interleaved := pipelineDocument("Deterministic Validation sidebar\nof Scholarly Article Identity\nAda Lovelace\n2026\n")
+	noID := strings.Replace(article, "doi:10.1234/abc.9", "", 1)
 	conflict := strings.Replace(pipelinePacket, "10.1234/abc.9", "10.1234/other", 1)
 	publisherPacket := func(link string) string {
 		return strings.Replace(pipelinePacket, "<prism:doi>10.1234/abc.9</prism:doi>", "<prism:url>"+link+"</prism:url>", 1)
 	}
 	lateConflict := strings.Repeat("body text ", DefaultSemanticOptions().MaxExcerpt/10+1) + "\ndoi:10.1234/other\n\f"
 	for _, tc := range []struct {
-		name, native, layout, packet string
-		ocr, recover, blocked        bool
+		name, native, layout, raw, packet, doi string
+		ocr, recover, blocked, skipTools       bool
 	}{
 		{name: "cover", native: cover + article, recover: true},
 		{name: "cover deposit date", native: "Cover sheet\nDeposited in 2027\n\f" + article, recover: true},
@@ -149,6 +161,41 @@ func TestValidatePipelineNativeRecovery(t *testing.T) {
 		{name: "layout reveals cover", native: disordered, layout: "Repository cover sheet\n" + article, blocked: true},
 		{name: "broken glyphs", native: "\ufffd\ufffd\f" + article, recover: true},
 		{name: "layout", native: disordered, layout: article, recover: true},
+		{name: "late first column", native: shifted, layout: article, recover: true},
+		{name: "raw after interleaved layout", native: shifted, layout: interleaved, raw: article, recover: true},
+		{name: "raw manuscript with printed DOI", native: interleaved, raw: article, recover: true},
+		{name: "raw manuscript with only XMP", native: interleaved, raw: noID, packet: pipelinePacket},
+		{name: "raw manuscript without corroboration", native: interleaved, raw: noID},
+		{name: "raw DOI only in later citation", native: interleaved, raw: noID + "\ndoi:10.1234/abc.9\n"},
+		{name: "reference only in every order", native: column + "References\n" + article, layout: column + "References\n" + article, raw: "References\n" + article, skipTools: true},
+		{name: "numbered references after wide gap", native: pipelineDocument(reference), layout: pipelineDocument(reference), raw: pipelineDocument(rawReference), skipTools: true},
+		{name: "raw numbered bibliography", native: disordered, raw: "2.1 Bibliography:\n" + article, blocked: true},
+		{name: "raw references after running head", native: disordered, raw: "Journal name\tReferences  " + article, blocked: true},
+		{name: "raw reference only", native: disordered, raw: "Bibliography\n" + article, blocked: true},
+		{name: "raw DOI only under references", native: disordered, raw: strings.Replace(article, "doi:", "Works cited:\ndoi:", 1), blocked: true},
+		{name: "raw author only under references", native: disordered, raw: pipelineDocument(pipelineTarget.Title + "\ndoi:" + pipelineTarget.DOI + "\nReferences\nAda Lovelace\n"), blocked: true},
+		{name: "raw subtitle", native: shifted, raw: subtitle, blocked: true},
+		{name: "subtitle wraps in every order", native: column + wrapped, layout: column + wrapped, raw: wrapped, skipTools: true},
+		{name: "subtitle wraps after wide gap", native: shifted, raw: strings.Replace(wrapped, ":\n", ":  ", 1), blocked: true},
+		{name: "separate subtitle delimiter", native: shifted, raw: strings.Replace(wrapped, ":\n", "\t:\t", 1), blocked: true},
+		{name: "subtitle after wrapped title", native: shifted, raw: strings.Replace(strings.Replace(wrapped, "of Scholarly", "of\nScholarly", 1), ":\n", " —\n", 1), blocked: true},
+		{name: "raw wraps layout subtitle", native: shifted, layout: subtitle, raw: wrapped, blocked: true},
+		{name: "layout wraps raw subtitle", native: shifted, layout: wrapped, raw: subtitle, blocked: true},
+		{name: "native displaced subtitle", native: column + subtitle, layout: article, skipTools: true},
+		{name: "raw contradicts cover recovery", native: cover + article, raw: cover + subtitle, blocked: true},
+		{name: "DOI suffix is not displaced year", native: column + older, raw: reordered, doi: datedDOI, skipTools: true},
+		{name: "date displaced without title", native: lateDate, layout: lateDate, raw: reordered, doi: datedDOI, skipTools: true},
+		{name: "DOI suffix is not layout year", native: disordered, layout: older, raw: reordered, doi: datedDOI, blocked: true},
+		{name: "DOI suffix is not displaced raw year", native: disordered, layout: reordered, raw: column + older, doi: datedDOI, blocked: true},
+		{name: "raw wrong author", native: shifted, raw: strings.Replace(article, "Lovelace", "Smith", 1)},
+		{name: "raw cannot erase layout conflict", native: shifted, layout: "Erratum:\n" + article, raw: article, blocked: true},
+		{name: "raw cannot erase contents", native: "Table of contents\n" + shifted, raw: article},
+		{name: "raw cannot erase preprint date", native: "2022\n" + shifted, raw: article, skipTools: true},
+		{name: "displaced preprint date", native: strings.Replace(shifted, "2026", "2022", 1), raw: article, skipTools: true},
+		{name: "raw cannot erase article DOI", native: shifted[:strings.Index(shifted, "\f")] + "doi:10.1234/other\n\f", raw: article},
+		{name: "raw cannot erase metadata", native: shifted, raw: article, packet: conflict},
+		{name: "later article", native: "First article\f" + article, raw: article, skipTools: true},
+		{name: "missing page boundary", native: strings.Replace(shifted, "\f", "\n", 1), raw: article},
 		{name: "layout correction veto", native: disordered, layout: "Erratum:\n" + article, blocked: true},
 		{name: "layout foreign veto", native: disordered, layout: "doi:10.1234/other\n" + article, blocked: true},
 		{name: "clipped layout conflict", native: disordered, layout: front + lateConflict, blocked: true},
@@ -179,8 +226,10 @@ func TestValidatePipelineNativeRecovery(t *testing.T) {
 			worker, _ := structuralTool(t, `{"Valid":true,"Pages":3}`)
 			info, _, _ := pipelineInfoTool(t, 3, tc.packet, "")
 			native, _ := textTool(t, tc.native)
-			layout, _ := textTool(t, tc.layout)
+			layout, layoutMarker := textTool(t, tc.layout)
+			raw, rawMarker := textTool(t, tc.raw)
 			tools := Capability{PDFInfo: info, PDFToText: fakeTool(t, `if [ "$1" = -layout ]; then exec "`+layout+`"; fi
+if [ "$1" = -raw ]; then exec "`+raw+`"; fi
 exec "`+native+`"`)}
 			opt := pipelineOptions(0.6)
 			if tc.ocr {
@@ -188,11 +237,18 @@ exec "`+native+`"`)}
 				tools.Tesseract = native
 				opt.Semantic.OCRPages = 1
 			}
+			target := pipelineTarget
+			if tc.doi != "" {
+				target.DOI = tc.doi
+			}
 			got, err := Validate(t.Context(), ValidationInput{
-				Path: writeTempPDF(t), WorkerBinary: worker, Capability: tools, Target: pipelineTarget,
+				Path: writeTempPDF(t), WorkerBinary: worker, Capability: tools, Target: target,
 			}, opt)
 			if err != nil || got.Text.OCRUsed != tc.ocr {
 				t.Fatalf("extraction = %+v, err=%v", got.Text, err)
+			}
+			if tc.skipTools && (toolRan(t, layoutMarker) || toolRan(t, rawMarker)) {
+				t.Fatal("tried another reading order despite insufficient or conflicting native evidence")
 			}
 			if got.RecoveryBlocked() != tc.blocked {
 				t.Fatalf("unexpected recovery guard: %v", got.Evidence)

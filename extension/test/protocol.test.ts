@@ -1886,6 +1886,64 @@ test("institutional materialization families are strict, bounded, and job-scoped
   expect(() => parseBrowserMessage(missingRequestID)).toThrow(ProtocolError);
 });
 
+test("only an undispatched current permit can return an unused route", () => {
+  const identity = {
+    request_id: "request-001",
+    claim_id: "claim-001",
+    binding_id: "binding-001",
+  };
+  const request = {
+    protocol: "papio-browser/1",
+    type: "institutional_navigated_request",
+    msg_id: "unused-nav-001",
+    seq: 1,
+    job_id: "job-inst-001",
+    payload: {
+      ...identity,
+      route_issuance_ordinal: 2,
+      effect_ordinal: 5,
+      institutional_request_id: "inst-req-001",
+      tab_id: 7,
+      not_dispatched: true,
+    },
+  };
+  const response = {
+    ...request,
+    type: "institutional_navigated_response",
+    payload: { ...identity, outcome: "unused" },
+  };
+  for (const frame of [request, response]) {
+    expect(parseBrowserMessage(frame).payload).toEqual(frame.payload);
+    expect(() =>
+      parseBrowserMessageWithLegacyInstitutionalNavigation(frame, true),
+    ).toThrow(ProtocolError);
+  }
+  for (const not_dispatched of [false, null, "true", 1]) {
+    const payload = { ...request.payload, not_dispatched };
+    expect(() => parseBrowserMessage({ ...request, payload })).toThrow(ProtocolError);
+  }
+  for (const key of ["effect_ordinal", "institutional_request_id"]) {
+    const payload: Record<string, unknown> = { ...request.payload };
+    delete payload[key];
+    expect(() => parseBrowserMessage({ ...request, payload })).toThrow(ProtocolError);
+  }
+  expect(() =>
+    parseBrowserMessage({
+      ...request,
+      payload: { ...request.payload, route_issuance_ordinal: 0 },
+    }),
+  ).toThrow(ProtocolError);
+  for (const payload of [
+    { request_id: identity.request_id, outcome: "unused", claim_id: identity.claim_id },
+    { request_id: identity.request_id, outcome: "unused", binding_id: identity.binding_id },
+    { ...response.payload, detail: "" },
+    { ...response.payload, detail: "not a failure" },
+    { ...response.payload, outcome: "stale" },
+  ]) {
+    expect(() => parseBrowserMessage({ ...response, payload })).toThrow(ProtocolError);
+  }
+});
+
 test("pre-permit institutional navigation is explicit cleanup-only wire", () => {
   const frame = {
     protocol: "papio-browser/1",
@@ -1905,6 +1963,12 @@ test("pre-permit institutional navigation is explicit cleanup-only wire", () => 
   expect(
     parseBrowserMessageWithLegacyInstitutionalNavigation(frame, true).payload,
   ).toEqual(frame.payload);
+  expect(() =>
+    parseBrowserMessageWithLegacyInstitutionalNavigation(
+      { ...frame, payload: { ...frame.payload, not_dispatched: true } },
+      true,
+    ),
+  ).toThrow(ProtocolError);
   expect(() =>
     parseBrowserMessageWithLegacyInstitutionalNavigation(
       {

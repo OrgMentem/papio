@@ -1188,6 +1188,7 @@ type TermsEffectResultPayload struct {
 
 const InstitutionalMaterializationFeature = "institutional_materialization_v1"
 const InstitutionalRouteAuthFeature = "institutional_route_auth_v1"
+const InstitutionalRouteUnusedFeature = "institutional_route_unused_v1"
 
 // Institutional materialization payloads intentionally carry only opaque
 // identifiers and bounded ordinals. Job-scoped requests use the envelope's
@@ -1283,6 +1284,8 @@ type InstitutionalNavigatedRequestPayload struct {
 	EffectOrdinal          int64  `json:"effect_ordinal"`
 	InstitutionalRequestID string `json:"institutional_request_id"`
 	TabID                  int64  `json:"tab_id"`
+	// Only before calling tabs.update, never after an error or a timeout.
+	NotDispatched bool `json:"not_dispatched,omitempty"`
 }
 type InstitutionalNavigatedResponsePayload struct {
 	RequestID string `json:"request_id"`
@@ -1534,6 +1537,7 @@ var HostRelayedFeatures = []string{
 	AdapterDownloadReceiptFeature,
 	HandoffPermissionYieldFeature,
 	MsgQueueHoldV1, // the frame and its feature share one name
+	InstitutionalRouteUnusedFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
@@ -3801,39 +3805,18 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 		msg.Payload = p
 	case MsgInstitutionalNavigatedRequest:
 		p := &InstitutionalNavigatedRequestPayload{}
-		_, hasEffectOrdinal := payloadFields["effect_ordinal"]
-		_, hasRequestID := payloadFields["institutional_request_id"]
-		legacy := allowLegacyInstitutionalNavigation
-		if legacy && (hasEffectOrdinal || hasRequestID) {
-			err = fmt.Errorf("legacy institutional_navigated_request must not carry effect_ordinal or institutional_request_id")
-		} else {
-			required := []string{"request_id", "claim_id", "binding_id", "route_issuance_ordinal", "tab_id"}
-			if !legacy {
-				required = append(required[:4], "effect_ordinal", "institutional_request_id", "tab_id")
-			}
-			err = decodeInstitutionalPayload(env.Payload, payloadFields, "institutional_navigated_request", required, p)
-			if err == nil {
-				if legacy {
-					err = p.validateLegacy()
-				} else {
-					err = p.validate()
-				}
-			}
+		err = decodeInstitutionalPayload(env.Payload, payloadFields, env.Type, []string{
+			"request_id", "claim_id", "binding_id", "route_issuance_ordinal", "tab_id",
+		}, p)
+		if err == nil {
+			err = p.validate(payloadFields, allowLegacyInstitutionalNavigation)
 		}
 		msg.Payload = p
 	case MsgInstitutionalNavigatedResponse:
 		p := &InstitutionalNavigatedResponsePayload{}
-		err = decodeInstitutionalPayload(env.Payload, payloadFields, "institutional_navigated_response", []string{"request_id", "outcome"}, p)
+		err = decodeInstitutionalPayload(env.Payload, payloadFields, env.Type, []string{"request_id", "outcome"}, p)
 		if err == nil {
-			err = p.validate()
-		}
-		if err == nil {
-			fields := []string{"claim_id", "binding_id"}
-			if p.Outcome == "acknowledged" {
-				err = institutionalRequirePresence(payloadFields, "institutional_navigated_response", fields...)
-			} else {
-				err = institutionalRejectPresence(payloadFields, "institutional_navigated_response", fields...)
-			}
+			err = p.validate(payloadFields, allowLegacyInstitutionalNavigation)
 		}
 		msg.Payload = p
 	case MsgInstitutionalReconcileRequest:
@@ -6644,7 +6627,11 @@ func (p *InstitutionalRouteResponsePayload) validate() error {
 	}
 	return nil
 }
-func (p *InstitutionalNavigatedRequestPayload) validateLegacy() error {
+func (p *InstitutionalNavigatedRequestPayload) validate(fields map[string]json.RawMessage, legacy bool) error {
+	if err := browserRejectNoncanonicalFields(fields, "request_id", "claim_id", "binding_id", "route_issuance_ordinal",
+		"tab_id", "effect_ordinal", "institutional_request_id", "not_dispatched"); err != nil {
+		return err
+	}
 	if err := institutionalRequestID("institutional_navigated_request.request_id", p.RequestID); err != nil {
 		return err
 	}
@@ -6657,53 +6644,54 @@ func (p *InstitutionalNavigatedRequestPayload) validateLegacy() error {
 	if err := institutionalOrdinal("institutional_navigated_request.route_issuance_ordinal", p.RouteIssuanceOrdinal); err != nil {
 		return err
 	}
-	return institutionalTabID("institutional_navigated_request.tab_id", p.TabID)
-}
-func (p *InstitutionalNavigatedRequestPayload) validate() error {
-	if err := institutionalRequestID("institutional_navigated_request.request_id", p.RequestID); err != nil {
+	if err := institutionalTabID("institutional_navigated_request.tab_id", p.TabID); err != nil {
 		return err
 	}
-	if err := institutionalID("institutional_navigated_request.claim_id", p.ClaimID); err != nil {
+	if legacy {
+		return institutionalRejectPresence(fields, "legacy institutional_navigated_request",
+			"effect_ordinal", "institutional_request_id", "not_dispatched")
+	}
+	if err := browserRequireFields(fields, "effect_ordinal", "institutional_request_id"); err != nil {
 		return err
 	}
-	if err := institutionalID("institutional_navigated_request.binding_id", p.BindingID); err != nil {
-		return err
+	if _, present := fields["not_dispatched"]; present && !p.NotDispatched {
+		return fmt.Errorf("institutional_navigated_request.not_dispatched must be true when present")
 	}
-	if err := institutionalOrdinal("institutional_navigated_request.route_issuance_ordinal", p.RouteIssuanceOrdinal); err != nil {
-		return err
+	if p.NotDispatched && p.RouteIssuanceOrdinal == 0 {
+		return fmt.Errorf("institutional_navigated_request.not_dispatched requires a positive route_issuance_ordinal")
 	}
 	if p.EffectOrdinal < 1 || p.EffectOrdinal > MaxBrowserInteger {
 		return fmt.Errorf("institutional_navigated_request.effect_ordinal must be in range 1..%d", MaxBrowserInteger)
 	}
-	if err := institutionalID("institutional_navigated_request.institutional_request_id", p.InstitutionalRequestID); err != nil {
+	return institutionalID("institutional_navigated_request.institutional_request_id", p.InstitutionalRequestID)
+}
+func (p *InstitutionalNavigatedResponsePayload) validate(fields map[string]json.RawMessage, legacy bool) error {
+	if err := browserRejectNoncanonicalFields(fields, "request_id", "outcome", "claim_id", "binding_id", "detail"); err != nil {
 		return err
 	}
-	return institutionalTabID("institutional_navigated_request.tab_id", p.TabID)
-}
-func (p *InstitutionalNavigatedResponsePayload) validate() error {
 	if err := institutionalRequestID("institutional_navigated_response.request_id", p.RequestID); err != nil {
 		return err
 	}
 	if err := institutionalOutcome("institutional_navigated_response.outcome", p.Outcome,
-		"feature_disabled", "acknowledged", "stale", "not_eligible", "error"); err != nil {
+		"feature_disabled", "acknowledged", "unused", "stale", "not_eligible", "error"); err != nil {
 		return err
 	}
-	if err := validateTriageText("institutional_navigated_response.detail", p.Detail, 1000); err != nil {
-		return err
+	if legacy && p.Outcome == "unused" {
+		return fmt.Errorf("legacy institutional_navigated_response cannot report an unused permit")
 	}
-	if p.Outcome == "acknowledged" {
-		if p.Detail != "" {
-			return fmt.Errorf("institutional_navigated_response.acknowledged must not carry detail")
+	if p.Outcome == "acknowledged" || p.Outcome == "unused" {
+		if _, present := fields["detail"]; present {
+			return fmt.Errorf("institutional_navigated_response.%s must not carry detail", p.Outcome)
 		}
 		if err := institutionalID("institutional_navigated_response.claim_id", p.ClaimID); err != nil {
 			return err
 		}
 		return institutionalID("institutional_navigated_response.binding_id", p.BindingID)
 	}
-	if p.ClaimID != "" || p.BindingID != "" {
-		return fmt.Errorf("institutional_navigated_response.%s forbids claim fields", p.Outcome)
+	if err := institutionalRejectPresence(fields, "institutional_navigated_response", "claim_id", "binding_id"); err != nil {
+		return err
 	}
-	return nil
+	return validateTriageText("institutional_navigated_response.detail", p.Detail, 1000)
 }
 func (p *InstitutionalReconcileRequestPayload) validate() error {
 	if err := institutionalRequestID("institutional_reconcile_request.request_id", p.RequestID); err != nil {

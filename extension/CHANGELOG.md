@@ -17,6 +17,10 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Fixed
+- In delegated mode, *papio* can open the next paper from the same
+  library while you are away. After the browser returns from sign-in,
+  *papio* must confirm that it downloaded the first paper's PDF and check
+  separately that the library session is still active.
 - When you return to the browser, the extension rechecks papers waiting
   for sign-in. A delayed reply can no longer undo a sign-out.
 - A stalled PDF save no longer holds up the next paper. After a

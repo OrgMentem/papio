@@ -3186,6 +3186,42 @@ test("a conflict reduction fires neither callback", async () => {
   expect(h.authChanges).toEqual([]);
 });
 
+for (const causal of [true, false])
+  test(`a delayed tab recheck preserves the ${causal ? "focused" : "sibling"} resolver read time`, async () => {
+    const origin = "https://resolver.example.edu";
+    const h = makeHarness(4, undefined, { knownOrigins: [origin] });
+    h.jobs.count = 0;
+    h.configuredReady.value = true;
+    await h.manager.init();
+    const focused = { id: 61, url: `${origin}/discovery` };
+    const sibling = { id: 62, url: `${origin}/account` };
+    h.tabs.seed(focused);
+    h.tabs.seed(sibling);
+    h.tabs.focusedTab = focused;
+    h.tabs.resolverTabs.push(focused, sibling);
+    if (!causal) h.markersByTab.set(focused.id, []);
+
+    const scanned = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const get = h.tabs.get.bind(h.tabs);
+    const decisive = causal ? focused : sibling;
+    h.tabs.get = async (id) => {
+      if (id === decisive.id && h.scripting.injectionCounts.has(id)) {
+        scanned.resolve();
+        await resume.promise;
+      }
+      return get(id);
+    };
+    const readAt = h.clock.now();
+    const probe = h.manager.probeForeground(origin);
+    await scanned.promise;
+    h.clock.advanceBy(500);
+    resume.resolve();
+    await probe;
+    expect(h.freshEvidence).toMatchObject([{ origin, observedAt: readAt, source: "live_tab" }]);
+    expect(h.manager.getOriginSnapshots().find(s => s.origin === origin)?.lastProbeAt).toBe(h.clock.now());
+  });
+
 test("exactly one onFreshSessionEvidence fires per committing probe, even when several observed tabs read in", async () => {
   const origin = "https://resolver.example.edu";
   const h = makeHarness(4, undefined, { knownOrigins: [origin] });

@@ -871,13 +871,18 @@ export function permissionPatternCoversOrigin(
  * epoch moved, or its URL no longer matches once re-checked afterward) —
  * reduceObservations must treat it as absent evidence, never as
  * "no_markers": a document we can no longer vouch for said nothing. */
-interface TabObservation {
+type TabObservation = {
   tabID: number;
   /** True when this is the manager's own resolver-origin tab. */
   owned: boolean;
-  kind: "verdict" | "no_markers" | "scan_failed" | "no_tab" | "off_origin" | "auth_url" | "stale";
-  verdict?: "in" | "out";
-}
+} & (
+  | { kind: "verdict"; verdict: "in" | "out"; observedAt: number }
+  | { kind: "no_markers" | "scan_failed" | "no_tab" | "off_origin" | "auth_url" | "stale" }
+);
+
+type ProbeReduction =
+  | { outcome: "markers"; verdict: "in" | "out"; source: FreshSessionEvidence["source"]; observedAt: number }
+  | { outcome: Exclude<ProbeOutcome, "markers">; verdict?: never };
 
 /** Every place a probe can originate. `institutional_landing` is distinct
  * because its authority must be rechecked when a deferred probe starts. */
@@ -1938,6 +1943,9 @@ export class KeepaliveManager {
     // per-tab generation counter cannot prove the result that comes back
     // still describes the document sitting in this tab right now.
     const epochAtScan = this.tabDocumentEpochs.get(tabID);
+    // Use the start of this read as its lower bound. Neither a delayed
+    // script reply nor a later tab check proves a post-return observation.
+    const observedAt = Date.now();
     const scan = await this.resolverMarkerVerdict(tabID);
     if (this.tabDocumentEpochs.get(tabID) !== epochAtScan) {
       return { tabID, owned, kind: "stale" };
@@ -1953,7 +1961,7 @@ export class KeepaliveManager {
     } catch {
       return { tabID, owned, kind: "stale" };
     }
-    if (scan.outcome === "markers") return { tabID, owned, kind: "verdict", verdict: scan.verdict };
+    if (scan.outcome === "markers") return { tabID, owned, kind: "verdict", verdict: scan.verdict, observedAt };
     return { tabID, owned, kind: scan.outcome };
   }
 
@@ -1981,46 +1989,34 @@ export class KeepaliveManager {
     observations: readonly TabObservation[],
     causalTabID: number | undefined,
     truncated: boolean,
-  ): { outcome: ProbeOutcome; verdict?: SessionVerdict; source?: KeepaliveProbeSource } {
-    const causal =
-      causalTabID === undefined
-        ? undefined
-        : observations.find((observation) => observation.tabID === causalTabID);
-    if (causal?.kind === "verdict" && causal.verdict !== undefined) {
-      return {
-        outcome: "markers",
-        verdict: causal.verdict,
-        source: causal.owned ? "keepalive_tab" : "live_tab",
-      };
+  ): ProbeReduction {
+    // Keep the source and time of the same decisive read. Without a
+    // decisive causal tab, prefer the owned tab among agreeing siblings.
+    let decisive: Extract<TabObservation, { kind: "verdict" }> | undefined;
+    let conflict = false;
+    for (const observation of observations) {
+      if (observation.kind !== "verdict") continue;
+      if (observation.tabID === causalTabID) {
+        decisive = observation;
+        conflict = false;
+        break;
+      }
+      if (decisive && decisive.verdict !== observation.verdict) conflict = true;
+      if (!decisive || observation.owned) decisive = observation;
     }
-
-    const decisiveIn = observations.filter(
-      (observation) => observation.kind === "verdict" && observation.verdict === "in",
-    );
-    const decisiveOut = observations.filter(
-      (observation) => observation.kind === "verdict" && observation.verdict === "out",
-    );
     // ADR-0026 Decision 6: `conflict` and `no_markers` are inconclusive, and an
     // inconclusive probe PRESERVES the stored verdict - omitting `verdict` is
     // how this reducer says "preserved" (see commitOriginProbe below). Both
     // used to answer `unknown`, which overwrote a good `in` with no evidence
     // that anything had changed; the card's outcome precedence is what stops a
     // preserved verdict from hiding the failed recheck.
-    if (decisiveIn.length > 0 && decisiveOut.length > 0) {
-      return { outcome: "conflict" };
-    }
-    if (decisiveIn.length > 0) {
+    if (conflict) return { outcome: "conflict" };
+    if (decisive && (decisive.tabID === causalTabID || decisive.verdict === "in" || !truncated)) {
       return {
         outcome: "markers",
-        verdict: "in",
-        source: decisiveIn.some((observation) => observation.owned) ? "keepalive_tab" : "live_tab",
-      };
-    }
-    if (!truncated && decisiveOut.length > 0) {
-      return {
-        outcome: "markers",
-        verdict: "out",
-        source: decisiveOut.some((observation) => observation.owned) ? "keepalive_tab" : "live_tab",
+        verdict: decisive.verdict,
+        source: decisive.owned ? "keepalive_tab" : "live_tab",
+        observedAt: decisive.observedAt,
       };
     }
     if (truncated) return { outcome: "partial_scan" };
@@ -2057,7 +2053,7 @@ export class KeepaliveManager {
    * and must never be read as authorization. */
   private async commitOriginProbe(
     origin: string,
-    reduction: { outcome: ProbeOutcome; verdict?: SessionVerdict; source?: KeepaliveProbeSource },
+    reduction: ProbeReduction,
     ownedObservation: TabObservation | undefined,
     generation: number,
   ): Promise<void> {
@@ -2076,7 +2072,7 @@ export class KeepaliveManager {
       this.pendingProbes.get(origin)?.reason === "institutional_landing";
     if (reduction.verdict !== undefined) {
       const authenticated = reduction.verdict === "in";
-      const source = reduction.source ?? "none";
+      const source = reduction.source;
       const prior = this.originStates.get(origin)?.authenticated ?? false;
       if (isCurrent) {
         this.verdict = reduction.verdict;
@@ -2099,13 +2095,11 @@ export class KeepaliveManager {
           : undefined,
       });
       if (
-        reduction.outcome === "markers" &&
         authenticated &&
-        (source === "live_tab" || source === "keepalive_tab") &&
         this.isConfiguredMember(origin) &&
         this.hostPermissions.get(origin) === "granted"
       ) {
-        this.options.onFreshSessionEvidence?.({ origin, observedAt: now, generation, source });
+        this.options.onFreshSessionEvidence?.({ origin, observedAt: reduction.observedAt, generation, source });
       }
       if (authenticated !== prior && this.isConfiguredMember(origin)) {
         this.options.onOriginAuthenticationChanged?.(origin, authenticated, reduction.verdict);

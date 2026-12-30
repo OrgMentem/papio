@@ -19,6 +19,11 @@ execution records kept during the initial build.
 - **Check a PDF before asking for review.** If a cover page or mixed
   columns obscure the citation, *papio* can check the article page again.
   It requires the DOI, title and authors to agree.
+- **Try another open copy before asking for review.** If *papio* cannot
+  confirm a PDF matches your request, it checks the source page for
+  another copy. Each new PDF must pass the same identity check.
+  *papio* reports a version or license only if it can confirm that
+  detail for the new copy.
 - **File selected papers in Zotero during a cohort run.** With
   `-audited-import-key` and `-delivery-executable`, `live-cohort` imports
   only fresh PDFs that pass an independent check. Offline replay can use

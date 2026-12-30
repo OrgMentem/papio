@@ -3,6 +3,33 @@
 Read this reference before work in this area. Paths in code spans and commands are repository-root-relative unless stated otherwise.
 
 ### Protocol (dual Go/TS)
+- **Returning an unused institutional route.** The worker must advertise
+  `institutional_materialization_v1`, `effect_permit_v1` and
+  `institutional_route_unused_v1`. The daemon includes the last feature in a
+  wide `hello_ack` only if the native host also declares it and the list has room.
+
+  Only the current holder can return a route. It sends
+  `institutional_navigated_request` with `not_dispatched: true` and the exact
+  job, claim, binding, original tab, route ordinal, effect ordinal and
+  institutional request ID. Omit the field for a navigation. Never return a
+  route after calling `tabs.update`, even if the call fails.
+
+  `unused` echoes `claim_id` and `binding_id`. The daemon settles the permit
+  and restores the binding without recording a navigation. An exact replay
+  returns `unused` only while the claim stays `bound` at the same ordinals.
+  Once the daemon issues another route, the old return gets `stale` and
+  leaves the new permit intact.
+
+  After cancellation or a reconnect, the current holder can still prove
+  that it never dispatched the old route. The daemon can settle that exact
+  permit but replies `stale` without restoring the binding or granting a new
+  route. Silence alone never proves that the worker did not dispatch.
+
+  To resume after `unused`, request a fresh route with a new
+  `institutional_request_id` and the last issued `effect_ordinal` as
+  `expected_effect_ordinal`. The daemon advances both ordinals. An unused
+  route still consumes a one-time explicit open. Replaying that open after
+  restart would bypass the hold that stopped the navigation.
 - **Queue observations.** `queue_hold_v1` requires both peers and the native
   host to support it and `handoff_permission_yield_v1`. The worker names
   the offer and one reason from a closed list. A `browser.queue_hold` event

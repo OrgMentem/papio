@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	pdfreview "papio/internal/review"
@@ -26,10 +27,13 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 		e.RequestedYear = strconv.Itoa(target.Year)
 	}
 	text := report.Text
-	byline := identityByline(text.Excerpt)
+	byline, _ := reviewHeader(identityByline(text.Excerpt))
 	years := bylineYearPattern.FindAllString(byline, -1)
 	e.FoundYears = strings.Join(years[:min(len(years), 3)], ", ")
+	otherYear := target.Year != 0 && len(years) != 0 && !slices.Contains(years, e.RequestedYear)
 	slashAdvice := "Different counts can identify different works."
+	foreign := veto.Verdict == VetoForeign || e.ForeignDOI
+	var allWords, titleAndAuthor bool
 	if strings.TrimSpace(text.Excerpt) == "" && text.Chars == 0 {
 		e.Text = "No readable text"
 		e.Reason = "no_text"
@@ -41,19 +45,32 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 		}
 		if target.Title != "" && byline != "" {
 			segments := bylineSegments(byline)
-			title, printed := printedTitleLine(segments, identityTitlePhrase(target.Title))
+			phrase := identityTitlePhrase(target.Title)
+			// A foreign DOI requires a complete title and a name below it
+			// before the advice can claim agreement with the citation.
+			var found, compared int
+			var printed bool
+			if foreign {
+				found, compared, printed = reviewArticleByline(segments, phrase, target.Authors)
+				titleAndAuthor = printed && found > 0
+			} else {
+				var title printedTitleMatch
+				title, printed = printedTitleLine(segments, phrase)
+				found, compared = reviewAuthors(segments, target.Authors, title, printed)
+			}
 			if printed {
 				e.TitleMatch = "Requested title appears in the front matter"
 			} else {
 				e.TitleMatch = "No matching title line"
 				if tokens := identityTitleTokens(target.Title); len(tokens) > 0 {
-					e.TitleMatch += fmt.Sprintf("; %d of %d significant words found", countTokens(documentTokens(byline), tokens), len(tokens))
+					n := countTokens(documentTokens(byline), tokens)
+					allWords = n == len(tokens)
+					e.TitleMatch += fmt.Sprintf("; %d of %d significant words found", n, len(tokens))
 				}
 				if !text.NeedsReview {
 					e.Reason = "title_mismatch"
 				}
 			}
-			found, compared := reviewAuthors(segments, target.Authors, title, printed)
 			if compared != 0 {
 				e.TitleMatch += fmt.Sprintf("; %d of %d author names found", found, compared)
 			}
@@ -63,7 +80,7 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 			case text.NeedsReview || compared == 0:
 			case !printed || found == 0:
 				slashAdvice = "The title or authors do not fully match."
-			case target.Year != 0 && len(years) != 0 && !slices.Contains(years, e.RequestedYear):
+			case otherYear:
 				slashAdvice = "Title and author agree, but the year does not."
 			default:
 				slashAdvice = "Title and author agree, but works can still differ."
@@ -88,37 +105,168 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 	}
 
 	// A conclusive veto can park even a matcher pass. Never present that
-	// pass as the explanation for a blocked file.
+	// pass as the explanation for a blocked file. Failed extractions can
+	// also put local paths in Identity.Evidence.
+	var doubt, later string
+	if lines := report.Identity.Evidence; !text.NeedsReview && report.Identity.Result == IdentityReview && len(lines) > 0 {
+		doubt = lines[len(lines)-1]
+	}
+	native := !text.NeedsReview && !text.OCRUsed
+	if native && strings.Contains(text.Excerpt, "\f") && (report.Identity.Result == IdentityReview || veto.Blocks()) {
+		later = laterArticleHint(text.Excerpt, target, report.Structural.Pages)
+		if later != "" && e.TitleMatch != "" {
+			e.TitleMatch = "Front: " + e.TitleMatch
+		}
+	}
+
 	var advice string
 	switch {
 	case veto.Verdict == VetoAmbiguous:
 		e.Reason = "ambiguous_doi"
 		if len(veto.DOIs) == 1 {
+			// A registry summary can occupy the first half of Detail.
+			if later != "" {
+				e.TitleMatch = reviewLine(later + " " + e.TitleMatch)
+				later = ""
+			}
 			advice = "Check the slash count after the DOI prefix. " + slashAdvice
 		} else {
 			advice = "Several DOIs appear up front. Check which one belongs to the article."
+			if native {
+				// A marker in a reference is not an opening notice. Use the
+				// header itself, not the matcher's broader correction label.
+				if strings.HasPrefix(doubt, "front matter marks a correction or comment:") {
+					doubt = ""
+				}
+				if notice := reviewNoticeAdvice(byline, len(veto.DOIs)); notice != "" {
+					advice = notice
+				}
+			}
 		}
-	case veto.Verdict == VetoForeign || e.ForeignDOI:
+	case foreign:
 		e.Reason = "foreign_doi"
-		advice = "The front DOI is not linked to the request. Compare the title and authors with the citation."
+		advice = "The front DOI is not linked to the request. "
+		switch {
+		case later != "":
+			advice += "Check for the full article."
+		case native && otherYear && titleAndAuthor:
+			advice += "The title and at least one author name match, but the front shows a different year. Check the DOI and year against the citation."
+		case native && otherYear:
+			advice += "The front also shows a different year. Check the title, authors and year against the citation."
+		default:
+			advice += "Compare the title and authors with the citation."
+		}
 	case text.NeedsReview:
 		advice = "Check the title and authors on the page image."
-	}
-	if text.OCRUsed && report.Identity.Result == IdentityReview && advice == "" {
+	case text.OCRUsed && report.Identity.Result == IdentityReview:
 		advice = "Compare the page image with the citation. OCR can misread the title or DOI."
+	case later != "":
+		advice = "Check for the full article."
+	case strings.HasPrefix(doubt, "title tokens matched only outside the front matter:"):
+		// Only the matcher knows the configured threshold. A match in the
+		// whole excerpt need not be a title, or even be on one page.
+		doubt = ""
+		advice = "Enough title words appear only outside the front matter. Check the first page; references can contain the same words."
+	case allWords && doubt == "requested title is not printed as a line in the front matter":
+		doubt = ""
+		advice = "All significant title words appear up front, but no title line matches. Check the word order and subtitle."
 	}
-	// Failed extraction can put local paths in Identity.Evidence.
-	if !text.NeedsReview && !text.OCRUsed && strings.Contains(text.Excerpt, "\f") &&
-		(report.Identity.Result == IdentityReview || veto.Blocks()) {
-		if page := laterTitleAndDOIPage(text.Excerpt, target); page != 0 && (report.Structural.Pages == 0 || page <= report.Structural.Pages) {
-			advice = strings.TrimSpace(fmt.Sprintf("Page %d shows the requested title and DOI. Check for the full article. %s", page, advice))
-		}
+	if later != "" {
+		advice = later + " " + advice
 	}
-	if lines := report.Identity.Evidence; !text.NeedsReview && report.Identity.Result == IdentityReview && len(lines) > 0 {
-		advice = strings.TrimSpace(lines[len(lines)-1] + " " + advice)
-	}
-	e.Detail = reviewLine(advice)
+	e.Detail = reviewLine(strings.TrimSpace(doubt + " " + advice))
 	return e
+}
+
+// A DOI can sit below the abstract, but not in a reference list. Authors
+// belong above both. Neither a year nor a name in a DOI counts as a match.
+func reviewHeader(window string) (byline string, beforeReferences int) {
+	beforeReferences = reviewReferenceStart(window)
+	byline = window[:beforeReferences]
+	if strings.Contains(byline, "10.") {
+		byline = doiPattern.ReplaceAllString(byline, " ")
+	}
+	return reviewBeforeAbstract(typographicFolder.Replace(byline)), beforeReferences
+}
+
+// Keep byte offsets in the original text. A column, page number or section
+// number can precede the heading on the same physical line.
+func reviewReferenceStart(window string) int {
+	return reviewSectionStart(window, func(run string) bool {
+		run = strings.TrimLeft(run, spaceCutset+zeroWidthCutset+"0123456789.():[]")
+		heading, _, _ := strings.Cut(run, ":")
+		heading = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(heading, ".")))
+		return heading == "references" || heading == "bibliography" || heading == "works cited" ||
+			heading == "literature cited" || contentsHeadings[heading]
+	})
+}
+
+// Stop at the same printed segment as candidateAuthorTokenSet. A wide gap
+// can join an author to the heading or the heading to the abstract text.
+func reviewBeforeAbstract(byline string) string {
+	var noticePrefix int
+	end := reviewSectionStart(byline, func(run string) bool {
+		for word := range strings.FieldsFuncSeq(run, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}) {
+			if strings.EqualFold(word, "abstract") || strings.EqualFold(word, "keywords") || strings.EqualFold(word, "keyword") {
+				// A notice can name a work about abstract art. Preserve
+				// its opening marker, not any text after the boundary.
+				if correctionMarkerAt(strings.ToLower(strings.TrimSpace(run))) != "" {
+					noticePrefix = strings.Index(run, word)
+				}
+				return true
+			}
+		}
+		return false
+	})
+	return byline[:end+noticePrefix]
+}
+
+func reviewSectionStart(window string, heading func(string) bool) int {
+	offset := 0
+	for line := range strings.SplitSeq(window, "\n") {
+		for len(line) > 0 {
+			end, next := nextWideGap(line)
+			if end < 0 {
+				end, next = len(line), len(line)
+			}
+			if heading(line[:end]) {
+				return offset
+			}
+			line = line[next:]
+			offset += next
+		}
+		offset++
+	}
+	return len(window)
+}
+
+// Quote only the matcher's fixed retraction marker. Comments and replies
+// do not establish that the first page is a correction.
+func reviewNoticeAdvice(byline string, dois int) string {
+	marker := correctionMarkerIn(strings.Split(byline, "\n"))
+	switch marker {
+	case "retraction of", "retraction note", "retracted article":
+		return fmt.Sprintf("The opening says %q and lists %d DOIs. Check which article the notice concerns.", marker, dois)
+	case "correction:", "correction to", "author correction", "publisher correction":
+		marker = "correction"
+	case "corrigendum", "erratum", "errata":
+	default:
+		return ""
+	}
+	return fmt.Sprintf("The opening %s lists %d DOIs. Check for the full article after the notice.", marker, dois)
+}
+
+// Require a complete title, then look below it for names. A cited surname
+// above the title or one in the title itself cannot corroborate this page.
+func reviewArticleByline(segments []titleSegment, phrase string, authors []string) (found, compared int, printed bool) {
+	_, end, printed := findCandidateTitleRange(segments, phrase)
+	if printed {
+		segments = segments[end+1:]
+	}
+	found, compared = reviewAuthors(segments, authors, printedTitleMatch{}, false)
+	return found, compared, printed
 }
 
 // reviewAuthors counts the requested names in the byline under the identity
@@ -203,13 +351,13 @@ func metadataDOIClaims(fields MetadataFields, want string) (same, other bool) {
 
 // A publisher can prepend a notice to the original article. Give the reviewer
 // a page to inspect, never a second chance to pass the identity gate.
-func laterTitleAndDOIPage(excerpt string, target work.Work) int {
+func laterArticleHint(excerpt string, target work.Work, pages int) string {
 	doi, title := normalizeDOI(target.DOI), identityTitlePhrase(target.Title)
 	if doi == "" || title == "" {
-		return 0
+		return ""
 	}
 	seenFront := false
-	for page := 1; excerpt != ""; page++ {
+	for page := 1; excerpt != "" && (pages == 0 || page <= pages); page++ {
 		leaf, rest, complete := strings.Cut(excerpt, "\f")
 		excerpt = rest
 		if !seenFront {
@@ -222,24 +370,32 @@ func laterTitleAndDOIPage(excerpt string, target work.Work) int {
 		}
 		// Count possible competitors even at the cut. The requested DOI
 		// itself must have an observed end before we point to this page.
-		_, ids := documentDOIs(front, false)
-		if len(ids) != 1 || ids[0] != doi || extendedDOIToken(front) {
+		ids, whole := documentDOIs(front, false)
+		if len(ids) != 1 || ids[0] != doi || len(whole) == 0 || extendedDOIToken(front) {
 			continue
 		}
-		if truncated || !complete {
-			if _, whole := documentDOIs(front, true); len(whole) == 0 {
+		byline := identityByline(leaf)
+		header, beforeReferences := reviewHeader(byline)
+		if beforeReferences < len(front) || truncated || !complete {
+			if _, whole := documentDOIs(front[:min(beforeReferences, len(front))], true); len(whole) != 1 || whole[0] != doi {
 				continue
 			}
 		}
-		byline := identityByline(leaf)
-		if correctionMarkerIn(strings.Split(typographicFolder.Replace(byline), "\n")) != "" {
+		folded := typographicFolder.Replace(byline)
+		if recoveryCover(leaf) || correctionMarkerIn(strings.Split(folded, "\n")) != "" || candidateNonArticleMarker(folded) != "" {
 			continue
 		}
-		if _, printed := printedTitleLine(bylineSegments(byline), title); printed {
-			return page
+		found, compared, printed := reviewArticleByline(bylineSegments(header), title, target.Authors)
+		if !printed || (compared > 0 && found == 0) {
+			continue
 		}
+		hint := fmt.Sprintf("Page %d shows the requested title and DOI", page)
+		if compared > 0 {
+			hint += fmt.Sprintf("; %d of %d author names found in the byline", found, compared)
+		}
+		return hint + "."
 	}
-	return 0
+	return ""
 }
 
 // The front-matter matcher recognizes a narrower alphabet than a DOI

@@ -417,6 +417,9 @@ type Bridge struct {
 	// Only one permit can be held. Keep its exact target in memory so a
 	// lost reply can be repeated without persisting ephemeral library URLs.
 	issuedRoute protocol.InstitutionalRouteResponsePayload
+	// Only a holder whose final hello_ack included the unused-route feature
+	// may return a permit. Pending hellos do not change that grant.
+	unusedRouteGeneration int64
 	// arbitration owns holder identity, pending sessions, generation fences,
 	// demotion notices, counters, and development reload reservations.
 	arbitration sessionArbitration
@@ -612,16 +615,17 @@ type Bridge struct {
 	// exclusive-rename fallback, or fail both to exercise the fail-closed path.
 	linkFile            func(string, string) error
 	renameNoReplaceFile func(string, string) error
-	// adoptionScanMu guards the scan latch and receipt grace. It is its own
+	// adoptionScanMu guards the scan latch. It is its own
 	// lock, never b.mu: a ReadDir call that hangs behind a TCC consent wall
 	// (see scanAdoptionDir) must never hold the session lock, or every other
 	// bridge RPC wedges behind it — the exact incident this latch exists to
 	// prevent.
 	adoptionScanMu sync.Mutex
-	// There is only one live effect lane. Poll and the sweeper must share
-	// one deadline, even if they observe different filenames.
+	// providerDriveEpochMu guards both receipt windows. Only one permit
+	// can be held, but several workers' reports can follow settled drives.
 	receiptPermitID string
 	receiptDeadline time.Time
+	downloadDue     map[string]downloadWait
 	// adoptionScanSuspended latches true the instant an adoption listing,
 	// inspection, or staging operation misses AdoptionScanDeadline. A syscall can block
 	// forever, so every scan while this is true short-circuits to "nothing
@@ -854,6 +858,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		reofferPending:         map[string]bool{},
 		reofferQueued:          map[string]bool{},
 		driveOutcomeDue:        map[string]driveOutcomeWait{},
+		downloadDue:            map[string]downloadWait{},
 		heldOutcomes:           map[string]heldOutcome{},
 		acksInReply:            map[adoptionAck]int{},
 		directRouteAttempts:    map[string]string{},
@@ -1436,10 +1441,12 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 	// reply, so it must put back every latch this call consumed: a promoted
 	// browser that never hears its holder ack drops each offer it is sent.
 	var consumed oneShotLatches
+	var downloads downloadReply
 	defer func() {
 		if syncErr != nil {
 			b.arbitration.rearm(sessionID, consumed)
 		}
+		downloads.finish(b, syncErr == nil && ctx.Err() == nil)
 	}()
 	var out []json.RawMessage
 	if promoted := b.arbitration.consumeHolderAck(sessionID); promoted != nil {
@@ -1500,7 +1507,7 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 		if msg.Type != protocol.MsgHello && !b.knownSession(sessionID) {
 			return b.helloRequired()
 		}
-		replies, err := b.handle(ctx, sessionID, msg)
+		replies, err := b.handle(ctx, sessionID, msg, &downloads)
 		if err != nil {
 			return nil, err
 		}
@@ -1929,11 +1936,18 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 	if adapterReceiptNegotiated(peerVersion, peerFeatures) {
 		features = append(features, protocol.AdapterDownloadReceiptFeature)
 	}
+	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 &&
+		slices.Contains(peerFeatures, institutionalMaterializationFeature) &&
+		slices.Contains(peerFeatures, effectPermitFeature) &&
+		slices.Contains(peerFeatures, protocol.InstitutionalRouteUnusedFeature) {
+		features = append(features, protocol.InstitutionalRouteUnusedFeature)
+	}
 	// Last, so no conditional entry can bring back a feature whose frames this
 	// session's host would reject, and the legacy prefix stays as truncated.
 	features = slices.DeleteFunc(features, func(feature string) bool {
 		return slices.Contains(b.hostRelayed, feature) && !slices.Contains(hostFeatures, feature)
 	})
+	features = features[:min(len(features), protocol.MaxHelloAckFeatures)]
 	payload := protocol.HelloAckPayload{
 		DaemonVersion:   b.Version,
 		Features:        features,
@@ -1953,8 +1967,14 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 			payload.BrowserHolderGeneration = &generation
 		}
 	}
-	if role == sessionRoleHolder && slices.Contains(features, protocol.HandoffPermissionYieldFeature) {
-		b.permissionOffers = make(map[string]permissionOffer)
+	if role == sessionRoleHolder {
+		b.unusedRouteGeneration = 0
+		if slices.Contains(features, protocol.InstitutionalRouteUnusedFeature) {
+			b.unusedRouteGeneration = b.arbitration.generation()
+		}
+		if slices.Contains(features, protocol.HandoffPermissionYieldFeature) {
+			b.permissionOffers = make(map[string]permissionOffer)
+		}
 	}
 	return b.frame(protocol.MsgHelloAck, "", payload)
 }
@@ -2962,7 +2982,7 @@ func (b *Bridge) institutionalNavigatedForSession(ctx context.Context, jobID str
 		requestID = p.RequestID
 	}
 	result.RequestID = requestID
-	if p != nil && p.EffectOrdinal == 0 && p.InstitutionalRequestID == "" &&
+	if p != nil && !p.NotDispatched && p.EffectOrdinal == 0 && p.InstitutionalRequestID == "" &&
 		p.ClaimID != "" && p.BindingID != "" && p.RouteIssuanceOrdinal >= 1 && p.TabID >= 0 {
 		legacyErr := b.jobs.SettleLegacyInstitutionalNavigation(ctx, jobID, p.ClaimID, p.BindingID, p.RouteIssuanceOrdinal)
 		switch {
@@ -2991,6 +3011,34 @@ func (b *Bridge) institutionalNavigatedForSession(ctx context.Context, jobID str
 		JobID: jobID, Kind: job.EffectKindInstitutional,
 		ClaimID: p.ClaimID, BindingID: p.BindingID,
 		EffectOrdinal: p.EffectOrdinal, InstitutionalRequestID: p.InstitutionalRequestID,
+	}
+	if p.NotDispatched {
+		// Only the current holder can prove non-dispatch. The store may
+		// settle a historical permit without restoring its binding.
+		generation := b.arbitration.generation()
+		if !currentHolder {
+			result.Outcome, result.Detail = "stale", "only the current holder can return an unused route"
+			return b.frameInstitutionalNavigated(jobID, result)
+		}
+		if !b.institutionalMaterializationAvailable() || b.arbitration.holderSession().Outdated ||
+			b.unusedRouteGeneration == 0 || b.unusedRouteGeneration != generation {
+			result.Outcome, result.Detail = "feature_disabled", "unused institutional routes are unavailable for this session"
+			return b.frameInstitutionalNavigated(jobID, result)
+		}
+		err := b.jobs.ReturnUnusedInstitutionalRoute(ctx, identity, generation, p.RouteIssuanceOrdinal, p.TabID)
+		switch {
+		case err == nil:
+			result.Outcome, result.ClaimID, result.BindingID = "unused", p.ClaimID, p.BindingID
+			// A replay for the previous ordinal must not erase a newer route.
+			if b.issuedRoute.ClaimID == p.ClaimID && b.issuedRoute.InstitutionalRequestID == p.InstitutionalRequestID {
+				b.issuedRoute = protocol.InstitutionalRouteResponsePayload{}
+			}
+		case errors.Is(err, job.ErrEffectPermitStale):
+			result.Outcome, result.Detail = "stale", "unused route is not current"
+		default:
+			result.Outcome, result.Detail = "error", "unused institutional route could not be returned"
+		}
+		return b.frameInstitutionalNavigated(jobID, result)
 	}
 	permit, lookupErr := b.jobs.GetEffectPermitByIdentity(ctx, identity)
 	if lookupErr != nil {
@@ -3059,7 +3107,7 @@ func (b *Bridge) institutionalNavigatedForSession(ctx context.Context, jobID str
 }
 
 func (b *Bridge) frameInstitutionalNavigated(jobID string, p protocol.InstitutionalNavigatedResponsePayload) ([]json.RawMessage, error) {
-	if p.Outcome != "acknowledged" {
+	if p.Outcome != "acknowledged" && p.Outcome != "unused" {
 		logMaterializationRefusal(protocol.MsgInstitutionalNavigatedResponse, jobID, p.Outcome, p.Detail)
 	}
 	frame, err := b.frame(protocol.MsgInstitutionalNavigatedResponse, jobID, p)
@@ -3822,7 +3870,7 @@ func (b *Bridge) claimObservation(ctx context.Context, jobID string, p *protocol
 }
 
 // handle dispatches one decoded inbound frame from sessionID.
-func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.BrowserMessage) ([]json.RawMessage, error) {
+func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.BrowserMessage, downloads *downloadReply) ([]json.RawMessage, error) {
 	if msg.Type == protocol.MsgHello {
 		return b.handleHello(sessionID, msg.Payload.(*protocol.HelloPayload))
 	}
@@ -4054,7 +4102,8 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 	case protocol.MsgProviderDriveEpochStartRequest:
 		return b.providerDriveEpochStart(ctx, msg.JobID, msg.Payload.(*protocol.ProviderDriveEpochStartRequestPayload))
 	case protocol.MsgProviderDriveEpochResultRequest:
-		return b.providerDriveEpochResultForSession(ctx, msg.JobID, msg.Payload.(*protocol.ProviderDriveEpochResultRequestPayload), b.arbitration.holderSession() != nil && b.arbitration.holderSession().ID == sessionID)
+		currentHolder := b.arbitration.holderSession() != nil && b.arbitration.holderSession().ID == sessionID
+		return b.providerDriveEpochResultForSession(ctx, msg.JobID, msg.Payload.(*protocol.ProviderDriveEpochResultRequestPayload), currentHolder, downloads)
 	case protocol.MsgTermsEffectStartRequest:
 		return b.termsEffectStart(ctx, msg.JobID, msg.Payload.(*protocol.TermsEffectStartRequestPayload))
 	case protocol.MsgTermsEffectResultRequest:
@@ -4635,6 +4684,7 @@ func (b *Bridge) providerDriveEpochStart(ctx context.Context, jobID string, p *p
 								// A live drive owns this job again; its own
 								// result re-arms the outcome deadline.
 								delete(b.driveOutcomeDue, jobID)
+								delete(b.downloadDue, jobID)
 							case permitOutcome == job.EffectPermitDuplicate:
 								outcome, detail = "duplicate", "drive epoch was already resolved or fenced"
 							case permitOutcome == job.EffectPermitBusyOutcome:
@@ -4659,10 +4709,13 @@ func (b *Bridge) providerDriveEpochStart(ctx context.Context, jobID string, p *p
 }
 
 func (b *Bridge) providerDriveEpochResult(ctx context.Context, jobID string, p *protocol.ProviderDriveEpochResultRequestPayload) ([]json.RawMessage, error) {
-	return b.providerDriveEpochResultForSession(ctx, jobID, p, true)
+	var downloads downloadReply
+	frames, err := b.providerDriveEpochResultForSession(ctx, jobID, p, true, &downloads)
+	downloads.finish(b, err == nil && ctx.Err() == nil)
+	return frames, err
 }
 
-func (b *Bridge) providerDriveEpochResultForSession(ctx context.Context, jobID string, p *protocol.ProviderDriveEpochResultRequestPayload, currentHolder bool) ([]json.RawMessage, error) {
+func (b *Bridge) providerDriveEpochResultForSession(ctx context.Context, jobID string, p *protocol.ProviderDriveEpochResultRequestPayload, currentHolder bool, downloads *downloadReply) ([]json.RawMessage, error) {
 	var requestID, driveAttemptID, strategy, revision string
 	var ordinal int64
 	var outcome, detail string
@@ -4768,10 +4821,14 @@ func (b *Bridge) providerDriveEpochResultForSession(ctx context.Context, jobID s
 							b.reofferPending[jobID] = true
 						}
 						if current && settleErr == nil && settleOutcome == job.EffectPermitApplied &&
-							settledPermit != nil && settledPermit.CurrentAtSettlement && !settledPermit.OperatorOverridden &&
-							providerDriveResultAwaitsOutcome(effectOutcome) {
-							b.driveOutcomeDue[jobID] = driveOutcomeWait{
-								due: b.now().Add(providerDriveOutcomeGrace), outcome: effectOutcome,
+							settledPermit != nil && settledPermit.CurrentAtSettlement && !settledPermit.OperatorOverridden {
+							switch {
+							case effectOutcome == "success":
+								b.awaitClaimedDownload(ctx, settledPermit, downloads)
+							case providerDriveResultAwaitsOutcome(effectOutcome):
+								b.driveOutcomeDue[jobID] = driveOutcomeWait{
+									due: b.now().Add(providerDriveOutcomeGrace), outcome: effectOutcome,
+								}
 							}
 						}
 					}
@@ -10630,12 +10687,94 @@ func (b *Bridge) scanAdoptionDir(ctx context.Context, jobID string) (string, boo
 	return name, name != ""
 }
 
+// A worker can only send download_started and download_complete after the
+// drive result reply. Allow two native-host polls and one slow-file reply
+// grace, without sleeping in Sync or keeping the effect lane occupied.
+const claimedDownloadGrace = 5 * time.Second
+
+type downloadWait struct {
+	permit *job.EffectPermit
+	due    time.Time // zero until the Sync carrying this result returns
+}
+
+func (wait downloadWait) expired(now time.Time) bool {
+	return !wait.due.IsZero() && !now.Before(wait.due)
+}
+
+// A Sync can release b.mu during scheduling. Only the reply that installed
+// a wait can start its clock, never another poll or a duplicate result.
+type downloadReply struct {
+	permits []*job.EffectPermit
+}
+
+func (reply downloadReply) finish(b *Bridge, delivered bool) {
+	if len(reply.permits) == 0 {
+		return
+	}
+	b.providerDriveEpochMu.Lock()
+	defer b.providerDriveEpochMu.Unlock()
+	due := b.now().Add(claimedDownloadGrace)
+	for _, permit := range reply.permits {
+		wait := b.downloadDue[permit.JobID]
+		if wait.permit != permit {
+			continue // a retry or a newer drive retired this wait
+		}
+		if !delivered || permit.BrowserHolderGeneration != b.arbitration.generation() {
+			delete(b.downloadDue, permit.JobID)
+			continue
+		}
+		wait.due = due
+		b.downloadDue[permit.JobID] = wait
+	}
+}
+
+// awaitClaimedDownload gives a newly applied success one chance to report
+// its file. Adopting a tracked materialization in the result's own poll sends
+// cancel with that reply, making the worker forget the download. Neither a
+// replay nor a historical settlement may open or extend this window.
+// The caller holds providerDriveEpochMu across settlement and publication.
+func (b *Bridge) awaitClaimedDownload(ctx context.Context, permit *job.EffectPermit, downloads *downloadReply) {
+	claim, _, err := b.jobs.LiveMaterializationClaimForJob(ctx, permit.JobID, permit.JobAttemptRevision, permit.BrowserHolderGeneration)
+	if err != nil || claim == nil || claim.Phase == "claimed" {
+		return
+	}
+	events, err := b.jobs.Events(ctx, permit.JobID)
+	if err != nil {
+		return
+	}
+	tuple := providerDriveEpochKey(permit.DriveAttemptID, *permit.Ordinal, permit.Strategy, permit.Revision)
+	current, _, _, superseded, _ := providerDriveEpochState(events, tuple)
+	if current != tuple || superseded {
+		return
+	}
+	now := b.now()
+	maps.DeleteFunc(b.downloadDue, func(_ string, wait downloadWait) bool { return wait.expired(now) })
+	b.downloadDue[permit.JobID] = downloadWait{permit: permit}
+	downloads.permits = append(downloads.permits, permit)
+}
+
 // adoptionCandidate also tells the sweep which receipt the poll awaits.
 // Only the sweep can check a published native file without blocking Sync.
 func (b *Bridge) adoptionCandidate(ctx context.Context, jobID string) (string, *job.EffectPermit) {
 	name, ok := b.scanAdoptionDirWithProbe(jobID, probeAdoptionPDF)
 	if !ok {
 		return "", nil
+	}
+	// Serialize only the decision, never the filesystem probe. In particular
+	// the sweep must not see a freed lane before the result installs its wait.
+	b.providerDriveEpochMu.Lock()
+	defer b.providerDriveEpochMu.Unlock()
+	if wait, ok := b.downloadDue[jobID]; ok {
+		if !wait.expired(b.now()) && wait.permit.BrowserHolderGeneration == b.arbitration.generation() {
+			attempt, err := b.jobs.MaterializationAttemptRevision(ctx, jobID)
+			if err != nil {
+				return "", nil
+			}
+			if attempt == wait.permit.JobAttemptRevision {
+				return name, wait.permit
+			}
+		}
+		delete(b.downloadDue, jobID)
 	}
 	// Chrome publishes the final filename before the worker can report the
 	// download. Winning that race closes the job and can strand its permit.
@@ -10647,14 +10786,11 @@ func (b *Bridge) adoptionCandidate(ctx context.Context, jobID string) (string, *
 	}
 	if permit != nil && permit.JobID == jobID && permit.Kind == job.GenericDrive && permit.Status == job.EffectPermitHeld {
 		now := b.now()
-		b.adoptionScanMu.Lock()
 		if b.receiptPermitID != permit.ID {
 			b.receiptPermitID = permit.ID
 			b.receiptDeadline = now.Add(10 * time.Second)
 		}
-		wait := now.Before(b.receiptDeadline)
-		b.adoptionScanMu.Unlock()
-		if wait {
+		if now.Before(b.receiptDeadline) {
 			return name, permit
 		}
 	}
@@ -15094,6 +15230,7 @@ func (b *Bridge) providerDriveEpochForOffer(row job.Row, action job.HumanAction,
 		}); err != nil {
 			return "", nil, fmt.Errorf("record provider drive epoch supersession: %w", err)
 		}
+		delete(b.downloadDue, row.ID)
 	}
 	if forceNewEpoch || !ok {
 		attempt, ordinal = newMsgID(), 0

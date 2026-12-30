@@ -203,6 +203,7 @@ type lab struct {
 	mu      sync.Mutex // the server reads pending while a test submits
 	began   time.Time
 	present atomic.Bool // the synthetic operator, for watch(away)
+	sawIdle atomic.Bool // worker observed both idle and an outstanding sign-in wall
 }
 
 // state logs one report from watch.
@@ -214,6 +215,9 @@ func (l *lab) state(t *testing.T, r *http.Request) error {
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&s); err != nil {
 		return err
+	}
+	if s.Presence == "idle" && s.Wall > 0 {
+		l.sawIdle.Store(true)
 	}
 	var b strings.Builder
 	l.mu.Lock()
@@ -229,9 +233,10 @@ func (l *lab) state(t *testing.T, r *http.Request) error {
 
 // labConfig is what one lab adds to the shared daemon setup.
 type labConfig struct {
-	root    string // keys before the first table
-	browser string // [browser] keys, then whole tables
-	policy  string // the daemon's sandbox; empty means the shared one
+	root         string          // keys before the first table
+	browser      string          // [browser] keys, then whole tables
+	policy       string          // the daemon's sandbox; empty means the shared one
+	accountReady <-chan struct{} // when the library finishes loading its account menu
 }
 
 // start queues every paper before the browser connects. Order is offer order.
@@ -296,6 +301,29 @@ func startWith(t *testing.T, run context.Context, root, ext, id, name string, lc
 			io.WriteString(w, state)
 			return
 		}
+		// Only the extension's normal resolver probe can read the result
+		// when the library reloads its cookie-backed account menu.
+		if lc.accountReady != nil && r.Host == "resolver.test" {
+			switch r.RequestURI {
+			case "/":
+				select {
+				case <-lc.accountReady:
+				default:
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					io.WriteString(w, `<!doctype html><title>Library</title><script>fetch("/account").then(() => location.reload())</script>`)
+					return
+				}
+			case "/account":
+				select {
+				case <-lc.accountReady:
+				case <-r.Context().Done():
+				case <-t.Context().Done():
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
 		if err := papers.serve(w, r); err != nil {
 			t.Error(err)
 			http.NotFound(w, r)
@@ -358,6 +386,10 @@ func startWith(t *testing.T, run context.Context, root, ext, id, name string, lc
 		sink.Close()
 		tunnels.Wait()
 	})
+	initial := "about:blank"
+	if lc.accountReady != nil {
+		initial = "https://resolver.test/"
+	}
 	launch(t, cancel, home, os.Getenv("LAB_CHROME"), "--headless=new", "--user-data-dir="+profile,
 		"--load-extension="+ext, "--disable-extensions-except="+ext, "--no-first-run",
 		"--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
@@ -367,7 +399,7 @@ func startWith(t *testing.T, run context.Context, root, ext, id, name string, lc
 		// Keep headless renderers runnable when the Mac display sleeps.
 		"--disable-renderer-backgrounding", "--disable-background-timer-throttling",
 		"--disable-backgrounding-occluded-windows", "--disable-gpu",
-		"--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(pin[:]), "about:blank")
+		"--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(pin[:]), initial)
 	return l
 }
 
@@ -391,6 +423,10 @@ func (l *lab) submit(t *testing.T, f *fixture) string {
 // park opens the fixture's first browser route, as an exhausted pass does.
 func (l *lab) park(t *testing.T, jid string, f *fixture) {
 	t.Helper()
+	if f.handoff == libraryHandoff {
+		must(t, l.parkLibrary(jid, f.auth))
+		return
+	}
 	states := []string{job.StateQueued, job.StateResolving, job.StateFetching}
 	for i, s := range states[1:] {
 		must(t, l.jobs.Transition(l.ctx, jid, states[i], s, map[string]any{"reason": "institutional_handoff"}))
@@ -401,17 +437,36 @@ func (l *lab) park(t *testing.T, jid string, f *fixture) {
 		return
 	}
 	must(t, l.jobs.Transition(l.ctx, jid, job.StateFetching, job.StateAwaitingHuman, map[string]any{"reason": "institutional_handoff"}))
-	detail, access := "handoff available", job.Access(f.auth, "")
-	if f.handoff == publisherHandoff {
-		recorded, err := l.jobs.RecordPublisherFirstOffer(l.ctx, jid, routes.GenericPublisherFirstAdapter, job.RouteMemoryKey{})
-		must(t, err)
-		if !recorded {
-			t.Fatal("the publisher-first offer was already spent")
-		}
-		detail, access = job.PublisherFirstHandoffDetail, job.Access(true, "paywall")
-	}
-	_, err := l.jobs.OpenHumanAction(l.ctx, jid, "openurl_handoff", detail, access)
+	recorded, err := l.jobs.RecordPublisherFirstOffer(l.ctx, jid, routes.GenericPublisherFirstAdapter, job.RouteMemoryKey{})
 	must(t, err)
+	if !recorded {
+		t.Fatal("the publisher-first offer was already spent")
+	}
+	_, err = l.jobs.OpenHumanAction(l.ctx, jid, "openurl_handoff", job.PublisherFirstHandoffDetail, job.Access(true, "paywall"))
+	must(t, err)
+}
+
+// Late library papers share the database with the running daemon. TransitionTx
+// starts with an UPDATE, reserving the writer before any action reads. Keep
+// that reservation until the daemon can see both the parked job and its action.
+func (l *lab) parkLibrary(jid string, auth bool) error {
+	tx, err := l.db.DB().BeginTx(l.ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := store.Now()
+	states := [...]string{job.StateQueued, job.StateResolving, job.StateFetching, job.StateAwaitingHuman}
+	for i, to := range states[1:] {
+		detail := fmt.Sprintf(`{"from":%q,"to":%q,"reason":"institutional_handoff"}`, states[i], to)
+		if err := l.jobs.TransitionTx(l.ctx, tx, jid, states[i], to, detail, job.TransitionTxConfig{}, now); err != nil {
+			return err
+		}
+	}
+	if _, err := l.jobs.OpenHumanActionTx(l.ctx, tx, jid, "openurl_handoff", "handoff available", now, job.Access(auth, "")); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // verify checks a ready job against the exact bytes its fixture served.

@@ -134,7 +134,7 @@ func (r *ValidationReport) recoverFront(ctx context.Context, in ValidationInput,
 	first, article, separated := strings.Cut(r.Text.Excerpt, "\f")
 	cover := recoveryCover(first)
 	if cover {
-		if !separated || r.Structural.Pages < 2 || !cleanRecoveryPage(first, want, 0) {
+		if !separated || r.Structural.Pages < 2 || !cleanRecoveryPage(first, want) {
 			return
 		}
 		first, _, separated = strings.Cut(article, "\f")
@@ -147,40 +147,58 @@ func (r *ValidationReport) recoverFront(ctx context.Context, in ValidationInput,
 	if !separated && r.Text.Chars > int64(utf8.RuneCountInString(r.Text.Excerpt)) {
 		return
 	}
-	// Reflow can interleave columns. Require the original article page
-	// to carry the title words before trying another reading order.
-	if !RecoveryTitleWords(first, in.Target) {
+	// Reflow can put a whole column before the title. Only widen the
+	// trigger, never the windows that prove identity. Without a page
+	// boundary a later article could supply all the trigger words.
+	pages := r.Structural.Pages
+	if cover {
+		pages--
+	}
+	if !separated && pages > 1 {
 		return
 	}
-	if cover {
-		if r.acceptNative(article, in.Target, opt, "native article after cover on page 1") {
+	tokens := identityTitleTokens(in.Target.Title)
+	if len(tokens) == 0 || countTokens(documentTokens(first), tokens) != len(tokens) {
+		return
+	}
+	// Keep the first qualifying order provisional. Even a later order
+	// that cannot qualify can expose a different edition or article.
+	candidate := *r
+	found := cover && candidate.acceptNative(article, in.Target, opt, "native article after cover on page 1")
+	for _, mode := range []string{"-layout", "-raw"} {
+		remaining := time.Until(deadline)
+		if remaining <= 0 || ctx.Err() != nil {
 			return
 		}
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return
-	}
-	layout, err := runTextTool(ctx, remaining, opt.Semantic.MaxOutputBytes, in.Capability.PDFToText, "-layout", in.Path, "-")
-	if err != nil || strings.TrimSpace(layout) == "" {
-		return
-	}
-	if cover {
-		head, rest, ok := strings.Cut(layout, "\f")
-		if !ok || len(head) >= opt.Semantic.MaxExcerpt || !recoveryCover(head) || !cleanRecoveryPage(head, want, 0) {
+		text, err := runTextTool(ctx, remaining, opt.Semantic.MaxOutputBytes, in.Capability.PDFToText, mode, in.Path, "-")
+		if err != nil || strings.TrimSpace(text) == "" {
+			continue
+		}
+		if cover {
+			head, rest, ok := strings.Cut(text, "\f")
+			if !ok || len(head) >= opt.Semantic.MaxExcerpt || !recoveryCover(head) || !cleanRecoveryPage(head, want) {
+				r.Evidence = append(r.Evidence, layoutConflict)
+				return
+			}
+			text = rest
+		}
+		// Inspect the entire page before excerpting. A different order
+		// cannot erase a conflict exposed by an earlier one.
+		leaf, _, ended := strings.Cut(text, "\f")
+		if !RecoveryFrontCompatible(leaf, nil, in.Target) {
 			r.Evidence = append(r.Evidence, layoutConflict)
 			return
 		}
-		layout = rest
+		if !ended && pages > 1 {
+			continue
+		}
+		if !found {
+			found = candidate.acceptNative(text, in.Target, opt, "pdftotext "+mode+" recovered article front matter")
+		}
 	}
-	// The bounded converter output still has the whole layout page.
-	// Check for conflicts before cutting the excerpt used for matching.
-	leaf, _, _ := strings.Cut(layout, "\f")
-	if recoveryCover(leaf) || !cleanRecoveryPage(leaf, want, in.Target.Year) {
-		r.Evidence = append(r.Evidence, layoutConflict)
-		return
+	if found {
+		r.Text, r.Identity = candidate.Text, candidate.Identity
 	}
-	r.acceptNative(layout, in.Target, opt, "pdftotext -layout recovered article front matter")
 }
 
 // RecoveryTitleWords checks for all significant requested title words in
@@ -219,10 +237,87 @@ func RecoveryFrontCompatible(page string, metadata MetadataFields, target work.W
 		return false
 	}
 	_, conflict := metadataDOIClaims(metadata, want)
-	return !conflict && cleanRecoveryPage(page, want, target.Year)
+	if conflict || !cleanRecoveryPage(page, want) {
+		return false
+	}
+	end := reviewReferenceStart(page)
+	body := page[:end]
+	if end < len(page) {
+		// Reflow can move the citation above its heading. Require
+		// independent evidence on the article side in this order.
+		_, ids := documentDOIs(body, true)
+		tokens := identityTitleTokens(target.Title)
+		if len(ids) != 1 || ids[0] != want || len(tokens) == 0 ||
+			countTokens(documentTokens(body), tokens) != len(tokens) || !RecoveryAuthorPrinted(body, target) {
+			return false
+		}
+	}
+	if target.Year != 0 && recoveryYearConflict(body, target) {
+		return false
+	}
+	return !recoveryTitleConflict(body, identityTitlePhrase(target.Title))
 }
 
-func cleanRecoveryPage(page, want string, year int) bool {
+// Check every occurrence, including a displaced title. Keep the punctuation
+// at each gap: titleSegment alone cannot distinguish a colon from a period.
+func recoveryTitleConflict(body, phrase string) bool {
+	if phrase == "" {
+		return false
+	}
+	const delimiters = ":：;；|–—-"
+	var segments []titleSegment
+	var continues []bool
+	for line := range strings.SplitSeq(typographicFolder.Replace(body), "\n") {
+		for _, run := range wideGapSegments(line) {
+			run = strings.TrimSpace(run)
+			first, _ := utf8.DecodeRuneInString(run)
+			if n := len(segments); n > 0 && strings.ContainsRune(delimiters, first) {
+				continues[n-1] = true
+			}
+			segment := splitTitleSegment(run)
+			if len(segment.words) == 0 {
+				continue
+			}
+			last, _ := utf8.DecodeLastRuneInString(run)
+			continues = append(continues, strings.ContainsRune(delimiters, last))
+			segments = append(segments, segment)
+		}
+	}
+	for i, segment := range segments {
+		for offset := range min(len(segment.words), titleLabelWords+1) {
+			if offset != 0 && !segment.labels[offset-1] {
+				continue
+			}
+			if !titleRunMatches(segments[i:], offset, phrase) {
+				continue
+			}
+			if !candidateStrictTitleRunMatches(segments[i:], offset, phrase) {
+				return true
+			}
+			// The strict match may itself wrap. Only a delimiter after
+			// its final segment introduces an unrequested subtitle.
+			_, last, _ := findCandidateTitleRange(segments[i:], phrase)
+			if i+last+1 < len(segments) && continues[i+last] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func recoveryYearConflict(page string, target work.Work) bool {
+	// Preserve the byte window before removing identifiers. Neither
+	// registrant digits nor a DOI suffix establish a publication date.
+	window := identityByline(page)
+	years := bylineYearPattern.FindAllString(doiPattern.ReplaceAllString(window, " "), -1)
+	if len(years) == 0 && len(page) > identityBylineBytes {
+		// A column can displace the date without moving the title.
+		years = bylineYearPattern.FindAllString(doiPattern.ReplaceAllString(page, " "), -1)
+	}
+	return len(years) > 0 && !slices.Contains(years, strconv.Itoa(target.Year))
+}
+
+func cleanRecoveryPage(page, want string) bool {
 	folded := typographicFolder.Replace(page)
 	lines := strings.Split(folded, "\n")
 	if correctionMarkerIn(lines) != "" || candidateNonArticleMarker(folded) != "" || extendedDOIToken(page) {
@@ -233,14 +328,6 @@ func cleanRecoveryPage(page, want string, year int) bool {
 			return false
 		}
 	}
-	// Keep the candidate rule's year conflict even if a second reading
-	// loses the date. A repository cover can carry its own deposit date.
-	if year != 0 {
-		years := bylineYearPattern.FindAllString(identityByline(page), -1)
-		if len(years) > 0 && !slices.Contains(years, strconv.Itoa(year)) {
-			return false
-		}
-	}
 	ids, _ := documentDOIs(page, false)
 	return len(ids) == 0 || len(ids) == 1 && ids[0] == want
 }
@@ -248,9 +335,10 @@ func cleanRecoveryPage(page, want string, year int) bool {
 func (r *ValidationReport) acceptNative(raw string, target work.Work, opt ValidationOptions, source string) bool {
 	text := textReport(raw, false, opt.Semantic)
 	leaf, _, complete := strings.Cut(text.Excerpt, "\f")
-	if strings.TrimSpace(leaf) == "" {
+	if strings.TrimSpace(leaf) == "" || !complete && len(raw) > len(text.Excerpt) {
 		return false
 	}
+	leaf = leaf[:reviewReferenceStart(leaf)]
 	front, truncated := identityFrontMatter(leaf)
 	_, ids := documentDOIs(front, truncated || !complete)
 	if len(ids) != 1 || ids[0] != normalizeDOI(target.DOI) {

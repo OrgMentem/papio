@@ -40,6 +40,104 @@ func TestReviewEvidenceCompoundNotice(t *testing.T) {
 	}
 }
 
+func TestReviewEvidenceBundleByline(t *testing.T) {
+	const title = "River sediment transport in spring"
+	const names = "Ada Marlowe1 and Jo Quillfeather2"
+	const id = "DOI: 10.1000/request\n"
+	const notice = "Corrigendum\nDOI: 10.1000/notice\nOriginal article: 10.1000/request\n"
+	const article = "Research article\nRiver sediment\ntransport in spring\n" + names + "\n" + id + "Abstract\nprivate body\n"
+	target := work.Work{Title: title, DOI: "10.1000/request", Authors: []string{"Ada Marlowe", "Quillfeather, Jo"}}
+	for _, tc := range []struct {
+		name, tail, hint string
+	}{
+		{"article after decoys", "References\n" + article + "\f" +
+			"Coastal erosion in summer\n" + names + "\n" + id + "\f" +
+			"Marlowe (2002)\n" + title + "\nBen Thistlewood\n" + id + "Abstract\n" + names + "\f" + article,
+			"Page 5 shows the requested title and DOI; 2 of 2 author names found in the byline"},
+		{"one author in references", title + "\nAda Marlowe\n" + id + "References\nJo Quillfeather\n",
+			"Page 2 shows the requested title and DOI; 1 of 2 author names found in the byline"},
+		{"DOI below abstract", title + "\nAda Marlowe\nAbstract: Jo Quillfeather\n" + id,
+			"Page 2 shows the requested title and DOI; 1 of 2 author names found in the byline"},
+		{"name only in inline abstract", title + "\nBen Thistlewood\n" + id + "Abstract  We extend Ada Marlowe’s method\n", ""},
+		{"name only in inline keywords", title + "\nBen Thistlewood\n" + id + "KEYWORDS—Marlowe\n", ""},
+		{"byline before inline heading", title + "\nAda Marlowe\tAbstract We extend Jo Quillfeather’s method\n" + id,
+			"Page 2 shows the requested title and DOI; 1 of 2 author names found in the byline"},
+		{"DOI in references after abstract", title + "\nAda Marlowe\nAbstract  Private text\nReferences\n" + id, ""},
+		{"only in bibliography", "Bibliography:\n" + article, ""},
+		{"only under numbered references", "3. References\n" + article, ""},
+		{"only after wide gap", "Journal name  Works cited:\t" + article, ""},
+		{"DOI only in references", title + "\n" + names + "\nReferences\n" + id, ""},
+		{"wrong authors", title + "\nBen Thistlewood\n" + id, ""},
+		{"different subtitle", title + ": an update\n" + names + "\n" + id, ""},
+		{"supplement", "Supplementary information\n" + article, ""},
+		{"second correction", "Erratum\n" + article, ""},
+		{"competing DOI", "10.1000/other\n" + article, ""},
+		{"wrapped competitor", "10.1000/other-\npart\n" + article, ""},
+		{"other slash count", strings.Replace(article, "/request", "//request", 1), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := notice + "\f" + tc.tail
+			report := ValidationReport{
+				Structural: StructuralReport{Pages: 1 + strings.Count(text, "\f")},
+				Text:       TextReport{Excerpt: text, Chars: int64(len(text))},
+				Identity:   MatchIdentity(text, target),
+			}
+			veto := CheckConclusiveIdentityOf(text, target, []string{target.DOI})
+			got := ReviewEvidence(target, report, veto)
+			if got.Reason != "ambiguous_doi" || !strings.Contains(got.Detail, "corrigendum lists 2 DOIs") ||
+				!strings.Contains(got.Detail, "Check for the full article") || !strings.Contains(got.Detail, tc.hint) ||
+				strings.Contains(got.Detail, "Page ") != (tc.hint != "") || strings.Contains(got.Detail, "…") ||
+				utf8.RuneCountInString(got.Detail) > 200 || utf8.RuneCountInString(got.TitleMatch) > 200 {
+				t.Fatalf("bundle evidence: %+v", got)
+			}
+			encoded, err := json.Marshal(got)
+			if err != nil || strings.Contains(string(encoded), "private") || strings.Contains(string(encoded), "Marlowe") ||
+				strings.Contains(string(encoded), "Quillfeather") || strings.Contains(string(encoded), "Thistlewood") {
+				t.Fatalf("copied document or byline: %s, %v", encoded, err)
+			}
+		})
+	}
+}
+
+func TestReviewEvidenceRetractionWithSeveralDOIs(t *testing.T) {
+	target := work.Work{DOI: "10.1000/request"}
+	for _, tc := range []struct{ marker, title string }{
+		{"Retraction of", "a private prior report"},
+		{"Retraction note", "a private prior report"},
+		{"Retracted article", "a private prior report"},
+		{"Retraction of", "Abstract Paintings"},
+	} {
+		text := tc.marker + " " + tc.title + "\n10.1000/notice\n10.1000/request\n"
+		report := ValidationReport{Text: TextReport{Excerpt: text}, Identity: MatchIdentity(text, target)}
+		got := ReviewEvidence(target, report, CheckConclusiveIdentityOf(text, target, []string{target.DOI}))
+		if got.Reason != "ambiguous_doi" || !strings.Contains(got.Detail, strings.ToLower(tc.marker)) ||
+			!strings.Contains(got.Detail, "2 DOIs") || strings.Contains(got.Detail, "private") || strings.Contains(got.Detail, "Paintings") ||
+			strings.Contains(got.Detail, "correction") {
+			t.Errorf("%q: %+v", tc, got)
+		}
+	}
+}
+
+func TestReviewEvidenceOrdinaryAmbiguity(t *testing.T) {
+	target := work.Work{Title: "River sediment transport in spring", DOI: "10.1000/request"}
+	for _, first := range []string{
+		"Publisher cover sheet", "Erratum to this article is available elsewhere", "Comment on the recent survey",
+		"Cover sheet\nReferences\nCorrigendum", "Cover sheet\nReferences\nRetraction of a prior report",
+		"Cover sheet\nAbstract  Retraction of a prior report",
+		"Cover sheet\n1  References\nRetraction of Abstract Paintings",
+		"Cover sheet\n1. Abstract: Retraction of Abstract Paintings",
+	} {
+		text := first + "\n10.1000/other\n10.1000/request\n\f" + target.Title + "\n10.1000/request\n"
+		report := ValidationReport{Text: TextReport{Excerpt: text}, Identity: MatchIdentity(text, target)}
+		got := ReviewEvidence(target, report, CheckConclusiveIdentityOf(text, target, []string{target.DOI}))
+		if got.Reason != "ambiguous_doi" || !strings.Contains(got.Detail, "Several DOIs") ||
+			!strings.Contains(got.Detail, "Page 2") || strings.Contains(got.Detail, "corrigendum") ||
+			strings.Contains(got.Detail, "correction") || strings.Contains(got.Detail, "retraction") {
+			t.Errorf("%q: %+v", first, got)
+		}
+	}
+}
+
 func TestReviewEvidenceCoverCorpus(t *testing.T) {
 	const title = "River sediment transport in spring"
 	const cover = "Publisher cover sheet\n10.1000/cover\n"
@@ -170,6 +268,72 @@ func TestReviewEvidenceComparesCitationBesideDOIConflict(t *testing.T) {
 			encoded, err := json.Marshal(got)
 			if err != nil || strings.Contains(string(encoded), "private") || strings.Contains(string(encoded), "Thistlewood") {
 				t.Fatalf("summary copied PDF text: %s, %v", encoded, err)
+			}
+		})
+	}
+}
+
+func TestReviewEvidenceSlashBeforeLaterArticle(t *testing.T) {
+	target := work.Work{Title: "River sediment transport in spring", DOI: "10.1000/request", Authors: []string{"Ada Marlowe"}}
+	text := "10.1000//request\n\f" + target.Title + "\nAda Marlowe\n" + target.DOI + "\n"
+	report := ValidationReport{Text: TextReport{Excerpt: text}, Identity: MatchIdentity(text, target)}
+	veto := CheckConclusiveIdentityOf(text, target, []string{target.DOI})
+	got := ReviewEvidence(target, report, veto)
+	if got.Reason != "ambiguous_doi" || !strings.HasPrefix(got.Detail, "Check the slash count") ||
+		!strings.Contains(got.TitleMatch, "Page 2") || !strings.Contains(got.TitleMatch, "1 of 1 author names") {
+		t.Fatalf("missing slash warning or page evidence: %+v", got)
+	}
+}
+
+func TestReviewEvidenceForeignYear(t *testing.T) {
+	const title = "River sediment transport in spring"
+	const names = "Ada Marlowe and Jo Quillfeather"
+	target := work.Work{Title: title, Authors: []string{"Ada Marlowe", "Quillfeather, Jo"}, Year: 2002, DOI: "10.1000/request"}
+	for _, tc := range []struct {
+		name, front, years  string
+		agreement, conflict bool
+	}{
+		{"different year", title + "\n" + names + "\n2005", "2005", true, true},
+		{"same year also present", title + "\n" + names + "\n2005 2002", "2005, 2002", false, false},
+		{"year only in DOI", title + "\n" + names, "", false, false},
+		{"year only in references", title + "\n" + names + "\nReferences\n2005", "", false, false},
+		{"names only in references", title + "\n2005\nReferences\n" + names, "2005", false, true},
+		{"names and year in abstract", title + "\nBen Thistlewood\nAb-\nstract  " + names + " 2005", "", false, false},
+		{"names only in keywords", title + "\n2005\nKeyword: " + names, "2005", false, true},
+		{"name only before title", "Marlowe (2005)\n" + title + "\nBen Thistlewood", "2005", false, true},
+		{"other title", "Coastal erosion in summer\n" + names + "\n2005", "2005", false, true},
+		{"same words in other order", "Spring transport in river sediment\n" + names + "\n2005", "2005", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := "DOI: 10.1000/other.2010\n" + tc.front + "\n"
+			report := ValidationReport{Text: TextReport{Excerpt: text}, Identity: MatchIdentity(text, target)}
+			got := ReviewEvidence(target, report, CheckConclusiveIdentityOf(text, target, []string{target.DOI}))
+			if got.Reason != "foreign_doi" || !got.ForeignDOI || got.FoundYears != tc.years ||
+				!strings.Contains(got.Detail, "not linked") || strings.Contains(got.Detail, "author name match") != tc.agreement ||
+				strings.Contains(got.Detail, "different year") != tc.conflict || !strings.Contains(got.Detail, "citation") ||
+				strings.Contains(got.Detail, "version") || strings.Contains(got.Detail, "related") || strings.Contains(got.Detail, "…") {
+				t.Fatalf("foreign DOI evidence: %+v", got)
+			}
+		})
+	}
+}
+
+func TestReviewEvidenceTitleLocation(t *testing.T) {
+	target := work.Work{Title: "River sediment transport in spring", Authors: []string{"Ada Marlowe"}}
+	for _, tc := range []struct {
+		name, text, counts, hint string
+		ocr                      bool
+	}{
+		{"all words but no line", "Spring transport in river sediment\nAda Marlowe", "4 of 4", "word order and subtitle", false},
+		{"words in references", "River ecology\nAda Marlowe\fReferences\nRiver sediment transport in spring", "1 of 4", "only outside the front matter", false},
+		{"OCR takes precedence", "Spring transport in river sediment\nAda Marlowe", "4 of 4", "OCR can misread", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := ValidationReport{Text: TextReport{Excerpt: tc.text, OCRUsed: tc.ocr}, Identity: MatchIdentity(tc.text, target)}
+			got := ReviewEvidence(target, report, ConclusiveIdentity{})
+			if got.Reason != "title_mismatch" || !strings.Contains(got.TitleMatch, "No matching title line") ||
+				!strings.Contains(got.TitleMatch, tc.counts) || !strings.Contains(got.Detail, tc.hint) {
+				t.Fatalf("title evidence: %+v", got)
 			}
 		})
 	}

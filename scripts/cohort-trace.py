@@ -14,10 +14,11 @@ short of it: the name says what is missing. Neither one states a cause.
 import argparse
 from collections import Counter
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime
 import itertools
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 
@@ -89,19 +90,26 @@ DRIVE_ENDS = set('''provider_outcome download_complete auth_pending error ready 
     needs_review cancelled failed unavailable'''.split())
 FINISHED = {'ready', 'imported', 'needs_review', 'cancelled', 'failed', 'unavailable'}
 CLAIM_PHASES = set('claimed bound route_issued navigated settled abandoned'.split())
+REVIEW_REASONS = set('foreign_doi ambiguous_doi title_mismatch no_text low_text identity_uncertain'.split())
 # HANDOFF_DRIVE_TIMEOUT_MS in extension/src/background.ts, plus timer and wake delay.
 DRIVE_TIMEOUT_MS = (175_000, 200_000)
 
 
 def stamp(value):
-    # The store uses nine fractional digits. Python 3.9 and 3.10 accept
-    # only three or six, and datetime retains at most six on all versions.
-    if value.endswith('Z') and '.' in value:
-        whole, fraction = value[:-1].split('.')
-        if not fraction.isdigit():
+    """Return integer nanoseconds. Let datetime parse only the whole seconds and zone."""
+    nanos = 0
+    if '.' in value:
+        whole, fraction, zone = re.split(r'\.([0-9]+)', value)
+        if len(fraction) > 9:
             raise ValueError('invalid timestamp fraction')
-        value = whole + '.' + fraction[:6].ljust(6, '0') + 'Z'
-    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+        nanos = int(fraction.ljust(9, '0'))
+        value = whole + zone
+    seconds = int(datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp())
+    return seconds * 1_000_000_000 + nanos
+
+
+def milliseconds(nanos):
+    return round(nanos / 1_000_000)
 
 
 def closed(detail, **allowed):
@@ -287,6 +295,121 @@ def queue_holds(records, end_ms):
                     current['predecessor'] = True
                 holds.append(current)
     return holds
+
+
+def columns(db, table):
+    return {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+
+
+def presence_losses(db, report, timeline, holds, start, windows):
+    """A last report of presence says nothing about whether a drive was safe."""
+    driven = {(e['job'], e.get('predecessor')) for e in timeline if e['event'] == 'driving'}
+    stalled = {}
+    for hold in holds:
+        number, previous = hold['job'], hold.get('predecessor')
+        if (hold['reason'] != 'presence' or hold['status'] == 'superseded' or
+                (number, previous) in driven):
+            continue
+        row = report['results'][number - 1]
+        job = row['job_id'] if previous else row.get('corrected_job_id') or row['job_id']
+        stalled[job] = dict(hold, duration_ms=hold['until_ms'] - hold['ms'], profile_link='unknown')
+
+    if not stalled:
+        return []
+    profile = {'institution_profile_id', 'institution_profile_revision'}
+    probes = profile | {'browser_holder_generation', 'daemon_received_at', 'source', 'verdict'}
+    candidates = columns(db, 'browser_candidates')
+    if (not profile <= candidates or 'browser_holder_generation' not in columns(db, 'materialization_claims')
+            or not probes <= columns(db, 'profile_evidence')):
+        return list(stalled.values())
+
+    attempt = 'b.job_attempt_revision' if 'job_attempt_revision' in candidates else 'NULL'
+    for job, hold in stalled.items():
+        began, stopped, revision = windows[job]
+        # Do not borrow a sibling's holder or assume the latest claim owned
+        # this wait. Only a single profile/holder across the hold start counts.
+        links = set()
+        for pid, version, generation, created, updated, owner in db.execute(f"""
+                SELECT b.institution_profile_id, b.institution_profile_revision, m.browser_holder_generation,
+                       m.created_at, m.updated_at, {attempt}
+                FROM browser_candidates b JOIN materialization_claims m ON m.candidate_id=b.id
+                WHERE b.job_id=?""", (job,)):
+            if owner in (revision, None) and stamp(created) <= began <= stamp(updated):
+                links.add((pid, version, generation))
+        if len(links) != 1:
+            continue
+        link, = links
+        if not link[0] or None in link:
+            continue
+        hold.update(profile_link='recorded', warm_verified_ms=[], signed_out_ms=[])
+        for verdict, received in db.execute("""
+                SELECT verdict, daemon_received_at FROM profile_evidence
+                WHERE institution_profile_id=? AND institution_profile_revision=? AND browser_holder_generation=?
+                  AND source='probe' AND verdict IN ('warm_verified','signed_out')
+                ORDER BY daemon_received_at""", link):
+            when = stamp(received)
+            if began < when <= stopped:
+                hold[verdict + '_ms'].append(milliseconds(when - start))
+    return list(stalled.values())
+
+
+def identity_reviews(db, report, index, start, end):
+    """Keep the last verify_identity action per job, including cleanup cancellations."""
+    reviews = {}
+    for number, row in enumerate(report['results'], 1):
+        # A corrected row combines both jobs' actions. Only action rows identify the owner.
+        if row.get('corrected_job_id'):
+            continue
+        job = row.get('job_id')
+        stop = row.get('stop_detail')
+        if job and isinstance(stop, str) and 'verify_identity' in stop.split('+'):
+            reviews[job] = dict(job=number, reason='unknown', status='unknown', duration_ms=None)
+
+    actions = columns(db, 'human_actions')
+    if index and {'job_id', 'kind', 'status', 'created_at'} <= actions:
+        evidence = 'review_evidence' if 'review_evidence' in actions else 'NULL'
+        resolved_at = 'resolved_at' if 'resolved_at' in actions else 'NULL'
+        marks = ','.join('?' for _ in index)
+        for job, status, created, resolved, raw in db.execute(f"""
+                SELECT job_id, status, created_at, {resolved_at}, {evidence} FROM human_actions
+                WHERE kind='verify_identity' AND job_id IN ({marks}) ORDER BY created_at, rowid""", tuple(index)):
+            began = stamp(created)
+            if not start <= began <= end:
+                continue
+            try:
+                detail = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                detail = {}
+            reason = closed(detail, reason=REVIEW_REASONS) if isinstance(detail, dict) else {}
+            until = stamp(resolved) if resolved else None
+            if status == 'open' or (until is not None and until > end):
+                status, until = 'open_at_run_end', end
+            elif status not in ('cancelled', 'resolved', 'expired'):
+                status = 'unknown'
+            number = index[job]
+            review = dict(job=number, reason=reason.get('reason', 'unknown'), status=status,
+                          ms=milliseconds(began - start),
+                          duration_ms=milliseconds(until - began) if until is not None else None)
+            row = report['results'][number - 1]
+            if row.get('corrected_job_id') and job == row['job_id']:
+                review['predecessor'] = True
+            reviews[job] = review
+
+    # Each retained row is a candidate, not necessarily different bytes.
+    # Revalidation of one candidate overwrites that row.
+    available = {'job_id', 'outcome', 'sha256', 'recorded_at'} <= columns(db, 'validation_reports')
+    for job, review in reviews.items():
+        review['validations'] = None
+        if available:
+            digests = Counter(sha for sha, recorded in db.execute("""
+                SELECT sha256, recorded_at FROM validation_reports WHERE job_id=?
+                  AND outcome IN ('identity_review','conclusive_doi_mismatch')""", (job,))
+                if start <= stamp(recorded) <= end)
+            total = sum(digests.values())
+            missing = digests.pop('', 0) + digests.pop(None, 0)
+            review['validations'] = dict(reports=total, distinct_digests=len(digests),
+                                         duplicates=total - missing - len(digests), missing_digests=missing)
+    return [reviews[job] for job in index if job in reviews]
 
 
 def paced_opens(timeline, claims):
@@ -647,7 +770,7 @@ def trace(report, database):
         raise ValueError('negative run duration')
     if '.' not in report['finished_at']:
         # Report boundaries have whole-second precision. Include the final second.
-        end += timedelta(microseconds=999_999)
+        end += 999_999_999
     index = {}
     unsubmitted = []
     for number, row in enumerate(report['results'], 1):
@@ -665,14 +788,20 @@ def trace(report, database):
             index[identifier] = number
     if not index and not unsubmitted:
         raise ValueError('no result rows to trace')
+    end_ms = milliseconds(end - start)
     counts = [Counter() for _ in report['results']]
     seen = set()
     timeline = []
     records = {}
+    # Keep store precision for joins: two events in one displayed millisecond
+    # can fall on opposite sides of a hold. Retries may predate the run.
+    retries, windows = Counter(), {}
     marks = ','.join('?' for _ in index)
     sql = f'SELECT job_id, at, kind, detail_json FROM events WHERE job_id IN ({marks}) ORDER BY seq'
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
         for job, at, kind, payload in db.execute(sql, tuple(index)):
+            if kind == 'job.retry_requested':
+                retries[job] += 1
             when = stamp(at)
             if when < start or when > end:
                 continue
@@ -684,7 +813,7 @@ def trace(report, database):
             if not isinstance(detail, dict):
                 raise ValueError('expected an object for event details')
             number = index[job]
-            ms = round((when-start).total_seconds()*1000)
+            ms = milliseconds(when - start)
             # Keep the predecessor in the timeline, but compare the snapshot
             # only with the replacement job that supplied its queue counters.
             corrected = report['results'][number - 1].get('corrected_job_id')
@@ -694,21 +823,29 @@ def trace(report, database):
             if not entry:
                 continue
             event, fields = entry
+            if event == 'queue_hold' and fields['reason'] == 'presence':
+                windows[job] = (when, end, retries[job] + 1)
+            elif event == 'cancelled' and job in windows:
+                began, _, revision = windows[job]
+                windows[job] = (began, when, revision)
             if predecessor:
                 fields['predecessor'] = True
             else:
                 counts[number - 1][event] += 1
             timeline.append(dict(ms=ms, job=number, event=event, **fields))
         claims = []
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='materialization_claims'").fetchone():
+        if columns(db, 'materialization_claims') and columns(db, 'browser_candidates'):
             # Only the first and last write survive, not the phases between them.
             for job, phase, created, updated in db.execute(f"""
                     SELECT b.job_id, m.phase, m.created_at, m.updated_at FROM materialization_claims m
                     JOIN browser_candidates b ON b.id = m.candidate_id
                     WHERE b.job_id IN ({marks}) ORDER BY m.created_at""", tuple(index)):
-                begin, until = (round((stamp(t)-start).total_seconds()*1000) for t in (created, updated))
+                begin, until = (milliseconds(stamp(t) - start) for t in (created, updated))
                 claims.append(dict(job=index[job], ms=begin, until_ms=until,
                                    phase=phase if phase in CLAIM_PHASES else 'unknown'))
+        holds = queue_holds(records, end_ms)
+        presence = presence_losses(db, report, timeline, holds, start, windows)
+        reviews = identity_reviews(db, report, index, start, end)
     if len(seen) != len(index):
         raise ValueError(f'events missing for {len(index)-len(seen)} jobs; check database and retention')
     # A result freezes at observation, but siblings can keep the run open.
@@ -727,10 +864,12 @@ def trace(report, database):
             value = snapshot.get(key)
             if type(value) is int and value != count[event]:
                 differences.append(dict(job=i, event=event, snapshot=value, run=count[event]))
-    end_ms = round((end-start).total_seconds()*1000)
     return dict(schema=1, jobs=len(index), rows=len(counts), rows_without_job_id=unsubmitted,
                 events=timeline, snapshot_differences=differences,
-                queued_only=queued_only(report, timeline, end_ms), queue_holds=queue_holds(records, end_ms),
+                queued_only=queued_only(report, timeline, end_ms), queue_holds=holds,
+                losses=dict(summary=dict(presence_never_drove=len(presence), verify_identity=len(reviews),
+                                         reviews_by_reason=Counter(r['reason'] for r in reviews)),
+                            presence_never_drove=presence, verify_identity=reviews),
                 drives=slot_use(timeline),
                 model_admission=model_admission(report, records, end_ms),
                 claims=claims, paced_opens=paced_opens(timeline, claims),
@@ -756,6 +895,10 @@ def show_job(result, number):
         if hold['job'] == number:
             by = f" by {hold['by']}" if 'by' in hold else ''
             print(f"hold at {hold['ms']} ms: {hold['reason']}, {hold['status']}{by} at {hold['until_ms']} ms")
+    for name in ('presence_never_drove', 'verify_identity'):
+        for case in result['losses'][name]:
+            if case['job'] == number:
+                print(f"{name}: {json.dumps(case)}")
     for paper in result['model_admission']['papers']:
         if paper['job'] != number:
             continue

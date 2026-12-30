@@ -70,6 +70,105 @@ func TestSweepAdoptionGivesHeldGenericPermitOneReceiptWindow(t *testing.T) {
 	}
 }
 
+func TestClaimedDriveLostDownloadReport(t *testing.T) {
+	for _, recovery := range []string{"poll", "sweep"} {
+		t.Run(recovery, func(t *testing.T) {
+			ctx := t.Context()
+			b, jobs, cfg, _ := newBridge(t)
+			id, _, success := claimedDriveDownload(t, b, jobs)
+			now := time.Now()
+			b.now = func() time.Time { return now }
+			path := filepath.Join(cfg.EffectiveAdoptionRoot(), id, "paper.pdf")
+			writeFixturePDF(t, path)
+			// The original held-permit window is almost spent. Success must
+			// release the lane but give the separate report its own chance.
+			if err := b.SweepAdoptions(ctx); err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(9 * time.Second)
+			// The scheduler runs without the bridge lock. An overlapping
+			// poll must not start the original reply's clock.
+			var pollErr, sweepErr error
+			var swept *job.Row
+			b.scheduleEligibleCandidates = func(ctx context.Context, limit int, cursor job.CandidateScheduleCursor) (job.CandidateSchedulePage, error) {
+				_, pollErr = b.Sync(ctx, testSessionID, false, nil)
+				now = now.Add(claimedDownloadGrace + time.Second)
+				sweepErr = b.SweepAdoptions(ctx)
+				if sweepErr == nil {
+					swept, sweepErr = jobs.Get(ctx, id)
+				}
+				return jobs.ScheduleEligibleBrowserCandidates(ctx, limit, cursor)
+			}
+			runSync(t, b, success)
+			b.scheduleEligibleCandidates = nil
+			if pollErr != nil || sweepErr != nil || swept == nil || swept.State != job.StateAwaitingHuman {
+				t.Fatalf("download before the result left: row=%+v poll=%v sweep=%v", swept, pollErr, sweepErr)
+			}
+			other := park(t, jobs, "other-download", work.Work{DOI: "10.1002/other", Title: "Another Paper"})
+			writeFixturePDF(t, filepath.Join(cfg.EffectiveAdoptionRoot(), other, "other.pdf"))
+			now = now.Add(claimedDownloadGrace - time.Millisecond)
+			if err := b.SweepAdoptions(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if jobState(t, jobs, other) != job.StateReady {
+				t.Fatal("waiting for one report blocked an unrelated file")
+			}
+			msgs, _ := runSync(t, b, success)
+			result := firstOfType(msgs, protocol.MsgProviderDriveEpochResult)
+			if result == nil || result.Payload.(*protocol.ProviderDriveEpochResultPayload).Outcome != "duplicate" ||
+				jobState(t, jobs, id) != job.StateAwaitingHuman {
+				t.Fatalf("expected a duplicate result and a pending download: %v", msgs)
+			}
+			now = now.Add(time.Millisecond)
+			if recovery == "poll" {
+				runSync(t, b)
+			} else if err := b.SweepAdoptions(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := jobState(t, jobs, id); got != job.StateReady {
+				t.Fatalf("lost report or duplicate delayed recovery: %s", got)
+			}
+			if n := countEvents(t, jobs, id, "browser.download_complete"); n != 0 {
+				t.Fatalf("scan manufactured %d completion events", n)
+			}
+		})
+	}
+}
+
+func TestClaimedDriveReceiptWindowDoesNotCrossFences(t *testing.T) {
+	for _, change := range []string{"superseded", "retry", "holder"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			b, jobs, cfg, _ := newBridge(t)
+			id, producer, success := claimedDriveDownload(t, b, jobs)
+			if change == "superseded" {
+				if err := jobs.RecordEvent(ctx, id, "browser.provider_drive_epoch_superseded", map[string]any{
+					"drive_attempt_id": producer.DriveAttemptID, "ordinal": *producer.Ordinal,
+					"strategy": producer.Strategy, "revision": producer.Revision,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runSync(t, b, success)
+			switch change {
+			case "retry":
+				if err := jobs.RecordEvent(ctx, id, "job.retry_requested", nil); err != nil {
+					t.Fatal(err)
+				}
+			case "holder":
+				runSyncAs(t, b, sessB, routeEpochHello(t))
+				if _, err := b.Claim(sessB); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeFixturePDF(t, filepath.Join(cfg.EffectiveAdoptionRoot(), id, "paper.pdf"))
+			if name, ok := b.scanAdoptionDir(ctx, id); !ok || name != "paper.pdf" {
+				t.Fatal("an old drive held back the current file")
+			}
+		})
+	}
+}
+
 // The sweep can publish the artifact before download_complete arrives. Replays
 // must bind to that accepted candidate, including when delivery_context is late.
 func TestDownloadCompleteAfterSweepIsIdempotent(t *testing.T) {

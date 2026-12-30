@@ -7132,6 +7132,15 @@
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 9007199254740991
+                  },
+                  "not_dispatched": {
+                    "description": "With institutional_route_unused_v1, return this issued permit only before calling tabs.update. Omit for navigation.",
+                    "const": true
+                  }
+                },
+                "dependentSchemas": {
+                  "not_dispatched": {
+                    "properties": { "route_issuance_ordinal": { "minimum": 1 } }
                   }
                 }
               },
@@ -7196,6 +7205,7 @@
                 "enum": [
                   "feature_disabled",
                   "acknowledged",
+                  "unused",
                   "stale",
                   "not_eligible",
                   "error"
@@ -7218,7 +7228,9 @@
             "allOf": [
               {
                 "if": {
-                  "properties": { "outcome": { "const": "acknowledged" } },
+                  "properties": {
+                    "outcome": { "enum": ["acknowledged", "unused"] }
+                  },
                   "required": ["outcome"]
                 },
                 "then": {
