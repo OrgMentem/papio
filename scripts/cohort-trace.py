@@ -33,7 +33,38 @@ REASONS = set('''bind_deadline reservation_deadline provider_permission_missing
     attempt_consumed challenge redirect_loop load_failure lane_wait
     stale exhausted unavailable challenge_required consent_required payment_required
     human_action_required backend_unavailable navigation_failed download_timeout
-    save_failed authority_lost page_binding_failed'''.split())
+    save_failed authority_lost page_binding_failed document_delivery_available
+    wrong_work terms_acceptance_required human_auth_required
+    native_viewer_download_required adapter_upgraded operator_redrive
+    explicit_publisher_retry publisher_first_fallback library_first_fallback
+    libkey_fallback oa_handoff_fallback resolver_fallback'''.split())
+# Closed names from internal/protocol/protocol.go and internal/acquisitionagent.
+ROUTES = set('adapter_selected service_selected service_no_entitlement generic_selected'.split())
+ADMISSION = ROUTES | set('''loop_started no_observation no_controls permission_missing
+    permission_unknown control_blocked adapter_suspended provider_block challenge
+    redirect_loop load_failure lane_wait epoch_refused v2_feature_missing
+    backend_feature_missing drive_features_missing access_mode_not_delegated
+    drive_unavailable tab_unavailable job_state_ineligible attempt_terminal
+    download_pending expected_doi_missing native_adoption_unavailable
+    attempt_consumed budget_exhausted backend_unavailable'''.split())
+GATES = set('''credentials_required challenge_required consent_required payment_required
+    human_action_required permission_missing budget_exhausted backend_unavailable
+    model_blocked navigation_failed download_timeout save_failed authority_lost
+    page_binding_failed'''.split())
+REASONS |= ADMISSION | GATES
+BLOCKING_ERRORS = {'challenge_blocked', 'provider_permission_missing', 'provider_permission_lost'}
+MODEL_FIELDS = dict(
+    kind=set('click type select open goto save_pdf scroll wait back done blocked'.split()),
+    blocker=set('no_access sign_in challenge payment terms not_found other'.split()),
+    refusal=set('invalid_decision not_v1_action source_unavailable private_address'.split()))
+REPORT_LABELS = (set('''decision request_stale request_unavailable request_exhausted request_unknown
+    request_without_result provider_permission_missing provider_permission_lost permission_yielded
+    queued_only offer_without_ack drive_without_decision download_without_decision no_offer
+    worker:unknown gate:unknown'''.split()) |
+    {'worker:' + name for name in ADMISSION} | {'gate:' + name for name in GATES})
+# What the evidence shows for a drive, an attempt or a paper, furthest first.
+MODEL_STAGES = '''model_decided model_no_decision deterministic_download download_unattributed
+    gated route_no_download unknown no_drive no_browser'''.split()
 # These end a drive, or hand its slot to a sign-in. A drive-epoch result does not.
 DRIVE_ENDS = set('''provider_outcome download_complete auth_pending error ready imported
     needs_review cancelled failed unavailable'''.split())
@@ -54,6 +85,12 @@ def stamp(value):
     return datetime.fromisoformat(value.replace('Z', '+00:00'))
 
 
+def closed(detail, **allowed):
+    """Keep only known names. A new peer's value never reaches the output."""
+    return {key: detail[key] for key, names in allowed.items()
+            if isinstance(detail.get(key), str) and detail[key] in names}
+
+
 def classify(kind, detail):
     if kind == 'job.transition':
         state = detail.get('to')
@@ -62,7 +99,7 @@ def classify(kind, detail):
             return state, {}
         return None
     if kind == 'job.retry_requested':
-        return 'retry_requested', {}
+        return 'retry_requested', closed(detail, reason=REASONS)
     if kind == 'drive.paced_open':
         wake = detail.get('wake_reason')
         if wake in ('initial', 'sign_in_wait_elapsed', 'reservation_lapsed', 'settle_elapsed',
@@ -83,9 +120,9 @@ def classify(kind, detail):
         return 'adoption_event', {}
     fields = {k: detail[k] for k in ('requires_auth', 'bound', 'effect_in_flight', 'backend_available')
               if isinstance(detail.get(k), bool)}
-    for key in ('code', 'reason', 'outcome', 'gate'):
-        if isinstance(detail.get(key), str) and detail[key] in REASONS:
-            fields[key] = detail[key]
+    fields.update(closed(detail, code=REASONS, reason=REASONS, outcome=REASONS, gate=REASONS))
+    if event in ('agent_decision_completed', 'agent_gate_refused'):
+        fields.update(closed(detail, **MODEL_FIELDS))
     return event, fields
 
 
@@ -196,6 +233,232 @@ def paced_opens(timeline, claims):
             for before, after in zip(opens, opens[1:])]
 
 
+class Attempt:
+    """The evidence between two retries of one job, split at each driving accept."""
+
+    def __init__(self, ms):
+        self.ms, self.end, self.end_ms, self.retry = ms, None, None, None
+        self.offers, self.accepts, self.unclear = [], [], set()
+        self.backend_missing = False
+        self.reasons_for_offer = set()
+        # Evidence before the first driving accept has no drive to belong to.
+        self.parts = [self.part(ms, False)]
+
+    def part(self, ms, drive):
+        return dict(ms=ms, drive=drive, reasons=[], requests=[], gates=[],
+                    earlier_reasons=drive and bool(self.reasons_for_offer))
+
+
+def part_stage(part):
+    """Return the furthest stage this evidence shows, why, and when. No evidence gives None."""
+    names = [r['reason'] for r in part['reasons']]
+    decided = next((r for r in part['requests'] if r.get('outcome') == 'decision'), None)
+    if decided:
+        return 'model_decided', decided.get('kind', 'decision'), decided['result_ms']
+    if part['requests']:
+        last = part['requests'][-1]
+        return 'model_no_decision', last.get('outcome', 'request_without_result'), part['requests'][0]['ms']
+    if 'loop_started' in names:
+        why = part['gates'][0]['gate'] if part['gates'] else 'loop_without_request'
+        return 'model_no_decision', why, part['reasons'][names.index('loop_started')]['ms']
+    routes = [name for name in names if name in ROUTES]
+    if part.get('download') == 'complete':
+        stage = 'deterministic_download' if routes else 'download_unattributed'
+        return stage, routes[-1] if routes else 'no_route_recorded', part['download_ms']
+    if names and names[-1] in ROUTES:
+        return 'route_no_download', '>'.join(names), part['reasons'][-1]['ms']
+    if names:
+        return 'gated', '>'.join(names), part['reasons'][-1]['ms']
+    if part['gates']:
+        return 'gated', part['gates'][0]['gate'], part['gates'][0]['ms']
+    if part['drive']:
+        return 'unknown', 'reason_recorded_once' if part['earlier_reasons'] else 'no_evidence', part['ms']
+    return None
+
+
+def collect_attempts(records):
+    """Assign each model event to the attempt that owns it, not to the newest one.
+
+    A gate, a worker reason or a decision can arrive after the daemon retried
+    the job. The drive tuple and the request ID name the attempt they describe.
+    """
+    attempts, owners, requests = [], {}, {}
+    for ms, kind, detail in records:
+        if not attempts:
+            attempts.append(Attempt(ms))
+        current = attempts[-1]
+        event = kind.removeprefix('browser.')
+        key = (detail.get('drive_attempt_id'), detail.get('ordinal'))
+        if kind == 'job.retry_requested':
+            current.end, current.end_ms = 'retry', ms
+            current.retry = closed(detail, reason=REASONS).get('reason', 'unknown')
+            attempts.append(Attempt(ms))
+        elif kind == 'job.transition':
+            state = detail.get('to')
+            # Cleanup cancels a job that already reached review.
+            if state in FINISHED and (state != 'cancelled' or current.end is None):
+                current.end, current.end_ms = state, ms
+        elif event == 'provider_drive_epoch_offered':
+            owners[key] = current
+            # The daemon records a worker reason once for each offer.
+            current.reasons_for_offer = set()
+        elif event == 'handoff_offered':
+            current.offers.append(ms)
+        elif event == 'job_accept':
+            name, _ = classify(kind, detail)
+            current.accepts.append((ms, name))
+            if name == 'driving':
+                current.parts.append(current.part(ms, True))
+        elif event == 'agent_decision_requested':
+            request = dict(ms=ms)
+            if type(detail.get('decision_number')) is int:
+                request['number'] = detail['decision_number']
+            current.parts[-1]['requests'].append(request)
+            requests[detail.get('request_id')] = (request, current)
+        elif event == 'agent_decision_completed':
+            request, owner = requests.get(detail.get('request_id'), (None, current))
+            if request is None:
+                current.unclear.add('result_without_request')
+                request = dict(ms=ms)
+                current.parts[-1]['requests'].append(request)
+            elif owner is not current:
+                owner.unclear.add('event_after_retry')
+            outcome = detail.get('outcome')
+            request.update(result_ms=ms, outcome=outcome if outcome in (
+                'decision', 'stale', 'unavailable', 'exhausted') else 'unknown', **closed(detail, **MODEL_FIELDS))
+        elif event in ('agent_admission', 'agent_gate_refused'):
+            owner = owners.get(key)
+            if owner is None:
+                owner = current
+                current.unclear.add('unmatched_drive')
+            elif owner is not current:
+                owner.unclear.add('event_after_retry')
+            part = owner.parts[-1]
+            if event == 'agent_admission':
+                reason = closed(detail, reason=ADMISSION).get('reason', 'unknown')
+                part['reasons'].append(dict(ms=ms, reason=reason))
+                owner.reasons_for_offer.add(reason)
+                if detail.get('backend_available') is False:
+                    owner.backend_missing = True
+            else:
+                reason = closed(detail, gate=GATES).get('gate', 'unknown')
+                gate = dict(ms=ms, gate=reason, **closed(detail, blocker=MODEL_FIELDS['blocker']))
+                if part.get('download') == 'complete':
+                    # Bytes already landed, so this gate did not stop the paper.
+                    gate['after_download'] = True
+                part['gates'].append(gate)
+            if reason == 'unknown':
+                owner.unclear.add('unknown_name')
+        else:
+            part = current.parts[-1]
+            if event == 'error' and detail.get('code') in BLOCKING_ERRORS:
+                part['reasons'].append(dict(ms=ms, reason=detail['code']))
+            elif event == 'download_started':
+                part.setdefault('download', 'started')
+            elif event == 'download_complete' and detail.get('download_id') is not None:
+                if part.get('download') != 'complete':
+                    part.update(download='complete', download_ms=ms)
+            elif event in ('auth_pending', 'auth_returned'):
+                part['sign_in'] = 'returned' if event == 'auth_returned' else 'pending'
+            elif event == 'provider_outcome':
+                part['outcome'] = closed(detail, outcome=REASONS).get('outcome', 'unknown')
+    return attempts
+
+
+def describe_attempt(attempt, end_ms):
+    drives, stages = [], []
+    driven = any(part['drive'] for part in attempt.parts)
+    for part in attempt.parts:
+        stage = part_stage(part)
+        if stage is None or (stage[0] == 'gated' and driven and not part['drive']):
+            continue
+        drive = dict(ms=part['ms'], stage=stage[0], why=stage[1])
+        if not part['drive']:
+            attempt.unclear.add('evidence_without_drive')
+            drive['driving_accept'] = False
+        drive.update((k, part[k]) for k in ('reasons', 'requests', 'gates', 'download', 'sign_in', 'outcome')
+                     if part.get(k))
+        stages.append(stage)
+        drives.append(drive)
+    last, stopped = attempt.parts[-1], end_ms if attempt.end_ms is None else attempt.end_ms
+    if (last['drive'] and attempt.end in (None, 'cancelled') and stopped - last['ms'] < DRIVE_TIMEOUT_MS[0] and
+            not (last['gates'] or last.get('outcome') or last.get('download') == 'complete')):
+        # The run ended before this drive could finish or time out.
+        attempt.unclear.add('cut_off')
+    if stages:
+        stage = min(stages, key=lambda s: MODEL_STAGES.index(s[0]))
+    elif not attempt.offers and not attempt.accepts and attempt.end in FINISHED - {'cancelled'}:
+        stage = ('no_browser', attempt.end, attempt.end_ms)
+    elif attempt.accepts:
+        stage = ('no_drive', attempt.accepts[-1][1], attempt.accepts[0][0])
+    elif attempt.offers:
+        stage = ('no_drive', 'offer_without_ack', attempt.offers[0])
+    else:
+        stage = ('no_drive', 'no_offer', attempt.ms)
+    result = dict(ms=attempt.ms, end=attempt.end or 'run_end', end_ms=stopped,
+                  stage=stage[0], why=stage[1], stage_ms=stage[2])
+    if attempt.retry:
+        result['retry_reason'] = attempt.retry
+    if attempt.offers:
+        result['first_offer_ms'] = attempt.offers[0]
+    if attempt.backend_missing:
+        result['backend_available'] = False
+    if attempt.unclear:
+        result['unclear'] = sorted(attempt.unclear)
+    if drives:
+        result['drives'] = drives
+    return result
+
+
+def model_admission(report, records, end_ms):
+    """Say how far each paper got toward a model decision, and in which attempt.
+
+    The report labels only the attempt that was current at its snapshot. A
+    retry therefore hides a decision that an earlier attempt received.
+    """
+    papers = []
+    for number, row in enumerate(report['results'], 1):
+        attempts = []
+        for predecessor in (True, False):
+            for i, attempt in enumerate(collect_attempts(records.get((number, predecessor), [])), 1):
+                attempts.append(dict(attempt=i, **(dict(predecessor=True) if predecessor else {}),
+                                     **describe_attempt(attempt, end_ms)))
+        if not attempts:
+            continue
+        # The snapshot froze at the job's elapsed time, in whole seconds.
+        elapsed = row.get('elapsed_seconds')
+        frozen = elapsed * 1000 + 999 if type(elapsed) is int else end_ms
+        shown = max((a['attempt'] for a in attempts if not a.get('predecessor') and a['ms'] <= frozen), default=1)
+
+        def when(attempt):
+            if attempt.get('predecessor'):
+                return 'predecessor'
+            if attempt['stage_ms'] > frozen:
+                return 'after_report'
+            return 'report_attempt' if attempt['attempt'] == shown else 'earlier_attempt'
+
+        # Prefer the attempt in the report when another one got equally far.
+        best = min(attempts, key=lambda a: (MODEL_STAGES.index(a['stage']), when(a) != 'report_attempt'))
+        paper = dict(job=number, stage=best['stage'], why=best['why'], when=when(best), report_attempt=shown)
+        label = row.get('model_admission')
+        if label:
+            paper['report_label'] = label if label in REPORT_LABELS else 'unknown'
+        papers.append(dict(paper, attempts=attempts))
+    stages, reasons, gates, unclear = {}, Counter(), Counter(), Counter()
+    for paper in papers:
+        stages.setdefault(paper['stage'], []).append(paper['job'])
+        for attempt in paper['attempts']:
+            reasons[f"{attempt['stage']}:{attempt['why']}"] += 1
+            unclear.update(attempt.get('unclear', ()))
+            for drive in attempt.get('drives', ()):
+                gates.update(g['gate'] + (':after_download' if g.get('after_download') else '')
+                             for g in drive.get('gates', ()))
+    return dict(papers=papers, summary=dict(
+        jobs_by_stage=stages, attempts=reasons, gates=gates, unclear=unclear,
+        decision_hidden_by_report=[p['job'] for p in papers
+                                   if p['stage'] == 'model_decided' and p['when'] != 'report_attempt']))
+
+
 def trace(report, database):
     start, end = stamp(report['started_at']), stamp(report['finished_at'])
     whole_second_end = '.' not in report['finished_at']
@@ -221,6 +484,7 @@ def trace(report, database):
     counts = [Counter() for _ in report['results']]
     seen = set()
     timeline = []
+    records = {}
     marks = ','.join('?' for _ in index)
     sql = f'SELECT job_id, at, kind, detail_json FROM events WHERE job_id IN ({marks}) ORDER BY seq'
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
@@ -236,19 +500,22 @@ def trace(report, database):
             detail = json.loads(payload) if payload else {}
             if not isinstance(detail, dict):
                 raise ValueError('expected an object for event details')
+            number = index[job]
+            ms = round((when-start).total_seconds()*1000)
+            # Keep the predecessor in the timeline, but compare the snapshot
+            # only with the replacement job that supplied its queue counters.
+            corrected = report['results'][number - 1].get('corrected_job_id')
+            predecessor = bool(corrected) and job != corrected
+            records.setdefault((number, predecessor), []).append((ms, kind, detail))
             entry = classify(kind, detail)
             if not entry:
                 continue
             event, fields = entry
-            number = index[job]
-            # Keep the predecessor in the timeline, but compare the snapshot
-            # only with the replacement job that supplied its queue counters.
-            corrected = report['results'][number - 1].get('corrected_job_id')
-            if corrected and job != corrected:
+            if predecessor:
                 fields['predecessor'] = True
             else:
                 counts[number - 1][event] += 1
-            timeline.append(dict(ms=round((when-start).total_seconds()*1000), job=number, event=event, **fields))
+            timeline.append(dict(ms=ms, job=number, event=event, **fields))
         claims = []
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='materialization_claims'").fetchone():
             # Only the first and last write survive, not the phases between them.
@@ -280,6 +547,7 @@ def trace(report, database):
     return dict(schema=1, jobs=len(index), rows=len(counts), rows_without_job_id=unsubmitted,
                 events=timeline, snapshot_differences=differences,
                 queued_only=queued_only(report, timeline, end_ms), drives=slot_use(timeline),
+                model_admission=model_admission(report, records, end_ms),
                 claims=claims, paced_opens=paced_opens(timeline, claims),
                 run_queued_only=[i for i, c in enumerate(counts, 1) if c['queued'] and not c['driving']],
                 repeated_auth=[i for i, c in enumerate(counts, 1) if c['auth_pending'] > 1])
@@ -299,6 +567,17 @@ def show_job(result, number):
         fields = ' '.join(f'{k}={v}' for k, v in event.items() if k not in ('ms', 'job', 'event'))
         print(f"{at:11} {at-previous:10}  {event['event']} {fields}".rstrip())
         previous = at
+    for paper in result['model_admission']['papers']:
+        if paper['job'] != number:
+            continue
+        print(f"\nmodel: {paper['stage']} ({paper['why']}), {paper['when']}")
+        for attempt in paper['attempts']:
+            name = 'predecessor attempt' if attempt.get('predecessor') else 'attempt'
+            unclear = ' unclear=' + ','.join(attempt['unclear']) if 'unclear' in attempt else ''
+            print(f"  {name} {attempt['attempt']}: {attempt['stage']} ({attempt['why']}) "
+                  f"{attempt['ms']}..{attempt['end_ms']} ms, end={attempt['end']}{unclear}")
+            for drive in attempt.get('drives', ()):
+                print(f"    drive at {drive['ms']} ms: {drive['stage']} ({drive['why']})")
 
 
 if __name__ == '__main__':

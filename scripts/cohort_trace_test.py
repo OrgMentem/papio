@@ -250,6 +250,117 @@ class TraceTest(unittest.TestCase):
             dict(job=2, ms=240_000, gap_ms=240_000, claims=[dict(job=1, until_open_ms=40_000)]),
             dict(job=1, ms=300_000, gap_ms=60_000, claims=[])])
 
+    def model_run(self, rows, events):
+        """Offer each job once, then trace. Return the papers and the summary."""
+        offers = [(job, 1, 'provider_drive_epoch_offered', dict(drive_attempt_id='private-' + job, ordinal=0))
+                  for job, _ in rows]
+        result = self.queue_run(rows, offers + events)
+        self.assertNotIn('private', json.dumps(result))
+        return result['model_admission']['papers'], result['model_admission']['summary']
+
+    @staticmethod
+    def on(job, **detail):
+        return dict(detail, drive_attempt_id='private-' + job, ordinal=0)
+
+    def test_retry_hides_a_decision_but_late_events_keep_their_attempt(self):
+        queued = ('job_accept', dict(disposition='queued'))
+        papers, summary = self.model_run([('a', 500), ('b', 500), ('c', 100)], [
+            ('a', 10, 'job_accept', {}), ('a', 12, 'agent_admission', self.on('a', reason='loop_started')),
+            ('a', 13, 'agent_decision_requested', dict(request_id='private-1', decision_number=1)),
+            ('a', 20, 'job.retry_requested', dict(reason='oa_handoff_fallback')),
+            ('a', 21, 'provider_drive_epoch_offered', dict(drive_attempt_id='private-new', ordinal=0)),
+            ('a', 22, *queued),
+            # The answer and the gate describe attempt 1, but arrive in attempt 2.
+            ('a', 23, 'agent_decision_completed', dict(request_id='private-1', outcome='decision', kind='goto')),
+            ('a', 24, 'agent_gate_refused', self.on('a', gate='navigation_failed')),
+            ('b', 30, *queued), ('b', 31, 'agent_decision_completed', dict(request_id='private-2', outcome='stale')),
+            ('c', 200, 'job_accept', {}), ('c', 201, 'agent_decision_requested', dict(request_id='private-3')),
+            ('c', 202, 'agent_decision_completed', dict(request_id='private-3', outcome='decision', kind='private'))])
+        self.assertEqual([(p['stage'], p['why'], p['when']) for p in papers], [
+            ('model_decided', 'goto', 'earlier_attempt'), ('model_no_decision', 'stale', 'report_attempt'),
+            ('model_decided', 'decision', 'after_report')])
+        first, second = papers[0]['attempts']
+        self.assertEqual((first['end'], first['retry_reason'], first['unclear']),
+                         ('retry', 'oa_handoff_fallback', ['event_after_retry']))
+        self.assertEqual(first['drives'][0]['gates'], [dict(ms=24_000, gate='navigation_failed')])
+        self.assertEqual((second['stage'], second['why']), ('no_drive', 'queued'))
+        self.assertEqual(papers[1]['attempts'][0]['unclear'], ['evidence_without_drive', 'result_without_request'])
+        self.assertEqual(summary['decision_hidden_by_report'], [1, 3])
+
+    def test_model_stage_separates_routes_gates_and_missing_evidence(self):
+        jobs = ['route', 'silent_route', 'download', 'gate', 'silent', 'loop', 'pending', 'direct', 'waiting', 'none']
+        done = ('download_complete', dict(download_id=1))
+        drives = [(job, 10, 'job_accept', {}) for job in jobs[:7]]
+        papers, summary = self.model_run([(job, 500) for job in jobs], drives + [
+            ('route', 11, 'agent_admission', self.on('route', reason='generic_selected')), ('route', 12, *done),
+            ('silent_route', 11, 'agent_admission', self.on('silent_route', reason='adapter_selected')),
+            # An adoption receipt has no download ID and proves no browser download.
+            ('silent_route', 12, 'download_complete', {}),
+            ('download', 11, *done),
+            ('gate', 11, 'agent_admission', self.on('gate', reason='challenge')),
+            ('gate', 12, 'agent_admission', self.on('gate', reason='drive_unavailable')),
+            ('silent', 11, 'auth_pending', {}),
+            ('loop', 11, 'agent_admission', self.on('loop', reason='loop_started')),
+            ('loop', 12, 'agent_gate_refused', self.on('loop', gate='page_binding_failed')),
+            ('pending', 11, 'agent_decision_requested', dict(request_id='private')),
+            ('direct', 11, 'job.transition', dict(to='ready')), ('waiting', 11, 'handoff_offered', {})])
+        self.assertEqual({job: (p['stage'], p['why']) for job, p in zip(jobs, papers)}, {
+            'route': ('deterministic_download', 'generic_selected'),
+            'silent_route': ('route_no_download', 'adapter_selected'),
+            'download': ('download_unattributed', 'no_route_recorded'),
+            'gate': ('gated', 'challenge>drive_unavailable'),
+            'silent': ('unknown', 'no_evidence'),
+            'loop': ('model_no_decision', 'page_binding_failed'),
+            'pending': ('model_no_decision', 'request_without_result'),
+            'direct': ('no_browser', 'ready'),
+            'waiting': ('no_drive', 'offer_without_ack'),
+            'none': ('no_drive', 'no_offer')})
+        self.assertEqual(papers[4]['attempts'][0]['drives'][0]['sign_in'], 'pending')
+        self.assertEqual(sum(map(len, summary['jobs_by_stage'].values())), len(jobs))
+
+    def test_model_evidence_names_its_own_ambiguity(self):
+        papers, summary = self.model_run([('twice', 500), ('reoffer', 500), ('odd', 500), ('late', 500)], [
+            ('twice', 10, 'job_accept', {}),
+            ('twice', 11, 'agent_admission', self.on('twice', reason='adapter_selected')),
+            ('twice', 200, 'job_accept', {}),
+            ('reoffer', 10, 'job_accept', {}),
+            ('reoffer', 11, 'agent_admission', self.on('reoffer', reason='adapter_selected')),
+            ('reoffer', 12, 'provider_drive_epoch_offered', dict(drive_attempt_id='private-reoffer', ordinal=1)),
+            ('reoffer', 200, 'job_accept', {}),
+            ('odd', 10, 'job_accept', {}),
+            ('odd', 11, 'agent_admission', dict(drive_attempt_id='private-lost', ordinal=0, reason='private')),
+            ('late', 10, 'job_accept', {}), ('late', 11, 'download_complete', dict(download_id=1)),
+            ('late', 12, 'agent_gate_refused', self.on('late', gate='authority_lost')),
+            ('late', 13, 'job.transition', dict(to='needs_review')),
+            ('late', 590, 'job.transition', dict(to='cancelled'))])
+        # The daemon drops a repeated reason for one offer, but not for the next.
+        self.assertEqual([p['attempts'][0]['drives'][1]['why'] for p in papers[:2]],
+                         ['reason_recorded_once', 'no_evidence'])
+        self.assertEqual((papers[2]['stage'], papers[2]['attempts'][0]['unclear']),
+                         ('gated', ['unknown_name', 'unmatched_drive']))
+        self.assertEqual(summary['gates'], {'authority_lost:after_download': 1})
+        self.assertEqual(papers[3]['attempts'][0]['end'], 'needs_review')
+
+    def test_run_end_can_cut_off_a_silent_drive(self):
+        papers, _ = self.model_run([('early', 500), ('late', 500), ('open', 500), ('ended', 500)], [
+            ('early', 10, 'job_accept', {}), ('early', 590, 'job.transition', dict(to='cancelled')),
+            ('late', 450, 'job_accept', {}), ('late', 590, 'job.transition', dict(to='cancelled')),
+            ('open', 450, 'job_accept', {}),
+            ('ended', 450, 'job_accept', {}), ('ended', 460, 'provider_outcome', dict(outcome='ui_changed'))])
+        self.assertEqual([p['attempts'][0].get('unclear') for p in papers], [None, ['cut_off'], ['cut_off'], None])
+
+    def test_corrected_job_keeps_its_predecessors_decision_apart(self):
+        self.queue_run([('old', 500)], [
+            ('old', 5, 'agent_decision_requested', dict(request_id='private')),
+            ('old', 6, 'agent_decision_completed', dict(request_id='private', outcome='decision', kind='click')),
+            ('new', 9, 'job_accept', dict(disposition='queued'))])
+        report = dict(started_at='2026-01-01T00:00:00Z', finished_at='2026-01-01T00:10:00Z',
+                      results=[dict(job_id='old', corrected_job_id='new', model_admission='private')])
+        paper, = trace(report, self.db)['model_admission']['papers']
+        self.assertEqual((paper['stage'], paper['when'], paper['report_label']),
+                         ('model_decided', 'predecessor', 'unknown'))
+        self.assertEqual([a['stage'] for a in paper['attempts']], ['model_decided', 'no_drive'])
+
     def test_missing_evidence_is_not_idle(self):
         self.report['results'].append(dict(job_id='absent'))
         with self.assertRaisesRegex(ValueError, 'events missing'):
