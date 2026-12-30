@@ -2,6 +2,7 @@
 package pdf
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -38,6 +39,13 @@ func fakeToolShim(t *testing.T) string {
 }
 
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == WorkerArgument {
+		if err := WorkerMain(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	code := m.Run()
 	if shimDir.dir != "" {
 		_ = os.RemoveAll(shimDir.dir)

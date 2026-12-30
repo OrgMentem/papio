@@ -236,12 +236,24 @@ func RunStructuralWorker(in io.Reader, out io.Writer) error {
 // WorkerMain is an IO-friendly alias for test binaries and executable dispatch.
 func WorkerMain(in io.Reader, out io.Writer) error { return RunStructuralWorker(in, out) }
 
+// workerConfiguration uses pdfcpu's built-in defaults. NewDefaultConfiguration
+// would read, and on first use create, a config file, fonts and certificates in
+// the user's config directory: unrelated files that can stall or fail every
+// worker before it opens the PDF.
+func workerConfiguration() *model.Configuration {
+	conf := model.NewStatelessConfiguration()
+	// The one behavior pdfcpu's shipped config file enables that its built-in
+	// defaults omit: validate a rewrite before it is written.
+	conf.PostProcessValidate = true
+	return conf
+}
+
 // sanitizeWithPDFCPU rewrites req.Path without its embedded files and reports
 // on the REWRITE, so the parent never has to trust that the removal was
 // complete: a surviving marker simply keeps the file quarantined. A failed
 // rewrite leaves no destination file behind.
 func sanitizeWithPDFCPU(req workerRequest) StructuralReport {
-	conf := model.NewDefaultConfiguration()
+	conf := workerConfiguration()
 	if err := api.RemoveAttachmentsFile(context.Background(), req.Path, req.SanitizeTo, nil, conf); err != nil {
 		_ = os.Remove(req.SanitizeTo)
 		// Same discipline as inspectWithPDFCPU: name the category, never the
@@ -264,7 +276,7 @@ func inspectWithPDFCPU(req workerRequest) StructuralReport {
 	}
 	defer func() { _ = f.Close() }()
 
-	conf := model.NewDefaultConfiguration()
+	conf := workerConfiguration()
 	info, infoErr := api.PDFInfo(context.Background(), f, req.Path, nil, false, conf)
 	if infoErr != nil {
 		encrypted := strings.Contains(strings.ToLower(infoErr.Error()), "encrypt") || strings.Contains(strings.ToLower(infoErr.Error()), "password")
