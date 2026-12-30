@@ -46,7 +46,8 @@ type supplementState struct {
 	notFiled int
 }
 
-func (b *Bridge) supplementState(ctx context.Context, jobID string) (supplementState, error) {
+// now is the time at which the grant must still be open.
+func (b *Bridge) supplementState(ctx context.Context, jobID string, now time.Time) (supplementState, error) {
 	var state supplementState
 	events, err := b.jobs.JobEventsAfter(ctx, jobID, 0)
 	if err != nil {
@@ -55,7 +56,7 @@ func (b *Bridge) supplementState(ctx context.Context, jobID string) (supplementS
 	for _, event := range events {
 		switch event.Kind {
 		case supplementGrantEvent:
-			state = supplementState{granted: true, open: b.now().Sub(event.At) < supplementGrantWindow}
+			state = supplementState{granted: true, open: now.Sub(event.At) < supplementGrantWindow}
 		case supplementResultEvent:
 			if event.Detail["outcome"] == "filed" {
 				state.filed++
@@ -71,9 +72,17 @@ func (b *Bridge) supplementState(ctx context.Context, jobID string) (supplementS
 
 // supplementLandingHeld reports whether a finished job's landing directory may
 // still receive supplements. An unreadable history is not evidence that it may
-// be deleted; the next sweep asks again.
+// be deleted; the next sweep asks again. A reported file that is still queued or
+// being filed holds it too, however long ago the grant was made. The caller must
+// not hold b.mu.
 func (b *Bridge) supplementLandingHeld(ctx context.Context, jobID string) bool {
-	state, err := b.supplementState(ctx, jobID)
+	b.mu.Lock()
+	filing := len(b.supplementRuns[jobID]) > 0
+	b.mu.Unlock()
+	if filing {
+		return true
+	}
+	state, err := b.supplementState(ctx, jobID, b.now())
 	return err != nil || state.open
 }
 
@@ -106,7 +115,7 @@ func (b *Bridge) grantSupplements(ctx context.Context, jobID string, p *protocol
 		}
 		return protocol.SupplementGrantPayload{Outcome: protocol.SupplementMainPending}, nil
 	}
-	state, err := b.supplementState(ctx, jobID)
+	state, err := b.supplementState(ctx, jobID, b.now())
 	if err != nil || state.granted {
 		return refused, err // one pass over the page for each job
 	}
@@ -125,39 +134,63 @@ func (b *Bridge) grantSupplements(ctx context.Context, jobID string, p *protocol
 
 // supplementComplete records one download's end and, for a saved file, files
 // it. Every failure is recorded and answered with nothing: a supplement never
-// changes its job, and a routine refusal never ends the browser session.
+// changes its job, and a routine refusal never ends the browser session. The
+// work runs outside Sync, one report of a job at a time in the order they came,
+// so the final report counts every earlier one. The caller holds b.mu.
 func (b *Bridge) supplementComplete(ctx context.Context, jobID string, p *protocol.SupplementCompletePayload) error {
-	state, err := b.supplementState(ctx, jobID)
+	// The grant had to be open when the report came, not when its turn does.
+	arrived := b.now()
+	state, err := b.supplementState(ctx, jobID, arrived)
 	if err != nil || !state.open {
 		return err
 	}
+	queued := b.supplementRuns[jobID]
+	if p.Status == protocol.SupplementSaved && slices.Contains(queued, *p) {
+		return nil // the same file, reported again
+	}
+	if len(queued) >= protocol.MaxSupplementLinks {
+		return errors.New("more supplement reports are waiting than one page can offer")
+	}
+	if b.agentClosed {
+		return nil
+	}
+	b.supplementRuns[jobID] = append(queued, *p)
+	wait, stopWaiting := context.WithTimeout(ctx, b.adoptionGrace)
+	defer stopWaiting()
 	outcome := "download_failed"
-	if p.Status == protocol.SupplementSaved {
-		outcome = supplementOutcome(b.adoptSupplementOutsideSessionLock(ctx, jobID, p.Filename))
-	}
-	if outcome == "filed" {
-		state.filed++
-	} else {
-		state.notFiled++
-	}
+	b.startFileRun(wait, jobID, func(ctx context.Context) {
+		if state, err = b.supplementState(ctx, jobID, arrived); err == nil && state.open && p.Status == protocol.SupplementSaved {
+			outcome = supplementOutcome(b.svc.AdoptBrowserSupplement(ctx, jobID, p.Filename))
+		}
+	}, func(ctx context.Context) {
+		if b.supplementRuns[jobID] = b.supplementRuns[jobID][1:]; len(b.supplementRuns[jobID]) == 0 {
+			delete(b.supplementRuns, jobID)
+		}
+		if err == nil && state.open {
+			err = b.recordSupplement(ctx, jobID, state, outcome, p.Final)
+		}
+		if err != nil {
+			log.Printf("papio: recording a supplement download: %v", err)
+		}
+	})
+	return nil
+}
+
+func (b *Bridge) recordSupplement(ctx context.Context, jobID string, before supplementState, outcome string, final bool) error {
 	if err := b.jobs.S.AppendEvent(ctx, jobID, supplementResultEvent, map[string]any{"outcome": outcome}); err != nil {
 		return err
 	}
-	if !p.Final {
+	if !final {
 		return nil
 	}
+	if outcome == "filed" {
+		before.filed++
+	} else {
+		before.notFiled++
+	}
 	return b.jobs.S.AppendEvent(ctx, jobID, supplementSettledEvent, map[string]any{
-		"filed": state.filed, "not_filed": state.notFiled,
+		"filed": before.filed, "not_filed": before.notFiled,
 	})
-}
-
-// adoptSupplementOutsideSessionLock files a component without b.mu:
-// validation must not block unrelated browser syncs. The caller holds b.mu; it
-// is held again when this returns.
-func (b *Bridge) adoptSupplementOutsideSessionLock(ctx context.Context, jobID, filename string) error {
-	b.mu.Unlock()
-	defer b.mu.Lock()
-	return b.svc.AdoptBrowserSupplement(ctx, jobID, filename)
 }
 
 // supplementOutcome names an adoption result for the event history. The error

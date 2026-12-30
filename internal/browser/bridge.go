@@ -25,6 +25,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -482,7 +483,7 @@ type Bridge struct {
 	// frames. Keep both briefly so either frame order is safe across a native
 	// host RPC boundary; values are never durable and expire quickly.
 	pendingDownloads map[browserDownloadKey]pendingBrowserDownload
-	// adoptions holds the newest adoption of each job that a Sync started and
+	// adoptions holds the newest file run of each job that a Sync started and
 	// that has not settled; its channel closes when it has. adoptionAcks holds
 	// the job IDs whose download_complete ack each session is still owed. Both
 	// maps and pollAdopting, set while the poll's own directory scan has a file
@@ -493,9 +494,18 @@ type Bridge struct {
 	adoptionGrace time.Duration
 	// adoptionCtx ends every such adoption at shutdown, and adoptionRuns lets
 	// shutdown wait for them before the store closes.
-	adoptionCtx      context.Context
-	stopAdoptions    context.CancelFunc
-	adoptionRuns     sync.WaitGroup
+	adoptionCtx   context.Context
+	stopAdoptions context.CancelFunc
+	adoptionRuns  sync.WaitGroup
+	// fileReplies holds the answers each session is owed for its file requests,
+	// oldest first; fileRequests counts the person-driven ones not yet done.
+	// Both are guarded by b.mu. fileSlots bounds how many of those run at once.
+	fileReplies  map[string][]*fileReply
+	fileRequests int
+	fileSlots    chan struct{}
+	// supplementRuns holds the supplement reports of each job that are queued or
+	// being filed. It is guarded by b.mu.
+	supplementRuns   map[string][]protocol.SupplementCompletePayload
 	deliveryContexts map[browserDownloadKey]pendingDeliveryContext
 	// materializationOffered tracks the current candidate offer by job. It is
 	// deliberately not a historical dedupe set: an offer is repeated on later
@@ -842,6 +852,9 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		adoptions:              map[string]chan struct{}{},
 		adoptionAcks:           map[string][]adoptionAck{},
 		adoptionGrace:          adoptionReplyGrace,
+		fileReplies:            map[string][]*fileReply{},
+		fileSlots:              make(chan struct{}, maxFileRequestsRunning),
+		supplementRuns:         map[string][]protocol.SupplementCompletePayload{},
 		adoptionCtx:            adoptionCtx,
 		stopAdoptions:          stopAdoptions,
 		deliveryContexts:       map[browserDownloadKey]pendingDeliveryContext{},
@@ -1497,6 +1510,15 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 		return nil, err
 	}
 	out = append(out, acks...)
+	used := 0
+	for _, frame := range out {
+		used += len(frame)
+	}
+	fileFrames, err := b.drainFileReplies(sessionID, used)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, fileFrames...)
 	agentReplies, err := b.drainAgentDecisions(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -1726,6 +1748,7 @@ func (b *Bridge) settleCancelledCapture(sessionID string, pending *pendingPageCa
 func (b *Bridge) release(sessionID string) {
 	delete(b.hostDeclared, sessionID)
 	delete(b.adoptionAcks, sessionID)
+	delete(b.fileReplies, sessionID)
 	b.retireAgentDecisions(sessionID)
 	departed, holderReleased := b.arbitration.release(sessionID)
 	if holderReleased {
@@ -1744,6 +1767,7 @@ func (b *Bridge) release(sessionID string) {
 
 func (b *Bridge) finishReloadRelease(departed *browserSession) {
 	delete(b.adoptionAcks, departed.ID)
+	delete(b.fileReplies, departed.ID)
 	b.retireAgentDecisions(departed.ID)
 	log.Printf("papio: browser session %s (v%s) disconnected: reload latched", shortSession(departed.ID), departed.ExtensionVersion)
 	b.reofferSourceJobID = map[string]string{}
@@ -4027,7 +4051,7 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 	case protocol.MsgUnavailableListRequest:
 		return b.unavailableList(ctx, msg.Payload.(*protocol.UnavailableListRequestPayload))
 	case protocol.MsgPdfSupplyRequest:
-		return b.pdfSupply(ctx, msg.Payload.(*protocol.PdfSupplyRequestPayload))
+		return b.pdfSupply(ctx, sessionID, msg.Payload.(*protocol.PdfSupplyRequestPayload))
 
 	case protocol.MsgPageBulkStatusRequest:
 		return b.pageBulkStatus(ctx, msg.Payload.(*protocol.PageBulkStatusRequestPayload))
@@ -4047,10 +4071,10 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		return b.pdfGrabAbandonSession(ctx, sessionID, msg.Payload.(*protocol.PdfGrabAbandonRequestPayload))
 
 	case protocol.MsgPdfGrabSuggestRequest:
-		return b.pdfGrabSuggest(ctx, msg.Payload.(*protocol.PdfGrabSuggestRequestPayload))
+		return b.pdfGrabSuggest(ctx, sessionID, msg.Payload.(*protocol.PdfGrabSuggestRequestPayload))
 
 	case protocol.MsgPdfGrabConfirmRequest:
-		return b.pdfGrabConfirm(ctx, msg.Payload.(*protocol.PdfGrabConfirmRequestPayload))
+		return b.pdfGrabConfirm(ctx, sessionID, msg.Payload.(*protocol.PdfGrabConfirmRequestPayload))
 
 	case protocol.MsgPageCapture:
 		b.pageCapture(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.PageCapturePayload))
@@ -6394,7 +6418,7 @@ func (b *Bridge) frameSize(msgType string, payload any) (int, bool) {
 		"protocol": protocol.BrowserProtocolVersion,
 		"type":     msgType,
 		"msg_id":   "AAAAAAAAAAAAAAAAAAAAAA",
-		"seq":      b.seq + 1,
+		"seq":      int64(math.MaxInt64), // the longest; a file run sizes its answer without b.mu, before its seq is known
 		"payload":  payload,
 	})
 	if err != nil {
@@ -7388,34 +7412,39 @@ func (b *Bridge) pdfGrabAbandonWith(ctx context.Context, request *protocol.PdfGr
 //
 // SuggestGrabCandidates re-validates the quarantined PDF through the worker
 // on every call (see its own doc comment for why a cached report would be
-// wrong), which is materially slower than an ordinary frame handler. This
-// needs no concurrency cap of its own: handle() runs inside Sync's frame
-// loop with b.mu held for the whole call — the one exception, the
-// materialization scheduler, explicitly releases and re-acquires it around
-// its own query — so at most one frame, across every session the bridge
-// holds and not just this one, is ever being processed at a time. A burst
-// of suggest_request polls cannot pile up concurrent validations; each one
-// queues behind the mutex like every other bridge RPC.
+// wrong), which is materially slower than an ordinary frame handler, so it
+// runs outside Sync like every other file request: answerFileRequest bounds a
+// burst of them and sends each answer when its validation ends.
 //
 // Every routine failure SuggestGrabCandidates reports through its closed
 // Outcome enum is carried straight to the wire outcome; nothing here may
 // become a raw Go error, or a stale inbox click would tear down the whole
 // browser session (the reviewPreview footgun AGENTS.md documents).
 //
-// Frame size: a maximal legal payload — 25 suggestions each at their field
-// caps (64-char job_id, 500-char title, 213-char DOI, 500-char reason, 16
-// evidence strings at 300 chars) plus 8 document identifiers at their own
-// caps — encodes to roughly 156 KiB, leaving real headroom under
-// MaxBrowserMessageBytes (256 KiB). b.frame self-validates against that cap
-// on every call, so this never needs its own truncation path the way
-// triageSnapshot's frameFits/item-count backoff does; TestSyncResponseFitsResultCap's
-// existing worst-case bound already treats "one solicited response" as a
-// full 256 KiB regardless of type, so it covers this frame type without a
-// type-specific addition.
-func (b *Bridge) pdfGrabSuggest(ctx context.Context, request *protocol.PdfGrabSuggestRequestPayload) ([]json.RawMessage, error) {
-	result := b.SuggestGrabCandidates(ctx, request.GrabID, int(request.Limit))
+// Frame size: 25 suggestions at their field caps encode to roughly 156 KiB of
+// ASCII, but the caps count characters, so text that needs several bytes for
+// each can pass MaxBrowserMessageBytes (256 KiB). An oversized frame ends the
+// session, so the lowest-ranked rows are dropped until it fits and Truncated
+// says so. drainFileReplies keeps several late answers from sharing a response
+// they would overflow.
+func (b *Bridge) pdfGrabSuggest(ctx context.Context, sessionID string, request *protocol.PdfGrabSuggestRequestPayload) ([]json.RawMessage, error) {
+	return b.answerFileRequest(ctx, sessionID,
+		&fileReply{msgType: protocol.MsgPdfGrabSuggestResponse, requestID: request.RequestID}, request.GrabID,
+		protocol.PdfGrabSuggestResponsePayload{
+			RequestID: request.RequestID, GrabID: request.GrabID, Outcome: "unavailable", Detail: fileRequestsBusy,
+			Suggestions: []protocol.PdfGrabSuggestionRow{},
+		},
+		func(ctx context.Context) any {
+			return b.grabSuggestPayload(request.RequestID, b.SuggestGrabCandidates(ctx, request.GrabID, int(request.Limit)))
+		})
+}
+
+func (b *Bridge) grabSuggestPayload(requestID string, result GrabSuggestResult) protocol.PdfGrabSuggestResponsePayload {
 	identifiers := make([]protocol.PdfGrabDocumentIdentifier, 0, len(result.DocumentIdentifiers))
 	for _, id := range result.DocumentIdentifiers {
+		if len(identifiers) == maxGrabDocumentIdentifiers {
+			break
+		}
 		identifiers = append(identifiers, protocol.PdfGrabDocumentIdentifier{
 			Kind: id.Kind, Value: id.Value, Source: id.Source,
 		})
@@ -7426,19 +7455,23 @@ func (b *Bridge) pdfGrabSuggest(ctx context.Context, request *protocol.PdfGrabSu
 	// apart, not a mirror of the internal RPC shape.
 	suggestions := make([]protocol.PdfGrabSuggestionRow, 0, len(result.Suggestions))
 	for _, row := range result.Suggestions {
+		evidence := make([]string, 0, len(row.Evidence))
+		for _, line := range row.Evidence[:min(len(row.Evidence), maxGrabSuggestionEvidence)] {
+			evidence = append(evidence, boundedText(line, 300))
+		}
 		suggestions = append(suggestions, protocol.PdfGrabSuggestionRow{
-			JobID: row.JobID, Title: row.Title, Year: int64(row.Year), DOI: row.DOI,
-			Verdict: row.Verdict, Reason: row.Reason, Evidence: row.Evidence,
+			JobID: row.JobID, Title: boundedText(row.Title, 500), Year: int64(row.Year), DOI: row.DOI,
+			Verdict: row.Verdict, Reason: boundedText(row.Reason, 500), Evidence: evidence,
 		})
 	}
-	frame, err := b.frame(protocol.MsgPdfGrabSuggestResponse, "", protocol.PdfGrabSuggestResponsePayload{
-		RequestID: request.RequestID, GrabID: result.GrabID, Outcome: result.Outcome, Detail: result.Detail,
+	payload := protocol.PdfGrabSuggestResponsePayload{
+		RequestID: requestID, GrabID: result.GrabID, Outcome: result.Outcome, Detail: result.Detail,
 		DocumentIdentifiers: identifiers, Suggestions: suggestions, Truncated: result.Truncated,
-	})
-	if err != nil {
-		return nil, err
 	}
-	return []json.RawMessage{frame}, nil
+	for len(payload.Suggestions) > 0 && !b.frameFits(protocol.MsgPdfGrabSuggestResponse, payload) {
+		payload.Suggestions, payload.Truncated = payload.Suggestions[:len(payload.Suggestions)-1], true
+	}
+	return payload
 }
 
 // pdfGrabConfirm serves pdf_grab_confirm_request, the write counterpart to
@@ -7449,21 +7482,25 @@ func (b *Bridge) pdfGrabSuggest(ctx context.Context, request *protocol.PdfGrabSu
 // MarkBoundToJobFenced fence autonomous binding uses — so there is exactly
 // one place that decision is made.
 //
-// Confirmation runs outside b.mu: the durable bind fence arbitrates competing
-// picks, and adoption staging can block behind macOS privacy consent.
+// Confirmation runs outside Sync, in order with the picked job's other files:
+// it validates the PDF, and adoption staging can block behind macOS privacy
+// consent. The durable bind fence arbitrates competing picks.
 //
 // Every routine failure ConfirmGrabCandidate reports, including the
 // refused_identity veto, is carried straight to the wire outcome; nothing
 // here may become a raw Go error.
-func (b *Bridge) pdfGrabConfirm(ctx context.Context, request *protocol.PdfGrabConfirmRequestPayload) ([]json.RawMessage, error) {
-	result := b.confirmGrabCandidate(ctx, request.GrabID, request.JobID, true)
-	frame, err := b.frame(protocol.MsgPdfGrabConfirmResponse, "", protocol.PdfGrabConfirmResponsePayload{
-		RequestID: request.RequestID, GrabID: result.GrabID, JobID: result.JobID, Outcome: result.Outcome, Detail: result.Detail,
-	})
-	if err != nil {
-		return nil, err
+func (b *Bridge) pdfGrabConfirm(ctx context.Context, sessionID string, request *protocol.PdfGrabConfirmRequestPayload) ([]json.RawMessage, error) {
+	payload := func(result GrabConfirmResult) any {
+		return protocol.PdfGrabConfirmResponsePayload{
+			RequestID: request.RequestID, GrabID: result.GrabID, JobID: result.JobID, Outcome: result.Outcome, Detail: result.Detail,
+		}
 	}
-	return []json.RawMessage{frame}, nil
+	return b.answerFileRequest(ctx, sessionID,
+		&fileReply{msgType: protocol.MsgPdfGrabConfirmResponse, requestID: request.RequestID}, request.JobID,
+		payload(GrabConfirmResult{GrabID: request.GrabID, JobID: request.JobID, Outcome: "unavailable", Detail: fileRequestsBusy}),
+		func(ctx context.Context) any {
+			return payload(b.ConfirmGrabCandidate(ctx, request.GrabID, request.JobID))
+		})
 }
 
 // pruneDeliveryMetadata drops unpaired frames after the short handoff window.
@@ -11802,18 +11839,10 @@ func (b *Bridge) IdentifyGrab(ctx context.Context, grabID, kind, raw string) Gra
 // not authority about what the bytes actually are, and papio's shipped
 // precedence rule — unchanged from the autonomous path — is that extracted
 // identity outranks a human pick.
+//
+// The caller must not hold b.mu. Staging and ingestion run without it; the
+// post-staging recheck takes it before trusting the bind and retained source.
 func (b *Bridge) ConfirmGrabCandidate(ctx context.Context, grabID, jobID string) GrabConfirmResult {
-	return b.confirmGrabCandidate(ctx, grabID, jobID, false)
-}
-
-// sessionLocked means the caller owns b.mu on entry and expects it on return.
-// Staging and ingestion run without it; the post-staging recheck takes it back
-// before trusting the bind and retained source.
-func (b *Bridge) confirmGrabCandidate(ctx context.Context, grabID, jobID string, sessionLocked bool) GrabConfirmResult {
-	if sessionLocked {
-		b.mu.Unlock()
-		defer b.mu.Lock()
-	}
 	result := GrabConfirmResult{GrabID: grabID, JobID: jobID}
 	if b == nil || b.grabs == nil || b.jobs == nil || b.svc == nil || b.svc.Validate == nil {
 		result.Outcome, result.Detail = "unavailable", "pdf grabs are not configured"
@@ -11946,13 +11975,9 @@ func (b *Bridge) confirmGrabCandidate(ctx context.Context, grabID, jobID string,
 		fallbackName = "grab.pdf"
 	}
 	boundName, _, digest, err := b.stageGrabCopy(g.QuarantinePath, jobDir, fallbackName)
-	if sessionLocked {
-		b.mu.Lock()
-	}
+	b.mu.Lock()
 	checked := b.revalidateGrabConfirmation(ctx, g, jobID, boundName, digest)
-	if sessionLocked {
-		b.mu.Unlock()
-	}
+	b.mu.Unlock()
 	if checked.Outcome != "" {
 		return checked
 	}
@@ -12839,6 +12864,7 @@ jobLoop:
 			cancelIDs[id] = true
 		}
 	}
+	owed := b.answersOwed()
 	for id := range cancelIDs {
 		row, err := b.jobs.Get(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -12849,6 +12875,11 @@ jobLoop:
 		}
 		if err != nil {
 			log.Printf("papio: checking cancelled browser job %s: %v", id, err)
+			continue
+		}
+		if row.State != job.StateCancelled && (owed[id] || b.adoptions[id] != nil && !job.Terminal(row.State)) {
+			// The browser drops its download on a cancel, and the result of
+			// that download has yet to reach it. A later poll cancels.
 			continue
 		}
 		trackedMaterialization := b.materializationTracked[id] ||

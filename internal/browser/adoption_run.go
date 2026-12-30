@@ -61,32 +61,49 @@ func (b *Bridge) startAdoption(
 	provenance *app.BrowserDeliveryContext,
 	settle func(ctx context.Context, candidateID int64, err error),
 ) bool {
+	attempt, attemptErr := b.jobs.MaterializationAttemptRevision(b.adoptionCtx, jobID)
+	var candidateID int64
+	err := attemptErr
+	return b.startFileRun(wait, jobID, func(ctx context.Context) {
+		if err == nil {
+			candidateID, err = b.landAndIngest(app.WithExpectedAttempt(ctx, attempt), jobID, download, provenance)
+		}
+	}, func(ctx context.Context) {
+		if current, readErr := b.jobs.MaterializationAttemptRevision(ctx, jobID); attemptErr == nil && readErr == nil && current != attempt {
+			candidateID, err = 0, job.ErrMaterializationStale
+		}
+		settle(ctx, candidateID, err)
+	})
+}
+
+// startFileRun is the one way a Sync works on a file. It runs work on its own
+// goroutine without b.mu, then settle under b.mu, and returns when settle has
+// run or wait ends, reporting whether settle has run. Runs with the same key,
+// the job ID when there is one, go one at a time in the order they were
+// started. A run belongs to the bridge: its context ends only at shutdown,
+// which waits for settle. After shutdown began, nothing runs.
+//
+// The caller must hold b.mu. It is released while this waits, and held again on
+// return.
+func (b *Bridge) startFileRun(wait context.Context, key string, work, settle func(context.Context)) bool {
 	if b.agentClosed {
 		return false
 	}
-	attempt, attemptErr := b.jobs.MaterializationAttemptRevision(b.adoptionCtx, jobID)
-	previous := b.adoptions[jobID]
+	previous := b.adoptions[key]
 	done := make(chan struct{})
-	b.adoptions[jobID] = done
+	b.adoptions[key] = done
 	b.adoptionRuns.Add(1)
 	go func() {
 		defer b.adoptionRuns.Done()
 		if previous != nil {
 			<-previous
 		}
-		var candidateID int64
-		err := attemptErr
-		if err == nil {
-			candidateID, err = b.landAndIngest(app.WithExpectedAttempt(b.adoptionCtx, attempt), jobID, download, provenance)
-		}
+		work(b.adoptionCtx)
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if current, readErr := b.jobs.MaterializationAttemptRevision(b.adoptionCtx, jobID); attemptErr == nil && readErr == nil && current != attempt {
-			candidateID, err = 0, job.ErrMaterializationStale
-		}
-		settle(b.adoptionCtx, candidateID, err)
-		if b.adoptions[jobID] == done {
-			delete(b.adoptions, jobID)
+		settle(b.adoptionCtx)
+		if b.adoptions[key] == done {
+			delete(b.adoptions, key)
 		}
 		close(done)
 	}()
@@ -164,12 +181,27 @@ func (b *Bridge) settlingJobs() map[string]bool {
 	for id := range b.adoptions {
 		settling[id] = true
 	}
-	if holder := b.arbitration.holderSession(); holder != nil {
-		for _, ack := range b.adoptionAcks[holder.ID] {
-			settling[ack.jobID] = true
-		}
+	for id := range b.answersOwed() {
+		settling[id] = true
 	}
 	return settling
+}
+
+// answersOwed names the jobs whose ack or answer the holder has yet to
+// receive. The caller holds b.mu.
+func (b *Bridge) answersOwed() map[string]bool {
+	owed := map[string]bool{}
+	if holder := b.arbitration.holderSession(); holder != nil {
+		for _, ack := range b.adoptionAcks[holder.ID] {
+			owed[ack.jobID] = true
+		}
+		for _, reply := range b.fileReplies[holder.ID] {
+			if reply.jobID != "" {
+				owed[reply.jobID] = true
+			}
+		}
+	}
+	return owed
 }
 
 // settleDownloadComplete records what became of a reported download and queues

@@ -122,6 +122,20 @@ Read this reference before work in this area. Paths in code spans and commands a
   `internal/browser/adoption_run.go:startAdoption`, which waits at most
   `adoptionReplyGrace` and runs the adoptions of one job in order. `ack` still follows the
   end of the validation; when that is late, a later poll carries it (`drainAdoptionAcks`).
+  Every other file request goes through the same `startFileRun`: `pdf_supply_request`,
+  `pdf_grab_suggest_request`, `pdf_grab_confirm_request` and
+  `native_download_import_request_v1` answer through
+  `internal/browser/file_request.go:answerWhenDone`, and `supplement_complete` files in
+  order and gets no reply. A late answer goes only to the session that asked, its frame and
+  `seq` are built when it is sent, and answers share one maximal frame's worth of a response,
+  so a burst cannot pass `ipc.MaxResultBytes`. The caller's timeout in
+  `extension/src/correlation.ts` must cover the validation, not only the round trip.
+  The runs of one job go in arrival order. A run survives its session, whose answer is then
+  dropped, and only shutdown cancels it. The session, permit or attempt can change while a run
+  waits, so check that authority again after each slow step, as `importNativeDownload` does.
+  A run's work does not hold `b.mu`, so it must not read or build anything that `b.mu` guards.
+  At shutdown keep a native import's admitted staging: it is the only copy that
+  `recoverAdmittedNativeStages` may publish.
 - **Adding a daemon feature flag breaks one hardcoded assertion** in
   `internal/browser/bridge_test.go`: the exact advertised list in the hello-ack test
   (`slices.Equal(payload.Features, …)`). Add the new feature to the `required` literal in

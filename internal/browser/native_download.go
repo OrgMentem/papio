@@ -126,6 +126,33 @@ func boundedNativeIO[T any](parent context.Context, gate chan struct{}, budget t
 	default:
 		return zero, errNativeIOBusy
 	}
+	return holdNativeIO(parent, gate, budget, run, cleanup)
+}
+
+// queuedNativeIO is boundedNativeIO for a request that may overlap another
+// one's filesystem step: it waits up to wait for the gate before it reports
+// busy. Two papers' imports run at once, and losing the gate for a moment must
+// not cost one of them its download.
+func queuedNativeIO[T any](parent context.Context, gate chan struct{}, wait, budget time.Duration, run func(context.Context) (T, error), cleanup func(T)) (T, error) {
+	var zero T
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case gate <- struct{}{}:
+	case <-timer.C:
+		return zero, errNativeIOBusy
+	case <-parent.Done():
+		return zero, errNativeIOBusy
+	}
+	return holdNativeIO(parent, gate, budget, run, cleanup)
+}
+
+// nativeImportWait covers one bounded step of every other live reservation.
+func nativeImportWait() time.Duration { return maxOutstandingOffers * nativeIOBudget }
+
+// holdNativeIO runs one step whose caller has taken the gate.
+func holdNativeIO[T any](parent context.Context, gate chan struct{}, budget time.Duration, run func(context.Context) (T, error), cleanup func(T)) (T, error) {
+	var zero T
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 	type result struct {
@@ -230,7 +257,7 @@ func (b *Bridge) armNativeDownload(ctx context.Context, sessionID, jobID string,
 	}
 	gate, cfg := b.nativeGate(), b.cfg
 	b.mu.Unlock()
-	root, err := boundedNativeIO(ctx, gate, AdoptionScanDeadline, func(ctx context.Context) (*nativeDownloadRoot, error) { return snapshotNativeDownloadRoot(ctx, cfg) }, func(r *nativeDownloadRoot) { r.close() })
+	root, err := queuedNativeIO(ctx, gate, b.adoptionGrace, AdoptionScanDeadline, func(ctx context.Context) (*nativeDownloadRoot, error) { return snapshotNativeDownloadRoot(ctx, cfg) }, func(r *nativeDownloadRoot) { r.close() })
 	b.mu.Lock()
 	if err != nil {
 		result.Outcome = "unavailable"
@@ -346,6 +373,9 @@ func cleanupNativeStage(r nativeStageResult) {
 	}
 }
 
+// importNativeDownload checks the request and consumes its observation at once,
+// so later frames meet a reservation that is taken. The filesystem work and the
+// validation run outside Sync, and the answer follows them.
 func (b *Bridge) importNativeDownload(ctx context.Context, sessionID, jobID string, p *protocol.NativeDownloadImportRequestV1Payload) ([]json.RawMessage, error) {
 	result := protocol.NativeDownloadImportResultV1Payload{RequestID: p.RequestID, ReservationID: p.ReservationID, DownloadID: p.DownloadID, Outcome: "stale", Reason: "authority_lost"}
 	reply := func() ([]json.RawMessage, error) {
@@ -354,6 +384,20 @@ func (b *Bridge) importNativeDownload(ctx context.Context, sessionID, jobID stri
 			return nil, e
 		}
 		return []json.RawMessage{f}, nil
+	}
+	if b.fileReplyOwed(sessionID, protocol.MsgNativeDownloadImportResultV1, p.RequestID) {
+		return nil, nil // sent again before its answer
+	}
+	// answer runs work under b.mu, which work releases for its slow steps.
+	answer := func(work func(context.Context)) ([]json.RawMessage, error) {
+		b.answerWhenDone(ctx, sessionID, &fileReply{msgType: protocol.MsgNativeDownloadImportResultV1, jobID: jobID, requestID: p.RequestID}, jobID,
+			func(ctx context.Context) any {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				work(ctx)
+				return result
+			})
+		return nil, nil
 	}
 	r := b.nativeDownloads[jobID]
 	arm := protocol.NativeDownloadArmRequestV1Payload{Producer: p.Producer, BrowserEpoch: p.BrowserEpoch, DocumentID: p.DocumentID}
@@ -370,23 +414,27 @@ func (b *Bridge) importNativeDownload(ctx context.Context, sessionID, jobID stri
 	if r.observation != "" {
 		if r.observation == fingerprint {
 			if !r.busy && r.outcome == "deferred" && r.digest != "" {
-				if r.staged.root != nil {
-					// A publish failed after admission. Republish the
-					// retained daemon-owned staging; never reopen the source.
-					staged := r.staged
-					r.staged = nativeStageResult{}
-					b.publishNativeStage(ctx, jobID, r, staged)
-				} else {
-					b.mu.Unlock()
-					outcome, reason := b.nativeImportOutcome(ctx, jobID, r.digest, false)
-					b.mu.Lock()
-					if outcome != "" {
-						r.outcome, r.reason = outcome, reason
+				r.busy = true
+				return answer(func(ctx context.Context) {
+					if r.staged.root != nil {
+						// A publish failed after admission. Republish the
+						// retained daemon-owned staging; never reopen the source.
+						staged := r.staged
+						r.staged = nativeStageResult{}
+						b.publishNativeStage(ctx, jobID, r, staged)
+					} else {
+						b.mu.Unlock()
+						outcome, reason := b.nativeImportOutcome(ctx, jobID, r.digest, false)
+						b.mu.Lock()
+						r.busy = false
+						if outcome != "" {
+							r.outcome, r.reason = outcome, reason
+						}
 					}
-				}
-				if !b.nativeAvailable(sessionID) || r.record.HolderGeneration != b.arbitration.generation() {
-					return reply()
-				}
+					if b.nativeAvailable(sessionID) && r.record.HolderGeneration == b.arbitration.generation() {
+						result.Outcome, result.Reason = r.outcome, r.reason
+					}
+				})
 			}
 			result.Outcome = r.outcome
 			result.Reason = r.reason
@@ -408,50 +456,43 @@ func (b *Bridge) importNativeDownload(ctx context.Context, sessionID, jobID stri
 	root := r.root
 	r.root = nil // worker exclusively owns the handles until it returns
 	gate, maxBytes := b.nativeGate(), b.cfg.Fetch.MaxBytes
-	b.mu.Unlock()
-	stage, err := boundedNativeIO(ctx, gate, nativeIOBudget, func(ctx context.Context) (nativeStageResult, error) {
-		f, e := root.stage(ctx, p.SourcePath, r.record.ReservationID, p.SizeBytes, maxBytes)
-		if e != nil {
-			root.close()
-			return nativeStageResult{}, e
+	return answer(func(ctx context.Context) {
+		defer func() { result.Outcome, result.Reason = r.outcome, r.reason }()
+		b.mu.Unlock()
+		stage, err := queuedNativeIO(ctx, gate, nativeImportWait(), nativeIOBudget, func(ctx context.Context) (nativeStageResult, error) {
+			f, e := root.stage(ctx, p.SourcePath, r.record.ReservationID, p.SizeBytes, maxBytes)
+			if e != nil {
+				root.close()
+				return nativeStageResult{}, e
+			}
+			return nativeStageResult{root: root, file: f}, nil
+		}, cleanupNativeStage)
+		b.mu.Lock()
+		r.busy = false
+		if err != nil {
+			if errors.Is(err, errNativeIOBusy) {
+				go root.close()
+			}
+			return
 		}
-		return nativeStageResult{root: root, file: f}, nil
-	}, cleanupNativeStage)
-	b.mu.Lock()
-	r.busy = false
-	if err != nil {
-		if errors.Is(err, errNativeIOBusy) {
-			go root.close()
+		permit, ok := b.nativeAuthority(ctx, sessionID, jobID, p.Producer)
+		if !ok || permit.ID != r.record.PermitID {
+			r.outcome, r.reason = "stale", "authority_lost"
+			go cleanupNativeStage(stage)
+			return
 		}
-		result.Outcome = r.outcome
-		result.Reason = r.reason
-		return reply()
-	}
-	defer func() { go cleanupNativeStage(stage) }()
-	permit, ok = b.nativeAuthority(ctx, sessionID, jobID, p.Producer)
-	if !ok || permit.ID != r.record.PermitID {
-		r.outcome = "stale"
-		r.reason = "authority_lost"
-		return reply()
-	}
-	filename := r.record.ReservationID + ".pdf"
-	admission := job.NativeDownloadAdmission{NativeDownloadReservation: r.record, DownloadID: p.DownloadID, StartedAtMS: p.StartedAtMS, ObservationSHA256: fingerprint, Filename: filename, SHA256: stage.file.digest, SizeBytes: stage.file.size}
-	if err := b.jobs.AdmitNativeDownload(ctx, admission, b.now()); err != nil {
-		r.outcome = "stale"
-		r.reason = "authority_lost"
-		return reply()
-	}
-	// This is the durable admission boundary. From here only daemon-created,
-	// exact digest-correlated staging bytes are used; never re-open the source.
-	r.digest = stage.file.digest
-	r.outcome = "deferred"
-	r.reason = "validation_pending"
-	publishing := stage
-	stage = nativeStageResult{} // publishNativeStage owns it now
-	b.publishNativeStage(ctx, jobID, r, publishing)
-	result.Outcome = r.outcome
-	result.Reason = r.reason
-	return reply()
+		admission := job.NativeDownloadAdmission{NativeDownloadReservation: r.record, DownloadID: p.DownloadID, StartedAtMS: p.StartedAtMS, ObservationSHA256: fingerprint, Filename: r.record.ReservationID + ".pdf", SHA256: stage.file.digest, SizeBytes: stage.file.size}
+		if err := b.jobs.AdmitNativeDownload(ctx, admission, b.now()); err != nil {
+			r.outcome, r.reason = "stale", "authority_lost"
+			go cleanupNativeStage(stage)
+			return
+		}
+		// This is the durable admission boundary. From here only daemon-created,
+		// exact digest-correlated staging bytes are used; never re-open the source.
+		r.digest = stage.file.digest
+		r.outcome, r.reason = "deferred", "validation_pending"
+		b.publishNativeStage(ctx, jobID, r, stage)
+	})
 }
 
 // publishNativeStage copies admitted staging into the job folder and ingests
@@ -471,6 +512,12 @@ func (b *Bridge) publishNativeStage(ctx context.Context, jobID string, r *native
 		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		if b.agentClosed {
+			// Shutdown cut this run short. The admission is durable, so the
+			// staging stays for recoverAdmittedNativeStages, as after a crash.
+			s.root.close()
+			return
+		}
 		if b.nativeDownloads[jobID] == r && r.staged.root == nil && r.outcome == "deferred" {
 			r.staged = s
 			return
@@ -484,7 +531,7 @@ func (b *Bridge) publishNativeStage(ctx context.Context, jobID string, r *native
 		// that timed out cannot tell success from failure, so the staging
 		// must survive in either case until an ingest settles the receipt.
 		// retain also owns the result of a worker that finishes late.
-		kept, err = boundedNativeIO(ctx, gate, nativeIOBudget, func(ctx context.Context) (nativeStageResult, error) {
+		kept, err = queuedNativeIO(ctx, gate, nativeImportWait(), nativeIOBudget, func(ctx context.Context) (nativeStageResult, error) {
 			if err := publishNativeFile(staged.root, ctx, jobID, filename, staged.file); err != nil {
 				return staged, err
 			}
@@ -497,9 +544,19 @@ func (b *Bridge) publishNativeStage(ctx context.Context, jobID string, r *native
 		}
 	}
 	if err == nil {
-		_, err = b.ingestAdoptedFile(ctx, jobID, filename, nil, &r.record.Producer)
+		_, err = b.ingestAdoptedFile(app.WithExpectedAttempt(ctx, r.record.JobAttemptRevision), jobID, filename, nil, &r.record.Producer)
 	}
-	finalOutcome, finalReason := b.nativeImportOutcome(ctx, jobID, r.digest, err == nil)
+	var finalOutcome, finalReason string
+	if errors.Is(err, job.ErrMaterializationStale) {
+		// A retry began a new attempt. As in recoverAdmittedNativeStages, bytes
+		// admitted for the earlier one are withdrawn, never adopted.
+		finalOutcome, finalReason = "stale", "authority_lost"
+		if full, pathErr := b.adoptionPath(jobID, filename); pathErr == nil {
+			_ = os.Remove(full)
+		}
+	} else {
+		finalOutcome, finalReason = b.nativeImportOutcome(ctx, jobID, r.digest, err == nil)
+	}
 	if finalOutcome != "" {
 		cleanupNativeStage(kept)
 	} else {
@@ -555,7 +612,12 @@ func (b *Bridge) retireNativeDownloads(sessionID string) {
 				go r.root.close()
 			}
 			if r.staged.root != nil {
-				go cleanupNativeStage(r.staged)
+				if b.agentClosed {
+					// Admitted staging outlives a shutdown; see publishNativeStage.
+					go r.staged.root.close()
+				} else {
+					go cleanupNativeStage(r.staged)
+				}
 				r.staged = nativeStageResult{}
 			}
 		}

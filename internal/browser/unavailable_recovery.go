@@ -100,30 +100,33 @@ func boundedText(value string, max int) string {
 // pdfSupply gives a job the PDF the history page's picker saved. Every
 // outcome a person can cause is a structured result, never an error that
 // would drop the browser session. The caller holds b.mu; validation runs
-// without it.
-func (b *Bridge) pdfSupply(ctx context.Context, request *protocol.PdfSupplyRequestPayload) ([]json.RawMessage, error) {
-	outcome, detail := b.supplyPickedPDF(ctx, request.JobID, request.Filename)
-	result := protocol.PdfSupplyResultPayload{
-		RequestID: request.RequestID, JobID: request.JobID, Outcome: outcome, Detail: boundedText(detail, 1000),
-	}
-	if b.jobs != nil {
-		if row, err := b.jobs.Get(ctx, request.JobID); err == nil && row != nil {
-			result.State = row.State
+// outside Sync, in order with the job's other files.
+func (b *Bridge) pdfSupply(ctx context.Context, sessionID string, request *protocol.PdfSupplyRequestPayload) ([]json.RawMessage, error) {
+	payload := func(ctx context.Context, outcome, detail string) any {
+		result := protocol.PdfSupplyResultPayload{
+			RequestID: request.RequestID, JobID: request.JobID, Outcome: outcome, Detail: boundedText(detail, 1000),
 		}
+		if b.jobs != nil {
+			if row, err := b.jobs.Get(ctx, request.JobID); err == nil && row != nil {
+				result.State = row.State
+			}
+		}
+		return result
 	}
-	frame, err := b.frame(protocol.MsgPdfSupplyResult, "", result)
-	if err != nil {
-		return nil, err
-	}
-	return []json.RawMessage{frame}, nil
+	return b.answerFileRequest(ctx, sessionID,
+		&fileReply{msgType: protocol.MsgPdfSupplyResult, requestID: request.RequestID}, request.JobID,
+		protocol.PdfSupplyResultPayload{RequestID: request.RequestID, JobID: request.JobID, Outcome: protocol.PdfSupplyError, Detail: fileRequestsBusy},
+		func(ctx context.Context) any {
+			outcome, detail := b.supplyPickedPDF(ctx, request.JobID, request.Filename)
+			return payload(ctx, outcome, detail)
+		})
 }
 
+// supplyPickedPDF runs without b.mu.
 func (b *Bridge) supplyPickedPDF(ctx context.Context, jobID, filename string) (outcome, detail string) {
 	if b.svc == nil {
 		return protocol.PdfSupplyError, "papio is not ready to take a file; try again"
 	}
-	b.mu.Unlock()
-	defer b.mu.Lock()
 	dir, err := app.SuppliedPDFDownloadDir(b.cfg.EffectiveAdoptionRoot(), jobID)
 	if err != nil {
 		return protocol.PdfSupplyRefused, "the job id is not valid"
