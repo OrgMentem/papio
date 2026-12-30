@@ -107,6 +107,7 @@ function find(observation: AgentPageObservation, label: string): ControlV2 {
   return control;
 }
 const run = (request: AgentPageRequest): Promise<AgentPageResult> => Promise.resolve(page(request));
+const pdfRead = (save = "paper") => ({ op: "pdf_begin", save, expiresAt: Date.now() + 120_000 } as const);
 
 test("observe lists the visible page in document order, with banner buttons and no hidden control", async () => {
   setup();
@@ -180,10 +181,10 @@ test("Ovid save_pdf reads a declared same-origin file in the article page, not a
     <a download="other.pdf" href="https://cdn.example/file">CDN</a></main>`, "https://journals.ovid.com/article");
   const first = await observe();
   const calls = mockFetch([() => new Response(pdfBody(100))]);
-  expect(await run({ op: "pdf_begin", id: find(first, "Download PDF").id, revision: first.revision }))
+  expect(await run({ ...pdfRead(), id: find(first, "Download PDF").id, revision: first.revision }))
     .toMatchObject({ ok: true, is_pdf: true, chunks: 1 });
   expect(calls[0]!.url).toBe("https://journals.ovid.com/file?ticket=PRIVATE");
-  expect(await run({ op: "pdf_begin", id: find(first, "CDN").id, revision: first.revision }))
+  expect(await run({ ...pdfRead(), id: find(first, "CDN").id, revision: first.revision }))
     .toEqual({ ok: true, effect: "download", url: "https://cdn.example/file" });
   expect(calls).toHaveLength(1);
 });
@@ -332,7 +333,7 @@ test("click, open and save_pdf on an explicit PDF download anchor return its liv
   const live: AgentPageResult = { ok: true, effect: "download", url: "https://cdn.files.example/m/7f3a9c?sig=QSECRET7" };
   expect(await run({ op: "click", id, revision: observation.revision })).toEqual(live);
   expect(await run({ op: "link", id, revision: observation.revision })).toEqual(live);
-  expect(await run({ op: "pdf_begin", id, revision: observation.revision })).toEqual(live);
+  expect(await run({ ...pdfRead(), id, revision: observation.revision })).toEqual(live);
   expect(events).toEqual([]);
   expect(calls).toEqual([]);
 });
@@ -768,37 +769,84 @@ test("pdf_begin keeps a PDF in 1 MiB chunks that concatenate to the body", async
   setup();
   const body = pdfBody(2.5 * (1 << 20));
   const calls = mockFetch([() => new Response(body, { headers: { "content-type": "application/pdf" } })]);
-  expect(await run({ op: "pdf_begin" })).toEqual({ ok: true, is_pdf: true, status: 200, content_type: "application/pdf", bytes: body.length, chunks: 3 });
-  expect(calls).toEqual([{ url: pageURL, init: { credentials: "include", cache: "force-cache" } }]);
+  expect(await run(pdfRead())).toEqual({ ok: true, is_pdf: true, status: 200, content_type: "application/pdf", bytes: body.length, chunks: 3 });
+  expect(calls).toEqual([{ url: pageURL, init: { credentials: "include", cache: "force-cache", signal: expect.any(AbortSignal) } }]);
   const parts: Buffer[] = [];
   for (let index = 0; index < 3; index++) {
-    const chunk = await run({ op: "pdf_chunk", index });
+    const chunk = await run({ op: "pdf_chunk", save: "paper", index });
     if (!("base64" in chunk)) throw new Error(JSON.stringify(chunk));
     parts.push(Buffer.from(chunk.base64, "base64"));
   }
   expect(parts.map(part => part.length)).toEqual([1 << 20, 1 << 20, 0.5 * (1 << 20)]);
   expect(Buffer.concat(parts).equals(Buffer.from(body))).toBe(true);
-  expect(await run({ op: "pdf_chunk", index: 3 })).toEqual({ ok: false, reason: "invalid" });
-  expect(await run({ op: "pdf_end" })).toEqual({ ok: true });
-  expect(await run({ op: "pdf_chunk", index: 0 })).toEqual({ ok: false, reason: "no_pdf" });
+  expect(await run({ op: "pdf_chunk", save: "paper", index: 3 })).toEqual({ ok: false, reason: "invalid" });
+  expect(await run({ op: "pdf_end", save: "paper" })).toEqual({ ok: true });
+  expect(await run({ op: "pdf_chunk", save: "paper", index: 0 })).toEqual({ ok: false, reason: "no_pdf" });
+});
+
+test("pdf_begin aborts a stalled fetch without a retry; its late reply and pdf_end cannot replace or drop the next PDF", async () => {
+  const win = setup();
+  const late = Promise.withResolvers<Response>();
+  const calls = mockFetch([() => late.promise, () => new Response("%PDF-new")]);
+  let expire: (() => void) | undefined;
+  patch(win, "setTimeout", (fn: () => void) => { expire = fn; return 1; });
+  patch(win, "clearTimeout", () => { expire = undefined; });
+  const first = run(pdfRead("first"));
+  expire!();
+  expect(await first).toEqual({ ok: false, reason: "fetch_failed" });
+  expect(calls[0]?.init?.signal?.aborted).toBe(true);
+  expect(calls).toHaveLength(1);
+  expect(await run(pdfRead("second"))).toMatchObject({ ok: true, is_pdf: true });
+  const cancelled = Promise.withResolvers<void>();
+  late.resolve(new Response(new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode("%PDF-old")); },
+    cancel() { cancelled.resolve(); },
+  })));
+  await cancelled.promise;
+  await run({ op: "pdf_end", save: "first" });
+  expect(await run({ op: "pdf_chunk", save: "first", index: 0 })).toEqual({ ok: false, reason: "no_pdf" });
+  expect(await run({ op: "pdf_chunk", save: "second", index: 0 })).toEqual({ ok: true, base64: btoa("%PDF-new") });
+  await run({ op: "pdf_end", save: "second" });
+  expect(expire).toBeUndefined();
+});
+
+test("pdf_end stops a stalled body read even when stream cancellation does not settle", async () => {
+  setup();
+  const reading = Promise.withResolvers<void>();
+  const cancelled = Promise.withResolvers<void>();
+  const calls = mockFetch([() => new Response(new ReadableStream<Uint8Array>({
+    pull() { reading.resolve(); },
+    cancel() { cancelled.resolve(); return Promise.withResolvers<void>().promise; },
+  }, { highWaterMark: 0 }))]);
+  const first = run(pdfRead());
+  await reading.promise;
+  await run({ op: "pdf_end", save: "paper" });
+  await cancelled.promise;
+  expect(await first).toEqual({ ok: false, reason: "fetch_failed" });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.init?.signal?.aborted).toBe(true);
+  expect(await run({ op: "pdf_chunk", save: "paper", index: 0 })).toEqual({ ok: false, reason: "no_pdf" });
 });
 
 test("pdf_begin on an HTML body keeps nothing; a failed first fetch is retried once with the default cache", async () => {
   setup();
   const html = () => new Response("<html><body>Sign in</body></html>", { headers: { "content-type": "text/html; charset=utf-8" } });
   const htmlCalls = mockFetch([html, html]);
-  expect(await run({ op: "pdf_begin" })).toEqual({ ok: true, is_pdf: false, status: 200, content_type: "text/html; charset=utf-8", bytes: 33, chunks: 0 });
+  expect(await run(pdfRead())).toEqual({ ok: true, is_pdf: false, status: 200, content_type: "text/html; charset=utf-8", bytes: 33, chunks: 0 });
   expect(htmlCalls.map(call => call.init?.cache)).toEqual(["force-cache", "default"]);
-  expect(await run({ op: "pdf_chunk", index: 0 })).toEqual({ ok: false, reason: "no_pdf" });
+  expect(await run({ op: "pdf_chunk", save: "paper", index: 0 })).toEqual({ ok: false, reason: "no_pdf" });
 
   const body = pdfBody(1000);
   const calls = mockFetch([() => { throw new TypeError("Failed to fetch"); }, () => new Response(body)]);
-  expect(await run({ op: "pdf_begin" })).toMatchObject({ ok: true, is_pdf: true, bytes: 1000, chunks: 1 });
-  expect(calls.map(call => call.init)).toEqual([{ credentials: "include", cache: "force-cache" }, { credentials: "include", cache: "default" }]);
+  expect(await run(pdfRead())).toMatchObject({ ok: true, is_pdf: true, bytes: 1000, chunks: 1 });
+  expect(calls.map(call => call.init)).toEqual([
+    { credentials: "include", cache: "force-cache", signal: expect.any(AbortSignal) },
+    { credentials: "include", cache: "default", signal: expect.any(AbortSignal) },
+  ]);
 
   mockFetch([() => { throw new TypeError("Failed to fetch"); }, () => { throw new TypeError("Failed to fetch"); }]);
-  expect(await run({ op: "pdf_begin" })).toEqual({ ok: false, reason: "fetch_failed" });
-  expect(await run({ op: "pdf_chunk", index: 0 })).toEqual({ ok: false, reason: "no_pdf" });
+  expect(await run(pdfRead())).toEqual({ ok: false, reason: "fetch_failed" });
+  expect(await run({ op: "pdf_chunk", save: "paper", index: 0 })).toEqual({ ok: false, reason: "no_pdf" });
 });
 
 test("pdf_begin refuses a body above 100 MiB", async () => {
@@ -809,12 +857,12 @@ test("pdf_begin refuses a body above 100 MiB", async () => {
     pull(controller) { if (sent++ < 101) controller.enqueue(mebibyte); else controller.close(); },
   }));
   const calls = mockFetch([stream]);
-  expect(await run({ op: "pdf_begin" })).toEqual({ ok: false, reason: "too_large" });
+  expect(await run(pdfRead())).toEqual({ ok: false, reason: "too_large" });
   expect(calls).toHaveLength(1);
   expect(sent).toBeLessThan(103);
   mockFetch([() => new Response("x", { headers: { "content-length": String(101 * (1 << 20)) } })]);
-  expect(await run({ op: "pdf_begin" })).toEqual({ ok: false, reason: "too_large" });
-  expect(await run({ op: "pdf_chunk", index: 0 })).toEqual({ ok: false, reason: "no_pdf" });
+  expect(await run(pdfRead())).toEqual({ ok: false, reason: "too_large" });
+  expect(await run({ op: "pdf_chunk", save: "paper", index: 0 })).toEqual({ ok: false, reason: "no_pdf" });
 });
 
 test("pdf_begin with an observed link fetches the link's full address and checks the revision", async () => {
@@ -822,10 +870,11 @@ test("pdf_begin with an observed link fetches the link's full address and checks
   const observation = await observe();
   const id = find(observation, "Download PDF").id;
   const calls = mockFetch([() => new Response(pdfBody(100))]);
-  expect(await run({ op: "pdf_begin", id, revision: observation.revision })).toMatchObject({ ok: true, is_pdf: true, chunks: 1 });
+  expect(await run({ ...pdfRead(), id, revision: observation.revision })).toMatchObject({ ok: true, is_pdf: true, chunks: 1 });
   expect(calls[0]!.url).toBe("https://publisher.example/doi/pdf/10.1234/abc?download=QSECRET2#page=3");
   win.document.querySelector("main")!.insertAdjacentHTML("beforeend", "<button>Changed</button>");
-  expect(await run({ op: "pdf_begin", id, revision: observation.revision })).toEqual({ ok: false, reason: "stale" });
+  expect(await run({ ...pdfRead(), id, revision: observation.revision })).toEqual({ ok: false, reason: "stale" });
+  await run({ op: "pdf_end", save: "paper" });
   expect(calls).toHaveLength(1);
 });
 

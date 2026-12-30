@@ -228,6 +228,47 @@ test("a PDF tab is observed, and save_pdf makes its 2.5 MiB PDF the job's one tr
   expect(JSON.stringify(h.frames)).not.toContain("QSECRET");
 });
 
+test("save_pdf reconciles a completed ID without onChanged and a late delta cannot report it twice", async () => {
+  const h = await harness({ fetch: async () => pdfResponse(pdfBody(4096)) });
+  pdfTab(h);
+  await h.answer(await firstDecision(h), { kind: "save_pdf" });
+  await h.paused();
+  h.downloads.items.set(901, { ...h.downloads.items.get(901)!, state: "complete", fileSize: 4096, mime: "application/pdf" });
+  await h.tick();
+  const result = await h.request("provider_drive_epoch_result_request");
+  expect(result.payload).toMatchObject({ ...epoch, outcome: "success" });
+  expect(h.offscreen.open).toBe(false);
+  // The daemon has not answered. The file handler owns the result now.
+  await h.tick();
+  await h.loopEnded();
+  released(h);
+  await h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+  await h.settle();
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
+  expect(h.of("download_started").map(frame => frame.payload["download_id"])).toEqual([901]);
+  expect(h.of("download_complete").map(frame => frame.payload)).toEqual([{
+    download_id: 901, filename: jobDownloadFilename(jobID).split("/").pop(), size_bytes: 4096,
+    producer: { effect_kind: "generic_drive", ...epoch },
+  }]);
+  expect(gates(h)).toHaveLength(0);
+});
+
+for (const ending of ["html", "interrupted"] as const)
+  test(`a quick ${ending} record without onChanged returns the receipt to the same agent`, async () => {
+    const h = await harness({ fetch: async () => pdfResponse(pdfBody(4096)) });
+    pdfTab(h);
+    await h.answer(await firstDecision(h), { kind: "save_pdf" });
+    await h.paused();
+    h.downloads.items.set(901, { ...h.downloads.items.get(901)!, state: ending === "html" ? "complete" : "interrupted", mime: "text/html" });
+    const second = await h.decisionAfterWaits(2);
+    expect(history(second)).toEqual(["save_pdf -> download started",
+      ending === "html" ? "download -> not a PDF (text/html)" : "download -> interrupted"]);
+    expect(h.offscreen.open).toBe(false);
+    expect(h.job()?.generic_drive_epoch?.in_flight_download_id).toBeUndefined();
+    expect(h.of("provider_drive_epoch_result_request")).toHaveLength(0);
+    await end(h, second);
+  });
+
 test("save_pdf at the page's 100 MiB cap is saved; one byte more is a history line", async () => {
   const h = await harness({ fetch: async () => pdfResponse(pdfBody(AGENT_PDF_MAX_BYTES)) });
   pdfTab(h);
@@ -866,6 +907,94 @@ test("open on a new-tab link to a PDF: the next observation is the child's PDF, 
   expect(h.tabs.created).toHaveLength(1);
   expect(JSON.stringify(h.frames)).not.toContain("SIGNED");
 });
+
+test("a pending child save frees the drive for a queued paper even if the exact search hangs, then delivers once", async () => {
+  const h = await harness({ workWindow: true, html: docview, sites: { [media]: '<embed type="application/pdf" src="about:blank">' },
+    fetch: async () => pdfResponse(pdfBody(4096)) });
+  h.setBeforePage((_request, tab) => {
+    if (tab !== tabID) Object.defineProperty(h.pages.get(tab)!.document, "contentType", { value: "application/pdf", configurable: true });
+  });
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "open", control: controlID(first, "Download PDF") });
+  const second = await h.decision(2);
+  const child = h.tabs.list().find(tab => tab.url === media)!.id!;
+  const peer = "job_receipt_peer", peerURL = "https://queued.example/article";
+  await h.inbound("job_offer", { openurl: peerURL, provider_hosts: ["queued.example"], access_mode: "delegated",
+    expires_at: "2030-01-01T00:00:00Z", requires_auth: false }, true, peer);
+  await until(() => h.backend.store.activeJobs.some(job => job.job_id === peer));
+  expect(h.backend.store.activeJobs.find(job => job.job_id === peer)?.tab_id).toBe(-1);
+  await h.answer(second, { kind: "save_pdf" });
+  await h.paused();
+  const search = h.downloads.search.bind(h.downloads);
+  const stalled = Promise.withResolvers<DownloadItemLike[]>();
+  h.downloads.search = query => query.id === 901 ? stalled.promise : search(query);
+  await h.tick();
+  h.advance(4_000);
+  await h.tick();
+  await h.loopEnded();
+  await until(() => h.drives().has(peer));
+  expect(h.tabs.created.map(tab => tab.url)).toEqual([media, peerURL]);
+  expect(h.drives().has(jobID)).toBe(false);
+  expect(h.tabs.snapshot(child)?.url).toBe(media);
+  expect(h.offscreen.open).toBe(true);
+  expect(h.job()).toMatchObject({ download_initiated: true, parked_with_tab: true, generic_drive_epoch: { ...epoch, in_flight_download_id: 901 } });
+  expect(track(h)?.ids).toEqual(new Set([901]));
+  await h.classify();
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(0);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(2);
+  expect(h.downloads.started).toHaveLength(1);
+  expect(gates(h)).toHaveLength(0);
+
+  h.downloads.search = search;
+  h.downloads.items.set(901, { ...h.downloads.items.get(901)!, state: "complete", fileSize: 4096, mime: "application/pdf" });
+  const completed = h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+  expect((await h.settle()).payload).toMatchObject({ ...epoch, outcome: "success" });
+  await completed;
+  stalled.resolve([{ id: 901, state: "interrupted" }]);
+  await flush();
+  expect(h.of("download_complete").map(frame => frame.payload["download_id"])).toEqual([901]);
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
+  expect(h.downloads.removedFiles).toEqual([]);
+  expect(h.drives().has(peer)).toBe(true);
+  expect(h.offscreen.open).toBe(false);
+});
+
+for (const ending of ["complete", "interrupted", "html", "superseded"] as const)
+  test(`a detached download (${ending}) reconciles only its own epoch and never restarts an action`, async () => {
+    const h = await harness({ html: declaredPage });
+    const first = await firstDecision(h);
+    await h.answer(first, { kind: "open", control: controlID(first, "Download PDF") });
+    await h.tick();
+    h.advance(4_000);
+    await h.tick();
+    await h.loopEnded();
+    released(h);
+    expect(h.job()?.generic_drive_epoch?.in_flight_download_id).toBe(901);
+    expect(h.of("provider_drive_epoch_result_request")).toHaveLength(0);
+    expect(h.of("download_complete")).toHaveLength(0);
+    if (ending === "superseded") {
+      await h.update(store => ({ ...store, activeJobs: store.activeJobs.map(job => ({ ...job,
+        generic_drive_epoch: { ...epoch, ordinal: 1, attempt_count: 0 }, download_initiated: false })) }));
+    }
+    h.downloads.items.set(901, { ...h.downloads.items.get(901)!, state: ending === "interrupted" ? "interrupted" : "complete",
+      fileSize: 4096, mime: ending === "html" ? "text/html" : "application/pdf" });
+    // There was no state delta. The next exact read must suffice.
+    await h.expire(5_000);
+    if (ending === "superseded") {
+      await h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+      expect(h.of("provider_drive_epoch_result_request")).toHaveLength(0);
+      expect(h.job()?.generic_drive_epoch?.ordinal).toBe(1);
+    } else {
+      const result = await h.settle();
+      expect(result.payload).toMatchObject({ ...epoch,
+        outcome: ending === "interrupted" ? "cancelled" : ending === "html" ? "html" : "success" });
+    }
+    expect(h.of("download_complete").map(frame => frame.payload["download_id"])).toEqual(ending === "complete" ? [901] : []);
+    expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+    expect(h.of("provider_drive_epoch_start_request")).toHaveLength(1);
+    expect(h.downloads.started).toEqual([fileDownload]);
+    expect(gates(h)).toHaveLength(0);
+  });
 
 test("open repeated on the same new-tab link with no change ends the attempt at the third repeat; the one child tab is reused, then closed", async () => {
   // The address answers with the same document page again, as a media link

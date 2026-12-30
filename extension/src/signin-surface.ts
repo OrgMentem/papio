@@ -205,8 +205,8 @@ export interface SignInLifecycleContext {
    * implementation awaits a correlated daemon reply, which can only arrive
    * through the inbound chain, so the lifecycle must never wait on it. */
   reissueRoute(jobID: string, tabID: number, fence: SignInReissueFence): void;
-  /** Run a held daemon offer now. */
-  wakeOffer(jobID: string): void;
+  /** Ask the gates again, with one queue drain for the whole return. */
+  wakeOffers(jobIDs: readonly string[]): void;
 }
 
 /** Why an offer may not open a tab yet. */
@@ -385,10 +385,12 @@ export class SignInLifecycle {
    * while every browser window is minimized, waits and opens when they are
    * back. A surface the operator closed stays closed until they ask for it. */
   async offerGate(jobID: string): Promise<OfferGate> {
+    // The operator may close the surface while the browser reads its windows.
+    const present = await this.operatorPresent();
     const record = await this.get(jobID);
     if (record?.explicit_open === true) return "open";
     if (record?.phase === "closed") return "closed";
-    return (await this.operatorPresent()) ? "open" : "presence";
+    return present ? "open" : "presence";
   }
 
   /** An offer is waiting for the operator. Durable, so a worker death does
@@ -520,7 +522,7 @@ export class SignInLifecycle {
         }
       }
     });
-    for (const jobID of wake) this.ctx.wakeOffer(jobID);
+    if (wake.length) this.ctx.wakeOffers(wake);
     for (const item of reissue)
       this.ctx.reissueRoute(item.jobID, item.tabID, item.fence);
   }
@@ -600,17 +602,21 @@ export class SignInLifecycle {
     });
   }
 
-  /** A browser window gained focus. Its active tab is in front of the
-   * operator, and a window that was not on screen may now be: a held offer
-   * asks the gate again (and is held again if the answer is still no). */
-  async windowFocused(windowID: number): Promise<void> {
-    if (windowID < 0) return;
-    const held = await this.serialize((records) =>
+  /** A window can return without focus or an idle transition. A visibility
+   * hint is not attention and must not re-issue a sign-in in progress. */
+  heldOffers(): Promise<string[]> {
+    return this.serialize((records) =>
       Object.values(records)
         .filter((record) => record.phase === "offered")
         .map((record) => record.job_id),
     );
-    for (const jobID of held) this.ctx.wakeOffer(jobID);
+  }
+
+  /** Only focus also tells us which tab the operator brought forward. */
+  async windowFocused(windowID: number): Promise<void> {
+    if (windowID < 0) return;
+    const held = await this.heldOffers();
+    if (held.length) this.ctx.wakeOffers(held);
     const query = this.deps.tabs.query;
     if (query === undefined) return;
     let active: TabInfo[];

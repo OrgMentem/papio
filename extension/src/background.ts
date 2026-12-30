@@ -1533,6 +1533,8 @@ export interface BridgeDeps {
     getAll?(): Promise<WindowInfo[]>;
     /** A window gained focus (`-1` when none has it). */
     onFocusChanged?: Listenable<[number]>;
+    onCreated?: Listenable<[WindowInfo]>;
+    onBoundsChanged?: Listenable<[WindowInfo]>;
   };
   /** chrome.idle (`idle` permission; Firefox has it too). Presence: the
    * operator is at the computer or is not. Absent means presence is unknown,
@@ -1772,7 +1774,7 @@ interface AdapterDownload {
 }
 interface DownloadTrack {
   ids: Set<number>;
-  /** Only the download ID returned by this API call can join the track. */
+  /** Only the exact ID can join an API download or a detached receipt. */
   apiBound?: true;
   completion?: "waiting" | "settled" | { refresh: boolean };
   ambiguous: boolean;
@@ -1822,6 +1824,11 @@ interface DownloadTrack {
    * loop writes a history line and asks again instead of ending the attempt.
    * The hook re-arms the track. */
   agentV2?: (event: AgentV2DownloadEvent) => void;
+  /** A v2 receipt can outlive the loop and its local drive, never its owner. */
+  agentReceipt?: {
+    generation: number; holderGeneration: number | undefined; tabID: number; doi: string | undefined;
+    drive: HandoffDrive | undefined; child?: number;
+  };
   /** v2: the document a dispatched action came from. Chrome may omit a
    * download's tabId, so its referrer and start time bind it here. The
    * referrer must be the document address, or its bare origin only when no
@@ -1969,8 +1976,12 @@ const AGENT_V2_CALL_MS = 20_000;
 const AGENT_V2_NAVIGATION_MS = 45_000;
 /** v1's grace for a click that names a download to produce its receipt. */
 const AGENT_V2_DOWNLOAD_GRACE_MS = 45_000;
-/** Reading a large PDF in the page, or one of its chunks. */
-const AGENT_V2_PDF_READ_MS = 120_000;
+/** Once Chrome has an ID, only a quick failure needs the agent's page.
+ * A slower transfer keeps its own epoch, not the local drive. */
+const AGENT_V2_RECEIPT_MS = 5_000;
+/** One budget for fetching a large PDF, waiting for the offscreen document
+ * and transferring all its chunks. No turn or chunk renews it. */
+const AGENT_V2_PDF_PREPARE_MS = 120_000;
 /** A follow-up after a stop (outcome, park, sign-in wait) gets this long. */
 const AGENT_V2_FOLLOW_UP_MS = 60_000;
 /** Longest a saved PDF's blob lives when its download never ends. */
@@ -4024,7 +4035,7 @@ export class Bridge {
       jobExists: (jobID) => findByJob(this.store, jobID) !== undefined,
       reissueRoute: (jobID, tabID, fence) =>
         this.signInEvent(this.decideSignInReissue(jobID, tabID, fence)),
-      wakeOffer: (jobID) => this.wakeHeldOffer(jobID),
+      wakeOffers: (jobIDs) => this.signInEvent(this.wakeHeldOffers(jobIDs)),
     });
     this.workerEpoch = deps.randomUUID().replace(/-/g, "");
     this.pageBulkRecovery =
@@ -7807,10 +7818,12 @@ export class Bridge {
           continue;
         }
         const offer = this.permissionOffers.get(request.jobID);
-        if (
-          !this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job)) &&
-          (await this.signIn.presenceGate(request.jobID)) !== "open"
-        ) {
+        const present = await this.presenceAllowsHandoff(job);
+        if (this.port !== port || !this.holderRole()) return;
+        if (this.handoffDriveQueue[0] !== request || findByJob(this.store, request.jobID) !== job ||
+            !this.institutionalAuthGateOpen() || this.signInLatched(job) || this.controlWithholds(job)) continue;
+        if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT) break;
+        if (!present) {
           // ADR-0028 amendment 2026-10-14 item 2: a sign-in surface is not
           // created while the operator is away, unless the institution's
           // session is known to be live. The entry keeps its place in
@@ -7818,8 +7831,6 @@ export class Bridge {
           // stalled by it) and is held durably; the return wakes this drain.
           if (offer) this.reportQueueHold(request.jobID, "presence", offer);
           observed.add(request.jobID);
-          await this.signIn.holdOffer(request.jobID);
-          await this.recheckPresenceHold(request.jobID);
           if (!dequeue()) continue;
           this.handoffDriveQueue.push(request);
           this.queuedDriveJobIDs.add(request.jobID);
@@ -12589,16 +12600,17 @@ export class Bridge {
       // One unresolved sign-in per institution: the candidate waits; the end
       // of the other sign-in wakes it (wakeSignInSiblings).
       if (gatedJob !== undefined && (await this.materializationLatched(gatedJob))) return;
-      const gate = await this.signIn.offerGate(jobID);
-      if (gate === "closed") return;
-      if (
-        gate === "presence" &&
-        !(gatedJob !== undefined && this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(gatedJob)))
-      ) {
+      const origin = gatedJob && this.jobInstitutionOrigin(gatedJob);
+      let gate = await this.signIn.offerGate(jobID);
+      if (gate === "presence" && !this.sessionLiveWaivesPresence(origin)) {
         await this.signIn.holdOffer(jobID);
-        await this.recheckPresenceHold(jobID);
-        return;
+        // A return can precede the write. Consume one fresh answer here,
+        // not a recursive wake. A new close always outranks a waiver.
+        gate = await this.signIn.offerGate(jobID);
       }
+      if (gate === "closed" || (gate === "presence" && !this.sessionLiveWaivesPresence(origin))) return;
+      if (!this.holderRole() || this.materializationCorrelation(jobID)?.candidate_id !== gated.candidate_id ||
+          (gatedJob !== undefined && (await this.materializationLatched(gatedJob)))) return;
     }
     if (this.materializationRuns.has(jobID)) {
       this.materializationReruns.add(jobID);
@@ -13026,7 +13038,7 @@ export class Bridge {
     await this.upsertJobWithoutOffer(candidateJob);
     const nameRestored = this.rememberInstitutionName(jobID, payload["institution_name"]);
     if (nameRestored && boundSurfaceTabID >= 0)
-      void this.recheckSageAccess(candidateJob).catch(() => console.error("papio: publisher access check failed"));
+      void this.recheckPublisherAccess(candidateJob).catch(() => console.error("papio: publisher access check failed"));
     if (loginEntityID !== undefined && loginEntityID.length > 0)
       this.loginEntityIDs.set(jobID, loginEntityID);
     if (proquestAccountID !== undefined && proquestAccountID.length > 0)
@@ -15580,6 +15592,11 @@ export class Bridge {
     this.deps.windows?.onFocusChanged?.addListener((windowID) => {
       this.signInEvent(this.signIn.windowFocused(windowID));
     });
+    const windowVisible = (win: WindowInfo): void => {
+      if (win.state !== "minimized") this.signInEvent(this.wakeHeldOffers());
+    };
+    this.deps.windows?.onCreated?.addListener(windowVisible);
+    this.deps.windows?.onBoundsChanged?.addListener(windowVisible);
     if (this.isFirefox()) {
       // Firefox's blocking listener must be registered in the event page's
       // first turn, and a child tab is armed as soon as it exists; see
@@ -15941,8 +15958,12 @@ export class Bridge {
     // Queued releases run only against a live network, and only after the
     // probe above has been kicked off — release-then-probe was the wake
     // ordering that drove tabs into dead networks.
-    if (this.deps.online?.() ?? true)
+    if (this.deps.online?.() ?? true) {
+      // The ordinary sweeps below cover both handoff queues, but URL-free
+      // candidates have no fallback timer if the browser missed a return.
+      if (this.store.materializations) this.signInEvent(this.wakeHeldOffers(undefined, true));
       await this.releaseExpiredQueuedHandoffs();
+    }
     // A solved challenge must retire its own ask. Clearing it depends on
     // assessing the tab again, and until now the ONLY trigger was a single
     // tabs.onUpdated event for that exact tab - so if the worker was asleep
@@ -16619,12 +16640,17 @@ export class Bridge {
     return age >= 0 && age <= AUTH_EVIDENCE_TTL_MS;
   }
 
+  // A sign-out or a lost permission invalidates even the first landing
+  // still being read, when there is no stored evidence to remove yet.
+  private readonly authRevocations = new Map<string, number>();
+
   /** A committed probe says this origin is no longer authenticated, so its
    * evidence must stop authorizing releases immediately rather than idling
    * out over the TTL. Wired to keepalive's onOriginAuthenticationChanged,
    * which fires only on a real committed change — never on a preserved
    * verdict, so a closed tab or an unreadable page cannot revoke. */
   async revokeAuthEvidence(origin: string): Promise<void> {
+    this.authRevocations.set(origin, (this.authRevocations.get(origin) ?? 0) + 1);
     await this.ready;
     if (this.store.authEvidenceByOrigin?.[origin] === undefined) return;
     await this.update((s) => {
@@ -17102,12 +17128,17 @@ export class Bridge {
     void this.drainPendingDirectGets();
     void this.drainPendingPdfGrabRequests();
   }
-  private drainPendingMaterializations(): void {
-    if (this.effectGovernorOwner !== undefined) return;
-    const next = this.pendingMaterializationEffects.values().next();
-    if (next.done) return;
-    this.pendingMaterializationEffects.delete(next.value);
-    this.scheduleMaterialization(next.value, true);
+  private async drainPendingMaterializations(): Promise<void> {
+    // A waiter can meet a wall, lose presence or close before its turn.
+    // It then takes no permit, so there will be no release to wake the next
+    // candidate. Try each waiter at most once on this wake.
+    let remaining = this.pendingMaterializationEffects.size;
+    while (this.effectGovernorOwner === undefined && remaining-- > 0) {
+      const next = this.pendingMaterializationEffects.values().next();
+      if (next.done) return;
+      this.pendingMaterializationEffects.delete(next.value);
+      await this.scheduleMaterialization(next.value, true);
+    }
   }
   private async drainPendingAuthReloads(): Promise<void> {
     if (this.effectGovernorOwner !== undefined) return;
@@ -17459,13 +17490,13 @@ export class Bridge {
 
   /** A settled article may predate the offer that restores the worker's
    * institution name. Re-read that tab without replaying any page effect. */
-  private async recheckSageAccess(job: ActiveJob): Promise<void> {
+  private async recheckPublisherAccess(job: ActiveJob): Promise<void> {
     if (!this.institutionNames.has(job.job_id) || !this.hasDelegatedAuthority(job) ||
       this.hasLatchedObservation(job.job_id, job.tab_id, "entitled_landing")) return;
     const tab = await this.deps.tabs.get(job.tab_id).catch(() => undefined);
     const live = findByJob(this.store, job.job_id);
     if (tab?.status !== "complete" || !tab.url || !URL.canParse(tab.url) ||
-      new URL(tab.url).hostname !== "journals.sagepub.com" || live?.tab_id !== job.tab_id ||
+      !["journals.sagepub.com", "jamanetwork.com"].includes(new URL(tab.url).hostname) || live?.tab_id !== job.tab_id ||
       (live.status !== "accepted" && live.status !== "awaiting_download") ||
       live.expected?.doi !== job.expected?.doi) return;
     await this.observePublisherAccess(live, tab.url);
@@ -17495,6 +17526,8 @@ export class Bridge {
       if (!doi || !pattern || new RegExp(pattern).exec(url)?.[1]?.toLowerCase() !== doi) return;
     }
     const generation = this.portGeneration;
+    const holder = this.lastKnownBrowserHolderGeneration;
+    const revocation = this.authRevocations.get(origin);
     const grant = this.claimGrants.get(job.job_id);
     const observedAt = this.deps.now();
     const results = await this.within(this.deps.scripting.executeScript({
@@ -17504,11 +17537,18 @@ export class Bridge {
     }), AGENT_V2_CALL_MS, []).catch(() => []);
     const access = results[0]?.result;
     if (access !== "signed_in" && access !== "entitled") return;
+    if (spec.id === "jamanetwork" && access === "entitled") {
+      const challenge = await this.within(this.deps.scripting.executeScript({
+        target: { tabId: job.tab_id }, func: isBotChallenge, args: [null],
+      }), AGENT_V2_CALL_MS, []).catch(() => []);
+      if (challenge[0]?.result !== false) return;
+    }
     if (!(await this.resolverAccessGranted(origin))) return;
     const tab = await this.deps.tabs.get(job.tab_id).catch(() => undefined);
     const live = findByJob(this.store, job.job_id);
     if (tab?.url !== url || tab.status === "loading" || live?.tab_id !== job.tab_id ||
-      generation !== this.portGeneration || !this.holderRole() || !this.hasDelegatedAuthority(live) ||
+      generation !== this.portGeneration || holder !== this.lastKnownBrowserHolderGeneration ||
+      revocation !== this.authRevocations.get(origin) || !this.holderRole() || !this.hasDelegatedAuthority(live) ||
       this.control.isSuspended(spec) || this.institutionNames.get(job.job_id) !== name ||
       this.jobInstitutionOrigin(live) !== origin || live.expected?.doi !== job.expected?.doi ||
       !(live.requires_auth === true || this.libraryRoute(live))) return;
@@ -17535,7 +17575,7 @@ export class Bridge {
       if (wallAt !== undefined && wallAt <= landedAfter) delete signInWallsByOrigin[origin];
       return {
         ...s,
-        lastAuthReturnedAt: observedAt,
+        lastAuthReturnedAt: Math.max(s.lastAuthReturnedAt ?? observedAt, observedAt),
         authEvidenceByOrigin: this.withAuthEvidence(s, origin, observedAt),
         signInWallsByOrigin,
       };
@@ -17659,19 +17699,22 @@ export class Bridge {
       void this.emitClaimObservation(job.job_id, job.tab_id, "auth_returned", true);
       this.noteSignInReturned(job.job_id);
     }
+    const generation = this.portGeneration;
+    const holder = this.lastKnownBrowserHolderGeneration;
+    const revocation = this.authRevocations.get(origin);
     await this.keepaliveManager?.noteInstitutionalLanding(
       origin,
       "tracked_auth_return",
     );
     // A publisher can show the article to anyone. Do not let its URL
     // alone clear a wall or waive presence for other papers.
-    if (new URL(rawURL).origin !== origin && !job.ezproxy_origin) return true;
-    if (
-      !this.holderRole() ||
-      !(await this.resolverAccessGranted(origin))
-    ) {
-      return true;
-    }
+    const landing = new URL(rawURL);
+    if (landing.origin !== origin && !proxyPublisher(landing, job.ezproxy_origin)) return true;
+    if (!this.holderRole() || !(await this.resolverAccessGranted(origin))) return true;
+    const live = findByJob(this.store, job.job_id);
+    if (generation !== this.portGeneration || holder !== this.lastKnownBrowserHolderGeneration || !this.holderRole() ||
+      revocation !== this.authRevocations.get(origin) || live?.tab_id !== job.tab_id || live.requires_auth !== true ||
+      this.jobInstitutionOrigin(live) !== origin || live.ezproxy_origin !== job.ezproxy_origin) return true;
     await this.recordEntitledLanding(origin, job.job_id, now, landedAfter);
     await this.reloadAuthenticationHandoffs(origin);
     return true;
@@ -18202,12 +18245,14 @@ export class Bridge {
     inScope: (job: ActiveJob) => boolean,
     stop?: QueueHoldReason,
     observed?: ReadonlySet<string>,
+    operatorAway = false,
   ): void {
     if (!this.queueHoldsNegotiated()) return;
     for (const job of this.store.activeJobs) {
       if (job.status !== "queued" || job.engagement_required === true ||
           observed?.has(job.job_id) || !this.permissionOffers.get(job.job_id)?.queued || !inScope(job)) continue;
-      const own = this.queuedJobHold(job, undefined, !this.pendingForcedReleases.has(job.job_id));
+      const presence = operatorAway && this.permissionOffers.get(job.job_id)?.hold === "presence";
+      const own = this.queuedJobHold(job, presence ? "presence" : undefined, !this.pendingForcedReleases.has(job.job_id));
       // The paper that fills the slot or the lane usually also holds the lease.
       const reason = own === undefined || own === "provider_lease" ? (stop ?? own) : own;
       if (reason !== undefined) this.reportQueueHold(job.job_id, reason);
@@ -18243,36 +18288,51 @@ export class Bridge {
     }
   }
 
-  /** Ask a held offer's gates again, as a candidate and as a queued handoff. */
-  private wakeHeldOffer(jobID: string): void {
-    void this.scheduleMaterialization(jobID, true);
-    void this.releaseHeldHandoffs();
+  /** A browser wake is a hint, never authority. Only re-ask outstanding
+   * candidates; a running claim does not need a replay. The two handoff
+   * queues share one drain, even when many papers waited for this return. */
+  private async wakeHeldOffers(jobIDs?: readonly string[], candidatesOnly = false): Promise<void> {
+    await this.ready;
+    await this.surfaceReady;
+    const held = jobIDs ?? await this.signIn.heldOffers();
+    if (!this.hasCurrentHello() || !this.holderRole() || this.deps.online?.() === false) return;
+    let drain = false;
+    for (const jobID of held) {
+      const candidate = this.materializationCorrelation(jobID);
+      if (candidate && candidate.tab_id < 0 && Date.parse(candidate.candidate_expires_at) > this.deps.now() &&
+          !this.materializationRuns.has(jobID) && !this.pendingMaterializationEffects.has(jobID))
+        void this.scheduleMaterialization(jobID);
+      if (candidatesOnly) continue;
+      if (this.queuedDriveJobIDs.has(jobID)) drain = true;
+      const job = findByJob(this.store, jobID);
+      if (job?.status !== "queued" || job.engagement_required || !this.offerURLs.has(jobID)) continue;
+      // The worker can miss the fallback timer too. Do not restart the wait
+      // or force any other institution's jobs on this return.
+      if (job.offered_at + QUEUED_HANDOFF_RELEASE_MS <= this.deps.now())
+        this.pendingForcedReleases.add(jobID);
+      drain = true;
+    }
+    if (drain) await this.releaseQueuedHandoffs();
   }
 
-  /** Call after a presence hold is recorded. The operator can return, or the
-   * session can prove live, between the gate's reading and that record; that
-   * wake found nothing held and does not repeat. Ask once more. Only a gate
-   * that would now pass wakes the offer, so a hold cannot spin, and the wake
-   * still meets every other gate, including the operator's own close. */
+  /** The return or the institution's clearance can race the hold write.
+   * Recheck once in the same pass: a changing idle answer must not enqueue
+   * an unbounded chain of drains. Initial offers already wrote their hold. */
+  private async presenceAllowsHandoff(job: ActiveJob, held = false): Promise<boolean> {
+    if (this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job))) return true;
+    if (!held) {
+      if ((await this.signIn.presenceGate(job.job_id)) === "open") return true;
+      if (findByJob(this.store, job.job_id) !== job) return false;
+      await this.signIn.holdOffer(job.job_id);
+    }
+    return (await this.signIn.presenceGate(job.job_id)) === "open" ||
+      this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job));
+  }
+
   private async recheckPresenceHold(jobID: string): Promise<void> {
     const job = findByJob(this.store, jobID);
-    if (
-      (job !== undefined && this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job))) ||
-      (await this.signIn.presenceGate(jobID)) === "open"
-    )
-      this.wakeHeldOffer(jobID);
-  }
-
-  /** The operator is back: run every held offer's drain. Evidence, presence
-   * and the drive slot are all re-checked there; a wake only asks. */
-  private async releaseHeldHandoffs(): Promise<void> {
-    try {
-      await this.ready;
-      await this.surfaceReady;
-      await this.releaseQueuedHandoffs();
-    } catch (error) {
-      console.error("papio: held handoff release failed", error);
-    }
+    if (job && await this.presenceAllowsHandoff(job, true))
+      this.signInEvent(this.wakeHeldOffers([jobID]));
   }
 
   private async drainQueuedHandoffs(
@@ -18342,7 +18402,14 @@ export class Bridge {
         runnable(job) && this.hasHandoffReleaseEvidence(jobOrigin(job), job.requires_auth),
     );
     if (!forceProvider && !anyQueuedEligible && this.pendingForcedReleases.size === 0) {
-      this.reportQueuedHolds(matchesOrigin);
+      // An unrelated wake with no evidence did not establish that the
+      // operator returned. Do not replace a real absence on that basis.
+      if (this.queueHoldsNegotiated()) {
+        const held = this.store.activeJobs.some(job =>
+          this.permissionOffers.get(job.job_id)?.hold === "presence" && matchesOrigin(job));
+        const absent = held && !(await this.signIn.operatorPresent());
+        this.reportQueuedHolds(matchesOrigin, undefined, undefined, absent);
+      }
       return;
     }
     try {
@@ -18422,8 +18489,7 @@ export class Bridge {
           if (
             candidate.requires_auth === true &&
             !forceProvider &&
-            !this.sessionLiveWaivesPresence(jobOrigin(candidate)) &&
-            (await this.signIn.presenceGate(jobID)) !== "open"
+            !(await this.presenceAllowsHandoff(candidate))
           ) {
             // ADR-0028 amendment 2026-10-14 item 2: no sign-in tab while the
             // operator is away, unless the institution's session is known to
@@ -18433,10 +18499,6 @@ export class Bridge {
             // did not decline anything.
             observed.add(jobID);
             if (offer) this.reportQueueHold(jobID, "presence", offer);
-            if (findByJob(this.store, jobID) === candidate) {
-              await this.signIn.holdOffer(jobID);
-              await this.recheckPresenceHold(jobID);
-            }
             continue;
           }
           if (this.challengeCooldownActiveForHosts(candidate.provider_hosts)) {
@@ -18455,17 +18517,18 @@ export class Bridge {
         // An explicit open, in contrast, never substitutes a different job.
         if (selected === undefined) {
           if (forceProvider) return;
-          const auth = await this.signInMayOpenNow(matchesOrigin);
+          // A due paper was already judged above, without needing evidence.
+          // Do not ask about its presence a second time in the same pass.
+          const auth = await this.signInMayOpenNow(job => !observed.has(job.job_id) && matchesOrigin(job));
           for (const job of this.store.activeJobs) {
-            if (!matchesOrigin(job) || job.status !== "queued" || job.engagement_required === true ||
-                deferred?.has(this.providerKeyForJob(job))) continue;
+            if (observed.has(job.job_id) || !matchesOrigin(job) || job.status !== "queued" ||
+                job.engagement_required === true || deferred?.has(this.providerKeyForJob(job))) continue;
             const reason = this.queuedJobHold(job, auth);
             if (reason === undefined) {
               selected = job;
               break;
             }
-            // A due paper was already judged above, without needing evidence.
-            if (!observed.has(job.job_id)) hold(job.job_id, reason);
+            hold(job.job_id, reason);
           }
         }
         if (selected === undefined) return;
@@ -20065,10 +20128,7 @@ export class Bridge {
       institutionOrigin,
       existing,
     );
-    const hasReleaseEvidence = this.hasHandoffReleaseEvidence(
-      offerOrigin,
-      requiresAuth,
-    );
+    const releaseEvidence = () => this.hasHandoffReleaseEvidence(offerOrigin, requiresAuth);
 
     if (
       freshLinks &&
@@ -20112,7 +20172,7 @@ export class Bridge {
     if (
       freshLinks &&
       requiresAuth === true &&
-      (!hasReleaseEvidence || !this.institutionalAuthGateOpen()) &&
+      (!releaseEvidence() || !this.institutionalAuthGateOpen()) &&
       (existing === undefined || existing.tab_id < 0)
     ) {
       const now = this.deps.now();
@@ -20197,7 +20257,7 @@ export class Bridge {
         // The same URL can now pass admission; merely repeating the queued
         // acknowledgement leaves the engagement flag set indefinitely.
         const retryHeld = existing.status === "queued" && existing.engagement_required &&
-          requiresAuth === true && hasReleaseEvidence && this.institutionalAuthGateOpen() &&
+          requiresAuth === true && releaseEvidence() && this.institutionalAuthGateOpen() &&
           !existing.download_initiated && !this.downloads.has(jobID) &&
           !existing.manual_delivery_required && !existing.challenge_blocked &&
           !this.materializationCorrelation(jobID);
@@ -20358,7 +20418,7 @@ export class Bridge {
               console.error("papio: restored job classification failed", e);
             });
           } else if (nameRestored && existing.expected?.doi === expected?.doi) {
-            void this.recheckSageAccess(existing).catch(() => console.error("papio: publisher access check failed"));
+            void this.recheckPublisherAccess(existing).catch(() => console.error("papio: publisher access check failed"));
           }
           return;
         }
@@ -20570,6 +20630,9 @@ export class Bridge {
     // route opened, this one waits queued with its URL.
     const holdForSignIn =
       requiresAuth === true && this.signInLatchedFor(offerOrigin, jobID);
+    // A landing can arrive during the presence read, before this paper is
+    // visible to its scoped drain. Use the evidence that stands now.
+    const hasReleaseEvidence = releaseEvidence();
     const governorQueued =
       !providerParked &&
       !challengeCooldown &&
@@ -20686,9 +20749,17 @@ export class Bridge {
     downloadID: number,
   ): Promise<void> {
     // Native source bytes and browser history remain the user's property.
-    if (this.downloads.get(jobID)?.native !== undefined ||
+    const track = this.downloads.get(jobID);
+    if (track?.native !== undefined ||
       findByJob(this.store, jobID)?.native_download?.download_id === downloadID) return;
-    this.downloads.delete(jobID);
+    // Keep a v2 receipt visible until the hook rearms it or the daemon
+    // answers. Otherwise a tab update can report a lost attempt mid-cleanup.
+    if (track?.agentReceipt) {
+      if (!track.ids.has(downloadID)) return;
+      track.completion = "settled";
+      const child = track.agentReceipt.child;
+      if (child !== undefined) void this.within(this.surfaces.closeOwnedTab(child, "agent-child"), AGENT_V2_CALL_MS, false);
+    } else this.downloads.delete(jobID);
     try {
       await this.deps.downloads.removeFile(downloadID);
     } catch {
@@ -23058,12 +23129,13 @@ export class Bridge {
       return;
     }
     if (permitted && !await permitted()) return;
-    // The SAGE header can hydrate after tabs.onUpdated("complete"). Reuse
+    // The publisher header can hydrate after tabs.onUpdated("complete"). Reuse
     // the planner's bounded settle pass, including when the page has no
     // PDF section and the adapter hands off to the article agent.
     const classified = (plan ?? refused)?.verdict?.kind;
-    if (spec.id === "sage" && disposition === "apply" && (classified === "article" || classified === "unknown")) {
-      await this.recheckSageAccess(currentJob);
+    if ((spec.id === "sage" || spec.id === "jamanetwork") && disposition === "apply" &&
+      (classified === "article" || classified === "unknown")) {
+      await this.recheckPublisherAccess(currentJob);
       if (permitted && !await permitted()) return;
     }
     if (refused !== undefined) {
@@ -24538,6 +24610,7 @@ export class Bridge {
     let bound = { tabID: job.tab_id, url: undefined as URL | undefined };
     let stop = undefined as AgentV2Stop | undefined;
     let downloadEvent = undefined as AgentV2DownloadEvent | undefined;
+    let checkingReceipt: number | undefined;
     let operatorNavigated = false;
     let backRequested = false;
     let openedChild = undefined as number | undefined;
@@ -24807,13 +24880,14 @@ export class Bridge {
       const browserDownloads = await this.within(this.findJobDownloads(jobID), AGENT_V2_CALL_MS, undefined);
       if (!authorized() || browserDownloads === undefined || browserDownloads.some(item => item.state === "in_progress")) return false;
       const armed: DownloadTrack = { ids: new Set(), ambiguous: false, directOffer: false,
+        agentReceipt: { generation, holderGeneration, tabID: job.tab_id, doi: job.expected?.doi, drive },
         generic: { candidates: [], index: 0, epoch } };
       // The loop removes this hook as it ends, so a late event takes the
       // ordinary receipt path.
       armed.agentV2 = (event) => {
         armed.ids.clear();
+        delete armed.completion;
         delete armed.agentSave;
-        this.downloads.set(jobID, armed);
         downloadEvent = event;
       };
       track = armed;
@@ -24827,10 +24901,19 @@ export class Bridge {
     const awaitDownload = async (): Promise<boolean> => {
       record(`${pending?.key ?? "page"} -> download started`);
       pending = undefined;
+      const until = Math.min(deadline, this.deps.now() + AGENT_V2_RECEIPT_MS);
       await setPendingUntil(undefined);
       while (downloadEvent === undefined) {
-        if (!authorized(true) || this.downloads.get(jobID) !== track) return false;
+        if (!track || !authorized(true) || this.downloads.get(jobID) !== track || this.deps.now() >= until) return false;
         await wait(1000);
+        // Never join the completion handler here: even a stalled search or
+        // an epoch reply must not hold the browser's only effect slot.
+        const id = track.ids.values().next().value;
+        if (id !== undefined && checkingReceipt !== id) {
+          checkingReceipt = id;
+          void this.reconcileAgentReceipt(jobID, track, id);
+        }
+        if (track.completion === "settled") return false;
       }
       const event = downloadEvent;
       downloadEvent = undefined;
@@ -25085,7 +25168,8 @@ export class Bridge {
       // takes no download by inference: one the person starts meanwhile, in
       // this tab or another, stays theirs.
       track!.agentSave = { url: "" };
-      let reading = false;
+      const save = this.deps.randomUUID();
+      let until: number | undefined;
       // The read used up a try, also on a page that churns. A link names its
       // control and, where its page can explain the failure, the action that
       // shows that page.
@@ -25100,11 +25184,17 @@ export class Bridge {
       try {
         const place = await boundDocument();
         if (place !== "same") return place === "moved";
-        reading = true;
-        const begin = await page(action.control === undefined ? { op: "pdf_begin" } : { op: "pdf_begin", id: action.control, revision },
-          AGENT_V2_PDF_READ_MS);
+        if (operatorNavigated || !authorized()) return false;
+        const now = this.deps.now();
+        until = Math.min(deadline, sameEpoch()!.expires_at, now + AGENT_V2_PDF_PREPARE_MS);
+        const ms = until - now;
+        // Use the page's wall clock for the injected deadline: time spent
+        // waiting for injection also comes out of the fetch budget.
+        const begin = await page({ op: "pdf_begin", save, expiresAt: Date.now() + ms,
+          ...(action.control === undefined ? {} : { id: action.control, revision }) }, ms);
         if (pageTimedOut) return stopAt("page_binding_failed");
-        if (!authorized()) return false;
+        if (operatorNavigated || !authorized()) return false;
+        if (this.deps.now() >= until) return failedRead("the PDF took too long to read", true);
         if (begin?.ok === true && "effect" in begin && begin.effect === "download") return await downloadFile(begin.url, "save_pdf", revision);
         if (begin?.ok !== true || !("is_pdf" in begin)) {
           const failure = begin?.ok === false ? begin.reason : undefined;
@@ -25122,10 +25212,10 @@ export class Bridge {
           return failedRead(`not a PDF (${/^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(type) ? type : "unknown type"}, ${begin.status})`, true);
         }
         acting("save_pdf");
-        const saved = await this.startAgentPDFDownload(jobID, track!, begin, async (index) => {
-          const chunk = await page({ op: "pdf_chunk", index }, AGENT_V2_PDF_READ_MS);
+        const saved = await this.startAgentPDFDownload(jobID, track!, save, begin, async (index, remaining) => {
+          const chunk = await page({ op: "pdf_chunk", save, index }, remaining);
           return chunk?.ok === true && "base64" in chunk ? chunk.base64 : undefined;
-        }, deadline, () => authorized());
+        }, until, () => !operatorNavigated && authorized());
         if (typeof saved === "string") {
           pending = undefined;
           record(`save_pdf -> ${saved}`);
@@ -25133,7 +25223,7 @@ export class Bridge {
         if (pageTimedOut) return stopAt("page_binding_failed");
         return receipt() || authorized();
       } finally {
-        if (reading) await page({ op: "pdf_end" });
+        if (until !== undefined) await page({ op: "pdf_end", save }, Math.max(0, Math.min(AGENT_V2_CALL_MS, until - this.deps.now())));
         if (track?.agentSave !== undefined && track.agentSave.id === undefined) delete track.agentSave;
       }
     };
@@ -25370,9 +25460,10 @@ export class Bridge {
         }
         // The agent can see the first settled article after a sign-in.
         // Inspect only the job's own document, never an adopted child.
-        if (bound.tabID === job.tab_id && bound.url?.hostname === "journals.sagepub.com" &&
-          this.institutionNames.has(jobID) && !this.hasLatchedObservation(jobID, job.tab_id, "entitled_landing") &&
-          observed.text.some(line => /\bi have access via\b/i.test(line))) {
+        if (bound.tabID === job.tab_id && bound.url && this.institutionNames.has(jobID) &&
+          !this.hasLatchedObservation(jobID, job.tab_id, "entitled_landing") &&
+          ((bound.url.hostname === "journals.sagepub.com" && observed.text.some(line => /\bi have access via\b/i.test(line))) ||
+           (bound.url.hostname === "jamanetwork.com" && observed.text.some(line => /\baccess provided by\b/i.test(line))))) {
           await this.observePublisherAccess(job, bound.url.href);
           if (receipt()) continue;
           if (!authorized()) return;
@@ -25537,6 +25628,15 @@ export class Bridge {
       // An exact, single receipt owns the job from here. Two matching
       // receipts are retired and the epoch settled without choosing a file.
       const owned = downloaded() && track?.ambiguous !== true;
+      // A receipt can arrive during the last page call, before awaitDownload.
+      // Freeze ownership before releasing any lane or awaiting another task.
+      const pendingReceipt = owned && this.downloads.get(jobID) === track ? track : undefined;
+      if (pendingReceipt) {
+        pendingReceipt.apiBound = true;
+        if (pendingReceipt.agentReceipt && children.has(bound.tabID)) pendingReceipt.agentReceipt.child = bound.tabID;
+        const id = pendingReceipt.ids.values().next().value;
+        if (id !== undefined && checkingReceipt !== id) void this.reconcileAgentReceipt(jobID, pendingReceipt, id);
+      }
       const ending: AgentV2Stop = stop ?? { gate: this.deps.now() >= deadline ? "budget_exhausted" : "authority_lost", next: "failed" };
       const reason = ending.detail ?? (ending.blocked === undefined ? AGENT_V2_GATE_DETAIL[ending.gate]
         : `${AGENT_V2_GATE_DETAIL.model_blocked} (${ending.blocked.blocker}).`);
@@ -25608,13 +25708,18 @@ export class Bridge {
         const current = sameEpoch();
         if (eligible(current)) await follow(current);
       }
+      // An ID is not a terminal result. Leave the permit, download latch and
+      // source tab (including a provider child) with the receipt. Parking the
+      // exact drive clears its timer and lets another paper take a turn.
+      if (pendingReceipt && this.downloads.get(jobID) === pendingReceipt && eligible(sameEpoch()))
+        await this.within(this.parkReadyHandoff(jobID), AGENT_V2_CALL_MS, undefined);
       // A follow-up that did not finish still frees the drive slot; the tab
       // stays.
       if (followed === false && this.handoffDrives.get(jobID) === drive)
         await this.within(this.parkHandoffForManual(jobID), AGENT_V2_CALL_MS, undefined);
       // The attempt's tabs close with it (spec 1.5, INTENT limit 4); the tab a
       // human gate keeps stays for the person.
-      for (const child of [...children]) if (!(keepTab && child === bound.tabID)) await closeChild(child);
+      for (const child of [...children]) if (!((keepTab || pendingReceipt) && child === bound.tabID)) await closeChild(child);
       if (laneWait) await this.waitForEffectLane(jobID, key, drive);
     }
   }
@@ -25720,52 +25825,55 @@ export class Bridge {
   private async startAgentPDFDownload(
     jobID: string,
     track: DownloadTrack,
+    save: string,
     pdf: { bytes: number; chunks: number },
-    readChunk: (index: number) => Promise<string | undefined>,
+    readChunk: (index: number, remaining: number) => Promise<string | undefined>,
     until: number,
     stillOwned: () => boolean,
   ): Promise<number | string> {
     const offscreen = this.deps.offscreen, send = this.deps.runtimeSendMessage;
     if (offscreen === undefined || send === undefined) return "not supported by this browser";
     if (pdf.bytes > AGENT_PDF_MAX_BYTES) return "the file is too large";
+    const remaining = () => Math.max(0, Math.min(AGENT_V2_CALL_MS, until - this.deps.now()));
+    const active = () => remaining() > 0 && stillOwned();
     const previous = this.offscreenTail;
     const { promise: freed, resolve: free } = Promise.withResolvers<void>();
     this.offscreenTail = previous.then(() => freed);
-    if (!(await this.within(previous.then(() => true), Math.max(0, until - this.deps.now()), false))) {
-      // Hand the turn on as soon as the earlier save ends.
-      void previous.then(free);
+    if (!(await this.within(previous.then(() => true), remaining(), false)) || !active()) {
+      // Our successor still waits for the earlier save, never for this one.
+      free();
       return "another PDF is still saving";
     }
-    const save = this.deps.randomUUID();
     let revoke = false;
     let released = false;
     const ask = async (message: OffscreenSaveMessage): Promise<OffscreenSaveReply | undefined> =>
-      await this.within(send(message), AGENT_V2_CALL_MS, undefined) as OffscreenSaveReply | undefined;
+      active() ? await this.within(send(message), remaining(), undefined) as OffscreenSaveReply | undefined : undefined;
     const release = async (): Promise<void> => {
       if (released) return;
       released = true;
-      if (revoke) await ask({ channel: OFFSCREEN_SAVE_CHANNEL, op: "revoke", save });
+      if (revoke) await this.within(send({ channel: OFFSCREEN_SAVE_CHANNEL, op: "revoke", save }), AGENT_V2_CALL_MS, undefined);
       await this.within(offscreen.closeDocument(), AGENT_V2_CALL_MS, undefined);
       free();
     };
     const failed = async (reason: string): Promise<string> => {
-      delete track.agentSave;
-      await release();
+      // Cleanup owns the turn until close, but not the drive's remaining time.
+      const cleanup = release();
+      if (remaining() > 0) await this.within(cleanup, remaining(), undefined);
       return reason;
     };
     const created = await this.within(offscreen.createDocument({
       url: OFFSCREEN_PAGE_PATH,
       reasons: ["BLOBS"],
       justification: "Save a PDF that the page fetched as the paper's download.",
-    }).then(() => true), AGENT_V2_CALL_MS, false);
+    }).then(() => true), remaining(), false);
     if (!created) return failed("the PDF could not be saved");
     if ((await ask({ channel: OFFSCREEN_SAVE_CHANNEL, op: "begin", save, bytes: pdf.bytes, chunks: pdf.chunks }))?.ok !== true)
       return failed("the PDF could not be saved");
     for (let index = 0; index < pdf.chunks; index++) {
       // A cancel or a lost effect slot during the transfer ends the save
       // before another byte moves.
-      if (!stillOwned()) return failed("the attempt lost its authority");
-      const base64 = await readChunk(index);
+      if (!active()) return failed("the PDF transfer stopped");
+      const base64 = await readChunk(index, remaining());
       if (base64 === undefined || (await ask({ channel: OFFSCREEN_SAVE_CHANNEL, op: "chunk", save, index, base64 }))?.ok !== true)
         return failed("the PDF could not be read");
     }
@@ -25774,16 +25882,10 @@ export class Bridge {
     if (made?.ok !== true || typeof made.url !== "string" || !made.url.startsWith("blob:")) return failed("the PDF could not be saved");
     // The last check before the download exists: the job, its epoch and the
     // effect slot are still this attempt's.
-    if (!stillOwned()) return failed("the attempt lost its authority");
+    if (!active()) return failed("the PDF transfer stopped");
     const started = await this.startAgentDownload(jobID, track, made.url, release);
     if (typeof started === "string") return failed(started === "interrupted" ? "the download was interrupted" : "the PDF could not be saved");
-    const savedID = started;
-    if (this.agentPDFSaves.get(savedID) === release) this.deps.setTimeout(() => {
-      if (this.agentPDFSaves.get(savedID) !== release) return;
-      this.agentPDFSaves.delete(savedID);
-      void release();
-    }, AGENT_PDF_SAVE_HOLD_MS);
-    return savedID;
+    return started;
   }
 
   /** The caller binds the ID before it yields, so a held filename sees it. */
@@ -25837,6 +25939,17 @@ export class Bridge {
     track.agentSave = { url, id: savedID };
     track.ids.add(savedID);
     if (track.ids.size !== 1) track.ambiguous = true;
+    // finishAPIStart stopped collecting early terminals. Hand cleanup to
+    // onDownloadChanged before the first await: the file can finish while
+    // storage writes the ID. Never re-arm a release that already ran.
+    if (release !== undefined && early === undefined) {
+      this.agentPDFSaves.set(savedID, release);
+      this.deps.setTimeout(() => {
+        if (this.agentPDFSaves.get(savedID) !== release) return;
+        this.agentPDFSaves.delete(savedID);
+        void release();
+      }, AGENT_PDF_SAVE_HOLD_MS);
+    }
     // A download bound by id alone met no onCreated binding: record it on
     // the epoch as onDownloadCreated does, for a restart's reconciliation.
     const generic = track.generic?.epoch;
@@ -25850,9 +25963,7 @@ export class Bridge {
       await release?.();
       // Complete before the job knew its id: run the completion now.
       if (!early.owned) await this.onDownloadChanged({ id: savedID, state: { current: "complete" } });
-      return savedID;
     }
-    if (release !== undefined) this.agentPDFSaves.set(savedID, release);
     return savedID;
   }
 
@@ -28185,7 +28296,46 @@ export class Bridge {
     return undefined;
   }
 
-  private async onDownloadChanged(delta: DownloadDeltaLike): Promise<void> {
+  /** Receipt delivery does not require the loop's effect slot. It does
+   * require the original holder, tab, tuple and the one exact browser ID. */
+  private agentReceiptCurrent(jobID: string, track: DownloadTrack, id: number, reported = false): boolean {
+    const binding = track.agentReceipt;
+    if (!binding) return true;
+    const job = findByJob(this.store, jobID);
+    const drive = this.handoffDrives.get(jobID);
+    return this.downloads.get(jobID) === track && !track.ambiguous && track.ids.size === 1 && track.ids.has(id) &&
+      binding.generation === this.portGeneration && binding.holderGeneration === this.lastKnownBrowserHolderGeneration &&
+      this.agentFallbackAvailable() && this.agentActionsV2Negotiated() && (!drive || drive === binding.drive) &&
+      job?.tab_id === binding.tabID && job.expected?.doi === binding.doi && this.hasDelegatedAuthority(job) &&
+      (job.status === "accepted" || job.status === "awaiting_download" || job.status === "auth_pending") &&
+      job.expires_at > this.deps.now() && !job.challenge_blocked && !job.needs_terms_consent &&
+      (reported ? job.generic_terminal === true : job.download_initiated === true && !job.generic_terminal) &&
+      !!track.generic && !!job.generic_drive_epoch &&
+      this.genericEpochKey(jobID, job.generic_drive_epoch) === this.genericEpochKey(jobID, track.generic.epoch) &&
+      (job.generic_drive_epoch.in_flight_download_id === id ||
+        (track.agentV2 !== undefined && job.generic_drive_epoch.in_flight_download_id === undefined));
+  }
+
+  /** Chrome can miss a terminal delta or send it before the file metadata
+   * settles. Check the exact record, then back off while the transfer lives.
+   * A missing record is not an interruption. Never replay a page action. */
+  private async reconcileAgentReceipt(jobID: string, track: DownloadTrack, id: number, delay = AGENT_V2_RECEIPT_MS): Promise<void> {
+    const current = () => track.completion !== "settled" && this.agentReceiptCurrent(jobID, track, id);
+    if (!current()) return;
+    if (typeof track.completion !== "object") {
+      const found = await this.within(this.deps.downloads.search({ id }), AGENT_V2_CALL_MS, []);
+      const item = found[0];
+      if (!current()) return;
+      if (found.length === 1 && item?.id === id && (item.state === "complete" || item.state === "interrupted"))
+        await this.onDownloadChanged({ id, state: { current: item.state } }, item)
+          .catch(() => console.error("papio: article download reconciliation failed"));
+    }
+    if (current()) this.deps.setTimeout(() => {
+      void this.reconcileAgentReceipt(jobID, track, id, 30_000);
+    }, delay);
+  }
+
+  private async onDownloadChanged(delta: DownloadDeltaLike, snapshot?: DownloadItemLike): Promise<void> {
     if (this.pickedPDFs.owns(delta)) {
       this.pickedPDFs.noteChanged(delta);
       return;
@@ -28283,15 +28433,19 @@ export class Bridge {
             return;
           }
           if (track?.generic !== undefined && track.ids.has(delta.id)) {
-            await this.discardDownload(job.job_id, delta.id);
-            // A running v2 loop keeps its attempt: it records the interrupted
-            // transfer and asks again.
+            if (track.completion === "settled" || !this.agentReceiptCurrent(job.job_id, track, delta.id)) return;
+            const discard = this.discardDownload(job.job_id, delta.id);
+            // Hand back the receipt before cleanup yields. The loop must
+            // never see a gap between removing the ID and rearming the hook.
             if (track.agentV2 !== undefined) {
               track.agentV2({ kind: "interrupted" });
+              await discard;
               return;
             }
+            await discard;
+            if (!this.agentReceiptCurrent(job.job_id, track, delta.id)) return;
             const held = { outcome: "cancelled", detail: "browser download interrupted" };
-            if (delta.error?.current !== "USER_CANCELED" && this.canUseAgentAfterRoute(job) &&
+            if (!track.agentReceipt && delta.error?.current !== "USER_CANCELED" && this.canUseAgentAfterRoute(job) &&
               await this.handGenericToAgent(job.job_id, track.generic, held) === true) return;
             await this.sendGenericEpochResult(
               job.job_id,
@@ -28299,6 +28453,7 @@ export class Bridge {
               held.outcome,
               held.detail,
             );
+            if (!this.agentReceiptCurrent(job.job_id, track, delta.id)) return;
             await this.retainGenericCandidate(job.job_id, track.generic);
             await this.parkFinishedDrive(job.job_id, drive);
             return;
@@ -28359,23 +28514,30 @@ export class Bridge {
     track.completion = pending;
     do {
       pending.refresh = false;
-      await this.finishDownloadedFile(owner, track, delta);
+      await this.finishDownloadedFile(owner, track, delta, snapshot);
+      snapshot = undefined; // A concurrent metadata correction needs a fresh read.
     } while (pending.refresh && track.completion === pending && this.downloads.get(owner.job_id) === track);
     if (track.completion === pending) track.completion = "waiting";
   }
 
-  private async finishDownloadedFile(owner: ActiveJob, track: DownloadTrack, delta: DownloadDeltaLike): Promise<void> {
+  private async finishDownloadedFile(owner: ActiveJob, track: DownloadTrack, delta: DownloadDeltaLike, snapshot?: DownloadItemLike): Promise<void> {
     if (track.agentDocument) {
       await track.agentDocument.checking;
       if (!(await this.agentNavigationDownloadFresh(owner.job_id, track))) return;
     }
     if (track.ambiguous || track.ids.size !== 1) return; // zero or multiple matches: stay with the user
     const downloadDrive = this.handoffDrives.get(owner.job_id);
-    const found = await this.deps.downloads.search({ id: delta.id }).catch(() => []);
-    const item = found[0];
+    let item = snapshot;
+    if (!item) {
+      const search = this.deps.downloads.search({ id: delta.id });
+      const found = track.agentReceipt ? await this.within(search, AGENT_V2_CALL_MS, []) : await search.catch(() => []);
+      if (found.length !== 1) return;
+      item = found[0];
+    }
     if (this.downloads.get(owner.job_id) !== track || track.ambiguous || track.ids.size !== 1 ||
-      !track.ids.has(delta.id) || !findByJob(this.store, owner.job_id)) return;
-    if (found.length !== 1 || item?.id !== delta.id || item.exists === false ||
+      !track.ids.has(delta.id) || track.completion === "settled" || !findByJob(this.store, owner.job_id) ||
+      !this.agentReceiptCurrent(owner.job_id, track, delta.id)) return;
+    if (item?.id !== delta.id || item.exists === false ||
       (item.state !== "complete" && (track.adapter || item.state !== undefined))) {
       return;
     }
@@ -28383,14 +28545,17 @@ export class Bridge {
       !(await this.agentNavigationDownloadFresh(owner.job_id, track)))) return;
     const mime = item.mime?.split(";", 1)[0]?.trim().toLowerCase();
     if (track.generic !== undefined && mime !== "application/pdf") {
-      await this.discardDownload(owner.job_id, delta.id);
+      const discard = this.discardDownload(owner.job_id, delta.id);
       // A running v2 loop keeps its attempt: the body becomes a history line
       // and the model decides again on the same page (spec 1.4).
       if (track.agentV2 !== undefined) {
         track.agentV2({ kind: "not_pdf",
           type: mime !== undefined && /^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(mime) ? mime : "unknown type" });
+        await discard;
         return;
       }
+      await discard;
+      if (!this.agentReceiptCurrent(owner.job_id, track, delta.id)) return;
       const clean = isCleanNonBrowserMime(mime);
       let outcome = clean ? "not_pdf" : "unknown";
       let detail = clean
@@ -28422,7 +28587,7 @@ export class Bridge {
         // Keep the bounded MIME classification.
       }
       let agentSkip: AgentFallbackSkipReason | undefined;
-      if (outcome === "html") {
+      if (outcome === "html" && !track.agentReceipt) {
         const agentStart = await this.handGenericToAgent(owner.job_id, track.generic, { outcome, detail });
         if (agentStart === true) return;
         agentSkip = agentStart;
@@ -28441,6 +28606,7 @@ export class Bridge {
         observation.payload?.["strategy"] === "generic" &&
         observation.payload?.["revision"] === track.generic.epoch.revision &&
         observation.payload?.["outcome"] === "applied";
+      if (!this.agentReceiptCurrent(owner.job_id, track, delta.id)) return;
       if (outcome === "not_pdf" && acknowledged) {
         await this.advanceGenericCandidate(owner.job_id, track.generic);
         // The successor needs a new offer. Do not hold the queue for it.
@@ -28602,6 +28768,7 @@ export class Bridge {
         "success",
         "PDF download completed",
       );
+      if (this.downloads.get(owner.job_id) !== track || !this.agentReceiptCurrent(owner.job_id, track, delta.id)) return;
       const acknowledged =
         result?.kind === "response" &&
         result.payload?.["drive_attempt_id"] ===
@@ -28681,6 +28848,7 @@ export class Bridge {
       }
       await this.clearDirectDownloadState(owner.job_id, track.directEpoch);
     }
+    if (!this.agentReceiptCurrent(owner.job_id, track, delta.id, true)) return;
     await this.update((s) => {
       const next = this.clearAuthAttempts(
         patchJob(s, owner.job_id, { status: "awaiting_download" }),
@@ -28695,7 +28863,8 @@ export class Bridge {
     const route = this.deliveryRouteFor(owner, track);
     const sessionEvidence = this.deliveryEvidenceFor(owner, track, route);
     const pageHost = await this.deliveryPageHost(owner, item, track);
-    if (this.downloads.get(owner.job_id) !== track || track.ambiguous || track.ids.size !== 1) return;
+    if (this.downloads.get(owner.job_id) !== track || track.ambiguous || track.ids.size !== 1 ||
+      !this.agentReceiptCurrent(owner.job_id, track, delta.id, true)) return;
     this.send(
       "download_started",
       { download_id: delta.id, filename },
@@ -28962,6 +29131,33 @@ function publisherAccess(url: string, institution: string, doi: string): Publish
     : 'meta[name="publication_doi"], meta[name="citation_doi"]');
   const matchesWork = !!doi && normalize(work?.content ?? "") === normalize(doi);
   if (sage && !matchesWork) return;
+  // JAMA labels the providing institution's library, not the institution
+  // alone. Accept that one service label only in its own banner and only
+  // when the article, DOI and PDF identify the same work.
+  if (location.hostname === "jamanetwork.com" && matchesWork) {
+    const name = document.querySelector<HTMLElement>(
+      'header[role="banner"] .network-bar-25 .auth--inst > span.auth--provided-by:first-child + span:last-child',
+    );
+    if (name && normalize(name.innerText) === `${expected} library`) {
+      const label = name.previousElementSibling as HTMLElement;
+      for (const el of [label, name]) {
+        if (el.closest("[hidden], [aria-hidden=true], [inert], [role=dialog]") ||
+          !el.getClientRects().length || getComputedStyle(el).visibility !== "visible") return;
+      }
+      if (normalize(label.innerText) !== "access provided by" ||
+        normalize(name.parentElement!.textContent ?? "") !== `access provided by ${expected} library` ||
+        document.querySelector('[data-access-type="open"], [data-open-access="true"], .open-access, .openAccess, .free-access, [data-userhasaccess="False" i]')) return;
+      const citation = document.head.querySelector<HTMLMetaElement>('meta[name="citation_doi"]');
+      const pdf = document.head.querySelector<HTMLMetaElement>('meta[name="citation_pdf_url"]')?.content;
+      const article = /^\/journals\/([^/]+)\/fullarticle\/(\d+)\/?$/.exec(location.pathname);
+      if (!article || normalize(citation?.content ?? "") !== doi || !pdf || !URL.canParse(pdf)) return;
+      const file = new URL(pdf);
+      const route = /^\/journals\/([^/]+)\/articlepdf\/(\d+)\/[^/]+\.pdf$/i.exec(file.pathname);
+      if (file.origin !== location.origin || file.username || file.password ||
+        !route || route[1] !== article[1] || route[2] !== article[2]) return;
+      return "entitled";
+    }
+  }
   // Adjacent inline elements can yield "via:Example University" in
   // innerText. Require either a colon or whitespace, never a prefix match.
   const labels = /^(?:i have access via|access provided by|access through your institution provided by|signed in via)(?:\s*:\s*|\s+)(.+)$/i;
@@ -30342,6 +30538,12 @@ function realDeps(): BridgeDeps {
                       chrome.windows.onFocusChanged.addListener(cb),
                   },
                 }
+              : {}),
+            ...(chrome.windows.onCreated !== undefined
+              ? { onCreated: { addListener: (cb: (win: WindowInfo) => void) => chrome.windows.onCreated.addListener(cb) } }
+              : {}),
+            ...(chrome.windows.onBoundsChanged !== undefined
+              ? { onBoundsChanged: { addListener: (cb: (win: WindowInfo) => void) => chrome.windows.onBoundsChanged.addListener(cb) } }
               : {}),
           },
         }

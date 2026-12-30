@@ -775,6 +775,119 @@ test("a sign-in page that arrives with the last refused choice still goes to the
 const readsOf = (h: Harness) => h.pageCalls.filter(call => call.op === "pdf_begin").length;
 const refusedBody = (status: number) => new Response("<html>No access</html>", { status, headers: { "content-type": "text/html" } });
 
+for (const ending of ["complete", "interrupted"] as const)
+  test(`save_pdf: a download ${ending} during ID persistence frees the offscreen document for the next save`, async () => {
+    const h = await harness({ fetch: async () => new Response("%PDF-1.7 example") });
+    const first = await firstDecision(h);
+    // Let download() return the ID, but hold the storage write. Chrome
+    // delivers terminal events independently of that write.
+    const writing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const save = h.backend.save;
+    h.backend.save = async store => {
+      if (store.activeJobs.some(job => job.generic_drive_epoch?.in_flight_download_id === 901)) {
+        writing.resolve();
+        await resume.promise;
+      }
+      await save(store);
+    };
+    await h.answer(first, { kind: "save_pdf", control: controlID(first, "PDF") });
+    await writing.promise;
+    h.downloads.items.set(901, { ...h.downloads.items.get(901)!, filename: `/tmp/papio/${jobID}/paper.pdf`,
+      fileSize: 16, mime: "application/pdf", state: ending });
+    const terminal = h.downloads.onChanged.emit({ id: 901, state: { current: ending } });
+    await until(() => !h.offscreen.open);
+    expect(h.offscreen.blobs.size).toBe(0);
+    resume.resolve();
+    let after = 0, tuple = epoch;
+    if (ending === "complete") {
+      await h.paused();
+      expect((await h.settle()).payload["outcome"]).toBe("success");
+      await terminal;
+      await h.tick();
+      tuple = { ...epoch, drive_attempt_id: "agent-attempt-2", ordinal: 1 };
+      after = await h.driveNext(tuple, `https://${host}/article/two`, articleHTML);
+    } else {
+      await terminal;
+      expect(h.of("download_complete")).toHaveLength(0);
+    }
+    const second = await h.decisionAfterWaits(2);
+    await h.answer(second, { kind: "save_pdf", control: controlID(second, "PDF") });
+    await until(() => h.downloads.started.length === 2);
+    await h.paused();
+    expect(h.offscreen).toMatchObject({ open: true, created: 2, closed: 1 });
+    h.downloads.items.set(902, { ...h.downloads.items.get(902)!, filename: `/tmp/papio/${jobID}/paper.pdf`,
+      fileSize: 16, mime: "application/pdf", state: "complete" });
+    const completing = h.downloads.onChanged.emit({ id: 902, state: { current: "complete" } });
+    expect((await h.settle(after, tuple)).payload["outcome"]).toBe("success");
+    await completing;
+    expect(h.of("download_complete").map(frame => frame.payload["download_id"])).toEqual(ending === "complete" ? [901, 902] : [902]);
+    expect(h.offscreen).toMatchObject({ open: false, created: 2, closed: 2 });
+    expect(gates(h)).toHaveLength(0);
+  });
+
+test("save_pdf: a busy offscreen document costs one call, and the expired turn cannot start a download later", async () => {
+  const h = await harness({ fetch: async () => new Response("%PDF-1.7 example") });
+  const first = await firstDecision(h);
+  const previous = Promise.withResolvers<void>();
+  Reflect.set(h.bridge, "offscreenTail", previous.promise);
+  await h.answer(first, { kind: "save_pdf", control: controlID(first, "PDF") });
+  await until(() => readsOf(h) === 1);
+  await flush();
+  await h.expire(20_000);
+  const second = await h.decision(2);
+  expect(observationOf(second).history).toContain("save_pdf -> another PDF is still saving");
+  expect(Reflect.get(globalThis, "papioAgentPage")?.pdf).toBeUndefined();
+  previous.resolve();
+  await flush();
+  expect(h.offscreen.created).toBe(0);
+  expect(h.downloads.started).toHaveLength(0);
+  await h.answer(second, { kind: "save_pdf", control: controlID(second, "PDF") });
+  await until(() => h.downloads.started.length === 1);
+  await h.paused();
+  await h.downloads.onChanged.emit({ id: 901, state: { current: "interrupted" } });
+  const third = await h.decisionAfterWaits(3);
+  expect(h.offscreen).toMatchObject({ open: false, created: 1, closed: 1 });
+  await h.answer(third, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("save_pdf: the fetch and every chunk share one budget; a stalled second chunk frees the drive", async () => {
+  const bytes = new Uint8Array(2 * (1 << 20) + 1);
+  bytes.set(new TextEncoder().encode("%PDF-"));
+  const h = await harness({ fetch: async () => new Response(bytes) });
+  const first = await firstDecision(h);
+  h.setBeforePage(request => {
+    if (request.op === "pdf_begin") h.advance(110_000);
+    if (request.op === "pdf_chunk" && request.index === 0) h.advance(7_000);
+  });
+  h.setHangPage(request => request.op === "pdf_chunk" && request.index === 1);
+  await h.answer(first, { kind: "save_pdf", control: controlID(first, "PDF") });
+  await until(() => h.pageCalls.some(call => call.op === "pdf_chunk" && call.index === 1));
+  await h.expire(3_000);
+  expect((await h.settle()).payload["outcome"]).toBe("unknown");
+  await h.loopEnded();
+  expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["page_binding_failed"]);
+  expect(h.pageCalls.filter(call => call.op === "pdf_chunk").map(call => call.index)).toEqual([0, 1]);
+  expect(h.pageCalls.some(call => call.op === "pdf_end")).toBe(true);
+  expect(h.offscreen).toMatchObject({ open: false, created: 1, closed: 1 });
+  expect(h.downloads.started).toHaveLength(0);
+  expect(Reflect.get(h.bridge, "effectGovernorOwner")).toBeUndefined();
+});
+
+test("save_pdf: losing the holder during the last chunk creates neither a blob nor a download", async () => {
+  const h = await harness({ fetch: async () => new Response("%PDF-1.7 example") });
+  const first = await firstDecision(h);
+  h.setBeforePage(request => {
+    if (request.op === "pdf_chunk") Reflect.set(h.bridge, "lastKnownBrowserHolderGeneration", 2);
+  });
+  await h.answer(first, { kind: "save_pdf", control: controlID(first, "PDF") });
+  expect((await h.settle()).payload["outcome"]).toBe("unknown");
+  expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["authority_lost"]);
+  expect(h.offscreen).toMatchObject({ open: false, created: 1, closed: 1, pdfs: [] });
+  expect(h.downloads.started).toHaveLength(0);
+});
+
 test("a link whose save_pdf returned HTML is not read again on the unchanged page; the model hears which control failed and can open it", async () => {
   let fetches = 0;
   const h = await harness({

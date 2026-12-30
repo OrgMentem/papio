@@ -660,6 +660,8 @@ class FakeWindows {
    * default into window 1), so `getAll` reports it beside the work window. */
   userWindowState: "normal" | "minimized" = "normal";
   readonly onFocusChanged = new FakeEmitter<[number]>();
+  readonly onCreated = new FakeEmitter<[{ id: number; state: string }]>();
+  readonly onBoundsChanged = new FakeEmitter<[{ id: number; state: string }]>();
   async getAll(): Promise<{ id: number; state: string }[]> {
     return [
       { id: 1, state: this.userWindowState },
@@ -899,6 +901,8 @@ function makeHarness(
     webNavigation.onErrorOccurred.snapshot(),
     idle?.onStateChanged.snapshot(),
     windows?.onFocusChanged.snapshot(),
+    windows?.onCreated.snapshot(),
+    windows?.onBoundsChanged.snapshot(),
     alarms.onAlarm.snapshot(),
   ].filter((restore): restore is () => void => restore !== undefined);
   const detachBridgeListeners = (): void => {
@@ -5919,6 +5923,141 @@ for (const scenario of ["agent", "adapter", "closed login panel", "visible passw
   });
 }
 
+for (const scenario of [
+  "article", "late banner", "restored name", "revoked during read", "other institution", "longer label",
+  "unrelated header", "hidden", "wrong DOI", "no PDF", "other PDF", "external PDF", "open access",
+  "free access", "password", "challenge", "metadata only", "no article",
+] as const) {
+  test(`publisher access evidence: JAMA library banner after sign-in, ${scenario}`, async () => {
+    const ids = { jobID: "job_jama", candidateID: "cand_jama", claimID: "claim_jama", bindingID: "bind_jama" };
+    const origin = "https://resolver.example.edu";
+    const hosts = ["doi.org", "resolver.example.edu"];
+    const h = makeHarness();
+    h.deps.adapterSpecs.push(adapters.find(spec => spec.id === "jamanetwork")!);
+    h.deps.permissions.contains = async () => true;
+    installManagedTabLedger(h, {});
+    await h.bridge.start();
+    await h.port.inbound(helloAck({
+      features: [...CLAIM_SURFACE_FEATURES, "institution_name_v1", "session_evidence_v1"],
+      resolver_origins: [origin], browser_holder_generation: 1,
+    }));
+    const tabID = await navigatedClaimSurface(h, ids, "https://doi.org/10.1234/example", hosts);
+    const offer = claimSurfaceOffer(ids, hosts, "2030-01-02T00:00:00Z") as { payload: Record<string, unknown> };
+    offer.payload["institution_name"] = "Example University";
+    if (scenario !== "restored name") {
+      await h.port.inbound(offer);
+      await settle();
+    }
+    const acked = new Set<string>();
+    await h.tabs.completeNavigation(tabID, "https://idp.example.edu/sso");
+    expect(await ackClaimObservations(h, acked)).toContain("wall_observed");
+    const wall = h.clock.now;
+    expect(h.backend.store.signInWallsByOrigin?.[origin]).toBe(wall);
+    h.clock.now += 3_000;
+    const url = `https://jamanetwork.com/journals/example/${scenario === "no article" ? "abstract" : "fullarticle"}/321?ref=library`;
+    const win = new Window({ url });
+    try {
+      const doc = win.document;
+      const pdfHost = scenario === "external PDF" ? "other.example.org" : "jamanetwork.com";
+      const pdfID = scenario === "other PDF" ? "3210" : "321";
+      doc.head.innerHTML = `<meta name="citation_doi" content="10.1234/${scenario === "wrong DOI" ? "other" : "example"}">
+        <meta name="citation_pdf_url" content="https://${pdfHost}/journals/example/articlepdf/${pdfID}/article.pdf">`;
+      if (scenario === "no PDF") doc.querySelector('[name="citation_pdf_url"]')!.remove();
+      const render = () => {
+        doc.body.innerHTML = `<header role="banner"><div class="network-bar-25"><div class="auth--inst"><span class="auth--provided-by">Access Provided by </span><span>Example University Library</span></div></div></header>`;
+        const notice = doc.querySelector(".auth--inst")!;
+        if (scenario === "other institution") notice.lastElementChild!.textContent = "Other University Library";
+        if (scenario === "longer label") notice.lastElementChild!.textContent += " Services";
+        if (scenario === "unrelated header") notice.removeAttribute("class");
+        if (scenario === "hidden") notice.lastElementChild!.setAttribute("aria-hidden", "true");
+        if (scenario === "metadata only") notice.remove();
+        if (scenario === "password") doc.body.insertAdjacentHTML("beforeend", '<input type="password">');
+        if (scenario === "challenge") doc.body.insertAdjacentHTML("beforeend", '<form id="challenge-form"></form>');
+        if (scenario === "open access") doc.body.insertAdjacentHTML("beforeend", '<span class="open-access">Open Access</span>');
+        if (scenario === "free access") doc.body.insertAdjacentHTML("beforeend", '<span class="meta-access-type free-access">Free</span>');
+        for (const element of doc.querySelectorAll("header, div, span, input"))
+          Object.defineProperty(element, "getClientRects", { value: () => [{}] });
+      };
+      if (scenario !== "late banner") render();
+      let revoked = false;
+      h.deps.scripting.executeScript = async injection => {
+        const { func, args } = injection;
+        if (scenario === "late banner" && func === planExecution) {
+          h.clock.now += 500;
+          render();
+          return plannerResult(injection, { kind: "unknown" });
+        }
+        if (func === isBotChallenge) return [{ result: isBotChallenge(doc as unknown as Document) }];
+        if (func.name !== "publisherAccess") return [];
+        const run = new Function("document", "location", "NodeFilter", "getComputedStyle", "args", `return (${func.toString()})(...args)`);
+        const result = run(doc, win.location, win.NodeFilter, () => ({ visibility: "visible" }), args);
+        if (scenario === "revoked during read" && !revoked) {
+          revoked = true;
+          await h.bridge.revokeAuthEvidence(origin);
+          doc.body.replaceChildren();
+        }
+        return [{ result }];
+      };
+      await h.tabs.completeNavigation(tabID, url);
+      if (scenario === "restored name" || scenario === "revoked during read") {
+        expect(await ackClaimObservations(h, acked)).not.toContain("entitled_landing");
+        expect(h.backend.store.signInWallsByOrigin?.[origin]).toBe(wall);
+        expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBeUndefined();
+        if (scenario === "restored name") await h.port.inbound(offer);
+        else {
+          expect(revoked).toBe(true);
+          h.clock.now += 1_000;
+          render();
+          await h.tabs.completeNavigation(tabID, url);
+        }
+        await settle();
+      }
+      const entitled = ["article", "late banner", "restored name", "revoked during read"].includes(scenario);
+      const observations = await ackClaimObservations(h, acked);
+      expect(observations.filter(kind => kind === "entitled_landing")).toHaveLength(entitled ? 1 : 0);
+      const warm = h.frames().filter(frame => frame.type === "session_evidence" && frame.payload["evidence"] === "warm_verified");
+      expect(warm.map(frame => frame.payload["origin_hint"])).toEqual(entitled ? [origin] : []);
+      expect(h.backend.store.signInWallsByOrigin?.[origin]).toBe(entitled ? undefined : wall);
+      expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBe(entitled ? h.clock.now : undefined);
+    } finally {
+      await win.happyDOM.abort();
+      await win.happyDOM.close();
+    }
+  });
+}
+
+test("a sign-out during a tracked resolver landing wins until a fresh landing", async () => {
+  const ids = { jobID: "job_landing", candidateID: "cand_landing", claimID: "claim_landing", bindingID: "bind_landing" };
+  const origin = "https://resolver.example.edu";
+  const h = makeHarness();
+  installManagedTabLedger(h, {});
+  await h.bridge.start();
+  await h.port.inbound(helloAck({
+    features: CLAIM_SURFACE_FEATURES, resolver_origins: [origin], browser_holder_generation: 1,
+  }));
+  const tabID = await navigatedClaimSurface(h, ids, `${origin}/openurl`, ["resolver.example.edu"]);
+  await (Reflect.get(h.bridge, "recordSignInWall") as (origin: string) => Promise<void>).call(h.bridge, origin);
+  const wall = h.clock.now;
+  h.clock.now += 1_000;
+  let revoked = false;
+  h.deps.permissions.contains = async ({ origins }) => {
+    if (!revoked && origins.includes(`${origin}/*`)) {
+      revoked = true;
+      await h.bridge.revokeAuthEvidence(origin);
+    }
+    return true;
+  };
+  await h.tabs.completeNavigation(tabID, `${origin}/article`);
+  expect(revoked).toBe(true);
+  expect(h.backend.store.signInWallsByOrigin?.[origin]).toBe(wall);
+  expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBeUndefined();
+
+  h.clock.now += 1_000;
+  await h.tabs.completeNavigation(tabID, `${origin}/article?returned`);
+  expect(h.backend.store.signInWallsByOrigin?.[origin]).toBeUndefined();
+  expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBe(h.clock.now);
+});
+
 test("LibKey expiry: the issued resolver route owns sign-in across a candidate refresh", async () => {
   const ids = {
     jobID: "job_expired_libkey", candidateID: "cand_expired",
@@ -5966,11 +6105,17 @@ test("EZproxy: an issued route binds only the proxy origin and a rewritten landi
   expect(stored?.ezproxy_origin).toBe(`https://${host}`);
   expect(JSON.stringify(stored)).not.toContain("auth=campus");
 
+  // The issued proxy route cannot make an ordinary publisher page proof.
+  h.deps.adapterSpecs.push(PROVIDER_ADAPTER);
+  await h.tabs.completeNavigation(tabID, `https://${PROVIDER_HOST}/article/10.1234/example`);
+  expect(h.backend.store.authEvidenceByOrigin?.[resolver]).toBeUndefined();
+
   const acked = new Set<string>();
   await h.tabs.completeNavigation(tabID, "https://idp.example.edu/sso");
   expect(await ackClaimObservations(h, acked)).toContain("wall_observed");
   await h.tabs.completeNavigation(tabID, `https://www-publisher-org.${host}/article/10.1234/example`);
   expect(await ackClaimObservations(h, acked)).toContain("auth_returned");
+  expect(h.backend.store.signInWallsByOrigin?.[resolver]).toBeUndefined();
   expect(h.backend.store.authEvidenceByOrigin?.[resolver]).toBeDefined();
   expect(h.backend.store.authEvidenceByOrigin?.[`https://${host}`]).toBeUndefined();
 });
@@ -10132,6 +10277,9 @@ test("a sign-in held for the absent operator reports presence, then the missing 
   await h.idle!.set("idle");
   const id = "job_hold_presence";
   await offerRequiringAuth(h, id, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  expect(holdReasons(h, id)).toEqual(["presence"]);
+  // An unrelated drain proves neither a return nor session evidence.
+  await queueInternals(h).releaseQueuedHandoffs();
   expect(holdReasons(h, id)).toEqual(["presence"]);
   await h.idle!.set("active");
   await settle();
@@ -37412,6 +37560,124 @@ for (const failure of ["returns nothing", "throws"] as const)
   });
 
 describe("held sign-in wake recovery", () => {
+  for (const wake of ["onBoundsChanged", "onCreated", "keepalive"] as const)
+    test(`${wake} rechecks a held candidate without a focus or idle event, once and only when visible`, async () => {
+      const h = await unattendedCandidateHarness(false);
+      const windows = h.windows!;
+      windows.userWindowState = "minimized";
+      h.idle!.state = "active";
+      await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+      await settle();
+      const signal = async () => {
+        if (wake === "keepalive") {
+          h.clock.now += 60_000;
+          await h.alarms.fire("papio-keepalive");
+        } else {
+          // The window list, not a delayed event's old state, decides.
+          await windows[wake].emit({ id: 1, state: "normal" });
+        }
+        await settle();
+      };
+      await signal();
+      expect(heldCandidateClaims(h)).toBe(0);
+      windows.userWindowState = "normal";
+      h.idle!.state = "locked";
+      await signal();
+      expect(heldCandidateClaims(h)).toBe(0);
+      h.idle!.state = "active";
+      await signal();
+      await signal();
+      expect(heldCandidateClaims(h)).toBe(1);
+    });
+
+  test("a restored window wakes every overdue handoff behind a competing drive even if its fallback never fired", async () => {
+    const h = makeHarness(undefined, { windows: true, idle: true, handoffSurface: "in-window" });
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ features: [...QUEUE_HOLD_FEATURES, AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+    const owner = "job_competing_drive";
+    await h.port.inbound(noSignInOffer(owner));
+    h.windows!.userWindowState = "minimized";
+    const peers = Array.from({ length: 7 }, (_, i) => `job_restore_${i}`);
+    for (const id of peers) {
+      await offerRequiringAuth(h, id, OPEN_AUTH_OFFER_HOSTS, `${OPENURL}&paper=${id}`);
+      expect(holdReasons(h, id)).toEqual(["presence"]);
+    }
+    h.clock.now += 46_000;
+    h.windows!.userWindowState = "normal";
+    await h.windows!.onBoundsChanged.emit({ id: 1, state: "normal" });
+    await settle();
+    expect(h.tabs.created).toHaveLength(1);
+    for (const id of peers) expect(holdReasons(h, id)).toEqual(["presence", "drive_slot"]);
+    let driving = owner;
+    for (let i = 0; i < peers.length; i++) {
+      await h.bridge.requestCancel(driving);
+      await settle();
+      const opened = peers.filter(id => (findByJob(h.backend.store, id)?.tab_id ?? -1) >= 0);
+      expect(opened).toHaveLength(1);
+      driving = opened[0]!;
+    }
+    expect(h.tabs.created).toHaveLength(1 + peers.length);
+  });
+
+  test("the next candidate takes the effect slot when its first waiter now needs the absent operator", async () => {
+    const h = await unattendedCandidateHarness(false);
+    const governor = h.bridge as unknown as {
+      claimEffectGovernor(id: string): string | undefined;
+      releaseEffectGovernor(id: string, token: string): void;
+    };
+    const token = governor.claimEffectGovernor("other")!;
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+    await settle();
+    await h.idle!.set("active");
+    const next = { jobID: "job_next", candidateID: "cand_next", claimID: "claim_next", bindingID: "bind_next" };
+    await h.port.inbound(claimSurfaceOffer(next, OPEN_AUTH_OFFER_HOSTS, undefined, false));
+    await settle();
+    await h.idle!.set("locked");
+    expect(h.frames().filter(f => f.type === "institutional_claim_request")).toEqual([]);
+    governor.releaseEffectGovernor("other", token);
+    await settle();
+    expect(h.frames().filter(f => f.type === "institutional_claim_request").map(f => f.job_id)).toEqual([next.jobID]);
+  });
+
+  test("a post-wall probe and a timer do not substitute for presence, but a later entitled landing releases the queue", async () => {
+    const h = await awayHarness(true);
+    const first = "job_wall_owner";
+    await firstWaitsAtSignIn(h, first);
+    const peer = "job_wall_peer";
+    await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    await h.bridge.requestCancel(first);
+    h.clock.now += 60_000;
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await h.alarms.fire("papio-keepalive");
+    await h.windows!.onBoundsChanged.emit({ id: 1, state: "normal" });
+    await settle();
+    expect(findByJob(h.backend.store, peer)).toMatchObject({ tab_id: -1, status: "queued" });
+    expect(h.tabs.created).toHaveLength(1);
+
+    const bridge = h.bridge as unknown as {
+      recordEntitledLanding(origin: string, jobID: string, at: number): Promise<void>;
+    };
+    await bridge.recordEntitledLanding(EVIDENCED_ORIGIN, "job_new_landing", h.clock.now);
+    await settle();
+    expect(findByJob(h.backend.store, peer)!.tab_id).toBeGreaterThanOrEqual(0);
+    expect(h.tabs.created).toHaveLength(2);
+  });
+
+  test("a live session proved during a positive presence read does not leave the offer waiting for evidence", async () => {
+    const h = await awayHarness(false);
+    const idle = h.idle!;
+    idle.state = "active";
+    const query = idle.queryState.bind(idle);
+    idle.queryState = async () => {
+      idle.queryState = query;
+      await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+      return "active";
+    };
+    await offerRequiringAuth(h, "job_during_presence", OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    await settle();
+    expect(h.tabs.created.map(tab => tab.url)).toEqual([OPENURL]);
+  });
+
   /** The next presence reading says "idle", and `during` happens before the
    * caller can record the hold it decides on that reading. Resolves when that
    * reading is answered: a candidate offer runs off the inbound chain, and

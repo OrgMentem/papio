@@ -46,9 +46,9 @@ export type AgentPageRequest =
   | { op: "select"; id: string; revision: string; option: number }
   | { op: "scroll"; direction: "down" | "up" }
   | { op: "link"; id: string; revision: string }
-  | { op: "pdf_begin"; id?: string; revision?: string }
-  | { op: "pdf_chunk"; index: number }
-  | { op: "pdf_end" };
+  | { op: "pdf_begin"; save: string; expiresAt: number; id?: string; revision?: string }
+  | { op: "pdf_chunk"; save: string; index: number }
+  | { op: "pdf_end"; save: string };
 
 export interface AgentPageObservation {
   ok: true;
@@ -105,7 +105,7 @@ interface AgentPageState {
   ids: WeakMap<Element, string>;
   next: number;
   observed?: { revision: string; source: string; maxBytes: number; doi: string; record: string | undefined; targets: Map<string, Element> };
-  pdf?: Uint8Array[];
+  pdf?: { save: string; expiresAt: number; controller: AbortController; chunks: Uint8Array[] };
 }
 
 /** Self-contained isolated-world page function. Every op returns a value and
@@ -1150,6 +1150,8 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         return { ok: true, url: anchor.href, new_tab: opensNewContext(anchor) };
       }
       case "pdf_begin": {
+        const { save, expiresAt } = req;
+        if (typeof save !== "string" || !idShape.test(save) || !index(expiresAt)) return invalid;
         let url = where.href;
         if (req.id !== undefined || req.revision !== undefined) {
           const hit = resolve(req.id, req.revision);
@@ -1169,32 +1171,55 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           }
           url = anchor.href;
         }
-        delete current.pdf;
+        // The worker can give up on executeScript before this call even
+        // starts. A late start must not displace the next save.
+        const remaining = expiresAt - Date.now();
+        if (remaining <= 0) return stale;
+        current.pdf?.controller.abort();
+        const controller = new AbortController();
+        const { signal } = controller;
+        const chunks: Uint8Array[] = [];
+        const pending = { save, expiresAt, controller, chunks };
+        current.pdf = pending;
+        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+        const failed: AgentPageResult = { ok: false, reason: "fetch_failed" };
+        // Abort the network request and release the injection even if the
+        // reader never settles. A dead worker leaves no permanent buffer.
+        const { promise: aborted, resolve: abortRead } = Promise.withResolvers<AgentPageResult>();
+        const timer = view.setTimeout(() => controller.abort(), remaining);
+        signal.addEventListener("abort", () => {
+          view.clearTimeout(timer);
+          if (current.pdf === pending) delete current.pdf;
+          void reader?.cancel().catch(() => undefined);
+          abortRead(failed);
+        }, { once: true });
         const limit = 100 * MiB;
         type Fetched = { kind: "error" } | { kind: "too_large" } |
           { kind: "response"; status: number; ok: boolean; contentType: string; body: Uint8Array; pdf: boolean };
         const once = async (cache: RequestCache): Promise<Fetched> => {
           let response: Response;
-          try { response = await fetch(url, { credentials: "include", cache }); }
+          try { response = await fetch(url, { credentials: "include", cache, signal }); }
           catch { return { kind: "error" }; }
           try {
+            if (signal.aborted || Date.now() >= expiresAt) {
+              void response.body?.cancel().catch(() => undefined);
+              return { kind: "error" };
+            }
             const contentType = ascii(response.headers.get("content-type") ?? "", 100);
             const declared = Number(response.headers.get("content-length") ?? "");
             if (Number.isFinite(declared) && declared > limit) {
-              await response.body?.cancel().catch(() => undefined);
+              void response.body?.cancel().catch(() => undefined);
               return { kind: "too_large" };
             }
             const parts: Uint8Array[] = [];
             let total = 0;
-            const reader = response.body?.getReader();
+            reader = response.body?.getReader();
             if (reader) for (;;) {
               const next = await reader.read();
+              if (signal.aborted || Date.now() >= expiresAt) return { kind: "error" };
               if (next.done) break;
               total += next.value.byteLength;
-              if (total > limit) {
-                await reader.cancel().catch(() => undefined);
-                return { kind: "too_large" };
-              }
+              if (total > limit) return { kind: "too_large" };
               parts.push(next.value);
             }
             const body = new Uint8Array(total);
@@ -1204,8 +1229,9 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
             return { kind: "response", status: response.status, ok: response.ok, contentType, body, pdf };
           } catch { return { kind: "error" }; }
         };
-        return (async (): Promise<AgentPageResult> => {
+        const read = async (): Promise<AgentPageResult> => {
           const first = await once("force-cache");
+          if (signal.aborted || Date.now() >= expiresAt) return failed;
           if (first.kind === "too_large") return { ok: false, reason: "too_large" };
           let result: Fetched = first;
           if (first.kind === "error" || !first.ok || !first.pdf) {
@@ -1213,26 +1239,29 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
             if (second.kind === "too_large") return { ok: false, reason: "too_large" };
             if (second.kind === "response" && (second.pdf || !(first.kind === "response" && first.pdf))) result = second;
           }
-          if (result.kind !== "response") return { ok: false, reason: "fetch_failed" };
-          const chunks: Uint8Array[] = [];
+          if (signal.aborted || Date.now() >= expiresAt || result.kind !== "response") return failed;
+          reader = undefined;
           if (result.pdf) {
             for (let offset = 0; offset < result.body.length; offset += MiB) chunks.push(result.body.subarray(offset, offset + MiB));
-            current.pdf = chunks;
           }
           return { ok: true, is_pdf: result.pdf, status: result.status, content_type: result.contentType, bytes: result.body.length, chunks: chunks.length };
-        })().catch(failure);
+        };
+        return Promise.race([read(), aborted]).catch(failure).finally(() => {
+          if (!chunks.length) controller.abort();
+        });
       }
       case "pdf_chunk": {
         if (!index(req.index)) return invalid;
-        if (!current.pdf) return { ok: false, reason: "no_pdf" };
-        const chunk = current.pdf[req.index];
+        const pdf = current.pdf;
+        if (!pdf || pdf.save !== req.save || !pdf.chunks.length || Date.now() >= pdf.expiresAt) return { ok: false, reason: "no_pdf" };
+        const chunk = pdf.chunks[req.index];
         if (!chunk) return invalid;
         let binary = "";
         for (let offset = 0; offset < chunk.length; offset += 0x8000) binary += String.fromCharCode(...chunk.subarray(offset, offset + 0x8000));
         return { ok: true, base64: btoa(binary) };
       }
       case "pdf_end":
-        delete current.pdf;
+        if (current.pdf && current.pdf.save === req.save) current.pdf.controller.abort();
         return { ok: true };
       default:
         return invalid;
