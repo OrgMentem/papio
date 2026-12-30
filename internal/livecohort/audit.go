@@ -142,12 +142,19 @@ var (
 	auditArXiv  = regexp.MustCompile(`(?i)\barxiv:\s*([a-z-]+(?:\.[a-z]{2})?/[0-9]{7}|[0-9]{4}\.[0-9]{4,5})(v[0-9]+)?\b`)
 	auditPMID   = regexp.MustCompile(`(?i)\bpmid:?\s*([0-9]{1,10})\b`)
 	auditYear   = regexp.MustCompile(`^(?:19|20)[0-9]{2}[a-z]?$`)
-	// auditDated reads a copyright or publication statement. "Published in
+	// auditDated finds a copyright or publication statement. "Published in
 	// 2015" is prose about another work, so only a date can come between.
+	// auditStates then rejects prose such as "we published 2015 results".
 	auditDated = regexp.MustCompile(`(?i)(?:©|\bcopyright\b|\bpublished(?:[ \t]+online)?\b)[ \t:]*(?:(?:©|\(c\))[ \t]*)?(?:the[ \t]+author(?:s|\(s\))?,?[ \t]+)?` +
 		`(?:(?:[0-9]{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)[.,]?[ \t]+){0,2}((?:19|20)[0-9]{2})\b`)
+	auditRunsOn = regexp.MustCompile(`^[ \t]+(\p{Ll}\p{L}*)`)
+	// auditLead is what can stand before a lowercase "published" in a
+	// statement: a new block, an earlier date, a separator or a label.
+	auditLead = regexp.MustCompile(`(?:^|\n[ \t\r]*\n|[0-9][;,.]|[;|]|\bFirst|\bArticle(?:[ \t]+first)?)\s*$`)
 
-	auditReferences  = regexp.MustCompile(`(?im)^[\W\d]*(?:references|references and notes|reference list|bibliography|works cited|literature cited)\W*$`)
+	// auditReferences captures the heading words: its leading run can span
+	// earlier lines such as "© 2019".
+	auditReferences  = regexp.MustCompile(`(?im)^[\W\d]*(references|references and notes|reference list|bibliography|works cited|literature cited)\W*$`)
 	auditSelfCite    = regexp.MustCompile(`(?i)\b(?:citation|cite)\b`)
 	auditNumbered    = regexp.MustCompile(`(?m)^[ \t]*(?:[\[(][0-9]{1,3}[\])]|[0-9]{1,3}\.)[ \t]`)
 	auditAuthorEntry = regexp.MustCompile(`(?m)^[ \t]*\p{Lu}[\p{L}'\x{2019}-]+,?[ \t]+(?:\p{Lu}\.?[ \t-]?){1,3}[,.;&(]`)
@@ -203,26 +210,40 @@ func newCitation(r bench.Request) citation {
 // a title word or an identifier, so OCR text can never prove a mismatch.
 func (c citation) judge(front, next string, ocr bool) (AuditIdentity, []string) {
 	frontIDs := c.identifiers(front)
+	// A reference list that starts on page 1 continues on page 2.
+	continued := auditReferences.MatchString(front)
+	var nextIDs printedIDs
+	if !frontIDs.own {
+		nextIDs = c.identifiers(next)
+		nextIDs.own = nextIDs.own && !continued
+	}
 	printed := frontIDs.printed
 	if printed == "" {
-		printed = c.identifiers(next).printed
+		printed = nextIDs.printed
 	}
 	var evidence []string
 	if printed != "" {
 		evidence = append(evidence, "prints the requested "+printed)
+		if !frontIDs.own && !nextIDs.own {
+			evidence = append(evidence, "requested identifier is printed only as a reference")
+		}
 	} else if c.doi != "" || c.arxiv != "" || c.pmid != "" {
 		evidence = append(evidence, "requested identifier is not printed on the opening pages")
 	}
 	if len(frontIDs.other) != 0 {
 		evidence = append(evidence, "page 1 prints another identifier: "+auditList(frontIDs.other))
 	}
-	pages := [][]auditWord{auditWords(front), auditWords(next)}
-	heading, phrase, author := c.find(pages[0])
+	frontText, nextText := auditNormalize(front), auditNormalize(next)
+	pages := [][]auditWord{auditSplit(frontText), auditSplit(nextText)}
+	heading, phrase, author := c.find(frontText, pages[0])
 	notice, cover := c.notice(front), false
 	if !heading {
 		// Only a cover sheet leaves the title to page 2. A later page of a
 		// paper can start with a section such as "Supplementary information".
-		h, p, a := c.find(pages[1])
+		h, p, a := c.find(nextText, pages[1])
+		if continued {
+			h, a = false, ""
+		}
 		heading, phrase, author, cover = h, phrase || p, a, h
 		if cover && notice == "" {
 			notice = c.notice(next)
@@ -240,9 +261,6 @@ func (c citation) judge(front, next string, ocr bool) (AuditIdentity, []string) 
 		if frontIDs.own && len(frontIDs.other) == 0 {
 			return AuditMatch, evidence
 		}
-		if frontIDs.printed != "" && !frontIDs.own {
-			evidence = append(evidence, "requested identifier is printed only as a reference")
-		}
 		return AuditInconclusive, evidence
 	}
 
@@ -250,7 +268,7 @@ func (c citation) judge(front, next string, ocr bool) (AuditIdentity, []string) 
 	case heading:
 		evidence = append(evidence, "requested title is printed as a heading")
 	case phrase:
-		evidence = append(evidence, "requested title is printed only inside other text")
+		evidence = append(evidence, "requested title is printed only inside other text or a reference")
 	default:
 		evidence = append(evidence, "requested title is not printed on the opening pages")
 	}
@@ -261,7 +279,8 @@ func (c citation) judge(front, next string, ocr bool) (AuditIdentity, []string) 
 	}
 
 	// The statement must be on the page that carries the title: a repository
-	// cover states its own year.
+	// cover states its own year. Page 2 is never a cover's paper when it
+	// continues a reference list.
 	dated := front
 	if cover {
 		dated = next
@@ -275,7 +294,9 @@ func (c citation) judge(front, next string, ocr bool) (AuditIdentity, []string) 
 
 	if heading && (author != "" || len(c.families) == 0) {
 		switch {
-		case printed != "" && (cover || frontIDs.printed != "" || len(frontIDs.other) == 0):
+		// A cited identifier belongs to the cited work. The title and author
+		// must then identify the document without it.
+		case frontIDs.own || (nextIDs.own && (cover || len(frontIDs.other) == 0)):
 			return AuditMatch, evidence
 		case len(frontIDs.other) != 0:
 			// The same work can carry a second DOI, and so can another version.
@@ -297,13 +318,20 @@ func (c citation) judge(front, next string, ocr bool) (AuditIdentity, []string) 
 
 // statedYear returns a year from the page's copyright and publication
 // statements, or 0 when it has none or none was requested. Online and issue
-// dates often fall in adjacent years, so only a wider gap is a conflict.
+// dates often fall in adjacent years, so only a wider gap is a conflict. A
+// statement below a reference heading can belong to a cited work.
 func (c citation) statedYear(page string) (year int, conflict bool) {
 	if c.year == 0 {
 		return 0, false
 	}
-	for _, m := range auditDated.FindAllStringSubmatch(page, -1) {
-		stated, _ := strconv.Atoi(m[1]) // The pattern admits only digits.
+	if m := auditReferences.FindStringSubmatchIndex(page); m != nil {
+		page = page[:m[2]]
+	}
+	for _, m := range auditDated.FindAllStringSubmatchIndex(page, -1) {
+		if !auditStates(page, m[0], m[1]) {
+			continue
+		}
+		stated, _ := strconv.Atoi(page[m[2]:m[3]]) // The pattern admits only digits.
 		if stated >= c.year-1 && stated <= c.year+1 {
 			return stated, false
 		}
@@ -312,6 +340,18 @@ func (c citation) statedYear(page string) (year int, conflict bool) {
 		}
 	}
 	return year, year != 0
+}
+
+// auditStates reports whether the auditDated match page[start:end] is a
+// statement about the document and not the middle of a sentence.
+func auditStates(page string, start, end int) bool {
+	if page[start] != 'p' && page[start] != 'P' {
+		return true // a copyright statement
+	}
+	if m := auditRunsOn.FindStringSubmatch(page[end:]); m != nil && m[1] != "by" {
+		return false
+	}
+	return page[start] == 'P' || auditLead.MatchString(page[:start])
 }
 
 // contradiction decides a page that prints neither the requested title nor
@@ -414,9 +454,10 @@ func (p *printedIDs) found(id, text string, at int) {
 	p.own = p.own || !auditCited(text[:at])
 }
 
-// auditCited reports whether an identifier that follows before belongs to a
-// reference: below a reference heading, or in a numbered or author-year entry.
-// Publishers print how to cite the paper itself, and label it.
+// auditCited reports whether an identifier or title that follows before
+// belongs to a reference: below a reference heading, or in a numbered or
+// author-year entry. Publishers print how to cite the paper itself, and label
+// it.
 func auditCited(before string) bool {
 	if auditReferences.MatchString(before) {
 		return true
@@ -536,10 +577,12 @@ func (c citation) notice(page string) string {
 	return ""
 }
 
-// find looks for the requested title. A heading fills its own lines, so a
-// longer title or a sentence that contains the words is only a phrase. An
-// author counts only near a heading, and not as part of a citation.
-func (c citation) find(words []auditWord) (heading, phrase bool, author string) {
+// find looks for the requested title in words, which auditSplit read from
+// text. A heading fills its own lines, so a longer title or a sentence that
+// contains the words is only a phrase. So is a title that a reference entry
+// wraps onto its own lines. An author counts only near a heading, and not as
+// part of a citation.
+func (c citation) find(text string, words []auditWord) (heading, phrase bool, author string) {
 	if len(c.title) == 0 {
 		return false, false, ""
 	}
@@ -555,7 +598,7 @@ func (c citation) find(words []auditWord) (heading, phrase bool, author string) 
 		}
 		phrase = true
 		last := words[i+end-1]
-		if !words[i].opensLine || !last.closesLine {
+		if !words[i].opensLine || !last.closesLine || auditCited(text[:words[i].offset]) {
 			continue
 		}
 		heading = true
@@ -593,7 +636,8 @@ func auditSpan(words []auditWord, joined string) int {
 	return 0
 }
 
-// auditWord is one lowercased run of letters and digits.
+// auditWord is one lowercased run of letters and digits. Its offset is in the
+// normalized text.
 type auditWord struct {
 	text       string
 	offset     int
@@ -601,8 +645,15 @@ type auditWord struct {
 	closesLine bool
 }
 
-func auditWords(text string) []auditWord {
-	text = strings.ToLower(auditLigatures.Replace(auditWrap.ReplaceAllString(text, "")))
+func auditWords(text string) []auditWord { return auditSplit(auditNormalize(text)) }
+
+// auditNormalize joins wrapped words and expands ligatures. It keeps case,
+// which auditCited needs to recognize an author entry.
+func auditNormalize(text string) string {
+	return auditLigatures.Replace(auditWrap.ReplaceAllString(text, ""))
+}
+
+func auditSplit(text string) []auditWord {
 	var words []auditWord
 	opens, start := true, -1
 	for i, r := range text {
@@ -613,7 +664,7 @@ func auditWords(text string) []auditWord {
 			continue
 		}
 		if start >= 0 {
-			words = append(words, auditWord{text: text[start:i], offset: start, opensLine: opens})
+			words = append(words, auditWord{text: strings.ToLower(text[start:i]), offset: start, opensLine: opens})
 			opens, start = false, -1
 		}
 		if r == '\n' || r == '\f' {
@@ -624,7 +675,7 @@ func auditWords(text string) []auditWord {
 		}
 	}
 	if start >= 0 {
-		words = append(words, auditWord{text: text[start:], offset: start, opensLine: opens})
+		words = append(words, auditWord{text: strings.ToLower(text[start:]), offset: start, opensLine: opens})
 	}
 	if len(words) != 0 {
 		words[len(words)-1].closesLine = true

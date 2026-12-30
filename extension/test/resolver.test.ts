@@ -6,7 +6,7 @@ import type { Window } from "happy-dom";
 import { adapters } from "../src/adapters/types";
 import type { BridgeDeps } from "../src/background";
 import { routeResolverService } from "../src/resolver";
-import { cleanup, doi as agentDOI, harness, jobID, observationOf, tabID } from "./agent-loop-v2-harness";
+import { cleanup, controlID, doi as agentDOI, epoch as agentEpoch, harness, jobID, observationOf, tabID, until } from "./agent-loop-v2-harness";
 import { loadFixture, parseHTML } from "./harness";
 
 afterEach(cleanup);
@@ -156,7 +156,8 @@ test("a checked link wins over a script-only button, and the button over an empt
   expect(await routeResolverService(empty, 0, request)).toEqual({ kind: "work_control" });
 });
 
-for (const scenario of ["released", "auth_pending", "moved", "new_drive", "revoked"] as const) {
+for (const scenario of ["released", "requeried", "replaced", "auth_pending", "moved", "new_drive", "revoked"] as const) {
+  const starts = scenario === "released" || scenario === "requeried";
   test(`a record with only a script button goes to the article agent once: ${scenario}`, async () => {
     const denied: string[] = [];
     const h = await harness({
@@ -172,8 +173,13 @@ for (const scenario of ["released", "auth_pending", "moved", "new_drive", "revok
     scripting.executeScript = async (injection) => {
       if (injection.func !== routeResolverService) return inject(injection);
       scans++;
-      const result = await routeResolverService(doc, 0, injection.args![2] as { source: string; doi: string });
+      const result = await routeResolverService(doc, 0, injection.args![2] as Parameters<typeof routeResolverService>[2]);
+      if (scans > 1) return [{ result }];
       expect(result).toEqual({ kind: "work_control" });
+      // Primo changes only the query, with the same path and no page load.
+      if (scenario === "requeried" || scenario === "replaced")
+        h.tabs.seed({ id: tabID, url: "https://resolver.example.edu/nde/openurl?record=2", status: "complete" });
+      if (scenario === "replaced") doc.body.innerHTML = buttonRecord("10.1000/different");
       if (scenario === "moved") h.tabs.seed({ id: tabID, url: "https://resolver.example.edu/nde/search", status: "complete" });
       if (scenario === "new_drive") h.drives().set(jobID, { tabID, token: {} });
       if (scenario === "revoked") denied.push("resolver.example.edu");
@@ -181,14 +187,81 @@ for (const scenario of ["released", "auth_pending", "moved", "new_drive", "revok
     };
     const route = () => Reflect.get(h.bridge, "maybeRouteResolver").call(h.bridge, h.job(), recordURL) as Promise<boolean>;
     const loops = Reflect.get(h.bridge, "agentLoops") as Map<string, unknown>;
-    expect(await route()).toBe(scenario === "released");
-    expect(loops.has(jobID)).toBe(scenario === "released");
-    if (scenario !== "released") return;
-    // A late route retry must not inspect or move the agent's page.
+    expect(await route()).toBe(starts);
+    expect(loops.has(jobID)).toBe(starts);
+    if (!starts) return;
+    // The scan and its recheck. A late route retry must not inspect or move
+    // the agent's page.
+    expect(scans).toBe(2);
     expect(await route()).toBe(true);
-    expect(scans).toBe(1);
+    expect(scans).toBe(2);
     await h.started();
     expect(observationOf(await h.decision(1)).controls.map((control) => control.label)).toContain("Read Article");
+  });
+}
+
+for (const replaced of ["before the first observation", "during a lane wait", "before the first click", "during a wait", "by the first click"] as const) {
+  test(`the agent reads only the confirmed record until it acts: replaced ${replaced}`, async () => {
+    const h = await harness({
+      adapters: [adapters.find((spec) => spec.id === "primo")!], resolverOrigins: ["https://resolver.example.edu"],
+    });
+    const doc = parseHTML(buttonRecord(agentDOI), recordURL);
+    h.pages.set(tabID, doc.defaultView as unknown as Window);
+    h.tabs.seed({ id: tabID, url: recordURL, status: "complete" });
+    const { scripting } = Reflect.get(h.bridge, "deps") as BridgeDeps;
+    const inject = scripting.executeScript;
+    scripting.executeScript = async (injection) => injection.func === routeResolverService
+      ? [{ result: await routeResolverService(doc, 0, injection.args![2] as Parameters<typeof routeResolverService>[2]) }]
+      : inject(injection);
+    // The same address, document and button, but another work.
+    const replace = () => { doc.body.innerHTML = buttonRecord("10.1000/different"); };
+    expect(await Reflect.get(h.bridge, "maybeRouteResolver").call(h.bridge, h.job(), recordURL)).toBe(true);
+
+    if (replaced === "during a lane wait") {
+      const start = await h.request("provider_drive_epoch_start_request");
+      await h.reply(start, "provider_drive_epoch_start_result", { ...agentEpoch, outcome: "stale", detail: "effect lane is occupied" });
+      await h.loopEnded();
+      replace();
+      // The same tuple starts again on the retained page.
+      h.drives().set(jobID, { tabID, token: {} });
+      const before = h.frames.length;
+      expect(Reflect.get(h.bridge, "startAgentAfterRoute").call(h.bridge, jobID)).toBe(true);
+      await h.started(before);
+    } else {
+      if (replaced === "before the first observation") h.setBeforePage(replace);
+      await h.started();
+    }
+    if (replaced === "before the first observation" || replaced === "during a lane wait") {
+      await h.settle();
+      expect(h.of("agent_decide_request_v2")).toHaveLength(0);
+    } else {
+      const first = await h.decision(1);
+      const control = controlID(first, "Read Article");
+      if (replaced === "during a wait") {
+        await h.answer(first, { kind: "wait" });
+        replace();
+        await h.tick();
+      } else {
+        let pressed = 0;
+        doc.querySelector("button[aria-label='Read Article']")!.addEventListener("click", () => {
+          pressed++;
+          replace();
+        });
+        if (replaced === "before the first click") h.setBeforePage((request) => { if (request.op === "click") replace(); });
+        await h.answer(first, { kind: "click", control });
+        if (replaced === "by the first click") {
+          // What the agent's own action shows is no longer bound to the record.
+          expect(observationOf(await h.decisionAfterWaits(2)).text.join(" ")).toContain("10.1000/different");
+          expect(pressed).toBe(1);
+          return;
+        }
+        await until(() => h.of("agent_gate_v2").length > 0);
+        expect(pressed).toBe(0);
+      }
+      await h.settle();
+      expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+    }
+    expect(h.of("agent_gate_v2").map((frame) => frame.payload["gate"])).toEqual(["page_binding_failed"]);
   });
 }
 

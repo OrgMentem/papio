@@ -109,6 +109,9 @@ Read this reference before work in this area. Paths in code spans and commands a
     needs a refusal from the last 30 days. A change to the institution profile
     drops all earlier evidence. Memory only orders the routes: the publisher
     fallback stays, so a stale refusal cannot remove the only working route.
+  - **Keep pending work.** A refusal cannot close a terms prompt.
+    If PDF validation is in progress, wait for it to finish. Discard the
+    refusal if the file wins, the attempt changes or the route changes.
   - **The fallback fence.** A provider outcome names no attempt, and two page callbacks
     can classify one refusal page. A route-ending outcome
     (`internal/browser/bridge.go:routeEndingOutcome`) that arrives after a fallback but

@@ -2691,7 +2691,11 @@ func validateCandidateEnums(c Candidate) error {
 }
 
 // InsertCandidates stores ranked candidates (redacted URLs only), deduplicated
-// per job by url_key. Returns the number inserted.
+// per job by url_key. A candidate that this pass can still fetch takes this
+// pass's rank and rank evidence: one pending from an earlier pass, or one
+// skipped because its host was suppressed, which a due probe makes pending
+// again. Any other keeps its own. Returns the number inserted, which excludes
+// refreshed candidates.
 func (js *Store) InsertCandidates(ctx context.Context, jobID string, cands []Candidate) (int, error) {
 	return js.insertCandidates(ctx, jobID, cands, "", nil)
 }
@@ -2720,10 +2724,17 @@ func (js *Store) insertCandidates(ctx context.Context, jobID string, cands []Can
 	defer func() { _ = tx.Rollback() }()
 	now := store.Now()
 	inserted := 0
+	seen := make(map[string]struct{}, len(cands))
 	for _, c := range cands {
 		if err := validateCandidateEnums(c); err != nil {
 			return 0, err
 		}
+		// An http and an https form can share one key. The first is the
+		// better ranked, and the later one must not refresh its rank.
+		if _, dup := seen[c.URLKey]; dup {
+			continue
+		}
+		seen[c.URLKey] = struct{}{}
 		res, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO candidates
 			  (job_id, source, url_redacted, url_key, landing_redacted, browser_route, session_evidence, version, access_basis, reuse_license,
@@ -2737,6 +2748,20 @@ func (js *Store) insertCandidates(ctx context.Context, jobID string, cands []Can
 		}
 		if n, _ := res.RowsAffected(); n == 1 {
 			inserted++
+			continue
+		}
+		// An event insertion carries one derived candidate, not a ranked pass.
+		if kind != "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE candidates SET rank = ?, rank_evidence = ?
+			WHERE job_id = ? AND url_key = ? AND (status = 'pending'
+				OR (status = 'skipped' AND 'suppressed' = (SELECT a.outcome FROM attempts a
+					WHERE a.job_id = candidates.job_id AND a.candidate_id = candidates.id AND a.stage = 'fetch'
+					ORDER BY a.id DESC LIMIT 1)))`,
+			c.Rank, nullable(c.RankEvidence), jobID, c.URLKey); err != nil {
+			return 0, err
 		}
 	}
 	if inserted > 0 && kind != "" {

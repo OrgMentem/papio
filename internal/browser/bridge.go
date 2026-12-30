@@ -461,6 +461,13 @@ type Bridge struct {
 	// that must follow a generic drive result with no daemon successor. See
 	// retireSilentProviderDrives.
 	driveOutcomeDue map[string]driveOutcomeWait
+	// heldOutcomes holds, per job, the route ending that arrived while the
+	// job's file was being adopted or its ack was owed. See
+	// holdOutcomeForAdoption.
+	heldOutcomes map[string]heldOutcome
+	// acksInReply counts the unfinished Syncs that carry each adoption ack. See
+	// carryAdoptionAcks.
+	acksInReply map[adoptionAck]int
 	// directRouteAttempts retains a never-acquired tuple across busy polls.
 	// It is not authorization state; successful acquire is the durable source.
 	directRouteAttempts map[string]string
@@ -847,6 +854,8 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		reofferPending:         map[string]bool{},
 		reofferQueued:          map[string]bool{},
 		driveOutcomeDue:        map[string]driveOutcomeWait{},
+		heldOutcomes:           map[string]heldOutcome{},
+		acksInReply:            map[adoptionAck]int{},
 		directRouteAttempts:    map[string]string{},
 		effectPermitReconciles: map[string]pendingEffectPermitReconcile{},
 		reofferSourceJobID:     map[string]string{},
@@ -1510,6 +1519,13 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 		}
 		return append(out, required...), nil
 	}
+	// Before the drain: an ack that leaves on this reply holds its job's
+	// ending until a later Sync.
+	if b.arbitration.isHolder(sessionID) {
+		b.applyHeldOutcomes(ctx)
+	}
+	settleAcks := b.carryAdoptionAcks(sessionID)
+	defer func() { settleAcks(syncErr == nil && ctx.Err() == nil) }()
 	acks, err := b.drainAdoptionAcks(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -9168,8 +9184,120 @@ func (b *Bridge) suppressCurrentRoute(ctx context.Context, jobID string, reason 
 	})
 }
 
-// outcome maps a terminal provider observation onto a policy-legal transition.
-func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.ProviderOutcomePayload) (err error) {
+// heldOutcome is a route ending that waits for the job's running adoption. The
+// attempt and the handoff name the route it ended.
+type heldOutcome struct {
+	msgID    string
+	payload  *protocol.ProviderOutcomePayload
+	attempt  int64
+	actionID int64
+	detail   string
+}
+
+// carryAdoptionAcks marks the acks a session is owed as part of the reply this
+// Sync builds, and returns the step that ends the Sync. A reply that was not
+// delivered leaves them owed. The caller holds b.mu for both.
+func (b *Bridge) carryAdoptionAcks(sessionID string) func(delivered bool) {
+	acks := b.adoptionAcks[sessionID]
+	for _, ack := range acks {
+		b.acksInReply[ack]++
+	}
+	return func(delivered bool) {
+		for _, ack := range acks {
+			if b.acksInReply[ack]--; b.acksInReply[ack] == 0 {
+				delete(b.acksInReply, ack)
+			}
+			if !delivered {
+				b.oweAck(&adoptionRun{sessionID: sessionID, attempt: ack.attempt}, ack.jobID)
+			}
+		}
+	}
+}
+
+// adoptionUnsettled reports whether a new attempt of the job would cost an
+// adoption: its file run has not settled, or the ack of this attempt has not
+// reached the browser that reported the file. A browser that stopped polling
+// waits for nothing. The caller holds b.mu.
+func (b *Bridge) adoptionUnsettled(jobID string, attempt int64) bool {
+	ack := adoptionAck{jobID: jobID, attempt: attempt}
+	if b.adoptions[jobID] != nil || b.acksInReply[ack] > 0 {
+		return true
+	}
+	for sessionID, owed := range b.adoptionAcks {
+		session := b.arbitration.session(sessionID)
+		if session != nil && b.now().Sub(session.LastSyncAt) <= sessionStaleAfter && slices.Contains(owed, ack) {
+			return true
+		}
+	}
+	return false
+}
+
+// holdOutcomeForAdoption keeps a route ending until the job's file settles and
+// its ack is delivered. A fallback starts a new attempt, which would make the
+// adoption stale: the PDF would be refused and its ack dropped. Validation
+// closes the handoff, so without an open one the ending has no route left to
+// move. The caller holds b.mu.
+func (b *Bridge) holdOutcomeForAdoption(ctx context.Context, jobID, msgID string, attempt int64, p *protocol.ProviderOutcomePayload) error {
+	action, err := b.openHandoffForJob(ctx, jobID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return b.recordSupersededOutcome(ctx, jobID, p.Outcome)
+	}
+	if err != nil {
+		return err
+	}
+	b.heldOutcomes[jobID] = heldOutcome{msgID: msgID, payload: p, attempt: attempt, actionID: action.ID, detail: action.Detail}
+	return nil
+}
+
+// applyHeldOutcomes applies the held endings whose adoption has settled. An
+// adopted file, a retry or another route supersedes the ending. An ending that
+// a cancelled Sync could not apply waits for the next one. The caller holds
+// b.mu.
+func (b *Bridge) applyHeldOutcomes(ctx context.Context) {
+	for jobID, held := range b.heldOutcomes {
+		if ctx.Err() != nil {
+			return
+		}
+		if b.adoptionUnsettled(jobID, held.attempt) {
+			continue
+		}
+		err := b.applyHeldOutcome(ctx, jobID, held)
+		if err != nil && ctx.Err() != nil {
+			return
+		}
+		delete(b.heldOutcomes, jobID)
+		if err != nil {
+			log.Printf("papio: applying the provider outcome held for %s: %v", jobID, err)
+		}
+	}
+}
+
+func (b *Bridge) applyHeldOutcome(ctx context.Context, jobID string, held heldOutcome) error {
+	row, err := b.jobs.Get(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	attempt, err := b.jobs.MaterializationAttemptRevision(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	action, err := b.openHandoffForJob(ctx, jobID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if row.State != job.StateAwaitingHuman || attempt != held.attempt ||
+		action == nil || action.ID != held.actionID || action.Detail != held.detail {
+		return b.recordSupersededOutcome(ctx, jobID, held.payload.Outcome)
+	}
+	return b.applyOutcome(ctx, jobID, held.msgID, held.payload)
+}
+
+func (b *Bridge) recordSupersededOutcome(ctx context.Context, jobID, outcome string) error {
+	return b.jobs.RecordEvent(ctx, jobID, "browser.route_outcome_superseded", map[string]any{"outcome": outcome})
+}
+
+// outcome records a terminal provider observation and applies it.
+func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.ProviderOutcomePayload) error {
 	// The extension spoke for this drive; nothing is owed any longer.
 	delete(b.driveOutcomeDue, jobID)
 	if p.Outcome == "native_viewer_download_required" {
@@ -9188,18 +9316,6 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 			return nil // duplicate or superseded handoff; do not replace another task
 		}
 	}
-	defer func() {
-		if b.captureStore == nil {
-			return
-		}
-		row, getErr := b.jobs.Get(ctx, jobID)
-		if getErr != nil || row.State == job.StateAwaitingHuman {
-			return
-		}
-		if releaseErr := b.captureStore.ReleaseJob(ctx, jobID); err == nil {
-			err = releaseErr
-		}
-	}()
 	sourceExtensionVersion := ""
 	if b.arbitration.holderSession() != nil {
 		sourceExtensionVersion = b.arbitration.holderSession().ExtensionVersion
@@ -9222,6 +9338,23 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 	if err := b.jobs.RecordEvent(ctx, jobID, "browser.provider_outcome", detail); err != nil {
 		return err
 	}
+	return b.applyOutcome(ctx, jobID, msgID, p)
+}
+
+// applyOutcome maps a recorded provider outcome onto a policy-legal transition.
+func (b *Bridge) applyOutcome(ctx context.Context, jobID, msgID string, p *protocol.ProviderOutcomePayload) (err error) {
+	defer func() {
+		if b.captureStore == nil {
+			return
+		}
+		row, getErr := b.jobs.Get(ctx, jobID)
+		if getErr != nil || row.State == job.StateAwaitingHuman {
+			return
+		}
+		if releaseErr := b.captureStore.ReleaseJob(ctx, jobID); err == nil {
+			err = releaseErr
+		}
+	}()
 	rowForEvidence, rowErr := b.jobs.Get(ctx, jobID)
 	if rowErr != nil {
 		return rowErr
@@ -9240,7 +9373,26 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 			return err
 		}
 		if awaiting {
-			return b.jobs.RecordEvent(ctx, jobID, "browser.route_outcome_superseded", map[string]any{"outcome": p.Outcome})
+			return b.recordSupersededOutcome(ctx, jobID, p.Outcome)
+		}
+		if p.Outcome == "no_entitlement" || p.Outcome == "document_delivery_available" {
+			// The page asked for the user's consent after this route began.
+			// A refusal that arrives while the user still owes it is late:
+			// it must not close that step or spend the route behind it.
+			terms, err := b.termsPendingJobs(ctx, []string{jobID})
+			if err != nil {
+				return err
+			}
+			if terms[jobID] {
+				return b.recordSupersededOutcome(ctx, jobID, p.Outcome)
+			}
+		}
+		attempt, err := b.jobs.MaterializationAttemptRevision(ctx, jobID)
+		if err != nil {
+			return err
+		}
+		if b.adoptionUnsettled(jobID, attempt) {
+			return b.holdOutcomeForAdoption(ctx, jobID, msgID, attempt, p)
 		}
 	}
 	if (p.Outcome == "human_auth_required" || p.Outcome == "terms_acceptance_required") &&
@@ -12514,6 +12666,9 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 		}
 	}
 	settling := b.settlingJobs()
+	for id := range b.heldOutcomes {
+		settling[id] = true // its route has ended; the next one is not open yet
+	}
 	for id := range settling {
 		delete(handoff, id)
 	}

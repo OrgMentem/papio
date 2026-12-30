@@ -274,6 +274,24 @@ func TestRouteMemoryCountsDistinctWorks(t *testing.T) {
 	assertLibraryFirst(t, js, routeMemoryElsevier, true)
 }
 
+// The prefix needs two library deliveries later than the publisher's. One at
+// the same instant is not later, even when its witness is.
+func TestRouteMemoryDoesNotCountATiedLibraryDelivery(t *testing.T) {
+	js := testStore(t)
+	key := routeMemoryElsevier
+	publisher := publisherFirstJob(t, js, "publisher", key)
+	validatedArtifact(t, js, publisher, "sha-publisher", "pass")
+	tied := proveLibrary(t, js, "tied", key)
+	if _, err := js.S.DB().Exec(`UPDATE job_artifacts SET created_at =
+		(SELECT created_at FROM job_artifacts WHERE job_id = ?) WHERE job_id = ?`, tied, publisher); err != nil {
+		t.Fatal(err)
+	}
+	proveLibrary(t, js, "later", key)
+	assertLibraryFirst(t, js, key, false)
+	proveLibrary(t, js, "latest", key)
+	assertLibraryFirst(t, js, key, true)
+}
+
 // A refusal reorders only the refused work, only while it is recent, and only
 // until its job gets a PDF some other way.
 func TestRouteMemoryReusesARecentRefusalForTheSameWork(t *testing.T) {

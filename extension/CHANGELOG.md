@@ -23,6 +23,9 @@ for the full pre-split extension history.
   just as it entered the queue.
 
 ### Added
+- **Prepare the next tab.** While one paper downloads, the extension can
+  check whether a page at another site has loaded. It checks the page
+  again before it acts. Downloads still run one at a time.
 - **Check which extension is running.** The extension reports its build
   revision and can tell a matching daemon why a paper waits in the queue.
   It sends no page text with that reason.

@@ -24,18 +24,21 @@ type parkWatch struct {
 	since    time.Time
 }
 
-// observe returns how long the current evidence has held. Any recorded change
-// starts the confirmation again; an ambiguous park has no confirmation.
-func (w *parkWatch) observe(now time.Time, detail *api.JobDetailV3) time.Duration {
+// observe returns how long the current evidence has held when the read that
+// returned detail started, at asked. Any recorded change starts the
+// confirmation again, at the time clock gives after that read; an ambiguous
+// park has no confirmation.
+func (w *parkWatch) observe(asked time.Time, clock func() time.Time, detail *api.JobDetailV3) time.Duration {
 	evidence, ok := definitivePark(detail)
 	if !ok {
 		*w = parkWatch{}
 		return 0
 	}
 	if w.evidence != evidence {
-		*w = parkWatch{evidence: evidence, since: now}
+		*w = parkWatch{evidence: evidence, since: clock()}
+		return 0
 	}
-	return now.Sub(w.since)
+	return asked.Sub(w.since)
 }
 
 // definitivePark reports a stop that only a person can end: a needs_review job

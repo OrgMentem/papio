@@ -106,6 +106,9 @@ func TestAuditExpectedCitation(t *testing.T) {
 	}
 	other := expected("Priya Nair", 2024)
 	other.Title = "Glacial sediment transport beneath coastal mountains"
+	doi := "doi:10.5555/synth.2024.001\n"
+	unrelated := "Soil chemistry\nMaria Okafor\n" + auditProse()
+	entry := "Tanaka K, Vargas E. (2024)\n" + auditTitle + "\nJ Synth. " + doi
 
 	for _, tc := range []struct {
 		name     string
@@ -122,6 +125,20 @@ func TestAuditExpectedCitation(t *testing.T) {
 		{"printed DOI outweighs year", expected("Kenji Tanaka", 2024), page + "\n© 2019\ndoi:10.5555/synth.2024.001\n", AuditMatch},
 		{"other author", expected("Priya Nair", 2024), page, AuditInconclusive},
 		{"other work", other, page, AuditMismatch},
+		{"prose with a year and no preposition", expected("Kenji Tanaka", 2024), page + "\nwe published 2015 results separately\n", AuditMatch},
+		{"wrapped prose with a year", expected("Kenji Tanaka", 2024), page + "\nin work that we\npublished 2015 results are separate\n", AuditMatch},
+		{"other edition by publication date", expected("Kenji Tanaka", 2024), page + "\nReceived 2 May 2018; published 3 March 2019\n", AuditInconclusive},
+		{"other edition by publisher", expected("Kenji Tanaka", 2024), page + "\nFirst published 2019 by Example Press\n", AuditInconclusive},
+
+		{"title and DOI in reference list", expected("Kenji Tanaka", 2024), unrelated + "\nReferences\n\nKenji Tanaka and Elena Vargas\n" + auditTitle + "\n" + doi, AuditInconclusive},
+		{"title and DOI in numbered reference", expected("Kenji Tanaka", 2024), unrelated + "\n\n[3] " + entry, AuditInconclusive},
+		{"title and DOI in author-year reference", expected("Kenji Tanaka", 2024), unrelated + "\n\n" + entry, AuditInconclusive},
+		{"title in reference without DOI", expected("Kenji Tanaka", 2024), unrelated + "\n\n[3] Tanaka K.\n" + auditTitle + "\nJ Synth 2024.\n", AuditInconclusive},
+		{"title and DOI in its own citation", expected("Kenji Tanaka", 2024), "Example Journal\n\nCitation: " + entry, AuditMatch},
+		{"own heading and cited DOI", expected("Kenji Tanaka", 2024), page + "\nReferences\n[3] " + entry, AuditMatch},
+		{"cited DOI does not outweigh year", expected("Kenji Tanaka", 2024), page + "\n© 2019\nReferences\n[3] " + entry, AuditInconclusive},
+		{"year in reference list", expected("Kenji Tanaka", 2024), page + "\nReferences\n[1] Okafor M. Soil atlas.\nCopyright 2015 Example Press.\n", AuditMatch},
+		{"cited year does not hide other edition", expected("Kenji Tanaka", 2024), page + "\n© 2019\nReferences\n[1] Okafor M. Soil atlas.\nCopyright 2024 Example Press.\n", AuditInconclusive},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			work := bench.Work{Key: "a", Request: bench.Request{DOI: "10.5555/synth.2024.001"}, ExpectedCitation: tc.expected}
@@ -133,6 +150,22 @@ func TestAuditExpectedCitation(t *testing.T) {
 				t.Fatalf("submitted the expected citation: %+v", sent)
 			}
 		})
+	}
+}
+
+// A reference list can start on page 1 and print the requested work on page 2.
+func TestAuditContinuedReferences(t *testing.T) {
+	front := "Soil chemistry\nMaria Okafor\n" + auditProse() + "\nReferences\n"
+	next := auditTitle + "\nElena Vargas and Kenji Tanaka\ndoi:10.5555/synth.2024.001\n"
+	if got, evidence := newCitation(auditRequest()).judge(front, next, false); got != AuditInconclusive {
+		t.Fatalf("got %s: %q", got, evidence)
+	}
+
+	// A year in the continued list says nothing about the paper on page 1.
+	front = auditTitle + "\nElena Vargas\n" + auditProse() + "\nReferences\n"
+	next = "[2] Okafor M. Soil atlas.\nCopyright 2015 Example Press.\n"
+	if got, evidence := newCitation(auditRequest()).judge(front, next, false); got != AuditMatch {
+		t.Fatalf("cited year on page 2: got %s: %q", got, evidence)
 	}
 }
 

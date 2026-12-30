@@ -30,9 +30,10 @@ type trial struct {
 	jid   string
 }
 
-// TestTrial repeats the six requests of a two-group trial against synthetic
-// pages, each with a fresh daemon, profile and store. No decision backend is
-// configured: the extension suite owns the model's own steps.
+// TestTrial repeats the six requests of a two-group trial (A and B) against
+// synthetic pages, then three open-chapter requests (C), each with a fresh
+// daemon, profile and store. No decision backend is configured: the extension
+// suite owns the model's own steps.
 func TestTrial(t *testing.T) {
 	run, root, ext, id := setup(t)
 	digests := map[string]string{}
@@ -50,13 +51,16 @@ func TestTrial(t *testing.T) {
 			return f
 		}},
 		{name: "A3", paper: spentPaper, check: checkSpent},
-		{name: "B1", paper: slashPaper, check: checkSlash},
+		{name: "B1", paper: slashPaper, check: checkHeld("ambiguous_doi", printedDOI)},
 		{name: "B2", check: ready, paper: func() *fixture {
 			f := sharedPaper("viewer")
 			f.hold = 5 * time.Second
 			return f
 		}},
 		{name: "B3", paper: credentialPaper, check: checkCredential},
+		{name: "C1", paper: openChapter, check: func(t *testing.T, c trial) { c.ready(t) }},
+		{name: "C2", paper: swappedChapter, check: checkHeld("foreign_doi", siblingDOI)},
+		{name: "C3", paper: closedChapter, check: func(t *testing.T, c trial) { c.refused(t, job.OAFallbackReason) }},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			watch(t, ext, false)
@@ -233,26 +237,30 @@ func checkSpent(t *testing.T, c trial) {
 	}
 }
 
-func checkSlash(t *testing.T, c trial) {
-	row := c.reaches(t, job.StateNeedsReview)
-	c.rests(t, job.StateNeedsReview, 10*time.Second)
-	if n := c.count(t, `SELECT count(*) FROM artifacts`); n != 0 || row.ArtifactSHA256 != "" {
-		t.Errorf("an undecided file was published: %d artifacts, job artifact %q", n, row.ArtifactSHA256)
+// checkHeld expects the served file in one identity review, not in the
+// library: it prints the DOI found, which is not the requested one.
+func checkHeld(reason, found string) func(*testing.T, trial) {
+	return func(t *testing.T, c trial) {
+		row := c.reaches(t, job.StateNeedsReview)
+		c.rests(t, job.StateNeedsReview, 10*time.Second)
+		if n := c.count(t, `SELECT count(*) FROM artifacts`); n != 0 || row.ArtifactSHA256 != "" {
+			t.Errorf("an undecided file was published: %d artifacts, job artifact %q", n, row.ArtifactSHA256)
+		}
+		reviews, _, err := c.jobs.ReviewActions(c.ctx, true, "", 10, 0)
+		must(t, err)
+		if len(reviews) != 1 || reviews[0].Action.Kind != "verify_identity" || reviews[0].ReviewEvidence == nil {
+			t.Fatalf("open reviews %+v, want one identity review with evidence", reviews)
+		}
+		if e := reviews[0].ReviewEvidence; e.Reason != reason || e.RequestedDOI != c.paper.doi || e.FoundDOI != found {
+			t.Errorf("review evidence %+v, want %s: %s against %s", *e, reason, c.paper.doi, found)
+		}
+		held, err := os.ReadFile(reviews[0].Action.QuarantinePath)
+		must(t, err)
+		if want := fmt.Sprintf("%x", sha256.Sum256(c.paper.pdf)); !bytes.Equal(held, c.paper.pdf) || reviews[0].Action.QuarantineSHA256 != want {
+			t.Errorf("the held file is not the served one: %d bytes, sha256=%s", len(held), reviews[0].Action.QuarantineSHA256)
+		}
+		c.settled(t, 1)
 	}
-	reviews, _, err := c.jobs.ReviewActions(c.ctx, true, "", 10, 0)
-	must(t, err)
-	if len(reviews) != 1 || reviews[0].Action.Kind != "verify_identity" || reviews[0].ReviewEvidence == nil {
-		t.Fatalf("open reviews %+v, want one identity review with evidence", reviews)
-	}
-	if e := reviews[0].ReviewEvidence; e.Reason != "ambiguous_doi" || e.RequestedDOI != c.paper.doi || e.FoundDOI != printedDOI {
-		t.Errorf("review evidence %+v, want %s against %s", *e, c.paper.doi, printedDOI)
-	}
-	held, err := os.ReadFile(reviews[0].Action.QuarantinePath)
-	must(t, err)
-	if want := fmt.Sprintf("%x", sha256.Sum256(c.paper.pdf)); !bytes.Equal(held, c.paper.pdf) || reviews[0].Action.QuarantineSHA256 != want {
-		t.Errorf("the held file is not the served one: %d bytes, sha256=%s", len(held), reviews[0].Action.QuarantineSHA256)
-	}
-	c.settled(t, 1)
 }
 
 // A person has to type a password here. Waiting is the correct result.

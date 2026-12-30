@@ -102,6 +102,62 @@ func slashPaper() *fixture {
 	return f
 }
 
+const siblingDOI = doiPrefix + "sibling00"
+
+// chapterPaper starts on a chapter page that has no citation_doi. Its
+// publication_doi is exact, and declared says whether the page also offers the
+// full text to everyone. The PDF route works in both cases, so a request that
+// the page does not support shows up as traffic and as a finished paper.
+// A reader and another chapter's file sit beside the right link; a request for
+// either is unexpected traffic.
+func chapterPaper(name string, declared bool) *fixture {
+	f := newFixture(name, 0)
+	f.handoff = openHandoff
+	f.land = publisher + "/doi/" + f.doi + "?doi=" + f.doi
+	readable := ""
+	if declared {
+		readable = `<meta name="citation_fulltext_world_readable" content="">`
+	}
+	link := func(route, doi, label string) string {
+		return fmt.Sprintf(`<a href="/doi/%s/%s?doi=%s">%s</a>`, route, doi, f.doi, label)
+	}
+	f.pages = map[string]page{
+		"publisher.test/doi/" + f.doi: {body: fmt.Sprintf(`<!doctype html><title>%s</title><meta name="dc.Identifier" scheme="doi" content="%s"><meta name="publication_doi" content="%s">%s<main><article><h1>%s</h1>`,
+			title, f.doi, f.doi, readable, title) +
+			link("reader", f.doi, "PDF/EPUB") + link("pdf", f.doi, "Download PDF") + link("pdf", f.doi, "PDF download") +
+			link("pdf", siblingDOI, "Next chapter PDF") + `</article></main>`},
+		"publisher.test/doi/pdf/" + f.doi: {file: true},
+	}
+	f.want = map[string]int{"GET publisher.test/doi/" + f.doi + " 200": 1}
+	return f
+}
+
+// openChapter leads to the requested chapter.
+func openChapter() *fixture {
+	f := chapterPaper("chapter", true)
+	f.want["GET publisher.test/doi/pdf/"+f.doi+" 200"] = 1
+	return f
+}
+
+// swappedChapter has the same page and route, but the publisher sends the
+// next chapter's file. Only the bytes can show that.
+func swappedChapter() *fixture {
+	f := chapterPaper("swapped", true)
+	f.pdf = paper(siblingDOI, 48)
+	f.want["GET publisher.test/doi/pdf/"+f.doi+" 200"] = 1
+	return f
+}
+
+// closedChapter does not say that everyone can read it, and the library has
+// no copy.
+func closedChapter() *fixture {
+	f := chapterPaper("closed", false)
+	f.refusingLibrary()
+	f.want["GET resolver.test/resolve 302"] = 1
+	f.want["GET resolver.test/openurl 200"] = 1
+	return f
+}
+
 // listing is an open-access index on loopback. It names the same landing page
 // every time it is asked, as a real one does after that page failed.
 func listing(t *testing.T, f *fixture) *httptest.Server {

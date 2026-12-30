@@ -1,13 +1,15 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
-// The action sequences the model chose for six trial requests, replayed on
-// synthetic pages through the production v2 loop. Hosts, titles, DOIs and
+// The action sequences the model chose for six trial requests (A, B), and the
+// ways out of a failed save or an unchanged click (C), replayed on synthetic
+// pages through the production v2 loop. Hosts, titles, DOIs and
 // bytes are made up. These tests end at the browser's own reports: whether
 // the file is the right paper, and which route comes next, is the daemon's
 // decision and is tested in Go.
 import { afterEach, expect, test } from "bun:test";
-import type { BrowserMessage } from "../src/protocol";
+import type { AgentPageRequest } from "../src/agent-page";
+import type { AgentActionV2, BrowserMessage } from "../src/protocol";
 import {
-  articleHTML, cleanup, controlID, doi, epoch, firstDecision, flush, gates, harness, jobID, observationOf, tabID, until, type Harness,
+  articleHTML, cleanup, controlID, doi, epoch, firstDecision, flush, gates, harness, host, jobID, observationOf, tabID, until, type Harness,
 } from "./agent-loop-v2-harness";
 
 afterEach(cleanup);
@@ -19,6 +21,7 @@ const libraryRefusal = `<title>Library</title><main><h1>Not available</h1><p>You
 
 const outcomes = (h: Harness) => h.of("provider_outcome").map(frame => frame.payload["outcome"]);
 const decisions = (h: Harness) => h.of("agent_decide_request_v2").length;
+type PageAction = Exclude<AgentPageRequest["op"], "observe">;
 const lastLine = (frame: BrowserMessage) => observationOf(frame).history.at(-1);
 /** What the loop did to pages, in order; observations are not actions. */
 const pageActions = (h: Harness) => h.pageCalls.filter(call => call.op !== "observe").map(call => call.op);
@@ -75,12 +78,13 @@ const pdfAt = "https://open.example/files/one?sig=SIGNED";
 const pdfPage = '<embed type="application/pdf" src="about:blank">';
 const file = Uint8Array.from({ length: 4096 }, (_, i) => i % 251);
 file.set([0x25, 0x50, 0x44, 0x46, 0x2d]);
+const pdfResponse = () => new Response(file, { headers: { "content-type": "application/pdf", "content-length": String(file.length) } });
 
 async function openCopy(sites: Record<string, string>) {
   const fetched: string[] = [];
   const h = await harness({ sites: { ...sites, [pdfAt]: pdfPage }, fetch: async address => {
     fetched.push(address);
-    return new Response(file, { headers: { "content-type": "application/pdf", "content-length": String(file.length) } });
+    return pdfResponse();
   } });
   // Chrome's PDF viewer: the document is the PDF.
   h.setBeforePage((_request, tab) => {
@@ -90,11 +94,14 @@ async function openCopy(sites: Record<string, string>) {
   return { h, fetched };
 }
 
-/** Save the PDF the model is looking at. `early`: Chrome reports the file
- * complete before downloads.download returns its id; `late`: some seconds
- * after. */
-async function save(h: Harness, frame: BrowserMessage, receipt: "early" | "late") {
+/** Save the PDF the model is looking at, or the one behind the control that
+ * `action` names. `early`: Chrome reports the file complete before
+ * downloads.download returns its id; `late`: some seconds after. `after` and
+ * `tuple` name a later drive, as driveNext returns it. */
+async function save(h: Harness, frame: BrowserMessage, receipt: "early" | "late",
+  { action = { kind: "save_pdf" }, after = 0, tuple = epoch }: { action?: AgentActionV2; after?: number; tuple?: typeof epoch } = {}) {
   const asked = decisions(h);
+  const sent = (type: BrowserMessage["type"]) => h.frames.slice(after).filter(message => message.type === type);
   const complete = (id: number): Promise<void> => {
     h.downloads.items.set(id, { ...h.downloads.items.get(id)!, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: file.length,
       mime: "application/pdf", state: "complete" });
@@ -106,28 +113,29 @@ async function save(h: Harness, frame: BrowserMessage, receipt: "early" | "late"
     completing = complete(id);
     await flush();
   };
-  expect(observationOf(frame).page.content_type).toBe("application/pdf");
-  await h.answer(frame, { kind: "save_pdf" });
+  if (action.control === undefined) expect(observationOf(frame).page.content_type).toBe("application/pdf");
+  await h.answer(frame, action);
   await until(() => h.downloads.started.length === 1);
   if (receipt === "late") {
     await h.downloads.onCreated.emit({ ...h.downloads.items.get(901)!, byExtensionId: "papio-extension-id" });
     for (let second = 0; second < 3; second++) await h.tick();
     // A download under way is neither a success nor a new question.
     expect(h.of("download_complete")).toHaveLength(0);
-    expect(h.of("provider_drive_epoch_result_request")).toHaveLength(0);
+    expect(sent("provider_drive_epoch_result_request")).toHaveLength(0);
     completing = complete(901);
   }
-  const result = await h.settle();
+  const result = await h.settle(after, tuple);
   await completing;
-  await until(() => h.pageCalls.some(call => call.op === "pdf_end"));
+  await until(() => h.pageCalls.at(-1)?.op === "pdf_end");
   expect(result.payload["outcome"]).toBe("success");
   expect(decisions(h)).toBe(asked);
   expect(h.downloads.started).toHaveLength(1);
-  expect(h.of("download_complete").map(sent => sent.payload["producer"])).toEqual([{ effect_kind: "generic_drive", ...epoch }]);
+  // One file in all, credited to the drive that saved it.
+  expect(h.of("download_complete").map(message => message.payload["producer"])).toEqual([{ effect_kind: "generic_drive", ...tuple }]);
   expect(h.offscreen.pdfs).toHaveLength(1);
   expect(new Uint8Array(await h.offscreen.pdfs[0]!.arrayBuffer())).toEqual(file);
-  expect(outcomes(h)).toEqual([]);
-  expect(gates(h)).toHaveLength(0);
+  expect(sent("provider_outcome")).toHaveLength(0);
+  expect(sent("agent_gate_v2")).toHaveLength(0);
   expect(JSON.stringify(h.frames)).not.toContain("SIGNED");
 }
 
@@ -270,6 +278,138 @@ for (const printed of ["10.1234/article", "10.1234//article"])
     expect(decisions(h)).toBe(2);
     expect(pageActions(h)).toEqual(["click", "click"]);
   });
+
+// --- a failed save or an unchanged click ---------------------------------------
+
+const linkAt = `https://${host}/article/one/pdf?sig=SIGNED`;
+const copyAt = `https://${host}/article/one/copy?sig=SIGNED`;
+const libraryPDF = "https://library.example/files/one?sig=SIGNED";
+const refusal = (status: number) => new Response("<html>No access</html>", { status, headers: { "content-type": "text/html" } });
+/** The control each PDF read named; undefined is the tab's own address. */
+const reads = (h: Harness) => h.pageCalls.filter(call => call.op === "pdf_begin").map(call => call.id);
+
+for (const alternative of ["another link", "the same link, opened"] as const)
+  test(`trial C1: a repeated save_pdf that failed reads nothing again, and ${alternative} then saves the PDF once`, async () => {
+    let opened = false;
+    const h = await harness({
+      html: `<title>Example article</title><main><h1>Example article</h1><p>Abstract text.</p>
+<a href="${linkAt}">PDF</a><a href="/article/one/draft">Draft</a><a href="${copyAt}">Accepted copy</a></main>`,
+      sites: { [linkAt]: pdfPage },
+      // The server refuses a read from the article page, not the viewer's own.
+      fetch: async address => address === copyAt || (opened && address === linkAt) ? pdfResponse() : refusal(address === linkAt ? 403 : 404),
+    });
+    h.setBeforePage((_request, tab) => {
+      const page = documentIn(h, tab);
+      if (page.location.href === linkAt) Object.defineProperty(page, "contentType", { value: "application/pdf", configurable: true });
+    });
+    const first = await firstDecision(h);
+    const pdf = controlID(first, "PDF");
+    const again: AgentActionV2 = { kind: "save_pdf", control: pdf };
+    await h.answer(first, again);
+    const failed = await h.decisionAfterWaits(2);
+    expect(lastLine(failed)).toContain(`save_pdf ${pdf} -> not a PDF (text/html, 403)`);
+    await h.answer(failed, again);
+    const refused = await h.decisionAfterWaits(3);
+    expect(lastLine(refused)).toContain(`save_pdf ${pdf} -> not run`);
+
+    if (alternative === "the same link, opened") {
+      opened = true;
+      await h.answer(refused, { kind: "open", control: pdf });
+      const viewer = await h.decisionAfterWaits(4);
+      expect(lastLine(viewer)).toBe(`open ${pdf} -> navigated to ${host}/article/one/pdf`);
+      await save(h, viewer, "late");
+      expect(reads(h)).toEqual([pdf, undefined]);
+      return;
+    }
+    // Another link that fails too says nothing new about the first one.
+    const draft = controlID(refused, "Draft");
+    await h.answer(refused, { kind: "save_pdf", control: draft });
+    const both = await h.decisionAfterWaits(4);
+    expect(lastLine(both)).toContain(`save_pdf ${draft} -> not a PDF (text/html, 404)`);
+    await h.answer(both, again);
+    const still = await h.decisionAfterWaits(5);
+    expect(lastLine(still)).toContain(`save_pdf ${pdf} -> not run`);
+    const copy = controlID(still, "Accepted copy");
+    await save(h, still, "early", { action: { kind: "save_pdf", control: copy } });
+    expect(reads(h)).toEqual([pdf, draft, copy]);
+  });
+
+for (const ending of ["repeats a failed save", "refuses after a click that changed nothing"] as const)
+  test(`trial C2: a model that ${ending} ends the publisher route, and the library route alone is credited with the PDF`, async () => {
+    const h = await harness({
+      providerHosts: [host],
+      html: `<title>Example article</title><main><h1>Example article</h1><p>Abstract text.</p>
+<button type="button">Get access</button><a href="${linkAt}">PDF</a></main>`,
+      fetch: async address => address === libraryPDF ? pdfResponse() : refusal(403),
+    });
+    let last = await firstDecision(h);
+    if (ending === "repeats a failed save") {
+      const again: AgentActionV2 = { kind: "save_pdf", control: controlID(last, "PDF") };
+      for (let n = 2; n <= 4; n++) {
+        await h.answer(last, again);
+        last = await h.decisionAfterWaits(n);
+      }
+      await h.answer(last, again);
+    } else {
+      const button = controlID(last, "Get access");
+      await h.answer(last, { kind: "click", control: button });
+      last = await h.decisionAfterWaits(2);
+      expect(lastLine(last)).toBe(`click ${button} -> no page change`);
+      await h.answer(last, { kind: "blocked", blocker: "no_access" });
+    }
+    expect((await h.settle()).payload["outcome"]).toBe("unknown");
+    await until(() => outcomes(h).length === 1);
+    // A 403 body is not the model's word that there is no access: only the
+    // explicit refusal reports no_entitlement.
+    const ended: { outcome: string; gate: Record<string, unknown>; actions: PageAction[]; decisions: number } = ending === "repeats a failed save"
+      ? { outcome: "ui_changed", gate: { ...epoch, gate: "budget_exhausted" }, actions: ["pdf_begin", "pdf_end"], decisions: 4 }
+      : { outcome: "no_entitlement", gate: { ...epoch, gate: "model_blocked", blocker: "no_access", request_id: last.payload["request_id"] },
+        actions: ["click"], decisions: 2 };
+    expect(outcomes(h)).toEqual([ended.outcome]);
+    expect(gates(h).map(gate => gate.payload)).toEqual([ended.gate]);
+    expect(pageActions(h)).toEqual(ended.actions);
+    expect(decisions(h)).toBe(ended.decisions);
+    expect(h.downloads.started).toHaveLength(0);
+    // Nothing here proves access either.
+    expect(h.backend.store.authEvidenceByOrigin ?? {}).toEqual({});
+    expect(h.of("claim_observation").filter(frame => frame.payload["event_kind"] === "entitled_landing")).toHaveLength(0);
+
+    const after = await h.driveNext(libraryEpoch, libraryAt, `<title>Library</title><main><h1>Example article</h1>
+<a href="${libraryPDF}">PDF</a></main>`);
+    const library = await h.decision(ended.decisions + 1);
+    expect(observationOf(library).history).toEqual([]);
+    const link = controlID(library, "PDF");
+    // An answer to the publisher's last question has no authority here, even
+    // when it names this page's revision and control.
+    await h.answer(last, { kind: "open", control: link }, observationOf(library).revision);
+    await flush();
+    expect(pageActions(h)).toEqual(ended.actions);
+    expect(h.tabs.navigations).toEqual([]);
+    // Nor does the publisher's failed save count against the library's link.
+    await save(h, library, "late", { action: { kind: "save_pdf", control: link }, after, tuple: libraryEpoch });
+    expect(outcomes(h)).toEqual([ended.outcome]);
+  });
+
+test("trial C3: a no_access refusal is dropped when the unchanged click shows its PDF link while the model decides", async () => {
+  const h = await harness({
+    providerHosts: [host],
+    html: `<title>Example article</title><main><h1>Example article</h1><p>Abstract text.</p><button type="button">Get access</button></main>`,
+    fetch: async address => address === linkAt ? pdfResponse() : refusal(404),
+  });
+  const first = await firstDecision(h);
+  const button = controlID(first, "Get access");
+  await h.answer(first, { kind: "click", control: button });
+  const unchanged = await h.decisionAfterWaits(2);
+  expect(lastLine(unchanged)).toBe(`click ${button} -> no page change`);
+  documentIn(h).querySelector("button")!.insertAdjacentHTML("afterend", `<a href="${linkAt}">PDF</a>`);
+  await h.answer(unchanged, { kind: "blocked", blocker: "no_access" });
+  const shown = await h.decisionAfterWaits(3);
+  // The refusal was about a page that is gone: no gate, no lost entitlement.
+  expect(gates(h)).toHaveLength(0);
+  expect(outcomes(h)).toEqual([]);
+  await save(h, shown, "early", { action: { kind: "save_pdf", control: controlID(shown, "PDF") } });
+  expect(pageActions(h)).toEqual(["click", "pdf_begin", "pdf_chunk", "pdf_end"]);
+});
 
 // --- a real credential prompt --------------------------------------------------
 

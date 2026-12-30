@@ -3,6 +3,7 @@
 package livecohort
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -55,6 +56,56 @@ func TestDefinitiveParkSettlesAfterTheShortConfirmation(t *testing.T) {
 			}
 			if row.ElapsedSeconds < 60 || row.ElapsedSeconds >= 120 {
 				t.Fatalf("elapsed = %ds, want the one-minute confirmation", row.ElapsedSeconds)
+			}
+		})
+	}
+}
+
+// slowReads makes each job read take 25 seconds of the fake clock.
+type slowReads struct {
+	*fakeDaemon
+	clock     *time.Time
+	parkedAt  time.Time // The first answer that showed a park.
+	lastAsked time.Time
+}
+
+func (s *slowReads) Call(ctx context.Context, method string, params, result any) error {
+	if method != "jobs.get_v3" {
+		return s.fakeDaemon.Call(ctx, method, params, result)
+	}
+	s.lastAsked = *s.clock
+	*s.clock = s.clock.Add(25 * time.Second)
+	err := s.fakeDaemon.Call(ctx, method, params, result)
+	if d, ok := result.(*api.JobDetailV3); ok && err == nil && s.parkedAt.IsZero() && parking(d.Job.State) {
+		s.parkedAt = *s.clock
+	}
+	return err
+}
+
+func TestParkConfirmationExcludesReadLatency(t *testing.T) {
+	for name, tc := range map[string]struct {
+		park   api.JobDetailV3
+		settle time.Duration
+	}{
+		"definitive park": {heldPark("verify_identity", "semantic_or_identity_review"), 15 * time.Minute},
+		"ordinary window": {detailFor("job_held", job.StateAwaitingHuman, "",
+			job.HumanAction{ID: 1, Kind: "openurl_handoff", Status: "open", Revision: 1}), time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := stageStart
+			daemon := newFakeDaemon()
+			daemon.states["job_held"] = []api.JobDetailV3{detailFor("job_held", job.StateFetching, ""), tc.park}
+			slow := &slowReads{fakeDaemon: daemon, clock: &clock}
+			row := runWith(t, daemon, cohortOf(work("held", bench.IdentityReview)), func(o *Options) {
+				o.Caller, o.ParkSettle, o.PerWorkBudget = slow, tc.settle, 30*time.Minute
+				o.Now = func() time.Time {
+					clock = clock.Add(time.Second)
+					return clock
+				}
+			}).Results[0]
+			held := slow.lastAsked.Sub(slow.parkedAt)
+			if row.Outcome == TimedOut || held < time.Minute || held >= 2*time.Minute {
+				t.Fatalf("outcome = %q after the park held for %s, want one full minute between reads", row.Outcome, held)
 			}
 		})
 	}

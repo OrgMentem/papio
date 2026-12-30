@@ -5,8 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"papio/internal/app"
 	"papio/internal/config"
@@ -454,6 +457,239 @@ func TestLibraryFallbackIsNeverAPublisherDirectGet(t *testing.T) {
 	if candidates, err := b.directRouteCandidates(ctx, *row); err != nil || len(candidates) != 0 {
 		t.Fatalf("library fallback direct routes = %+v err=%v, want none", candidates, err)
 	}
+}
+
+// A route fallback starts a new attempt, and an adoption belongs to the attempt
+// that reported it. A refusal that arrives during the adoption waits for it: an
+// adopted PDF or a retry supersedes the refusal, and a file that never arrived
+// leaves the refusal to move the paper on once.
+func TestRefusalWaitsForAdoption(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name          string
+		file, retried bool
+		wantState     string
+		wantAcks      int
+		wantFallbacks int
+	}{
+		{name: "adopted", file: true, wantState: job.StateReady, wantAcks: 1},
+		{name: "missing file", wantState: job.StateAwaitingHuman, wantAcks: 1, wantFallbacks: 1},
+		{name: "retried", retried: true, wantState: job.StateAwaitingHuman},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, jobs, cfg, _ := newBridge(t)
+			b.adoptionGrace = 0
+			t.Cleanup(b.CloseAcquisitionBackend)
+			id := park(t, jobs, "refused-during-adoption", handoffWork())
+			if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, app.OABrowserHandoffActionDetail("https://repository.example.org/paper.pdf"), job.Access(false, "anti_bot")); err != nil {
+				t.Fatal(err)
+			}
+			syncWithin(t, b, testSessionID, hello())
+
+			// An earlier file run of this paper keeps the reported download in
+			// line, before validation closes the handoff.
+			earlier := make(chan struct{})
+			release := sync.OnceFunc(func() { close(earlier) })
+			t.Cleanup(release)
+			b.mu.Lock()
+			b.adoptions[id] = earlier
+			b.mu.Unlock()
+			if tc.file {
+				writeFixturePDF(t, filepath.Join(cfg.EffectiveAdoptionRoot(), id, "paper.pdf"))
+			}
+			if msgs := syncWithin(t, b, testSessionID, reportDownload(t, id, "paper.pdf", 535)); countAcks(msgs, id) != 0 {
+				t.Fatal("the download was acknowledged before its adoption ran")
+			}
+			before := openHandoffAction(t, jobs, id)
+			refusal := inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "no_entitlement"})
+			syncWithin(t, b, testSessionID, refusal, refusal)
+			syncWithin(t, b, testSessionID)
+			if after := openHandoffAction(t, jobs, id); after.ID != before.ID || after.Revision != before.Revision || after.Detail != before.Detail {
+				t.Fatalf("a refusal during the adoption changed the handoff from %+v to %+v", before, after)
+			}
+			if n := eventCount(t, jobs, id, "job.retry_requested"); n != 0 {
+				t.Fatalf("a refusal during the adoption started %d attempts", n)
+			}
+			if tc.retried {
+				if err := jobs.RecordEvent(ctx, id, "job.retry_requested", nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			release()
+			b.adoptionRuns.Wait()
+			acks := countAcks(syncWithin(t, b, testSessionID), id)
+			acks += countAcks(syncWithin(t, b, testSessionID), id)
+			if state := jobState(t, jobs, id); state != tc.wantState || acks != tc.wantAcks {
+				t.Fatalf("state = %s with %d acks, want %s with %d", state, acks, tc.wantState, tc.wantAcks)
+			}
+			if n := retryReasons(t, jobs, id, job.OAFallbackReason); n != tc.wantFallbacks {
+				t.Fatalf("fallbacks after the adoption = %d, want %d", n, tc.wantFallbacks)
+			}
+			if tc.wantState != job.StateAwaitingHuman {
+				return
+			}
+			want := before.Detail
+			if tc.wantFallbacks != 0 {
+				want = app.InstitutionalOpenURLHandoffDetail
+			}
+			if got := openHandoffAction(t, jobs, id).Detail; got != want {
+				t.Fatalf("open handoff = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// The ack of a finished adoption makes the browser drop its download, and a new
+// attempt makes that ack stale. A held refusal therefore waits until the ack
+// has reached the browser that reported the file, and no longer than that
+// browser stays connected.
+func TestHeldRefusalWaitsForTheAck(t *testing.T) {
+	type fixture struct {
+		b      *Bridge
+		id     string
+		settle func()                                   // ends the adoption; the file never arrived
+		sync   func(session string, wantAcks int)       // one good Sync
+		moved  func(when string, want bool)             // whether the refusal was applied
+		during func(ctx context.Context, action func()) // one Sync of the reporter; action runs after its acks were drained
+	}
+	setup := func(t *testing.T) fixture {
+		b, jobs, _, _ := newBridge(t)
+		now := time.Now()
+		b.now = func() time.Time { return now }
+		b.adoptionGrace = 0
+		t.Cleanup(b.CloseAcquisitionBackend)
+		id := park(t, jobs, "refused-before-ack", handoffWork())
+		if _, err := jobs.OpenHumanAction(t.Context(), id, handoffActionKind, app.OABrowserHandoffActionDetail("https://repository.example.org/paper.pdf"), job.Access(false, "anti_bot")); err != nil {
+			t.Fatal(err)
+		}
+		syncWithin(t, b, sessA, materializationHello(t))
+		syncWithin(t, b, sessB, materializationHello(t))
+		if _, err := b.Claim(sessA); err != nil {
+			t.Fatal(err)
+		}
+		earlier := make(chan struct{})
+		release := sync.OnceFunc(func() { close(earlier) })
+		t.Cleanup(release)
+		b.mu.Lock()
+		b.adoptions[id] = earlier
+		b.mu.Unlock()
+		syncWithin(t, b, sessA, reportDownload(t, id, "paper.pdf", 535))
+		syncWithin(t, b, sessA, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "no_entitlement"}))
+		return fixture{
+			b: b, id: id,
+			settle: func() {
+				release()
+				b.adoptionRuns.Wait()
+			},
+			sync: func(session string, wantAcks int) {
+				t.Helper()
+				if n := countAcks(syncWithin(t, b, session), id); n != wantAcks {
+					t.Fatalf("acks = %d, want %d", n, wantAcks)
+				}
+			},
+			moved: func(when string, want bool) {
+				t.Helper()
+				detail, fallbacks := openHandoffAction(t, jobs, id).Detail, retryReasons(t, jobs, id, job.OAFallbackReason)
+				if got := detail == app.InstitutionalOpenURLHandoffDetail; got != want || (fallbacks == 1) != want {
+					t.Fatalf("%s: open handoff = %q with %d fallbacks, want the refusal applied = %t", when, detail, fallbacks, want)
+				}
+			},
+			during: func(ctx context.Context, action func()) {
+				t.Helper()
+				ran := false
+				b.scheduleEligibleCandidates = func(context.Context, int, job.CandidateScheduleCursor) (job.CandidateSchedulePage, error) {
+					ran = true
+					action()
+					return job.CandidateSchedulePage{}, nil
+				}
+				_, _ = b.Sync(ctx, sessA, false, nil)
+				b.scheduleEligibleCandidates = nil
+				if !ran {
+					t.Fatal("the Sync never reached its scheduler")
+				}
+			},
+		}
+	}
+
+	t.Run("settled after the drain", func(t *testing.T) {
+		f := setup(t)
+		f.during(t.Context(), f.settle)
+		f.moved("ack not sent", false)
+		f.sync(sessA, 1)
+		f.moved("ack on this reply", false)
+		f.sync(sessA, 0)
+		f.moved("ack delivered", true)
+	})
+	t.Run("refusal after the adoption", func(t *testing.T) {
+		f := setup(t)
+		f.b.mu.Lock()
+		delete(f.b.heldOutcomes, f.id)
+		f.b.mu.Unlock()
+		f.settle()
+		refusal := inFrame(t, protocol.MsgProviderOutcome, f.id, map[string]any{"outcome": "no_entitlement"})
+		if n := countAcks(syncWithin(t, f.b, sessA, refusal), f.id); n != 1 {
+			t.Fatalf("acks beside the refusal = %d, want 1", n)
+		}
+		f.moved("ack on this reply", false)
+		f.sync(sessA, 0)
+		f.moved("ack delivered", true)
+	})
+	t.Run("failed reply", func(t *testing.T) {
+		f := setup(t)
+		f.settle()
+		f.b.mu.Lock()
+		f.b.fileReplies[sessA] = []*fileReply{{msgType: "not_a_frame", payload: struct{}{}}}
+		f.b.mu.Unlock()
+		if _, err := f.b.Sync(t.Context(), sessA, false, nil); !errors.Is(err, ErrOutboundFrame) {
+			t.Fatalf("sync = %v, want a failed reply", err)
+		}
+		f.b.mu.Lock()
+		delete(f.b.fileReplies, sessA)
+		f.b.mu.Unlock()
+		f.moved("reply failed", false)
+		f.sync(sessA, 1)
+		f.moved("ack on this reply", false)
+		f.sync(sessA, 0)
+		f.moved("ack delivered", true)
+	})
+	t.Run("cancelled reply", func(t *testing.T) {
+		f := setup(t)
+		f.settle()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		f.during(ctx, cancel)
+		f.moved("reply cancelled", false)
+		f.sync(sessA, 1)
+		f.moved("ack on this reply", false)
+		f.sync(sessA, 0)
+		f.moved("ack delivered", true)
+	})
+	t.Run("demoted reporter", func(t *testing.T) {
+		f := setup(t)
+		if _, err := f.b.Claim(sessB); err != nil {
+			t.Fatal(err)
+		}
+		f.settle()
+		f.sync(sessB, 0)
+		f.moved("ack owed to the old browser", false)
+		f.sync(sessA, 1)
+		f.moved("ack on the old browser's reply", false)
+		f.sync(sessB, 0)
+		f.moved("ack delivered", true)
+	})
+	t.Run("departed reporter", func(t *testing.T) {
+		f := setup(t)
+		if _, err := f.b.Claim(sessB); err != nil {
+			t.Fatal(err)
+		}
+		f.settle()
+		if _, err := f.b.Sync(t.Context(), sessA, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.sync(sessB, 0)
+		f.moved("no browser waits for the ack", true)
+	})
 }
 
 // Papers share one effect lane. Only a paper's own unsettled drive keeps it on

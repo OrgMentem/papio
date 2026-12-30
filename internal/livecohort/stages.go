@@ -128,10 +128,10 @@ func measureJob(detail *api.JobDetailV3) *Measurement {
 	stage := c.stage()
 	if stage != "" {
 		// Nothing records when an open stage ends. Later events show only
-		// that the job was still in it.
+		// that the job was still in it. Entry alone is evidence of the stage.
 		c.partial = true
-		if !c.since.IsZero() && c.seen.After(c.since) {
-			c.spent[stage] += c.seen.Sub(c.since)
+		if !c.since.IsZero() {
+			c.spent[stage] += max(0, c.seen.Sub(c.since))
 		}
 	}
 	if c.state == "" || detail.Job != nil && detail.Job.State != c.state &&
@@ -229,6 +229,11 @@ func (c *stageClock) move(state, browser string, at time.Time, gap bool) {
 		c.since = at
 	}
 	c.seen = time.Time{}
+	if state == job.StateAwaitingHuman {
+		// The entry is evidence of a wait or a drive even when no usable time
+		// follows it. A gap already makes the zero a lower bound.
+		c.spent[browser] += 0
+	}
 	// A newer daemon can name a state that belongs to no stage here.
 	if c.stage() == "" && !job.Terminal(c.state) {
 		c.partial = true

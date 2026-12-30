@@ -618,6 +618,69 @@ for (const ending of ["complete", "interrupted"] as const)
     await end(h, second);
   });
 
+test("a saved PDF whose download is interrupted later may be saved again on the unchanged page, and only the second file is the job's", async () => {
+  const h = await harness({ fetch: async () => pdfResponse(pdfBody(4096)) });
+  pdfTab(h);
+  const saves = () => h.pageCalls.filter(call => call.op === "pdf_end").length;
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "save_pdf" });
+  await until(() => saves() === 1);
+  expect(track(h)?.ids).toEqual(new Set([901]));
+  await h.downloads.onChanged.emit({ id: 901, state: { current: "interrupted" } });
+  const second = await h.decisionAfterWaits(2);
+  expect(history(second)).toEqual(["save_pdf -> download started", "download -> interrupted"]);
+  // The read worked: this is not the failed read that is refused unrun.
+  await h.answer(second, { kind: "save_pdf" });
+  await until(() => saves() === 2);
+  expect(track(h)?.ids).toEqual(new Set([902]));
+  h.downloads.items.set(902, { ...h.downloads.items.get(902)!, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 4096, mime: "application/pdf", state: "complete" });
+  const completing = h.downloads.onChanged.emit({ id: 902, state: { current: "complete" } });
+  expect((await h.settle()).payload["outcome"]).toBe("success");
+  await completing;
+  expect(h.of("download_complete").map(frame => frame.payload["download_id"])).toEqual([902]);
+  expect(h.offscreen).toMatchObject({ open: false, created: 2, closed: 2 });
+  expect(gates(h)).toHaveLength(0);
+});
+
+for (const [choice, action] of [["a no_access refusal", { kind: "blocked", blocker: "no_access" }], ["a save_pdf", { kind: "save_pdf" }]] as const)
+  test(`${choice} chosen after an unchanged click has no effect once the person has navigated the tab`, async () => {
+    const fetched: string[] = [];
+    const h = await harness({ providerHosts: [host], html: openViewerHTML,
+      fetch: async address => { fetched.push(address); return pdfResponse(pdfBody(4096)); } });
+    const first = await firstDecision(h);
+    const button = controlID(first, "Open viewer");
+    await h.answer(first, { kind: "click", control: button });
+    const second = await h.decisionAfterWaits(2);
+    expect(history(second)).toEqual([`click ${button} -> no page change`]);
+    await h.arrive(tabID, `https://${host}/elsewhere`, { transitionType: "typed" });
+    await h.answer(second, action);
+    expect((await h.settle()).payload["outcome"]).toBe("unknown");
+    await h.loopEnded();
+    // The person's page is not evidence about the paper's entitlement.
+    expect(gates(h).map(frame => frame.payload)).toEqual([{ ...epoch, gate: "authority_lost" }]);
+    expect(h.of("provider_outcome").map(frame => frame.payload["outcome"])).not.toContain("no_entitlement");
+    expect(fetched).toEqual([]);
+    expect(h.downloads.started).toHaveLength(0);
+    expect(h.of("agent_decide_request_v2")).toHaveLength(2);
+  });
+
+test("a person who navigates the tab while save_pdf moves the bytes ends the attempt with no download and no bytes left", async () => {
+  const h = await harness({ fetch: async () => pdfResponse(pdfBody(3.5 * 1024 * 1024)) });
+  pdfTab(h);
+  const first = await firstDecision(h);
+  h.setBeforePage(async request => {
+    if (request.op === "pdf_chunk" && request.index === 1) await h.arrive(tabID, `https://${host}/elsewhere`, { transitionType: "typed" });
+  });
+  await h.answer(first, { kind: "save_pdf" });
+  expect((await h.settle()).payload["outcome"]).toBe("unknown");
+  expect(gates(h).map(frame => frame.payload)).toEqual([{ ...epoch, gate: "authority_lost" }]);
+  expect(h.pageCalls.filter(call => call.op === "pdf_chunk").map(call => call.index)).toEqual([0, 1]);
+  expect(h.downloads.started).toHaveLength(0);
+  expect(h.offscreen.open).toBe(false);
+  expect(h.offscreen.blobs.size).toBe(0);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+});
+
 // --- live run 2026-12-11: open follows, one child tab, no progress ----------
 
 const media = "https://media.publisher.example/media/doc/abc?sig=SIGNED";

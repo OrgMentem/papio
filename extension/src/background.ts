@@ -999,12 +999,25 @@ export function isRedirectLoopPage(
  * Single bounded assessment injected before adapter interpretation. It keeps
  * challenge/error pages from being mistaken for articles or login forms.
  * Do not reference outer functions: this body is serialized by Chrome.
+ * With `expectedURL`, a document at any other address gives no assessment and
+ * none of its content is read.
  */
 export function assessDrivenPage(
   doc: Document | null,
+  openAthensHost?: boolean,
+): DrivenPageAssessment;
+export function assessDrivenPage(
+  doc: Document | null,
+  openAthensHost: boolean,
+  expectedURL: string,
+): DrivenPageAssessment | undefined;
+export function assessDrivenPage(
+  doc: Document | null,
   openAthensHost = false,
-): DrivenPageAssessment {
+  expectedURL?: string,
+): DrivenPageAssessment | undefined {
   const root: Document = doc ?? document;
+  if (expectedURL !== undefined && root.URL !== expectedURL) return undefined;
   const title = (root.title ?? "").trim().slice(0, 256);
   const text = (root.body?.textContent ?? "").slice(0, 40_000);
   // Same marker set as isBotChallenge, and same deliberate omission of
@@ -2125,7 +2138,6 @@ interface HandoffDrive {
 interface PreparedPage {
   jobID: string;
   tabID: number;
-  url: string;
   epoch: number;
   offeredAt: number;
   offer: object | undefined;
@@ -3449,6 +3461,10 @@ export class Bridge {
   private keepaliveAlarmHandledAt = 0;
   private readonly downloads = new Map<string, DownloadTrack>();
   private readonly agentLoops = new Map<string, { promise: Promise<void> }>();
+  /** The Primo record (origin and path, worker memory only) that a drive
+   * tuple's agent must still see until its first action. It outlives the loop
+   * only while that tuple waits for the effect lane. */
+  private readonly agentRecords = new Map<string, { key: string; place: string }>();
   /** Running v2 loops' watches on their bound tabs, by loop token. */
   private readonly agentV2Watches = new Map<object, AgentV2Watch>();
   /** One offscreen document at a time: PDF saves wait in this chain. */
@@ -3812,7 +3828,7 @@ export class Bridge {
   });
   /** The next paper's page assessment, read while another paper drives. */
   private readonly handoffPreparation = new HandoffPreparation<PreparedPage, DrivenPageAssessmentKind | undefined>(
-    () => this.deps.now(), AGENT_V2_CALL_MS, HANDOFF_DRIVE_TIMEOUT_MS,
+    () => this.deps.now(), HANDOFF_DRIVE_TIMEOUT_MS,
   );
   /** Pending fallback-release timers, keyed by queued job. Worker-local only. */
   private readonly queuedHandoffTimers = new Map<string, object>();
@@ -7961,10 +7977,14 @@ export class Bridge {
       this.sendJobAccept(request.jobID);
       // Materialization may have finished navigation while another job held
       // the slot. Re-observe that retained page now; do not navigate it again.
-      // A page that was read ahead needs no render delay.
-      if (!mustNavigate && this.handoffDrives.has(request.jobID))
+      // A page that was read ahead as normal needs no render delay. It is
+      // still read again: a check can cover it without a tab event.
+      if (!mustNavigate && this.handoffDrives.has(request.jobID)) {
+        const ahead = this.handoffPreparation.take(page =>
+          page.jobID === request.jobID && this.preparedPageCurrent(page));
         this.scheduleClassifyRetry(request.jobID, "unknown", true,
-          this.usablePreparedPage(request.jobID) === undefined ? CLASSIFY_RETRY_MS : 0);
+          ahead === "normal" ? 0 : CLASSIFY_RETRY_MS);
+      }
       if (request.surfaceFallback === true) await this.surfaceWorkTab(tabID);
       this.wakeEffectGovernor();
     }
@@ -7991,18 +8011,11 @@ export class Bridge {
       job.challenge_blocked !== true && job.blocked_provider_host === undefined;
   }
 
-  private usablePreparedPage(jobID: string): PreparedPage | undefined {
-    return this.handoffPreparation.usable(page => page.jobID === jobID && this.preparedPageCurrent(page));
-  }
-
   /** While one paper drives, assess the page of the first queued paper that
    * already stands on another provider. This only runs `assessDrivenPage` in
    * the paper's own loaded tab: no navigation, focus, tab, lease or frame. */
   private async prepareNextHandoff(): Promise<void> {
     if (this.handoffDrives.size < HANDOFF_DRIVE_LIMIT || this.handoffDriveQueue.length === 0) return;
-    // The driving paper has not used its own result yet; it starts the next.
-    if (this.handoffPreparation.usable(page =>
-      this.handoffDrives.has(page.jobID) && this.preparedPageCurrent(page)) !== undefined) return;
     try {
       for (const request of [...this.handoffDriveQueue]) {
         const { jobID } = request;
@@ -8013,7 +8026,7 @@ export class Bridge {
             request.focusExisting === true || request.laneRetry !== undefined ||
             (request.signedInTabID !== undefined && request.signedInTabID !== job.tab_id)) continue;
         const identity: PreparedPage = {
-          jobID, tabID: job.tab_id, url: "", epoch: this.staleRecoveryEpochs.get(jobID) ?? 0,
+          jobID, tabID: job.tab_id, epoch: this.staleRecoveryEpochs.get(jobID) ?? 0,
           offeredAt: job.offered_at, offer: this.permissionOffers.get(jobID),
           portGeneration: this.portGeneration, holderGeneration: this.lastKnownBrowserHolderGeneration,
         };
@@ -8024,14 +8037,15 @@ export class Bridge {
           page.jobID === jobID && this.preparedPageCurrent(page));
         if (!wanted()) continue;
         if (held()) return;
-        const url = await this.preparablePageURL(job);
-        if (url === undefined || !wanted()) continue;
+        const address = await this.addressReadableAhead(job);
+        if (address === undefined || !wanted()) continue;
         if (held()) return;
-        this.handoffPreparation.start({ ...identity, url }, async () => {
+        this.handoffPreparation.start(identity, async () => {
           const results = await this.deps.scripting.executeScript({
             target: { tabId: identity.tabID },
             func: assessDrivenPage,
-            args: [null],
+            // The page can still move before the script runs in it.
+            args: [null, false, address],
           });
           return (results[0]?.result as DrivenPageAssessment | undefined)?.kind;
         });
@@ -8044,7 +8058,7 @@ export class Bridge {
 
   /** The address of `job`'s page when papio may read it ahead: a loaded,
    * granted provider page in papio's own tab, away from the driven provider. */
-  private async preparablePageURL(job: ActiveJob): Promise<string | undefined> {
+  private async addressReadableAhead(job: ActiveJob): Promise<string | undefined> {
     const tabID = job.tab_id;
     const surface = await this.handoffSurface();
     if (this.deps.tabLedger) {
@@ -8052,14 +8066,18 @@ export class Bridge {
       if (!record || record.job_id !== job.job_id || record.browser_epoch !== this.surfaces.browserEpoch ||
           surfaceIsCeded(record) || record.content === true) return undefined;
     }
-    const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
-    if (tab?.id !== tabID || !this.settledPage(tab) || tab.pinned === true ||
-        this.movedOutOfHandoffSurface(tab, surface) || !URL.canParse(tab.url)) return undefined;
-    const url = new URL(tab.url);
+    const settled = async (): Promise<string | undefined> => {
+      const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
+      return tab?.id === tabID && tab.status !== "loading" && !tab.pendingUrl && tab.pinned !== true &&
+        !this.movedOutOfHandoffSurface(tab, surface) ? tab.url : undefined;
+    };
+    const address = await settled();
+    if (address === undefined || !URL.canParse(address)) return undefined;
+    const url = new URL(address);
     // A sign-in, proxy login or PDF page is never read ahead.
     if (url.protocol !== "https:" || url.username || url.password ||
-        isNonLandingURL(tab.url, job.ezproxy_origin) || isSignInPathURL(tab.url, job.ezproxy_origin) ||
-        isProxyLogin(job, url) || isPDFPage(tab.url)) return undefined;
+        isNonLandingURL(address, job.ezproxy_origin) || isSignInPathURL(address, job.ezproxy_origin) ||
+        isProxyLogin(job, url) || isPDFPage(address)) return undefined;
     // This adapter reloads a hidden page when the paper drives.
     if (needsVisibleWindow(this.deps.adapterSpecs.find(spec => adapterSupportsHost(url.hostname, spec)))) return undefined;
     const provider = registrableProviderHost(url.hostname);
@@ -8073,34 +8091,9 @@ export class Bridge {
       if (at !== undefined && URL.canParse(at) &&
           registrableProviderHost(new URL(at).hostname) === provider) return undefined;
     }
-    return await this.hasEffectiveProviderAccess(url.hostname) === true ? tab.url : undefined;
-  }
-
-  private settledPage(tab: TabInfo): tab is TabInfo & { url: string } {
-    return tab.url !== undefined && tab.status !== "loading" && !tab.pendingUrl;
-  }
-
-  /** `prepared` when this page was read ahead and was normal, else a fresh
-   * read. One deadline covers both. A refusal or a check can clear, and it
-   * leads to an effect, so only a current read may report one. */
-  private assessmentRead<T>(jobID: string, prepared: T, fresh: () => Promise<T>): Promise<T | "timeout"> {
-    const page = this.usablePreparedPage(jobID);
-    if (page === undefined) return this.beforeDeadline(fresh(), AGENT_V2_CALL_MS);
-    let expired = false;
-    const read = async (): Promise<T | "timeout"> => {
-      const taken = this.handoffPreparation.take(page);
-      void this.prepareNextHandoff();
-      if (await taken === "normal") {
-        const live = await this.deps.tabs.get(page.tabID).catch(() => undefined);
-        if (live !== undefined && this.settledPage(live) && live.url === page.url &&
-            this.preparedPageCurrent(page)) return prepared;
-      }
-      return expired ? "timeout" : fresh();
-    };
-    return this.beforeDeadline(read(), AGENT_V2_CALL_MS).then(answer => {
-      expired = answer === "timeout";
-      return answer;
-    });
+    // The page can move to a sign-in route during the checks above.
+    return await this.hasEffectiveProviderAccess(url.hostname) === true && await settled() === address
+      ? address : undefined;
   }
 
   /** A challenge/auth stall leaves the exact page available to the operator,
@@ -16433,6 +16426,7 @@ export class Bridge {
     this.pendingForcedReleases.delete(jobID);
     this.permissionOffers.delete(jobID);
     this.pendingLaneRetries.delete(jobID);
+    this.agentRecords.delete(jobID);
     this.classifyRetries.delete(jobID);
     this.loginEntityIDs.delete(jobID);
     this.institutionNames.delete(jobID);
@@ -22611,19 +22605,32 @@ export class Bridge {
         // Only a press can open this work, so the article agent takes the
         // drive now. A sign-in return still settles first, and an agent that
         // cannot start leaves the page to ordinary classification.
-        const permitted = await this.deps.permissions.contains({ origins: [`${landingURL.origin}/*`] });
+        if (!primo || !(await this.deps.permissions.contains({ origins: [`${landingURL.origin}/*`] }))) return false;
         const tab = await this.deps.tabs.get(job.tab_id);
-        const live = findByJob(this.store, job.job_id);
         const at = tab.url !== undefined && URL.canParse(tab.url) ? new URL(tab.url) : undefined;
-        return permitted && tab.status !== "loading" &&
-          at?.origin === landingURL.origin && at.pathname === landingURL.pathname &&
-          live?.tab_id === job.tab_id && (live.status === "accepted" || live.status === "awaiting_download") &&
-          live.expected?.doi === job.expected?.doi && live.challenge_blocked !== true &&
-          !this.signInReturnLandings.has(job.job_id) &&
-          this.handoffDrives.get(job.job_id) === drive && this.staleRecoveryEpochs.get(job.job_id) === pageEpoch &&
-          this.permissionOffers.get(job.job_id) === permissionOffer &&
-          this.port !== null && generation === this.portGeneration &&
-          this.startAgentAfterRoute(job.job_id);
+        if (tab.status === "loading" || at?.origin !== landingURL.origin || at.pathname !== landingURL.pathname) return false;
+        // Primo can show another record by changing only its query, with no
+        // page load. Read the record again last; nothing below may await.
+        const confirmed = await this.deps.scripting.executeScript({
+          target: { tabId: job.tab_id },
+          func: routeResolverService,
+          args: [null, 0, { ...primo, confirmControl: true }],
+        });
+        if ((confirmed[0]?.result as ResolverRoute | undefined)?.kind !== "work_control") return false;
+        const live = findByJob(this.store, job.job_id);
+        if (live?.tab_id !== job.tab_id || (live.status !== "accepted" && live.status !== "awaiting_download") ||
+          live.expected?.doi !== job.expected?.doi || live.challenge_blocked === true ||
+          live.generic_drive_epoch === undefined ||
+          this.signInReturnLandings.has(job.job_id) ||
+          this.handoffDrives.get(job.job_id) !== drive || this.staleRecoveryEpochs.get(job.job_id) !== pageEpoch ||
+          this.permissionOffers.get(job.job_id) !== permissionOffer ||
+          this.port === null || generation !== this.portGeneration) return false;
+        // The loop first reads the page later. It must still be this record.
+        this.agentRecords.set(job.job_id, { key: this.genericEpochKey(job.job_id, live.generic_drive_epoch),
+          place: `${landingURL.origin}${landingURL.pathname}` });
+        if (this.startAgentAfterRoute(job.job_id)) return true;
+        this.agentRecords.delete(job.job_id);
+        return false;
       }
       if (result?.kind === "no_entitlement") {
         this.noteAgentAdmission(job, "service_no_entitlement");
@@ -22826,9 +22833,7 @@ export class Bridge {
       // occluded tab. Bound this read, not the sign-in or a subsequent effect.
       const drive = this.handoffDrives.get(jobID);
       const epoch = this.staleRecoveryEpochs.get(jobID);
-      const assessment = await this.assessmentRead<DrivenPageAssessmentKind | undefined>(
-        jobID, "normal", () => this.currentDrivenPageAssessment(currentJob),
-      );
+      const assessment = await this.beforeDeadline(this.currentDrivenPageAssessment(currentJob), AGENT_V2_CALL_MS);
       const latest = findByJob(this.store, jobID);
       if (latest?.tab_id !== currentJob.tab_id || latest.status !== currentJob.status ||
           this.handoffDrives.get(jobID) !== drive || this.staleRecoveryEpochs.get(jobID) !== epoch ||
@@ -22961,20 +22966,17 @@ export class Bridge {
     };
     let assessmentKind: DrivenPageAssessmentKind | undefined;
     try {
-      const result = await this.assessmentRead<DrivenPageAssessment | undefined>(
-        jobID, { kind: "normal" }, async () => {
-          const results = await this.deps.scripting.executeScript({
-            target: { tabId: currentJob.tab_id },
-            func: assessDrivenPage,
-            args: [null],
-          });
-          return results[0]?.result as DrivenPageAssessment | undefined;
-        },
-      );
-      if (result === "timeout") {
+      const read = this.deps.scripting.executeScript({
+        target: { tabId: currentJob.tab_id },
+        func: assessDrivenPage,
+        args: [null],
+      });
+      const results = await this.beforeDeadline(read, AGENT_V2_CALL_MS);
+      if (results === "timeout") {
         await parkUnansweredRead();
         return undefined;
       }
+      const result = results[0]?.result as DrivenPageAssessment | undefined;
       if (
         result?.kind === "challenge" ||
         result?.kind === "provider_block" ||
@@ -24602,6 +24604,10 @@ export class Bridge {
     // frees them.
     const failedSaves = new Set<string>();
     let correctedDone = false;
+    // Until the first dispatched action, every read must show the record that
+    // the resolver scan confirmed. An action may then lead anywhere.
+    const confirmed = this.agentRecords.get(jobID);
+    let recordPlace = confirmed?.key === key ? confirmed.place : undefined;
     const record = (line: string): void => {
       history.push(agentV2Text(line, AGENT_V2_LIMITS.historyLineChars));
       if (history.length > AGENT_V2_LIMITS.historyLines) history.shift();
@@ -24614,6 +24620,7 @@ export class Bridge {
     // scroll and `done` are not such actions and renew no waits.
     const acting = (step: string): void => {
       waits = 0;
+      recordPlace = undefined;
       if (acted?.kind !== "save_pdf") failedSaves.clear();
       if (acted !== undefined) progress.dispatched(acted.key, acted.kind);
       leave(step);
@@ -24658,7 +24665,8 @@ export class Bridge {
       this.within(this.deps.scripting.executeScript({ target: { tabId: bound.tabID }, func, args }), ms, [], () => { pageTimedOut = true; })
         .then(results => results[0]?.result as T | undefined);
     const page = (request: AgentPageRequest, ms = AGENT_V2_CALL_MS): Promise<AgentPageResult | undefined> =>
-      inject(agentPage, [request.op === "observe" ? { ...request, doi } : request], ms) as Promise<AgentPageResult | undefined>;
+      inject(agentPage, [request.op === "observe"
+        ? { ...request, doi, ...(recordPlace === undefined ? {} : { record: recordPlace }) } : request], ms) as Promise<AgentPageResult | undefined>;
     const liveTab = (): Promise<TabInfo | undefined> => this.within(this.deps.tabs.get(bound.tabID), AGENT_V2_CALL_MS, undefined);
     const permitted = (url: URL): Promise<boolean> => this.within(
       this.deps.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] }), AGENT_V2_CALL_MS, false);
@@ -25521,6 +25529,7 @@ export class Bridge {
       }
     } finally {
       this.agentV2Watches.delete(token);
+      if (!laneWait) this.agentRecords.delete(jobID);
       if (track !== undefined) {
         delete track.agentV2;
         delete track.agentSource;

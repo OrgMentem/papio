@@ -140,7 +140,14 @@ func TestMeasurementStages(t *testing.T) {
 				moveAt(350, job.StateValidating, job.StateNeedsReview, ""),
 			),
 			want: Measurement{StageMS: map[string]int64{
-				stageQueue: 10, stageDiscovery: 90, stageWaiting: 0, stageDriving: 200, stageValidation: 50,
+				stageQueue: 10, stageDiscovery: 90, stageWaiting: 0, stageDriving: 200, stageValidation: 50, stageReview: 0,
+			}, Partial: true},
+		},
+		{
+			name: "drive starts at the last event", state: job.StateAwaitingHuman,
+			events: parkedHistory(eventAt(150, "browser.provider_drive_epoch_started", nil)),
+			want: Measurement{StageMS: map[string]int64{
+				stageQueue: 10, stageDiscovery: 90, stageWaiting: 50, stageDriving: 0,
 			}, Partial: true},
 		},
 		{

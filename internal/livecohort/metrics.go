@@ -77,13 +77,7 @@ type jobLabel struct{ job, label string }
 // which names a row within its own cohort only.
 func Measure(rows []Result) Metrics {
 	m := Metrics{Rows: len(rows)}
-	// One run can report a job before its correction and another after it.
-	successor := map[string]string{}
-	for i := range rows {
-		if rows[i].JobID != "" && rows[i].CorrectedJobID != "" {
-			successor[rows[i].JobID] = rows[i].CorrectedJobID
-		}
-	}
+	successor := corrections(rows)
 	requested, pdfs, jobs := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	verified, freshAudited := map[string]bool{}, map[string]bool{}
 	fresh := map[string]bool{}
@@ -101,8 +95,8 @@ func Measure(rows []Result) Metrics {
 		}
 
 		jobID := r.measuredJobID()
-		if next := successor[jobID]; next != "" {
-			jobID = next
+		if next := successor[jobID]; next != nil {
+			jobID = next.CorrectedJobID
 		}
 		if jobID == "" {
 			jobID = fmt.Sprintf("\x00row %d", i)
@@ -183,6 +177,385 @@ func Measure(rows []Result) Metrics {
 		m.Actions = append(m.Actions, ActionTotal{Action: t.label, Jobs: t.jobs, Count: int(t.sum)})
 	}
 	return m
+}
+
+// corrections maps each corrected job to a row that names its replacement. One
+// run can report a job before its correction and another after it.
+func corrections(rows []Result) map[string]*Result {
+	successor := map[string]*Result{}
+	for i := range rows {
+		if rows[i].JobID != "" && rows[i].CorrectedJobID != "" {
+			successor[rows[i].JobID] = &rows[i]
+		}
+	}
+	return successor
+}
+
+// OutcomeSummary counts distinct works or jobs, as each name says. Works need a
+// strong identifier: rows without one are absent from every work count and
+// from both ratios. A nil ratio or percentile has no samples.
+type OutcomeSummary struct {
+	FreshAuditedWorks int `json:"fresh_audited_works"`
+
+	// These split the fresh audited works by their best row. Unattended means
+	// that a complete history of the job records no command, intervention or
+	// sign-in. It cannot exclude help that papio did not record.
+	UnattendedWorks        int `json:"unattended_works"`
+	HelpedWorks            int `json:"helped_works"`
+	AttendanceUnknownWorks int `json:"attendance_unknown_works"`
+
+	// These split UnattendedWorks. Only a recorded import is a delivery. An
+	// import that never ran leaves delivery unknown, not failed.
+	ZoteroDeliveredWorks   int `json:"unattended_zotero_delivered_works"`
+	ZoteroUnconfirmedWorks int `json:"unattended_zotero_unconfirmed_works"`
+	ZoteroUnknownWorks     int `json:"unattended_zotero_unknown_works"`
+
+	// Accepted PDFs, per job. A wrong accept has evidence against the PDF: the
+	// cohort's expectation or an audit mismatch. An inconclusive audit has none.
+	WrongAcceptJobs       int `json:"wrong_accept_jobs"`
+	InconclusiveAuditJobs int `json:"inconclusive_audit_jobs"`
+	NotAuditedJobs        int `json:"not_audited_jobs"`
+
+	// Works with a stage or an action on record, successful or not. An empty
+	// history measured nothing. PartialWorks are the measured works with a job
+	// whose history is incomplete or absent; they make the ratio a lower bound.
+	MeasuredWorks  int      `json:"measured_works"`
+	PartialWorks   int      `json:"partial_works"`
+	WorkActions    int      `json:"work_actions"`
+	ActionsPerWork *float64 `json:"actions_per_work"`
+
+	// Time to the observed stop, whatever the outcome. A timed-out job stopped
+	// at the budget, so its true time is longer.
+	ElapsedJobs  int    `json:"elapsed_jobs"`
+	TimedOutJobs int    `json:"timed_out_jobs"`
+	P50Seconds   *int64 `json:"p50_seconds"`
+	P95Seconds   *int64 `json:"p95_seconds"`
+
+	// Decisions of every attempt, failed works included, per fresh audited
+	// work. Jobs without retry history make the ratio a lower bound. They
+	// include ambiguous submissions, which can leave a job that nobody read.
+	ModelDecisions        int      `json:"model_decisions"`
+	DecisionsPerSuccess   *float64 `json:"model_decisions_per_success"`
+	NoDecisionHistoryJobs int      `json:"jobs_without_decision_history"`
+
+	// Every named job is in one of these. WaitedUndrivenJobs reached the
+	// browser queue or awaiting_human, but no drive is recorded.
+	DrivenJobs         int `json:"driven_jobs"`
+	WaitedUndrivenJobs int `json:"waited_undriven_jobs"`
+	NoBrowserJobs      int `json:"no_browser_required_jobs"`
+	BrowserUnknownJobs int `json:"browser_unknown_jobs"`
+}
+
+// The ranks order evidence: when rows disagree, the highest one is counted.
+const (
+	deliveryAttendanceUnknown = iota
+	deliveryHelped
+	deliveryImportUnknown
+	deliveryUnconfirmed
+	deliveryZotero
+)
+
+const (
+	acceptNotAudited = iota
+	acceptInconclusive
+	acceptMatch
+	acceptWrong
+)
+
+const (
+	browserUnknown = iota
+	browserNotRequired
+	browserUndriven
+	browserDriven
+)
+
+// Summarize computes the outcome summary of rows in any order.
+func Summarize(rows []Result) OutcomeSummary {
+	var s OutcomeSummary
+	successor := corrections(rows)
+	replacement := map[string]bool{}
+	for _, next := range successor {
+		replacement[next.CorrectedJobID] = true
+	}
+	delivered, accepted, browser := map[string]int{}, map[string]int{}, map[string]int{}
+	measured, actions := map[string]bool{}, map[jobLabel]int{}
+	workOf, complete := map[string]string{}, map[string]bool{}
+	elapsed, timedOut := map[string]int64{}, map[string]bool{}
+	decisions, history := map[string]int{}, map[string]bool{}
+	for i := range rows {
+		r := &rows[i]
+		work, jobID := acquiredID(r, strongID(r.Request)), r.measuredJobID()
+		if next := successor[jobID]; next != nil {
+			jobID = next.CorrectedJobID
+			work = acquiredID(next, work)
+		}
+		named := jobID != ""
+		if !named {
+			jobID = fmt.Sprintf("\x00row %d", i)
+		}
+
+		// A corrected job has two histories, and only the row that followed the
+		// correction joins them.
+		joined := r.CorrectedJobID != "" || !replacement[jobID]
+		known, whole := r.Measurement.evidence()
+
+		if work != "" && freshMatch(*r) {
+			rank := deliveryRank(r)
+			if !joined && rank > deliveryHelped {
+				rank = deliveryAttendanceUnknown
+			}
+			raise(delivered, work, rank)
+		}
+		if r.Outcome.ready() || r.LateCompletion {
+			raise(accepted, jobID, acceptRank(r))
+		}
+		// A lost submit reply can leave a running job without a name.
+		if work != "" && (named || r.Outcome == SubmitAmbiguous) {
+			workOf[jobID] = work
+			if whole && joined {
+				complete[jobID] = true
+			}
+			var usage modelSummary
+			usage.add(r)
+			decisions[jobID] = max(decisions[jobID], usage.Decisions)
+			if joined && r.EarlierUsage != nil && (r.CorrectedJobID == "" || r.PredecessorUsage != nil) {
+				history[jobID] = true
+			}
+		}
+		if work != "" && known {
+			measured[work] = true
+			for label, n := range r.Measurement.Actions {
+				if knownAction(label) && n > 0 {
+					at := jobLabel{jobID, label}
+					actions[at] = max(actions[at], n)
+				}
+			}
+		}
+		if !named {
+			continue
+		}
+		raise(browser, jobID, browserRank(r))
+		// An interrupted run leaves zero, which is not an elapsed time.
+		if r.Outcome != SubmitFailed && r.Outcome != SubmitAmbiguous && (r.Outcome != TimedOut || r.ElapsedSeconds > 0) {
+			elapsed[jobID] = max(elapsed[jobID], r.ElapsedSeconds)
+			if r.Outcome == TimedOut {
+				timedOut[jobID] = true
+			}
+		}
+	}
+
+	s.FreshAuditedWorks = len(delivered)
+	for _, rank := range delivered {
+		switch rank {
+		case deliveryHelped:
+			s.HelpedWorks++
+		case deliveryAttendanceUnknown:
+			s.AttendanceUnknownWorks++
+		case deliveryImportUnknown:
+			s.ZoteroUnknownWorks++
+		case deliveryUnconfirmed:
+			s.ZoteroUnconfirmedWorks++
+		case deliveryZotero:
+			s.ZoteroDeliveredWorks++
+		}
+	}
+	s.UnattendedWorks = s.ZoteroUnknownWorks + s.ZoteroUnconfirmedWorks + s.ZoteroDeliveredWorks
+	for _, rank := range accepted {
+		switch rank {
+		case acceptWrong:
+			s.WrongAcceptJobs++
+		case acceptInconclusive:
+			s.InconclusiveAuditJobs++
+		case acceptNotAudited:
+			s.NotAuditedJobs++
+		}
+	}
+	s.MeasuredWorks = len(measured)
+	partial := map[string]bool{}
+	for jobID, work := range workOf {
+		if measured[work] && !complete[jobID] {
+			partial[work] = true
+		}
+	}
+	s.PartialWorks = len(partial)
+	for _, n := range actions {
+		s.WorkActions += n
+	}
+	s.ActionsPerWork = ratio(s.WorkActions, s.MeasuredWorks)
+	s.ElapsedJobs, s.TimedOutJobs = len(elapsed), len(timedOut)
+	if len(elapsed) > 0 {
+		times := make([]int64, 0, len(elapsed))
+		for _, seconds := range elapsed {
+			times = append(times, seconds)
+		}
+		p50, p95 := percentiles(times)
+		s.P50Seconds, s.P95Seconds = &p50, &p95
+	}
+	for _, n := range decisions {
+		s.ModelDecisions += n
+	}
+	s.DecisionsPerSuccess = ratio(s.ModelDecisions, s.FreshAuditedWorks)
+	s.NoDecisionHistoryJobs = len(decisions) - len(history)
+	for _, rank := range browser {
+		switch rank {
+		case browserDriven:
+			s.DrivenJobs++
+		case browserUndriven:
+			s.WaitedUndrivenJobs++
+		case browserNotRequired:
+			s.NoBrowserJobs++
+		default:
+			s.BrowserUnknownJobs++
+		}
+	}
+	return s
+}
+
+// evidence reports whether m holds any usable value, and whether it is the
+// complete history of a job. Every complete history enters a stage, so one
+// without a stage is incomplete whatever its flag says.
+func (m *Measurement) evidence() (known, complete bool) {
+	if m == nil {
+		return false, false
+	}
+	complete = !m.Partial
+	for label, ms := range m.StageMS {
+		if knownStage(label) && ms >= 0 {
+			known = true
+		} else {
+			complete = false
+		}
+	}
+	complete = complete && known
+	for label, n := range m.Actions {
+		if !knownAction(label) || n < 0 {
+			complete = false
+		} else if n > 0 {
+			known = true
+		}
+	}
+	return known, complete
+}
+
+func raise(ranks map[string]int, key string, rank int) {
+	ranks[key] = max(ranks[key], rank)
+}
+
+func ratio(n, d int) *float64 {
+	if d == 0 {
+		return nil
+	}
+	return new(float64(n) / float64(d))
+}
+
+// percentiles sorts times, which must not be empty. Nearest rank keeps both
+// values on observed whole seconds.
+func percentiles(times []int64) (p50, p95 int64) {
+	slices.Sort(times)
+	n := len(times)
+	return times[(n-1)/2], times[(95*n-1)/100]
+}
+
+// deliveryRank grades one fresh audited row. An action record alone is not
+// help, because the daemon can open and settle one itself.
+func deliveryRank(r *Result) int {
+	if len(r.Interventions) != 0 || r.AuthReturns != 0 {
+		return deliveryHelped
+	}
+	m := r.Measurement
+	if m == nil {
+		return deliveryAttendanceUnknown
+	}
+	for _, n := range m.Actions {
+		if n > 0 {
+			return deliveryHelped
+		}
+	}
+	// A sign-in in an earlier attempt does not say who completed it.
+	_, signIn := m.StageMS[stageSignIn]
+	if _, complete := m.evidence(); signIn || !complete || !automaticWithoutIntervention(*r) {
+		return deliveryAttendanceUnknown
+	}
+	if !r.AutoImport {
+		return deliveryImportUnknown
+	}
+	if r.ZoteroReceipt {
+		return deliveryZotero
+	}
+	switch r.ImportStatus {
+	case "", "pending", "opt_out", "queued", "waiting", "skipped":
+		return deliveryImportUnknown
+	}
+	return deliveryUnconfirmed
+}
+
+func acceptRank(r *Result) int {
+	switch {
+	case r.Verdict == VerdictWrongAccept || r.Audit != nil && r.Audit.Identity == AuditMismatch:
+		return acceptWrong
+	case r.Audit == nil:
+		return acceptNotAudited
+	case r.Audit.Bytes == AuditIntact && r.Audit.Identity == AuditMatch:
+		return acceptMatch
+	}
+	return acceptInconclusive
+}
+
+func browserRank(r *Result) int {
+	q, m := r.BrowserQueue, r.Measurement
+	driven := q.DrivingAccepts > 0
+	waited := r.Outcome == HumanBoundary ||
+		q.Offers+q.Reoffers+q.QueuedAccepts+q.PermissionYields+q.QueueHolds+q.AuthPending > 0
+	if m != nil {
+		// The queue counters cover only the last attempt; the stages cover all.
+		_, drive := m.StageMS[stageDriving]
+		_, wait := m.StageMS[stageWaiting]
+		driven, waited = driven || drive, waited || wait
+	}
+	_, complete := m.evidence()
+	switch {
+	case driven:
+		return browserDriven
+	case waited:
+		return browserUndriven
+	case complete:
+		return browserNotRequired
+	}
+	return browserUnknown
+}
+
+// Render writes the summary as indented lines without a heading.
+func (s OutcomeSummary) Render(w io.Writer) error {
+	perUnit := func(v *float64, missing int) string {
+		if v == nil {
+			return "n/a"
+		}
+		if missing > 0 {
+			return fmt.Sprintf("at least %.2f", *v)
+		}
+		return fmt.Sprintf("%.2f", *v)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "  fresh audited      %d works   unattended %d, helped %d, unknown %d; unattended means no recorded help\n",
+		s.FreshAuditedWorks, s.UnattendedWorks, s.HelpedWorks, s.AttendanceUnknownWorks)
+	fmt.Fprintf(&b, "  unattended Zotero  delivered %d, unconfirmed %d, unknown %d works   unknown means no import attempt is recorded\n",
+		s.ZoteroDeliveredWorks, s.ZoteroUnconfirmedWorks, s.ZoteroUnknownWorks)
+	fmt.Fprintf(&b, "  accepted PDFs      wrong %d, audit inconclusive %d, not audited %d jobs   inconclusive is not wrong\n",
+		s.WrongAcceptJobs, s.InconclusiveAuditJobs, s.NotAuditedJobs)
+	fmt.Fprintf(&b, "  actions per work   %s   %d in %d measured works, %d of them partial\n",
+		perUnit(s.ActionsPerWork, s.PartialWorks), s.WorkActions, s.MeasuredWorks, s.PartialWorks)
+	if s.ElapsedJobs > 0 {
+		fmt.Fprintf(&b, "  elapsed seconds    p50=%d p95=%d in %d jobs   to the observed stop, any outcome; %d timed out\n",
+			*s.P50Seconds, *s.P95Seconds, s.ElapsedJobs, s.TimedOutJobs)
+	} else {
+		b.WriteString("  elapsed seconds    n/a\n")
+	}
+	fmt.Fprintf(&b, "  model decisions    %s per fresh audited work   %d in all attempts, failed works included; no retry history for %d jobs\n",
+		perUnit(s.DecisionsPerSuccess, s.NoDecisionHistoryJobs), s.ModelDecisions, s.NoDecisionHistoryJobs)
+	fmt.Fprintf(&b, "  browser use        driven %d, waited without a drive %d, not required %d, unknown %d jobs   some waits are for a person\n",
+		s.DrivenJobs, s.WaitedUndrivenJobs, s.NoBrowserJobs, s.BrowserUnknownJobs)
+	_, err := io.WriteString(w, b.String())
+	return err
 }
 
 // contradicted reports evidence that the accepted PDF is not the paper.

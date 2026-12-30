@@ -37105,7 +37105,7 @@ describe("the next paper's page is read while another paper drives", () => {
   const NEXT_PAGE = `https://${NEXT_HOST}/article/1`;
 
   async function aheadHarness(options: {
-    page?: string; granted?: boolean; assess?: () => Promise<string>;
+    page?: string; granted?: boolean; assess?: () => Promise<string>; plan?: PageVerdict["kind"];
   } = {}) {
     const page = options.page ?? NEXT_PAGE;
     const h = makeHarness({
@@ -37116,7 +37116,8 @@ describe("the next paper's page is read while another paper drives", () => {
         access_mode: "delegated" as const, parked_with_tab: true,
       })),
     });
-    h.deps.adapterSpecs.push(PROVIDER_ADAPTER, { ...PROVIDER_ADAPTER, id: "next", hosts: [NEXT_HOST] });
+    h.deps.adapterSpecs.push(PROVIDER_ADAPTER, { ...PROVIDER_ADAPTER, id: "next", hosts: [NEXT_HOST],
+      federatedLogin: "https://idp.example.edu/sso?entityID={entityID}" });
     h.deps.permissions.contains = async ({ origins }) =>
       options.granted !== false || !origins.includes(`https://${NEXT_HOST}/*`);
     const ran: string[] = [];
@@ -37128,7 +37129,8 @@ describe("the next paper's page is read while another paper drives", () => {
         return [{ result: { kind: await (options.assess?.() ?? "normal") } }];
       }
       if (mine) ran.push(injection.func === planExecution ? "plan" : "other");
-      return injection.func === planExecution ? plannerResult(injection, { kind: "unknown" }) : [];
+      return injection.func === planExecution
+        ? plannerResult(injection, { kind: (mine ? options.plan : undefined) ?? "unknown" }) : [];
     };
     h.tabs.seed({ id: 700, url: `https://${PROVIDER_HOST}/stable/1` });
     h.tabs.seed({ id: 701, url: page });
@@ -37151,7 +37153,7 @@ describe("the next paper's page is read while another paper drives", () => {
     return { h, ran, promote };
   }
 
-  test("the result is used at promotion without a second read, delay, tab or early effect", async () => {
+  test("a normal page skips the render delay, and is read again before it is planned", async () => {
     const { h, ran, promote } = await aheadHarness();
     expect(ran).toEqual(["assess"]);
     // More wakes do not read the same document again.
@@ -37161,40 +37163,100 @@ describe("the next paper's page is read while another paper drives", () => {
     expect(h.tabs.navigations).toEqual([]);
 
     expect(await promote()).toEqual([0]);
-    expect(ran.filter((step) => step === "assess")).toHaveLength(1);
-    expect(ran[1]).toBe("plan");
+    expect(ran.slice(0, 3)).toEqual(["assess", "assess", "plan"]);
     expect(h.tabs.created).toHaveLength(0);
   });
 
-  test("a promotion joins the read that is still in flight", async () => {
-    const answer = Promise.withResolvers<string>();
-    const { ran, promote } = await aheadHarness({ assess: () => answer.promise });
-    expect(await promote()).toEqual([0]);
-    expect(ran).toEqual(["assess"]);
-    answer.resolve("normal");
-    await settle();
-    expect(ran.slice(0, 2)).toEqual(["assess", "plan"]);
-    expect(ran.filter((step) => step === "assess")).toHaveLength(1);
-  });
-
-  test("a read that never answered does not hold up the promotion", async () => {
-    let reads = 0;
-    const { h, ran, promote } = await aheadHarness({
-      assess: () => (reads += 1) === 1 ? new Promise(() => {}) : Promise.resolve("normal"),
+  for (const challenged of [false, true])
+    test(challenged
+      ? "a check that covers a login form after the read keeps the page for the user"
+      : "a login form that is still open at promotion goes to the sign-in route", async () => {
+      let kind = "normal";
+      const { h, ran, promote } = await aheadHarness({ assess: async () => kind, plan: "login" });
+      const entity = "https://idp.example.edu/entity";
+      const internals = h.bridge as unknown as { loginEntityIDs: Map<string, string> };
+      internals.loginEntityIDs.set(next, entity);
+      expect(ran).toEqual(["assess"]);
+      // The address and title stay the same, so the browser sends no tab event.
+      if (challenged) kind = "challenge";
+      await promote();
+      await settle();
+      if (challenged) await settleChallengeConfirmation(h);
+      expect(ran.includes("plan")).toBe(!challenged);
+      expect(h.tabs.navigations.filter((nav) => nav.tabID === 701)).toEqual(challenged ? [] :
+        [{ tabID: 701, url: `https://idp.example.edu/sso?entityID=${encodeURIComponent(entity)}` }]);
+      expect(findByJob(h.backend.store, next)?.challenge_blocked === true).toBe(challenged);
     });
-    h.clock.now += 20_000;
-    expect(await promote()).toEqual([2_500]);
-    expect(ran.slice(0, 3)).toEqual(["assess", "assess", "plan"]);
-  });
+
+  for (const discarded of [false, true])
+    test(`a ${discarded ? "discarded " : ""}read that never answers does not hold up the promotion`, async () => {
+      let reads = 0;
+      const { h, ran, promote } = await aheadHarness({
+        assess: () => (reads += 1) === 1 ? new Promise(() => {}) : Promise.resolve("normal"),
+      });
+      if (discarded) {
+        h.tabs.patch(701, { status: "loading" });
+        await h.tabs.onUpdated.emit(701, { status: "loading" }, h.tabs.snapshot(701)!);
+        h.tabs.patch(701, { status: "complete" });
+      }
+      expect(await promote()).toEqual([2_500]);
+      expect(ran.slice(0, 3)).toEqual(["assess", "assess", "plan"]);
+    });
 
   test("a check or refusal that was read ahead is read again before it counts", async () => {
     let reads = 0;
     const { ran, promote } = await aheadHarness({
       assess: async () => (reads += 1) === 1 ? "load_failure" : "normal",
     });
-    await promote();
+    expect(await promote()).toEqual([2_500]);
     expect(ran.slice(0, 3)).toEqual(["assess", "assess", "plan"]);
   });
+
+  for (const moved of [false, true])
+    test(`a page that ${moved ? "moves to a sign-in route" : "stays"} during the permission check is ${moved ? "not " : ""}read ahead`, async () => {
+      const { h, ran } = await aheadHarness({ granted: false });
+      expect(ran).toEqual([]);
+      h.deps.permissions.contains = async ({ origins }) => {
+        if (moved && origins.includes(`https://${NEXT_HOST}/*`))
+          h.tabs.patch(701, { url: `https://${NEXT_HOST}/login` });
+        return true;
+      };
+      await h.bridge.resumeHandoffAfterManual(next);
+      await settle();
+      expect(h.tabs.snapshot(701)?.url).toBe(moved ? `https://${NEXT_HOST}/login` : NEXT_PAGE);
+      expect(ran).toEqual(moved ? [] : ["assess"]);
+    });
+
+  for (const moved of [false, true])
+    test(`a page that ${moved ? "moved to a sign-in route" : "stayed"} after the last tab check is ${moved ? "left unread" : "assessed"}`, async () => {
+      const { h, promote } = await aheadHarness({ granted: false });
+      h.deps.permissions.contains = async () => true;
+      const win = new Window({ url: moved ? `https://${NEXT_HOST}/login` : NEXT_PAGE });
+      const touched = new Set<string | symbol>();
+      const page = new Proxy(win.document, {
+        get(target, key) {
+          touched.add(key);
+          const value: unknown = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) as unknown as Document;
+      const answers: unknown[] = [];
+      const execute = h.deps.scripting.executeScript;
+      h.deps.scripting.executeScript = async (injection) => {
+        if (injection.func !== assessDrivenPage || injection.target.tabId !== 701 || answers.length > 0)
+          return execute(injection);
+        // The browser still reports the old address for this tab.
+        const [, openAthensHost, expectedURL] = injection.args as [null, boolean, string];
+        const result = assessDrivenPage(page, openAthensHost, expectedURL);
+        answers.push(result);
+        return [{ result }];
+      };
+      await h.bridge.resumeHandoffAfterManual(next);
+      await settle();
+      expect(answers).toEqual([moved ? undefined : { kind: "normal" }]);
+      if (moved) expect([...touched]).toEqual(["URL"]);
+      expect(await promote()).toEqual([moved ? 2_500 : 0]);
+    });
 
   for (const stale of ["navigation", "same-document address", "unreported address", "holder", "offer"] as const)
     test(`a changed ${stale} discards the result`, async () => {
@@ -37219,7 +37281,7 @@ describe("the next paper's page is read while another paper drives", () => {
         activeJobs: internals.store.activeJobs.map((job) =>
           job.job_id === next ? { ...job, offered_at: job.offered_at + 1 } : job),
       };
-      // Only the live address read at promotion can see an unreported change.
+      // An unreported change costs nothing: the page is read again in any case.
       expect(await promote()).toEqual([stale === "unreported address" ? 0 : 2_500]);
       expect(ran.filter((step) => step === "assess")).toHaveLength(2);
     });

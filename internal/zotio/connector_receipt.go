@@ -4,16 +4,11 @@ package zotio
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 )
 
 const storedImportFound = "zotio found a previous stored import"
-
-// errReceiptUnconfirmed is zotio's own answer that it cannot confirm the
-// import. A malformed, mismatched or failed report is never this error.
-var errReceiptUnconfirmed = errors.New("zotio import reconcile: entry 1 is unconfirmed in Zotero desktop")
 
 func supportsReceipts(preflight *PreflightResult) bool {
 	if preflight != nil {
@@ -68,6 +63,10 @@ func (s *Service) recoverStoredSave(ctx context.Context, plan *Plan, key string,
 	return s.finishRecordedApply(ctx, plan, result)
 }
 
+// settleConnectorReceipt finishes a save only from a confirmed receipt. An
+// unconfirmed one never shows that the PDF is absent: zotio also answers it
+// for a failed read, another library and a second matching copy. The plan and
+// its manifest therefore stay, because only they can locate the receipt.
 func (s *Service) settleConnectorReceipt(ctx context.Context, plan *Plan, key string, recorded *ApplyResult, supported bool) (*ApplyResult, error) {
 	if !supported {
 		return nil, unconfirmedApplyError(plan.ID, recorded, "upgrade zotio to read the stored import receipt")
@@ -87,13 +86,6 @@ func (s *Service) settleConnectorReceipt(ctx context.Context, plan *Plan, key st
 		return nil, unconfirmedApplyError(plan.ID, recorded, err.Error())
 	}
 	result, err := s.connectorReceipt(ctx, plan)
-	if errors.Is(err, errReceiptUnconfirmed) && attachmentUnconfirmed(recorded.Zotio) && settleWindowElapsed(s.now(), recorded) {
-		// The item exists, but a desktop that answers does not show its PDF.
-		// Waiting longer cannot produce a receipt, so finish on that item.
-		if gap, _ := s.desktopEvidenceGap(ctx); gap == "" {
-			return nil, s.supersedeCommittedCreate(ledger, key, plan, recorded, "")
-		}
-	}
 	if err != nil {
 		return nil, unconfirmedApplyError(plan.ID, recorded, err.Error())
 	}
@@ -126,9 +118,6 @@ func (s *Service) connectorReceipt(ctx context.Context, plan *Plan) (*ApplyResul
 	r := report.Results[0]
 	if r.Entry != 1 {
 		return nil, fmt.Errorf("zotio import reconcile: expected entry 1, got %d", r.Entry)
-	}
-	if r.Status == "unconfirmed" {
-		return nil, errReceiptUnconfirmed
 	}
 	if r.Status != "confirmed" {
 		return nil, fmt.Errorf("zotio import reconcile: entry 1 has status %q, expected confirmed", r.Status)

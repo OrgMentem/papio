@@ -140,6 +140,20 @@ class TraceTest(unittest.TestCase):
         result = trace(self.report, self.db)
         self.assertEqual(result['run_queued_only'], [1])
 
+    def test_hold_in_the_final_second_does_not_end_before_it_starts(self):
+        with sqlite3.connect(self.db) as db:
+            for job, second in (('other', '20.4'), ('private', '20.9996')):
+                db.execute('INSERT INTO events(job_id, at, kind, detail_json) VALUES (?,?,?,?)',
+                           (job, f'2026-01-01T00:00:{second}Z', 'browser.queue_hold', '{"reason": "pause"}'))
+        db.close()
+
+        def spans():
+            return [(h['job'], h['ms'], h['until_ms']) for h in trace(self.report, self.db)['queue_holds']]
+
+        self.assertEqual(spans(), [(1, 21_000, 21_000), (2, 20_400, 21_000)])
+        self.report['finished_at'] = '2026-01-01T00:00:20.500Z'
+        self.assertEqual(spans(), [(2, 20_400, 20_500)])
+
     def test_interrupted_poll_has_no_snapshot_to_compare(self):
         self.report['results'][0].update(outcome='timed_out', stop_detail='run cancelled before this job settled')
         result = trace(self.report, self.db)
@@ -416,7 +430,7 @@ class TraceTest(unittest.TestCase):
             'blocker_other', 'control_page_unchanged', 'other_outcome', 'silent_after_capture')})
 
     def test_findings_separate_controls_navigation_and_saves(self):
-        jobs = ['changed', 'same', 'saves', 'legacy', 'landed']
+        jobs = ['changed', 'same', 'saves', 'legacy', 'landed', 'opened']
         papers, _ = self.model_run([(job, 500) for job in jobs], [(job, 10, 'job_accept', {}) for job in jobs] + [
             *self.decisions('changed', (11, 'one', dict(kind='click')), (12, 'two', dict(kind='wait'))),
             *self.decisions('same', (11, 'one', dict(kind='goto')), (12, 'one', dict(kind='select')),
@@ -426,7 +440,10 @@ class TraceTest(unittest.TestCase):
             # An older record has no revision, so it cannot show an unchanged page.
             *self.decisions('legacy', (11, None, dict(kind='click')), (12, None, dict(kind='wait'))),
             *self.decisions('landed', (11, 'one', dict(kind='click')), (12, 'one', dict(kind='save_pdf'))),
-            ('landed', 13, 'download_complete', dict(download_id=1))])
+            ('landed', 13, 'download_complete', dict(download_id=1)),
+            # An open can download a file, so it is not an unchanged navigation.
+            *self.decisions('opened', (11, 'one', dict(kind='open')), (12, 'one', dict(kind='goto')),
+                            (13, 'one', dict(kind='wait')))])
         attempts = [p['attempts'][0] for p in papers]
         self.assertEqual([self.names(a) for a in attempts], [
             [],
@@ -434,7 +451,8 @@ class TraceTest(unittest.TestCase):
             [('save_page_unchanged', 'recorded'), ('save_page_unknown', 'unknown'),
              ('download_or_viewer_unknown', 'unknown')],
             [('control_page_unknown', 'unknown')],
-            []])
+            [],
+            [('open_page_unchanged', 'recorded'), ('navigation_page_unchanged', 'recorded')]])
         self.assertEqual(attempts[2]['findings'][0]['count'], 2)
         self.assertEqual(attempts[0]['drives'][0]['requests'][0]['next_observation'], 'changed')
 
@@ -480,10 +498,48 @@ class TraceTest(unittest.TestCase):
             ('settled', 10, 'job_accept', {}), ('settled', 11, 'page_capture', {}),
             ('settled', 12, 'job.transition', dict(to='ready'))])
         self.assertEqual([p['attempts'][0].get('findings', []) for p in papers], [
-            [dict(ms=10_000, finding='silent_without_capture', evidence='unknown', until_ms=600_000)],
-            [dict(ms=201_000, finding='silent_after_capture', evidence='unknown', until_ms=600_000,
+            [dict(ms=10_000, finding='silent_without_capture', evidence='unknown', until_ms=601_000)],
+            [dict(ms=201_000, finding='silent_after_capture', evidence='unknown', until_ms=601_000,
                   reason_may_repeat=True)],
             [], [], []])
+
+    def test_a_quick_retry_or_accept_is_not_silence(self):
+        retry, ready = ('job.retry_requested', {}), ('job.transition', dict(to='ready'))
+        jobs = ['quick_retry', 'quick_accept', 'slow_retry', 'slow_accept']
+        papers, _ = self.model_run([(job, 500) for job in jobs], [(job, 10, 'job_accept', {}) for job in jobs] + [
+            ('quick_retry', 11, *retry),
+            ('quick_accept', 11, 'job_accept', {}), ('quick_accept', 12, *ready),
+            ('slow_retry', 190, *retry),
+            ('slow_accept', 190, 'job_accept', {}), ('slow_accept', 191, *ready)])
+        silent = [dict(ms=10_000, finding='silent_without_capture', evidence='unknown', until_ms=190_000)]
+        self.assertEqual([p['attempts'][0].get('findings', []) for p in papers], [[], [], silent, silent])
+
+    def test_a_sign_in_return_starts_the_silence_again(self):
+        retry = ('job.retry_requested', {})
+        jobs = ['quick', 'captured', 'uncaptured', 'cut_off']
+        papers, _ = self.model_run([(job, 500) for job in jobs], [
+            event for job in jobs for event in [
+                (job, 10, 'job_accept', {}), (job, 11, 'page_capture', {}), (job, 12, 'auth_pending', {})]] + [
+            ('quick', 300, 'auth_returned', {}), ('quick', 301, 'page_capture', {}), ('quick', 302, *retry),
+            ('captured', 300, 'auth_returned', {}), ('captured', 301, 'page_capture', {}), ('captured', 480, *retry),
+            # The capture before the sign-in does not describe the renewed drive.
+            ('uncaptured', 300, 'auth_returned', {}), ('uncaptured', 480, *retry),
+            ('cut_off', 550, 'auth_returned', {}), ('cut_off', 551, 'page_capture', {})])
+        attempts = [p['attempts'][0] for p in papers]
+        self.assertEqual([a.get('findings', []) for a in attempts], [
+            [],
+            [dict(ms=301_000, finding='silent_after_capture', evidence='unknown', until_ms=480_000)],
+            [dict(ms=300_000, finding='silent_without_capture', evidence='unknown', until_ms=480_000)],
+            []])
+        self.assertEqual(attempts[3]['unclear'], ['cut_off'])
+
+    def test_either_sign_in_event_ends_a_queue_hold(self):
+        for event in ('auth_pending', 'auth_returned'):
+            with self.subTest(event):
+                hold, = self.queue_run([('a', 500)], [
+                    ('a', 1, 'queue_hold', dict(reason='sign_in')), ('a', 5, event, {})])['queue_holds']
+                self.assertEqual(hold, dict(job=1, ms=1_000, reason='sign_in', status='superseded',
+                                            evidence='recorded', until_ms=5_000, by=event))
 
     def test_superseded_queue_holds_name_the_event_that_replaced_them(self):
         def hold(reason):
@@ -504,7 +560,7 @@ class TraceTest(unittest.TestCase):
             (1, 'presence', 'superseded', 'driving', 'recorded', 6_000),
             (1, 'effect_lane', 'superseded', 'retry_requested', 'recorded', 8_000),
             (1, 'unknown', 'open_at_cancel', None, 'unknown', 590_000),
-            (2, 'pause', 'open_at_run_end', None, 'unknown', 600_000),
+            (2, 'pause', 'open_at_run_end', None, 'unknown', 601_000),
             (3, 'sign_in', 'superseded', 'job_moved', 'recorded', 12_000)])
 
     def test_corrected_job_keeps_its_predecessors_decision_apart(self):

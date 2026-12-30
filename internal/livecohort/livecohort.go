@@ -818,15 +818,18 @@ func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, 
 					}
 					continue
 				default:
+					// A read can be slow. Each window runs from the answer that
+					// first showed the park to the start of the read that
+					// confirms it, so read latency never counts as holding.
 					if row.parkedSince.IsZero() {
-						row.parkedSince = now
+						row.parkedSince = opts.now()
 					}
 					watch := watches[row]
 					if watch == nil {
 						watch = &parkWatch{}
 						watches[row] = watch
 					}
-					if watch.observe(now, detail) >= defaultParkSettle || now.Sub(row.parkedSince) >= parkSettle {
+					if watch.observe(now, opts.now, detail) >= defaultParkSettle || now.Sub(row.parkedSince) >= parkSettle {
 						row.finish(now, outcome, detail)
 						continue
 					}

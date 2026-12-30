@@ -751,6 +751,29 @@ test("planGeneric follows an open chapter's PDF route for the exact publication 
   expect(planned.evidence).toContain("e0:publication-doi=exact");
 });
 
+test("planGeneric binds an open chapter's declared PDF to the exact publication DOI", () => {
+  const readable = '<meta name="citation_fulltext_world_readable" content="">';
+  const declared = (path: string) => [
+    `${readable}<meta name="citation_pdf_url" content="${path}">`,
+    `${readable}<link rel="alternate" type="application/pdf" href="${path}">`,
+  ];
+  for (const path of ["/doi/pdf/10.1000/other_0002", "/doi/pdf/10.1000/right_00010", "/download/other.pdf"]) {
+    for (const head of declared(path)) {
+      expect(openChapter({ head, links: "" }).candidates).toEqual([]);
+      // Another work's file must not displace the requested work's own link.
+      expect(openChapter({ head }).candidates.map((candidate) => candidate.url))
+        .toEqual(["https://publisher.example/doi/pdf/10.1000/right_0001"]);
+    }
+  }
+  for (const head of declared("/doi/pdf/10.1000/right_0001")) {
+    expect(openChapter({ head, links: "" }).candidates).toEqual([{
+      strategy_id: "generic-citation-pdf/1",
+      strategy_version: "1",
+      url: "https://publisher.example/doi/pdf/10.1000/right_0001",
+    }]);
+  }
+});
+
 test.each([
   ["another publication DOI", { publication: "10.1000/other_0002" }],
   ["DOI tags that disagree", { identifier: "10.1000/other_0002" }],

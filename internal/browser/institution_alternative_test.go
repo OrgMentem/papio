@@ -359,6 +359,62 @@ func TestPageFailureAfterSignIn(t *testing.T) {
 	}
 }
 
+// A refusal that arrives while the user still owes consent is late. It must
+// leave the terms step, the handoff and the institution as they are. Once the
+// step is closed, a refusal moves the paper on.
+func TestRefusalKeepsOwedConsent(t *testing.T) {
+	for _, outcome := range []string{"no_entitlement", "document_delivery_available"} {
+		t.Run(outcome, func(t *testing.T) {
+			b := resolverBridge(t)
+			ctx := t.Context()
+			id := automaticHandoff(t, b, "")
+			runSync(t, b, hello())
+			runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "terms_acceptance_required"}))
+			before, err := b.jobs.ListOpenHumanActionsForJobs(ctx, []string{id})
+			if err != nil || len(before) != 2 {
+				t.Fatalf("open actions = %+v, %v; want the handoff and the terms step", before, err)
+			}
+			unchanged := func() {
+				t.Helper()
+				wantResolver(t, b, id, "default")
+				after, err := b.jobs.ListOpenHumanActionsForJobs(ctx, []string{id})
+				if err != nil || len(after) != len(before) {
+					t.Fatalf("open actions = %+v, %v; want %+v", after, err, before)
+				}
+				for i := range before {
+					if after[i].ID != before[i].ID || after[i].Kind != before[i].Kind || after[i].Revision != before[i].Revision {
+						t.Fatalf("open actions = %+v, want %+v", after, before)
+					}
+				}
+			}
+			refusal := inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": outcome})
+
+			runSync(t, b, refusal, refusal)
+			unchanged()
+			if retries, requeues := countEvents(t, b.jobs, id, "job.retry_requested"),
+				countEvents(t, b.jobs, id, "browser.no_entitlement_requeue"); retries != 0 || requeues != 0 {
+				t.Fatalf("a late refusal started %d attempts and spent the library %d times", retries, requeues)
+			}
+			// Consent can open between the bridge's check and the switch.
+			if ok, err := b.jobs.AdvanceResolver(ctx, openHandoffAction(t, b.jobs, id), "default", "a",
+				app.InstitutionalOpenURLHandoffDetail, outcome); err != nil || ok {
+				t.Fatalf("switch with consent owed = %t, %v", ok, err)
+			}
+			unchanged()
+
+			for _, action := range before {
+				if action.Kind == termsActionKind {
+					if err := b.jobs.ResolveHumanAction(ctx, action.ID, "resolved"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			runSync(t, b, refusal)
+			wantResolver(t, b, id, "a")
+		})
+	}
+}
+
 // Two institutions can share one resolver host. The next one still needs its
 // own drive tuple, whether a poll or an explicit open offers it, even after the
 // ended route's drive started and settled. Its own drive then counts as spent.

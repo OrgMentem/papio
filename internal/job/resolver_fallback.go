@@ -66,11 +66,14 @@ func (js *Store) AdvanceResolver(ctx context.Context, action HumanAction, curren
 			return false, err
 		}
 	}
+	// A terms page is the user's own decision. While it is open, the job
+	// stays with the institution that asked.
 	result, err = tx.ExecContext(ctx, `UPDATE jobs AS j SET policy_json=json_set(
 			json_remove(policy_json,(SELECT fullkey FROM json_each(j.policy_json,'$.resolver_choices') WHERE value=?)),
 			'$.resolver',?),updated_at=?
 		WHERE j.id=? AND j.state=? AND json_extract(j.policy_json,'$.access_mode')='delegated'
 			AND json_extract(j.policy_json,'$.resolver')=?
+			AND NOT EXISTS (SELECT 1 FROM human_actions a WHERE a.job_id=j.id AND a.status='open' AND a.kind='terms_acceptance_required')
 			AND EXISTS (SELECT 1 FROM json_each(j.policy_json,'$.resolver_choices') WHERE value=?)
 			AND EXISTS (SELECT 1 FROM json_each(j.policy_json,'$.resolver_choices') WHERE value=?)`+resolverFallbackGate,
 		publisherRetryGateArgs(now, current, next, now, action.JobID, StateAwaitingHuman, current, current, next)...)
@@ -83,10 +86,10 @@ func (js *Store) AdvanceResolver(ctx context.Context, action HumanAction, curren
 	if _, err = tx.ExecContext(ctx, `DELETE FROM route_memory_witnesses WHERE job_id=?`, action.JobID); err != nil {
 		return false, err
 	}
-	// A step on the ended institution's page is no longer the user's to do.
+	// A sign-in at the ended institution is no longer the user's to do.
 	// Left open, it would also stop the next institution's own fallback.
 	if _, err = tx.ExecContext(ctx, `UPDATE human_actions SET status='resolved',resolved_at=?
-		WHERE job_id=? AND status='open' AND kind IN ('human_auth_required','terms_acceptance_required')`, now, action.JobID); err != nil {
+		WHERE job_id=? AND status='open' AND kind='human_auth_required'`, now, action.JobID); err != nil {
 		return false, err
 	}
 	if _, err = js.OpenHumanActionTx(ctx, tx, action.JobID, "openurl_handoff", detail, now, HandoffAccess(detail)); err != nil {

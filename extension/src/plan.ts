@@ -307,8 +307,8 @@ export function planGeneric(
   const hasJSONDOI = jsonRecords.length > 0;
   // Some open-access chapter pages omit citation_doi. They name the work in
   // publication_doi and declare that anyone can read the full text. Accept that
-  // identity only when every DOI tag agrees, and below only for a link whose
-  // path is the publisher's PDF route for this exact DOI.
+  // identity only when every DOI tag agrees, and below only for a declared file
+  // or link whose path is the publisher's PDF route for this exact DOI.
   const publicationDOIs = valuesFor('meta[name="publication_doi"]', "content");
   const openPublication =
     !hasJSONDOI && expectedDOI.length > 0 && citationDOIs.length === 0 && publicationDOIs.length > 0 &&
@@ -345,12 +345,20 @@ export function planGeneric(
   }
   if (partialDocumentURLs.size > 0) evidence.push("e0:partial-pdf-link=excluded");
 
+  const namesRequestedPDF = (pathname: string): boolean => {
+    try {
+      return decodeURIComponent(pathname).toLowerCase() === `/doi/pdf/${expectedDOI}`;
+    } catch {
+      return false;
+    }
+  };
   const declaredCandidates: string[] = [];
   const declaredURLs = [...citationPDFURLs, ...jsonURLs, ...alternatePDFURLs];
   const declaredSeen = new Set<string>();
   for (const raw of declaredURLs) {
     const parsed = declaredURL(raw);
     if (parsed === null || !sameAllowedOrigin(parsed) || parsed.href === page.href || partialDocumentURLs.has(parsed.href)) continue;
+    if (openPublication && !namesRequestedPDF(parsed.pathname)) continue;
     if (declaredSeen.has(parsed.href)) continue;
     declaredSeen.add(parsed.href);
     declaredCandidates.push(parsed.href);
@@ -374,13 +382,6 @@ export function planGeneric(
   const routeShape = (pathname: string): boolean => {
     const path = pathname.toLowerCase();
     return path.endsWith(".pdf") || /\/(?:pdf|download|full[-_]?text)(?:\/|$)/.test(path);
-  };
-  const namesRequestedPDF = (pathname: string): boolean => {
-    try {
-      return decodeURIComponent(pathname).toLowerCase() === `/doi/pdf/${expectedDOI}`;
-    } catch {
-      return false;
-    }
   };
   const articleAnchors: Element[] = [];
   const anchorSeen = new Set<Element>();

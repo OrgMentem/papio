@@ -83,20 +83,19 @@ export class HandoffScheduler<Job extends object> {
 interface PreparedSlot<Page extends object, Result> {
   readonly page: Page;
   readonly startedAt: number;
-  readonly result: Promise<Result | undefined>;
-  pending: boolean;
+  /** Undefined until the read answers. */
+  result: Result | undefined;
   taken: boolean;
-  discarded: boolean;
 }
 
 /** One read-only result, read ahead for the job that drives next. It carries
- * no authority: a lost, stale or late result costs one fresh read. */
+ * no authority: it can only say that the page needs no render delay. Nobody
+ * waits for it, so a lost, stale or late result costs only that delay. */
 export class HandoffPreparation<Page extends object, Result> {
   private slot: PreparedSlot<Page, Result> | undefined;
 
   constructor(
     private readonly now: () => number,
-    private readonly pendingMs: number,
     private readonly resultMs: number,
   ) {}
 
@@ -106,34 +105,23 @@ export class HandoffPreparation<Page extends object, Result> {
     return this.slot !== undefined && matches(this.slot.page);
   }
 
-  /** The page whose result can still be taken. */
-  usable(matches: (page: Page) => boolean): Page | undefined {
-    const slot = this.slot;
-    if (slot === undefined || slot.taken || !matches(slot.page) ||
-        this.now() - slot.startedAt >= (slot.pending ? this.pendingMs : this.resultMs)) return undefined;
-    return slot.page;
-  }
-
   start(page: Page, read: () => Promise<Result>): void {
     const slot: PreparedSlot<Page, Result> = {
-      page, startedAt: this.now(), pending: true, taken: false, discarded: false,
-      result: read().catch(() => undefined).finally(() => { slot.pending = false; }),
+      page, startedAt: this.now(), result: undefined, taken: false,
     };
     this.slot = slot;
+    read().then(result => { slot.result = result; }, () => undefined);
   }
 
-  /** Spend the result once, joining a read that is still in flight. */
-  async take(page: Page): Promise<Result | undefined> {
+  /** Spend the page's result once. A read still in flight has none. */
+  take(matches: (page: Page) => boolean): Result | undefined {
     const slot = this.slot;
-    if (slot === undefined || this.usable(held => held === page) === undefined) return undefined;
+    if (slot === undefined || slot.taken || !matches(slot.page)) return undefined;
     slot.taken = true;
-    const result = await slot.result;
-    return slot.discarded ? undefined : result;
+    return this.now() - slot.startedAt < this.resultMs ? slot.result : undefined;
   }
 
   discard(matches: (page: Page) => boolean): void {
-    if (this.slot === undefined || !matches(this.slot.page)) return;
-    this.slot.discarded = true;
-    this.slot = undefined;
+    if (this.slot !== undefined && matches(this.slot.page)) this.slot = undefined;
   }
 }

@@ -22,7 +22,8 @@ export type ResolverRoute =
 export async function routeResolverService(
   input: Document | null,
   renderWaitMs?: number,
-  primo?: { source: string; doi: string; follow?: string; almaFollowed?: boolean },
+  /** `confirmControl` only rechecks a `work_control` result. It neither waits nor navigates. */
+  primo?: { source: string; doi: string; follow?: string; almaFollowed?: boolean; confirmControl?: true },
   alma?: { source: string; follow: string },
 ): Promise<ResolverRoute> {
   const page = input ?? document;
@@ -129,6 +130,7 @@ export async function routeResolverService(
     }
   };
 
+  if (primo?.confirmControl) return { kind: hasWorkControl() ? "work_control" : "no_service" };
   if (primo?.follow !== undefined) {
     if (primoLink() !== primo.follow) return { kind: "no_service" };
     if (input === null) view.location.assign(primo.follow);

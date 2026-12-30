@@ -38,7 +38,9 @@ export interface AgentPageLocation {
 }
 
 export type AgentPageRequest =
-  | { op: "observe"; maxBytes?: number; doi?: string }
+  /** `record`: the origin and path of a Primo record. The page is observed only
+   * while it shows that one record with `doi`; otherwise the answer is `stale`. */
+  | { op: "observe"; maxBytes?: number; doi?: string; record?: string }
   | { op: "click"; id: string; revision: string }
   | { op: "type"; id: string; revision: string; text: string; submit?: boolean }
   | { op: "select"; id: string; revision: string; option: number }
@@ -75,7 +77,8 @@ export interface AgentPagePDF {
 }
 
 /** Refusals. `invalid`: the request has the wrong shape. `stale`: the
- * revision is not the current one, or the id is not in it. */
+ * revision is not the current one, the id is not in it, or the page no longer
+ * shows the confirmed record. */
 export type AgentPageRefusal =
   | "invalid" | "stale" | "disabled" | "gate" | "password" | "not_text" | "not_select" | "option_range"
   | "not_link" | "too_large" | "fetch_failed" | "no_pdf";
@@ -101,7 +104,7 @@ interface AgentPageState {
   document: string;
   ids: WeakMap<Element, string>;
   next: number;
-  observed?: { revision: string; source: string; maxBytes: number; doi: string; targets: Map<string, Element> };
+  observed?: { revision: string; source: string; maxBytes: number; doi: string; record: string | undefined; targets: Map<string, Element> };
   pdf?: Uint8Array[];
 }
 
@@ -922,10 +925,17 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         ...(gate ? { gate } : {}),
       };
     };
+    // The same identity rule as `routeResolverService`: one DOI, the requested one.
+    const showsRecord = (record: string, doi: string) => {
+      const ids = Array.from(document.querySelectorAll("[data-qa='brief_result_identifier'] nde-highlight > span"))
+        .map(node => (node.textContent ?? "").trim().toLowerCase()).filter(text => text.startsWith("doi:"));
+      return `${where.origin}${where.pathname}` === record && ids.length === 1 && ids[0]!.slice(4).trim() === doi;
+    };
     const resolve = (id: unknown, revision: unknown) => {
       if (typeof id !== "string" || !idShape.test(id) || typeof revision !== "string" || !revisionShape.test(revision)) return "invalid" as const;
       const observed = current.observed;
       if (!observed || observed.revision !== revision) return undefined;
+      if (observed.record !== undefined && !showsRecord(observed.record, observed.doi)) return undefined;
       const fresh = snapshot(observed.maxBytes, observed.doi);
       if (fresh.source !== observed.source) return undefined;
       const element = fresh.targets.get(id);
@@ -947,11 +957,15 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         const maxBytes = req.maxBytes === undefined ? 200000 : req.maxBytes;
         if (typeof maxBytes !== "number" || !Number.isSafeInteger(maxBytes) || maxBytes <= 0) return invalid;
         const doi = typeof req.doi === "string" ? req.doi : "";
+        // Checked in the same turn as the snapshot, so no script of the page
+        // can replace the record between the two.
+        const record = typeof req.record === "string" ? req.record : undefined;
+        if (record !== undefined && !showsRecord(record, doi)) return stale;
         const snap = snapshot(maxBytes, doi);
         return (async (): Promise<AgentPageResult> => {
           const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(snap.source));
           const revision = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, "0")).join("");
-          current.observed = { revision, source: snap.source, maxBytes, doi, targets: snap.targets };
+          current.observed = { revision, source: snap.source, maxBytes, doi, record, targets: snap.targets };
           return {
             ok: true, page: snap.page, text: snap.text, controls: snap.controls, revision,
             ...(snap.hintKeys.length ? { hintKeys: snap.hintKeys } : {}),

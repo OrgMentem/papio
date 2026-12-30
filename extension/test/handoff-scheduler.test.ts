@@ -70,43 +70,48 @@ test("a failed drive releases deferred evidence and does not poison the next dri
   expect(scheduler.busy).toBe(false);
 });
 
-test("a preparation is spent once, joins a read in flight and drops a discarded or failed one", async () => {
-  const preparation = new HandoffPreparation<{ id: string }, string>(() => 0, 10, 100);
-  const read = Promise.withResolvers<string>();
+const flush = async (): Promise<void> => { for (let i = 0; i < 5; i += 1) await Promise.resolve(); };
+
+test("a finished preparation is spent once by its own page and expires", async () => {
+  let now = 0;
+  const preparation = new HandoffPreparation<{ id: string }, string>(() => now, 100);
   const page = { id: "a" };
-  preparation.start(page, () => read.promise);
-  const joined = preparation.take(page);
-  expect(await preparation.take(page)).toBeUndefined();
-  read.resolve("normal");
-  expect(await joined).toBe("normal");
+  preparation.start(page, async () => "normal");
+  await flush();
+  now = 99;
+  expect(preparation.take(() => false)).toBeUndefined();
+  expect(preparation.take(held => held === page)).toBe("normal");
+  expect(preparation.take(held => held === page)).toBeUndefined();
   // The spent page is remembered, so it is not read ahead again.
-  expect(preparation.usable(held => held === page)).toBeUndefined();
   expect(preparation.holds(held => held === page)).toBe(true);
 
-  const replaced = Promise.withResolvers<string>();
-  preparation.start(page, () => replaced.promise);
-  const stale = preparation.take(page);
-  preparation.discard(held => held === page);
-  replaced.resolve("normal");
-  expect(await stale).toBeUndefined();
-
-  preparation.start(page, async () => { throw new Error("frame removed"); });
-  expect(await preparation.take(page)).toBeUndefined();
+  preparation.start(page, async () => "normal");
+  await flush();
+  now = 199;
+  expect(preparation.take(() => true)).toBeUndefined();
 });
 
-test("a read that does not answer expires before a finished result does", async () => {
-  let now = 0;
-  const preparation = new HandoffPreparation<{ id: string }, string>(() => now, 10, 100);
+test("a preparation in flight, discarded or failed gives nothing, and its late answer stays unused", async () => {
+  const preparation = new HandoffPreparation<{ id: string }, string>(() => 0, 100);
   const page = { id: "a" };
-  preparation.start(page, () => new Promise(() => {}));
-  now = 10;
-  expect(preparation.usable(() => true)).toBeUndefined();
-  expect(await preparation.take(page)).toBeUndefined();
+  const pending = Promise.withResolvers<string>();
+  preparation.start(page, () => pending.promise);
+  expect(preparation.take(() => true)).toBeUndefined();
+  pending.resolve("normal");
+  await flush();
+  expect(preparation.take(() => true)).toBeUndefined();
 
-  preparation.start(page, async () => "normal");
-  for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  now = 109;
-  expect(preparation.usable(() => true)).toBe(page);
-  now = 110;
-  expect(preparation.usable(() => true)).toBeUndefined();
+  const discarded = Promise.withResolvers<string>();
+  preparation.start(page, () => discarded.promise);
+  preparation.discard(held => held === page);
+  const replacement = { id: "b" };
+  preparation.start(replacement, () => new Promise(() => {}));
+  discarded.resolve("normal");
+  await flush();
+  expect(preparation.holds(held => held === page)).toBe(false);
+  expect(preparation.take(held => held === replacement)).toBeUndefined();
+
+  preparation.start(page, async () => { throw new Error("frame removed"); });
+  await flush();
+  expect(preparation.take(() => true)).toBeUndefined();
 });

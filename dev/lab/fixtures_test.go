@@ -166,8 +166,12 @@ const (
 	listedHandoff            // stays queued; the daemon finds the open page in a loopback listing
 )
 
-// page replaces one default route: a redirect when location is set, else HTML.
-type page struct{ location, body string }
+// page replaces one default route: a redirect when location is set, the
+// fixture's own PDF when file is set, else HTML.
+type page struct {
+	location, body string
+	file           bool
+}
 
 // auth sends the paper through the library's sign-in. signIn is how long the
 // synthetic person takes; zero means nobody ever finishes. hold delays the
@@ -228,6 +232,10 @@ func (f *fixture) respond(w http.ResponseWriter, r *http.Request, route string) 
 		if custom.location != "" {
 			w.Header().Set("Location", custom.location)
 			return 302, nil
+		}
+		if custom.file {
+			w.Header().Set("Content-Type", "application/pdf")
+			return status, f.pdf
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		return status, []byte(custom.body)

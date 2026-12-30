@@ -251,6 +251,10 @@ func TestConnectorDeliveryRefusesWrongReceipts(t *testing.T) {
 		"one key twice": {report: `{"results":[` + strings.Replace(confirmedEntry, "ATTACH23", "PARENT23", 1) + `]}`},
 		"no PDF key":    {report: `{"results":[` + strings.Replace(confirmedEntry, "ATTACH23", "", 1) + `]}`},
 		"failed read":   {report: `{"results":[` + confirmedEntry + `]}`, err: errors.New("exit 9")},
+		// zotio answers "unconfirmed" for each of these while the PDF is there.
+		"unread attachments": {report: `{"results":[{"entry":1,"status":"unconfirmed","reason":"reading attachments: HTTP 500"}]}`},
+		"another library":    {report: `{"results":[{"entry":1,"status":"unconfirmed","reason":"the file or library differs from the pending import"}]}`},
+		"duplicate PDF":      {report: `{"results":[{"entry":1,"status":"unconfirmed","reason":"multiple live item and attachment pairs match this file"}]}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
@@ -262,7 +266,9 @@ func TestConnectorDeliveryRefusesWrongReceipts(t *testing.T) {
 			cli.check = func(string) string { return tc.report }
 			cli.reportErr = tc.err
 			svc, id := readyPlanService(t, "", cli)
-			for range 3 {
+			// The mirror then shows a matching item without a PDF, and later
+			// with one. Neither says whether this save stored its PDF.
+			for _, missing := range [][]MissingPDFItem{{{Key: "AB12CD34"}}, nil, nil} {
 				if _, _, _, err := svc.PlanAndApply(ctx, id); !isUnconfirmed(err) || jobState(t, svc, id) != job.StateReady || cli.applyCalls != 1 {
 					t.Fatalf("wrong receipt: %v, writes=%d", err, cli.applyCalls)
 				}
@@ -271,7 +277,7 @@ func TestConnectorDeliveryRefusesWrongReceipts(t *testing.T) {
 					t.Fatalf("wrong receipt retired the plan: %+v, %v", plan, err)
 				}
 				cli.found = reconcileFound
-				cli.missing = func() ([]MissingPDFItem, error) { return []MissingPDFItem{{Key: "AB12CD34"}}, nil }
+				cli.missing = func() ([]MissingPDFItem, error) { return missing, nil }
 				svc = reopenService(t, svc)
 				advance(svc, ambiguousSettleWindow+time.Minute)
 			}
@@ -284,10 +290,10 @@ func TestConnectorDeliveryRefusesWrongReceipts(t *testing.T) {
 	}
 }
 
-// Zotero saved the parent but never stored the PDF, so no receipt can come.
-// The job must finish on that parent instead of waiting forever, and must not
-// attach when the parent has a PDF after all.
-func TestConnectorDeliveryFinishesParentWithoutReceipt(t *testing.T) {
+// An older zotio has no receipt to ask for. The job must still finish on the
+// parent that Zotero saved instead of waiting forever, and must not attach
+// when that parent has a PDF after all.
+func TestConnectorDeliveryFinishesParentWithoutReceiptSupport(t *testing.T) {
 	for _, tc := range []struct {
 		name, status, attachment string
 		missing                  []MissingPDFItem
@@ -299,6 +305,7 @@ func TestConnectorDeliveryFinishesParentWithoutReceipt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			_, cli := newConnectorDesktop(t)
+			cli.legacy = true
 			cli.applyFn = func(context.Context) (json.RawMessage, error) {
 				if cli.applyCalls == 1 {
 					return json.RawMessage(attachmentLostApply), errMutationIncomplete
@@ -306,34 +313,19 @@ func TestConnectorDeliveryFinishesParentWithoutReceipt(t *testing.T) {
 				return json.RawMessage(reconcileAttached), nil
 			}
 			svc, id := readyPlanService(t, "", cli)
-			hold := func(when string) {
-				t.Helper()
-				if _, _, _, err := svc.PlanAndApply(ctx, id); !isUnconfirmed(err) || cli.applyCalls != 1 {
+			for _, when := range []string{"lost reply", "parent not synced"} {
+				if _, _, _, err := svc.PlanAndApply(ctx, id); err == nil || jobState(t, svc, id) != job.StateReady || cli.applyCalls != 1 {
 					t.Fatalf("%s: %v, writes=%d", when, err, cli.applyCalls)
 				}
-				if plan, err := svc.priorDelivery(ctx, id); err != nil || plan == nil {
-					t.Fatalf("%s: lost the plan: %v", when, err)
-				}
+				svc = reopenService(t, svc)
 			}
-			hold("lost reply")
 			cli.found = reconcileFound
 			cli.missing = func() ([]MissingPDFItem, error) { return tc.missing, nil }
-			svc = reopenService(t, svc)
-			hold("inside the settle window")
-			advance(svc, ambiguousSettleWindow+time.Minute)
-			cli.desktopDown = true
-			hold("closed desktop")
-
-			cli.desktopDown = false
-			if _, _, _, err := svc.PlanAndApply(ctx, id); !isUnconfirmed(err) || cli.applyCalls != 1 {
-				t.Fatalf("handing over to the saved parent: %v, writes=%d", err, cli.applyCalls)
-			}
-			svc = reopenService(t, svc)
 			status, parent, child, err := svc.PlanAndApply(ctx, id)
 			if err != nil || status != tc.status || parent != "AB12CD34" || child != tc.attachment || jobState(t, svc, id) != job.StateImported {
 				t.Fatalf("delivery = %s %s %s, %v", status, parent, child, err)
 			}
-			if cli.applyCalls != tc.writes || (tc.writes == 2 && (!slices.Contains(cli.applyArgs, "attachments") || !slices.Contains(cli.applyArgs, "AB12CD34"))) {
+			if cli.reads != 0 || cli.applyCalls != tc.writes || (tc.writes == 2 && (!slices.Contains(cli.applyArgs, "attachments") || !slices.Contains(cli.applyArgs, "AB12CD34"))) {
 				t.Fatalf("writes=%d, last=%v", cli.applyCalls, cli.applyArgs)
 			}
 		})

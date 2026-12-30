@@ -165,6 +165,9 @@ type Report struct {
 	ModelAdmission      map[string]int `json:"model_admission,omitempty"`
 	AgentGateRefusals   map[string]int `json:"agent_gate_refusals,omitempty"`
 
+	// Nil on reports from before the summary, which is not a measured zero.
+	Summary *OutcomeSummary `json:"outcome_summary,omitempty"`
+
 	Authenticated  bool   `json:"authenticated"`
 	AuthEvidence   string `json:"auth_evidence,omitempty"`
 	WorkerRevision string `json:"worker_revision,omitempty"`
@@ -250,6 +253,7 @@ func (r *Report) summarize() {
 	stops := map[string]int{}
 	r.Measured = len(r.Results)
 	r.Metrics = Measure(r.Results)
+	r.Summary = new(Summarize(r.Results))
 	for i := range r.Results {
 		row := &r.Results[i]
 		r.BrowserQueue.add(row)
@@ -326,13 +330,11 @@ func (r *Report) summarize() {
 	}
 	r.Grades = make([]GradeSummary, 0, len(grades))
 	for label, times := range grades {
-		sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
-		n := len(times)
-		// Nearest rank keeps both percentiles on observed whole seconds.
+		p50, p95 := percentiles(times)
 		r.Grades = append(r.Grades, GradeSummary{
-			Bucket:     Bucket{Label: label, Count: n},
-			P50Seconds: times[(n-1)/2],
-			P95Seconds: times[(95*n-1)/100],
+			Bucket:     Bucket{Label: label, Count: len(times)},
+			P50Seconds: p50,
+			P95Seconds: p95,
 		})
 	}
 	sort.Slice(r.Grades, func(i, j int) bool { return r.Grades[i].Label < r.Grades[j].Label })
@@ -396,6 +398,13 @@ func (r Report) Render(w io.Writer) error {
 	}
 	fmt.Fprintf(&b, "spend              $%.4f\n\n", r.TotalSpentUSD)
 
+	if r.Summary != nil {
+		b.WriteString("OUTCOME SUMMARY\n")
+		if err := r.Summary.Render(&b); err != nil {
+			return err
+		}
+		b.WriteByte('\n')
+	}
 	// A report from before these metrics has none; it did not measure zero.
 	if r.Metrics.Rows > 0 {
 		b.WriteString("WORKS AND EVIDENCE\n")

@@ -14,7 +14,7 @@ short of it: the name says what is missing. Neither one states a cause.
 import argparse
 from collections import Counter
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 import itertools
 import json
 from pathlib import Path
@@ -69,8 +69,9 @@ MODEL_FIELDS = dict(
 # protocol.ViewerCapturePayload: how papio saves the response of a signed PDF viewer.
 VIEWER_MECHANISMS = {'stream_capture', 'download_rule'}
 # What a model action asks for. A scroll or a wait need not change the page.
+# An open follows a link or downloads its file, so it is not always a navigation.
 ACTION_GROUPS = dict(click='control', type='control', select='control',
-                     open='navigation', goto='navigation', back='navigation', save_pdf='save')
+                     open='open', goto='navigation', back='navigation', save_pdf='save')
 # Browser reports that end the silence of a drive. A page capture does not.
 ACTIVITY = set('''error auth_pending auth_returned challenge_cleared provider_outcome agent_admission
     agent_gate_refused agent_decision_requested download_started download_complete viewer_capture
@@ -265,6 +266,9 @@ def queue_holds(records, end_ms):
                 by = 'retry_requested'
             elif kind == 'browser.job_accept' and classify(kind, detail)[0] == 'driving':
                 by = 'driving'
+            elif kind in ('browser.auth_pending', 'browser.auth_returned'):
+                # Either sign-in event takes the job out of the daemon's queue.
+                by = kind.removeprefix('browser.')
             elif kind == 'job.transition' and detail.get('to') != 'awaiting_human':
                 by = 'cancelled' if detail.get('to') == 'cancelled' else 'job_moved'
             else:
@@ -306,7 +310,8 @@ class Attempt:
         self.parts = [self.part(ms, False)]
 
     def part(self, ms, drive):
-        return dict(ms=ms, drive=drive, reasons=[], requests=[], gates=[], quiet=True,
+        # A sign-in return renews the drive, so its silence starts again there.
+        return dict(ms=ms, silent_from=ms, drive=drive, reasons=[], requests=[], gates=[], quiet=True,
                     earlier_reasons=drive and bool(self.reasons_for_offer))
 
 
@@ -405,7 +410,7 @@ def part_findings(part, until_ms, may_be_silent):
         # A repeated worker reason is not recorded, so this can be a false silence.
         repeated = dict(reason_may_repeat=True) if part['earlier_reasons'] else {}
         captured = part.get('captured_ms')
-        add(part['ms'] if captured is None else captured,
+        add(part['silent_from'] if captured is None else captured,
             'silent_without_capture' if captured is None else 'silent_after_capture', 'unknown',
             until_ms=until_ms, **repeated)
     return sorted(found, key=lambda f: f['ms'])
@@ -518,6 +523,9 @@ def collect_attempts(records):
                     part.update(download='complete', download_ms=ms)
             elif event in ('auth_pending', 'auth_returned'):
                 part['sign_in'] = 'returned' if event == 'auth_returned' else 'pending'
+                if event == 'auth_returned':
+                    # A capture from before the return says nothing about the renewed drive.
+                    part.update(silent_from=ms, captured_ms=None, quiet=True)
             elif event == 'provider_outcome':
                 part.update(outcome=closed(detail, outcome=REASONS).get('outcome', 'unknown'), outcome_ms=ms)
     return attempts
@@ -539,16 +547,19 @@ def describe_attempt(attempt, end_ms):
         stages.append(stage)
         drives.append(drive)
     last, stopped = attempt.parts[-1], end_ms if attempt.end_ms is None else attempt.end_ms
-    if (last['drive'] and attempt.end in (None, 'cancelled') and stopped - last['ms'] < DRIVE_TIMEOUT_MS[0] and
+    if (last['drive'] and attempt.end in (None, 'cancelled') and
+            stopped - last['silent_from'] < DRIVE_TIMEOUT_MS[0] and
             not (last['gates'] or last.get('outcome') or last.get('download') == 'complete')):
         # The run ended before this drive could finish or time out.
         attempt.unclear.add('cut_off')
     findings = []
     for part, following in itertools.zip_longest(attempt.parts, attempt.parts[1:]):
-        # The last drive is not silent if the job settled or the run cut it off.
-        may_be_silent = following is not None or (
-            attempt.end in (None, 'retry', 'cancelled') and 'cut_off' not in attempt.unclear)
-        findings += part_findings(part, stopped if following is None else following['ms'], may_be_silent)
+        until = stopped if following is None else following['ms']
+        # A drive is not silent if the job settled, or if a retry, another
+        # accept or the run end came before the drive had time to report.
+        may_be_silent = until - part['silent_from'] >= DRIVE_TIMEOUT_MS[0] and (
+            following is not None or attempt.end in (None, 'retry', 'cancelled'))
+        findings += part_findings(part, until, may_be_silent)
     if stages:
         stage = min(stages, key=lambda s: MODEL_STAGES.index(s[0]))
     elif not attempt.offers and not attempt.accepts and attempt.end in FINISHED - {'cancelled'}:
@@ -632,9 +643,11 @@ def model_admission(report, records, end_ms):
 
 def trace(report, database):
     start, end = stamp(report['started_at']), stamp(report['finished_at'])
-    whole_second_end = '.' not in report['finished_at']
     if end < start:
         raise ValueError('negative run duration')
+    if '.' not in report['finished_at']:
+        # Report boundaries have whole-second precision. Include the final second.
+        end += timedelta(microseconds=999_999)
     index = {}
     unsubmitted = []
     for number, row in enumerate(report['results'], 1):
@@ -661,8 +674,7 @@ def trace(report, database):
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
         for job, at, kind, payload in db.execute(sql, tuple(index)):
             when = stamp(at)
-            # Report boundaries have whole-second precision. Include the final second.
-            if when < start or (when.replace(microsecond=0) if whole_second_end else when) > end:
+            if when < start or when > end:
                 continue
             seen.add(job)
             if kind == 'job.created':

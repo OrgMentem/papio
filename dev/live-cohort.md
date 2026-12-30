@@ -36,7 +36,7 @@ paper starts at an OpenURL handoff that needs no sign-in. The lab checks
 that the daemon reaches `ready`, accepts the identity and records the
 expected file digest. Traffic counts cover the paper routes only.
 
-Run the six trial cases offline with these commands:
+Run the trial cases offline with these commands:
 
 ```sh
 scripts/lab.sh -run '^TestTrial$'
@@ -45,8 +45,11 @@ scripts/lab.sh -run '^TestTrial$'
 
 The browser lab checks a sign-in return, two routes to the same PDF,
 a failed open link that appears again, a DOI with an extra slash and a
-password prompt. It uses synthetic pages and a fresh profile for each
-request. The extension tests supply decisions to the action loop. They
+password prompt. It also checks that an open chapter matches the request,
+a different chapter goes to review and a closed chapter stays closed.
+The lab uses synthetic pages and a fresh profile for each request.
+
+The extension tests supply decisions to the action loop. They
 check the order of clicks, waits and downloads without calling a model.
 
 Run the queue cases after a change to handoff offers, drive slots or
@@ -168,8 +171,14 @@ With the shared budget enabled, `scripts/live-cohort-check.sh` writes
 use the ledger during the run. It includes supported metadata and discovery
 requests, but excludes browser traffic, PDF transfers, token exchanges and
 unmetered sources such as LibKey. Run only one client during the measurement
-if you want to compare request counts per fresh verified paper. A null ratio
-means the run produced no fresh verified paper.
+if you want to compare request counts per fresh verified paper.
+
+`fresh_verified_per_request` uses the runner's broad count, including late
+results. For an unattended run, use `fresh_autonomous_audited_works_per_request`.
+This counts each work once and excludes late results, wrong accepts, recorded
+actions and papers without an independent match. `excluded_rows` lists the
+reasons. A partial count gives a lower bound. A null ratio means the run
+lacks a usable denominator or enough evidence for a rate.
 
 ## Running it
 
@@ -297,6 +306,12 @@ go run ./cmd/live-cohort -cohort dev/scratch/reliability-48.json \
   -resolver "$PROFILE" -budget 30m -park-settle 15m \
   -json -out "dev/scratch/$RUN.json" >/dev/null
 ```
+
+Use `outcome_summary` for distinct works. Only an import receipt confirms
+delivery to Zotero. A verified PDF in the cache does not. An unattended
+result requires evidence about operator actions, not just a lack of errors.
+The time percentiles cover stops as well as successes. The decision cost
+includes attempts that did not produce a PDF.
 
 Compare `grades` in each report by `resolver`. Each grade gives a count
 and p50 and p95 seconds from submission to observation. The resolver

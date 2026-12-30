@@ -1946,13 +1946,7 @@ func TestSlotArbitrationRunsWithNoOfferBudget(t *testing.T) {
 
 // offersForJob counts candidate offers addressed to one job.
 func offersForJob(msgs []*protocol.BrowserMessage, jobID string) int {
-	n := 0
-	for _, m := range msgs {
-		if m.Type == protocol.MsgInstitutionalCandidateOffer && m.JobID == jobID {
-			n++
-		}
-	}
-	return n
+	return countTypeForJob(msgs, protocol.MsgInstitutionalCandidateOffer, jobID)
 }
 
 // settleInstitutionProfiles runs one poll so the daemon reconciles institution
@@ -2006,12 +2000,33 @@ func TestLegacySessionAutomaticPathStaysDarkWithoutMaterializationFeature(t *tes
 // already fired, fully retires the claim's current occupancy: the dependent
 // proceeds on the next poll only through a fresh reservation of its own
 // (spec agent-actions-v2 §7 item 3), never on the stale entitlement.
+//
+// The same checkpoints hold for a dependent that waited in the browser's
+// queue on a legacy URL offer from before the landing. It keeps that path:
+// the landing sends it exactly one fresh URL offer and no candidate offer,
+// and it arbitrates after the close only when it asks.
 func TestAutomaticCandidateOfferGatesOnEntitledLandingAndOwnerCloseRetiresClaim(t *testing.T) {
+	t.Run("candidate waiter", func(t *testing.T) { checkEntitledLandingThenOwnerClose(t, false) })
+	t.Run("queued legacy waiter", func(t *testing.T) { checkEntitledLandingThenOwnerClose(t, true) })
+}
+
+func checkEntitledLandingThenOwnerClose(t *testing.T, queuedLegacy bool) {
+	t.Helper()
 	b, jobs, _, _ := newBridge(t)
 	owner := parkInstitutional(t, jobs, "auto-claim-gate-owner", handoffWork(), "")
-	dependent := parkInstitutional(t, jobs, "auto-claim-gate-dependent", handoffWork(), "")
-	runSync(t, b, authClaimHello(t))
-	runSync(t, b, inFrame(t, protocol.MsgJobAccept, dependent, protocol.JobAcceptPayload{Disposition: job.JobAcceptDispositionQueued}))
+	var dependent string
+	if queuedLegacy {
+		dependent = parkInstitutional(t, jobs, "auto-claim-gate-dependent", handoffWork(), "")
+		initial, _ := runSync(t, b, authClaimHello(t))
+		if countTypeForJob(initial, protocol.MsgJobOffer, dependent) != 1 {
+			t.Fatalf("setup: dependent did not receive its legacy offer: %v", initial)
+		}
+		runSync(t, b, inFrame(t, protocol.MsgJobAccept, dependent, protocol.JobAcceptPayload{Disposition: job.JobAcceptDispositionQueued}))
+	} else {
+		runSync(t, b, authClaimHello(t))
+		// No poll runs before the candidate exists, so no legacy URL offer does.
+		dependent = parkInstitutional(t, jobs, "auto-claim-gate-dependent", handoffWork(), "")
+	}
 	seedAuthenticationClaimProfile(t, jobs, "auto-claim-gate-shared")
 	ownerCandidate := explicitMaterializationCandidate(t, jobs, owner, "domain-gate-owner")
 	dependentCandidate := explicitMaterializationCandidate(t, jobs, dependent, "domain-gate-dependent")
@@ -2035,15 +2050,18 @@ func TestAutomaticCandidateOfferGatesOnEntitledLandingAndOwnerCloseRetiresClaim(
 	if ack := claimObservationAckPayload(t, authReturned); ack.Outcome != "applied" {
 		t.Fatalf("auth_returned outcome = %+v, want applied", ack)
 	}
+	parked := authReturned
 	for range 2 {
 		polled, _ := runSync(t, b)
-		if offer := firstOfType(polled, protocol.MsgInstitutionalCandidateOffer); offer != nil && offer.JobID == dependent {
-			t.Fatalf("dependent received a candidate offer after auth_returned alone (before entitled_landing): %v", polled)
-		}
+		parked = append(parked, polled...)
+	}
+	if countTypeForJob(parked, protocol.MsgInstitutionalCandidateOffer, dependent)+
+		countTypeForJob(parked, protocol.MsgJobOffer, dependent) != 0 {
+		t.Fatalf("dependent received an offer after auth_returned alone (before entitled_landing): %v", parked)
 	}
 
 	// Checkpoint 2: entitled_landing durably marks the lease entitled. The
-	// dependent is admitted on the next poll.
+	// dependent is released by the landing's own reply or the next poll.
 	landed, _ := runSync(t, b, claimObservationFrame(t, owner, "auto-claim-gate-obs-landing",
 		"auto-claim-gate-shared", bindingID, grant.GateOccurrenceID,
 		"auto-claim-gate-observation-landing", b.arbitration.generation(), 1, "entitled_landing"))
@@ -2051,32 +2069,64 @@ func TestAutomaticCandidateOfferGatesOnEntitledLandingAndOwnerCloseRetiresClaim(
 		t.Fatalf("entitled_landing outcome = %+v, want applied", ack)
 	}
 	resumed, _ := runSync(t, b)
-	offer := firstOfType(resumed, protocol.MsgInstitutionalCandidateOffer)
-	if offer == nil || offer.JobID != dependent {
-		t.Fatalf("dependent did not receive an automatic candidate offer after entitled_landing: %v", resumed)
-	}
-	if got := offer.Payload.(*protocol.InstitutionalCandidateOfferPayload).CandidateID; got != dependentCandidate {
-		t.Fatalf("resumed dependent offer candidate_id = %s, want %s", got, dependentCandidate)
+	released := append(landed, resumed...)
+	wantURLOffers := 0
+	if queuedLegacy {
+		wantURLOffers = 1
+		if n := countTypeForJob(released, protocol.MsgJobOffer, dependent); n != 1 {
+			t.Fatalf("queued legacy dependent received %d URL offers after entitled_landing, want exactly 1: %v", n, released)
+		}
+	} else {
+		offer := firstOfType(resumed, protocol.MsgInstitutionalCandidateOffer)
+		if offer == nil || offer.JobID != dependent {
+			t.Fatalf("dependent did not receive an automatic candidate offer after entitled_landing: %v", resumed)
+		}
+		if got := offer.Payload.(*protocol.InstitutionalCandidateOfferPayload).CandidateID; got != dependentCandidate {
+			t.Fatalf("resumed dependent offer candidate_id = %s, want %s", got, dependentCandidate)
+		}
 	}
 
 	// Checkpoint 3: owner_closed retires the claim's current occupancy even
-	// though entitled_landing already fired. The dependent is released on the
-	// next poll, but through a fresh arbitration that makes it the entry's
-	// new owner, not by riding the entitlement that just ended.
+	// though entitled_landing already fired. A candidate dependent is released
+	// on the next poll, but through a fresh arbitration that makes it the
+	// entry's new owner, not by riding the entitlement that just ended. A
+	// legacy dependent keeps its one URL offer, so the entry stays free.
 	closed, _ := runSync(t, b, claimObservationFrame(t, owner, "auto-claim-gate-obs-closed",
 		"auto-claim-gate-shared", bindingID, grant.GateOccurrenceID,
 		"auto-claim-gate-observation-closed", b.arbitration.generation(), 2, "owner_closed"))
 	if ack := claimObservationAckPayload(t, closed); ack.Outcome != "applied" {
 		t.Fatalf("owner_closed outcome = %+v, want applied", ack)
 	}
-	runSync(t, b)
-	lease, found, err := jobs.GetAuthenticationEntryLease(context.Background(), "auto-claim-gate-shared")
-	if err != nil || !found {
-		t.Fatalf("lease after owner_closed: found=%v err=%v", found, err)
+	settled, _ := runSync(t, b)
+	released = append(append(released, closed...), settled...)
+	// The two paths never mix: one job must not get two drives.
+	if n := countTypeForJob(released, protocol.MsgJobOffer, dependent); n != wantURLOffers {
+		t.Fatalf("dependent received %d URL offers from landing through owner_closed, want %d: %v", n, wantURLOffers, released)
 	}
-	if lease.State != job.AuthenticationEntryLeaseReserved || lease.OwnerID != dependent ||
-		lease.EntitledAt != "" || lease.HumanOwnerID != "" {
-		t.Fatalf("lease after owner_closed = %+v; want a fresh reservation owned by the dependent", lease)
+	if queuedLegacy && countTypeForJob(released, protocol.MsgInstitutionalCandidateOffer, dependent) != 0 {
+		t.Fatalf("legacy dependent also received a candidate offer: %v", released)
+	}
+	requireFreshReservation := func() {
+		t.Helper()
+		lease, found, err := jobs.GetAuthenticationEntryLease(context.Background(), "auto-claim-gate-shared")
+		if err != nil || !found {
+			t.Fatalf("lease after owner_closed: found=%v err=%v", found, err)
+		}
+		if lease.State != job.AuthenticationEntryLeaseReserved || lease.OwnerID != dependent ||
+			lease.EntitledAt != "" || lease.HumanOwnerID != "" {
+			t.Fatalf("lease after owner_closed = %+v; want a fresh reservation owned by the dependent", lease)
+		}
+	}
+	if queuedLegacy {
+		lease, found, err := jobs.GetAuthenticationEntryLease(context.Background(), "auto-claim-gate-shared")
+		if err != nil || !found {
+			t.Fatalf("lease after owner_closed: found=%v err=%v", found, err)
+		}
+		if lease.State != job.AuthenticationEntryLeaseExpired || lease.EntitledAt != "" || lease.OwnerBindingID != "" {
+			t.Fatalf("lease after owner_closed = %+v; want a retired entry with no entitlement", lease)
+		}
+	} else {
+		requireFreshReservation()
 	}
 	// A fresh arbitration (a new authentication_claim_request) must be able
 	// to grant again — the retired lease is fully available, not merely
@@ -2090,6 +2140,18 @@ func TestAutomaticCandidateOfferGatesOnEntitledLandingAndOwnerCloseRetiresClaim(
 	if reclaim.Outcome != "open_new" {
 		t.Fatalf("post-owner_closed arbitration outcome = %s, want open_new", reclaim.Outcome)
 	}
+	requireFreshReservation()
+}
+
+// countTypeForJob counts messages of typ addressed to one job.
+func countTypeForJob(msgs []*protocol.BrowserMessage, typ, jobID string) int {
+	n := 0
+	for _, m := range msgs {
+		if m.Type == typ && m.JobID == jobID {
+			n++
+		}
+	}
+	return n
 }
 
 // rawOfType returns the first message of typ from an index-aligned

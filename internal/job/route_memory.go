@@ -106,7 +106,10 @@ func (k RouteMemoryKey) valid() bool {
 //  1. the newest validated delivery of this exact work, by either route;
 //  2. a publisher refusal of this exact work by a job that has no PDF;
 //  3. for the prefix, libraryFirstWorks distinct works that the library
-//     delivered after a refusal, with no newer validated publisher delivery.
+//     delivered after a refusal, all newer than any validated publisher
+//     delivery.
+//
+// A publisher delivery wins a tie in time, so the default order stays.
 //
 // Deliveries count for routeProofLifetime and unconfirmed refusals for
 // publisherRefusalLifetime. A library delivery also needs its refusal to be
@@ -164,10 +167,10 @@ func (js *Store) LibraryFirst(ctx context.Context, key RouteMemoryKey, w work.Wo
 		SELECT route, doi, exact FROM witnesses
 		WHERE (proven_at BETWEEN ? AND ? AND (route = ? OR updated_at >= ?))
 		OR (exact AND NOT has_pdf AND route = ? AND updated_at BETWEEN ? AND ?)
-		ORDER BY exact DESC, proven_at DESC, updated_at DESC, job_id DESC`,
+		ORDER BY exact DESC, proven_at DESC, route = ? DESC, updated_at DESC, job_id DESC`,
 		doi, routeWitnessPublisherFirst, StateResolving, key.Profile, key.DOIPrefix,
 		provenSince, until, routeWitnessPublisherFirst, provenSince,
-		routeWitnessLibraryAfterRefusal, refusedSince, until)
+		routeWitnessLibraryAfterRefusal, refusedSince, until, routeWitnessPublisherFirst)
 	if err != nil {
 		return false, err
 	}
