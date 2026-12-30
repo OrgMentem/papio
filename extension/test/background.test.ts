@@ -15885,6 +15885,35 @@ describe("download ownership while another job's API download is starting", () =
     expect(s.ids("downloads", apiJob)).toEqual([701]);
   });
 
+  test.each(["empty", "failed", "wrong ID"] as const)("an ended download whose record is unreadable (%s) waits for the API ID", async (kind) => {
+    for (const rival of ["job", "grab"] as const) for (const returned of [701, 702]) {
+      const s = await pendingStart(rival);
+      const search = s.h.deps.downloads.search;
+      let readable = false;
+      s.h.deps.downloads.search = async (query) => {
+        if (readable) return search.call(s.h.downloads, query);
+        if (kind === "failed") throw new Error("search failed");
+        return kind === "empty" ? [] : [{ id: 999, state: "complete" }];
+      };
+      await s.created(701, "b");
+      s.h.downloads.items.set(701, { ...s.h.downloads.items.get(701)!, filename: "/Users/x/Downloads/paper.pdf",
+        fileSize: 1_500_000, mime: "application/pdf", state: "complete" });
+      const ended = s.h.downloads.onChanged.emit({ id: 701, state: { current: "complete" } });
+      await settle();
+      expect(s.ids("downloads", otherJob)).toEqual([]);
+      expect(s.ids("grabDownloads", "grab-rival")).toEqual([]);
+      expect(s.completions()).toEqual([]);
+      readable = true;
+      s.api.resolve(returned);
+      await Promise.all([s.started, ended]);
+      await settle();
+      // The API's own file replays to its job; any other goes to the rival.
+      const manual = returned !== 701;
+      expect(s.completions()).toEqual(manual ? (rival === "job" ? [[otherJob, 701]] : []) : [[apiJob, 701]]);
+      expect(s.ids("grabDownloads", "grab-rival")).toEqual(manual && rival === "grab" ? [701] : []);
+    }
+  });
+
   test("another extension's download on the same route is given to nobody while the API call is pending", async () => {
     const s = await pendingStart("job");
     await s.created(801, "a");

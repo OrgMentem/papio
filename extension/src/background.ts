@@ -3409,8 +3409,8 @@ export class Bridge {
    * the terminal events Chrome sent for ids nobody knew yet (with whether the
    * receipt path already owned the id then). */
   private readonly apiStarts = new Set<symbol>();
-  /** Filename questions held until one of `apiStarts` returns. */
-  private readonly heldFilenames = new Set<() => void>();
+  /** Rechecks of `apiStartOutcome` waits, run when one of `apiStarts` returns. */
+  private readonly apiStartWaits = new Set<() => void>();
   /** Downloads created while one of `apiStarts` was pending, by ID, with the
    * inferred binding each would take if it is not papio's own. */
   private readonly undecidedDownloads = new Map<number, (byExtensionId: string | undefined) => Promise<void>>();
@@ -15253,19 +15253,27 @@ export class Bridge {
     item: DownloadItemLike,
   ): Promise<{ filename: string; conflictAction: "uniquify" } | undefined> {
     if (!this.mayBeStartingAPIDownload(item)) return undefined;
-    const starts = [...this.apiStarts];
-    const { promise, resolve } = Promise.withResolvers<void>();
-    const recheck = (): void => {
-      if (this.trackedJobFor(item.id) !== undefined ||
-        !starts.some((start) => this.apiStarts.has(start))) resolve();
-    };
-    this.heldFilenames.add(recheck);
-    recheck();
-    await this.within(promise, API_DOWNLOAD_NAME_HOLD_MS, undefined);
-    this.heldFilenames.delete(recheck);
+    const outcome = this.apiStartOutcome(item.id);
+    await this.within(outcome.settled, API_DOWNLOAD_NAME_HOLD_MS, undefined);
+    outcome.stop();
     return (this.trackedJobFor(item.id) ?? this.trackedGrabFor(item.id)) === undefined
       ? undefined
       : this.downloadFilenameSuggestion(item);
+  }
+
+  /** Settles once a job tracks this ID, or every call now in flight returned. */
+  private apiStartOutcome(downloadID: number): { settled: Promise<void>; stop: () => void } {
+    const starts = [...this.apiStarts];
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const recheck = (): void => {
+      if (this.trackedJobFor(downloadID) === undefined &&
+        starts.some((start) => this.apiStarts.has(start))) return;
+      this.apiStartWaits.delete(recheck);
+      resolve();
+    };
+    this.apiStartWaits.add(recheck);
+    recheck();
+    return { settled: promise, stop: () => this.apiStartWaits.delete(recheck) };
   }
 
   private mayBeStartingAPIDownload(item: DownloadItemLike): boolean {
@@ -25053,7 +25061,7 @@ export class Bridge {
     this.apiStarts.delete(start);
     if (this.apiStarts.size === 0) this.apiEarlyTerminals.clear();
     else if (id !== undefined) this.apiEarlyTerminals.delete(id);
-    for (const recheck of this.heldFilenames) queueMicrotask(recheck);
+    for (const recheck of this.apiStartWaits) queueMicrotask(recheck);
     return early;
   }
 
@@ -27453,9 +27461,19 @@ export class Bridge {
       this.undecidedDownloads.delete(delta.id);
       if (undecided !== undefined && this.trackedJobFor(delta.id) === undefined) {
         // It ended with no filename question; the finished record names papio.
-        const found = await this.deps.downloads.search({ id: delta.id }).catch(() => []);
-        const by = found[0]?.byExtensionId;
-        if ((by === undefined || by !== this.deps.runtimeID) && this.trackedJobFor(delta.id) === undefined) await undecided(by);
+        // No record is no answer: the API call may yet return this ID.
+        const ended = async () =>
+          (await this.deps.downloads.search({ id: delta.id }).catch(() => [])).find((entry) => entry.id === delta.id);
+        let record = await ended();
+        if (record === undefined && this.apiStarts.size > 0 && this.trackedJobFor(delta.id) === undefined) {
+          this.apiEarlyTerminals.set(delta.id, { state: delta.state.current, owned: false });
+          await this.apiStartOutcome(delta.id).settled;
+          // The call that returned this ID replays its early end itself.
+          if (this.trackedJobFor(delta.id) !== undefined) return;
+          record = await ended();
+        }
+        if (record !== undefined && this.trackedJobFor(delta.id) === undefined &&
+          (record.byExtensionId === undefined || record.byExtensionId !== this.deps.runtimeID)) await undecided(record.byExtensionId);
       }
       const release = this.agentPDFSaves.get(delta.id);
       if (release !== undefined) {
