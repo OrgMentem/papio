@@ -959,6 +959,69 @@ test("a pending child save frees the drive for a queued paper even if the exact 
   expect(h.offscreen.open).toBe(false);
 });
 
+for (const lostAt of ["search", "reply", "delivery", "interruption"] as const)
+  test(`a port loss during detached ${lostAt} keeps only the exact receipt for the new holder`, async () => {
+    const h = await harness({ html: declaredPage });
+    const first = await firstDecision(h);
+    await h.answer(first, { kind: "open", control: controlID(first, "Download PDF") });
+    await h.tick();
+    h.advance(4_000);
+    await h.tick();
+    await h.loopEnded();
+    released(h);
+
+    const search = h.downloads.search.bind(h.downloads);
+    const stale = Promise.withResolvers<DownloadItemLike[]>();
+    if (lostAt === "search") h.downloads.search = query => query.id === 901 ? stale.promise : search(query);
+    const hostRead = Promise.withResolvers<void>();
+    let reading = false;
+    if (lostAt === "delivery") {
+      const get = h.tabs.get.bind(h.tabs);
+      h.tabs.get = async id => {
+        if (id === tabID && h.job()?.generic_terminal && !reading) {
+          reading = true;
+          await hostRead.promise;
+        }
+        return get(id);
+      };
+    }
+    h.downloads.items.set(901, { ...h.downloads.items.get(901)!, fileSize: 4096, mime: "application/pdf",
+      state: lostAt === "interruption" ? "interrupted" : "complete" });
+    await h.expire(5_000);
+    if (lostAt === "delivery") {
+      await h.settle();
+      await until(() => reading);
+    } else if (lostAt !== "search") await h.request("provider_drive_epoch_result_request");
+    expect(h.downloads.erased).toEqual([]);
+
+    // The harness keeps one emitter. A distinct port excludes its old listener.
+    const port = Reflect.get(h.bridge, "port");
+    Reflect.get(h.bridge, "deps").connectNative = () => ({ ...port });
+    const daemon_version = h.backend.store.daemonVersion;
+    await port.onDisconnect.emit();
+    const after = h.frames.length;
+    await h.tick();
+    h.downloads.search = search;
+    await h.inbound("hello_ack", { daemon_version, role: "pending", features: v2Features }, false);
+    expect(h.frames.slice(after).some(frame => frame.type === "provider_drive_epoch_result_request")).toBe(false);
+    expect(h.of("download_complete")).toHaveLength(0);
+    await h.inbound("hello_ack", { daemon_version, role: "holder", browser_holder_generation: 2, features: v2Features }, false);
+    stale.resolve([{ id: 901, state: "interrupted" }]);
+    hostRead.resolve();
+    if (lostAt !== "delivery") {
+      const result = await h.request("provider_drive_epoch_result_request", after);
+      expect(result.payload).toMatchObject({ ...epoch, outcome: lostAt === "interruption" ? "cancelled" : "success" });
+      await h.reply(result, "provider_drive_epoch_result", { ...epoch, outcome: lostAt === "reply" ? "duplicate" : "applied" });
+    }
+    await until(() => !track(h));
+    expect(h.of("provider_drive_epoch_result_request")).toHaveLength(lostAt === "search" || lostAt === "delivery" ? 1 : 2);
+    expect(h.of("download_complete").map(frame => frame.payload["download_id"])).toEqual(lostAt === "interruption" ? [] : [901]);
+    expect(h.downloads.erased).toEqual(lostAt === "interruption" ? [901] : []);
+    expect(h.of("provider_drive_epoch_start_request")).toHaveLength(1);
+    expect(h.downloads.started).toEqual([fileDownload]);
+    released(h);
+  });
+
 for (const ending of ["complete", "interrupted", "html", "superseded"] as const)
   test(`a detached download (${ending}) reconciles only its own epoch and never restarts an action`, async () => {
     const h = await harness({ html: declaredPage });

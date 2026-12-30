@@ -5925,6 +5925,7 @@ for (const scenario of ["agent", "adapter", "closed login panel", "visible passw
 
 for (const scenario of [
   "article", "late banner", "restored name", "revoked during read", "other institution", "longer label",
+  "generic attribution", "transparent",
   "unrelated header", "hidden", "wrong DOI", "no PDF", "other PDF", "external PDF", "open access",
   "free access", "password", "challenge", "metadata only", "no article",
 ] as const) {
@@ -5969,6 +5970,11 @@ for (const scenario of [
         if (scenario === "other institution") notice.lastElementChild!.textContent = "Other University Library";
         if (scenario === "longer label") notice.lastElementChild!.textContent += " Services";
         if (scenario === "unrelated header") notice.removeAttribute("class");
+        if (scenario === "generic attribution") notice.textContent = "Access Provided by Example University";
+        for (const span of notice.querySelectorAll("span"))
+          Object.defineProperty(span, "checkVisibility", {
+            value: ({ opacityProperty }: { opacityProperty: boolean }) => !opacityProperty || scenario !== "transparent",
+          });
         if (scenario === "hidden") notice.lastElementChild!.setAttribute("aria-hidden", "true");
         if (scenario === "metadata only") notice.remove();
         if (scenario === "password") doc.body.insertAdjacentHTML("beforeend", '<input type="password">');
@@ -5982,9 +5988,11 @@ for (const scenario of [
       let revoked = false;
       h.deps.scripting.executeScript = async injection => {
         const { func, args } = injection;
-        if (scenario === "late banner" && func === planExecution) {
-          h.clock.now += 500;
-          render();
+        if ((scenario === "late banner" || scenario === "revoked during read") && func === planExecution) {
+          if (scenario === "late banner") {
+            h.clock.now += 500;
+            render();
+          }
           return plannerResult(injection, { kind: "unknown" });
         }
         if (func === isBotChallenge) return [{ result: isBotChallenge(doc as unknown as Document) }];
@@ -5993,8 +6001,8 @@ for (const scenario of [
         const result = run(doc, win.location, win.NodeFilter, () => ({ visibility: "visible" }), args);
         if (scenario === "revoked during read" && !revoked) {
           revoked = true;
+          // The planner still sees the old banner until the next navigation.
           await h.bridge.revokeAuthEvidence(origin);
-          doc.body.replaceChildren();
         }
         return [{ result }];
       };
@@ -6025,6 +6033,31 @@ for (const scenario of [
     }
   });
 }
+
+test("a sign-out during the resolver permission check cancels a pending warm probe", async () => {
+  const origin = "https://resolver.example.edu";
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({
+    features: ["session_evidence_v1"], resolver_origins: [origin], browser_holder_generation: 1,
+  }));
+  let revoked = false;
+  h.deps.permissions.contains = async ({ origins }) => {
+    if (!revoked && origins.includes(`${origin}/*`)) {
+      revoked = true;
+      await h.bridge.revokeAuthEvidence(origin);
+    }
+    return true;
+  };
+  await h.bridge.recordFreshSessionEvidence(freshEvidence(h, origin));
+  expect(revoked).toBe(true);
+  expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBeUndefined();
+  expect(h.frames().some(frame => frame.type === "session_evidence")).toBe(false);
+  h.clock.now += 1_000;
+  await h.bridge.recordFreshSessionEvidence(freshEvidence(h, origin));
+  expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBe(h.clock.now);
+  expect(h.frames().filter(frame => frame.type === "session_evidence")).toHaveLength(1);
+});
 
 test("a sign-out during a tracked resolver landing wins until a fresh landing", async () => {
   const ids = { jobID: "job_landing", candidateID: "cand_landing", claimID: "claim_landing", bindingID: "bind_landing" };
@@ -37588,6 +37621,65 @@ describe("held sign-in wake recovery", () => {
       await signal();
       await signal();
       expect(heldCandidateClaims(h)).toBe(1);
+    });
+
+  const offerLifetime = 60_000;
+  async function lockDuringClaim(leaseLifetime = 2 * offerLifetime): Promise<Harness> {
+    const h = await unattendedCandidateHarness(false);
+    const { jobID, candidateID, claimID, bindingID } = HELD_CANDIDATE;
+    const expiresAt = new Date(h.clock.now + offerLifetime).toISOString();
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS, expiresAt));
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(0);
+    await h.idle!.set("active");
+    const claim = await h.port.waitForFrame("institutional_claim_request");
+    await h.idle!.set("locked");
+    const reply = institutionalClaimResponse(jobID, candidateID, claimID, bindingID) as { payload: Record<string, unknown> };
+    reply.payload["request_id"] = claim.payload["request_id"];
+    reply.payload["lease_until"] = new Date(h.clock.now + leaseLifetime).toISOString();
+    await h.port.inbound(reply);
+    await settle();
+    expect(h.backend.store.materializations?.[jobID]).toMatchObject({
+      phase: "claimed", claim_id: claimID, binding_id: bindingID, tab_id: -1,
+    });
+    expect(h.tabs.created).toEqual([]);
+    expect(h.frames().some(frame => frame.type === "institutional_bind_request")).toBe(false);
+    return h;
+  }
+
+  for (const afterExpiry of [false, true])
+    test(`locking during a claim leaves the grant tabless until the operator returns, without claiming twice${afterExpiry ? " even after the offer expires" : ""}`, async () => {
+      const h = await lockDuringClaim();
+      const { jobID, claimID, bindingID } = HELD_CANDIDATE;
+      if (afterExpiry) h.clock.now += offerLifetime + 1;
+      await h.idle!.set("active");
+      // The tab ledger awaits Web Crypto before the bind. A microtask drain
+      // cannot tell us when the request has actually left the worker.
+      const bind = await h.port.waitForFrame("institutional_bind_request");
+      expect(bind).toMatchObject({
+        job_id: jobID,
+        payload: { claim_id: claimID, binding_id: bindingID, tab_id: h.tabs.list()[0]!.id },
+      });
+
+      // Another wake arrives before the daemon answers the bind.
+      await h.windows!.onBoundsChanged.emit({ id: 1, state: "normal" });
+      await settle();
+      expect(h.tabs.created).toHaveLength(1);
+      expect(heldCandidateClaims(h)).toBe(1);
+      expect(h.frames().filter(frame => frame.type === "institutional_bind_request")).toEqual([bind]);
+    });
+
+  for (const loss of ["lease expiry", "demotion"] as const)
+    test(`a return after ${loss} cannot open or bind a grant received while locked`, async () => {
+      const leaseLifetime = offerLifetime / 2;
+      const h = await lockDuringClaim(leaseLifetime);
+      if (loss === "lease expiry") h.clock.now += leaseLifetime;
+      else await h.port.inbound(sessionBusyError());
+      await h.idle!.set("active");
+      await settle();
+      expect(h.tabs.created).toEqual([]);
+      expect(heldCandidateClaims(h)).toBe(1);
+      expect(h.frames().some(frame => frame.type === "institutional_bind_request")).toBe(false);
     });
 
   test("a restored window wakes every overdue handoff behind a competing drive even if its fallback never fired", async () => {

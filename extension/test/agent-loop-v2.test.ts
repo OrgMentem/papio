@@ -826,6 +826,53 @@ for (const ending of ["complete", "interrupted"] as const)
     expect(gates(h)).toHaveLength(0);
   });
 
+test("save_pdf: completion before the ID arrives frees the blob and survives a stalled ID write", async () => {
+  const h = await harness({ fetch: async () => new Response("%PDF-1.7 example") });
+  const first = await firstDecision(h);
+  const writing = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const save = h.backend.save;
+  h.backend.save = async store => {
+    if (store.activeJobs.some(job => job.generic_drive_epoch?.in_flight_download_id === 901)) {
+      writing.resolve();
+      await resume.promise;
+    }
+    await save(store);
+  };
+  h.downloads.afterCreate = async id => {
+    h.downloads.items.set(id, { ...h.downloads.items.get(id)!, filename: `/tmp/papio/${jobID}/paper.pdf`,
+      fileSize: 16, mime: "application/pdf", state: "complete" });
+    await h.downloads.onChanged.emit({ id, state: { current: "complete" } });
+  };
+  await h.answer(first, { kind: "save_pdf", control: controlID(first, "PDF") });
+  await writing.promise;
+  await until(() => !h.offscreen.open);
+  expect(h.offscreen.blobs.size).toBe(0);
+  await h.expire(20_000);
+  await until(() => h.downloads.searches.some(query => query.id === 901));
+  resume.resolve();
+  expect((await h.settle()).payload["outcome"]).toBe("success");
+  expect(h.of("download_complete").map(frame => frame.payload["download_id"])).toEqual([901]);
+});
+
+test("save_pdf: a file discarded before the ID arrives does not block the next action", async () => {
+  const h = await harness({ fetch: async () => new Response("%PDF-1.7 example") });
+  const first = await firstDecision(h);
+  h.downloads.afterCreate = async id => {
+    const item = h.downloads.items.get(id)!;
+    await h.downloads.onCreated.emit(item);
+    h.downloads.items.set(id, { ...item, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 16, state: "complete" });
+    await h.downloads.onChanged.emit({ id, state: { current: "complete" } });
+  };
+  await h.answer(first, { kind: "save_pdf", control: controlID(first, "PDF") });
+  const second = await h.decisionAfterWaits(2);
+  expect(observationOf(second).history).toContain("download -> not a PDF (unknown type)");
+  expect(h.job()?.generic_drive_epoch?.in_flight_download_id).toBeUndefined();
+  expect(h.offscreen.open).toBe(false);
+  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
 test("save_pdf: a busy offscreen document costs one call, and the expired turn cannot start a download later", async () => {
   const h = await harness({ fetch: async () => new Response("%PDF-1.7 example") });
   const first = await firstDecision(h);

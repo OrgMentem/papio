@@ -1828,6 +1828,7 @@ interface DownloadTrack {
   agentReceipt?: {
     generation: number; holderGeneration: number | undefined; tabID: number; doi: string | undefined;
     drive: HandoffDrive | undefined; child?: number;
+    success?: "sent" | "applied";
   };
   /** v2: the document a dispatched action came from. Chrome may omit a
    * download's tabId, so its referrer and start time bind it here. The
@@ -10077,7 +10078,9 @@ export class Bridge {
           ) &&
           materializing !== undefined &&
           materializing.phase !== "failed" &&
-          Date.parse(materializing.candidate_expires_at) > this.deps.now() &&
+          (materializing.binding_id === undefined
+            ? this.materializationRetryExpiry(materializing, "claim") !== undefined
+            : this.materializationGrantLive(materializing)) &&
           (this.materializationRuns.has(jobID) ||
             this.materializationReruns.has(jobID) ||
             this.pendingMaterializationEffects.has(jobID) ||
@@ -11761,6 +11764,14 @@ export class Bridge {
     )
       return undefined;
     if (!(await this.ensureConnected())) return undefined;
+    if (requestType !== "institutional_navigated_request" && !this.materializationHolder())
+      return undefined;
+    if (requestType === "institutional_bind_request") {
+      const current = jobID === undefined ? undefined : this.materializationCorrelation(jobID);
+      if (!current ||
+          current.claim_id !== correlation.claimID || current.binding_id !== correlation.bindingID ||
+          !this.materializationGrantLive(current)) return undefined;
+    }
     return this.requestMaterializationResponse(
       requestType,
       responseType,
@@ -11769,6 +11780,19 @@ export class Bridge {
       correlation,
       suppliedRequestID,
     );
+  }
+
+  private materializationHolder(): boolean {
+    // A demotion can arrive as session_busy on the original holder's port.
+    return this.hasCurrentHello() && this.holderRole() && this.store.connectionStatus !== "session_elsewhere";
+  }
+
+  private materializationGrantLive(correlation: MaterializationCorrelation): boolean {
+    // The offer deadline limits claiming. Bind uses the grant's own lease
+    // and holder generation, which can change during a tabless wait.
+    return this.materializationRetryExpiry(correlation, "bind") !== undefined &&
+      (this.lastKnownBrowserHolderGeneration === undefined ||
+        correlation.browser_holder_generation === this.lastKnownBrowserHolderGeneration);
   }
 
   private async materializeScaffold(
@@ -11858,6 +11882,10 @@ export class Bridge {
       await this.surfaces.retireSupersededSurfaces(jobID, chosen.id, bindingID);
       return { tabID: chosen.id, reliable: true };
     }
+    if (!this.materializationHolder() || !this.materializationGrantLive(correlation) ||
+        !this.materializationCurrent(jobID, correlation.candidate_id) ||
+        this.materializationCorrelation(jobID)?.binding_id !== bindingID)
+      return { reliable: false };
     const scaffoldURL = this.materializationURL(bindingID);
     if (scaffoldURL === undefined) return { reliable: false };
     // Placed through the same broker-tab machinery every other papio tab
@@ -11981,8 +12009,8 @@ export class Bridge {
     if (correlation === undefined || correlation.phase === "navigated") return;
     if (this.materializationHeldByControl(jobID)) return;
     if (
-      !MATERIALIZATION_RFC3339_PATTERN.test(correlation.candidate_expires_at) ||
-      Date.parse(correlation.candidate_expires_at) <= this.deps.now()
+      (correlation.binding_id === undefined || (correlation.tab_id >= 0 && correlation.phase !== "claimed")) &&
+      this.materializationRetryExpiry(correlation, "claim") === undefined
     ) {
       await this.applyMaterialization(jobID, { type: "failed" });
       return;
@@ -12006,6 +12034,7 @@ export class Bridge {
       )
         return;
       const claimCandidateID = correlation.candidate_id;
+      const claimingHolder = this.lastKnownBrowserHolderGeneration;
       const response = await this.materializationRPC(
         "institutional_claim_request",
         "institutional_claim_response",
@@ -12053,7 +12082,9 @@ export class Bridge {
         await this.retryMaterializationAfterResponseLoss(jobID, "claim");
         return;
       }
-      this.lastKnownBrowserHolderGeneration = holderGeneration;
+      // Do not roll back a newer hello that overtook the claim reply.
+      if (this.lastKnownBrowserHolderGeneration === claimingHolder)
+        this.lastKnownBrowserHolderGeneration = holderGeneration;
       await this.applyMaterialization(jobID, {
         type: "claimed",
         claim_id: claimID,
@@ -12061,6 +12092,12 @@ export class Bridge {
         browser_holder_generation: holderGeneration,
         lease_until: leaseUntil,
       });
+      // The operator can leave while the daemon answers the claim. Keep the
+      // grant tabless: the run's finally sends a claimed job back through
+      // scheduling, which records the hold and releases the lane to peers.
+      if (findByJob(this.store, jobID)?.requires_auth !== false &&
+          (await this.candidatePresenceGate(jobID)) !== "open") return;
+      if (!this.materializationCurrent(jobID, claimCandidateID)) return;
     }
     correlation = this.materializationCorrelation(jobID);
     if (
@@ -12087,8 +12124,16 @@ export class Bridge {
       correlation.phase === "claimed" ||
       (correlation.phase === "bound" && correlation.tab_id < 0)
     ) {
-      if (this.materializationHeldByControl(jobID)) return;
+      if (!this.materializationHolder() || this.materializationHeldByControl(jobID)) return;
+      if (!this.materializationGrantLive(correlation)) {
+        const tabID = correlation.tab_id;
+        await this.clearMaterializationWorkflow(jobID);
+        if (tabID >= 0) await this.removeMaterializationTab(tabID);
+        return;
+      }
       const scaffold = await this.materializeScaffold(jobID, correlation);
+      if (!this.materializationCurrent(jobID, correlation.candidate_id) ||
+          this.materializationCorrelation(jobID)?.binding_id !== correlation.binding_id) return;
       if (!scaffold.reliable) {
         await this.retryMaterializationAfterResponseLoss(jobID, "bind");
         return;
@@ -12124,6 +12169,11 @@ export class Bridge {
       )
         return;
       if (bindResponse === undefined) {
+        if (!this.materializationGrantLive(currentAfterBind)) {
+          await this.clearMaterializationWorkflow(jobID);
+          await this.removeMaterializationTab(tabID);
+          return;
+        }
         await this.retryMaterializationAfterResponseLoss(jobID, "bind");
         return;
       }
@@ -12534,6 +12584,13 @@ export class Bridge {
     }
   }
 
+  private async candidatePresenceGate(jobID: string) {
+    const gate = await this.signIn.offerGate(jobID);
+    if (gate !== "presence") return gate;
+    const job = findByJob(this.store, jobID);
+    return job && this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job)) ? "open" : gate;
+  }
+
   private async scheduleMaterialization(
     jobID: string,
     immediate = false,
@@ -12541,7 +12598,7 @@ export class Bridge {
     // Stop before the workflow, not only before its frames: materializing opens
     // a real browser tab to bind, and a pending session that cannot claim would
     // leave that tab orphaned with nothing to attach it to.
-    if (!this.holderRole()) return;
+    if (!this.materializationHolder()) return;
     // Signed adapter control: scaffold, claim and navigation are autonomous
     // effects. Remember the job; onControlChanged re-schedules it.
     if (this.materializationHeldByControl(jobID)) return;
@@ -12587,7 +12644,7 @@ export class Bridge {
       return;
     }
     // A refusal or holder change can arrive while alarms.get is pending.
-    if (!this.holderRole() || this.institutionalBindBackoffs.has(jobID)) return;
+    if (!this.materializationHolder() || this.institutionalBindBackoffs.has(jobID)) return;
     // Opening is presence-gated. A daemon offer for a sign-in that arrives
     // while the operator is away (browser idle or locked, or every window
     // minimized) creates no tab: the job waits, durably, and the next active
@@ -12600,16 +12657,15 @@ export class Bridge {
       // One unresolved sign-in per institution: the candidate waits; the end
       // of the other sign-in wakes it (wakeSignInSiblings).
       if (gatedJob !== undefined && (await this.materializationLatched(gatedJob))) return;
-      const origin = gatedJob && this.jobInstitutionOrigin(gatedJob);
-      let gate = await this.signIn.offerGate(jobID);
-      if (gate === "presence" && !this.sessionLiveWaivesPresence(origin)) {
+      let gate = await this.candidatePresenceGate(jobID);
+      if (gate === "presence") {
         await this.signIn.holdOffer(jobID);
         // A return can precede the write. Consume one fresh answer here,
         // not a recursive wake. A new close always outranks a waiver.
-        gate = await this.signIn.offerGate(jobID);
+        gate = await this.candidatePresenceGate(jobID);
       }
-      if (gate === "closed" || (gate === "presence" && !this.sessionLiveWaivesPresence(origin))) return;
-      if (!this.holderRole() || this.materializationCorrelation(jobID)?.candidate_id !== gated.candidate_id ||
+      if (gate !== "open") return;
+      if (!this.materializationHolder() || this.materializationCorrelation(jobID)?.candidate_id !== gated.candidate_id ||
           (gatedJob !== undefined && (await this.materializationLatched(gatedJob)))) return;
     }
     if (this.materializationRuns.has(jobID)) {
@@ -12646,6 +12702,7 @@ export class Bridge {
       this.pendingMaterializationEffects.add(jobID);
       return;
     }
+    this.pendingMaterializationEffects.delete(jobID);
     const run = this.runMaterialization(jobID)
       .catch((error) =>
         console.error("papio: institutional materialization failed", error),
@@ -12983,6 +13040,12 @@ export class Bridge {
     // Candidate notifications run outside the inbound FIFO. Navigation (or
     // an observed auth gate) can advance this job while alarms.get awaits;
     // read the live state only now so a refresh cannot restore a stale park.
+    // A same-candidate refresh normally preserves the binding. A tabless
+    // grant that expired or lost its holder cannot authorize the new offer.
+    const prior = this.materializationCorrelation(jobID);
+    if (prior?.candidate_id === candidateID && prior.tab_id < 0 &&
+        prior.binding_id !== undefined && !this.materializationGrantLive(prior))
+      await this.clearMaterializationWorkflow(jobID);
     const existingJob = findByJob(this.store, jobID);
     const existing = this.materializationCorrelation(jobID);
     const now = this.deps.now();
@@ -16640,9 +16703,10 @@ export class Bridge {
     return age >= 0 && age <= AUTH_EVIDENCE_TTL_MS;
   }
 
-  // A sign-out or a lost permission invalidates even the first landing
-  // still being read, when there is no stored evidence to remove yet.
-  private readonly authRevocations = new Map<string, number>();
+  // Replacing the set invalidates in-flight reads. A planner or restored
+  // offer can also re-read the same banner after sign-out: those tabs need
+  // a fresh landing, not another read of the old document.
+  private readonly authRevocations = new Map<string, Set<number>>();
 
   /** A committed probe says this origin is no longer authenticated, so its
    * evidence must stop authorizing releases immediately rather than idling
@@ -16650,7 +16714,10 @@ export class Bridge {
    * which fires only on a real committed change — never on a preserved
    * verdict, so a closed tab or an unreadable page cannot revoke. */
   async revokeAuthEvidence(origin: string): Promise<void> {
-    this.authRevocations.set(origin, (this.authRevocations.get(origin) ?? 0) + 1);
+    const stale = new Set<number>();
+    for (const job of this.store.activeJobs)
+      if (job.tab_id >= 0 && this.jobInstitutionOrigin(job) === origin) stale.add(job.tab_id);
+    this.authRevocations.set(origin, stale);
     await this.ready;
     if (this.store.authEvidenceByOrigin?.[origin] === undefined) return;
     await this.update((s) => {
@@ -17491,12 +17558,18 @@ export class Bridge {
   /** A settled article may predate the offer that restores the worker's
    * institution name. Re-read that tab without replaying any page effect. */
   private async recheckPublisherAccess(job: ActiveJob): Promise<void> {
-    if (!this.institutionNames.has(job.job_id) || !this.hasDelegatedAuthority(job) ||
+    const name = this.institutionNames.get(job.job_id);
+    if (!name || !this.hasDelegatedAuthority(job) ||
       this.hasLatchedObservation(job.job_id, job.tab_id, "entitled_landing")) return;
+    const origin = this.jobInstitutionOrigin(job);
+    const generation = this.portGeneration;
+    const holder = this.lastKnownBrowserHolderGeneration;
     const tab = await this.deps.tabs.get(job.tab_id).catch(() => undefined);
     const live = findByJob(this.store, job.job_id);
     if (tab?.status !== "complete" || !tab.url || !URL.canParse(tab.url) ||
       !["journals.sagepub.com", "jamanetwork.com"].includes(new URL(tab.url).hostname) || live?.tab_id !== job.tab_id ||
+      generation !== this.portGeneration || holder !== this.lastKnownBrowserHolderGeneration ||
+      origin !== this.jobInstitutionOrigin(live) || name !== this.institutionNames.get(job.job_id) ||
       (live.status !== "accepted" && live.status !== "awaiting_download") ||
       live.expected?.doi !== job.expected?.doi) return;
     await this.observePublisherAccess(live, tab.url);
@@ -17528,6 +17601,7 @@ export class Bridge {
     const generation = this.portGeneration;
     const holder = this.lastKnownBrowserHolderGeneration;
     const revocation = this.authRevocations.get(origin);
+    if (revocation?.has(job.tab_id)) return;
     const grant = this.claimGrants.get(job.job_id);
     const observedAt = this.deps.now();
     const results = await this.within(this.deps.scripting.executeScript({
@@ -17709,7 +17783,7 @@ export class Bridge {
     // A publisher can show the article to anyone. Do not let its URL
     // alone clear a wall or waive presence for other papers.
     const landing = new URL(rawURL);
-    if (landing.origin !== origin && !proxyPublisher(landing, job.ezproxy_origin)) return true;
+    if (revocation?.has(job.tab_id) || (landing.origin !== origin && !proxyPublisher(landing, job.ezproxy_origin))) return true;
     if (!this.holderRole() || !(await this.resolverAccessGranted(origin))) return true;
     const live = findByJob(this.store, job.job_id);
     if (generation !== this.portGeneration || holder !== this.lastKnownBrowserHolderGeneration || !this.holderRole() ||
@@ -18032,19 +18106,20 @@ export class Bridge {
     evidence: FreshSessionEvidence,
   ): Promise<void> {
     const { origin } = evidence;
+    const revocation = this.authRevocations.get(origin);
+    const generation = this.portGeneration;
+    const holder = this.lastKnownBrowserHolderGeneration;
+    const current = () => revocation === this.authRevocations.get(origin) &&
+      generation === this.portGeneration && holder === this.lastKnownBrowserHolderGeneration && this.holderRole();
     await this.ready;
-    if (
-      !this.holderRole() ||
-      !(await this.resolverAccessGranted(origin))
-    ) {
-      return;
-    }
+    if (!current() || !(await this.resolverAccessGranted(origin)) || !current()) return;
     const now = this.deps.now();
     await this.update((s) => ({
       ...s,
       lastAuthReturnedAt: now,
       authEvidenceByOrigin: this.withAuthEvidence(s, origin, now),
     }));
+    if (!current()) return;
     this.emitSessionEvidence("warm_verified", origin, evidence.observedAt);
     await this.wakeSignInSiblings(origin, undefined, false);
     await this.drainQueuedHandoffs(origin, undefined, false, true);
@@ -18299,7 +18374,8 @@ export class Bridge {
     let drain = false;
     for (const jobID of held) {
       const candidate = this.materializationCorrelation(jobID);
-      if (candidate && candidate.tab_id < 0 && Date.parse(candidate.candidate_expires_at) > this.deps.now() &&
+      if (candidate && candidate.tab_id < 0 &&
+          (candidate.binding_id !== undefined || this.materializationRetryExpiry(candidate, "claim") !== undefined) &&
           !this.materializationRuns.has(jobID) && !this.pendingMaterializationEffects.has(jobID))
         void this.scheduleMaterialization(jobID);
       if (candidatesOnly) continue;
@@ -19750,6 +19826,7 @@ export class Bridge {
         if (this.helloRole === "holder") {
           void this.resumeGrantedProviders();
           void this.resumeInterruptedWork();
+          for (const [jobID, track] of this.downloads) this.resumeAgentReceipt(jobID, track);
           this.signInEvent(this.replayEarlyLandings());
         }
         this.signInEvent(this.recoverSignInWaits());
@@ -21023,6 +21100,8 @@ export class Bridge {
     change: TabChangeInfo,
     tab: TabInfo,
   ): Promise<void> {
+    if (change.status === "complete" && this.authRevocations.size)
+      for (const stale of this.authRevocations.values()) stale.delete(tabID);
     const pageCaptureWaiter = this.pageCaptureLoadWaiters.get(tabID);
     if (pageCaptureWaiter !== undefined && change.status === "complete") {
       pageCaptureWaiter(true);
@@ -24703,9 +24782,9 @@ export class Bridge {
       stop = { gate, next, ...(blocked === undefined ? {} : { blocked }), ...more };
       return false;
     };
-    const sameEpoch = (): ActiveJob | undefined => {
+    const sameEpoch = (requirePort = true): ActiveJob | undefined => {
       const current = findByJob(this.store, jobID);
-      return this.portGeneration === generation && current?.tab_id === job.tab_id && current.generic_drive_epoch !== undefined &&
+      return (!requirePort || this.portGeneration === generation) && current?.tab_id === job.tab_id && current.generic_drive_epoch !== undefined &&
         this.genericEpochKey(jobID, current.generic_drive_epoch) === key ? current : undefined;
     };
     const downloaded = () => (track?.ids.size ?? 0) > 0;
@@ -25711,8 +25790,13 @@ export class Bridge {
       // An ID is not a terminal result. Leave the permit, download latch and
       // source tab (including a provider child) with the receipt. Parking the
       // exact drive clears its timer and lets another paper take a turn.
-      if (pendingReceipt && this.downloads.get(jobID) === pendingReceipt && eligible(sameEpoch()))
-        await this.within(this.parkReadyHandoff(jobID), AGENT_V2_CALL_MS, undefined);
+      if (pendingReceipt) {
+        // The port can reconnect before this loop unwinds. Only release
+        // this exact local drive; the new holder reads the ID for itself.
+        if (this.downloads.get(jobID)?.agentReceipt?.drive === drive && eligible(sameEpoch(false)))
+          await this.within(this.parkReadyHandoff(jobID), AGENT_V2_CALL_MS, undefined);
+        this.resumeAgentReceipt(jobID, pendingReceipt);
+      }
       // A follow-up that did not finish still frees the drive slot; the tab
       // stays.
       if (followed === false && this.handoffDrives.get(jobID) === drive)
@@ -25929,10 +26013,9 @@ export class Bridge {
     // it was known (only a provider address can be matched so): never share.
     if (this.trackedGrabFor(savedID) !== undefined ||
       [...this.downloads].some(([other, entry]) => other !== jobID && entry.ids.has(savedID))) return "claimed";
-    // Chrome can finish or interrupt the download before download() returns:
-    // that event found no save to release and, interrupted, already handed
-    // the receipt back. Settle it now instead of re-adding a dead receipt.
-    if (early?.state === "interrupted") {
+    // Chrome can finish before download() returns. An interruption or a
+    // completed file rejected by the receipt hook must not rejoin the job.
+    if (early?.state === "interrupted" || (early?.owned && !track.ids.has(savedID))) {
       await release?.();
       return early.owned ? savedID : "interrupted";
     }
@@ -25942,7 +26025,8 @@ export class Bridge {
     // finishAPIStart stopped collecting early terminals. Hand cleanup to
     // onDownloadChanged before the first await: the file can finish while
     // storage writes the ID. Never re-arm a release that already ran.
-    if (release !== undefined && early === undefined) {
+    if (early !== undefined) void release?.();
+    else if (release !== undefined) {
       this.agentPDFSaves.set(savedID, release);
       this.deps.setTimeout(() => {
         if (this.agentPDFSaves.get(savedID) !== release) return;
@@ -25953,17 +26037,14 @@ export class Bridge {
     // A download bound by id alone met no onCreated binding: record it on
     // the epoch as onDownloadCreated does, for a restart's reconciliation.
     const generic = track.generic?.epoch;
-    if (generic !== undefined) await this.update(store => {
+    if (generic !== undefined) await this.within(this.update(store => {
       const current = findByJob(store, jobID);
       if (current?.generic_drive_epoch === undefined || current.generic_drive_epoch.in_flight_download_id === savedID ||
         this.genericEpochKey(jobID, current.generic_drive_epoch) !== this.genericEpochKey(jobID, generic)) return store;
       return patchJob(store, jobID, { generic_drive_epoch: { ...current.generic_drive_epoch, in_flight_download_id: savedID } });
-    });
-    if (early !== undefined) {
-      await release?.();
-      // Complete before the job knew its id: run the completion now.
-      if (!early.owned) await this.onDownloadChanged({ id: savedID, state: { current: "complete" } });
-    }
+    }), AGENT_V2_CALL_MS, undefined);
+    // Complete before the job knew its id: run the completion now.
+    if (early !== undefined && !early.owned) await this.onDownloadChanged({ id: savedID, state: { current: "complete" } });
     return savedID;
   }
 
@@ -28296,20 +28377,36 @@ export class Bridge {
     return undefined;
   }
 
-  /** Receipt delivery does not require the loop's effect slot. It does
-   * require the original holder, tab, tuple and the one exact browser ID. */
-  private agentReceiptCurrent(jobID: string, track: DownloadTrack, id: number, reported = false): boolean {
+  /** A port restart loses the old callback's authority, not Chrome's file.
+   * Only a new holder handshake can replace a detached track. Use a fresh
+   * object so an old search or epoch reply cannot act for the new port. */
+  private resumeAgentReceipt(jobID: string, track: DownloadTrack): void {
+    const binding = track.agentReceipt;
+    if (!binding || binding.generation === this.portGeneration || !track.apiBound) return;
+    const id = track.ids.values().next().value;
+    if (id === undefined || !this.agentReceiptCurrent(jobID, track, id, true)) return;
+    const fresh: DownloadTrack = { ...track, agentReceipt: {
+      ...binding, generation: this.portGeneration, holderGeneration: this.lastKnownBrowserHolderGeneration,
+    } };
+    delete fresh.completion;
+    this.downloads.set(jobID, fresh);
+    void this.reconcileAgentReceipt(jobID, fresh, id);
+  }
+
+  /** Receipt delivery needs the original tab, tuple and exact browser ID,
+   * but not the loop's effect slot. Never renew a callback in place. */
+  private agentReceiptCurrent(jobID: string, track: DownloadTrack, id: number, reconnect = false): boolean {
     const binding = track.agentReceipt;
     if (!binding) return true;
     const job = findByJob(this.store, jobID);
     const drive = this.handoffDrives.get(jobID);
     return this.downloads.get(jobID) === track && !track.ambiguous && track.ids.size === 1 && track.ids.has(id) &&
-      binding.generation === this.portGeneration && binding.holderGeneration === this.lastKnownBrowserHolderGeneration &&
+      (reconnect || (binding.generation === this.portGeneration && binding.holderGeneration === this.lastKnownBrowserHolderGeneration)) &&
       this.agentFallbackAvailable() && this.agentActionsV2Negotiated() && (!drive || drive === binding.drive) &&
       job?.tab_id === binding.tabID && job.expected?.doi === binding.doi && this.hasDelegatedAuthority(job) &&
       (job.status === "accepted" || job.status === "awaiting_download" || job.status === "auth_pending") &&
       job.expires_at > this.deps.now() && !job.challenge_blocked && !job.needs_terms_consent &&
-      (reported ? job.generic_terminal === true : job.download_initiated === true && !job.generic_terminal) &&
+      (binding.success === "applied" ? job.generic_terminal === true : job.download_initiated === true && !job.generic_terminal) &&
       !!track.generic && !!job.generic_drive_epoch &&
       this.genericEpochKey(jobID, job.generic_drive_epoch) === this.genericEpochKey(jobID, track.generic.epoch) &&
       (job.generic_drive_epoch.in_flight_download_id === id ||
@@ -28341,6 +28438,7 @@ export class Bridge {
       return;
     }
     if (this.supplements.onChanged(delta)) return;
+    const generation = this.portGeneration;
     await this.ready;
     // A saved PDF's blob and offscreen document live until its download ends.
     if (delta.state?.current === "complete" || delta.state?.current === "interrupted") {
@@ -28433,17 +28531,20 @@ export class Bridge {
             return;
           }
           if (track?.generic !== undefined && track.ids.has(delta.id)) {
-            if (track.completion === "settled" || !this.agentReceiptCurrent(job.job_id, track, delta.id)) return;
-            const discard = this.discardDownload(job.job_id, delta.id);
+            if (track.completion === "settled" || (track.agentReceipt && (generation !== this.portGeneration || track.agentReceipt.success)) ||
+              !this.agentReceiptCurrent(job.job_id, track, delta.id)) return;
             // Hand back the receipt before cleanup yields. The loop must
             // never see a gap between removing the ID and rearming the hook.
             if (track.agentV2 !== undefined) {
+              const discard = this.discardDownload(job.job_id, delta.id);
               track.agentV2({ kind: "interrupted" });
               await discard;
               return;
             }
-            await discard;
-            if (!this.agentReceiptCurrent(job.job_id, track, delta.id)) return;
+            // Keep the browser record until the detached result returns:
+            // it may be the new port's only proof after a disconnect.
+            if (track.agentReceipt) track.completion = "settled";
+            else await this.discardDownload(job.job_id, delta.id);
             const held = { outcome: "cancelled", detail: "browser download interrupted" };
             if (!track.agentReceipt && delta.error?.current !== "USER_CANCELED" && this.canUseAgentAfterRoute(job) &&
               await this.handGenericToAgent(job.job_id, track.generic, held) === true) return;
@@ -28454,6 +28555,7 @@ export class Bridge {
               held.detail,
             );
             if (!this.agentReceiptCurrent(job.job_id, track, delta.id)) return;
+            if (track.agentReceipt) void this.discardDownload(job.job_id, delta.id);
             await this.retainGenericCandidate(job.job_id, track.generic);
             await this.parkFinishedDrive(job.job_id, drive);
             return;
@@ -28502,7 +28604,7 @@ export class Bridge {
         break;
       }
     }
-    if (!owner || !track || (metadata && !track.completion)) return;
+    if (!owner || !track || (metadata && !track.completion) || (track.agentReceipt && generation !== this.portGeneration)) return;
     // A complete event can precede the final filename or size. Coalesce
     // events during search, but do not lose a correction to its snapshot.
     if (track.completion === "settled") return;
@@ -28545,17 +28647,18 @@ export class Bridge {
       !(await this.agentNavigationDownloadFresh(owner.job_id, track)))) return;
     const mime = item.mime?.split(";", 1)[0]?.trim().toLowerCase();
     if (track.generic !== undefined && mime !== "application/pdf") {
-      const discard = this.discardDownload(owner.job_id, delta.id);
+      if (track.agentReceipt?.success) return;
       // A running v2 loop keeps its attempt: the body becomes a history line
       // and the model decides again on the same page (spec 1.4).
       if (track.agentV2 !== undefined) {
+        const discard = this.discardDownload(owner.job_id, delta.id);
         track.agentV2({ kind: "not_pdf",
           type: mime !== undefined && /^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(mime) ? mime : "unknown type" });
         await discard;
         return;
       }
-      await discard;
-      if (!this.agentReceiptCurrent(owner.job_id, track, delta.id)) return;
+      if (track.agentReceipt) track.completion = "settled";
+      else await this.discardDownload(owner.job_id, delta.id);
       const clean = isCleanNonBrowserMime(mime);
       let outcome = clean ? "not_pdf" : "unknown";
       let detail = clean
@@ -28607,6 +28710,7 @@ export class Bridge {
         observation.payload?.["revision"] === track.generic.epoch.revision &&
         observation.payload?.["outcome"] === "applied";
       if (!this.agentReceiptCurrent(owner.job_id, track, delta.id)) return;
+      if (track.agentReceipt) void this.discardDownload(owner.job_id, delta.id);
       if (outcome === "not_pdf" && acknowledged) {
         await this.advanceGenericCandidate(owner.job_id, track.generic);
         // The successor needs a new offer. Do not hold the queue for it.
@@ -28761,7 +28865,11 @@ export class Bridge {
       : item.fileSize;
     if (!filename || !Number.isSafeInteger(size) || size < 1) return;
     track.completion = "settled";
-    if (track.generic !== undefined) {
+    if (track.generic !== undefined && track.agentReceipt?.success !== "applied") {
+      // A lost reply can leave exactly this success applied on the daemon.
+      // A duplicate is not confirmation for a first submission.
+      const replay = track.agentReceipt?.success === "sent";
+      if (track.agentReceipt) track.agentReceipt.success = "sent";
       const result = await this.sendGenericEpochResult(
         owner.job_id,
         track.generic.epoch,
@@ -28776,7 +28884,7 @@ export class Bridge {
         result.payload?.["ordinal"] === track.generic.epoch.ordinal &&
         result.payload?.["strategy"] === "generic" &&
         result.payload?.["revision"] === track.generic.epoch.revision &&
-        result.payload?.["outcome"] === "applied";
+        (result.payload?.["outcome"] === "applied" || (replay && result.payload?.["outcome"] === "duplicate"));
       if (!acknowledged) {
         // The daemon still owns the permit and any adopted file. The transfer
         // is over, so this tab has no more use for the drive slot.
@@ -28784,6 +28892,7 @@ export class Bridge {
         await this.parkFinishedDrive(owner.job_id, downloadDrive);
         return;
       }
+      if (track.agentReceipt) track.agentReceipt.success = "applied";
       await this.update((s) =>
         patchJob(s, owner.job_id, {
           download_initiated: false,
@@ -28848,7 +28957,7 @@ export class Bridge {
       }
       await this.clearDirectDownloadState(owner.job_id, track.directEpoch);
     }
-    if (!this.agentReceiptCurrent(owner.job_id, track, delta.id, true)) return;
+    if (!this.agentReceiptCurrent(owner.job_id, track, delta.id)) return;
     await this.update((s) => {
       const next = this.clearAuthAttempts(
         patchJob(s, owner.job_id, { status: "awaiting_download" }),
@@ -28864,7 +28973,7 @@ export class Bridge {
     const sessionEvidence = this.deliveryEvidenceFor(owner, track, route);
     const pageHost = await this.deliveryPageHost(owner, item, track);
     if (this.downloads.get(owner.job_id) !== track || track.ambiguous || track.ids.size !== 1 ||
-      !this.agentReceiptCurrent(owner.job_id, track, delta.id, true)) return;
+      !this.agentReceiptCurrent(owner.job_id, track, delta.id)) return;
     this.send(
       "download_started",
       { download_id: delta.id, filename },
@@ -29134,29 +29243,30 @@ function publisherAccess(url: string, institution: string, doi: string): Publish
   // JAMA labels the providing institution's library, not the institution
   // alone. Accept that one service label only in its own banner and only
   // when the article, DOI and PDF identify the same work.
-  if (location.hostname === "jamanetwork.com" && matchesWork) {
+  if (location.hostname === "jamanetwork.com") {
+    if (!matchesWork) return;
     const name = document.querySelector<HTMLElement>(
       'header[role="banner"] .network-bar-25 .auth--inst > span.auth--provided-by:first-child + span:last-child',
     );
-    if (name && normalize(name.innerText) === `${expected} library`) {
-      const label = name.previousElementSibling as HTMLElement;
-      for (const el of [label, name]) {
-        if (el.closest("[hidden], [aria-hidden=true], [inert], [role=dialog]") ||
-          !el.getClientRects().length || getComputedStyle(el).visibility !== "visible") return;
-      }
-      if (normalize(label.innerText) !== "access provided by" ||
-        normalize(name.parentElement!.textContent ?? "") !== `access provided by ${expected} library` ||
-        document.querySelector('[data-access-type="open"], [data-open-access="true"], .open-access, .openAccess, .free-access, [data-userhasaccess="False" i]')) return;
-      const citation = document.head.querySelector<HTMLMetaElement>('meta[name="citation_doi"]');
-      const pdf = document.head.querySelector<HTMLMetaElement>('meta[name="citation_pdf_url"]')?.content;
-      const article = /^\/journals\/([^/]+)\/fullarticle\/(\d+)\/?$/.exec(location.pathname);
-      if (!article || normalize(citation?.content ?? "") !== doi || !pdf || !URL.canParse(pdf)) return;
-      const file = new URL(pdf);
-      const route = /^\/journals\/([^/]+)\/articlepdf\/(\d+)\/[^/]+\.pdf$/i.exec(file.pathname);
-      if (file.origin !== location.origin || file.username || file.password ||
-        !route || route[1] !== article[1] || route[2] !== article[2]) return;
-      return "entitled";
+    if (!name || normalize(name.innerText) !== `${expected} library`) return;
+    const label = name.previousElementSibling as HTMLElement;
+    for (const el of [label, name]) {
+      if (el.closest("[hidden], [aria-hidden=true], [inert], [role=dialog]") ||
+        !el.getClientRects().length || getComputedStyle(el).visibility !== "visible" ||
+        el.checkVisibility?.({ opacityProperty: true }) === false) return;
     }
+    if (normalize(label.innerText) !== "access provided by" ||
+      normalize(name.parentElement!.textContent ?? "") !== `access provided by ${expected} library` ||
+      document.querySelector('[data-access-type="open"], [data-open-access="true"], .open-access, .openAccess, .free-access, [data-userhasaccess="False" i]')) return;
+    const citation = document.head.querySelector<HTMLMetaElement>('meta[name="citation_doi"]');
+    const pdf = document.head.querySelector<HTMLMetaElement>('meta[name="citation_pdf_url"]')?.content;
+    const article = /^\/journals\/([^/]+)\/fullarticle\/(\d+)\/?$/.exec(location.pathname);
+    if (!article || normalize(citation?.content ?? "") !== doi || !pdf || !URL.canParse(pdf)) return;
+    const file = new URL(pdf);
+    const route = /^\/journals\/([^/]+)\/articlepdf\/(\d+)\/[^/]+\.pdf$/i.exec(file.pathname);
+    if (file.origin !== location.origin || file.username || file.password ||
+      !route || route[1] !== article[1] || route[2] !== article[2]) return;
+    return "entitled";
   }
   // Adjacent inline elements can yield "via:Example University" in
   // innerText. Require either a colon or whitespace, never a prefix match.
