@@ -97,12 +97,18 @@ Read this reference before work in this area. Paths in code spans and commands a
     An explicit retry can use them.
   - **Memory is a witness row, not a counter** (migration `0064_route_memory.sql`,
     table `route_memory_witnesses`). The route choice writes the row in the same
-    transaction; `LibraryFirst` reads the newest row for the key whose job has a
-    validated main artifact that the browser delivered in that attempt with no
-    rediscovery or direct GET between. Only a `no_entitlement` refusal turns a
-    publisher row into a library row. A validated publisher acquisition, including the
-    publisher fallback of a library-first job, clears the preference. Rows cascade
-    with their job, so purging the teaching job loses its memory.
+    transaction. A row is proof when its job has a validated main artifact that
+    the browser delivered in that attempt with no rediscovery or direct GET
+    between. Only a `no_entitlement` refusal turns a publisher row into a
+    library row. Rows cascade with their job, so purging the teaching job loses
+    its memory.
+  - **Memory expires, and the exact work decides first.** `LibraryFirst` asks in
+    order: the newest proof for this DOI (30 days); a refusal of this DOI by a
+    job with no PDF (7 days); then the prefix, which needs library proofs from
+    two distinct works, newer than any publisher proof. A library proof also
+    needs a refusal from the last 30 days. A change to the institution profile
+    drops all earlier evidence. Memory only orders the routes: the publisher
+    fallback stays, so a stale refusal cannot remove the only working route.
   - **The fallback fence.** A provider outcome names no attempt, and two page callbacks
     can classify one refusal page. A route-ending outcome
     (`internal/browser/bridge.go:routeEndingOutcome`) that arrives after a fallback but

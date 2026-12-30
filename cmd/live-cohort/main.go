@@ -70,7 +70,7 @@ func main() {
 	dataDir := flag.String("data-dir", cfg.DataDir, "papio data directory holding papio.sock and papio.db")
 	budget := flag.Duration("budget", 5*time.Minute, "per-work settlement budget; a work still working at the budget is recorded as timed_out")
 	poll := flag.Duration("poll", 2*time.Second, "interval between settlement checks")
-	parkSettle := flag.Duration("park-settle", time.Minute, "how long a job seen in awaiting_human or needs_review must stay there before the run believes it; those states are not terminal and the daemon advances out of them")
+	parkSettle := flag.Duration("park-settle", time.Minute, "how long to confirm awaiting_human or needs_review; a confirmed manual review waits at most one minute")
 	rpcTimeout := flag.Duration("rpc-timeout", 30*time.Second, "per-RPC timeout")
 	force := flag.Bool("force", false, "submit even when the daemon already holds a live job for a work; without it such works are skipped and disclosed")
 	var resolver string

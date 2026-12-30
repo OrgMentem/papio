@@ -384,12 +384,19 @@ stopping at a “Where are you from?” chooser. A ProQuest account ID causes *p
 the resolver link, which can unlock the institution's ProQuest route.
 
 With `openathens_domain` or `ezproxy_prefix`, *papio* tries the publisher first for every
-valid DOI in delegated mode, even without a packaged adapter. The exception is
-a DOI prefix where, for the same institution profile, the publisher said there
-was no access and the library route then produced a verified PDF: *papio*
-remembers that and sends later papers with that prefix to the library first,
-with the publisher as their one fallback. In assisted
-mode, both settings use the same shorter list of additional prefixes:
+valid DOI in delegated mode, even without a packaged adapter. Recent results
+for that institution profile can change the order:
+
+1. For the same DOI, *papio* prefers the last route that supplied a verified
+   PDF in the past 30 days.
+2. Otherwise, a publisher refusal in the past seven days without a PDF
+   puts the library first for that DOI.
+3. For a DOI prefix, the library must supply two different papers after
+   publisher refusals in the past 30 days. Both successes must come after
+   the last publisher success.
+
+If the library goes first, *papio* can still try the publisher once.
+In assisted mode, both settings use the same shorter list of additional prefixes:
 Elsevier `10.1016`, T&F `10.1080`, SAGE `10.1177`, APA PsycNet `10.1037`,
 Wiley `10.1002`/`10.1111`, OUP `10.1093`, Cambridge `10.1017`, and Nature
 `10.1038`. PsychiatryOnline `10.1176`, ACS `10.1021`, and Science `10.1126`

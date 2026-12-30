@@ -114,6 +114,12 @@ to distinguish a retry from a late decision. A gate after a download
 does not explain why the download started. A silent drive does not prove
 the model had an opportunity to act.
 
+`model_admission.summary.jobs_by_finding` groups attempts by what happened
+after an action. Check `attempts[].findings` for recorded evidence and
+unknowns. A different page does not prove that a click caused navigation.
+Check `queue_holds` for the event that ended a hold before treating it as
+the reason a job stopped.
+
 `queued_only` explains each paper whose report snapshot says `queued_only`.
 A snapshot counts only the current attempt, and a retry starts a new one.
 A paper that drove, failed and rejoined the queue therefore also reads as
@@ -180,7 +186,7 @@ run always measures the daemon you meant. Flags worth knowing:
 |---|---|
 | `-force` | submit a new job even when a prior run or a live job already owns this work. Use it only when you intend another acquisition. |
 | `-budget` | per-work settlement budget. A work still working at the budget is recorded `timed_out`, which is a result, not an error. |
-| `-park-settle` | how long a job seen in `awaiting_human` or `needs_review` must stay there before the run believes it. Default 60s. Those states are **not terminal**. |
+| `-park-settle` | how long a job seen in `awaiting_human` or `needs_review` must stay there before the run believes it. Default 60s. Those states are **not terminal**. A stop that only a person can end needs at most 60s. |
 | `-keep` | keep every job the run created. By default a created job that produced no artifact is cancelled. |
 | `-no-store` | skip only the untried-candidate column. The run still reads the store to reconcile lost submit responses. |
 | `-journal` | path to the durable submission journal. The default is `<data-dir>/live-cohort-journal.json`. Keep it with the data directory across interrupted runs. |
@@ -571,6 +577,13 @@ wrong the human-boundary counts can be, and the report prints the window it
 used beside them for exactly that reason. Windows overlap, because one loop
 drives every job, so confirming every park in a thirty-work cohort costs about
 a minute overall rather than a minute per work.
+
+A longer window does not apply to a stop that only a person can end. The run
+records a `needs_review` job after 60 s of unchanged evidence if its one open
+action is a bound `verify_identity` or `unsafe_pdf` review, or a rejected file
+that the operator must remove. Any new event or action revision starts the
+60 s again. Open handoffs, sign-ins, terms steps, retries, queued or active
+browser work, and daemons that omit this evidence keep the full window.
 
 ## Measure acquisition and delivery separately
 

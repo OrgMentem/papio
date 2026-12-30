@@ -10,6 +10,16 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Recover a missing Zotero reply.** If Zotero saves a parent item but
+  the attachment reply goes missing, *papio* checks the receipt before
+  it tries another attachment.
+- **Choose a library by recent results.** An exact DOI match takes
+  priority. One paper no longer determines the order for a whole publisher.
+
+- **Try a proven location first.** When PDF links rank equally, *papio*
+  prefers a recent, verified source for the same work. A later failure
+  cancels that preference.
+
 - **Check more of the citation.** A PDF review now shows how many author
   names match. A cohort can supply a separate citation for its independent
   audit without changing what *papio* requests.

@@ -26,7 +26,10 @@ import (
 // The row does not stay ambiguous forever, because a retry that only replays
 // the stale error fails the job's whole import budget without ever asking
 // Zotero. For stored connector creates with receipt support, only a confirmed
-// receipt can settle the save. Other plans use a freshly synced mirror:
+// receipt can settle the save. The exception is a create that zotio reported
+// as committed: when an answering desktop still shows no receipt after the
+// settle window, the job finishes on that item (committed.go). Other plans use
+// a freshly synced mirror:
 //
 //   - the library holds the paper with its PDF: the apply is recorded as a
 //     duplicate and the job imports;
@@ -49,6 +52,12 @@ import (
 // ambiguousSettleWindow is how long an ambiguous apply may still be in flight
 // on Zotero's side before an empty library is read as "it never landed".
 const ambiguousSettleWindow = 2 * time.Minute
+
+// settleWindowElapsed never counts an unreadable timestamp as elapsed.
+func settleWindowElapsed(now time.Time, recorded *ApplyResult) bool {
+	at, err := time.Parse(time.RFC3339, recorded.AppliedAt)
+	return err == nil && !now.Before(at.Add(ambiguousSettleWindow))
+}
 
 // interruptedApplyHint is the recorded cause of an apply whose claim expired
 // without a result.
@@ -172,7 +181,7 @@ func (s *Service) settleAmbiguousApply(ctx context.Context, plan *Plan, key stri
 			return nil, s.supersedeCommittedCreate(ledgerCtx, key, plan, recorded, itemKey)
 		}
 	}
-	if recordedAt, err := time.Parse(time.RFC3339, recorded.AppliedAt); err != nil || s.now().Before(recordedAt.Add(ambiguousSettleWindow)) {
+	if !settleWindowElapsed(s.now(), recorded) {
 		return nil, unconfirmedApplyError(plan.ID, recorded, "Zotero may still be syncing the earlier attempt")
 	}
 	reopened := &ApplyResult{
@@ -307,9 +316,19 @@ const unverifiableImportHint = "Import unverifiable: check Zotero for this paper
 // supersedeCommittedCreate records that an interrupted create saved the item
 // but not its PDF, then retires the create plan. The committed record comes
 // first: it is what keeps every later plan off the create route, so a crash
-// between the steps still cannot duplicate the item.
+// between the steps still cannot duplicate the item. With no itemKey, the next
+// pass names the item and checks it for a PDF before it plans an attach.
 func (s *Service) supersedeCommittedCreate(ctx context.Context, key string, plan *Plan, recorded *ApplyResult, itemKey string) error {
 	detail := map[string]any{"status": importCommittedFound, "parent_key": itemKey}
+	if itemKey == "" {
+		detail = map[string]any{"status": importCommittedPending}
+		evidence := committedCreateEvidence(recorded.Zotio)
+		for _, field := range []string{"via", "title", "session", "connector_key"} {
+			if value := stringField(evidence, field); value != "" {
+				detail[field] = value
+			}
+		}
+	}
 	if err := s.Bundle.Jobs.RecordEvent(ctx, plan.JobID, importCommittedEvent, detail); err != nil {
 		return unconfirmedApplyError(plan.ID, recorded, "recording the committed item failed")
 	}
@@ -326,6 +345,9 @@ func (s *Service) supersedeCommittedCreate(ctx context.Context, key string, plan
 	}
 	if err := s.invalidatePlan(ctx, plan); err != nil {
 		return err
+	}
+	if itemKey == "" {
+		return errCommittedCreatePending
 	}
 	return errReplanRequired
 }

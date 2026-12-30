@@ -4,9 +4,16 @@ package zotio
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
+
+const storedImportFound = "zotio found a previous stored import"
+
+// errReceiptUnconfirmed is zotio's own answer that it cannot confirm the
+// import. A malformed, mismatched or failed report is never this error.
+var errReceiptUnconfirmed = errors.New("zotio import reconcile: entry 1 is unconfirmed in Zotero desktop")
 
 func supportsReceipts(preflight *PreflightResult) bool {
 	if preflight != nil {
@@ -27,6 +34,14 @@ func storedImportReplay(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &refusal) == nil && refusal.Kind == "precondition_unmet" && refusal.Precondition == "stored_import_replay"
 }
 
+// attachmentUnconfirmed reports a connector create that saved the item and
+// sent its PDF, but lost the reply or could not read the permanent keys back.
+// Other committed conflicts stop before the PDF is sent.
+func attachmentUnconfirmed(raw json.RawMessage) bool {
+	evidence := committedCreateEvidence(raw)
+	return stringField(evidence, "via") == "connector" && stringField(evidence, "recovery_target") == "parent_attachment_keys"
+}
+
 func connectorCreate(plan *Plan) bool {
 	return plan.Route == "manifest_create" && plan.AttachmentMode == "stored" &&
 		(planUsesConnector(plan) || storedImportReplay(plan.Preview))
@@ -36,10 +51,12 @@ func receiptArgs(plan *Plan) []string {
 	return []string{"import", "reconcile", plan.ManifestPath, "--agent"}
 }
 
-func (s *Service) recoverRefusedSave(ctx context.Context, plan *Plan, key string, raw json.RawMessage, supported bool) (*ApplyResult, error) {
+// recoverStoredSave keeps the plan of a save that may have landed and asks
+// zotio for its receipt at once.
+func (s *Service) recoverStoredSave(ctx context.Context, plan *Plan, key string, raw json.RawMessage, cause string, supported bool) (*ApplyResult, error) {
 	recorded := &ApplyResult{
 		PlanID: plan.ID, JobID: plan.JobID, Status: "ambiguous", Zotio: raw,
-		AppliedAt: s.now().UTC().Format(time.RFC3339), Error: "zotio found a previous stored import",
+		AppliedAt: s.now().UTC().Format(time.RFC3339), Error: cause,
 	}
 	if err := s.recordApply(context.WithoutCancel(ctx), key, recorded); err != nil {
 		return nil, err
@@ -70,6 +87,13 @@ func (s *Service) settleConnectorReceipt(ctx context.Context, plan *Plan, key st
 		return nil, unconfirmedApplyError(plan.ID, recorded, err.Error())
 	}
 	result, err := s.connectorReceipt(ctx, plan)
+	if errors.Is(err, errReceiptUnconfirmed) && attachmentUnconfirmed(recorded.Zotio) && settleWindowElapsed(s.now(), recorded) {
+		// The item exists, but a desktop that answers does not show its PDF.
+		// Waiting longer cannot produce a receipt, so finish on that item.
+		if gap, _ := s.desktopEvidenceGap(ctx); gap == "" {
+			return nil, s.supersedeCommittedCreate(ledger, key, plan, recorded, "")
+		}
+	}
 	if err != nil {
 		return nil, unconfirmedApplyError(plan.ID, recorded, err.Error())
 	}
@@ -102,6 +126,9 @@ func (s *Service) connectorReceipt(ctx context.Context, plan *Plan) (*ApplyResul
 	r := report.Results[0]
 	if r.Entry != 1 {
 		return nil, fmt.Errorf("zotio import reconcile: expected entry 1, got %d", r.Entry)
+	}
+	if r.Status == "unconfirmed" {
+		return nil, errReceiptUnconfirmed
 	}
 	if r.Status != "confirmed" {
 		return nil, fmt.Errorf("zotio import reconcile: entry 1 has status %q, expected confirmed", r.Status)

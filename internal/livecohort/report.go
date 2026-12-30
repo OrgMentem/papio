@@ -375,7 +375,7 @@ func (r Report) Render(w io.Writer) error {
 		fmt.Fprintf(&b, "fresh verified institutional PDFs: %d\n", r.InstitutionalPDFs)
 	}
 	fmt.Fprintf(&b, "started %s  finished %s\n", r.StartedAt, r.FinishedAt)
-	fmt.Fprintf(&b, "per-work budget %s   parked observations confirmed over %s\n\n", r.PerWorkBudget, r.ParkSettle)
+	fmt.Fprintf(&b, "per-work budget %s   park window %s (up to 1m for a confirmed manual review)\n\n", r.PerWorkBudget, r.ParkSettle)
 
 	if r.Resolver != "" {
 		fmt.Fprintf(&b, "requested resolver %s\n", r.Resolver)

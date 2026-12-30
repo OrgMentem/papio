@@ -4,6 +4,7 @@ package job
 import (
 	"context"
 	"testing"
+	"time"
 
 	"papio/internal/store"
 	"papio/internal/store/storetest"
@@ -39,7 +40,12 @@ func routeMemoryJob(t *testing.T, js *Store, reqID, profile, doi, detail string)
 // selection does and parks the job on it.
 func publisherFirstJob(t *testing.T, js *Store, reqID string, key RouteMemoryKey) string {
 	t.Helper()
-	id := routeMemoryJob(t, js, reqID, key.Profile, key.DOIPrefix+"/"+reqID, PublisherFirstHandoffDetail)
+	return publisherFirstJobFor(t, js, reqID, key.DOIPrefix+"/"+reqID, key)
+}
+
+func publisherFirstJobFor(t *testing.T, js *Store, reqID, doi string, key RouteMemoryKey) string {
+	t.Helper()
+	id := routeMemoryJob(t, js, reqID, key.Profile, doi, PublisherFirstHandoffDetail)
 	if recorded, err := js.RecordPublisherFirstOffer(context.Background(), id, "sciencedirect", key); err != nil || !recorded {
 		t.Fatalf("publisher-first offer recorded=%v err=%v", recorded, err)
 	}
@@ -88,11 +94,56 @@ func artifactFrom(t *testing.T, js *Store, jobID, from, source, sha, identity st
 	}
 }
 
+// assertLibraryFirst checks the order for a work of key that no job has seen,
+// so only the prefix's evidence can answer.
 func assertLibraryFirst(t *testing.T, js *Store, key RouteMemoryKey, want bool) {
 	t.Helper()
-	got, err := js.LibraryFirst(context.Background(), key)
+	assertWorkLibraryFirst(t, js, key, key.DOIPrefix+"/unseen-work", want)
+}
+
+func assertWorkLibraryFirst(t *testing.T, js *Store, key RouteMemoryKey, doi string, want bool) {
+	t.Helper()
+	got, err := js.LibraryFirst(context.Background(), key, work.Work{DOI: doi})
 	if err != nil || got != want {
-		t.Fatalf("LibraryFirst(%+v) = %v, %v; want %v", key, got, err, want)
+		t.Fatalf("LibraryFirst(%+v, %s) = %v, %v; want %v", key, doi, got, err, want)
+	}
+}
+
+// refuseAtPublisher gives a publisher-first job its refusal, which moves it to
+// the library route.
+func refuseAtPublisher(t *testing.T, js *Store, jobID string) {
+	t.Helper()
+	if fell, err := js.FallBackFromPublisherFirstHandoff(context.Background(), jobID, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
+		t.Fatalf("fallback=%v err=%v", fell, err)
+	}
+}
+
+// proveLibrary records one work that the publisher refused and the library
+// then delivered.
+func proveLibrary(t *testing.T, js *Store, reqID string, key RouteMemoryKey) string {
+	t.Helper()
+	id := publisherFirstJob(t, js, reqID, key)
+	refuseAtPublisher(t, js, id)
+	validatedArtifact(t, js, id, "sha-"+reqID, "pass")
+	return id
+}
+
+// ageEvidence moves a job's route witness and events, and its artifact when
+// delivery is set, into the past.
+func ageEvidence(t *testing.T, js *Store, jobID string, age time.Duration, delivery bool) {
+	t.Helper()
+	at := store.FormatTime(time.Now().Add(-age))
+	if _, err := js.S.DB().Exec(`UPDATE route_memory_witnesses SET updated_at=? WHERE job_id=?`, at, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.S.DB().Exec(`UPDATE events SET at=? WHERE job_id=?`, at, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if !delivery {
+		return
+	}
+	if _, err := js.S.DB().Exec(`UPDATE job_artifacts SET created_at=? WHERE job_id=?`, at, jobID); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -105,11 +156,13 @@ func TestRouteMemoryLearnsFromAValidatedLibraryPDFAfterAPublisherRefusal(t *test
 	}
 	js := &Store{S: db}
 
+	proveLibrary(t, js, "first", routeMemoryElsevier)
+	// One work does not speak for every title of the registrant.
+	assertLibraryFirst(t, js, routeMemoryElsevier, false)
 	refused := publisherFirstJob(t, js, "refused", routeMemoryElsevier)
-	if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, refused, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
-		t.Fatalf("fallback=%v err=%v", fell, err)
-	}
-	// The refusal alone teaches nothing: the library has not produced a PDF.
+	refuseAtPublisher(t, js, refused)
+	// The refusal alone teaches the prefix nothing: the library has not
+	// produced this work's PDF.
 	assertLibraryFirst(t, js, routeMemoryElsevier, false)
 	validatedArtifact(t, js, refused, "sha-library", "pass")
 	assertLibraryFirst(t, js, routeMemoryElsevier, true)
@@ -136,8 +189,11 @@ func TestRouteMemoryLearnsFromAValidatedLibraryPDFAfterAPublisherRefusal(t *test
 
 func TestRouteMemoryIgnoresUnvalidatedAndNonRefusalEvidence(t *testing.T) {
 	ctx := context.Background()
+	// Each case starts one work short of the prefix preference, so evidence
+	// that wrongly counted would complete it.
 	t.Run("identity failure", func(t *testing.T) {
 		js := testStore(t)
+		proveLibrary(t, js, "seed", routeMemoryElsevier)
 		id := publisherFirstJob(t, js, "identity", routeMemoryElsevier)
 		if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
 			t.Fatalf("fallback=%v err=%v", fell, err)
@@ -147,6 +203,7 @@ func TestRouteMemoryIgnoresUnvalidatedAndNonRefusalEvidence(t *testing.T) {
 	})
 	t.Run("publisher failure that is not a refusal", func(t *testing.T) {
 		js := testStore(t)
+		proveLibrary(t, js, "seed", routeMemoryElsevier)
 		id := publisherFirstJob(t, js, "drift", routeMemoryElsevier)
 		if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "ui_changed"); err != nil || !fell {
 			t.Fatalf("fallback=%v err=%v", fell, err)
@@ -156,6 +213,7 @@ func TestRouteMemoryIgnoresUnvalidatedAndNonRefusalEvidence(t *testing.T) {
 	})
 	t.Run("library refusal before an open-access PDF", func(t *testing.T) {
 		js := testStore(t)
+		proveLibrary(t, js, "seed", routeMemoryElsevier)
 		id := publisherFirstJob(t, js, "oa", routeMemoryElsevier)
 		if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
 			t.Fatalf("fallback=%v err=%v", fell, err)
@@ -168,6 +226,7 @@ func TestRouteMemoryIgnoresUnvalidatedAndNonRefusalEvidence(t *testing.T) {
 	})
 	t.Run("job outside route memory", func(t *testing.T) {
 		js := testStore(t)
+		proveLibrary(t, js, "seed", routeMemoryElsevier)
 		id := routeMemoryJob(t, js, "no-memory", "example", "10.1016/no-memory", PublisherFirstHandoffDetail)
 		if recorded, err := js.RecordPublisherFirstOffer(ctx, id, "sciencedirect", RouteMemoryKey{}); err != nil || !recorded {
 			t.Fatalf("recorded=%v err=%v", recorded, err)
@@ -178,6 +237,96 @@ func TestRouteMemoryIgnoresUnvalidatedAndNonRefusalEvidence(t *testing.T) {
 		validatedArtifact(t, js, id, "sha-library", "pass")
 		assertLibraryFirst(t, js, routeMemoryElsevier, false)
 	})
+}
+
+// Evidence about the exact work decides before the prefix's evidence, and a
+// validated delivery decides before a refusal without one.
+func TestRouteMemoryPrefersTheExactWork(t *testing.T) {
+	js := testStore(t)
+	key := routeMemoryElsevier
+
+	held := publisherFirstJob(t, js, "held", key)
+	validatedArtifact(t, js, held, "sha-held", "pass")
+	teachLibrary(t, js, "teacher", key)
+	assertWorkLibraryFirst(t, js, key, "10.1016/held", false)
+	assertWorkLibraryFirst(t, js, key, "https://doi.org/10.1016/HELD", false)
+
+	// A later refusal without a PDF does not outweigh the validated delivery.
+	refuseAtPublisher(t, js, publisherFirstJobFor(t, js, "held-again", "10.1016/held", key))
+	assertWorkLibraryFirst(t, js, key, "10.1016/held", false)
+
+	// A newer publisher delivery clears the prefix, not the exact work.
+	validatedArtifact(t, js, publisherFirstJob(t, js, "newer", key), "sha-newer", "pass")
+	assertLibraryFirst(t, js, key, false)
+	assertWorkLibraryFirst(t, js, key, "10.1016/teacher-1", true)
+	assertWorkLibraryFirst(t, js, RouteMemoryKey{Profile: "other", DOIPrefix: "10.1016"}, "10.1016/teacher-1", false)
+}
+
+func TestRouteMemoryCountsDistinctWorks(t *testing.T) {
+	js := testStore(t)
+	for _, reqID := range []string{"once", "twice", "thrice"} {
+		id := publisherFirstJobFor(t, js, reqID, "10.1016/same", routeMemoryElsevier)
+		refuseAtPublisher(t, js, id)
+		validatedArtifact(t, js, id, "sha-"+reqID, "pass")
+	}
+	assertLibraryFirst(t, js, routeMemoryElsevier, false)
+	proveLibrary(t, js, "another", routeMemoryElsevier)
+	assertLibraryFirst(t, js, routeMemoryElsevier, true)
+}
+
+// A refusal reorders only the refused work, only while it is recent, and only
+// until its job gets a PDF some other way.
+func TestRouteMemoryReusesARecentRefusalForTheSameWork(t *testing.T) {
+	js := testStore(t)
+	key := routeMemoryElsevier
+	ids := map[string]string{}
+	for _, reqID := range []string{"recent", "stale", "fetched"} {
+		ids[reqID] = publisherFirstJob(t, js, reqID, key)
+		refuseAtPublisher(t, js, ids[reqID])
+		assertWorkLibraryFirst(t, js, key, "10.1016/"+reqID, true)
+	}
+	assertLibraryFirst(t, js, key, false)
+
+	ageEvidence(t, js, ids["recent"], publisherRefusalLifetime-time.Hour, false)
+	assertWorkLibraryFirst(t, js, key, "10.1016/recent", true)
+	ageEvidence(t, js, ids["stale"], publisherRefusalLifetime+time.Hour, false)
+	assertWorkLibraryFirst(t, js, key, "10.1016/stale", false)
+	artifactFrom(t, js, ids["fetched"], StateAwaitingHuman, "unpaywall", "sha-fetched", "pass")
+	assertWorkLibraryFirst(t, js, key, "10.1016/fetched", false)
+}
+
+func TestRouteMemoryExpiresValidatedEvidence(t *testing.T) {
+	js := testStore(t)
+	key := routeMemoryElsevier
+	fresh := proveLibrary(t, js, "fresh", key)
+	old := proveLibrary(t, js, "old", key)
+	assertLibraryFirst(t, js, key, true)
+
+	ageEvidence(t, js, fresh, routeProofLifetime-time.Hour, true)
+	assertLibraryFirst(t, js, key, true)
+	ageEvidence(t, js, old, routeProofLifetime+time.Hour, true)
+	assertLibraryFirst(t, js, key, false)
+	assertWorkLibraryFirst(t, js, key, "10.1016/old", false)
+	assertWorkLibraryFirst(t, js, key, "10.1016/fresh", true)
+
+	// A recent PDF does not renew the old refusal it followed.
+	late := proveLibrary(t, js, "late", key)
+	assertLibraryFirst(t, js, key, true)
+	ageEvidence(t, js, late, routeProofLifetime+time.Hour, false)
+	assertLibraryFirst(t, js, key, false)
+	assertWorkLibraryFirst(t, js, key, "10.1016/late", false)
+}
+
+// A changed institution profile starts without the memory of the old one.
+func TestRouteMemoryFollowsTheProfileRevision(t *testing.T) {
+	js := testStore(t)
+	institutionalProfile(t, js, "example", "first", "claim")
+	teachLibrary(t, js, "teacher", routeMemoryElsevier)
+	institutionalProfile(t, js, "example", "first", "claim")
+	assertLibraryFirst(t, js, routeMemoryElsevier, true)
+	institutionalProfile(t, js, "example", "changed", "claim")
+	assertLibraryFirst(t, js, routeMemoryElsevier, false)
+	assertWorkLibraryFirst(t, js, routeMemoryElsevier, "10.1016/teacher-1", false)
 }
 
 func TestNewRouteMemoryKeyNeedsARegistrantPrefix(t *testing.T) {
@@ -226,12 +375,7 @@ func TestLibraryFirstFallsBackToThePublisherOnce(t *testing.T) {
 	}
 	// The publisher route succeeding for a library-first job clears memory
 	// that a refused-then-library job wrote.
-	teacher := publisherFirstJob(t, js, "teacher", routeMemoryElsevier)
-	if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, teacher, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
-		t.Fatalf("teacher fallback=%v err=%v", fell, err)
-	}
-	validatedArtifact(t, js, teacher, "sha-teacher", "pass")
-	assertLibraryFirst(t, js, routeMemoryElsevier, true)
+	teachLibrary(t, js, "teacher", routeMemoryElsevier)
 	validatedArtifact(t, js, id, "sha-publisher-fallback", "pass")
 	assertLibraryFirst(t, js, routeMemoryElsevier, false)
 }
@@ -285,15 +429,12 @@ func TestExplicitPublisherRetryDropsTheRouteWitness(t *testing.T) {
 	}
 }
 
-// teachLibrary writes route memory for key through a refused publisher and a
-// validated library PDF.
+// teachLibrary writes route memory for key through two works that a publisher
+// refused and the library delivered.
 func teachLibrary(t *testing.T, js *Store, reqID string, key RouteMemoryKey) {
 	t.Helper()
-	id := publisherFirstJob(t, js, reqID, key)
-	if fell, err := js.FallBackFromPublisherFirstHandoff(context.Background(), id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
-		t.Fatalf("fallback=%v err=%v", fell, err)
-	}
-	validatedArtifact(t, js, id, "sha-"+reqID, "pass")
+	proveLibrary(t, js, reqID+"-1", key)
+	proveLibrary(t, js, reqID+"-2", key)
 	assertLibraryFirst(t, js, key, true)
 }
 
@@ -313,6 +454,7 @@ func TestRouteMemoryHonorsDeliveryOverStartingPage(t *testing.T) {
 			t.Fatalf("delivery context: applied=%v err=%v", ok, err)
 		}
 	}
+	proveLibrary(t, js, "seed", routeMemoryElsevier)
 	id := publisherFirstJob(t, js, "refusal", routeMemoryElsevier)
 	if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
 		t.Fatalf("fallback=%v err=%v", fell, err)
@@ -361,6 +503,7 @@ func TestRouteMemoryBindsTheArtifactToTheWitnessRouteAndAttempt(t *testing.T) {
 	})
 	t.Run("rediscovery after the library witness", func(t *testing.T) {
 		js := testStore(t)
+		proveLibrary(t, js, "seed", routeMemoryElsevier)
 		id := publisherFirstJob(t, js, "rediscovered", routeMemoryElsevier)
 		if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
 			t.Fatalf("fallback=%v err=%v", fell, err)
@@ -379,6 +522,7 @@ func TestRouteMemoryBindsTheArtifactToTheWitnessRouteAndAttempt(t *testing.T) {
 	})
 	t.Run("a fetched candidate in the library attempt", func(t *testing.T) {
 		js := testStore(t)
+		proveLibrary(t, js, "seed", routeMemoryElsevier)
 		id := publisherFirstJob(t, js, "fetched", routeMemoryElsevier)
 		if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
 			t.Fatalf("fallback=%v err=%v", fell, err)
@@ -388,6 +532,7 @@ func TestRouteMemoryBindsTheArtifactToTheWitnessRouteAndAttempt(t *testing.T) {
 	})
 	t.Run("a provider direct GET in the library attempt", func(t *testing.T) {
 		js := testStore(t)
+		proveLibrary(t, js, "seed", routeMemoryElsevier)
 		id := publisherFirstJob(t, js, "direct-get", routeMemoryElsevier)
 		if fell, err := js.FallBackFromPublisherFirstHandoff(ctx, id, routeMemoryInstitutional, "no_entitlement"); err != nil || !fell {
 			t.Fatalf("fallback=%v err=%v", fell, err)

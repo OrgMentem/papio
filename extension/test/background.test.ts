@@ -37099,6 +37099,142 @@ test("a finished sign-in whose tab is gone waits its turn", async () => {
   expect((await drain()).slice(0, 2)).toEqual(["job_queue_holder", "job_queue_a"]);
 });
 
+describe("the next paper's page is read while another paper drives", () => {
+  const [holder, next] = ["job_ahead_holder", "job_ahead_next"];
+  const NEXT_HOST = "www.next-publisher.org";
+  const NEXT_PAGE = `https://${NEXT_HOST}/article/1`;
+
+  async function aheadHarness(options: {
+    page?: string; granted?: boolean; assess?: () => Promise<string>;
+  } = {}) {
+    const page = options.page ?? NEXT_PAGE;
+    const h = makeHarness({
+      ...emptyStore(),
+      activeJobs: [holder, next].map((job_id, i) => ({
+        job_id, tab_id: 700 + i, offered_at: 1_700_000_000_000, expires_at: 1_900_000_000_000,
+        status: "accepted" as const, provider_hosts: [i === 0 ? PROVIDER_HOST : new URL(page).hostname],
+        access_mode: "delegated" as const, parked_with_tab: true,
+      })),
+    });
+    h.deps.adapterSpecs.push(PROVIDER_ADAPTER, { ...PROVIDER_ADAPTER, id: "next", hosts: [NEXT_HOST] });
+    h.deps.permissions.contains = async ({ origins }) =>
+      options.granted !== false || !origins.includes(`https://${NEXT_HOST}/*`);
+    const ran: string[] = [];
+    h.deps.scripting.executeScript = async (injection) => {
+      const mine = injection.target.tabId === 701;
+      if (injection.func === assessDrivenPage) {
+        if (!mine) return [{ result: { kind: "normal" } }];
+        ran.push("assess");
+        return [{ result: { kind: await (options.assess?.() ?? "normal") } }];
+      }
+      if (mine) ran.push(injection.func === planExecution ? "plan" : "other");
+      return injection.func === planExecution ? plannerResult(injection, { kind: "unknown" }) : [];
+    };
+    h.tabs.seed({ id: 700, url: `https://${PROVIDER_HOST}/stable/1` });
+    h.tabs.seed({ id: 701, url: page });
+    await h.bridge.start();
+    await h.port.inbound(helloAck());
+    await h.bridge.resumeHandoffAfterManual(holder);
+    await h.bridge.resumeHandoffAfterManual(next);
+    await settle();
+    expect(driving(h)).toEqual([holder]);
+    const promote = async (): Promise<number[]> => {
+      const from = h.timers.length;
+      await h.bridge.parkHandoffForManual(holder);
+      await settle();
+      expect(driving(h)).toEqual([next]);
+      const due = h.timers.slice(from).filter((t) => t.ms === 0 || t.ms === 2_500);
+      for (const timer of due) void timer.fn();
+      await settle();
+      return due.map((t) => t.ms);
+    };
+    return { h, ran, promote };
+  }
+
+  test("the result is used at promotion without a second read, delay, tab or early effect", async () => {
+    const { h, ran, promote } = await aheadHarness();
+    expect(ran).toEqual(["assess"]);
+    // More wakes do not read the same document again.
+    await h.bridge.resumeHandoffAfterManual(next);
+    await settle();
+    expect(ran).toEqual(["assess"]);
+    expect(h.tabs.navigations).toEqual([]);
+
+    expect(await promote()).toEqual([0]);
+    expect(ran.filter((step) => step === "assess")).toHaveLength(1);
+    expect(ran[1]).toBe("plan");
+    expect(h.tabs.created).toHaveLength(0);
+  });
+
+  test("a promotion joins the read that is still in flight", async () => {
+    const answer = Promise.withResolvers<string>();
+    const { ran, promote } = await aheadHarness({ assess: () => answer.promise });
+    expect(await promote()).toEqual([0]);
+    expect(ran).toEqual(["assess"]);
+    answer.resolve("normal");
+    await settle();
+    expect(ran.slice(0, 2)).toEqual(["assess", "plan"]);
+    expect(ran.filter((step) => step === "assess")).toHaveLength(1);
+  });
+
+  test("a read that never answered does not hold up the promotion", async () => {
+    let reads = 0;
+    const { h, ran, promote } = await aheadHarness({
+      assess: () => (reads += 1) === 1 ? new Promise(() => {}) : Promise.resolve("normal"),
+    });
+    h.clock.now += 20_000;
+    expect(await promote()).toEqual([2_500]);
+    expect(ran.slice(0, 3)).toEqual(["assess", "assess", "plan"]);
+  });
+
+  test("a check or refusal that was read ahead is read again before it counts", async () => {
+    let reads = 0;
+    const { ran, promote } = await aheadHarness({
+      assess: async () => (reads += 1) === 1 ? "load_failure" : "normal",
+    });
+    await promote();
+    expect(ran.slice(0, 3)).toEqual(["assess", "assess", "plan"]);
+  });
+
+  for (const stale of ["navigation", "same-document address", "unreported address", "holder", "offer"] as const)
+    test(`a changed ${stale} discards the result`, async () => {
+      const { h, ran, promote } = await aheadHarness();
+      expect(ran).toEqual(["assess"]);
+      const moved = `https://${NEXT_HOST}/article/2`;
+      const internals = h.bridge as unknown as {
+        lastKnownBrowserHolderGeneration: number | undefined;
+        store: StoreShape;
+      };
+      if (stale === "navigation") {
+        h.tabs.patch(701, { status: "loading" });
+        await h.tabs.onUpdated.emit(701, { status: "loading" }, h.tabs.snapshot(701)!);
+        h.tabs.patch(701, { status: "complete" });
+      } else if (stale === "same-document address") {
+        h.tabs.patch(701, { url: moved });
+        await h.tabs.onUpdated.emit(701, { url: moved }, h.tabs.snapshot(701)!);
+      } else if (stale === "unreported address") h.tabs.patch(701, { url: moved });
+      else if (stale === "holder") internals.lastKnownBrowserHolderGeneration = 9;
+      else internals.store = {
+        ...internals.store,
+        activeJobs: internals.store.activeJobs.map((job) =>
+          job.job_id === next ? { ...job, offered_at: job.offered_at + 1 } : job),
+      };
+      // Only the live address read at promotion can see an unreported change.
+      expect(await promote()).toEqual([stale === "unreported address" ? 0 : 2_500]);
+      expect(ran.filter((step) => step === "assess")).toHaveLength(2);
+    });
+
+  for (const [name, options] of [
+    ["the provider that is driving", { page: `https://${PROVIDER_HOST}/stable/2` }],
+    ["a sign-in page", { page: "https://login.next-publisher.org/idp/profile/SAML2/Redirect/SSO" }],
+    ["a login path", { page: `https://${NEXT_HOST}/login` }],
+    ["a site without a grant", { granted: false }],
+  ] as const)
+    test(`${name} is not read ahead`, async () => {
+      expect((await aheadHarness(options)).ran).not.toContain("assess");
+    });
+});
+
 for (const stuck of ["assessment", "plan", "revalidation"] as const)
   test(`a registered provider page whose ${stuck} never answers yields the drive and its late answer has no effect`, async () => {
     const h = makeHarness();

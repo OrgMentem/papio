@@ -1039,6 +1039,8 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 		return map[string]resolver.Candidate{}, plan, nil
 	}
 
+	// After promotion: location memory orders fetches, never identity evidence.
+	s.preferVerifiedLocations(ctx, row.ID, ranked, evidence)
 	persisted, live := candidateRows(row, ranked, evidence)
 	if _, err := s.Jobs.InsertCandidates(ctx, row.ID, persisted); err != nil {
 		return nil, plan, err
@@ -1319,6 +1321,7 @@ func (s *Service) siblingHop(ctx context.Context, row *job.Row, live map[string]
 		return false, nil
 	}
 	ranked, evidence := resolver.Rank(row.Policy.DesiredVersion, cands)
+	s.preferVerifiedLocations(ctx, row.ID, ranked, evidence)
 	persisted, hopLive := candidateRows(row, ranked, evidence)
 	inserted, err := s.Jobs.InsertCandidates(ctx, row.ID, persisted)
 	if err != nil {
@@ -3228,7 +3231,7 @@ func SelectInstitutionalHandoffDetail(ctx context.Context, cfg *config.Config, j
 			memory = key
 			// A memory read failure keeps the publisher-first order this
 			// job would have had without memory.
-			if libraryFirst, err := jobs.LibraryFirst(ctx, key); err == nil && libraryFirst {
+			if libraryFirst, err := jobs.LibraryFirst(ctx, key, row.Work); err == nil && libraryFirst {
 				if _, err := jobs.RecordLibraryFirstOffer(ctx, row.ID, adapterID, key); err != nil {
 					return "", err
 				}

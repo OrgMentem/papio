@@ -308,12 +308,14 @@ What was built:
 - **Route order and route memory.** In delegated mode with an OpenAthens
   domain, a publisher refusal (`no_entitlement`, which the model's
   `blocked: no_access` sends once per drive epoch) gives the job one library
-  attempt, with no publisher direct GET. After a validated PDF that the library
-  attempt delivered, *papio* remembers the institution profile and DOI
-  registrant prefix (migration `0064_route_memory.sql`,
-  `internal/job/route_memory.go:LibraryFirst`): later jobs with that key
-  get the library route first and the publisher route once as its fallback. A
-  validated publisher acquisition for the key clears the memory. A refusal that
+  attempt, with no publisher direct GET. `LibraryFirst` gives the last
+  verified delivery of the same DOI priority for 30 days. Without that
+  proof, a refusal without a PDF favours the library for seven days.
+
+  For a registrant prefix, two distinct library deliveries after refusals
+  must follow the latest publisher success within the 30-day window.
+  A profile change resets the evidence. The other route remains available once.
+  A refusal that
   arrives after a fallback but before the browser began the new attempt is
   recorded as `browser.route_outcome_superseded` and changes nothing.
 - **Claim release.** Every release of an institution's sign-in entry goes

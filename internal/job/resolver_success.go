@@ -10,7 +10,9 @@ import (
 	"papio/internal/work"
 )
 
-const resolverSuccessLifetime = 30 * 24 * time.Hour
+// routeProofLifetime is how long a validated delivery counts as evidence for
+// the route or institution that produced it.
+const routeProofLifetime = 30 * 24 * time.Hour
 
 // ResolverSuccesses ranks recent institutional downloads by profile. One
 // exact match beats any number of successes for the DOI registrant. Break
@@ -36,7 +38,8 @@ func (js *Store) ResolverSuccesses(ctx context.Context, w work.Work) (map[string
 
 	// Bind the winning candidate to this job and these bytes. Where the
 	// browser recorded a winner, its profile takes precedence over the
-	// requested resolver. A retired profile revision cannot teach its successor.
+	// requested resolver. A retired profile revision cannot teach its successor;
+	// without a winner, the delivery must not precede the current revision.
 	now := time.Now()
 	rows, err := js.S.DB().QueryContext(ctx, `
 		SELECT COALESCE(p.configured_name, NULLIF(trim(json_extract(j.policy_json,'$.resolver')), ''), 'default') AS profile,
@@ -53,8 +56,11 @@ func (js *Store) ResolverSuccesses(ctx context.Context, w work.Work) (map[string
 		WHERE i.kind = ? AND `+match+` AND `+IdentifierNamesWork+`
 		  AND a.created_at BETWEEN ? AND ? AND a.identity_result IN ('pass','user_confirmed')
 		  AND c.source = 'browser' AND c.browser_route IN ('resolver','direct') AND c.access_basis = 'institutional'
-		  AND (aw.job_id IS NULL OR (p.tombstoned_at IS NULL AND p.revision = bc.institution_profile_revision))
-		GROUP BY profile`, value, kind, pattern, store.FormatTime(now.Add(-resolverSuccessLifetime)), store.FormatTime(now))
+		  AND ((aw.job_id IS NOT NULL AND p.tombstoned_at IS NULL AND p.revision = bc.institution_profile_revision)
+		    OR (aw.job_id IS NULL AND NOT EXISTS (SELECT 1 FROM institution_profiles r
+		      WHERE r.configured_name = COALESCE(NULLIF(trim(json_extract(j.policy_json,'$.resolver')), ''), 'default')
+		        AND r.tombstoned_at IS NULL AND r.updated_at > a.created_at)))
+		GROUP BY profile`, value, kind, pattern, store.FormatTime(now.Add(-routeProofLifetime)), store.FormatTime(now))
 	if err != nil {
 		return nil, err
 	}

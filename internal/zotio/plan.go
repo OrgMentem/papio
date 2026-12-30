@@ -468,11 +468,16 @@ func (s *Service) Apply(ctx context.Context, planID, confirmation string) (*Appl
 		return nil, WithErrorInfo(fmt.Errorf("Zotio apply reservation for plan %s is in progress: %w", plan.ID, job.ErrConflict))
 	}
 	if previewRefused {
-		return s.recoverRefusedSave(ctx, plan, idempotencyKey, plan.Preview, receipts)
+		return s.recoverStoredSave(ctx, plan, idempotencyKey, plan.Preview, storedImportFound, receipts)
 	}
 	out, commandErr := s.CLI.RunJSON(ctx, plan.ApplyArgs...)
 	if connectorCreate(plan) && storedImportReplay(out) {
-		return s.recoverRefusedSave(ctx, plan, idempotencyKey, out, receipts)
+		return s.recoverStoredSave(ctx, plan, idempotencyKey, out, storedImportFound, receipts)
+	}
+	if receipts && attachmentUnconfirmed(out) {
+		// Dropping this plan would also delete the manifest that locates the
+		// receipt, and the next pass could attach the same PDF twice.
+		return s.recoverStoredSave(ctx, plan, idempotencyKey, out, "Zotero desktop did not confirm the saved PDF", receipts)
 	}
 	var envelope *mutationEnvelope
 	if commandErr != nil {

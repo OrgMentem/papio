@@ -106,6 +106,27 @@ func TestResolverSuccessesPreferDistinctWorksWithinAMatchTier(t *testing.T) {
 	}
 }
 
+// Without a recorded winner, only the delivery time can show which profile
+// revision produced a download.
+func TestResolverSuccessesWithoutAWinnerFollowTheProfileRevision(t *testing.T) {
+	js := testStore(t)
+	ctx := context.Background()
+	w := work.Work{DOI: "10.1234/paper"}
+	institutionalProfile(t, js, "default", "first", "claim")
+	resolverDownload(t, js, "before", "", w.DOI, "pass", "direct", "warm")
+	if got, err := js.ResolverSuccesses(ctx, w); err != nil || got["default"] == 0 {
+		t.Fatalf("current revision scores = %v, err = %v", got, err)
+	}
+	institutionalProfile(t, js, "default", "changed", "claim")
+	if got, err := js.ResolverSuccesses(ctx, w); err != nil || len(got) != 0 {
+		t.Fatalf("stale revision scores = %v, err = %v", got, err)
+	}
+	resolverDownload(t, js, "after", "", w.DOI, "pass", "direct", "warm")
+	if got, err := js.ResolverSuccesses(ctx, w); err != nil || got["default"] == 0 {
+		t.Fatalf("new revision scores = %v, err = %v", got, err)
+	}
+}
+
 func TestResolverSuccessesFollowWinningProfileRevision(t *testing.T) {
 	js := testStore(t)
 	ctx := context.Background()

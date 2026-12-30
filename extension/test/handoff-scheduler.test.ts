@@ -1,6 +1,6 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
 import { expect, test } from "bun:test";
-import { HandoffScheduler } from "../src/handoff-scheduler";
+import { HandoffPreparation, HandoffScheduler } from "../src/handoff-scheduler";
 
 test("nested wakes retain distinct origins and retry an active scope before external waiters resume", async () => {
   const events: (string | undefined)[] = [];
@@ -68,4 +68,45 @@ test("a failed drive releases deferred evidence and does not poison the next dri
   await second;
   expect(events).toEqual(["drive", "failed", "a", "drive"]);
   expect(scheduler.busy).toBe(false);
+});
+
+test("a preparation is spent once, joins a read in flight and drops a discarded or failed one", async () => {
+  const preparation = new HandoffPreparation<{ id: string }, string>(() => 0, 10, 100);
+  const read = Promise.withResolvers<string>();
+  const page = { id: "a" };
+  preparation.start(page, () => read.promise);
+  const joined = preparation.take(page);
+  expect(await preparation.take(page)).toBeUndefined();
+  read.resolve("normal");
+  expect(await joined).toBe("normal");
+  // The spent page is remembered, so it is not read ahead again.
+  expect(preparation.usable(held => held === page)).toBeUndefined();
+  expect(preparation.holds(held => held === page)).toBe(true);
+
+  const replaced = Promise.withResolvers<string>();
+  preparation.start(page, () => replaced.promise);
+  const stale = preparation.take(page);
+  preparation.discard(held => held === page);
+  replaced.resolve("normal");
+  expect(await stale).toBeUndefined();
+
+  preparation.start(page, async () => { throw new Error("frame removed"); });
+  expect(await preparation.take(page)).toBeUndefined();
+});
+
+test("a read that does not answer expires before a finished result does", async () => {
+  let now = 0;
+  const preparation = new HandoffPreparation<{ id: string }, string>(() => now, 10, 100);
+  const page = { id: "a" };
+  preparation.start(page, () => new Promise(() => {}));
+  now = 10;
+  expect(preparation.usable(() => true)).toBeUndefined();
+  expect(await preparation.take(page)).toBeUndefined();
+
+  preparation.start(page, async () => "normal");
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  now = 109;
+  expect(preparation.usable(() => true)).toBe(page);
+  now = 110;
+  expect(preparation.usable(() => true)).toBeUndefined();
 });

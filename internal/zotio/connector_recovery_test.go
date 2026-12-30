@@ -12,10 +12,19 @@ import (
 	"testing"
 	"time"
 
+	"papio/internal/artifact"
+	"papio/internal/bundle"
 	"papio/internal/job"
+	"papio/internal/store"
 )
 
-const replayRefusal = `{"kind":"precondition_unmet","code":9,"precondition":"stored_import_replay"}`
+const (
+	replayRefusal = `{"kind":"precondition_unmet","code":9,"precondition":"stored_import_replay"}`
+	// attachmentLostApply is zotio's answer when Zotero desktop saved the item
+	// and received its PDF, but the reply to the PDF request never came.
+	attachmentLostApply = `{"schema_version":1,"ok":false,"operation":"import.apply","mode":"apply","plan":{"summary":{"planned":1}},"result":{"summary":{"attempted":1,"applied":0,"no_op":0,"conflicts":1,"failed":0},"items":[{"op_id":"import.apply:001:create","key":"","status":"conflict","reason":{"via":"connector","committed":true,"session":"S1","connector_key":"C1","title":"Example Paper","attachment_url":"https://doi.org/10.1002/example","recovery_target":"parent_attachment_keys","message":"the attachment reply was lost"}}]}}`
+	unconfirmedReport   = `{"results":[{"entry":1,"status":"unconfirmed","reason":"no live pair"}]}`
+)
 
 type recoveryCLI struct {
 	*planCLI
@@ -23,9 +32,11 @@ type recoveryCLI struct {
 	refusePreview bool
 	report        string
 	reportErr     error
-	reads         int
-	path          string
-	staged        string
+	// check answers "import reconcile" from the manifest path; nil uses report.
+	check  func(manifest string) string
+	reads  int
+	path   string
+	staged string
 }
 
 func (c *recoveryCLI) Preflight(ctx context.Context) (*PreflightResult, error) {
@@ -50,11 +61,283 @@ func (c *recoveryCLI) RunJSON(ctx context.Context, args ...string) (json.RawMess
 	case slices.Contains(args, "reconcile"):
 		c.reads++
 		c.path = args[2]
+		if c.check != nil {
+			return json.RawMessage(c.check(c.path)), c.reportErr
+		}
 		return json.RawMessage(c.report), c.reportErr
 	case c.refusePreview && slices.Contains(args, "apply") && !slices.Contains(args, "--yes"):
 		return json.RawMessage(replayRefusal), &definiteFailure{errors.New("exit 9")}
 	}
 	return c.planCLI.RunJSON(ctx, args...)
+}
+
+// connectorDesktop holds what Zotero desktop stored, which outlives a papio
+// restart. Each save makes one parent with one PDF.
+type connectorDesktop struct {
+	t    *testing.T
+	cli  *recoveryCLI
+	pdfs []string
+}
+
+func newConnectorDesktop(t *testing.T) (*connectorDesktop, *recoveryCLI) {
+	cli := &recoveryCLI{planCLI: &planCLI{preview: reconcilePreview}}
+	desktop := &connectorDesktop{t: t, cli: cli}
+	cli.check = desktop.receipt
+	return desktop, cli
+}
+
+func (d *connectorDesktop) manifestPDF(manifest string) string {
+	d.t.Helper()
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	var m importManifest
+	if err := json.Unmarshal(data, &m); err != nil || len(m.Entries) != 1 {
+		d.t.Fatalf("manifest %s: %v", data, err)
+	}
+	sha, _, err := artifact.HashFile(m.Entries[0].Path)
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	return sha
+}
+
+func (d *connectorDesktop) save() {
+	d.t.Helper()
+	at := slices.Index(d.cli.applyArgs, "apply")
+	if at < 0 {
+		d.t.Fatalf("not a manifest import: %v", d.cli.applyArgs)
+	}
+	d.pdfs = append(d.pdfs, d.manifestPDF(d.cli.applyArgs[at+1]))
+}
+
+func (d *connectorDesktop) receipt(manifest string) string {
+	d.t.Helper()
+	if d.cli.desktopDown || len(d.pdfs) != 1 || d.pdfs[0] != d.manifestPDF(manifest) {
+		return unconfirmedReport
+	}
+	return `{"results":[` + confirmedEntry + `]}`
+}
+
+// reopenService is a daemon restart: only the data directory, the clock and
+// Zotero survive it.
+func reopenService(t *testing.T, old *Service) *Service {
+	t.Helper()
+	if err := old.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(context.Background(), old.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	artifacts, err := artifact.New(old.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Service{
+		CLI: old.CLI, Store: db, DataDir: old.DataDir, Now: old.Now,
+		Bundle: &bundle.Exporter{Jobs: &job.Store{S: db}, Artifacts: artifacts, DataDir: old.DataDir},
+	}
+}
+
+func importedTransitions(t *testing.T, svc *Service, id string) []map[string]any {
+	t.Helper()
+	events, err := svc.Bundle.Jobs.Events(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var imported []map[string]any
+	for _, event := range events {
+		detail, _ := event["detail"].(map[string]any)
+		if event["kind"] == "job.transition" && detail["to"] == job.StateImported {
+			imported = append(imported, detail)
+		}
+	}
+	return imported
+}
+
+// Zotero stored the parent and its PDF, but papio never learned it. After a
+// restart papio must deliver that pair, and must not write to Zotero again.
+func TestConnectorDeliveryAcrossRestart(t *testing.T) {
+	for _, scenario := range []string{"lost reply", "killed zotio", "papio crash"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			desktop, cli := newConnectorDesktop(t)
+			cli.applyFn = func(context.Context) (json.RawMessage, error) {
+				desktop.save()
+				cli.desktopDown = true
+				switch scenario {
+				case "lost reply":
+					return json.RawMessage(attachmentLostApply), errMutationIncomplete
+				case "killed zotio":
+					return nil, context.DeadlineExceeded
+				}
+				panic(scenario) // leaves the claim in progress
+			}
+			svc, id := readyPlanService(t, "", cli)
+			err := func() (err error) {
+				defer func() {
+					if r := recover(); r != nil {
+						if r != any("papio crash") {
+							panic(r)
+						}
+						err = errors.New("papio crash")
+					}
+				}()
+				_, _, _, err = svc.PlanAndApply(ctx, id)
+				return err
+			}()
+			if err == nil || len(desktop.pdfs) != 1 || jobState(t, svc, id) != job.StateReady {
+				t.Fatalf("interrupted import: %v, PDFs=%d", err, len(desktop.pdfs))
+			}
+
+			// The mirror shows a parent without its PDF. That must not invite
+			// an attach while the closed desktop cannot show the receipt.
+			cli.found = reconcileFound
+			cli.missing = func() ([]MissingPDFItem, error) { return []MissingPDFItem{{Key: "AB12CD34"}}, nil }
+			advance(svc, applyClaimLease+time.Minute)
+			for range 2 {
+				svc = reopenService(t, svc)
+				if _, _, _, err := svc.PlanAndApply(ctx, id); !isUnconfirmed(err) || jobState(t, svc, id) != job.StateReady || cli.applyCalls != 1 {
+					t.Fatalf("closed desktop: %v, writes=%d", err, cli.applyCalls)
+				}
+			}
+
+			cli.desktopDown = false
+			svc = reopenService(t, svc)
+			status, parent, child, err := svc.PlanAndApply(ctx, id)
+			if err != nil || status != "applied" || parent != "PARENT23" || child != "ATTACH23" || jobState(t, svc, id) != job.StateImported {
+				t.Fatalf("delivery = %s %s %s, %v", status, parent, child, err)
+			}
+
+			reads := cli.reads
+			for range 2 {
+				svc = reopenService(t, svc)
+				status, parent, child, err := svc.PlanAndApply(ctx, id)
+				if err != nil || status != "applied" || parent != "PARENT23" || child != "ATTACH23" {
+					t.Fatalf("repeated import = %s %s %s, %v", status, parent, child, err)
+				}
+				plans, err := svc.PlanJobs(ctx, []string{id})
+				if err != nil {
+					t.Fatal(err)
+				}
+				again, err := svc.Apply(ctx, plans[0].ID, plans[0].ConfirmationSHA256)
+				if err != nil || again.ParentKey != "PARENT23" || again.AttachmentKey != "ATTACH23" {
+					t.Fatalf("repeated apply = %+v, %v", again, err)
+				}
+			}
+			if len(desktop.pdfs) != 1 || cli.applyCalls != 1 || cli.resolveCalls != 1 || cli.reads != reads {
+				t.Fatalf("PDFs=%d writes=%d resolves=%d reads=%d, want one save and %d reads", len(desktop.pdfs), cli.applyCalls, cli.resolveCalls, cli.reads, reads)
+			}
+			imported := importedTransitions(t, svc, id)
+			if len(imported) != 1 || imported[0]["parent_key"] != "PARENT23" || imported[0]["attachment_key"] != "ATTACH23" {
+				t.Fatalf("imported transitions = %v, want one with both keys", imported)
+			}
+		})
+	}
+}
+
+// A report that is not exactly one well-formed receipt for this save proves
+// nothing: papio keeps the plan, writes nothing and waits for a valid one.
+func TestConnectorDeliveryRefusesWrongReceipts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		report string
+		err    error
+	}{
+		"two receipts":  {report: `{"results":[` + confirmedEntry + `,` + confirmedEntry + `]}`},
+		"another entry": {report: `{"results":[` + strings.Replace(confirmedEntry, `"entry":1`, `"entry":2`, 1) + `]}`},
+		"one key twice": {report: `{"results":[` + strings.Replace(confirmedEntry, "ATTACH23", "PARENT23", 1) + `]}`},
+		"no PDF key":    {report: `{"results":[` + strings.Replace(confirmedEntry, "ATTACH23", "", 1) + `]}`},
+		"failed read":   {report: `{"results":[` + confirmedEntry + `]}`, err: errors.New("exit 9")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			desktop, cli := newConnectorDesktop(t)
+			cli.applyFn = func(context.Context) (json.RawMessage, error) {
+				desktop.save()
+				return json.RawMessage(attachmentLostApply), errMutationIncomplete
+			}
+			cli.check = func(string) string { return tc.report }
+			cli.reportErr = tc.err
+			svc, id := readyPlanService(t, "", cli)
+			for range 3 {
+				if _, _, _, err := svc.PlanAndApply(ctx, id); !isUnconfirmed(err) || jobState(t, svc, id) != job.StateReady || cli.applyCalls != 1 {
+					t.Fatalf("wrong receipt: %v, writes=%d", err, cli.applyCalls)
+				}
+				plan, err := svc.priorDelivery(ctx, id)
+				if err != nil || plan == nil || recordedStatus(t, svc, plan) != "ambiguous" {
+					t.Fatalf("wrong receipt retired the plan: %+v, %v", plan, err)
+				}
+				cli.found = reconcileFound
+				cli.missing = func() ([]MissingPDFItem, error) { return []MissingPDFItem{{Key: "AB12CD34"}}, nil }
+				svc = reopenService(t, svc)
+				advance(svc, ambiguousSettleWindow+time.Minute)
+			}
+			cli.check, cli.reportErr = desktop.receipt, nil
+			status, parent, child, err := svc.PlanAndApply(ctx, id)
+			if err != nil || status != "applied" || parent != "PARENT23" || child != "ATTACH23" || len(desktop.pdfs) != 1 || cli.applyCalls != 1 {
+				t.Fatalf("valid receipt = %s %s %s, %v; PDFs=%d writes=%d", status, parent, child, err, len(desktop.pdfs), cli.applyCalls)
+			}
+		})
+	}
+}
+
+// Zotero saved the parent but never stored the PDF, so no receipt can come.
+// The job must finish on that parent instead of waiting forever, and must not
+// attach when the parent has a PDF after all.
+func TestConnectorDeliveryFinishesParentWithoutReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, attachment string
+		missing                  []MissingPDFItem
+		writes                   int
+	}{
+		{"PDF missing", "applied", "AT56CH90", []MissingPDFItem{{Key: "AB12CD34"}}, 2},
+		{"PDF present", "duplicate", "", nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, cli := newConnectorDesktop(t)
+			cli.applyFn = func(context.Context) (json.RawMessage, error) {
+				if cli.applyCalls == 1 {
+					return json.RawMessage(attachmentLostApply), errMutationIncomplete
+				}
+				return json.RawMessage(reconcileAttached), nil
+			}
+			svc, id := readyPlanService(t, "", cli)
+			hold := func(when string) {
+				t.Helper()
+				if _, _, _, err := svc.PlanAndApply(ctx, id); !isUnconfirmed(err) || cli.applyCalls != 1 {
+					t.Fatalf("%s: %v, writes=%d", when, err, cli.applyCalls)
+				}
+				if plan, err := svc.priorDelivery(ctx, id); err != nil || plan == nil {
+					t.Fatalf("%s: lost the plan: %v", when, err)
+				}
+			}
+			hold("lost reply")
+			cli.found = reconcileFound
+			cli.missing = func() ([]MissingPDFItem, error) { return tc.missing, nil }
+			svc = reopenService(t, svc)
+			hold("inside the settle window")
+			advance(svc, ambiguousSettleWindow+time.Minute)
+			cli.desktopDown = true
+			hold("closed desktop")
+
+			cli.desktopDown = false
+			if _, _, _, err := svc.PlanAndApply(ctx, id); !isUnconfirmed(err) || cli.applyCalls != 1 {
+				t.Fatalf("handing over to the saved parent: %v, writes=%d", err, cli.applyCalls)
+			}
+			svc = reopenService(t, svc)
+			status, parent, child, err := svc.PlanAndApply(ctx, id)
+			if err != nil || status != tc.status || parent != "AB12CD34" || child != tc.attachment || jobState(t, svc, id) != job.StateImported {
+				t.Fatalf("delivery = %s %s %s, %v", status, parent, child, err)
+			}
+			if cli.applyCalls != tc.writes || (tc.writes == 2 && (!slices.Contains(cli.applyArgs, "attachments") || !slices.Contains(cli.applyArgs, "AB12CD34"))) {
+				t.Fatalf("writes=%d, last=%v", cli.applyCalls, cli.applyArgs)
+			}
+		})
+	}
 }
 
 func TestConnectorRecovery(t *testing.T) {

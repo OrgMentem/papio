@@ -4,6 +4,11 @@
 Usage: python3 scripts/cohort-trace.py REPORT.json DATA/papio.db > trace.json
 Only local files are read. Event order follows the database, not wall-clock time.
 This reconstructs the recorded handoffs, not unobserved DOM or network actions.
+
+model_admission.papers[].attempts[].findings separates failures that look alike.
+queue_holds says which queue conditions a later event replaced. In both, evidence
+"recorded" means that events state the finding. "unknown" means that they stop
+short of it: the name says what is missing. Neither one states a cause.
 """
 
 import argparse
@@ -21,7 +26,7 @@ import sys
 EVENTS = set('''handoff_offered handoff_reoffered job_accept auth_pending auth_returned
     authentication_claim_reserved authentication_claim_released challenge_cleared
     error provider_outcome agent_decision_requested agent_decision_completed agent_admission
-    agent_gate_refused queue_hold download_started download_complete page_capture
+    agent_gate_refused queue_hold download_started download_complete page_capture viewer_capture
     provider_drive_epoch_started provider_drive_epoch_result sign_in_shared
     institutional_effect_authorized institutional_effect_result'''.split())
 REASONS = set('''bind_deadline reservation_deadline provider_permission_missing
@@ -61,6 +66,15 @@ MODEL_FIELDS = dict(
     kind=set('click type select open goto save_pdf scroll wait back done blocked'.split()),
     blocker=set('no_access sign_in challenge payment terms not_found other'.split()),
     refusal=set('invalid_decision not_v1_action source_unavailable private_address'.split()))
+# protocol.ViewerCapturePayload: how papio saves the response of a signed PDF viewer.
+VIEWER_MECHANISMS = {'stream_capture', 'download_rule'}
+# What a model action asks for. A scroll or a wait need not change the page.
+ACTION_GROUPS = dict(click='control', type='control', select='control',
+                     open='navigation', goto='navigation', back='navigation', save_pdf='save')
+# Browser reports that end the silence of a drive. A page capture does not.
+ACTIVITY = set('''error auth_pending auth_returned challenge_cleared provider_outcome agent_admission
+    agent_gate_refused agent_decision_requested download_started download_complete viewer_capture
+    provider_drive_epoch_started provider_drive_epoch_result institutional_effect_result'''.split())
 REPORT_LABELS = (set('''decision request_stale request_unavailable request_exhausted request_unknown
     request_without_result provider_permission_missing provider_permission_lost permission_yielded
     queued_only offer_without_ack drive_without_decision download_without_decision no_offer
@@ -125,6 +139,8 @@ def classify(kind, detail):
         return event, {'reason': closed(detail, reason=QUEUE_HOLDS).get('reason', 'unknown')}
     if event == 'download_complete' and 'download_id' not in detail:
         return 'adoption_event', {}
+    if event == 'viewer_capture':
+        return event, closed(detail, mechanism=VIEWER_MECHANISMS)
     fields = {k: detail[k] for k in ('requires_auth', 'bound', 'effect_in_flight', 'backend_available')
               if isinstance(detail.get(k), bool)}
     fields.update(closed(detail, code=REASONS, reason=REASONS, outcome=REASONS, gate=REASONS))
@@ -231,6 +247,44 @@ def queued_only(report, timeline, end_ms):
     return rows
 
 
+def queue_holds(records, end_ms):
+    """Follow each queue condition until a later event replaced it.
+
+    A hold that nothing replaced is only the last report. The events do not say
+    whether that condition still applied when the job or the run ended.
+    """
+    holds = []
+    for (number, predecessor), events in sorted(records.items()):
+        current = None
+        for ms, kind, detail in events:
+            if kind == 'browser.queue_hold':
+                by = 'queue_hold'
+            elif kind == 'browser.handoff_offered':
+                by = 'new_offer'
+            elif kind == 'job.retry_requested':
+                by = 'retry_requested'
+            elif kind == 'browser.job_accept' and classify(kind, detail)[0] == 'driving':
+                by = 'driving'
+            elif kind == 'job.transition' and detail.get('to') != 'awaiting_human':
+                by = 'cancelled' if detail.get('to') == 'cancelled' else 'job_moved'
+            else:
+                continue
+            if current is not None:
+                current['until_ms'] = ms
+                if by == 'cancelled':
+                    current['status'] = 'open_at_cancel'
+                else:
+                    current.update(status='superseded', evidence='recorded', by=by)
+                current = None
+            if by == 'queue_hold':
+                current = dict(job=number, ms=ms, reason=classify(kind, detail)[1]['reason'],
+                               status='open_at_run_end', evidence='unknown', until_ms=end_ms)
+                if predecessor:
+                    current['predecessor'] = True
+                holds.append(current)
+    return holds
+
+
 def paced_opens(timeline, claims):
     """Show the browser claims that were open at some point before each paced open."""
     opens = [e for e in timeline if e['event'] == 'paced_open']
@@ -252,7 +306,7 @@ class Attempt:
         self.parts = [self.part(ms, False)]
 
     def part(self, ms, drive):
-        return dict(ms=ms, drive=drive, reasons=[], requests=[], gates=[],
+        return dict(ms=ms, drive=drive, reasons=[], requests=[], gates=[], quiet=True,
                     earlier_reasons=drive and bool(self.reasons_for_offer))
 
 
@@ -283,6 +337,80 @@ def part_stage(part):
     return None
 
 
+def part_findings(part, until_ms, may_be_silent):
+    """Name what one drive's events show, and what they leave open.
+
+    A decision is not proof that the browser ran it. `*_page_unchanged` says
+    that the next observation was the same document with the same content. A
+    changed page proves neither a navigation nor an effect of the action, so
+    it stays on the request as `next_observation` and is not a finding.
+    """
+    if part.get('download') == 'complete':
+        return []
+    found = []
+
+    def add(ms, name, evidence, **more):
+        found.append(dict(ms=ms, finding=name, evidence=evidence, **more))
+
+    groups, save = {}, None
+    for request in part['requests']:
+        if 'refusal' in request:
+            # papio refused the model's answer. No publisher refused anything.
+            add(request['result_ms'], 'answer_refused', 'recorded', refusal=request['refusal'])
+        if request.get('outcome') != 'decision':
+            continue
+        kind = request.get('kind')
+        if kind in ('save_pdf', 'done'):
+            save = request['result_ms']
+        after = request.get('next_observation', 'unknown')
+        if kind in ACTION_GROUPS and after != 'changed':
+            groups.setdefault((ACTION_GROUPS[kind], after), []).append(request['result_ms'])
+    for (group, after), times in groups.items():
+        add(times[0], f'{group}_page_{after}', 'unknown' if after == 'unknown' else 'recorded', count=len(times))
+
+    model_refusal = False
+    for gate in part['gates']:
+        if gate['gate'] != 'model_blocked':
+            continue
+        blocker = gate.get('blocker', 'unknown')
+        if blocker == 'no_access':
+            model_refusal = True
+            add(gate['ms'], 'access_refused_model', 'recorded')
+        elif blocker in ('other', 'unknown'):
+            add(gate['ms'], 'blocker_' + blocker, 'unknown',
+                **{k: gate[k] for k in ('previous_action', 'previous_page') if k in gate})
+        else:
+            add(gate['ms'], 'blocker_named', 'recorded', blocker=blocker)
+
+    outcome = part.get('outcome')
+    if outcome == 'no_entitlement':
+        # The browser repeats the model's no_access as this same outcome.
+        if not model_refusal:
+            add(part['outcome_ms'], 'access_refused_browser', 'recorded')
+    elif outcome == 'native_viewer_download_required':
+        add(part['outcome_ms'], 'viewer_download_required', 'recorded')
+    elif outcome:
+        # ui_changed, for example, does not say that access was refused.
+        add(part['outcome_ms'], 'other_outcome', 'unknown' if outcome == 'unknown' else 'recorded', outcome=outcome)
+
+    if part.get('download') == 'started':
+        add(part['started_ms'], 'download_without_completion', 'unknown')
+    elif 'viewer_capture' in part:
+        add(part['viewer_ms'], 'viewer_capture_without_download', 'unknown', mechanism=part['viewer_capture'])
+    elif save is not None and outcome != 'native_viewer_download_required':
+        add(save, 'download_or_viewer_unknown', 'unknown')
+
+    if (part['drive'] and part['quiet'] and may_be_silent and
+            not (part['requests'] or part['gates'] or outcome or part.get('download'))):
+        # A repeated worker reason is not recorded, so this can be a false silence.
+        repeated = dict(reason_may_repeat=True) if part['earlier_reasons'] else {}
+        captured = part.get('captured_ms')
+        add(part['ms'] if captured is None else captured,
+            'silent_without_capture' if captured is None else 'silent_after_capture', 'unknown',
+            until_ms=until_ms, **repeated)
+    return sorted(found, key=lambda f: f['ms'])
+
+
 def collect_attempts(records):
     """Assign each model event to the attempt that owns it, not to the newest one.
 
@@ -290,12 +418,16 @@ def collect_attempts(records):
     the job. The drive tuple and the request ID name the attempt they describe.
     """
     attempts, owners, requests = [], {}, {}
+    # By permit: the newest request and its revision. By request: the one before it.
+    newest, before = {}, {}
     for ms, kind, detail in records:
         if not attempts:
             attempts.append(Attempt(ms))
         current = attempts[-1]
         event = kind.removeprefix('browser.')
         key = (detail.get('drive_attempt_id'), detail.get('ordinal'))
+        if event in ACTIVITY:
+            owners.get(key, current).parts[-1]['quiet'] = False
         if kind == 'job.retry_requested':
             current.end, current.end_ms = 'retry', ms
             current.retry = closed(detail, reason=REASONS).get('reason', 'unknown')
@@ -320,6 +452,15 @@ def collect_attempts(records):
             request = dict(ms=ms)
             if type(detail.get('decision_number')) is int:
                 request['number'] = detail['decision_number']
+            permit, revision = detail.get('permit_id'), detail.get('observation_revision')
+            if isinstance(permit, str):
+                previous, seen = newest.get(permit, (None, None))
+                if previous is not None:
+                    before[detail.get('request_id')] = previous
+                    if isinstance(seen, str) and isinstance(revision, str):
+                        # The revision covers the document, its address and its content.
+                        previous['next_observation'] = 'unchanged' if seen == revision else 'changed'
+                newest[permit] = request, revision
             current.parts[-1]['requests'].append(request)
             requests[detail.get('request_id')] = (request, current)
         elif event == 'agent_decision_completed':
@@ -350,6 +491,10 @@ def collect_attempts(records):
             else:
                 reason = closed(detail, gate=GATES).get('gate', 'unknown')
                 gate = dict(ms=ms, gate=reason, **closed(detail, blocker=MODEL_FIELDS['blocker']))
+                previous = before.get(detail.get('request_id'))
+                if gate.get('blocker') == 'other' and previous is not None:
+                    gate.update(previous_action=previous.get('kind', 'unknown'),
+                                previous_page=previous.get('next_observation', 'unknown'))
                 if part.get('download') == 'complete':
                     # Bytes already landed, so this gate did not stop the paper.
                     gate['after_download'] = True
@@ -360,15 +505,21 @@ def collect_attempts(records):
             part = current.parts[-1]
             if event == 'error' and detail.get('code') in BLOCKING_ERRORS:
                 part['reasons'].append(dict(ms=ms, reason=detail['code']))
+            elif event == 'page_capture':
+                part.update(captured_ms=ms, quiet=True)
+            elif event == 'viewer_capture':
+                part.update(viewer_ms=ms, viewer_capture=closed(
+                    detail, mechanism=VIEWER_MECHANISMS).get('mechanism', 'unknown'))
             elif event == 'download_started':
                 part.setdefault('download', 'started')
+                part.setdefault('started_ms', ms)
             elif event == 'download_complete' and detail.get('download_id') is not None:
                 if part.get('download') != 'complete':
                     part.update(download='complete', download_ms=ms)
             elif event in ('auth_pending', 'auth_returned'):
                 part['sign_in'] = 'returned' if event == 'auth_returned' else 'pending'
             elif event == 'provider_outcome':
-                part['outcome'] = closed(detail, outcome=REASONS).get('outcome', 'unknown')
+                part.update(outcome=closed(detail, outcome=REASONS).get('outcome', 'unknown'), outcome_ms=ms)
     return attempts
 
 
@@ -383,8 +534,8 @@ def describe_attempt(attempt, end_ms):
         if not part['drive']:
             attempt.unclear.add('evidence_without_drive')
             drive['driving_accept'] = False
-        drive.update((k, part[k]) for k in ('reasons', 'requests', 'gates', 'download', 'sign_in', 'outcome')
-                     if part.get(k))
+        drive.update((k, part[k]) for k in ('reasons', 'requests', 'gates', 'viewer_capture', 'download',
+                                            'sign_in', 'outcome') if part.get(k))
         stages.append(stage)
         drives.append(drive)
     last, stopped = attempt.parts[-1], end_ms if attempt.end_ms is None else attempt.end_ms
@@ -392,6 +543,12 @@ def describe_attempt(attempt, end_ms):
             not (last['gates'] or last.get('outcome') or last.get('download') == 'complete')):
         # The run ended before this drive could finish or time out.
         attempt.unclear.add('cut_off')
+    findings = []
+    for part, following in itertools.zip_longest(attempt.parts, attempt.parts[1:]):
+        # The last drive is not silent if the job settled or the run cut it off.
+        may_be_silent = following is not None or (
+            attempt.end in (None, 'retry', 'cancelled') and 'cut_off' not in attempt.unclear)
+        findings += part_findings(part, stopped if following is None else following['ms'], may_be_silent)
     if stages:
         stage = min(stages, key=lambda s: MODEL_STAGES.index(s[0]))
     elif not attempt.offers and not attempt.accepts and attempt.end in FINISHED - {'cancelled'}:
@@ -414,6 +571,8 @@ def describe_attempt(attempt, end_ms):
         result['unclear'] = sorted(attempt.unclear)
     if drives:
         result['drives'] = drives
+    if findings:
+        result['findings'] = findings
     return result
 
 
@@ -451,17 +610,22 @@ def model_admission(report, records, end_ms):
         if label:
             paper['report_label'] = label if label in REPORT_LABELS else 'unknown'
         papers.append(dict(paper, attempts=attempts))
-    stages, reasons, gates, unclear = {}, Counter(), Counter(), Counter()
+    stages, reasons, gates, unclear, findings = {}, Counter(), Counter(), Counter(), {}
     for paper in papers:
         stages.setdefault(paper['stage'], []).append(paper['job'])
         for attempt in paper['attempts']:
             reasons[f"{attempt['stage']}:{attempt['why']}"] += 1
             unclear.update(attempt.get('unclear', ()))
+            for name in {f['finding'] for f in attempt.get('findings', ())}:
+                jobs = findings.setdefault(name, [])
+                if paper['job'] not in jobs:
+                    jobs.append(paper['job'])
             for drive in attempt.get('drives', ()):
                 gates.update(g['gate'] + (':after_download' if g.get('after_download') else '')
                              for g in drive.get('gates', ()))
     return dict(papers=papers, summary=dict(
         jobs_by_stage=stages, attempts=reasons, gates=gates, unclear=unclear,
+        jobs_by_finding=dict(sorted(findings.items())),
         decision_hidden_by_report=[p['job'] for p in papers
                                    if p['stage'] == 'model_decided' and p['when'] != 'report_attempt']))
 
@@ -554,7 +718,8 @@ def trace(report, database):
     end_ms = round((end-start).total_seconds()*1000)
     return dict(schema=1, jobs=len(index), rows=len(counts), rows_without_job_id=unsubmitted,
                 events=timeline, snapshot_differences=differences,
-                queued_only=queued_only(report, timeline, end_ms), drives=slot_use(timeline),
+                queued_only=queued_only(report, timeline, end_ms), queue_holds=queue_holds(records, end_ms),
+                drives=slot_use(timeline),
                 model_admission=model_admission(report, records, end_ms),
                 claims=claims, paced_opens=paced_opens(timeline, claims),
                 run_queued_only=[i for i, c in enumerate(counts, 1) if c['queued'] and not c['driving']],
@@ -575,6 +740,10 @@ def show_job(result, number):
         fields = ' '.join(f'{k}={v}' for k, v in event.items() if k not in ('ms', 'job', 'event'))
         print(f"{at:11} {at-previous:10}  {event['event']} {fields}".rstrip())
         previous = at
+    for hold in result['queue_holds']:
+        if hold['job'] == number:
+            by = f" by {hold['by']}" if 'by' in hold else ''
+            print(f"hold at {hold['ms']} ms: {hold['reason']}, {hold['status']}{by} at {hold['until_ms']} ms")
     for paper in result['model_admission']['papers']:
         if paper['job'] != number:
             continue
@@ -586,6 +755,9 @@ def show_job(result, number):
                   f"{attempt['ms']}..{attempt['end_ms']} ms, end={attempt['end']}{unclear}")
             for drive in attempt.get('drives', ()):
                 print(f"    drive at {drive['ms']} ms: {drive['stage']} ({drive['why']})")
+            for finding in attempt.get('findings', ()):
+                fields = ''.join(f' {k}={v}' for k, v in finding.items() if k not in ('ms', 'finding', 'evidence'))
+                print(f"    finding at {finding['ms']} ms: {finding['finding']} [{finding['evidence']}]{fields}")
 
 
 if __name__ == '__main__':

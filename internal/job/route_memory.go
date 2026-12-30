@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"papio/internal/store"
+	"papio/internal/work"
 )
 
 // PublisherFirstEventKind records the one publisher-first DOI offer a job
@@ -47,6 +49,20 @@ const (
 // nothing.
 const publisherRefusalOutcome = "no_entitlement"
 
+const (
+	// publisherRefusalLifetime bounds how long a refusal reorders the refused
+	// work's routes while no library PDF confirms it. A refusal can be a lapsed
+	// session or an embargo, so it expires sooner than a validated delivery
+	// (routeProofLifetime).
+	publisherRefusalLifetime = 7 * 24 * time.Hour
+	// libraryFirstWorks is how many distinct works must show the library
+	// delivering what the publisher refused before their prefix goes
+	// library-first. Entitlement differs between titles of one registrant, so
+	// one work speaks only for itself. The cost of waiting is one more
+	// publisher attempt, with the library still its fallback.
+	libraryFirstWorks = 2
+)
+
 // RouteMemoryKey scopes route memory: one institution profile (its configured
 // name, "default" for the unnamed profile) and one DOI registrant prefix.
 type RouteMemoryKey struct {
@@ -83,11 +99,23 @@ func (k RouteMemoryKey) valid() bool {
 }
 
 // LibraryFirst reports whether route memory puts the library route first for
-// key: the newest witness whose route produced a validated main artifact
-// records a library route that followed a publisher refusal. A newer
-// validated publisher-first witness clears it. The read starts from the
-// witness index; the only job history it reads is one job's events between
-// its witness and its artifact.
+// a work of key. It only orders the two routes: the publisher stays the
+// library's fallback, so no memory can take away the one route that works.
+// The strongest recent evidence decides:
+//
+//  1. the newest validated delivery of this exact work, by either route;
+//  2. a publisher refusal of this exact work by a job that has no PDF;
+//  3. for the prefix, libraryFirstWorks distinct works that the library
+//     delivered after a refusal, with no newer validated publisher delivery.
+//
+// Deliveries count for routeProofLifetime and unconfirmed refusals for
+// publisherRefusalLifetime. A library delivery also needs its refusal to be
+// that recent, because the refusal is the reason to skip the publisher. A
+// library-first job writes no new library witness, so the publisher is tried
+// again when the evidence expires. Evidence from before the profile's current
+// revision counts for nothing. The read starts from the witness index; the
+// only job history it reads is one job's events between its witness and its
+// artifact.
 //
 // The artifact counts for the witness's route only when the route produced
 // it: the browser delivered it (an adopted browser download, not a fetched
@@ -100,31 +128,66 @@ func (k RouteMemoryKey) valid() bool {
 // and not from the library. An explicit open-access delivery contradicts
 // either witness. A resolver-selected service cannot prove publisher-first
 // success, even if the browser started on the publisher.
-func (js *Store) LibraryFirst(ctx context.Context, key RouteMemoryKey) (bool, error) {
+func (js *Store) LibraryFirst(ctx context.Context, key RouteMemoryKey, w work.Work) (bool, error) {
 	if !key.valid() {
 		return false, nil
 	}
-	var route string
-	err := js.S.DB().QueryRowContext(ctx, `SELECT w.route FROM route_memory_witnesses w
-		JOIN jobs j ON j.id = w.job_id
-		JOIN job_artifacts a ON a.job_id = w.job_id AND a.role = 'main' AND a.artifact_sha256 = j.artifact_sha256
-		JOIN candidates c ON c.id = a.candidate_id AND c.job_id = w.job_id
-		WHERE w.institution_profile = ? AND w.doi_prefix = ? AND a.identity_result IN ('pass','user_confirmed')
-		AND c.source = 'browser' AND a.created_at >= w.updated_at
-		AND c.browser_route IS NOT 'oa'
-		AND (w.route <> ? OR c.browser_route IS NOT 'resolver')
-		AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = w.job_id AND e.at > w.updated_at AND e.at <= a.created_at AND (
-			e.kind = 'job.retry_requested'
-			OR (e.kind = 'job.transition' AND json_extract(e.detail_json, '$.to') = ?)
-			OR (e.kind = 'browser.direct_route' AND json_extract(e.detail_json, '$.phase') = 'offered')))
-		ORDER BY a.created_at DESC, w.job_id DESC LIMIT 1`, key.Profile, key.DOIPrefix, routeWitnessPublisherFirst, StateResolving).Scan(&route)
-	if errors.Is(err, sql.ErrNoRows) {
+	doi, err := work.NormalizeDOI(w.DOI)
+	if err != nil {
 		return false, nil
 	}
+	now := time.Now()
+	until := store.FormatTime(now)
+	provenSince := store.FormatTime(now.Add(-routeProofLifetime))
+	refusedSince := store.FormatTime(now.Add(-publisherRefusalLifetime))
+	rows, err := js.S.DB().QueryContext(ctx, `WITH witnesses AS (
+			SELECT w.job_id, w.route, w.updated_at, i.value AS doi, i.value = ? AS exact,
+				j.artifact_sha256 IS NOT NULL AS has_pdf,
+				(SELECT a.created_at FROM job_artifacts a
+					JOIN candidates c ON c.id = a.candidate_id AND c.job_id = w.job_id
+					WHERE a.job_id = w.job_id AND a.role = 'main' AND a.artifact_sha256 = j.artifact_sha256
+					AND a.identity_result IN ('pass','user_confirmed')
+					AND c.source = 'browser' AND a.created_at >= w.updated_at
+					AND c.browser_route IS NOT 'oa'
+					AND (w.route <> ? OR c.browser_route IS NOT 'resolver')
+					AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = w.job_id AND e.at > w.updated_at AND e.at <= a.created_at AND (
+						e.kind = 'job.retry_requested'
+						OR (e.kind = 'job.transition' AND json_extract(e.detail_json, '$.to') = ?)
+						OR (e.kind = 'browser.direct_route' AND json_extract(e.detail_json, '$.phase') = 'offered')))
+				) AS proven_at
+			FROM route_memory_witnesses w
+			JOIN jobs j ON j.id = w.job_id
+			JOIN identifiers i ON i.work_request_id = j.work_request_id AND i.kind = 'doi'
+			WHERE w.institution_profile = ? AND w.doi_prefix = ?
+			AND NOT EXISTS (SELECT 1 FROM institution_profiles p WHERE p.configured_name = w.institution_profile
+				AND p.tombstoned_at IS NULL AND p.updated_at > w.updated_at))
+		SELECT route, doi, exact FROM witnesses
+		WHERE (proven_at BETWEEN ? AND ? AND (route = ? OR updated_at >= ?))
+		OR (exact AND NOT has_pdf AND route = ? AND updated_at BETWEEN ? AND ?)
+		ORDER BY exact DESC, proven_at DESC, updated_at DESC, job_id DESC`,
+		doi, routeWitnessPublisherFirst, StateResolving, key.Profile, key.DOIPrefix,
+		provenSince, until, routeWitnessPublisherFirst, provenSince,
+		routeWitnessLibraryAfterRefusal, refusedSince, until)
 	if err != nil {
 		return false, err
 	}
-	return route == routeWitnessLibraryAfterRefusal, nil
+	defer rows.Close()
+	delivered := make(map[string]struct{}, libraryFirstWorks)
+	for rows.Next() {
+		var route, witnessed string
+		var exact bool
+		if err := rows.Scan(&route, &witnessed, &exact); err != nil {
+			return false, err
+		}
+		if exact || route == routeWitnessPublisherFirst {
+			return route == routeWitnessLibraryAfterRefusal, nil
+		}
+		delivered[witnessed] = struct{}{}
+		if len(delivered) == libraryFirstWorks {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // RouteFallbackAwaitingBrowser reports whether the job's current attempt is a

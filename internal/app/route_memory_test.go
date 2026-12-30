@@ -73,10 +73,18 @@ func firstRouteOf(t *testing.T, jobs *job.Store, jobID string) (detail string, p
 	return actions[0].Detail, publisherFirst, libraryFirst
 }
 
-// teachLibraryFirst runs one job through a publisher refusal and a library
+// teachLibraryFirst teaches route memory the library-first order for doi's
+// registrant prefix, which takes two distinct works.
+func teachLibraryFirst(t *testing.T, svc *Service, jobs *job.Store, requestID, doi string) {
+	t.Helper()
+	deliverAfterRefusal(t, svc, jobs, requestID, doi)
+	deliverAfterRefusal(t, svc, jobs, requestID+"_second", doi+".second")
+}
+
+// deliverAfterRefusal runs one job through a publisher refusal and a library
 // PDF that the browser delivered and validation accepted, which is what
 // route memory learns from.
-func teachLibraryFirst(t *testing.T, svc *Service, jobs *job.Store, requestID, doi string) {
+func deliverAfterRefusal(t *testing.T, svc *Service, jobs *job.Store, requestID, doi string) {
 	t.Helper()
 	ctx := context.Background()
 	row := exhaustRouteMemoryJob(t, svc, jobs, requestID, "example", "", &protocol.Identifiers{DOI: doi})
@@ -151,6 +159,34 @@ func TestRouteMemoryPutsTheLibraryFirstOnlyForItsProfileAndPrefix(t *testing.T) 
 			row := exhaustRouteMemoryJob(t, svc, jobs, fmt.Sprintf("wr_route_memory_%d", i), tc.resolver, tc.mode, tc.ids)
 			assertFirstRoute(t, jobs, row.ID, tc.wantLibraryFirst, tc.wantPublisherFirst)
 		})
+	}
+}
+
+// A new request for a work that the publisher just refused starts at the
+// library. The publisher keeps its turn, because the refusal may be stale and
+// the publisher may be the only route that has the paper.
+func TestRecentRefusalReordersTheSameWorkAndKeepsThePublisher(t *testing.T) {
+	ctx := context.Background()
+	svc, jobs := routeMemoryService(t)
+	const doi = "10.1016/j.refused.2026.07"
+	refused := exhaustRouteMemoryJob(t, svc, jobs, "wr_route_memory_refused", "example", "", &protocol.Identifiers{DOI: doi})
+	assertFirstRoute(t, jobs, refused.ID, false, true)
+	if fell, err := jobs.FallBackFromPublisherFirstHandoff(ctx, refused.ID, InstitutionalOpenURLHandoffDetail, "no_entitlement"); err != nil || !fell {
+		t.Fatalf("publisher refusal fallback=%v err=%v", fell, err)
+	}
+	if err := jobs.Cancel(ctx, refused.ID, job.TerminalReasonCancelledByUser); err != nil {
+		t.Fatal(err)
+	}
+
+	sibling := exhaustRouteMemoryJob(t, svc, jobs, "wr_route_memory_sibling", "example", "", &protocol.Identifiers{DOI: "10.1016/j.sibling.2026.08"})
+	assertFirstRoute(t, jobs, sibling.ID, false, true)
+	again := exhaustRouteMemoryJob(t, svc, jobs, "wr_route_memory_again", "example", "", &protocol.Identifiers{DOI: doi})
+	assertFirstRoute(t, jobs, again.ID, true, false)
+	if fell, err := jobs.FallBackToPublisherAfterLibraryFirst(ctx, again.ID, InstitutionalOpenURLHandoffDetail, "no_entitlement"); err != nil || !fell {
+		t.Fatalf("library refusal fallback=%v err=%v", fell, err)
+	}
+	if actions := handoffActionsForJob(t, jobs, again.ID); len(actions) == 0 || actions[len(actions)-1].Detail != job.PublisherFirstHandoffDetail {
+		t.Fatalf("handoff actions = %+v, want the publisher route", actions)
 	}
 }
 

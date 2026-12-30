@@ -375,6 +375,138 @@ class TraceTest(unittest.TestCase):
             ('ended', 450, 'job_accept', {}), ('ended', 460, 'provider_outcome', dict(outcome='ui_changed'))])
         self.assertEqual([p['attempts'][0].get('unclear') for p in papers], [None, ['cut_off'], ['cut_off'], None])
 
+    @staticmethod
+    def decisions(job, *steps):
+        """List a request and its answer for each (second, page, answer) of one permit."""
+        events = []
+        for i, (second, page, answer) in enumerate(steps, 1):
+            ids = dict(permit_id='private-permit-' + job, request_id=f'private-{job}-{i}',
+                       observation_revision=page and 'private-' + page)
+            events += [(job, second, 'agent_decision_requested', dict(ids, decision_number=i)),
+                       (job, second, 'agent_decision_completed', dict(dict(outcome='decision'), **ids, **answer))]
+        return events
+
+    @staticmethod
+    def names(attempt):
+        return [(f['finding'], f['evidence']) for f in attempt.get('findings', [])]
+
+    def test_findings_keep_a_blocked_attempt_apart_from_the_silent_retry(self):
+        papers, summary = self.model_run([('a', 500)], [
+            ('a', 10, 'job_accept', {}), ('a', 11, 'page_capture', dict(host='private')),
+            ('a', 12, 'agent_admission', self.on('a', reason='loop_started')),
+            *self.decisions('a', (13, 'one', dict(kind='click', control='private')),
+                            (60, 'one', dict(kind='blocked', blocker='other'))),
+            ('a', 61, 'agent_gate_refused', self.on('a', gate='model_blocked', blocker='other',
+                                                    request_id='private-a-2')),
+            ('a', 62, 'provider_outcome', dict(outcome='ui_changed', detail='private')),
+            ('a', 63, 'job.retry_requested', dict(reason='oa_handoff_fallback')),
+            ('a', 80, 'job_accept', {}), ('a', 90, 'page_capture', {}),
+            # The late result belongs to the first attempt and does not end the silence.
+            ('a', 91, 'provider_drive_epoch_result', self.on('a', outcome='unknown')),
+            ('a', 590, 'job.transition', dict(to='cancelled'))])
+        first, second = papers[0]['attempts']
+        self.assertEqual(first['findings'], [
+            dict(ms=13_000, finding='control_page_unchanged', evidence='recorded', count=1),
+            dict(ms=61_000, finding='blocker_other', evidence='unknown', previous_action='click',
+                 previous_page='unchanged'),
+            dict(ms=62_000, finding='other_outcome', evidence='recorded', outcome='ui_changed')])
+        self.assertEqual(second['findings'], [
+            dict(ms=90_000, finding='silent_after_capture', evidence='unknown', until_ms=590_000)])
+        self.assertEqual(summary['jobs_by_finding'], {name: [1] for name in (
+            'blocker_other', 'control_page_unchanged', 'other_outcome', 'silent_after_capture')})
+
+    def test_findings_separate_controls_navigation_and_saves(self):
+        jobs = ['changed', 'same', 'saves', 'legacy', 'landed']
+        papers, _ = self.model_run([(job, 500) for job in jobs], [(job, 10, 'job_accept', {}) for job in jobs] + [
+            *self.decisions('changed', (11, 'one', dict(kind='click')), (12, 'two', dict(kind='wait'))),
+            *self.decisions('same', (11, 'one', dict(kind='goto')), (12, 'one', dict(kind='select')),
+                            (13, 'one', dict(kind='wait'))),
+            *self.decisions('saves', (11, 'one', dict(kind='save_pdf')), (12, 'one', dict(kind='save_pdf')),
+                            (13, 'one', dict(kind='save_pdf'))),
+            # An older record has no revision, so it cannot show an unchanged page.
+            *self.decisions('legacy', (11, None, dict(kind='click')), (12, None, dict(kind='wait'))),
+            *self.decisions('landed', (11, 'one', dict(kind='click')), (12, 'one', dict(kind='save_pdf'))),
+            ('landed', 13, 'download_complete', dict(download_id=1))])
+        attempts = [p['attempts'][0] for p in papers]
+        self.assertEqual([self.names(a) for a in attempts], [
+            [],
+            [('navigation_page_unchanged', 'recorded'), ('control_page_unchanged', 'recorded')],
+            [('save_page_unchanged', 'recorded'), ('save_page_unknown', 'unknown'),
+             ('download_or_viewer_unknown', 'unknown')],
+            [('control_page_unknown', 'unknown')],
+            []])
+        self.assertEqual(attempts[2]['findings'][0]['count'], 2)
+        self.assertEqual(attempts[0]['drives'][0]['requests'][0]['next_observation'], 'changed')
+
+    def test_findings_name_who_reported_a_refusal(self):
+        jobs = ['browser', 'model', 'answer', 'payment', 'future']
+
+        def blocked(job, blocker):
+            return job, 12, 'agent_gate_refused', self.on(job, gate='model_blocked', blocker=blocker)
+
+        papers, _ = self.model_run([(job, 500) for job in jobs], [(job, 10, 'job_accept', {}) for job in jobs] + [
+            ('browser', 12, 'provider_outcome', dict(outcome='no_entitlement')),
+            # The browser turns the model's no_access into the same outcome.
+            blocked('model', 'no_access'), ('model', 13, 'provider_outcome', dict(outcome='no_entitlement')),
+            *self.decisions('answer', (11, 'one', dict(outcome='unavailable', kind='goto', refusal='source_unavailable'))),
+            blocked('payment', 'payment'), blocked('future', 'private')])
+        self.assertEqual([self.names(p['attempts'][0]) for p in papers], [
+            [('access_refused_browser', 'recorded')], [('access_refused_model', 'recorded')],
+            [('answer_refused', 'recorded')], [('blocker_named', 'recorded')], [('blocker_unknown', 'unknown')]])
+
+    def test_findings_separate_downloads_from_viewers(self):
+        jobs = ['started', 'capture', 'person', 'both']
+        viewer = ('viewer_capture', dict(mechanism='stream_capture', adapter_id='private'))
+        papers, _ = self.model_run([(job, 500) for job in jobs], [(job, 10, 'job_accept', {}) for job in jobs] + [
+            ('started', 11, 'download_started', dict(download_id=1, filename='private')),
+            ('capture', 11, *viewer),
+            ('person', 11, 'provider_outcome', dict(outcome='native_viewer_download_required')),
+            ('both', 11, *viewer), ('both', 12, 'download_complete', dict(download_id=2))])
+        attempts = [p['attempts'][0] for p in papers]
+        self.assertEqual([self.names(a) for a in attempts], [
+            [('download_without_completion', 'unknown')], [('viewer_capture_without_download', 'unknown')],
+            [('viewer_download_required', 'recorded')], []])
+        self.assertEqual(attempts[3]['drives'][0]['viewer_capture'], 'stream_capture')
+
+    def test_silence_needs_a_drive_that_had_time_to_report(self):
+        jobs = ['no_capture', 'repeat', 'answered', 'cut_off', 'settled']
+        papers, _ = self.model_run([(job, 500) for job in jobs], [
+            ('no_capture', 10, 'job_accept', {}),
+            ('repeat', 10, 'job_accept', {}),
+            ('repeat', 11, 'agent_admission', self.on('repeat', reason='adapter_selected')),
+            ('repeat', 200, 'job_accept', {}), ('repeat', 201, 'page_capture', {}),
+            ('answered', 10, 'job_accept', {}), ('answered', 11, 'page_capture', {}), ('answered', 12, 'auth_pending', {}),
+            ('cut_off', 550, 'job_accept', {}), ('cut_off', 551, 'page_capture', {}),
+            ('settled', 10, 'job_accept', {}), ('settled', 11, 'page_capture', {}),
+            ('settled', 12, 'job.transition', dict(to='ready'))])
+        self.assertEqual([p['attempts'][0].get('findings', []) for p in papers], [
+            [dict(ms=10_000, finding='silent_without_capture', evidence='unknown', until_ms=600_000)],
+            [dict(ms=201_000, finding='silent_after_capture', evidence='unknown', until_ms=600_000,
+                  reason_may_repeat=True)],
+            [], [], []])
+
+    def test_superseded_queue_holds_name_the_event_that_replaced_them(self):
+        def hold(reason):
+            return 'queue_hold', dict(reason=reason)
+
+        cancelled = ('job.transition', dict(to='cancelled'))
+        result = self.queue_run([('a', 500), ('b', 500), ('c', 500)], [
+            ('a', 1, *hold('drive_slot')), ('a', 2, *hold('presence')), ('a', 3, 'handoff_offered', {}),
+            ('a', 4, *hold('presence')), ('a', 5, 'job_accept', dict(disposition='queued')),
+            ('a', 6, 'job_accept', {}), ('a', 7, *hold('effect_lane')), ('a', 8, 'job.retry_requested', {}),
+            ('a', 9, *hold('private')), ('a', 590, *cancelled),
+            ('b', 10, *hold('pause')),
+            ('c', 11, *hold('sign_in')), ('c', 12, 'job.transition', dict(to='ready')), ('c', 13, *cancelled)])
+        self.assertEqual([(h['job'], h['reason'], h['status'], h.get('by'), h['evidence'], h['until_ms'])
+                          for h in result['queue_holds']], [
+            (1, 'drive_slot', 'superseded', 'queue_hold', 'recorded', 2_000),
+            (1, 'presence', 'superseded', 'new_offer', 'recorded', 3_000),
+            (1, 'presence', 'superseded', 'driving', 'recorded', 6_000),
+            (1, 'effect_lane', 'superseded', 'retry_requested', 'recorded', 8_000),
+            (1, 'unknown', 'open_at_cancel', None, 'unknown', 590_000),
+            (2, 'pause', 'open_at_run_end', None, 'unknown', 600_000),
+            (3, 'sign_in', 'superseded', 'job_moved', 'recorded', 12_000)])
+
     def test_corrected_job_keeps_its_predecessors_decision_apart(self):
         self.queue_run([('old', 500)], [
             ('old', 5, 'agent_decision_requested', dict(request_id='private')),

@@ -79,3 +79,61 @@ export class HandoffScheduler<Job extends object> {
     }
   }
 }
+
+interface PreparedSlot<Page extends object, Result> {
+  readonly page: Page;
+  readonly startedAt: number;
+  readonly result: Promise<Result | undefined>;
+  pending: boolean;
+  taken: boolean;
+  discarded: boolean;
+}
+
+/** One read-only result, read ahead for the job that drives next. It carries
+ * no authority: a lost, stale or late result costs one fresh read. */
+export class HandoffPreparation<Page extends object, Result> {
+  private slot: PreparedSlot<Page, Result> | undefined;
+
+  constructor(
+    private readonly now: () => number,
+    private readonly pendingMs: number,
+    private readonly resultMs: number,
+  ) {}
+
+  /** True once this page was read ahead, even when the result is spent. The
+   * same document is never read ahead twice. */
+  holds(matches: (page: Page) => boolean): boolean {
+    return this.slot !== undefined && matches(this.slot.page);
+  }
+
+  /** The page whose result can still be taken. */
+  usable(matches: (page: Page) => boolean): Page | undefined {
+    const slot = this.slot;
+    if (slot === undefined || slot.taken || !matches(slot.page) ||
+        this.now() - slot.startedAt >= (slot.pending ? this.pendingMs : this.resultMs)) return undefined;
+    return slot.page;
+  }
+
+  start(page: Page, read: () => Promise<Result>): void {
+    const slot: PreparedSlot<Page, Result> = {
+      page, startedAt: this.now(), pending: true, taken: false, discarded: false,
+      result: read().catch(() => undefined).finally(() => { slot.pending = false; }),
+    };
+    this.slot = slot;
+  }
+
+  /** Spend the result once, joining a read that is still in flight. */
+  async take(page: Page): Promise<Result | undefined> {
+    const slot = this.slot;
+    if (slot === undefined || this.usable(held => held === page) === undefined) return undefined;
+    slot.taken = true;
+    const result = await slot.result;
+    return slot.discarded ? undefined : result;
+  }
+
+  discard(matches: (page: Page) => boolean): void {
+    if (this.slot === undefined || !matches(this.slot.page)) return;
+    this.slot.discarded = true;
+    this.slot = undefined;
+  }
+}

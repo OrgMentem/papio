@@ -121,7 +121,8 @@ type Options struct {
 	// ParkSettle is how long a job observed in awaiting_human or needs_review
 	// must stay there before the run believes it. Those states are not
 	// terminal and the daemon advances out of them, so recording the first
-	// sighting counts successes as human stops.
+	// sighting counts successes as human stops. A stop that definitivePark
+	// proves needs at most defaultParkSettle.
 	ParkSettle time.Duration
 	// Force submits even when the daemon already holds a live job for the
 	// work. Without it such a work is skipped and disclosed, because
@@ -145,6 +146,10 @@ var (
 	// Windows overlap because a single loop drives every job, so confirming
 	// every park in a thirty-work cohort costs one extra minute overall
 	// rather than one per work.
+	//
+	// It also caps the wait for a definitive park. A longer ParkSettle gives
+	// queued and signed-in browser work time to finish; a 15-minute window
+	// spent 912s on an identity review that only a person could answer.
 	defaultParkSettle = time.Minute
 	// reconcileTimeout bounds the read that names the job a lost submit
 	// response may have committed.
@@ -767,10 +772,12 @@ func requestIDSafe(s string) bool {
 // report counted a success as part of the human wall it exists to measure.
 // An instrument that misreports in the direction of its own thesis is worse
 // than no instrument, so the parked observation is confirmed before it is
-// believed.
+// believed. Unchanged evidence of a human-only stop is confirmed sooner; see
+// definitivePark.
 func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, parkSettle time.Duration) {
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
+	watches := make(map[*Result]*parkWatch)
 	for {
 		remaining := 0
 		for _, row := range pending {
@@ -802,6 +809,7 @@ func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, 
 				case !settled:
 					// Left a parking state on its own, or never reached one.
 					row.parkedSince = time.Time{}
+					delete(watches, row)
 					remaining++
 				case !parking(detail.Job.State):
 					row.finish(now, outcome, detail)
@@ -813,7 +821,12 @@ func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, 
 					if row.parkedSince.IsZero() {
 						row.parkedSince = now
 					}
-					if now.Sub(row.parkedSince) >= parkSettle {
+					watch := watches[row]
+					if watch == nil {
+						watch = &parkWatch{}
+						watches[row] = watch
+					}
+					if watch.observe(now, detail) >= defaultParkSettle || now.Sub(row.parkedSince) >= parkSettle {
 						row.finish(now, outcome, detail)
 						continue
 					}
