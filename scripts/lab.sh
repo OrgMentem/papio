@@ -26,6 +26,6 @@ for input in src tools icons node_modules; do ln -s "$PWD/extension/$input" "$LA
 cp extension/{manifest.json,build.ts} "$LAB_ROOT/extension/"
 (cd "$LAB_ROOT/extension" && env -i HOME="$LAB_ROOT" PATH="$PATH" bun --no-install build.ts)
 rm "$LAB_ROOT/extension/"{src,tools,node_modules,build.ts}
-go test -race -p 2 -count=1 -v ./dev/lab "$@" -lab-root="$LAB_ROOT"
+go test -race -p 2 -count=1 -timeout 30m -v ./dev/lab "$@" -lab-root="$LAB_ROOT"
 # go test exits zero even if -run selected no test or no matching subtest.
 [[ -f "$LAB_ROOT/completed" ]] || { echo 'No acquisition ran. Check -run and LAB_BATCH.' >&2; exit 1; }

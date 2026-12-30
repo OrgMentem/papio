@@ -36,6 +36,32 @@ paper starts at an OpenURL handoff that needs no sign-in. The lab checks
 that the daemon reaches `ready`, accepts the identity and records the
 expected file digest. Traffic counts cover the paper routes only.
 
+Run the queue cases after a change to handoff offers, drive slots or
+sign-in waits. They take about 10 minutes, longer on a loaded machine.
+
+```sh
+scripts/lab.sh -run '^TestQueue$'
+scripts/lab.sh -run '^TestQueue$/^away$'
+```
+
+Each case mixes papers that can finish with a slow publisher, a refusal
+and a site without permission. The daemon may open one paper by itself,
+so only the queue can move the others.
+
+- `return`: a sign-in ends on the library's page. The returned paper must
+  drive before the waiting papers, and every other paper must follow.
+- `away`: a sign-in ends on the publisher and the browser reports an idle
+  operator. Papers that need the session must wait, then drive when the
+  operator returns. Here `queued` with no drive is a deliberate hold.
+- `wall`: nobody finishes the sign-in. Papers that need none must finish,
+  and no second sign-in may open.
+
+The log gives the drive order, the permit counts and the worker's own
+state: session evidence, sign-in wall, presence and each paper's status.
+A run that never confirms the sign-in, or then reads the library as signed
+out, fails as invalid. A `validation_error` stall means that the PDF
+checker ran out of time. Check the machine's load before you blame the queue.
+
 The resolver and publisher run on loopback. The browser proxy rejects
 other destinations. The lab turns off graphics acceleration and background
 throttling in its own Chrome process. It does not reproduce the delays

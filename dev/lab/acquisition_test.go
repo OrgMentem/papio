@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -73,10 +74,55 @@ func bundle(t *testing.T, root string) (string, string) {
 	b, err := os.ReadFile(path + "/manifest.json")
 	must(t, err)
 	must(t, json.Unmarshal(b, &manifest))
-	manifest["host_permissions"] = []string{"https://resolver.test/*", "https://publisher.test/*"}
-	delete(manifest, "optional_host_permissions")
+	manifest["host_permissions"] = []string{"https://resolver.test/*", "https://publisher.test/*", "https://idp.test/*"}
+	manifest["optional_host_permissions"] = []string{"https://ungranted.test/*"}
 	writeJSON(t, path+"/manifest.json", manifest)
 	return path, string(id)
+}
+
+// watch reports the worker's own queue state, which the daemon never sees.
+// The database says only that a paper was queued, not why it waits. It must
+// not use a timer: that would keep the worker awake. away replaces the
+// browser's idle API, and does poll, so the test can bring the operator back.
+func watch(t *testing.T, ext string, away bool) {
+	t.Helper()
+	var manifest map[string]any
+	b, err := os.ReadFile(ext + "/manifest.json")
+	must(t, err)
+	must(t, json.Unmarshal(b, &manifest))
+	manifest["background"] = map[string]any{"service_worker": "dist/lab.js", "type": "module"}
+	writeJSON(t, ext+"/manifest.json", manifest)
+	idle := ""
+	if away {
+		idle = `
+let operator = "idle";
+const listeners = [];
+chrome.idle.queryState = async () => operator;
+chrome.idle.onStateChanged.addListener = (listener) => listeners.push(listener);
+const poll = setInterval(async () => {
+  const now = await fetch("https://resolver.test/lab-operator").then(r => r.text()).catch(() => operator);
+  if (now === operator) return;
+  clearInterval(poll);
+  operator = now;
+  for (const listener of listeners) listener(now);
+}, 2000);`
+	}
+	must(t, os.WriteFile(ext+"/dist/lab-watch.js", []byte(idle+`
+let last = "";
+chrome.storage.session.onChanged.addListener(async ({ papio_state_v1: change }) => {
+  if (!change?.newValue) return;
+  const { activeJobs = [], authEvidenceByOrigin = {}, signInWallsByOrigin = {} } = change.newValue;
+  const body = JSON.stringify({
+    evidence: Object.keys(authEvidenceByOrigin).length, wall: Object.keys(signInWallsByOrigin).length,
+    presence: await chrome.idle.queryState(60),
+    jobs: activeJobs.map(j => [j.job_id, j.status, j.engagement_required ? "engage" : "", j.tab_id >= 0 ? "tab" : ""]),
+  });
+  if (body === last) return;
+  last = body;
+  fetch("https://resolver.test/lab-state", { method: "POST", body }).catch(() => {});
+});
+`), 0600))
+	must(t, os.WriteFile(ext+"/dist/lab.js", []byte("import \"./lab-watch.js\";\nimport \"./background.js\";\n"), 0600))
 }
 
 // Neither papio process needs IP access, even to local services.
@@ -134,14 +180,239 @@ func reportPermits(t *testing.T, db *store.Store) {
 // rewriting a manifest or launching a browser.
 var labRoot = flag.String("lab-root", "", "private build directory from scripts/lab.sh")
 
-func TestAcquisition(t *testing.T) {
-	root := *labRoot
+func setup(t *testing.T) (run context.Context, root, ext, id string) {
+	root = *labRoot
 	if root == "" {
 		t.Skip("run scripts/lab.sh")
 	}
 	run, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
-	ext, id := bundle(t, root)
+	t.Cleanup(stop)
+	ext, id = bundle(t, root)
+	return run, root, ext, id
+}
+
+// A lab owns one daemon and one browser, both private to this test.
+type lab struct {
+	ctx     context.Context
+	db      *store.Store
+	jobs    *job.Store
+	files   *artifact.Store
+	pending map[string]*fixture
+	mu      sync.Mutex // the server reads pending while a test submits
+	began   time.Time
+	present atomic.Bool // the synthetic operator, for watch(away)
+}
+
+// state logs one report from watch.
+func (l *lab) state(t *testing.T, r *http.Request) error {
+	var s struct {
+		Evidence, Wall int
+		Presence       string
+		Jobs           [][4]string
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&s); err != nil {
+		return err
+	}
+	var b strings.Builder
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, j := range s.Jobs {
+		if f := l.pending[j[0]]; f != nil {
+			fmt.Fprintf(&b, " %s=%s", strings.TrimPrefix(f.doi, doiPrefix), strings.TrimRight(strings.Join(j[1:], ","), ","))
+		}
+	}
+	t.Logf("%6.1fs worker evidence=%d wall=%d operator=%s%s", time.Since(l.began).Seconds(), s.Evidence, s.Wall, s.Presence, b.String())
+	return nil
+}
+
+// start queues every paper before the browser connects. Order is offer order.
+func start(t *testing.T, run context.Context, root, ext, id, name, extra string, queue []*fixture) *lab {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(run)
+	t.Cleanup(func() { cancel(nil) })
+	must(t, context.Cause(ctx))
+	home, err := os.MkdirTemp(root, name+"-")
+	must(t, err)
+	t.Cleanup(func() { must(t, os.RemoveAll(home)) })
+	profile := home + "/profile"
+	downloads := home + "/Downloads"
+	must(t, os.MkdirAll(downloads+"/papio", 0700))
+	writeJSON(t, profile+"/Default/Preferences", map[string]any{"download": map[string]any{"default_directory": downloads, "prompt_for_download": false}})
+	const host = "com.orgmentem.papio"
+	wrapper := fmt.Sprintf("#!/bin/sh\nexec /usr/bin/sandbox-exec -p '%s' '%s/papio-native-host' \"$@\"\n", policy, root)
+	must(t, os.WriteFile(home+"/host", []byte(wrapper), 0700))
+	writeJSON(t, profile+"/NativeMessagingHosts/"+host+".json", map[string]any{"name": host, "type": "stdio", "description": "lab", "path": home + "/host", "allowed_origins": []string{"chrome-extension://" + id + "/"}})
+	data := home + "/data"
+	must(t, os.Mkdir(data, 0700))
+	must(t, storetest.Seed(data))
+	cfg := fmt.Sprintf("access_mode = 'delegated'\ndata_dir = '%s'\n[notify]\nenabled = false\n[browser]\nextension_id = '%s'\nopenurl_base_url = '%s'\ndownload_adoption_root = '%s/papio'\n%s", data, id, resolver, downloads, extra)
+	must(t, os.WriteFile(home+"/config.toml", []byte(cfg), 0600))
+	db, err := store.Open(ctx, data)
+	must(t, err)
+	t.Cleanup(func() { must(t, db.Close()) })
+	files, err := artifact.New(data)
+	must(t, err)
+	jobs := &job.Store{S: db}
+	papers := collection{}
+	l := &lab{ctx: ctx, db: db, jobs: jobs, files: files, pending: map[string]*fixture{}, began: time.Now()}
+	for _, f := range queue {
+		if len(f.pdf) < pdf.MinimumPayloadBytes {
+			t.Fatalf("short fixture: %d bytes", len(f.pdf))
+		}
+		papers[f.doi] = f
+		if !f.late {
+			l.submit(t, f)
+		}
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "resolver.test" && r.URL.Path == "/lab-state" {
+			if err := l.state(t, r); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		if r.Host == "resolver.test" && r.URL.Path == "/lab-operator" {
+			state := "idle"
+			if l.present.Load() {
+				state = "active"
+			}
+			io.WriteString(w, state)
+			return
+		}
+		if err := papers.serve(w, r); err != nil {
+			t.Error(err)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(func() {
+		server.Close()
+		for _, f := range papers {
+			f.check(t)
+		}
+	})
+	pin := sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
+	launch(t, cancel, home, "/usr/bin/sandbox-exec", "-p", policy, root+"/papio", "daemon")
+	// The host must connect to this daemon, never race it to start one.
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		must(t, context.Cause(ctx))
+		conn, err := net.DialTimeout("unix", data+"/papio.sock", time.Second)
+		if err == nil {
+			must(t, conn.Close())
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lab daemon not ready: %v", err)
+		}
+	}
+	// Chrome cannot nest its own sandbox inside sandbox-exec on macOS.
+	// Reject non-fixture requests locally, including CONNECT and literal IPs.
+	var tunnels sync.WaitGroup
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || !fixtureHosts[r.Host] {
+			t.Logf("blocked %s %s", r.Method, r.Host)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		up, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer up.Close()
+		// Server.Close stops tracking a connection at Hijack.
+		tunnels.Add(1)
+		defer tunnels.Done()
+		client, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		closeTunnel := func() { client.Close(); up.Close() }
+		defer context.AfterFunc(t.Context(), closeTunnel)()
+		t.Logf("fixture CONNECT %s", r.Host)
+		fmt.Fprint(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		copied := make(chan struct{})
+		go func() { io.Copy(up, rw.Reader); up.Close(); close(copied) }()
+		io.Copy(client, up)
+		closeTunnel()
+		<-copied
+	}))
+	t.Cleanup(func() {
+		sink.Close()
+		tunnels.Wait()
+	})
+	launch(t, cancel, home, os.Getenv("LAB_CHROME"), "--headless=new", "--user-data-dir="+profile,
+		"--load-extension="+ext, "--disable-extensions-except="+ext, "--no-first-run",
+		"--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
+		"--disable-sync", "--disable-quic", "--proxy-server="+sink.URL,
+		"--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+		"--use-mock-keychain", "--password-store=basic",
+		// Keep headless renderers runnable when the Mac display sleeps.
+		"--disable-renderer-backgrounding", "--disable-background-timer-throttling",
+		"--disable-backgrounding-occluded-windows", "--disable-gpu",
+		"--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(pin[:]), "about:blank")
+	return l
+}
+
+// submit starts at the real handoff boundary. Never queue online discovery.
+func (l *lab) submit(t *testing.T, f *fixture) string {
+	t.Helper()
+	jid, err := l.jobs.CreateRequest(l.ctx, "wr_"+strings.TrimPrefix(f.doi, doiPrefix), work.Work{DOI: f.doi, Title: title}, "", "", job.Policy{AccessMode: config.ModeDelegated, DesiredVersion: "any", FetchMaxBytes: 1 << 20}, nil, job.PrincipalUnknown)
+	must(t, err)
+	states := []string{job.StateQueued, job.StateResolving, job.StateFetching, job.StateAwaitingHuman}
+	for i, s := range states[1:] {
+		must(t, l.jobs.Transition(l.ctx, jid, states[i], s, map[string]any{"reason": "institutional_handoff"}))
+	}
+	_, err = l.jobs.OpenHumanAction(l.ctx, jid, "openurl_handoff", "handoff available", job.Access(f.auth, ""))
+	must(t, err)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pending[jid] = f
+	return jid
+}
+
+// verify checks a ready job against the exact bytes its fixture served.
+func (l *lab) verify(t *testing.T, row *job.Row, f *fixture) string {
+	t.Helper()
+	want := fmt.Sprintf("%x", sha256.Sum256(f.pdf))
+	if row.ArtifactSHA256 != want {
+		t.Fatalf("wrong artifact %s", row.ArtifactSHA256)
+	}
+	a, err := l.jobs.GetArtifact(l.ctx, want)
+	must(t, err)
+	if a == nil {
+		t.Fatalf("%s missing artifact %s", f.doi, want)
+	}
+	must(t, l.files.Verify(want))
+	if a.IdentityResult != "pass" {
+		t.Fatalf("identity %s", a.IdentityResult)
+	}
+	return want
+}
+
+// settled waits for final receipts. Ready can precede them.
+func (l *lab) settled(t *testing.T, jobs int) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		var total, live, covered int
+		must(t, l.db.DB().QueryRowContext(l.ctx, `SELECT count(*), count(*) FILTER (WHERE status != 'settled'),
+			count(DISTINCT job_id) FROM effect_permits`).Scan(&total, &live, &covered))
+		if live == 0 {
+			if covered < jobs {
+				t.Fatalf("effect permits cover %d of %d jobs", covered, jobs)
+			}
+			t.Logf("effect_permits settled=%d outstanding=0", total)
+			break
+		}
+		if time.Now().After(deadline) {
+			reportPermits(t, l.db)
+			t.Fatalf("%d live effect permits after the runnable jobs finished", live)
+		}
+	}
+}
+
+func TestAcquisition(t *testing.T) {
+	run, root, ext, id := setup(t)
 	scenarios := []string{"direct", "redirect", "viewer"}
 	runs := scenarios
 	count := 1
@@ -155,186 +426,45 @@ func TestAcquisition(t *testing.T) {
 	}
 	for _, name := range runs {
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancelCause(run)
-			t.Cleanup(func() { cancel(nil) })
-			must(t, context.Cause(ctx))
-			home, err := os.MkdirTemp(root, name+"-")
-			must(t, err)
-			t.Cleanup(func() { must(t, os.RemoveAll(home)) })
-			profile := home + "/profile"
-			downloads := home + "/Downloads"
-			must(t, os.MkdirAll(downloads+"/papio", 0700))
-			writeJSON(t, profile+"/Default/Preferences", map[string]any{"download": map[string]any{"default_directory": downloads, "prompt_for_download": false}})
-			const host = "com.orgmentem.papio"
-			wrapper := fmt.Sprintf("#!/bin/sh\nexec /usr/bin/sandbox-exec -p '%s' '%s/papio-native-host' \"$@\"\n", policy, root)
-			must(t, os.WriteFile(home+"/host", []byte(wrapper), 0700))
-			writeJSON(t, profile+"/NativeMessagingHosts/"+host+".json", map[string]any{"name": host, "type": "stdio", "description": "lab", "path": home + "/host", "allowed_origins": []string{"chrome-extension://" + id + "/"}})
-			data := home + "/data"
-			must(t, os.Mkdir(data, 0700))
-			must(t, storetest.Seed(data))
-			cfg := fmt.Sprintf("access_mode = 'delegated'\ndata_dir = '%s'\n[notify]\nenabled = false\n[browser]\nextension_id = '%s'\nopenurl_base_url = '%s'\ndownload_adoption_root = '%s/papio'\n", data, id, resolver, downloads)
-			must(t, os.WriteFile(home+"/config.toml", []byte(cfg), 0600))
-			db, err := store.Open(ctx, data)
-			must(t, err)
-			t.Cleanup(func() { must(t, db.Close()) })
-			files, err := artifact.New(data)
-			must(t, err)
-			jobs := &job.Store{S: db}
-			papers := collection{}
-			pending := map[string]*fixture{}
+			var queue []*fixture
 			for i := range count {
 				scenario := name
 				if name == "batch" {
 					scenario = scenarios[i%len(scenarios)]
 				}
-				key := fmt.Sprintf("%s%02d", scenario, i)
-				doi := "10.9999/lab." + key
-				f := &fixture{name: scenario, doi: doi, pdf: paper(doi, 48), hits: map[string]int{}}
-				if len(f.pdf) < pdf.MinimumPayloadBytes {
-					t.Fatalf("short fixture: %d bytes", len(f.pdf))
-				}
-				papers[doi] = f
-				// Start at the real handoff boundary. Never queue online discovery.
-				jid, err := jobs.CreateRequest(ctx, "wr_"+key, work.Work{DOI: doi, Title: title}, "", "", job.Policy{AccessMode: config.ModeDelegated, DesiredVersion: "any", FetchMaxBytes: 1 << 20}, nil, job.PrincipalUnknown)
-				must(t, err)
-				states := []string{job.StateQueued, job.StateResolving, job.StateFetching, job.StateAwaitingHuman}
-				for i, s := range states[1:] {
-					must(t, jobs.Transition(ctx, jid, states[i], s, map[string]any{"reason": "institutional_handoff"}))
-				}
-				_, err = jobs.OpenHumanAction(ctx, jid, "openurl_handoff", "handoff available", job.Access(false, ""))
-				must(t, err)
-				pending[jid] = f
+				queue = append(queue, newFixture(scenario, i))
 			}
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if err := papers.serve(w, r); err != nil {
-					t.Error(err)
-					http.NotFound(w, r)
-				}
-			}))
-			t.Cleanup(func() {
-				server.Close()
-				for _, f := range papers {
-					f.check(t)
-				}
-			})
-			pin := sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
-			launch(t, cancel, home, "/usr/bin/sandbox-exec", "-p", policy, root+"/papio", "daemon")
-			// The host must connect to this daemon, never race it to start one.
-			for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-				must(t, context.Cause(ctx))
-				conn, err := net.DialTimeout("unix", data+"/papio.sock", time.Second)
-				if err == nil {
-					must(t, conn.Close())
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("lab daemon not ready: %v", err)
-				}
-			}
-			// Chrome cannot nest its own sandbox inside sandbox-exec on macOS.
-			// Reject non-fixture requests locally, including CONNECT and literal IPs.
-			var tunnels sync.WaitGroup
-			sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodConnect || (r.Host != "resolver.test:443" && r.Host != "publisher.test:443") {
-					t.Logf("blocked %s %s", r.Method, r.Host)
-					w.WriteHeader(http.StatusForbidden)
-					return
-				}
-				up, err := net.Dial("tcp", server.Listener.Addr().String())
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				defer up.Close()
-				// Server.Close stops tracking a connection at Hijack.
-				tunnels.Add(1)
-				defer tunnels.Done()
-				client, rw, err := w.(http.Hijacker).Hijack()
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				closeTunnel := func() { client.Close(); up.Close() }
-				defer context.AfterFunc(t.Context(), closeTunnel)()
-				t.Logf("fixture CONNECT %s", r.Host)
-				fmt.Fprint(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
-				copied := make(chan struct{})
-				go func() { io.Copy(up, rw.Reader); up.Close(); close(copied) }()
-				io.Copy(client, up)
-				closeTunnel()
-				<-copied
-			}))
-			t.Cleanup(func() {
-				sink.Close()
-				tunnels.Wait()
-			})
-			launch(t, cancel, home, os.Getenv("LAB_CHROME"), "--headless=new", "--user-data-dir="+profile,
-				"--load-extension="+ext, "--disable-extensions-except="+ext, "--no-first-run",
-				"--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
-				"--disable-sync", "--disable-quic", "--proxy-server="+sink.URL,
-				"--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-				"--use-mock-keychain", "--password-store=basic",
-				// Keep headless renderers runnable when the Mac display sleeps.
-				"--disable-renderer-backgrounding", "--disable-background-timer-throttling",
-				"--disable-backgrounding-occluded-windows", "--disable-gpu",
-				"--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(pin[:]), "about:blank")
+			l := start(t, run, root, ext, id, name, "", queue)
 			nextReport := time.Now().Add(25 * time.Second)
-			for deadline := time.Now().Add(75*time.Second + time.Duration(count)*15*time.Second); len(pending) > 0; time.Sleep(500 * time.Millisecond) {
-				must(t, context.Cause(ctx))
+			for deadline := time.Now().Add(75*time.Second + time.Duration(count)*15*time.Second); len(l.pending) > 0; time.Sleep(500 * time.Millisecond) {
+				must(t, context.Cause(l.ctx))
 				if time.Now().After(nextReport) {
-					reportPermits(t, db)
+					reportPermits(t, l.db)
 					nextReport = time.Now().Add(time.Minute)
 				}
-				for jid, f := range pending {
-					row, err := jobs.Get(ctx, jid)
+				for jid, f := range l.pending {
+					row, err := l.jobs.Get(l.ctx, jid)
 					must(t, err)
 					if row.State == job.StateReady {
-						want := fmt.Sprintf("%x", sha256.Sum256(f.pdf))
-						if row.ArtifactSHA256 != want {
-							t.Fatalf("wrong artifact %s", row.ArtifactSHA256)
-						}
-						a, err := jobs.GetArtifact(ctx, want)
-						must(t, err)
-						if a == nil {
-							t.Fatalf("%s missing artifact %s", f.doi, want)
-						}
-						must(t, files.Verify(want))
-						if a.IdentityResult != "pass" {
-							t.Fatalf("identity %s", a.IdentityResult)
-						}
-						delete(pending, jid)
+						want := l.verify(t, row, f)
+						delete(l.pending, jid)
 						nextReport = time.Now().Add(25 * time.Second)
-						t.Logf("%s ready sha256=%s remaining=%d", f.doi, want, len(pending))
+						t.Logf("%s ready sha256=%s remaining=%d", f.doi, want, len(l.pending))
 						continue
 					}
 					if time.Now().After(deadline) || row.TerminalReason != "" || row.State == job.StateNeedsReview {
-						events, err := jobs.Events(ctx, jid)
+						events, err := l.jobs.Events(l.ctx, jid)
 						must(t, err)
 						t.Errorf("%s state=%s events=%v", f.doi, row.State, events)
-						delete(pending, jid)
+						delete(l.pending, jid)
 					}
 				}
 			}
 			// Ready can precede the final receipt. Observe settlement without
 			// changing the lease or inferring a producer from the PDF.
 			if !t.Failed() {
-				for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-					var total, live, covered int
-					must(t, db.DB().QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE status != 'settled'),
-						count(DISTINCT job_id) FROM effect_permits`).Scan(&total, &live, &covered))
-					if live == 0 {
-						if covered != count {
-							t.Fatalf("effect permits cover %d of %d jobs", covered, count)
-						}
-						t.Logf("effect_permits settled=%d outstanding=0", total)
-						must(t, os.WriteFile(root+"/completed", nil, 0600))
-						break
-					}
-					if time.Now().After(deadline) {
-						reportPermits(t, db)
-						t.Fatalf("%d live effect permits after all jobs reached ready", live)
-					}
-				}
+				l.settled(t, count)
+				must(t, os.WriteFile(root+"/completed", nil, 0600))
 			}
 		})
 	}

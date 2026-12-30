@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"papio/internal/pdf"
 )
@@ -56,6 +57,15 @@ func TestSmallPaperRejected(t *testing.T) {
 	}
 }
 
+const doiPrefix = "10.9999/lab."
+
+var fixtureHosts = map[string]bool{"resolver.test:443": true, "publisher.test:443": true, "idp.test:443": true, "ungranted.test:443": true}
+
+func newFixture(name string, i int) *fixture {
+	doi := fmt.Sprintf("%s%s%02d", doiPrefix, name, i)
+	return &fixture{name: name, doi: doi, pdf: paper(doi, 48), hits: map[string]int{}}
+}
+
 type collection map[string]*fixture
 
 func (c collection) serve(w http.ResponseWriter, r *http.Request) error {
@@ -66,7 +76,11 @@ func (c collection) serve(w http.ResponseWriter, r *http.Request) error {
 	// any paper. It supplies neither an article nor evidence of sign-in.
 	if r.Host == "resolver.test" && r.RequestURI == "/" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, err := fmt.Fprint(w, "<!doctype html><title>Library</title>")
+		// Like a library app, an open page notices a sign-in in another tab.
+		// A stale page would read as signed out and withdraw the session.
+		_, err := fmt.Fprint(w, `<!doctype html><title>Library</title><a id="account" href="/account"></a><script>
+			const show = () => { account.textContent = document.cookie.includes("library=synthetic") ? "Sign out" : "Sign in" }
+			show(); setInterval(show, 200)</script>`)
 		return err
 	}
 	if r.URL.Path == "/favicon.ico" {
@@ -74,7 +88,7 @@ func (c collection) serve(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	doi := r.URL.Query().Get("doi")
-	if r.Host == "resolver.test" {
+	if r.Host == "resolver.test" && r.URL.Path != "/session" {
 		doi = strings.TrimPrefix(r.URL.Query().Get("rft_id"), "info:doi/")
 	}
 	f := c[doi]
@@ -132,8 +146,21 @@ func TestFixtureRejectsUnattributedAndBypassedDownloads(t *testing.T) {
 	}
 }
 
+func signedIn(r *http.Request) bool {
+	c, err := r.Cookie("library")
+	return err == nil && c.Value == "synthetic"
+}
+
+// auth sends the paper through the library's sign-in. signIn is how long the
+// synthetic person takes; zero means nobody ever finishes. hold delays the
+// article response, as a slow publisher does.
 type fixture struct {
 	name, doi string
+	auth      bool
+	late      bool // submitted by the test after the browser starts
+	signIn    time.Duration
+	direct    bool // the sign-in returns to the publisher, not the library
+	hold      time.Duration
 	pdf       []byte
 	mu        sync.Mutex
 	hits      map[string]int
@@ -141,6 +168,13 @@ type fixture struct {
 }
 
 func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/article" && f.hold > 0 {
+		select {
+		case <-time.After(f.hold):
+		case <-r.Context().Done():
+			return
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	route := r.Host + r.URL.Path
@@ -154,7 +188,35 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		status = 302
-		w.Header().Set("Location", publisher+"/article?doi="+f.doi)
+		w.Header().Set("Location", f.landing())
+		if f.auth && !signedIn(r) {
+			w.Header().Set("Location", "https://idp.test/login?doi="+f.doi)
+		}
+	case "idp.test/login":
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		refresh := ""
+		if f.signIn > 0 {
+			refresh = fmt.Sprintf(`<meta http-equiv="refresh" content="%d;url=https://resolver.test/session?doi=%s">`, int(f.signIn.Seconds()), f.doi)
+		}
+		body = []byte(`<!doctype html><title>Sign in</title>` + refresh + `<form method="post"><input name="username" autocomplete="username"><input type="password" name="password"><button>Sign in</button></form>`)
+	case "resolver.test/session":
+		if f.hits["GET idp.test/login 200"] == 0 {
+			status = 404
+			break
+		}
+		http.SetCookie(w, &http.Cookie{Name: "library", Value: "synthetic", Path: "/", Secure: true})
+		if f.direct {
+			status = 302
+			w.Header().Set("Location", f.landing())
+			break
+		}
+		// The library's own page proves the session. A publisher page alone
+		// must not release other papers.
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		body = []byte(fmt.Sprintf(`<!doctype html><title>Library</title><meta http-equiv="refresh" content="6;url=%s"><a href="/signout">Sign out</a>`, f.landing()))
+	case "ungranted.test/article":
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		body = []byte("<!doctype html><title>Article</title>")
 	case "publisher.test/article", "publisher.test/viewer":
 		if r.URL.Path == "/article" && f.hits["GET resolver.test/resolve 302"] == 0 {
 			status = 404
@@ -162,6 +224,11 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.URL.Path == "/viewer" && (f.name != "viewer" || f.hits["GET publisher.test/article 200"] == 0) {
 			status = 404
+			break
+		}
+		if f.name == "refused" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			body = []byte(fmt.Sprintf(`<!doctype html><title>%s</title><meta name="citation_doi" content="%s"><h1>%s</h1><p>Your institution does not have access to this article.</p><a href="/purchase">Purchase access</a>`, title, f.doi, title))
 			break
 		}
 		target := "/paper.pdf"
@@ -212,8 +279,30 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.bytes += n
 }
 
+func (f *fixture) landing() string {
+	if f.name == "ungranted" {
+		return "https://ungranted.test/article?doi=" + f.doi
+	}
+	return publisher + "/article?doi=" + f.doi
+}
+
+func (f *fixture) runnable() bool {
+	return f.name != "refused" && f.name != "ungranted" && f.name != "signin"
+}
+
 func (f *fixture) check(t *testing.T) {
 	t.Logf("%s traffic: %v response_body_bytes=%d", f.doi, f.hits, f.bytes)
+	if !f.runnable() {
+		if f.hits["GET publisher.test/paper.pdf 200"] != 0 {
+			t.Error("a blocked paper reached a PDF")
+		}
+		for key, n := range f.hits {
+			if n > 1 {
+				t.Errorf("repeated dispatch: %s x%d", key, n)
+			}
+		}
+		return
+	}
 	for _, key := range []string{"GET resolver.test/resolve 302", "GET publisher.test/article 200", "GET publisher.test/paper.pdf 200"} {
 		if f.hits[key] == 0 {
 			t.Errorf("missing %s", key)
