@@ -426,6 +426,10 @@ type Bridge struct {
 	// own queue and is NOT driving it. They are still offered; they are just
 	// not in flight, so they must not consume the outstanding-offer budget.
 	queuedOffers map[string]bool
+	// rediscovering are jobs an outcome sent back to resolving. The offer
+	// marks above still name the route that ended, so that a cancel reaches
+	// its tab; releaseRediscoveredOffers drops them when the job parks again.
+	rediscovering map[string]bool
 	// Only negotiated job_offer frames can yield. A permission park retains
 	// its surface and must not enter the tabless sign-in reoffer queue.
 	permissionOffers map[string]permissionOffer
@@ -1186,6 +1190,7 @@ func (b *Bridge) applyPromotion(transition arbitrationTransition, reason string)
 	}
 	b.offered = map[string]bool{}
 	b.queuedOffers = map[string]bool{}
+	b.rediscovering = nil
 	b.permissionOffers = nil
 	b.cancelSent = map[string]bool{}
 	b.cancelAnnounced = map[string]bool{}
@@ -1590,6 +1595,7 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 	b.materializationScheduleBlocked = false
 	b.materializationScheduleProcessed = false
 	offeredBefore := maps.Clone(b.offered)
+	rediscoveringBefore := maps.Clone(b.rediscovering)
 	permissionOffersBefore := maps.Clone(b.permissionOffers)
 	materializationOfferedBefore := maps.Clone(b.materializationOffered)
 	materializationTrackedBefore := maps.Clone(b.materializationTracked)
@@ -1608,6 +1614,7 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 		// failures as non-fatal and discards this reply, so roll back all
 		// in-memory staging that the browser never observed.
 		b.offered = offeredBefore
+		b.rediscovering = rediscoveringBefore
 		b.permissionOffers = permissionOffersBefore
 		b.materializationOffered = materializationOfferedBefore
 		b.materializationTracked = materializationTrackedBefore
@@ -4437,8 +4444,10 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 // The frame is job-level and uncorrelated, like job_reject, so it acts only
 // while the job is parked on an OA handoff: HTML from the institutional route,
 // a document delivery, or a late frame after the job moved on stays
-// diagnostic. An OA alternate found after the institutional route already
-// proved empty is never converted back to that route.
+// diagnostic. So does a frame that arrives before the browser began the
+// current route: it repeats the ending of the route before it. An OA alternate
+// found after the institutional route already proved empty is never converted
+// back to that route.
 func (b *Bridge) fallbackOAAfterNotPDF(ctx context.Context, jobID string) error {
 	if strings.TrimSpace(jobID) == "" {
 		return nil
@@ -4467,11 +4476,23 @@ func (b *Bridge) fallbackOAAfterNotPDF(ctx context.Context, jobID string) error 
 	if !oa {
 		return nil
 	}
-	if requeued, err := b.institutionalRouteRequeued(ctx, jobID); err != nil || requeued {
+	if awaiting, err := b.jobs.RouteFallbackAwaitingBrowser(ctx, jobID); err != nil || awaiting {
 		return err
 	}
-	fellBack, err := b.fallbackOAHandoff(ctx, jobID, "download_not_pdf")
-	if err != nil || !fellBack {
+	requeued, err := b.institutionalRouteRequeued(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	fellBack := false
+	if !requeued {
+		if fellBack, err = b.fallbackOAHandoff(ctx, jobID, "download_not_pdf"); err != nil {
+			return err
+		}
+	}
+	if !fellBack {
+		// No library route can follow. Exhaustion takes another open-access
+		// route, or settles a job whose library already proved empty.
+		_, err := b.leaveSpentOpenAccessRoute(ctx, jobID, "download_not_pdf", requeued)
 		return err
 	}
 	// The OA attempt is finished: retire its binding so no later claim, holder
@@ -5378,6 +5399,7 @@ func (b *Bridge) handleHello(sessionID string, p *protocol.HelloPayload) ([]json
 	b.materializationRecoveryPending = true
 	b.offered = map[string]bool{}
 	b.queuedOffers = map[string]bool{}
+	b.rediscovering = nil
 	b.permissionOffers = nil
 	b.cancelSent = map[string]bool{}
 	b.cancelAnnounced = map[string]bool{}
@@ -9343,6 +9365,11 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 			if handled, err := b.fallbackResolver(ctx, *rowForEvidence, p.Outcome); err != nil || handled {
 				return err
 			}
+			// Without a library, the refusal can be an open-access route's own.
+			// Rediscovery must not offer that route again.
+			if _, _, err := b.spendOpenAccessHandoff(ctx, jobID, p.Outcome); err != nil {
+				return err
+			}
 			if err := b.jobs.RecordNoEntitlementRequeue(ctx, jobID, p.Outcome); err != nil {
 				return err
 			}
@@ -9359,19 +9386,12 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 		// unavailable here. Such a job returns to resolving, where
 		// exhaustion re-derives the open-access handoff, or settles the job
 		// no_entitlement once no route remains. An open-access action that
-		// reported no entitlement leaves nothing, and parks terminally.
-		actions, err := b.jobs.ListOpenHumanActionsForJobs(ctx, []string{jobID})
+		// reported no entitlement leaves only the other open-access routes,
+		// and parks terminally when there is none.
+		openAccessReported, openAccessRemains, err := b.spendOpenAccessHandoff(ctx, jobID, p.Outcome)
 		if err != nil {
 			return err
 		}
-		openAccessReported := false
-		for _, action := range actions {
-			if action.Kind == handoffActionKind {
-				_, openAccessReported = app.OABrowserHandoffURL(action.Detail)
-				break
-			}
-		}
-		openAccessRemains := false
 		if !openAccessReported && b.svc != nil {
 			if openAccessRemains, err = b.svc.OpenAccessRouteRemains(ctx, jobID); err != nil {
 				return err
@@ -9393,6 +9413,9 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 		driveEnded := p.Outcome == "wrong_work" || p.Outcome == "native_viewer_download_required" || (!strings.Contains(lowerDetail, "captcha") && !strings.Contains(lowerDetail, "security"))
 		if driveEnded && p.Outcome != "native_viewer_download_required" {
 			if changed, err := b.fallbackBlockedHandoff(ctx, jobID, p.Outcome); err != nil || changed {
+				return err
+			}
+			if left, err := b.leaveSpentOpenAccessRoute(ctx, jobID, p.Outcome, false); err != nil || left {
 				return err
 			}
 		}
@@ -9927,7 +9950,100 @@ func (b *Bridge) leaveHandoff(ctx context.Context, jobID, to, reason string) err
 		}
 		return err
 	}
+	if to == job.StateResolving {
+		if b.rediscovering == nil {
+			b.rediscovering = map[string]bool{}
+		}
+		b.rediscovering[jobID] = true
+	}
 	return nil
+}
+
+// releaseRediscoveredOffers makes the next handoff of a rediscovered job a new
+// offer. The offer marks are per job, not per action, so the mark of the route
+// that ended withheld every later handoff for the rest of the holder session
+// (live 2026-12-30, an open-access handoff waited 15 minutes and never reached
+// the browser). It reads only the parked jobs poll already listed, so a job
+// that never parks again costs no query. The caller holds b.mu.
+func (b *Bridge) releaseRediscoveredOffers(awaiting []job.Row, handoffs []job.OpenHandoffJob) {
+	if len(b.rediscovering) == 0 {
+		return
+	}
+	release := func(id string) {
+		if !b.rediscovering[id] {
+			return
+		}
+		// An explicit open of the new handoff (focusPending) stays owed.
+		delete(b.offered, id)
+		delete(b.queuedOffers, id)
+		delete(b.materializationOffered, id)
+		delete(b.materializationTracked, id)
+		delete(b.cancelSent, id)
+		delete(b.cancelAnnounced, id)
+		delete(b.rediscovering, id)
+	}
+	for i := range awaiting {
+		release(awaiting[i].ID)
+	}
+	for i := range handoffs {
+		release(handoffs[i].Row.ID)
+	}
+}
+
+// spendOpenAccessHandoff records that the job's open handoff, when it is an
+// open-access route, failed. It reports whether it is one and whether the job
+// holds another open-access route.
+func (b *Bridge) spendOpenAccessHandoff(ctx context.Context, jobID, failure string) (openAccess, remains bool, err error) {
+	actions, err := b.jobs.ListOpenHumanActionsForJobs(ctx, []string{jobID})
+	if err != nil {
+		return false, false, err
+	}
+	for _, action := range actions {
+		if action.Kind != handoffActionKind {
+			continue
+		}
+		target, ok := app.OABrowserHandoffURL(action.Detail)
+		if !ok || b.svc == nil {
+			return ok, false, nil
+		}
+		remains, err = b.svc.SpendOpenAccessRoute(ctx, jobID, target, failure)
+		return true, remains, err
+	}
+	return false, false, nil
+}
+
+// leaveSpentOpenAccessRoute returns a delegated job to resolving when its
+// open-access browser route failed, no library route can follow, and another
+// open-access route remains. Exhaustion owns the choice of that route. With
+// settle the job leaves even when none remains, and exhaustion settles it.
+func (b *Bridge) leaveSpentOpenAccessRoute(ctx context.Context, jobID, failure string, settle bool) (bool, error) {
+	row, err := b.jobs.Get(ctx, jobID)
+	if err != nil {
+		return false, err
+	}
+	// A finished download still needs the parked job to adopt it.
+	if row.State != job.StateAwaitingHuman || hasSettledDownload(b.pendingDownloads, jobID) ||
+		b.cfg.EffectiveAccessMode(row.Policy.AccessMode) != config.ModeDelegated {
+		return false, nil
+	}
+	if base, ok := b.cfg.OpenURLBaseFor(row.Policy.Resolver); ok && base != "" {
+		if requeued, err := b.institutionalRouteRequeued(ctx, jobID); err != nil || !requeued {
+			return false, err
+		}
+	}
+	openAccess, remains, err := b.spendOpenAccessHandoff(ctx, jobID, failure)
+	if err != nil || !openAccess || !remains && !settle {
+		return false, err
+	}
+	b.retireFinishedProviderBinding(ctx, jobID, failure)
+	if err := b.resolveHandoff(ctx, jobID, "resolved"); err != nil {
+		return false, err
+	}
+	reason := "open_access_route_remains"
+	if !remains {
+		reason = "open_access_route_spent"
+	}
+	return true, b.leaveHandoff(ctx, jobID, job.StateResolving, reason)
 }
 
 // adopt resolves the reported download strictly under the job's adoption
@@ -12298,6 +12414,7 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 		log.Printf("papio: browser handoff poll unavailable: %v", err)
 		return nil, nil
 	}
+	b.releaseRediscoveredOffers(awaiting, handoffJobs)
 	b.materializationScheduleProcessed = true
 	if b.captureStore != nil {
 		activeLeases := make(map[string]struct{}, len(awaiting))
@@ -14289,7 +14406,7 @@ func (b *Bridge) offerLatched(
 		if event["kind"] == "job.retry_requested" {
 			detail, _ := event["detail"].(map[string]any)
 			switch stringDetail(detail, "reason") {
-			case "adapter_upgraded", "operator_redrive", job.LibKeyFallbackReason:
+			case "adapter_upgraded", "operator_redrive", job.LibKeyFallbackReason, job.OAAlternativeReason:
 				start = i + 1
 			}
 		}
@@ -14546,7 +14663,8 @@ func browserOfferHostMatches(offerHosts []string, latchHost string) bool {
 // providerDriveEpochSuppressed reports whether a generic epoch is already
 // started or terminal. A merely offered tuple still needs its job_offer frame
 // after a daemon/extension hello; suppressing that frame would strand legacy
-// ordinary handoffs.
+// ordinary handoffs. An open-access alternative is a new attempt: an epoch of
+// an earlier route on the same host says nothing about it.
 func providerDriveEpochSuppressed(events []map[string]any, domain string) bool {
 	domain = strings.TrimSpace(domain)
 	if domain == "" {
@@ -14563,6 +14681,10 @@ func providerDriveEpochSuppressed(events []map[string]any, domain string) bool {
 			stringDetail(detail, "revision"),
 		)
 		switch event["kind"] {
+		case "job.retry_requested":
+			if stringDetail(detail, "reason") == job.OAAlternativeReason {
+				current, started, result, successor = "", false, false, false
+			}
 		case "browser.provider_drive_epoch_offered":
 			if stringDetail(detail, "safety_domain") != domain ||
 				!validProviderDriveEpochTuple(stringDetail(detail, "drive_attempt_id"), int64(intDetail(detail, "ordinal")), stringDetail(detail, "strategy"), stringDetail(detail, "revision")) {
@@ -14755,7 +14877,7 @@ func (b *Bridge) providerDriveEpochForOffer(row job.Row, action job.HumanAction,
 			if event["kind"] == "job.retry_requested" {
 				detail, _ := event["detail"].(map[string]any)
 				switch stringDetail(detail, "reason") {
-				case "adapter_upgraded", "operator_redrive", job.PublisherFirstFallbackReason, job.LibKeyFallbackReason, job.OAFallbackReason:
+				case "adapter_upgraded", "operator_redrive", job.PublisherFirstFallbackReason, job.LibKeyFallbackReason, job.OAFallbackReason, job.OAAlternativeReason:
 					institutionalRetryPending = true
 				}
 			}
@@ -15075,7 +15197,8 @@ func (b *Bridge) fallbackOAHandoff(ctx context.Context, jobID, failure string) (
 			delete(b.materializationTracked, jobID)
 			return true, nil
 		}
-		if _, ok := app.OABrowserHandoffURL(action.Detail); !ok {
+		target, ok := app.OABrowserHandoffURL(action.Detail)
+		if !ok {
 			return false, nil
 		}
 		if !row.Work.HasInstitutionalIdentifier() {
@@ -15103,7 +15226,8 @@ func (b *Bridge) fallbackOAHandoff(ctx context.Context, jobID, failure string) (
 		if _, err := b.jobs.OpenHumanAction(ctx, jobID, handoffActionKind, detail, job.HandoffAccess(detail)); err != nil {
 			return false, err
 		}
-		if err := b.jobs.RecordEvent(ctx, jobID, "browser.oa_handoff_fallback", map[string]any{"reason": failure}); err != nil {
+		if err := b.jobs.RecordEvent(ctx, jobID, job.OAHandoffFallbackEvent,
+			map[string]any{"reason": failure, "route_key": job.OARouteKey(target)}); err != nil {
 			return false, err
 		}
 		delete(b.offered, jobID)

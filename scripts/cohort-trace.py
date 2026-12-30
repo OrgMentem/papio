@@ -37,7 +37,7 @@ REASONS = set('''bind_deadline reservation_deadline provider_permission_missing
     wrong_work terms_acceptance_required human_auth_required
     native_viewer_download_required adapter_upgraded operator_redrive
     explicit_publisher_retry publisher_first_fallback library_first_fallback
-    libkey_fallback oa_handoff_fallback resolver_fallback'''.split())
+    libkey_fallback oa_handoff_fallback oa_alternative resolver_fallback'''.split())
 # Closed names from internal/protocol/protocol.go and internal/acquisitionagent.
 ROUTES = set('adapter_selected service_selected service_no_entitlement generic_selected'.split())
 ADMISSION = ROUTES | set('''loop_started no_observation no_controls permission_missing

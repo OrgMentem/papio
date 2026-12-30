@@ -1634,6 +1634,14 @@ func (js *Store) RepairAwaitingHuman(ctx context.Context, jobID string, actionID
 func (js *Store) ParkWithHumanAction(ctx context.Context, jobID, from, to, actionKind, actionDetail string,
 	detail map[string]any, access AccessClassification, opts ...OpenHumanActionOption,
 ) error {
+	return js.parkWithHumanAction(ctx, jobID, from, to, actionKind, actionDetail, detail, access, nil, opts...)
+}
+
+// parkWithHumanAction is ParkWithHumanAction with an optional step that runs
+// first in the same transaction. before must use tx only.
+func (js *Store) parkWithHumanAction(ctx context.Context, jobID, from, to, actionKind, actionDetail string,
+	detail map[string]any, access AccessClassification, before func(tx *sql.Tx, now string) error, opts ...OpenHumanActionOption,
+) error {
 	if !allowed[from][to] {
 		return fmt.Errorf("%w: %s -> %s not allowed", ErrConflict, from, to)
 	}
@@ -1652,6 +1660,11 @@ func (js *Store) ParkWithHumanAction(ctx context.Context, jobID, from, to, actio
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if before != nil {
+		if err := before(tx, now); err != nil {
+			return err
+		}
+	}
 	if _, err := js.OpenHumanActionTx(ctx, tx, jobID, actionKind, actionDetail, now, access, opts...); err != nil {
 		return err
 	}

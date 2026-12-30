@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2098,13 +2099,120 @@ func (s *Service) enrich(ctx context.Context, row *job.Row, anchor job.Submitted
 // oaBrowserHintEventKind durably records — without the bearer URL — that some
 // earlier pass identified a browser-eligible OA candidate. Candidate rows and
 // events retain only redacted URLs (see the oaBrowserURL comment in
-// fetchCandidates), so the event carries only the candidate's url_key; the
-// live URL is re-derived from a later pass's own live map, never stored.
+// fetchCandidates), so the event carries only the candidate's url_key and the
+// route_key of the address the browser would open (job.OARouteKey); the live
+// URL is re-derived from a later pass's own live map, never stored.
 const oaBrowserHintEventKind = "job.oa_browser_hint"
 
-// recoverOABrowserHint re-derives the OA URL a previous pass discovered from
-// the url_key a job.oa_browser_hint event recorded, resolved against THIS
-// pass's live map. Candidates only ever fetch on a pass where
+// oaRouteWithheldEventKind records an untried open-access route that got no
+// browser offer because the search had closed (oaBrowserRoutes.closed), so the
+// cost of that rule can be counted. It carries the same keys and no URL.
+const oaRouteWithheldEventKind = "job.oa_route_withheld"
+
+// oaBrowserHint is one recorded browser-eligible open-access route.
+type oaBrowserHint struct {
+	urlKey, routeKey string
+	// spent serves records older than route_key only: a fallback without a
+	// key ended every route hinted before it.
+	spent bool
+}
+
+// oaBrowserRoutes is a job's record of its open-access browser routes: each
+// distinct one a pass found, best rank first, and those the browser already
+// tried without a PDF. A tried route is not offered again until the operator
+// retries or redrives the job or an adapter upgrade restores it.
+//
+// closed ends the search for more routes until the same reset. It is set once
+// rediscovery has offered an alternative to a failed route: each later failure
+// then uses up one of the recorded routes. Without it, a source that signs its
+// links lists an untried address on every pass and the job never settles. The
+// cost is an address that a source first lists after that pass.
+type oaBrowserRoutes struct {
+	hints  []oaBrowserHint
+	spent  map[string]bool
+	closed bool
+}
+
+func (r *oaBrowserRoutes) hinted(routeKey string) bool {
+	return slices.ContainsFunc(r.hints, func(h oaBrowserHint) bool { return h.routeKey == routeKey })
+}
+
+// offerable reports whether the browser may still be sent to a route.
+func (r *oaBrowserRoutes) offerable(routeKey string) bool {
+	return !r.spent[routeKey] && (!r.closed || r.hinted(routeKey))
+}
+
+// remains reports whether a recorded route is still untried.
+func (r *oaBrowserRoutes) remains() bool {
+	return slices.ContainsFunc(r.hints, func(h oaBrowserHint) bool { return !h.spent && !r.spent[h.routeKey] })
+}
+
+func (s *Service) oaBrowserRoutes(ctx context.Context, jobID string) (oaBrowserRoutes, error) {
+	routes := oaBrowserRoutes{spent: map[string]bool{}}
+	// A withheld route's candidate row is already settled, so no later pass
+	// notes it again: the reset that reopens the search must restore it.
+	var withheld []oaBrowserHint
+	events, err := s.Jobs.Events(ctx, jobID)
+	if err != nil {
+		return routes, err
+	}
+	for _, event := range events {
+		detail, _ := event["detail"].(map[string]any)
+		routeKey, _ := detail["route_key"].(string)
+		switch kind, _ := event["kind"].(string); kind {
+		case oaBrowserHintEventKind:
+			urlKey, _ := detail["url_key"].(string)
+			routes.hints = append(routes.hints, oaBrowserHint{urlKey: urlKey, routeKey: routeKey})
+		case oaRouteWithheldEventKind:
+			urlKey, _ := detail["url_key"].(string)
+			withheld = append(withheld, oaBrowserHint{urlKey: urlKey, routeKey: routeKey})
+		case oaHandoffFallbackEventKind, job.OARouteSpentEvent:
+			if routeKey != "" {
+				routes.spent[routeKey] = true
+				continue
+			}
+			for i := range routes.hints {
+				routes.hints[i].spent = true
+			}
+		case "job.retry_requested":
+			reason, _ := detail["reason"].(string)
+			if reason == job.OAAlternativeReason {
+				routes.closed = true
+				continue
+			}
+			if !resetsRetryBudget(event) && reason != "operator_redrive" && reason != "adapter_upgraded" {
+				continue
+			}
+			routes.closed = false
+			clear(routes.spent)
+			for i := range routes.hints {
+				routes.hints[i].spent = false
+			}
+			for _, hint := range withheld {
+				if !routes.hinted(hint.routeKey) {
+					routes.hints = append(routes.hints, hint)
+				}
+			}
+			withheld = nil
+		}
+	}
+	return routes, nil
+}
+
+// oaBrowserTarget is the address an open-access browser handoff for this
+// candidate would open, or empty when it has none.
+func oaBrowserTarget(candidate resolver.Candidate) string {
+	if candidate.AccessBasis != resolver.AccessOpen {
+		return ""
+	}
+	return browserURLFor(candidate)
+}
+
+// liveURL re-derives the OA URL a previous pass discovered from the keys a
+// job.oa_browser_hint event recorded, resolved against THIS pass's live map.
+// Any source that lists the address now can supply it.
+//
+// Candidates only ever fetch on a pass where
 // NextPendingCandidate hands one back; once the one OA candidate is marked
 // invalid it never will again, so isOABrowserBlocked is never reconsulted and
 // a purely in-memory oaBrowserURL forgot it on every later pass. That sent
@@ -2113,22 +2221,23 @@ const oaBrowserHintEventKind = "job.oa_browser_hint"
 // extension drive slots pinned, zero terminal outcomes. A hint whose url_key
 // this pass's resolve() no longer produced is unusable and must fall through
 // to the ordinary institutional path, not reuse a stale URL.
-func (s *Service) recoverOABrowserHint(ctx context.Context, jobID string, live map[string]resolver.Candidate) string {
-	events, err := s.Jobs.Events(ctx, jobID)
-	if err != nil {
+func (r *oaBrowserRoutes) liveURL(live map[string]resolver.Candidate) string {
+	if len(r.hints) == 0 {
 		return ""
 	}
-	for i := len(events) - 1; i >= 0; i-- {
-		if kind, _ := events[i]["kind"].(string); kind != oaBrowserHintEventKind {
-			continue
+	targets := make(map[string]string, len(live))
+	for _, candidate := range live {
+		if target := oaBrowserTarget(candidate); target != "" {
+			targets[job.OARouteKey(target)] = target
 		}
-		detail, _ := events[i]["detail"].(map[string]any)
-		urlKey, _ := detail["url_key"].(string)
-		if urlKey == "" {
-			continue
+	}
+	for _, hint := range r.hints {
+		routeKey := hint.routeKey
+		if routeKey == "" {
+			routeKey = job.OARouteKey(oaBrowserTarget(live[hint.urlKey]))
 		}
-		if candidate, ok := live[urlKey]; ok && candidate.AccessBasis == resolver.AccessOpen && browserURLFor(candidate) != "" {
-			return browserURLFor(candidate)
+		if target := targets[routeKey]; target != "" && !hint.spent && !r.spent[routeKey] {
+			return target
 		}
 	}
 	return ""
@@ -2289,12 +2398,49 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 	manual := false
 	manualRequiresAuth := false
 	// Candidate rows and events retain only redacted URLs. oaBrowserURL is
-	// seeded from any durable hint a prior pass left (recoverOABrowserHint)
+	// seeded from any durable hint a prior pass left (oaBrowserRoutes.liveURL)
 	// so a pass whose pending queue is already empty still knows about a
 	// browser-eligible OA candidate found earlier, then kept live only
 	// through this pass and recorded in the local handoff action if the job
 	// exhausts.
-	oaBrowserURL := s.recoverOABrowserHint(ctx, row.ID, live)
+	oaRoutes, err := s.oaBrowserRoutes(ctx, row.ID)
+	if err != nil {
+		return err
+	}
+	oaBrowserURL := oaRoutes.liveURL(live)
+	// noteOARoute records each distinct browser-eligible OA route once, so a
+	// route that fails later still leaves the others to try, and keeps the
+	// first untried one for this pass. A route found after the search closed
+	// is recorded as withheld instead. Only keys are stored — never the URL
+	// itself, which is a bearer URL.
+	noteOARoute := func(stored *job.Candidate, candidate resolver.Candidate) error {
+		target := oaBrowserTarget(candidate)
+		if target == "" {
+			return nil
+		}
+		routeKey := job.OARouteKey(target)
+		if !oaRoutes.hinted(routeKey) {
+			if oaRoutes.closed && oaRoutes.spent[routeKey] {
+				return nil
+			}
+			kind := oaBrowserHintEventKind
+			if oaRoutes.closed {
+				kind = oaRouteWithheldEventKind
+			}
+			if err := s.Jobs.RecordEvent(ctx, row.ID, kind,
+				map[string]any{"url_key": stored.URLKey, "route_key": routeKey}); err != nil {
+				return err
+			}
+			if oaRoutes.closed {
+				return nil
+			}
+			oaRoutes.hints = append(oaRoutes.hints, oaBrowserHint{urlKey: stored.URLKey, routeKey: routeKey})
+		}
+		if oaBrowserURL == "" && oaRoutes.offerable(routeKey) {
+			oaBrowserURL = target
+		}
+		return nil
+	}
 	libKeyTried := false
 	hopTried := false
 	landingSeeds := make([]landingSeed, 0, 1)
@@ -2321,11 +2467,8 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 		if candidate.AccessBasis != resolver.AccessOpen {
 			return nil
 		}
-		if target := browserURLFor(candidate); oaBrowserURL == "" && target != "" {
-			oaBrowserURL = target
-			if err := s.Jobs.RecordEvent(ctx, row.ID, oaBrowserHintEventKind, map[string]any{"url_key": stored.URLKey}); err != nil {
-				return err
-			}
+		if err := noteOARoute(stored, candidate); err != nil {
+			return err
 		}
 		if candidate.Landing != "" && !seenLanding[candidate.Landing] {
 			seenLanding[candidate.Landing] = true
@@ -2443,7 +2586,12 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			continue
 		}
 		if !candidate.Direct {
-			manual = true
+			// A landing page the browser already tried, or one found after the
+			// search closed, is not a manual route: another source listing it
+			// must not park the job on it.
+			if target := oaBrowserTarget(candidate); target == "" || oaRoutes.offerable(job.OARouteKey(target)) {
+				manual = true
+			}
 			// Whether that manual route needs a sign-in is decided here, where
 			// the candidate's access basis is still in hand; the park below has
 			// only the flag. An open-access landing page can be fetched by a
@@ -2458,14 +2606,12 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			// and route it to the OA browser handoff below instead of a
 			// dead-end manual_download. Paywalled landing pages keep the manual
 			// route (or the institutional handoff exhaustedCandidates builds).
-			if target := browserURLFor(candidate); oaBrowserURL == "" && candidate.AccessBasis == resolver.AccessOpen && target != "" {
-				oaBrowserURL = target
-				// Non-direct rows become skipped below and never re-enter the
-				// pending queue. Preserve the route across an unrelated retry,
-				// with the same fresh-URL requirement as a blocked direct PDF.
-				if err := s.Jobs.RecordEvent(ctx, row.ID, oaBrowserHintEventKind, map[string]any{"url_key": stored.URLKey}); err != nil {
-					return err
-				}
+			//
+			// Non-direct rows become skipped below and never re-enter the
+			// pending queue. Preserve the route across an unrelated retry,
+			// with the same fresh-URL requirement as a blocked direct PDF.
+			if err := noteOARoute(stored, candidate); err != nil {
+				return err
 			}
 			if err := s.Jobs.MarkCandidate(ctx, stored.ID, "skipped"); err != nil {
 				return err
@@ -2624,13 +2770,11 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			}
 			s.observeFetchAttempt(ctx, attempt, class, detail)
 			s.observeRateLimit(ctx, err)
-			if oaBrowserURL == "" && isOABrowserBlocked(candidate, err) {
-				oaBrowserURL = browserURLFor(candidate)
+			if isOABrowserBlocked(candidate, err) {
 				// Durable so a later pass whose pending queue is already
 				// empty still knows this candidate is browser-recoverable OA
-				// (see recoverOABrowserHint). Only url_key is stored — never
-				// the URL itself, which is a bearer URL.
-				if err := s.Jobs.RecordEvent(ctx, row.ID, oaBrowserHintEventKind, map[string]any{"url_key": stored.URLKey}); err != nil {
+				// (see oaBrowserRoutes.liveURL).
+				if err := noteOARoute(stored, candidate); err != nil {
 					return err
 				}
 			}
@@ -3014,30 +3158,44 @@ func (s *Service) institutionalRouteExhausted(ctx context.Context, jobID string)
 
 // oaHandoffFallbackEventKind is the bridge's record that an open-access
 // browser route reported no entitlement and fell back to the institution.
-const oaHandoffFallbackEventKind = "browser.oa_handoff_fallback"
+const oaHandoffFallbackEventKind = job.OAHandoffFallbackEvent
 
 // OpenAccessRouteRemains reports whether a job still holds an open-access
-// route that has not itself reported no entitlement: an open-access candidate
-// a fresh pass would fetch, or the browser-eligible one an earlier pass
-// recorded (job.oa_browser_hint) after the job's last open-access
-// no-entitlement fallback. It names no URL. Rediscovery re-derives a live one,
-// and exhaustion settles the job no_entitlement when the route is gone, so the
-// bridge's library no_entitlement need not end a job that still has one.
+// route that has not itself failed: an open-access candidate a fresh pass
+// would fetch, or a browser-eligible one an earlier pass recorded
+// (job.oa_browser_hint) that no browser attempt has spent. It names no URL.
+// Rediscovery re-derives a live one, and exhaustion settles the job
+// no_entitlement when the route is gone, so the bridge's library
+// no_entitlement need not end a job that still has one.
 func (s *Service) OpenAccessRouteRemains(ctx context.Context, jobID string) (bool, error) {
-	events, err := s.Jobs.Events(ctx, jobID)
+	routes, err := s.oaBrowserRoutes(ctx, jobID)
 	if err != nil {
 		return false, err
 	}
-	hint, fallback := -1, -1
-	for i, event := range events {
-		switch kind, _ := event["kind"].(string); kind {
-		case oaBrowserHintEventKind:
-			hint = i
-		case oaHandoffFallbackEventKind:
-			fallback = i
-		}
+	if routes.remains() {
+		return true, nil
 	}
-	if hint > fallback {
+	return s.Jobs.HasOpenAccessCandidateToTry(ctx, jobID)
+}
+
+// SpendOpenAccessRoute records that the open-access browser route to target
+// failed with no library route to follow it, and reports whether the job holds
+// another open-access route (OpenAccessRouteRemains). Repeating it for one
+// route records nothing.
+func (s *Service) SpendOpenAccessRoute(ctx context.Context, jobID, target, failure string) (bool, error) {
+	routes, err := s.oaBrowserRoutes(ctx, jobID)
+	if err != nil {
+		return false, err
+	}
+	routeKey := job.OARouteKey(target)
+	if !routes.spent[routeKey] {
+		if err := s.Jobs.RecordEvent(ctx, jobID, job.OARouteSpentEvent,
+			map[string]any{"route_key": routeKey, "reason": failure}); err != nil {
+			return false, err
+		}
+		routes.spent[routeKey] = true
+	}
+	if routes.remains() {
 		return true, nil
 	}
 	return s.Jobs.HasOpenAccessCandidateToTry(ctx, jobID)
@@ -3202,14 +3360,18 @@ func (s *Service) exhaustedCandidates(ctx context.Context, row *job.Row, from, r
 	switch mode {
 	case config.ModeAssisted, config.ModeDelegated:
 		if oaBrowserURL != "" {
-			return s.parkWithAction(ctx, row.ID, from, "openurl_handoff", OABrowserHandoffActionDetail(oaBrowserURL),
+			if err := s.Jobs.ParkOpenAccessHandoff(ctx, row.ID, from, OABrowserHandoffActionDetail(oaBrowserURL),
 				job.WithCutoverDecision(
 					map[string]any{"reason": "open_access_browser_handoff"},
 					job.InstitutionCutoverDecision{
 						Blocker:                job.InstitutionCutoverBlockerLiveSourceRemaining,
 						CanaryReadyRouteExists: false,
 					},
-				), job.Access(false, "anti_bot"))
+				)); err != nil {
+				return err
+			}
+			s.notifyParked(ctx, row.ID, job.StateAwaitingHuman)
+			return nil
 		}
 		institutionalExhausted := s.institutionalRouteExhausted(ctx, row.ID)
 		base, hasBase := s.Config.OpenURLBaseFor(row.Policy.Resolver)

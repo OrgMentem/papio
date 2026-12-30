@@ -82,6 +82,15 @@ Read this reference before work in this area. Paths in code spans and commands a
     exhaustion end the job `unavailable`/`no_entitlement` or move it to an open-access
     route. Each fallback opens a fresh action, so the age-based offer rules see a new
     one.
+  - **Open links after a refusal.** Sources can list the same open link.
+    After the library refuses access, *papio* skips links the browser already
+    tried and starts a fresh attempt for each remaining link in turn.
+    `job.retry_requested` records `oa_alternative`. The route key identifies
+    the address across sources without copying the URL into events.
+  - **Signed links.** The first alternative fixes the set of links for
+    this search. Otherwise a source that issues a new signed link on every
+    lookup can keep a job open forever. `job.oa_route_withheld` records later links by key.
+    An explicit retry can use them.
   - **Memory is a witness row, not a counter** (migration `0064_route_memory.sql`,
     table `route_memory_witnesses`). The route choice writes the row in the same
     transaction; `LibraryFirst` reads the newest row for the key whose job has a

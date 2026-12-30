@@ -3,6 +3,10 @@ package job
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"strings"
 
 	"papio/internal/store"
 )
@@ -15,7 +19,43 @@ const (
 	OpenURLFallbackDetail = "LibKey did not deliver the paper. Open the library resolver with 'papio actions open'."
 	LibKeyFallbackReason  = "libkey_fallback"
 	OAFallbackReason      = "oa_handoff_fallback"
+	// OAAlternativeReason starts the attempt of an open-access handoff that
+	// follows an ended browser route on the same job.
+	OAAlternativeReason = "oa_alternative"
 )
+
+// An ended open-access browser route is recorded under one of these events:
+// the first when the library route follows it, the second when none can. The
+// detail names the route by OARouteKey, never by its URL.
+const (
+	OAHandoffFallbackEvent = "browser.oa_handoff_fallback"
+	OARouteSpentEvent      = "browser.oa_route_spent"
+)
+
+// OARouteKey names an open-access browser route by the address it opens. Two
+// sources that list one address share one route, unlike resolver.Candidate.Key.
+func OARouteKey(target string) string {
+	sum := sha256.Sum256([]byte(target))
+	return hex.EncodeToString(sum[:16])
+}
+
+// ParkOpenAccessHandoff parks a job on an open-access browser handoff. When a
+// browser route already ended in the current attempt, the handoff starts a new
+// attempt in the same transaction. Without one it would inherit the ended
+// route's drive epoch, safety latch and candidate, and never be offered.
+func (js *Store) ParkOpenAccessHandoff(ctx context.Context, jobID, from, actionDetail string, detail map[string]any) error {
+	return js.parkWithHumanAction(ctx, jobID, from, StateAwaitingHuman, "openurl_handoff", actionDetail, detail, Access(false, "anti_bot"),
+		func(tx *sql.Tx, now string) error {
+			var ended bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM events
+				WHERE job_id=? AND kind IN (?,?,?) AND seq > (SELECT COALESCE(MAX(seq),0) FROM events
+					WHERE job_id=? AND kind='job.retry_requested'))`,
+				jobID, noEntitlementRequeueEventKind, OAHandoffFallbackEvent, OARouteSpentEvent, jobID).Scan(&ended); err != nil || !ended {
+				return err
+			}
+			return insertEventTx(ctx, tx, jobID, now, "job.retry_requested", map[string]any{"reason": OAAlternativeReason})
+		})
+}
 
 func IsLibKeyHandoff(detail string) bool {
 	return detail == LibKeyHandoffDetail || detail == LibKeyLandingDetail || detail == LibKeyResolverDetail
@@ -128,7 +168,10 @@ func (js *Store) advanceLibraryAction(ctx context.Context, action HumanAction, n
 			return false, err
 		}
 		if reason == OAFallbackReason {
-			if err := insertEventTx(ctx, tx, action.JobID, now, "browser.oa_handoff_fallback", map[string]any{"reason": failure}); err != nil {
+			// An open-access handoff keeps its address on the second line.
+			_, target, _ := strings.Cut(action.Detail, "\n")
+			if err := insertEventTx(ctx, tx, action.JobID, now, OAHandoffFallbackEvent,
+				map[string]any{"reason": failure, "route_key": OARouteKey(target)}); err != nil {
 				return false, err
 			}
 		}

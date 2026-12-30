@@ -6210,3 +6210,186 @@ func TestOpenAccessRouteRemainsFollowsHintAndFallbackOrder(t *testing.T) {
 	record(oaBrowserHintEventKind)
 	remains(true, "a fresh hint after the fallback")
 }
+
+// oaRouteRun drives one delegated job with a library through its open-access
+// browser routes, as the bridge would.
+type oaRouteRun struct {
+	t    *testing.T
+	svc  *Service
+	jobs *job.Store
+	id   string
+}
+
+func newOARouteRun(t *testing.T) *oaRouteRun {
+	t.Helper()
+	svc, jobs := newTestService(t)
+	svc.Config.AccessMode = config.ModeDelegated
+	svc.Config.Browser.OpenURLBase = "https://openurl.example.edu/resolve"
+	svc.Fetch = func(context.Context, resolver.Candidate, string) (fetch.Result, error) {
+		return fetch.Result{}, &fetch.Error{Class: fetch.ClassInvalid, HTTPStatus: 403, Msg: "forbidden"}
+	}
+	svc.Validate = passValidation()
+	id, err := svc.Submit(context.Background(), doiRequest("wr_oa_untried_routes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &oaRouteRun{t: t, svc: svc, jobs: jobs, id: id}
+}
+
+// list adds a source that names one open-access address. A resolver may only
+// return candidates under its own name, so each source is its own resolver.
+func (r *oaRouteRun) list(source, url string, direct bool) {
+	r.svc.Resolvers = append(r.svc.Resolvers, ResolverEntry{
+		Adapter: &fakeResolver{name: source, cands: []resolver.Candidate{{
+			Source: source, URL: url, Version: resolver.VersionPublished, AccessBasis: resolver.AccessOpen,
+			ReuseLicense: "unknown", Direct: direct, IdentityConfidence: 1,
+		}}},
+		Policy: config.Source{Enabled: true},
+	})
+}
+
+func (r *oaRouteRun) process() *job.Row {
+	r.t.Helper()
+	ctx := context.Background()
+	row, err := r.jobs.Get(ctx, r.id)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if err := r.svc.Process(ctx, row); err != nil {
+		r.t.Fatal(err)
+	}
+	if row, err = r.jobs.Get(ctx, r.id); err != nil {
+		r.t.Fatal(err)
+	}
+	return row
+}
+
+func (r *oaRouteRun) parkedOn(row *job.Row, want string) job.HumanAction {
+	r.t.Helper()
+	open := handoffActionsForJob(r.t, r.jobs, r.id)
+	if row.State != job.StateAwaitingHuman || len(open) != 1 || open[0].Detail != OABrowserHandoffActionDetail(want) {
+		r.t.Fatalf("state %s, handoffs %+v; want one open-access handoff to %s", row.State, open, want)
+	}
+	return open[0]
+}
+
+func (r *oaRouteRun) leave() {
+	r.t.Helper()
+	ctx := context.Background()
+	for _, action := range handoffActionsForJob(r.t, r.jobs, r.id) {
+		if err := r.jobs.ResolveHumanAction(ctx, action.ID, "resolved"); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	if err := r.jobs.Transition(ctx, r.id, job.StateAwaitingHuman, job.StateResolving, map[string]any{"reason": "no_entitlement_rediscovery"}); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// refuseBoth fails the open-access handoff, then the library that follows it.
+func (r *oaRouteRun) refuseBoth(action job.HumanAction) {
+	r.t.Helper()
+	ctx := context.Background()
+	if changed, err := r.jobs.AdvanceBlockedHandoff(ctx, action, InstitutionalOpenURLHandoffDetail, "ui_changed", ""); err != nil || !changed {
+		r.t.Fatalf("library fallback = %v, %v", changed, err)
+	}
+	if err := r.jobs.RecordNoEntitlementRequeue(ctx, r.id, "no_entitlement"); err != nil {
+		r.t.Fatal(err)
+	}
+	r.leave()
+}
+
+func (r *oaRouteRun) settled(row *job.Row) {
+	r.t.Helper()
+	open, err := r.jobs.ListOpenHumanActionsForJobs(context.Background(), []string{r.id})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if row.State != job.StateUnavailable || row.TerminalReason != string(job.TerminalReasonNoEntitlement) || len(open) != 0 {
+		r.t.Fatalf("job = %s/%q, open actions %+v; want unavailable/no_entitlement with none", row.State, row.TerminalReason, open)
+	}
+}
+
+// An open-access address the browser already tried is not parked on again,
+// whichever source lists it, while a distinct address still gets its one turn.
+// An explicit retry gives the tried address back.
+func TestRediscoveryParksOnlyOnUntriedOpenAccessRoutes(t *testing.T) {
+	const tried, other = "https://repository.example.org/tried", "https://repository.example.org/other"
+	for _, tc := range []struct {
+		name string
+		late string // the address a source first lists after the refusals
+		want string // the one address left to park on
+	}{
+		{name: "one address from several sources"},
+		{name: "the tried address from a new source", late: tried},
+		{name: "a distinct address", late: other, want: other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			run := newOARouteRun(t)
+			run.list("source-a", tried, false)
+			run.list("source-b", tried, false)
+			run.list("source-c", tried, true)
+
+			run.refuseBoth(run.parkedOn(run.process(), tried))
+			if tc.late != "" {
+				run.list("source-d", tc.late, false)
+			}
+
+			row := run.process()
+			if tc.want != "" {
+				run.parkedOn(row, tc.want)
+				if remains, err := run.svc.SpendOpenAccessRoute(ctx, run.id, tc.want, "ui_changed"); err != nil || remains {
+					t.Fatalf("a route remains after the last one failed: %v, %v", remains, err)
+				}
+				run.leave()
+				row = run.process()
+			}
+			run.settled(row)
+
+			if err := run.jobs.Retry(ctx, run.id); err != nil {
+				t.Fatal(err)
+			}
+			run.parkedOn(run.process(), tried)
+		})
+	}
+}
+
+// A source that signs its links lists a new address on every pass. The first
+// rediscovery may use one, but the addresses that later passes find must not
+// keep the job moving between the browser and rediscovery without an end. An
+// explicit retry offers an address that this limit withheld.
+func TestRediscoveryEndsWhenOpenAccessAddressesRotate(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		t.Run(fmt.Sprintf("direct=%t", direct), func(t *testing.T) {
+			ctx := context.Background()
+			run := newOARouteRun(t)
+			address := func(source string, pass int) string {
+				return fmt.Sprintf("https://repository.example.org/%s?signature=%d", source, pass)
+			}
+			pass := 0
+			process := func() *job.Row {
+				t.Helper()
+				pass++
+				run.svc.Resolvers = nil
+				for _, source := range []string{"source-a", "source-b"} {
+					run.list(source, address(source, pass), direct)
+				}
+				return run.process()
+			}
+
+			run.refuseBoth(run.parkedOn(process(), address("source-a", 1)))
+			run.parkedOn(process(), address("source-a", 2))
+			if remains, err := run.svc.SpendOpenAccessRoute(ctx, run.id, address("source-a", 2), "download_not_pdf"); err != nil || !remains {
+				t.Fatalf("the other listed route does not remain: %v, %v", remains, err)
+			}
+			run.leave()
+			run.settled(process())
+
+			if err := run.jobs.Retry(ctx, run.id); err != nil {
+				t.Fatal(err)
+			}
+			run.parkedOn(run.process(), address("source-a", 3))
+		})
+	}
+}

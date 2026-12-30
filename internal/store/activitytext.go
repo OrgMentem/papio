@@ -62,7 +62,11 @@ func ActivityText(kind string, detail map[string]any) string {
 	case "browser.job_reject":
 		return "Job rejected"
 	case "browser.oa_handoff_fallback":
-		return "Fell back to open-access handoff"
+		return "Trying the library after an open link failed"
+	case "browser.oa_route_spent":
+		return "This open link did not deliver the paper"
+	case "job.oa_route_withheld":
+		return "A new open link appeared after the search ended. Retry to use it."
 	case "browser.error":
 		if code := activityDetailString(detail, "code"); code != "" {
 			switch code {

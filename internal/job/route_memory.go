@@ -128,10 +128,11 @@ func (js *Store) LibraryFirst(ctx context.Context, key RouteMemoryKey) (bool, er
 }
 
 // RouteFallbackAwaitingBrowser reports whether the job's current attempt is a
-// route fallback (publisher-first to library, or library-first to publisher)
-// that the browser has not begun yet. The provider outcome carries no attempt
-// identity, so a refusal that arrives in this window is a repeat of the
-// refusal that installed the fallback, not the new route's answer.
+// route fallback (publisher-first to library, library-first to publisher, or
+// an ended route to an open-access alternative) that the browser has not
+// begun yet. The provider outcome carries no attempt identity, so a refusal
+// that arrives in this window is a repeat of the refusal that installed the
+// fallback, not the new route's answer.
 //
 // The browser has begun the new attempt once it acknowledged the new offer
 // (browser.job_accept, sent for every job_offer before its tab is driven and
@@ -144,13 +145,13 @@ func (js *Store) RouteFallbackAwaitingBrowser(ctx context.Context, jobID string)
 	err := js.S.DB().QueryRowContext(ctx, `WITH f AS (
 			SELECT seq, json_extract(detail_json, '$.reason') AS reason FROM events
 			WHERE job_id = ? AND kind = 'job.retry_requested' ORDER BY seq DESC LIMIT 1)
-		SELECT EXISTS (SELECT 1 FROM f WHERE reason IN (?, ?, ?, ?, ?))
+		SELECT EXISTS (SELECT 1 FROM f WHERE reason IN (?, ?, ?, ?, ?, ?))
 		AND NOT EXISTS (SELECT 1 FROM events e, f WHERE e.job_id = ? AND e.seq > f.seq
 			AND e.kind IN ('browser.job_accept', 'browser.provider_drive_epoch_started'))
 		AND NOT EXISTS (SELECT 1 FROM materialization_claims m JOIN browser_candidates c ON c.id = m.candidate_id
 			WHERE c.job_id = ? AND c.job_attempt_revision =
 				(SELECT COUNT(*) + 1 FROM events WHERE job_id = ? AND kind = 'job.retry_requested'))`,
-		jobID, PublisherFirstFallbackReason, LibraryFirstFallbackReason, LibKeyFallbackReason, resolverFallbackReason, OAFallbackReason, jobID, jobID, jobID).Scan(&waiting)
+		jobID, PublisherFirstFallbackReason, LibraryFirstFallbackReason, LibKeyFallbackReason, resolverFallbackReason, OAFallbackReason, OAAlternativeReason, jobID, jobID, jobID).Scan(&waiting)
 	return waiting, err
 }
 

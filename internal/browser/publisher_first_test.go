@@ -9,10 +9,190 @@ import (
 
 	"papio/internal/app"
 	"papio/internal/config"
+	"papio/internal/fetch"
 	"papio/internal/job"
 	"papio/internal/protocol"
+	"papio/internal/resolver"
 	"papio/internal/work"
 )
+
+// landingSource is a source that lists one fixed candidate. It carries the
+// candidate's own source name: the service drops a candidate that names
+// another source than the adapter that listed it.
+type landingSource resolver.Candidate
+
+func (s landingSource) Name() string { return s.Source }
+func (s landingSource) Resolve(context.Context, work.Work) ([]resolver.Candidate, error) {
+	return []resolver.Candidate{resolver.Candidate(s)}, nil
+}
+
+// Live 2026-12-30: an open-access page failed, the library reported no access,
+// and rediscovery parked the job on the same page again. The bridge never sent
+// that handoff, so the job waited until it was cancelled. A tried address must
+// not come back. A distinct one must reach the same browser session as a new
+// attempt, even on the host whose adapter drifted and whose epoch ended, and
+// a late repeat of the previous refusal must not close it.
+func TestLibraryRefusalOffersOnlyUntriedOpenAccessRoutes(t *testing.T) {
+	const (
+		tried  = "https://repository.example.org/item/1"
+		second = "https://repository.example.org/item/2"
+		third  = "https://repository.example.org/item/3"
+		pinned = "https://other-openurl.example.edu/resolve"
+	)
+	for _, tc := range []struct {
+		name         string
+		profile      string
+		alternatives []string
+		last         string
+	}{
+		{name: "spent only"},
+		{name: "one alternative refused", alternatives: []string{second}, last: "no_entitlement"},
+		{name: "one alternative answers HTML", alternatives: []string{second}, last: "download_not_pdf"},
+		{name: "two alternatives in turn", alternatives: []string{second, third}, last: "no_entitlement"},
+		{name: "pinned library", profile: "other", alternatives: []string{second}, last: "no_entitlement"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, jobs, cfg, _ := newBridgeWithHoldingsAndZotio(t, nil, nil, func(c *config.Config) {
+				if tc.profile != "" {
+					c.Browser.Resolvers = map[string]config.Institution{tc.profile: {OpenURLBase: pinned}}
+				}
+			})
+			ctx := context.Background()
+			library := cfg.Browser.OpenURLBase
+			if tc.profile != "" {
+				library = pinned
+			}
+			// The candidates differ only in source and address, so they rank
+			// by source name: the routes are taken in the order listed here.
+			for i, target := range append([]string{tried, tried}, tc.alternatives...) {
+				b.svc.Resolvers = append(b.svc.Resolvers, app.ResolverEntry{Adapter: landingSource{
+					Source: "source-" + string(rune('a'+i)), URL: target, Version: resolver.VersionPublished,
+					AccessBasis: resolver.AccessOpen, ReuseLicense: "unknown", IdentityConfidence: 1,
+				}, Policy: config.Source{Enabled: true}})
+			}
+			b.svc.Fetch = func(context.Context, resolver.Candidate, string) (fetch.Result, error) {
+				t.Error("a landing page reached the daemon downloader")
+				return fetch.Result{}, &fetch.Error{Class: fetch.ClassInvalid}
+			}
+			id, err := b.svc.Submit(ctx, protocol.WorkRequest{
+				SchemaVersion: protocol.WorkRequestSchemaVersion, RequestID: "wr_untried_oa_routes",
+				Resolver: tc.profile, Identifiers: &protocol.Identifiers{DOI: handoffWork().DOI},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			process := func() {
+				t.Helper()
+				row, err := jobs.Get(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := b.svc.Process(ctx, row); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state := func(want string) *job.Row {
+				t.Helper()
+				row, err := jobs.Get(ctx, id)
+				if err != nil || row.State != want {
+					t.Fatalf("job = %+v, %v; want %s", row, err, want)
+				}
+				return row
+			}
+			attempts := map[string]bool{}
+			onlyOffer := func(msgs []*protocol.BrowserMessage, wantPrefix string) *protocol.JobOfferPayload {
+				t.Helper()
+				msg := firstOfType(msgs, protocol.MsgJobOffer)
+				if msg == nil || countType(msgs, protocol.MsgJobOffer) != 1 {
+					t.Fatalf("job offers = %d, want one for %s", countType(msgs, protocol.MsgJobOffer), wantPrefix)
+				}
+				offer := msg.Payload.(*protocol.JobOfferPayload)
+				if !strings.HasPrefix(offer.OpenURL, wantPrefix) || offer.DriveAttemptID == "" || attempts[offer.DriveAttemptID] {
+					t.Fatalf("offer = %+v, want a new drive attempt at %s", offer, wantPrefix)
+				}
+				attempts[offer.DriveAttemptID] = true
+				return offer
+			}
+			// drive is the browser taking an offer and finishing its one epoch.
+			drive := func(offer *protocol.JobOfferPayload) {
+				t.Helper()
+				runSync(t, b, inFrame(t, protocol.MsgJobAccept, id, map[string]any{}))
+				for _, kind := range []string{"browser.provider_drive_epoch_started", "browser.provider_drive_epoch_result"} {
+					if err := jobs.RecordEvent(ctx, id, kind, map[string]any{
+						"drive_attempt_id": offer.DriveAttemptID, "ordinal": *offer.DriveOrdinal,
+						"strategy": offer.DriveStrategy, "revision": offer.DriveRevision,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			refused := func() []byte {
+				return inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "no_entitlement"})
+			}
+			drifted := func() []byte {
+				return inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{
+					"outcome": "ui_changed", "host": "repository.example.org", "adapter_id": "wiley", "adapter_version": "1.0.0",
+				})
+			}
+
+			process()
+			msgs, _ := runSync(t, b, helloWithFeatures(t, "0.21.0", effectPermitFeature, providerDriveEpochV1Feature))
+			drive(onlyOffer(msgs, tried))
+			msgs, _ = runSync(t, b, drifted())
+			drive(onlyOffer(msgs, library+"?"))
+			runSync(t, b, refused())
+			state(job.StateResolving)
+			process()
+
+			for i, target := range tc.alternatives {
+				state(job.StateAwaitingHuman)
+				msgs, _ = runSync(t, b)
+				offer := onlyOffer(msgs, target)
+				if got, err := jobs.MaterializationAttemptRevision(ctx, id); err != nil || got != int64(i+3) {
+					t.Fatalf("attempt = %d, %v; want %d", got, err, i+3)
+				}
+				msgs, _ = runSync(t, b, refused())
+				if countType(msgs, protocol.MsgJobOffer) != 0 || countEvents(t, jobs, id, "browser.route_outcome_superseded") != i+1 ||
+					openHandoffAction(t, jobs, id).Detail != app.OABrowserHandoffActionDetail(target) {
+					t.Fatal("a late repeat of the previous refusal changed the new route")
+				}
+				// A download error names no route either.
+				msgs, _ = runSync(t, b, downloadNotPDF(t, id))
+				state(job.StateAwaitingHuman)
+				if countType(msgs, protocol.MsgJobOffer) != 0 || countEvents(t, jobs, id, job.OARouteSpentEvent) != i ||
+					openHandoffAction(t, jobs, id).Detail != app.OABrowserHandoffActionDetail(target) {
+					t.Fatal("a late HTML download of the previous route changed the new route")
+				}
+				drive(offer)
+				if i < len(tc.alternatives)-1 {
+					runSync(t, b, drifted())
+					state(job.StateResolving)
+				} else if tc.last == "download_not_pdf" {
+					runSync(t, b, downloadNotPDF(t, id))
+					state(job.StateResolving)
+				} else {
+					runSync(t, b, refused())
+					state(job.StateUnavailable)
+					break
+				}
+				process()
+			}
+
+			if row := state(job.StateUnavailable); row.TerminalReason != string(job.TerminalReasonNoEntitlement) {
+				t.Fatalf("terminal reason = %q, want no_entitlement", row.TerminalReason)
+			}
+			if open, err := jobs.ListOpenHumanActionsForJobs(ctx, []string{id}); err != nil || len(open) != 0 {
+				t.Fatalf("open actions = %+v, %v; want none", open, err)
+			}
+			if msgs, _ = runSync(t, b); countType(msgs, protocol.MsgJobOffer) != 0 {
+				t.Fatal("a settled job was offered again")
+			}
+			if countEvents(t, jobs, id, job.OAHandoffFallbackEvent) != 1 || countEvents(t, jobs, id, "browser.no_entitlement_requeue") != 1 {
+				t.Fatal("the library route was used more than once")
+			}
+		})
+	}
+}
 
 // parkPublisherFirst parks a job exactly as app.exhaustedCandidates does for a
 // DOI whose packaged adapter is offered before the resolver.
