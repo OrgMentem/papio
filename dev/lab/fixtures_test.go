@@ -21,8 +21,15 @@ const publisher = "https://publisher.test"
 
 // Use a complete text-bearing PDF so the real structural and identity workers run.
 func paper(doi string, stations int) []byte {
+	return paperWithFront(title+"\nDOI: "+doi, stations, "")
+}
+
+// An optional first leaf must be a physical page: the text worker supplies
+// page breaks, not the PDF's text strings.
+func paperWithFront(heading string, stations int, front string) []byte {
+	lines := func(text string) string { return strings.ReplaceAll(text, "\n", ") Tj T* (") }
 	var stream strings.Builder
-	fmt.Fprintf(&stream, "BT /F1 10 Tf 36 750 Td 14 TL (%s) Tj T* (DOI: %s) Tj T*\n", title, doi)
+	fmt.Fprintf(&stream, "BT /F1 10 Tf 36 750 Td 14 TL (%s) Tj T*\n", lines(heading))
 	for i := 1; i <= stations; i++ {
 		fmt.Fprintf(&stream, "(Station %02d recorded %d mm in winter and %d mm in summer across twelve synthetic observation periods.) Tj T*\n", i, 130+i, 30+i%17)
 	}
@@ -34,6 +41,13 @@ func paper(doi string, stations int) []byte {
 		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
 		fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(text), text),
 		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+	}
+	if front != "" {
+		objects[1] = "<< /Type /Pages /Kids [6 0 R 3 0 R] /Count 2 >>"
+		leaf := "BT /F1 10 Tf 36 750 Td 14 TL (" + lines(front) + ") Tj ET\n"
+		objects = append(objects,
+			"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>",
+			fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(leaf), leaf))
 	}
 	var b bytes.Buffer
 	b.WriteString("%PDF-1.4\n")
@@ -178,6 +192,8 @@ type page struct {
 // article response, as a slow publisher does.
 type fixture struct {
 	name, doi string
+	authors   []string
+	year      int
 	auth      bool
 	late      bool // submitted by the test after the browser starts
 	signIn    time.Duration

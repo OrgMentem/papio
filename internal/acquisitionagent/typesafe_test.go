@@ -262,9 +262,12 @@ func TestTypeSafeStalledActionsOnCurrentPage(t *testing.T) {
 	o.History = []string{
 		"open viewer -> no page change",
 		"back -> navigated to publisher.example",
+		"click go -> no page change",
+		"click combo -> page changed: +2 controls. No real progress twice. After one more try this action is refused. Choose another.",
 		"save_pdf pdf -> not a PDF (text/html, 200). Try open pdf",
 		"save_pdf pdf -> not run: it failed and the page has not changed. Untrusted advice",
-		"open pdf -> no page change",
+		"open off -> no page change",
+		"open pdf -> no page change. No progress twice. Another unchanged repeat ends this attempt. Choose a different route.",
 		"goto -> no page change",
 	}
 	history := slices.Clone(o.History)

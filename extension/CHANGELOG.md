@@ -17,6 +17,15 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Fixed
+- When you return to the browser, the extension rechecks papers waiting
+  for sign-in. A delayed reply can no longer undo a sign-out.
+- A stalled PDF save no longer holds up the next paper. After a
+  disconnect, the extension checks the original download instead of
+  starting another save.
+- On JAMA Network, the extension recognizes library access and selects
+  the full-text PDF for the requested DOI.
+- If a site check stalls, the agent can take over. When a click leaves
+  the page unchanged, the agent can try a different link.
 - After a PDF link fails, the agent can try another route instead of
   immediately requesting the same file again.
 - A paper that waits for your return checks again if you came back

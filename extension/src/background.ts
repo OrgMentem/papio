@@ -315,7 +315,7 @@ export const MIN_DAEMON_VERSION = "0.18.0";
 
 const AUTH_EVIDENCE_TTL_MS = 30 * 60_000;
 const PUBLISHER_BANNER_URL = /^https:\/\/(?:journals\.sagepub\.com|jamanetwork\.com)\//i;
-type AuthReload = { tabID: number; url: string; epoch: number; origin: string | undefined };
+type AuthReload = { tabID: number; url: string; epoch: number; navigation: number | undefined; origin: string | undefined };
 /** Session-only facts about the tracked document. A worker reading a tab
  * again did not see it navigate. Its clock cannot date that landing. */
 type SessionRoute = SignInRouteState & {
@@ -2670,6 +2670,7 @@ export async function executePlannedPageEffect(
   plan: Plan,
   rule: {
     method: "href" | "click" | "url" | "api" | "meta" | "post";
+    articlePDF?: NonNullable<AdapterSpec["download"]>["articlePDF"];
     metaName?: string;
     followupSelector?: string;
     postClickTimeoutMs?: number;
@@ -3201,6 +3202,30 @@ export async function executePlannedPageEffect(
         findExactlyOne(followupSelector) !== null
       )
         return { ok: false };
+    }
+    const article = rule.articlePDF;
+    const bound = primary.article_pdf;
+    if (bound || (article && target.matches(article.selector))) {
+      if (!article || !bound || !target.matches(article.selector) || !doiEvidence ||
+          graph.route?.pathname !== location.pathname || target.getAttribute("data-article-id") !== bound.id ||
+          target.getAttribute("data-ajax-url") !== article.checkURL) {
+        return no("the article route or PDF access check changed");
+      }
+      const banner = findExactlyOne(article.accessSelector);
+      const label = banner?.textContent?.trim().replace(/\s+/g, " ");
+      if (!banner || !label || banner.closest(article.inactiveSelector) || target.closest(article.inactiveSelector) ||
+          !document.querySelector(article.fullTextSelector) || document.querySelector(article.deniedSelector)) {
+        return no("the article PDF or institutional access is no longer available");
+      }
+      let attribution = 0x811c9dc5;
+      for (let i = 0; i < label.length; i++) attribution = Math.imul(attribution ^ label.charCodeAt(i), 0x01000193);
+      if (attribution !== bound.attribution) return no("the institutional attribution changed");
+      // Re-resolve all three addresses: a new base can redirect an unchanged href.
+      const citation = findExactlyOne("meta[name='citation_pdf_url']");
+      for (const raw of [target.getAttribute("href"), target.getAttribute("data-article-url"), citation?.getAttribute("content")]) {
+        if (!raw?.trim() || !URL.canParse(raw, document.baseURI) || new URL(raw, document.baseURI).href !== bound.file)
+          return no("the article PDF destination changed");
+      }
     }
     let clickTarget: Element | null = target;
     if (primaryShadowSelector !== null) {
@@ -17271,6 +17296,7 @@ export class Bridge {
       // same URL, or interrupt an automatic redirect through the IdP.
       if (tab?.url === pending.url && !tab.pendingUrl && tab.active !== true && tab.status !== "loading" &&
           (this.staleRecoveryEpochs.get(jobID) ?? 0) === pending.epoch &&
+          this.pageNavSeq.get(pending.tabID) === pending.navigation &&
           current?.tab_id === pending.tabID && this.hasDelegatedAuthority(current) &&
           !current.challenge_blocked && current.signin_revoked_tab !== pending.tabID &&
           (pending.origin === undefined || (this.jobInstitutionOrigin(current) === pending.origin &&
@@ -18181,7 +18207,7 @@ export class Bridge {
     const age = this.deps.now() - observedAt;
     const prior = this.store.authEvidenceByOrigin?.[origin];
     if (!Number.isFinite(age) || age < 0 || age > AUTH_EVIDENCE_TTL_MS ||
-        observedAt < (revocation?.at ?? 0) ||
+        (revocation !== undefined && observedAt <= revocation.at) ||
         (prior !== undefined && prior <= this.deps.now() && observedAt < prior)) return;
     await this.update((s) => ({
       ...s,
@@ -18820,10 +18846,11 @@ export class Bridge {
       }
       try {
         const epoch = this.staleRecoveryEpochs.get(job.job_id) ?? 0;
+        const navigation = this.pageNavSeq.get(job.tab_id);
         const tab = await this.deps.tabs.get(job.tab_id);
         if (typeof tab.url !== "string" || tab.status === "loading" || tab.active === true ||
             !isAuthenticationURL(tab.url, job.ezproxy_origin)) continue;
-        await this.reloadSignInDocument(job.job_id, { tabID: job.tab_id, url: tab.url, epoch, origin });
+        await this.reloadSignInDocument(job.job_id, { tabID: job.tab_id, url: tab.url, epoch, navigation, origin });
       } catch {
         // A closed handoff is handled by the normal tab-removal path.
       }
@@ -21178,6 +21205,7 @@ export class Bridge {
     observedAt?: number,
     settledPage?: AgentPageObservation,
   ): Promise<void> {
+    const navigation = this.pageNavSeq.get(tabID);
     const pageCaptureWaiter = this.pageCaptureLoadWaiters.get(tabID);
     if (pageCaptureWaiter !== undefined && change.status === "complete") {
       pageCaptureWaiter(true);
@@ -21395,7 +21423,8 @@ export class Bridge {
     const credentialSignIn = page?.gate === "credentials_required" || this.pageShowsCredentialField(page, url, job.ezproxy_origin);
     // A credential probe belongs to the document it read. A replacement
     // form can have the very same URL as the preceding return or refusal.
-    if ((this.staleRecoveryEpochs.get(job.job_id) ?? 0) !== staleRecoveryEpoch) return;
+    if (this.pageNavSeq.get(tabID) !== navigation ||
+        (this.staleRecoveryEpochs.get(job.job_id) ?? 0) !== staleRecoveryEpoch) return;
     // Do not record a durable wall for a page the tab already left.
     if ((authURL || credentialSignIn) && (await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url) return;
     if (proxyLogin && change.status === "complete" && !credentialSignIn &&
@@ -21442,7 +21471,7 @@ export class Bridge {
       if (job.status === "auth_pending") {
         if (this.signInPageTabs.has(job.job_id)) return;
         const live = await this.deps.tabs.get(tabID).catch(() => undefined);
-        if (live?.url !== url) return;
+        if (live?.url !== url || live.pendingUrl || this.pageNavSeq.get(tabID) !== navigation) return;
         // A repeat ticket, a relay page, and a sign-in step that is still
         // loading, unread or behind a challenge are no return yet.
         if ((job as SignInRouteState).signin_repeat || (page !== undefined && signInPageChallenged(page, url)) ||
@@ -21843,7 +21872,9 @@ export class Bridge {
    * continue; the parent keeps the claim binding (`claim_tab_id`). False when
    * this is not that wait any more. */
   private async endSignInWait(jobID: string, tabID: number, url: string, landedAfter = this.deps.now()): Promise<boolean> {
-    if ((await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url) return false;
+    const navigation = this.pageNavSeq.get(tabID);
+    const tab = await this.deps.tabs.get(tabID).catch(() => undefined);
+    if (tab?.url !== url || tab.pendingUrl || this.pageNavSeq.get(tabID) !== navigation) return false;
     const job = findByJob(this.store, jobID);
     if (!job || job.status !== "auth_pending" || (this.signInPageTabs.get(jobID) ?? job.tab_id) !== tabID) return false;
     const childLanding = job.tab_id !== tabID;
@@ -22968,6 +22999,7 @@ export class Bridge {
     const job = findByJob(this.store, jobID);
     if (!job) return undefined;
     const observedOffer = this.permissionOffers.get(jobID);
+    const navigation = this.pageNavSeq.get(job.tab_id);
     if (disposition === "apply" && !permitted && job.blocked_provider_host === host) {
       // A tab event can race onAdded. Do not bypass the holder/pause checks
       // or wait on a correlated daemon reply in the inbound frame chain.
@@ -23207,13 +23239,14 @@ export class Bridge {
     // have no effect, so a late answer is dropped and the slot moves on.
     const drive = this.handoffDrives.get(jobID);
     const pageEpoch = this.staleRecoveryEpochs.get(jobID);
-    const navigation = this.pageNavSeq.get(currentJob.tab_id);
-    const readCurrent = (): boolean => {
+    if (!this.sameAgentOffer(job, currentJob) || this.pageNavSeq.get(job.tab_id) !== navigation) return;
+    const readCurrent = (claimed = false): boolean => {
       const live = findByJob(this.store, jobID);
       return live !== undefined && this.sameAgentOffer(currentJob, live) && live.status === currentJob.status &&
+        live.access_mode === currentJob.access_mode && !this.controlWithholds(live) &&
         this.pageNavSeq.get(currentJob.tab_id) === navigation &&
         this.handoffDrives.get(jobID) === drive && this.staleRecoveryEpochs.get(jobID) === pageEpoch &&
-        this.permissionOffers.get(jobID) === observedOffer && !live.download_initiated &&
+        this.permissionOffers.get(jobID) === observedOffer && (claimed || !live.download_initiated) &&
         !this.downloads.has(jobID) && !this.agentLoops.has(jobID);
     };
     const parkUnansweredRead = async (): Promise<void> => {
@@ -23384,7 +23417,8 @@ export class Bridge {
     }
     const verdict = plan.verdict;
     if (disposition === "evidence_only") return verdict;
-    if ((verdict.kind === "login" || (verdict.kind === "article" && !spec.download)) && !readCurrent()) return;
+    const pageEffect = verdict.kind === "login" || verdict.kind === "article";
+    if (pageEffect && !readCurrent(verdict.kind === "article" && spec.termsAccept !== undefined)) return;
     if (verdict.kind === "unknown") {
       let fallbackKind: ChallengeBlockKind | undefined;
       try {
@@ -23447,6 +23481,8 @@ export class Bridge {
       this.scheduleClassifyRetry(jobID, "effect");
       return;
     }
+    // Claiming the lease, revalidating and reserving a download can each
+    // outlive the document. Keep the original read fence through dispatch.
     await this.finishClassificationVerdict(
       currentJob,
       spec,
@@ -23454,7 +23490,7 @@ export class Bridge {
       host,
       providerKey,
       providerLeaseOwner,
-      permitted,
+      pageEffect ? async claimed => (!permitted || await permitted(claimed)) && readCurrent(claimed) : permitted,
     );
   }
 
@@ -23597,6 +23633,7 @@ export class Bridge {
     jobID: string,
     job: ActiveJob,
     spec: AdapterSpec,
+    permitted?: ProviderReplayCheck,
   ): Promise<void> {
     if (!this.hasDelegatedAuthority(job)) return;
     const template = spec.federatedLogin;
@@ -23625,18 +23662,19 @@ export class Bridge {
         federated_login_routed_ms: routedAt,
       }),
     );
-    try {
-      await this.deps.tabs.update(job.tab_id, { url });
-    } catch (e) {
-      // The browser refused the navigation; there are no events to consume.
-      this.federatedLoginRouteEvents.delete(jobID);
-      this.federatedLoginRouted.delete(jobID);
-      await this.update((store) =>
-        patchJob(store, jobID, {
-          federated_login_routed_ms: undefined,
-        }),
-      );
+    if (!permitted || await permitted()) {
+      try {
+        await this.deps.tabs.update(job.tab_id, { url });
+        return;
+      } catch {
+        // A rejected navigation produces no events to consume.
+      }
     }
+    const live = findByJob(this.store, jobID);
+    if (!live || !this.sameAgentOffer(job, live) || live.federated_login_routed_ms !== routedAt) return;
+    this.federatedLoginRouteEvents.delete(jobID);
+    this.federatedLoginRouted.delete(jobID);
+    await this.update(store => patchJob(store, jobID, { federated_login_routed_ms: undefined }));
   }
 
   /** Unlock a provider's openurl link-resolver by appending its institutional
@@ -23648,6 +23686,7 @@ export class Bridge {
     jobID: string,
     job: ActiveJob,
     spec: AdapterSpec,
+    current: string,
   ): Promise<boolean> {
     if (!this.hasDelegatedAuthority(job)) return false;
     const param = spec.accountIdParam;
@@ -23655,12 +23694,6 @@ export class Bridge {
     if (param === undefined || accountID === undefined) return false;
     if (this.accountIdAppended.has(jobID)) return false;
     if (this.deps.tabs.update === undefined) return false;
-    let current: string;
-    try {
-      current = (await this.deps.tabs.get(job.tab_id)).url ?? "";
-    } catch {
-      return false;
-    }
     if (!current.startsWith("https://")) return false;
     const url = new URL(current);
     if (url.searchParams.get(param) === accountID) return false;
@@ -25071,6 +25104,11 @@ export class Bridge {
           // a download; the person may close it): the attempt goes on in the
           // job's own tab.
           if (pending !== undefined) record(`${pending.key} -> the new tab closed`);
+          if (navigating && !receipt()) {
+            failedRoutes.add(navigating.key);
+            navigating = undefined;
+            if (track) delete track.agentSource;
+          }
           pending = undefined;
           children.delete(bound.tabID);
           bound = { tabID: job.tab_id, url: undefined };
@@ -25123,7 +25161,7 @@ export class Bridge {
     // checks it for the rest.
     const sameRevision = async (revision: string): Promise<boolean> => {
       const live = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
-      return live?.ok === true && "revision" in live && live.revision === revision;
+      return !operatorNavigated && authorized() && live?.ok === true && "revision" in live && live.revision === revision;
     };
     // Arm the producer the v1 click path uses before any action that can
     // start a download. Its hook keeps a body that is not a PDF in this
@@ -25341,11 +25379,11 @@ export class Bridge {
       if (result === true) return awaitDeparture();
       const childID = result.id!;
       children.add(childID);
+      bound = { tabID: childID, url: undefined };
+      watch.tabID = childID;
       if (tabs.group !== undefined && opener?.groupId !== undefined && opener.groupId >= 0)
         await this.within(tabs.group({ tabIds: [childID], groupId: opener.groupId }), AGENT_V2_CALL_MS, undefined);
       await this.within(this.surfaces.recordProviderChild(childID, jobID), AGENT_V2_CALL_MS, undefined);
-      bound = { tabID: childID, url: undefined };
-      watch.tabID = childID;
       if (openedChild === childID) openedChild = undefined;
       return authorized();
     };
@@ -25511,7 +25549,15 @@ export class Bridge {
           }
           if (pageTimedOut) return stopAt("page_binding_failed");
           if (!authorized()) return false;
+          // A refused click or a link handed back to the worker did not
+          // dispatch a DOM click. Its provisional referrer owns no file.
+          if (action.kind === "click" && result && (!result.ok ? result.reason !== "error"
+            : "effect" in result && result.effect !== "clicked")) {
+            adoptWindow = undefined;
+            delete track!.agentSource;
+          }
           if (result?.ok !== true) {
+            if (downloadClick && (!result || result.reason === "error")) clickedDownloads.add(`${revision}:${id}`);
             record(`${step} -> ${agentV2Refusal(result)}`);
             return true;
           }
@@ -25719,6 +25765,9 @@ export class Bridge {
         if (view && (seen.tabID !== view.tabID || seen.place !== view.place || seen.content !== view.content)) {
           stalls.clear();
           acted = undefined;
+          // A failed save has already recorded its result. End that page's
+          // history before a reused control ID can inherit the failure.
+          if (!pending && history.length) record(changedView(view, seen));
         }
         if (pending !== undefined) {
           const before = pending.view;
@@ -27469,8 +27518,23 @@ export class Bridge {
             return;
           }
           try {
-            if (await this.maybeAppendAccountId(jobID, job, spec)) return;
-            await this.maybeRouteFederatedLogin(jobID, job, spec);
+            // A provider chooser can become a credential form without
+            // changing its address. Never navigate over the person's form.
+            const page = await this.signInPage(job.tab_id);
+            const tab = await this.deps.tabs.get(job.tab_id).catch(() => undefined);
+            if (!tab?.url || tab.pendingUrl || tab.status === "loading" || !URL.canParse(tab.url) ||
+                new URL(tab.url).hostname !== host || (permitted && !await permitted())) return;
+            if (page?.gate === "credentials_required" || this.pageShowsCredentialField(page, tab.url, job.ezproxy_origin)) {
+              await this.enterSignInWait(jobID, job.tab_id, true, tab.url);
+              return;
+            }
+            if (page?.gate) {
+              await this.offerIdlePage(job, attemptDrive);
+              return;
+            }
+            if (await this.maybeAppendAccountId(jobID, job, spec, tab.url)) return;
+            if (permitted && !await permitted()) return;
+            await this.maybeRouteFederatedLogin(jobID, job, spec, permitted);
           } finally {
             this.releaseEffectGovernor(jobID, effectToken);
           }

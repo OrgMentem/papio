@@ -171,16 +171,19 @@ func stalledStep(line string) (string, bool) {
 		return "", false
 	}
 	kind, id, _ := strings.Cut(step, " ")
+	// The worker appends repeat or wait advice to the outcome on the same
+	// line. Only the outcome, never the advice, identifies a failed step.
+	result, _, _ := strings.Cut(outcome, ". ")
 	switch {
-	case outcome == "no page change", strings.HasPrefix(outcome, "not run: "),
-		strings.HasPrefix(outcome, "already tried "), outcome == "the page did not load",
-		outcome == "the new tab did not open", outcome == "the download did not start",
-		outcome == "the download was interrupted", strings.HasPrefix(outcome, "no download started;"):
+	case result == "no page change", strings.HasPrefix(outcome, "not run: "),
+		strings.HasPrefix(outcome, "already tried "), result == "the page did not load",
+		result == "the new tab did not open", result == "the download did not start",
+		result == "the download was interrupted", strings.HasPrefix(outcome, "no download started;"):
 	case kind == ActionSavePDF && (strings.HasPrefix(outcome, "not a PDF (") ||
 		strings.HasPrefix(outcome, "a viewer, not a PDF file") ||
 		strings.HasPrefix(outcome, "the PDF could not be fetched") ||
 		strings.HasPrefix(outcome, "the PDF took too long to read") ||
-		outcome == "the file is too large" || outcome == "the action failed"):
+		result == "the file is too large" || result == "the action failed"):
 	default:
 		return "", false
 	}

@@ -150,6 +150,22 @@ test("a decision that arrives after the holder changed is not dispatched", async
   expect(gates(h).map(frame => frame.payload)).toEqual([{ ...epoch, gate: "authority_lost" }]);
 });
 
+for (const action of [{ kind: "scroll", direction: "down" }, { kind: "back" }, { kind: "blocked", blocker: "no_access" }] as const)
+  test(`an operator commit during the last revision read cancels ${action.kind}`, async () => {
+    const h = await harness({ backTo: `https://${host}/prior` });
+    const first = await firstDecision(h);
+    h.setBeforePage(async request => {
+      if (request.op === "observe")
+        await h.webNavigation.onCommitted.emit({ tabId: tabID, frameId: 0, url, transitionType: "typed" });
+    });
+    await h.answer(first, action);
+    await h.settle();
+    expect(h.tabs.snapshot(tabID)?.url).toBe(url);
+    expect(h.pageCalls.some(call => call.op === "scroll")).toBe(false);
+    expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["authority_lost"]);
+    expect(h.of("provider_outcome").some(frame => frame.payload["outcome"] === "no_entitlement")).toBe(false);
+  });
+
 test("a decision about a document the tab left by itself is not applied, and the new document is observed", async () => {
   const h = await harness();
   const first = await firstDecision(h);
@@ -935,6 +951,22 @@ test("save_pdf: losing the holder during the last chunk creates neither a blob n
   expect(h.downloads.started).toHaveLength(0);
 });
 
+test("a page change after a failed save ends the failure hint even when the PDF control keeps its ID", async () => {
+  const h = await harness({ fetch: async () => refusedBody(403) });
+  const first = await firstDecision(h);
+  const pdf = controlID(first, "PDF");
+  h.setBeforePage(request => {
+    if (request.op === "pdf_end") h.win.document.querySelector("p")!.textContent = "Full text is now available.";
+  });
+  await h.answer(first, { kind: "save_pdf", control: pdf });
+  const second = await h.decision(2);
+  expect(controlID(second, "PDF")).toBe(pdf);
+  expect(observationOf(second).history.at(-2)).toContain(`save_pdf ${pdf} -> not a PDF`);
+  expect(observationOf(second).history.at(-1)).toBe("page changed");
+  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
 test("a link whose save_pdf returned HTML is not read again on the unchanged page; the model hears which control failed and can open it", async () => {
   let fetches = 0;
   const h = await harness({
@@ -995,16 +1027,24 @@ test("a save_pdf that keeps failing on a page that churns is refused after three
   let shown = 0;
   h.setBeforePage(request => { if (request.op === "pdf_end") main.innerHTML = render(++shown); });
   let frame = await firstDecision(h);
-  const lines: string[] = [];
-  for (let n = 2; n <= 5; n++) {
-    await h.answer(frame, { kind: "save_pdf", control: controlID(frame, "Download PDF") });
-    frame = await h.decisionAfterWaits(n);
-    lines.push(observationOf(frame).history.at(-1)!);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const pdf = controlID(frame, "Download PDF");
+    await h.answer(frame, { kind: "save_pdf", control: pdf });
+    frame = await h.decisionAfterWaits(attempt + 1);
+    expect(readsOf(h)).toBe(attempt);
+    const { history } = observationOf(frame);
+    expect(history).toHaveLength(attempt * 2);
+    expect(history.at(-2)).toContain(`save_pdf ${pdf} -> not a PDF (text/html, 403)`);
+    const change = history.at(-1)!;
+    expect(change).toStartWith(`page changed: ${attempt === 2 ? "-1" : "+1"} control`);
+    if (attempt === 2) expect(change).toContain("After one more try this action is refused");
+    if (attempt === 3) expect(change).toContain("will not run again here");
   }
-  expect(lines[0]).toContain("not a PDF (text/html, 403)");
-  expect(lines[1]).toContain("After one more try this action is refused");
-  expect(lines[2]).toContain("will not run again here");
-  expect(lines[3]).toContain(notRun);
+  const pdf = controlID(frame, "Download PDF");
+  const beforeRefusal = observationOf(frame).history;
+  await h.answer(frame, { kind: "save_pdf", control: pdf });
+  frame = await h.decisionAfterWaits(5);
+  expect(observationOf(frame).history).toEqual([...beforeRefusal, expect.stringContaining(`save_pdf ${pdf} -> ${notRun}`)]);
   expect(readsOf(h)).toBe(3);
   expect(gates(h)).toHaveLength(0);
   await h.answer(frame, { kind: "blocked", blocker: "other" });
@@ -1326,6 +1366,22 @@ test("admission: an adapter effect that refused starts the v2 loop", async () =>
   await h.decision(1);
   expect(h.counts().effects).toBe(1);
   expect(h.downloads.started).toHaveLength(0);
+});
+
+test("admission: a same-address operator commit during plan revalidation cancels the stale effect", async () => {
+  const h = await harness({ adapters: [downloadAdapter], effect: { ok: true, url: `https://${host}/file.pdf` },
+    plan: () => {
+      if (h.counts().plans === 2)
+        void h.webNavigation.onCommitted.emit({ tabId: tabID, frameId: 0, url, transitionType: "typed" });
+      return plan("article");
+    },
+  });
+  await h.classify();
+  await flush();
+  expect(h.counts().plans).toBe(2);
+  expect(h.counts().effects).toBe(0);
+  expect(h.downloads.started).toHaveLength(0);
+  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
 });
 
 test("admission: a click with no result may already have run, so the model cannot repeat it", async () => {

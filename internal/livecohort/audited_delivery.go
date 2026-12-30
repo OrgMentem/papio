@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +16,7 @@ import (
 
 	"papio/internal/api"
 	"papio/internal/bench"
+	"papio/internal/ipc"
 	"papio/internal/job"
 	"papio/internal/zotio"
 )
@@ -78,12 +81,12 @@ func startAuditedFiling(ctx context.Context, opts Options, citations map[string]
 	return f
 }
 
-func (f *auditedFiling) enqueue(row *Result, detail *api.JobDetailV3, late bool) {
+func (f *auditedFiling) enqueue(row *Result, detail *api.JobDetailV3) {
 	row.Verdict = row.ExpectedVerdict()
 	switch {
 	case row.ImportReason == "ambiguous_submission":
 		return
-	case late || row.LateCompletion:
+	case row.LateCompletion:
 		row.ImportReason = "late_completion"
 	case row.Cached:
 		row.ImportReason = "cached"
@@ -103,6 +106,28 @@ func (f *auditedFiling) join() {
 	if f != nil {
 		close(f.queue)
 		<-f.done
+	}
+}
+
+// The worker verifies bytes as soon as the job reaches ready. Managed
+// filing can finish during the audit or import. Refresh just that receipt
+// at the same point as the other rows, without hashing the PDF again.
+func (s *StoreInspector) refreshFolderReceipts(ctx context.Context, pending []*Result) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	for _, row := range pending {
+		if !row.VerifiedFullText || row.FolderReceipt {
+			continue
+		}
+		var filed bool
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM managed_filings WHERE job_id = ? AND artifact_sha256 = ?
+			  AND state = 'filed' AND receipt_path <> ''
+		)`, row.measuredJobID(), row.ArtifactSHA256).Scan(&filed)
+		if err == nil && filed {
+			row.FolderReceipt = true
+			row.Delivered = row.VerifiedDelivery()
+		}
 	}
 }
 
@@ -134,13 +159,13 @@ func fileAudited(ctx context.Context, opts Options, row *Result) {
 		row.ImportReason = "cancelled"
 		return
 	}
+	row.ImportReason = "unconfirmed_plan"
 	plan := auditedPlan(ctx, opts, row)
 	if ctx.Err() != nil {
 		row.ImportReason = "cancelled"
 		return
 	}
 	if plan == nil {
-		row.ImportReason = "unconfirmed_plan"
 		return
 	}
 	row.ImportPlanID = plan.ID
@@ -154,19 +179,19 @@ func fileAudited(ctx context.Context, opts Options, row *Result) {
 	params := map[string]string{"plan_id": plan.ID, "confirmation_sha256": plan.ConfirmationSHA256}
 	var reply zotio.ApplyResult
 	err = opts.Caller.Call(ctx, "zotio.apply", params, &reply)
-	// Only a lost answer permits replay, never a refusal or a contradictory
-	// receipt. The daemon keys its durable claim by this exact pair. Never
-	// plan again, and never start a write on a detached context.
-	if err != nil && !isRefusal(err) && ctx.Err() == nil {
-		reply = zotio.ApplyResult{}
-		err = opts.Caller.Call(ctx, "zotio.apply", params, &reply)
-	}
+	// A second apply can claim a missing or failed attempt. Reconcile a
+	// lost answer only by reading the first call's exact durable claim.
 	row.ImportStatus, row.ImportReason = "unconfirmed", "unconfirmed_apply"
 	stored, state := opts.Evidence.recordedDelivery(ctx, plan)
 	if state == job.StateImported {
 		row.FinalState = state
 	}
 	if stored == nil || stored.JobID != plan.JobID || stored.PlanID != plan.ID || stored.Error != "" {
+		return
+	}
+	// A competing apply can own this claim and cause our RPC to fail.
+	// Its receipt does not turn a refusal into a delivery by this run.
+	if err != nil && !lostDeliveryReply(err) && !errors.Is(err, context.Canceled) {
 		return
 	}
 	if err == nil && (reply.PlanID != stored.PlanID || reply.JobID != stored.JobID || reply.Status != stored.Status ||
@@ -189,6 +214,20 @@ func fileAudited(ctx context.Context, opts Options, row *Result) {
 	}
 }
 
+// A strict IPC decode failure is a bad answer, not a lost one.
+func lostDeliveryReply(err error) bool {
+	var op *net.OpError
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ipc.ErrEmptyMessage) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &op) && op.Op == "read"
+}
+
+// recordPlan writes json.Marshal(plan). Compare the whole confirmation,
+// including the destination and manifest, not just the claimed digest.
+func matchesRecordedPlan(plan *zotio.Plan, recorded string) bool {
+	encoded, err := json.Marshal(plan)
+	return err == nil && string(encoded) == recorded
+}
+
 // Even if the preview reply was lost, only a single newly recorded plan
 // can authorize an apply. LoadPlan recomputes the confirmation digest from
 // the immutable file. Do not trust a digest merely because it looks valid.
@@ -198,31 +237,30 @@ func auditedPlan(ctx context.Context, opts Options, row *Result) *zotio.Plan {
 	}
 	id := row.measuredJobID()
 	err := opts.Caller.Call(ctx, "zotio.plan", map[string][]string{"job_ids": {id}}, &result)
-	if ctx.Err() != nil || isRefusal(err) || (err == nil && (len(result.Plans) != 1 || result.Plans[0] == nil)) {
+	if ctx.Err() != nil || (err != nil && !lostDeliveryReply(err)) || (err == nil && (len(result.Plans) != 1 || result.Plans[0] == nil)) {
 		return nil
 	}
-	var planID, digest string
+	// Planning can span a daemon restart. The confirmation digest binds
+	// the argv, but not the executable that will run it.
+	if checkErr := CheckAuditedDelivery(ctx, opts.Caller, opts.DeliveryExecutable); checkErr != nil {
+		row.ImportReason = checkErr.Error()
+		return nil
+	}
+	var planID, recorded string
 	s := opts.Evidence
-	if e := s.db.QueryRowContext(ctx, `SELECT json_extract(e.result_json, '$.id'), json_extract(e.result_json, '$.confirmation_sha256')
+	if e := s.db.QueryRowContext(ctx, `SELECT json_extract(e.result_json, '$.id'), e.result_json
 		FROM exports e JOIN jobs j ON j.id = e.job_id
 		WHERE j.id = ? AND j.state = 'ready' AND j.artifact_sha256 = ? AND e.kind = 'zotio_plan'
-		  AND json_extract(e.result_json, '$.job_id') = j.id AND json_extract(e.result_json, '$.artifact_sha256') = j.artifact_sha256
+		  AND j.acquisition_disposition = 'active' AND COALESCE(json_extract(j.policy_json, '$.auto_import'), 0) = 0
 		  AND NOT EXISTS (SELECT 1 FROM exports other WHERE other.job_id = j.id AND other.id != e.id AND other.kind IN ('zotio_plan','zotio_apply'))`,
-		id, row.ArtifactSHA256).Scan(&planID, &digest); e != nil {
+		id, row.ArtifactSHA256).Scan(&planID, &recorded); e != nil {
 		return nil
 	}
 	loader := zotio.Service{DataDir: filepath.Dir(s.path)}
 	plan, loadErr := loader.LoadPlan(planID)
-	if loadErr != nil || plan.ConfirmationSHA256 != digest || plan.JobID != id || plan.ArtifactSHA256 != row.ArtifactSHA256 || plan.AttachmentMode != "stored" {
+	if loadErr != nil || plan.JobID != id || plan.ArtifactSHA256 != row.ArtifactSHA256 || plan.AttachmentMode != "stored" ||
+		!matchesRecordedPlan(plan, recorded) || (err == nil && !matchesRecordedPlan(result.Plans[0], recorded)) {
 		return nil
-	}
-	if err == nil {
-		p := result.Plans[0]
-		if p.ID != plan.ID || p.ConfirmationSHA256 != digest || p.JobID != id || p.ArtifactSHA256 != plan.ArtifactSHA256 ||
-			p.AttachmentMode != plan.AttachmentMode || p.Route != plan.Route || p.ExpectedParentKey != plan.ExpectedParentKey ||
-			p.SchemaVersion != plan.SchemaVersion || !slices.Equal(p.ApplyArgs, plan.ApplyArgs) {
-			return nil
-		}
 	}
 	return plan
 }

@@ -141,7 +141,7 @@ func (r *Resolver) fetch(ctx context.Context, doi string, prior *entry) (*entry,
 		}
 		return newEntry(prior.Record, resp.Header, prior), nil
 	case resp.StatusCode == http.StatusNotFound:
-		if redirected || !cleanMiss(resp, r.maxBody) {
+		if redirected || !cleanMiss(resp, r.maxBody, doi) {
 			return &entry{}, nil
 		}
 		return newEntry(nil, resp.Header, nil), nil
@@ -155,22 +155,23 @@ func (r *Resolver) fetch(ctx context.Context, doi string, prior *entry) (*entry,
 		return nil, fmt.Errorf("unpaywall: unexpected HTTP status %d", resp.StatusCode)
 	}
 	if resp.Body == nil {
-		return nil, errors.New("unpaywall: response body is missing")
+		return &entry{}, errors.New("unpaywall: response body is missing")
 	}
 
 	var payload struct {
 		response
-		Error json.RawMessage `json:"error"`
+		Error  json.RawMessage `json:"error"`
+		Status int             `json:"HTTP_status_code"`
 	}
 	if err := decodeBoundedJSON(resp.Body, r.maxBody, &payload); err != nil {
-		return nil, fmt.Errorf("unpaywall: invalid response: %w", err)
+		return &entry{}, fmt.Errorf("unpaywall: invalid response: %w", err)
 	}
 	record := &payload.response
-	if !matchesDOI(*record, doi) || record.IsOA == nil {
-		return nil, nil
+	if !matchesDOI(*record, doi) || record.IsOA == nil || (payload.Status != 0 && payload.Status != http.StatusOK) {
+		return &entry{}, nil
 	}
 	if len(payload.Error) != 0 && string(payload.Error) != "false" && string(payload.Error) != "null" {
-		return nil, nil
+		return &entry{}, nil
 	}
 	// Keep the provider's best copy first, but do not let publisher variants
 	// crowd a repository copy out of the three available PDF slots.
@@ -198,7 +199,7 @@ func (r *Resolver) fetch(ctx context.Context, doi string, prior *entry) (*entry,
 
 // A gateway refusal can also arrive as a 404. Only remember an empty
 // miss or the API's DOI-not-found response, never the body itself.
-func cleanMiss(resp *http.Response, maxBody int64) bool {
+func cleanMiss(resp *http.Response, maxBody int64, doi string) bool {
 	if resp.Body == nil {
 		return false
 	}
@@ -211,10 +212,13 @@ func cleanMiss(resp *http.Response, maxBody int64) bool {
 		return true
 	}
 	var miss struct {
+		response
 		Status  int    `json:"HTTP_status_code"`
 		Message string `json:"message"`
+		Error   bool   `json:"error"`
 	}
-	return json.Unmarshal(body, &miss) == nil && miss.Status == http.StatusNotFound &&
+	return json.Unmarshal(body, &miss) == nil && miss.Status == http.StatusNotFound && miss.Error &&
+		miss.IsOA == nil && ((miss.DOI == "" && miss.DOIURL == "") || matchesDOI(miss.response, doi)) &&
 		strings.EqualFold(strings.TrimSuffix(miss.Message, "."), "DOI not found")
 }
 

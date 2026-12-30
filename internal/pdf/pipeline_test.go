@@ -135,21 +135,40 @@ func TestValidatePipelineNativeRecovery(t *testing.T) {
 	article := pipelineDocument(front)
 	disordered := pipelineDocument("Scholarly validation deterministic identity article\n")
 	conflict := strings.Replace(pipelinePacket, "10.1234/abc.9", "10.1234/other", 1)
+	publisherPacket := func(link string) string {
+		return strings.Replace(pipelinePacket, "<prism:doi>10.1234/abc.9</prism:doi>", "<prism:url>"+link+"</prism:url>", 1)
+	}
+	lateConflict := strings.Repeat("body text ", DefaultSemanticOptions().MaxExcerpt/10+1) + "\ndoi:10.1234/other\n\f"
 	for _, tc := range []struct {
 		name, native, layout, packet string
 		ocr, recover, blocked        bool
 	}{
 		{name: "cover", native: cover + article, recover: true},
+		{name: "cover deposit date", native: "Cover sheet\nDeposited in 2027\n\f" + article, recover: true},
+		{name: "second cover quotes citation", native: cover + "Document cover sheet\n" + article},
+		{name: "layout reveals cover", native: disordered, layout: "Repository cover sheet\n" + article, blocked: true},
 		{name: "broken glyphs", native: "\ufffd\ufffd\f" + article, recover: true},
 		{name: "layout", native: disordered, layout: article, recover: true},
 		{name: "layout correction veto", native: disordered, layout: "Erratum:\n" + article, blocked: true},
 		{name: "layout foreign veto", native: disordered, layout: "doi:10.1234/other\n" + article, blocked: true},
+		{name: "clipped layout conflict", native: disordered, layout: front + lateConflict, blocked: true},
+		{name: "clipped native conflict", native: cover + front + lateConflict, layout: cover + article},
+		{name: "layout preprint year", native: disordered, layout: strings.Replace(article, "2026", "2022", 1), blocked: true},
+		{name: "native year lost in layout", native: "2022\n" + disordered, layout: article},
+		{name: "supplement behind running head", native: "1  Supplementary information\n" + disordered, layout: article},
+		{name: "proceedings cover", native: "Cover sheet\nTable of contents\nSession one\n\f" + article},
+		{name: "surname only in abstract", native: cover + strings.Replace(article, "Ada Lovelace", "Pat Jones\nAbstract\nWe extend the work of Ada Lovelace.", 1)},
+		{name: "cited surname before title", native: cover + pipelineDocument("Lovelace 2026\n"+pipelineTarget.Title+"\nAbstract\ndoi:10.1234/abc.9\n")},
+		{name: "different paper with subtitle", native: cover + strings.Replace(article, pipelineTarget.Title, pipelineTarget.Title+": A Replication", 1)},
 		{name: "unrelated first paper", native: "Unrelated research on atmospheric dynamics\f" + article, layout: article},
 		{name: "correction cover", native: "Cover sheet\nErratum: previous paper\f" + article},
 		{name: "correction article", native: cover + "Correction to:\n" + article, layout: cover + article},
 		{name: "correction layout", native: "Erratum:\n" + disordered, layout: article},
 		{name: "foreign article DOI", native: cover + "doi:10.1234/other\n" + article, layout: cover + article},
 		{name: "foreign XMP", native: cover + article, packet: conflict},
+		{name: "foreign publisher path", native: cover + article, packet: publisherPacket("https://publisher.example/doi/10.1234/other?ref=10.1234/abc.9")},
+		{name: "matching publisher path", native: cover + article, packet: publisherPacket("https://publisher.example/doi/full/10.1234%2Fabc.9?ref=10.1234/other"), recover: true},
+		{name: "query is not a claim", native: cover + article, packet: publisherPacket("https://publisher.example/item?ref=/10.1234/other#10.1234/other"), recover: true},
 		{name: "metadata only", native: cover + pipelineDocument(pipelineTarget.Title+"\nAda Lovelace\n"), packet: pipelinePacket},
 		{name: "wrong byline", native: cover + strings.Replace(article, "Lovelace", "Smith", 1)},
 		{name: "sparse", native: cover + front, layout: cover + article},
@@ -188,10 +207,25 @@ exec "`+native+`"`)}
 				if got.Text.NeedsReview || got.Text.Excerpt != article || got.Identity.Result != IdentityPass {
 					t.Fatalf("expected native article: %+v", got)
 				}
-			} else if got.Identity.Result != IdentityReview || (!tc.ocr && got.Text.Excerpt != tc.native) {
+			} else if got.Identity.Result != IdentityReview || (!tc.ocr && got.Text.Excerpt != tc.native[:min(len(tc.native), DefaultSemanticOptions().MaxExcerpt)]) {
 				t.Fatalf("lost original review: %+v", got)
 			}
 		})
+	}
+}
+
+func TestPublisherPathReviewEvidence(t *testing.T) {
+	for _, tc := range []struct{ path, hint string }{
+		{"/doi/full/10.1234/abc.9?ref=/10.1234/other", "lists the requested DOI"},
+		{"/doi/10.1234//abc.9#10.1234/abc.9", "lists a different DOI"},
+		{"/paper?ref=/10.1234/abc.9", ""},
+		{"/paper#/10.1234/other", ""},
+	} {
+		report := ValidationReport{Metadata: MetadataFields{{Field: "xmp/prism:url", Value: "https://publisher.example" + tc.path}}}
+		got := ReviewEvidence(pipelineTarget, report, ConclusiveIdentity{})
+		if strings.Contains(got.Text, "metadata") != (tc.hint != "") || !strings.Contains(got.Text, tc.hint) {
+			t.Errorf("path %q: %s", tc.path, got.Text)
+		}
 	}
 }
 

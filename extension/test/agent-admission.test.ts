@@ -130,6 +130,52 @@ for (const changed of [false, true]) test(`a stale read after a rejected goto ${
   expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
 });
 
+test("a new tab lost before the first read cannot reopen the same link on the unchanged article", async () => {
+  const target = "https://publisher.example/reader?token=PRIVATE";
+  const h = await harness({ html: `<main><a href="${target}" target="_blank">Reader</a></main>` });
+  const first = await firstDecision(h);
+  const create = h.tabs.create.bind(h.tabs);
+  h.tabs.create = async props => {
+    const child = await create(props);
+    h.tabs.forget(child.id!);
+    return child;
+  };
+  await h.answer(first, { kind: "open", control: controlID(first, "Reader") });
+  const second = await h.decision(2);
+  expect(observationOf(second).history.at(-1)).toContain("the new tab closed");
+  await h.answer(second, { kind: "click", control: controlID(second, "Reader") });
+  const third = await h.decision(3);
+  expect(observationOf(third).history.at(-1)).toContain("not run");
+  expect(h.tabs.created).toHaveLength(1);
+  // The refused click did not dispatch a page action. A download with
+  // this origin as its referrer still belongs to the person.
+  await h.downloads.onCreated.emit({ id: 950, url: "https://files.example/unrelated.pdf",
+    referrer: `https://${host}/`, startTime: new Date(h.now()).toISOString(), state: "in_progress" });
+  expect(h.job()?.generic_drive_epoch?.in_flight_download_id).toBeUndefined();
+  expect(JSON.stringify(h.frames)).not.toContain("PRIVATE");
+  await h.answer(third, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("losing the page reply after a download click cannot dispatch the click twice", async () => {
+  const h = await harness();
+  const first = await firstDecision(h);
+  const scripting = depsOf(h).scripting;
+  const run = scripting.executeScript.bind(scripting);
+  scripting.executeScript = async injection => {
+    const result = await run(injection);
+    return injection.func === agentPage && h.pageCalls.at(-1)?.op === "click" ? [] : result;
+  };
+  const action = { kind: "click", control: controlID(first, "Download PDF") } as const;
+  await h.answer(first, action);
+  await h.answer(await h.decision(2), action);
+  const third = await h.decision(3);
+  expect(h.pageCalls.filter(call => call.op === "click")).toHaveLength(1);
+  expect(observationOf(third).history.at(-1)).toContain("already tried");
+  await h.answer(third, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
 test("a stuck load that the person navigated away from still ends the attempt", async () => {
   const h = await harness({ autoNavigate: false });
   const first = await firstDecision(h);
@@ -341,6 +387,41 @@ for (const plan of [loginPlan, { verdict: { kind: "login" }, assisted: "declared
     await h.answer(first, { kind: "blocked", blocker: "no_access" });
     await h.settle();
     expect(outcomes(h)).toEqual(["no_entitlement"]);
+  });
+
+for (const change of ["password", "operator navigation", "assisted mode"] as const)
+  test(`a configured login route stops for ${change} after classification`, async () => {
+    const h = await harness({
+      adapters: [{ ...adapter, accountIdParam: "accountid", federatedLogin: "https://sp.example/sso?entityID={entityID}" }],
+      plan: () => loginPlan, autoNavigate: false,
+      ...(change === "password" ? { html: `<main><form><input type="password"><button>Sign in</button></form></main>` } : {}),
+    });
+    Reflect.get(h.bridge, "proquestAccountIDs").set(jobID, "12345");
+    Reflect.get(h.bridge, "loginEntityIDs").set(jobID, "https://idp.example.edu/entity");
+    if (change === "assisted mode") {
+      h.setBeforePage(async request => {
+        if (request.op === "observe")
+          await h.update(store => ({ ...store, activeJobs: store.activeJobs.map(job => ({ ...job, access_mode: "assisted" })) }));
+      });
+    } else if (change === "operator navigation") {
+      const get = h.tabs.get.bind(h.tabs);
+      h.tabs.get = async id => {
+        const tab = await get(id);
+        if (h.counts().plans > 0) {
+          h.tabs.get = get;
+          h.tabs.patch(id, { url: "https://elsewhere.example/" });
+          await h.webNavigation.onCommitted.emit({ tabId: id, frameId: 0, url: "https://elsewhere.example/", transitionType: "typed" });
+        }
+        return tab;
+      };
+    }
+    await h.classify();
+    await flush();
+    expect(h.tabs.navigations).toEqual([]);
+    expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+    if (change === "password") expect(h.job()?.status).toBe("auth_pending");
+    else if (change === "assisted mode") expect(h.job()?.access_mode).toBe("assisted");
+    else expect(h.tabs.snapshot(tabID)?.url).toBe("https://elsewhere.example/");
   });
 
 test("a configured account route that already ran leaves a publisher chooser for the model", async () => {

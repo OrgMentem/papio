@@ -860,6 +860,35 @@ func anonymousIfFallback(ctx context.Context, configured, chosen config.Source) 
 	return ctx
 }
 
+// A budget wait can outlast a pause request. The pause check itself can
+// block on the store and return a cached answer after cancellation.
+func (s *Service) checkResolverCall(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	paused := s.Pause.Check(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return paused
+}
+
+// Check again at the adapter boundary, not just before admission.
+func (s *Service) checkResolverAttempt(ctx context.Context, attempt int64) error {
+	err := s.checkResolverCall(ctx)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syspause.ErrPaused) {
+		s.settleCancelledAttempt(ctx, attempt, "cancelled", "context_cancelled")
+		return err
+	}
+	if finishErr := s.Jobs.FinishAttempt(context.WithoutCancel(ctx), attempt, "cancelled", 0, "paused"); finishErr != nil {
+		return finishErr
+	}
+	return err
+}
+
 func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolver.Candidate, retryPlan, error) {
 	var plan retryPlan
 	// One read for the whole pass: the anchor is immutable, and both the
@@ -1368,6 +1397,9 @@ func (s *Service) resolveSiblings(ctx context.Context, row *job.Row, atBoundary 
 				return nil, plan, "", acquireErr
 			}
 		}
+		if err := s.checkResolverAttempt(ctx, attempt); err != nil {
+			return nil, plan, "", err
+		}
 		cands, err := sibling.ResolveSiblings(anonymousIfFallback(ctx, entry.Policy, chosen), row.Work)
 		// A sibling lookup can legitimately make no request at all: with no
 		// cached canonical record and no caller-supplied title there is
@@ -1554,6 +1586,9 @@ func (s *Service) typedSiblings(ctx context.Context, row *job.Row) ([]resolver.C
 			return nil, plan, acquireErr
 		}
 	}
+	if err := s.checkResolverAttempt(ctx, attempt); err != nil {
+		return nil, plan, err
+	}
 	plan.observeSourceCalled()
 	sibs, metadata, err := relations.VersionSiblings(ctx, row.Work.DOI)
 	if err != nil {
@@ -1608,6 +1643,9 @@ func (s *Service) typedSiblings(ctx context.Context, row *job.Row) ([]resolver.C
 		if !row.Policy.SourceAllowed(rname) || !entry.Policy.Enabled {
 			continue
 		}
+		if err := s.checkResolverCall(ctx); err != nil {
+			return nil, plan, err
+		}
 		attempt, err := s.Jobs.StartAttempt(ctx, row.ID, 0, "resolve", rname)
 		if err != nil {
 			return nil, plan, err
@@ -1620,18 +1658,24 @@ func (s *Service) typedSiblings(ctx context.Context, row *job.Row) ([]resolver.C
 			// once for up to three sibling lookups would under-throttle the
 			// provider and under-charge a paid source's monthly cap.
 			sibChosen := entry.Policy
-			if s.Budgets != nil {
-				var acquireErr error
-				sibChosen, acquireErr = s.Budgets.AcquireAny(ctx, rname, acquirePolicies(rname, entry.Policy), entry.EstimatedCost)
-				if acquireErr != nil {
-					if !plan.observeBudgetRefusal(acquireErr) {
-						persistenceErr = acquireErr
-					}
-					if valid == 0 {
-						outcome, detail = "budget_blocked", safeType(acquireErr)
-					}
-					break
+			admissionErr := s.checkResolverCall(ctx)
+			if admissionErr == nil && s.Budgets != nil {
+				sibChosen, admissionErr = s.Budgets.AcquireAny(ctx, rname, acquirePolicies(rname, entry.Policy), entry.EstimatedCost)
+				if admissionErr == nil {
+					admissionErr = s.checkResolverCall(ctx)
 				}
+			}
+			if admissionErr != nil {
+				outcome, detail = "budget_blocked", safeType(admissionErr)
+				if !plan.observeBudgetRefusal(admissionErr) {
+					persistenceErr = admissionErr
+					if ctx.Err() != nil {
+						outcome, detail = "cancelled", "context_cancelled"
+					} else if errors.Is(admissionErr, syspause.ErrPaused) {
+						outcome, detail = "cancelled", "paused"
+					}
+				}
+				break
 			}
 			plan.observeSourceCalled()
 			cands, err := entry.Adapter.Resolve(anonymousIfFallback(ctx, entry.Policy, sibChosen), work.Work{DOI: sib})
@@ -1687,12 +1731,17 @@ func (s *Service) typedSiblings(ctx context.Context, row *job.Row) ([]resolver.C
 		if valid > 0 || outcome == "success" {
 			outcome, detail = "success", fmt.Sprintf("typed_sibling_candidates=%d", valid)
 		}
-		if err := s.Jobs.FinishAttempt(ctx, attempt, outcome, 0, detail); err != nil {
+		if err := s.Jobs.FinishAttempt(context.WithoutCancel(ctx), attempt, outcome, 0, detail); err != nil {
 			return nil, plan, errors.Join(err, persistenceErr)
 		}
 		if persistenceErr != nil {
 			return nil, plan, persistenceErr
 		}
+	}
+	// The last outcome write outlives cancellation. Do not hand the
+	// resulting candidates to the next step if this pass has stopped.
+	if err := s.checkResolverCall(ctx); err != nil {
+		return nil, plan, err
 	}
 	return all, plan, nil
 }
@@ -1803,6 +1852,9 @@ func (s *Service) enrichPMIDWork(ctx context.Context, row *job.Row, anchor job.S
 				}
 				return plan, acquireErr
 			}
+		}
+		if err := s.checkResolverAttempt(ctx, attempt); err != nil {
+			return plan, err
 		}
 		enriched, matched, err := lookup(anonymousIfFallback(ctx, entry.Policy, chosen))
 		if errors.Is(err, resolver.ErrNotApplicable) {
@@ -1935,6 +1987,9 @@ func (s *Service) enrich(ctx context.Context, row *job.Row, anchor job.Submitted
 				}
 				return plan, acquireErr
 			}
+		}
+		if err := s.checkResolverAttempt(ctx, attempt); err != nil {
+			return plan, err
 		}
 		enriched, matched, err := entry.Enricher.Enrich(anonymousIfFallback(ctx, policy, chosen), row.Work)
 		if errors.Is(err, resolver.ErrNotApplicable) {

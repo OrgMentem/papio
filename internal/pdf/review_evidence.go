@@ -4,6 +4,7 @@ package pdf
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -170,14 +171,24 @@ func metadataDOIHint(fields MetadataFields, requested string) string {
 
 func metadataDOIClaims(fields MetadataFields, want string) (same, other bool) {
 	for _, field := range fields {
-		value := field.Value
-		// A resolver link can carry tracking parameters or a page anchor.
-		// Only strip URL components from links: a bare DOI can contain '#'.
-		if i := strings.IndexAny(value, "?#"); i >= 0 {
-			prefix := strings.ToLower(value[:i])
-			if strings.HasPrefix(prefix, "https://") || strings.HasPrefix(prefix, "http://") || strings.HasPrefix(prefix, "doi.org/") {
-				value = value[:i]
+		value := strings.TrimSpace(field.Value)
+		// Publisher links can put the DOI after /doi/full/ or another
+		// path prefix. Keep the entire suffix, including repeated slashes.
+		// Query parameters and fragments can mention unrelated papers.
+		if scheme, _, ok := strings.Cut(value, "://"); ok && (strings.EqualFold(scheme, "https") || strings.EqualFold(scheme, "http")) {
+			link, err := url.Parse(value)
+			if err != nil || link.Host == "" {
+				continue
 			}
+			start := strings.Index(link.Path, "/10.")
+			if start < 0 {
+				continue
+			}
+			value = link.Path[start+1:]
+		} else if i := strings.IndexAny(value, "?#"); i >= 0 && strings.HasPrefix(strings.ToLower(value[:i]), "doi.org/") {
+			// A scheme-less resolver link is still a URL. A bare DOI
+			// can itself contain '#', so do not strip it in general.
+			value = value[:i]
 		}
 		if doi := normalizeDOI(value); doi != "" {
 			if doi == want {

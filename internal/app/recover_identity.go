@@ -39,7 +39,7 @@ func (s *Service) recoverBrowserIdentity(ctx context.Context, result fetch.Resul
 	bound := []string{target.DOI}
 	if !pdf.IdentifierPrinted(page, work.Work{DOI: target.DOI}) ||
 		!pdf.RecoveryTitleWords(first, target) || !pdf.RecoveryFrontCompatible(first, native.Metadata, target) ||
-		pdf.CheckConclusiveIdentity(first, bound).Blocks() {
+		pdf.CheckConclusiveIdentity(first, bound).Blocks() || !pdf.RecoveryAuthorPrinted(first, target) {
 		return nil
 	}
 	text, err := pdf.ExtractFrontOCR(ctx, result.TempPath, pdf.DetectCapability(), opt)
@@ -56,7 +56,8 @@ func (s *Service) recoverBrowserIdentity(ctx context.Context, result fetch.Resul
 	}
 	qualification := pdf.QualifyCandidate(pdf.BindDocument{Excerpt: text.Excerpt, Metadata: native.Metadata},
 		pdf.BindCandidate{Work: target, Bound: bound})
-	if !qualification.Qualifies {
+	_, byline, _ := pdf.IdentityWindows(text.Excerpt)
+	if !qualification.Qualifies || !pdf.RecoveryAuthorPrinted(byline, target) {
 		return nil
 	}
 	decision := pdf.MatchIdentityWithThreshold(text.Excerpt, target, cfg.TitleMatchThreshold)

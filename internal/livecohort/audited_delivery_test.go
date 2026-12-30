@@ -17,7 +17,9 @@ import (
 	"papio/internal/api"
 	"papio/internal/artifact"
 	"papio/internal/bench"
+	"papio/internal/bootstrap"
 	"papio/internal/bundle"
+	"papio/internal/ipc"
 	"papio/internal/job"
 	"papio/internal/pdf"
 	"papio/internal/redact"
@@ -51,6 +53,7 @@ func (c *fixtureConnector) RunJSON(_ context.Context, args ...string) (json.RawM
 
 type filingFixture struct {
 	service   *zotio.Service
+	router    ipc.Router
 	connector *fixtureConnector
 	check     zotio.DeliveryCheck
 	ready     api.JobDetailV3
@@ -60,6 +63,18 @@ type filingFixture struct {
 	cancel    context.CancelFunc
 	applying  chan struct{}
 	polled    chan struct{}
+}
+
+func (f *filingFixture) deliveryRPC(ctx context.Context, method string, params, result any) error {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	reply, failure := f.router.Handle(ctx, ipc.Request{Method: method, Params: raw})
+	if failure != nil {
+		return &ipc.RemoteError{Code: failure.Code, Message: failure.Message}
+	}
+	return ipc.DecodeResult(reply, result)
 }
 
 func (f *filingFixture) Call(ctx context.Context, method string, params, result any) error {
@@ -91,19 +106,31 @@ func (f *filingFixture) Call(ctx context.Context, method string, params, result 
 		return roundTrip(f.check, result)
 	case "zotio.plan":
 		f.plans++
-		var p struct {
-			IDs []string `json:"job_ids"`
+		var preview struct {
+			Plans []*zotio.Plan `json:"plans"`
 		}
-		if err := roundTrip(params, &p); err != nil {
+		if err := f.deliveryRPC(ctx, method, params, &preview); err != nil {
 			return err
 		}
-		plans, err := f.service.PlanJobs(ctx, p.IDs)
-		if err != nil {
-			return err
-		}
+		plans := preview.Plans
 		switch f.mode {
 		case "lost_plan":
 			return context.DeadlineExceeded
+		case "incompatible_plan":
+			return ipc.DecodeResult([]byte(`{"plans":[],"unrecognized":true}`), result)
+		case "changed_executable":
+			f.check.Executable += "-other"
+		case "changed_collection":
+			plans[0].Collection = "different destination"
+		case "changed_ledger":
+			if _, err := f.service.Store.DB().ExecContext(ctx, `UPDATE exports SET result_json = json_set(result_json, '$.collection', 'other') WHERE kind='zotio_plan'`); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
+		case "changed_policy":
+			if _, err := f.service.Store.DB().ExecContext(ctx, `UPDATE jobs SET policy_json = json_set(policy_json, '$.auto_import', json('true')) WHERE id = ?`, f.ready.Job.ID); err != nil {
+				return err
+			}
 		case "multiple":
 			plans = append(plans, plans[0])
 		case "digest":
@@ -115,7 +142,11 @@ func (f *filingFixture) Call(ctx context.Context, method string, params, result 
 		case "cancel_plan":
 			f.cancel()
 		}
-		return roundTrip(map[string]any{"plans": plans}, result)
+		raw, err := json.Marshal(map[string]any{"plans": plans})
+		if err != nil {
+			return err
+		}
+		return ipc.DecodeResult(raw, result)
 	case "zotio.apply":
 		f.applies++
 		if f.mode == "concurrent" {
@@ -126,20 +157,31 @@ func (f *filingFixture) Call(ctx context.Context, method string, params, result 
 				return ctx.Err()
 			}
 		}
-		var p map[string]string
-		if err := roundTrip(params, &p); err != nil {
+		if f.mode == "lost_before_claim" && f.applies == 1 {
+			return context.DeadlineExceeded
+		}
+		if f.mode == "folder" {
+			now := store.Now()
+			if _, err := f.service.Store.DB().ExecContext(ctx, `INSERT INTO managed_filings
+				(job_id,destination,idempotency_key,artifact_sha256,state,receipt_path,created_at,updated_at)
+				VALUES (?,'folder','key',?,'filed','receipt.pdf',?,?)`, f.ready.Job.ID, f.ready.Job.ArtifactSHA256, now, now); err != nil {
+				return err
+			}
+		}
+		if err := f.deliveryRPC(ctx, method, params, result); err != nil {
 			return err
 		}
-		receipt, err := f.service.Apply(ctx, p["plan_id"], p["confirmation_sha256"])
-		if err != nil {
-			return err
-		}
+		receipt := result.(*zotio.ApplyResult)
 		switch f.mode {
 		case "lost_apply":
-			if f.applies == 1 {
-				return context.DeadlineExceeded
-			}
+			*receipt = zotio.ApplyResult{}
+			return context.DeadlineExceeded
+		case "receipt_competing":
+			// Another caller saved the plan. Our socket received a refusal.
+			*receipt = zotio.ApplyResult{}
+			return &ipc.RemoteError{Code: "internal", Message: "operation failed"}
 		case "cancel_apply":
+			*receipt = zotio.ApplyResult{}
 			f.cancel()
 			return context.Canceled
 		case "receipt_plan":
@@ -157,7 +199,7 @@ func (f *filingFixture) Call(ctx context.Context, method string, params, result 
 				return err
 			}
 		}
-		return roundTrip(receipt, result)
+		return nil
 	}
 	return errors.New("unexpected RPC")
 }
@@ -250,13 +292,14 @@ func newFilingFixture(t *testing.T) (*filingFixture, Options) {
 		check: zotio.DeliveryCheck{Executable: filepath.Join(tools, "zotio"), AttachmentMode: "stored", NewItemVia: "connector", ExistingItemVia: "connector", Connector: "ready"},
 		ready: api.JobDetailV3{Job: &api.JobRow{Row: *row}},
 	}
+	f.router = api.Router(&bootstrap.System{Zotio: f.service})
 	inspector := openInspector(t, dir)
 	return f, Options{Caller: f, Evidence: inspector, Lookup: inspector, Cohort: cohortOf(paper), RunID: "testrun", Poll: time.Millisecond,
 		AuditedImportKeys: map[string]bool{paper.Key: true}, DeliveryExecutable: f.check.Executable}
 }
 
 func TestAuditedDelivery(t *testing.T) {
-	for _, mode := range []string{"concurrent", "lost_plan", "lost_apply", "cancel_apply"} {
+	for _, mode := range []string{"concurrent", "lost_plan", "lost_apply", "cancel_apply", "folder"} {
 		t.Run(mode, func(t *testing.T) {
 			f, opts := newFilingFixture(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -271,12 +314,11 @@ func TestAuditedDelivery(t *testing.T) {
 				t.Fatalf("delivery: %+v, %v", r, err)
 			}
 			row := r.Results[0]
-			want := 1
-			if mode == "lost_apply" {
-				want++
+			if mode == "folder" && (!row.FolderReceipt || r.FolderDelivered != 1) {
+				t.Fatalf("missed managed filing during delivery: %+v", r)
 			}
 			if !row.AuditedImport || row.AutoImport || !row.ZoteroReceipt || row.ImportStatus != "applied" || row.FinalState != job.StateImported || !freshMatch(row) ||
-				row.ImportPlanID == "" || f.plans != 1 || f.applies != want || f.connector.writes != 1 {
+				row.ImportPlanID == "" || f.plans != 1 || f.applies != 1 || f.connector.writes != 1 {
 				t.Fatalf("row=%+v, plans=%d applies=%d writes=%d", row, f.plans, f.applies, f.connector.writes)
 			}
 		})
@@ -287,7 +329,8 @@ func TestAuditedDeliveryRejectsMismatch(t *testing.T) {
 	for _, mode := range []string{
 		"existing", "lost_submit", "cached", "late", "citation", "prior", "imported", "validation",
 		"executable", "route", "offline", "linked", "multiple", "digest", "artifact", "job", "cancel_plan",
-		"receipt_plan", "receipt_job", "receipt_keys", "receipt_parent", "receipt_no_op", "missing_claim",
+		"incompatible_plan", "changed_executable", "changed_collection", "changed_ledger", "changed_policy", "lost_before_claim",
+		"receipt_plan", "receipt_job", "receipt_keys", "receipt_parent", "receipt_no_op", "receipt_competing", "missing_claim",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			f, opts := newFilingFixture(t)
@@ -336,6 +379,15 @@ func TestAuditedDeliveryRejectsMismatch(t *testing.T) {
 				return
 			}
 			row := r.Results[0]
+			if mode == "late" && (!row.LateCompletion || freshMatch(row) || r.LateCompletions != 1) {
+				t.Fatalf("late acquisition counted as on time: %+v", r)
+			}
+			if mode == "lost_before_claim" {
+				if f.applies != 1 || f.connector.writes != 0 || row.ImportStatus != "unconfirmed" {
+					t.Fatalf("lost apply started a second attempt: row=%+v applies=%d writes=%d", row, f.applies, f.connector.writes)
+				}
+				return
+			}
 			want := 0
 			if strings.HasPrefix(mode, "receipt_") || mode == "missing_claim" {
 				want = 1

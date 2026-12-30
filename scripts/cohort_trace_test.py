@@ -70,7 +70,7 @@ class RequestWindowTest(unittest.TestCase):
 
 
 class BaselineTest(unittest.TestCase):
-    def test_dry_run_rejects_reused_or_missing_submissions(self):
+    def test_dry_run_rejects_imports_and_reused_or_missing_submissions(self):
         script = Path(__file__).resolve().with_name('live-cohort-check.sh')
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -89,9 +89,11 @@ class BaselineTest(unittest.TestCase):
                 return subprocess.run(['bash', script, '--authenticated', panel, '--baseline', baseline],
                                       cwd=root, capture_output=True, text=True)
 
+            rows[0]['audited_import'] = False  # Older reports omit this field, as on the second row.
             valid = preview()
             self.assertEqual(valid.returncode, 0, valid.stderr)
-            for change in (dict(request_id='request-a'), dict(corrected_job_id='job-a'),
+            for change in (dict(audited_import=True), dict(auto_import=True),
+                           dict(request_id='request-a'), dict(corrected_job_id='job-a'),
                            dict(request_id=None), dict(job_id=None, created_by_run=False)):
                 report['results'] = [rows[0], {**rows[1], **change}]
                 self.assertEqual(preview().returncode, 2, change)

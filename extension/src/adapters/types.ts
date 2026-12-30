@@ -130,6 +130,9 @@ export interface DownloadRule {
   articlePDF?: {
     selector: string;
     accessSelector: string;
+    fullTextSelector: string;
+    inactiveSelector: string;
+    checkURL: string;
     deniedSelector: string;
     pagePattern: string;
     pdfPattern: string;
@@ -275,6 +278,17 @@ export function deliveryOrigins(spec: AdapterSpec): string[] {
 export function deliveryOriginsForHost(host: string, specs: readonly AdapterSpec[] = adapters): string[] {
   return [...new Set(specs.filter((spec) => adapterSupportsHost(host, spec)).flatMap(deliveryOrigins))];
 }
+
+const jamaArticlePDF = {
+  selector: "a.article--full-text.js-pdfaccess",
+  accessSelector: "header .auth--inst",
+  fullTextSelector: ".article-full-text[data-userhasaccess='True']",
+  inactiveSelector: "[hidden], [inert], [disabled], [aria-disabled='true'], [aria-hidden='true']",
+  checkURL: "/Content/CheckPdfAccess",
+  deniedSelector: "[data-userhasaccess]:not([data-userhasaccess='True'])",
+  pagePattern: "^/journals/([^/]+)/fullarticle/(\\d+)/?$",
+  pdfPattern: "^/journals/([^/]+)/articlepdf/(\\d+)/[^/]+\\.pdf$",
+};
 
 /**
  * Registered provider adapters, in plan order. Every spec is fixture-backed:
@@ -1654,23 +1668,17 @@ export const adapters: AdapterSpec[] = [
         all: [
           "meta[name='citation_doi']",
           "meta[name='citation_pdf_url']",
-          "header .auth--inst",
-          ".article-full-text[data-userhasaccess='True']",
-          "a.article--full-text.js-pdfaccess[href][data-article-url][data-article-id][data-ajax-url='/Content/CheckPdfAccess']",
+          jamaArticlePDF.accessSelector,
+          jamaArticlePDF.fullTextSelector,
+          `${jamaArticlePDF.selector}[href][data-article-url][data-article-id][data-ajax-url='${jamaArticlePDF.checkURL}']`,
         ],
       },
     ],
     download: {
       selector:
         ".toolbar-pdf-wrap > a#pdf-link.pdfaccess[data-article-url$='.pdf'][data-ajax-url='/Content/CheckPdfAccess'], " +
-        "a.article--full-text.js-pdfaccess",
-      articlePDF: {
-        selector: "a.article--full-text.js-pdfaccess",
-        accessSelector: "header .auth--inst",
-        deniedSelector: "[data-userhasaccess]:not([data-userhasaccess='True'])",
-        pagePattern: "^/journals/([^/]+)/fullarticle/(\\d+)/?$",
-        pdfPattern: "^/journals/([^/]+)/articlepdf/(\\d+)/[^/]+\\.pdf$",
-      },
+        jamaArticlePDF.selector,
+      articlePDF: jamaArticlePDF,
       requireKind: "article",
       workTarget: { kind: "opaque" },
       method: "click",

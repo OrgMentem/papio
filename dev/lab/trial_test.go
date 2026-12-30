@@ -30,9 +30,9 @@ type trial struct {
 	jid   string
 }
 
-// TestTrial repeats the six requests of a two-group trial (A and B) against
-// synthetic pages, then three open-chapter requests (C), each with a fresh
-// daemon, profile and store. No decision backend is configured: the extension
+// TestTrial repeats a two-group trial (A and B), open chapters (C) and
+// multi-page downloads against synthetic pages, each with a fresh daemon,
+// profile and store. No decision backend is configured: the extension
 // suite owns the model's own steps.
 func TestTrial(t *testing.T) {
 	run, root, ext, id := setup(t)
@@ -61,6 +61,8 @@ func TestTrial(t *testing.T) {
 		{name: "C1", paper: openChapter, check: func(t *testing.T, c trial) { c.ready(t) }},
 		{name: "C2", paper: swappedChapter, check: checkHeld("foreign_doi", siblingDOI)},
 		{name: "C3", paper: closedChapter, check: func(t *testing.T, c trial) { c.refused(t, job.OAFallbackReason) }},
+		{name: "DelayedCover", paper: delayedCover, check: func(t *testing.T, c trial) { c.ready(t) }},
+		{name: "CommentaryBundle", paper: commentaryBundle, check: checkHeld("foreign_doi", siblingDOI)},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			watch(t, ext, false)
@@ -253,6 +255,9 @@ func checkHeld(reason, found string) func(*testing.T, trial) {
 		}
 		if e := reviews[0].ReviewEvidence; e.Reason != reason || e.RequestedDOI != c.paper.doi || e.FoundDOI != found {
 			t.Errorf("review evidence %+v, want %s: %s against %s", *e, reason, c.paper.doi, found)
+		}
+		if year := c.paper.year; year != 0 && reviews[0].ReviewEvidence.RequestedYear != fmt.Sprint(year) {
+			t.Errorf("review requested year %q, want %d", reviews[0].ReviewEvidence.RequestedYear, year)
 		}
 		held, err := os.ReadFile(reviews[0].Action.QuarantinePath)
 		must(t, err)

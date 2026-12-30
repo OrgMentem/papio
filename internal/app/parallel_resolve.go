@@ -182,10 +182,7 @@ func (s *Service) readSource(ctx context.Context, row *job.Row, r *resolverRead)
 		}
 		return err
 	}
-	if err := s.Pause.Check(ctx); err != nil {
-		if finishErr := s.Jobs.FinishAttempt(settle, attempt, "cancelled", 0, "paused"); finishErr != nil {
-			return finishErr
-		}
+	if err := s.checkResolverAttempt(ctx, attempt); err != nil {
 		return err
 	}
 	r.plan.observeSourceCalled()
@@ -193,6 +190,14 @@ func (s *Service) readSource(ctx context.Context, row *job.Row, r *resolverRead)
 	cands, err := entry.Adapter.Resolve(resolver.WithVenueSink(callCtx, &r.venue), row.Work)
 	if ctx.Err() != nil {
 		s.settleCancelledAttempt(ctx, attempt, "cancelled", "context_cancelled")
+		// A server's Retry-After still binds the next paper if this pass
+		// stops as the response arrives. A cancelled request alone does not.
+		if delay, temporary := resolver.Temporary(err); temporary && delay > 0 && s.Budgets != nil {
+			retry := r.plan.observeResolverTemporary(s.Now(), delay, s.RetryDelay)
+			if deferErr := s.Budgets.Defer(settle, name, chosen, retry); deferErr != nil {
+				return deferErr
+			}
+		}
 		return ctx.Err()
 	}
 	if err != nil {
@@ -204,13 +209,13 @@ func (s *Service) readSource(ctx context.Context, row *job.Row, r *resolverRead)
 			return s.Jobs.FinishAttempt(settle, attempt, "failed", 0, safeType(err))
 		}
 		retry := r.plan.observeResolverTemporary(s.Now(), delay, s.RetryDelay)
-		if err := s.Jobs.FinishAttempt(settle, attempt, "retryable", 0, safeType(err)); err != nil {
-			return err
+		// Neither write may suppress the other: another paper can claim
+		// this source as soon as we return, even on an attempt-store fault.
+		finishErr := s.Jobs.FinishAttempt(settle, attempt, "retryable", 0, safeType(err))
+		if s.Budgets == nil {
+			return finishErr
 		}
-		if s.Budgets != nil {
-			return s.Budgets.Defer(settle, name, chosen, retry)
-		}
-		return nil
+		return errors.Join(finishErr, s.Budgets.Defer(settle, name, chosen, retry))
 	}
 	for _, c := range cands {
 		if c.Source == "" {

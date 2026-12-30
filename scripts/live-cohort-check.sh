@@ -77,7 +77,9 @@ if [[ -n $baseline ]]; then
             .park_settle == (if $mode == "" then "1m0s" else "15m0s" end) and
             (.skipped | length) == 0 and (.journal_failures | length) == 0 and
             .measured == ($panel[0].works | length) and
-            all(.results[]; .auto_import == false and .created_by_run == true and
+            all(.results[]; .auto_import == false and
+                ((has("audited_import") | not) or .audited_import == false) and
+                .created_by_run == true and
                 (.request_id | test("^[^[:space:]]+$")) and (.job_id | test("^[^[:space:]]+$"))) and
             ([.results[].request_id] | unique | length) == .measured and
             ([.results[] | .job_id, (.corrected_job_id // empty)] | length == (unique | length)) and

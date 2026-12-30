@@ -57,6 +57,9 @@ export interface PlanEffectTarget {
   /** Independent page metadata bound to the route identifier used by a
    * constructed URL. Present only for adapters that declare routeIdentity. */
   route_binding?: PlanRouteIdentityBinding;
+  /** The access-checked anchor also depends on the live route, link data
+   * and institutional attribution, none of which the DOM fingerprint binds. */
+  article_pdf?: { id: string; file: string; attribution: number };
   /** Static packaged labels used to resolve a terms control inside selector. */
   text_any?: string[];
   control_selector?: string | null;
@@ -1176,11 +1179,15 @@ export function planExecution(
     })();
     if (element === null) return { assisted: "declared action target disappeared" };
     let workTarget = download.workTarget;
+    let articleBinding: PlanEffectTarget["article_pdf"];
     if (articlePDF && element.matches(articlePDF.selector)) {
       if (!expectedWork.doi) return { assisted: "the article PDF requires a requested DOI" };
       const access = root.querySelectorAll(articlePDF.accessSelector);
-      const inactive = "[hidden], [inert], [disabled], [aria-disabled='true'], [aria-hidden='true']";
-      if (access.length !== 1 || access[0]!.closest(inactive) || element.closest(inactive)) {
+      const banner = access.length === 1 ? access[0] : undefined;
+      const label = banner?.textContent?.trim().replace(/\s+/g, " ");
+      const inactive = articlePDF.inactiveSelector;
+      if (!banner || !label || banner.closest(inactive) || element.closest(inactive) ||
+          element.getAttribute("data-ajax-url") !== articlePDF.checkURL) {
         return { assisted: "the article PDF control or access banner is unavailable" };
       }
       const selector = "meta[name='citation_pdf_url']";
@@ -1192,8 +1199,9 @@ export function planExecution(
         return { assisted: "the article PDF destination is missing" };
       }
       const article = new RegExp(articlePDF.pagePattern).exec(pagePath);
+      const id = element.getAttribute("data-article-id");
       if (!page || page.protocol !== "https:" || page.username || page.password || !spec.hosts.includes(page.host) ||
-          !article || element.getAttribute("data-article-id") !== article[2]) {
+          !article || !id || id !== article[2]) {
         return { assisted: "the PDF control does not identify this article" };
       }
       try {
@@ -1204,6 +1212,11 @@ export function planExecution(
             new URL(checked, root.baseURI).href !== file.href || new URL(citation, root.baseURI).href !== file.href) {
           return { assisted: "the article and PDF destinations disagree" };
         }
+        // Detect a banner replacement without putting the institution name
+        // in the serialized plan. Match this in the page effect.
+        let attribution = 0x811c9dc5;
+        for (let i = 0; i < label.length; i++) attribution = Math.imul(attribution ^ label.charCodeAt(i), 0x01000193);
+        articleBinding = { id, file: file.href, attribution };
       } catch {
         return { assisted: "the article PDF destination is invalid" };
       }
@@ -1255,6 +1268,7 @@ export function planExecution(
       fingerprint: target.fingerprint,
       work_binding: workBinding,
       ...(routeBinding === null ? {} : { route_binding: routeBinding }),
+      ...(articleBinding === undefined ? {} : { article_pdf: articleBinding }),
     };
     effectGraph.followup_target =
       download.followupSelector === undefined

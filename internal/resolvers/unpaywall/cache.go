@@ -32,6 +32,7 @@ type entry struct {
 	ETag      string        `json:"etag,omitempty"`
 	Stored    int64         `json:"stored_ns"`
 	TTL       time.Duration `json:"ttl_ns"`
+	Expires   string        `json:"expires,omitempty"`
 	shareable bool
 }
 
@@ -59,12 +60,17 @@ func newEntry(record *response, h http.Header, prior *entry) *entry {
 	if !ok {
 		return e
 	}
-	// A 304 without freshness directives must not extend a shorter lifetime.
+	// A 304 can renew a relative lifetime, but an absolute expiry
+	// still applies unless the source replaces it.
+	e.Expires = h.Get("Expires")
 	if prior != nil {
 		ttl = min(ttl, prior.TTL)
+		if len(h.Values("Expires")) == 0 {
+			e.Expires = prior.Expires
+		}
 	}
 	now := time.Now()
-	ttl, ok = freshness(h, now, ttl)
+	ttl, ok = freshness(h, now, ttl, e.Expires)
 	if !ok {
 		return e
 	}
@@ -83,13 +89,16 @@ func newEntry(record *response, h http.Header, prior *entry) *entry {
 
 // Handle only simple public responses. A source can shorten our local
 // lifetime, never extend it. Unknown cache rules disable reuse.
-func freshness(h http.Header, now time.Time, ttl time.Duration) (time.Duration, bool) {
+func freshness(h http.Header, now time.Time, ttl time.Duration, expires string) (time.Duration, bool) {
 	hasMaxAge := false
 	for _, line := range h.Values("Cache-Control") {
 		for directive := range strings.SplitSeq(line, ",") {
-			name, value, _ := strings.Cut(directive, "=")
+			name, value, hasValue := strings.Cut(directive, "=")
 			switch strings.ToLower(strings.TrimSpace(name)) {
 			case "public":
+				if hasValue {
+					return 0, false
+				}
 			case "max-age":
 				seconds, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32)
 				if err != nil || hasMaxAge {
@@ -119,10 +128,14 @@ func freshness(h http.Header, now time.Time, ttl time.Duration) (time.Duration, 
 		date = parsed
 		age = max(age, now.Sub(date))
 	}
-	if values := h.Values("Expires"); len(values) > 0 {
-		expiry, err := http.ParseTime(values[0])
-		if err != nil || len(values) != 1 || !expiry.After(date) || !expiry.After(now) {
+	if values := h.Values("Expires"); len(values) > 0 || expires != "" {
+		expiry, err := http.ParseTime(expires)
+		if err != nil || len(values) > 1 {
 			return 0, false
+		}
+		if !expiry.After(date) || !expiry.After(now) {
+			// A stale inherited deadline permits validation, not a fresh hit.
+			return 0, len(values) == 0
 		}
 		ttl = min(ttl, expiry.Sub(date))
 	}
@@ -152,12 +165,22 @@ func recordTTL(record *response) (time.Duration, bool) {
 		return 0, false
 	}
 	ttl := metadataTTL
+	hasLocation := false
 	check := func(loc *location) bool {
-		if loc.URLForPDF != "" || strings.HasSuffix(strings.ToLower(loc.URL), ".pdf") ||
-			strings.HasSuffix(strings.ToLower(loc.URLForLandingPage), ".pdf") {
-			ttl = 0
+		for _, raw := range [...]string{loc.URLForPDF, loc.URLForLandingPage, loc.URL} {
+			if raw == "" {
+				continue
+			}
+			u, ok := parsePublicURL(raw)
+			if !ok {
+				return false
+			}
+			hasLocation = true
+			if loc.URLForPDF != "" || strings.HasSuffix(strings.ToLower(u.Path), ".pdf") {
+				ttl = 0
+			}
 		}
-		return publicURL(loc.URLForPDF) && publicURL(loc.URLForLandingPage) && publicURL(loc.URL)
+		return true
 	}
 	if record.BestOALocation != nil && !check(record.BestOALocation) {
 		return 0, false
@@ -167,15 +190,21 @@ func recordTTL(record *response) (time.Duration, bool) {
 			return 0, false
 		}
 	}
-	return ttl, true
+	// An incomplete open record is not evidence that there are no copies.
+	return ttl, hasLocation == *record.IsOA
 }
 
 func publicURL(raw string) bool {
 	if raw == "" {
 		return true
 	}
+	_, ok := parsePublicURL(raw)
+	return ok
+}
+
+func parsePublicURL(raw string) (*url.URL, bool) {
 	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" &&
+	return u, err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" &&
 		u.User == nil && u.RawQuery == "" && u.Fragment == ""
 }
 
@@ -246,7 +275,9 @@ func (r *Resolver) lookup(ctx context.Context, doi string) (*response, error) {
 		} else if e != nil {
 			f.record = e.Record
 			f.private = !e.shareable
-			if e.reusable() {
+			// The shared slot is authoritative when enabled. An independent
+			// resolver can replace a record or withdraw its validator.
+			if r.disk.parent == "" && e.reusable() {
 				if len(c.records) >= maxRecords {
 					for key := range c.records {
 						delete(c.records, key)

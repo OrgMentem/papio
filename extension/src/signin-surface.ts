@@ -74,8 +74,8 @@ export type PresenceState = "active" | "idle" | "locked";
 
 export type SignInPhase = "offered" | "open" | "attended" | "away" | "closed";
 
-const REFUSED_PATH = /\/(?:log[-_]?out|sign[-_]?out|logged[-_]?out|signed[-_]?out|access[-_]?denied|forbidden)(?:\/|[?#]|$)/i;
-const REFUSED_PAGE = /^(?:(?:401|403)\b|access (?:is )?denied|forbidden|(?:you are )?not authori[sz]ed|authentication failed|(?:you (?:are|have been) )?(?:signed|logged) out|(?:your )?session (?:has )?expired|sign[- ]in required|verify (?:that )?you are human|just a moment)\b/i;
+const REFUSED_PATH = /\/(?:log[-_]?out|sign[-_]?out|logged[-_]?out|signed[-_]?out|access[-_]?denied|forbidden)(?:\.[a-z]{1,8})?(?:\/|[?#]|$)/i;
+const REFUSED_PAGE = /^(?:(?:401|403)\b|access (?:is )?denied|forbidden|(?:you are )?not authori[sz]ed|authentication failed|(?:you (?:are|have(?: been)?) )?(?:(?:now|successfully) )?(?:signed|logged) out|(?:your )?session (?:has )?expired|sign[- ]in required|verify (?:that )?you are human|just a moment)\b/i;
 
 /** A return can end a human wait without proving access. In particular a
  * resolver can show a refusal, a challenge or a signed-out page at the same

@@ -158,6 +158,54 @@ func closedChapter() *fixture {
 	return f
 }
 
+// Both bundles put a fully cited article on page two. Only the first
+// page should decide whether the validator can use that article.
+func (f *fixture) bundleArticle(front string) {
+	f.authors = []string{"Maya Lawson"}
+	f.year = 2025
+	heading := fmt.Sprintf("%s\n%s\nJournal of Coastal Hydrology, Vol. 12, %d\nDOI: %s",
+		title, strings.Join(f.authors, ", "), f.year, f.doi)
+	f.pdf = paperWithFront(heading, 48, front)
+}
+
+// The publisher adds the download only after load. No initial anchor or
+// metadata gives the browser a second way to discover the file.
+func delayedCover() *fixture {
+	f := newFixture("cover", 0)
+	f.handoff = openHandoff
+	f.bundleArticle("Repository cover sheet\nCoastal Research Archive\nDeposited 12 March 2026\nThe published article follows on the next page.")
+	f.pages = map[string]page{
+		"publisher.test/article": {body: fmt.Sprintf(`<!doctype html><title>%s</title>
+			<meta name="citation_doi" content="%s"><meta name="citation_title" content="%s">
+			<meta name="citation_author" content="%s"><meta name="citation_publication_date" content="%d">
+			<h1>%s</h1><script>
+			window.addEventListener("load", () => setTimeout(() => {
+				const link = document.createElement("a");
+				link.href = "/paper.pdf?doi=%s";
+				link.textContent = "Download PDF";
+				document.body.append(link);
+				const meta = document.createElement("meta");
+				meta.name = "citation_pdf_url";
+				meta.content = link.href;
+				document.head.append(meta);
+			}, 750));
+			</script>`, title, f.doi, title, f.authors[0], f.year, title, f.doi)},
+	}
+	f.want = map[string]int{"GET publisher.test/article 200": 1, "GET publisher.test/paper.pdf 200": 1}
+	return f
+}
+
+// Unlike a repository cover, a commentary citing the requested title is
+// itself a different publication. Even the complete article on page two
+// must not override the first publication's DOI.
+func commentaryBundle() *fixture {
+	f := chapterPaper("commentary", true)
+	f.bundleArticle("Regional patterns in mountain snowfall\nDOI: " + siblingDOI +
+		"\nDiscussion of the following study:\n" + title)
+	f.want["GET publisher.test/doi/pdf/"+f.doi+" 200"] = 1
+	return f
+}
+
 // listing is an open-access index on loopback. It names the same landing page
 // every time it is asked, as a real one does after that page failed.
 func listing(t *testing.T, f *fixture) *httptest.Server {

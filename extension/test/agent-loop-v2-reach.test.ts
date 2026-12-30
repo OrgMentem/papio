@@ -939,13 +939,18 @@ test("an explicit PDF download anchor whose page changed, whose host papio may n
   });
   await h.answer(first, { kind: "click", control: file });
   const second = await h.decision(2);
-  expect(history(second)).toEqual([`click ${file} -> the page changed before the action`]);
+  expect(history(second)).toEqual([
+    `click ${file} -> the page changed before the action`,
+    "page changed: +1 control",
+  ]);
+  expect(h.downloads.started).toHaveLength(0);
+  expect(h.tabs.created).toHaveLength(0);
   h.setBeforePage(() => {});
   h.downloads.failDownload = true;
   const again = controlID(second, "Download PDF");
   await h.answer(second, { kind: "open", control: again });
   const third = await h.decision(3);
-  expect(history(third)).toEqual([`click ${file} -> the page changed before the action`, `open ${again} -> the download did not start`]);
+  expect(history(third)).toEqual([...history(second), `open ${again} -> the download did not start`]);
   expect(h.downloads.started).toEqual([fileDownload]);
   expect(track(h)?.ids.size ?? 0).toBe(0);
   expect(track(h)?.agentSave).toBeUndefined();

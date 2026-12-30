@@ -9397,7 +9397,13 @@ func (b *Bridge) applyOutcome(ctx context.Context, jobID, msgID string, p *proto
 		// An old page can still report a refusal while the user signs in
 		// or the browser delivers a PDF. Check before clearing the login
 		// gate or retiring the binding, not just before the switch.
-		if b.canSwitchResolver(*rowForEvidence) && p.Outcome != "native_viewer_download_required" {
+		// A permission yield clears queuedOffers but keeps the tab. Its
+		// queued accept is not evidence that the new route started.
+		if b.offered[jobID] && b.permissionOffers[jobID].yielded {
+			return b.recordSupersededOutcome(ctx, jobID, p.Outcome)
+		}
+		// The last library still owns its user steps and pending delivery.
+		if b.automaticResolverSearch(*rowForEvidence) && p.Outcome != "native_viewer_download_required" {
 			if b.cancelSent[jobID] || b.queuedOffers[jobID] || hasSettledDownload(b.pendingDownloads, jobID) {
 				return b.recordSupersededOutcome(ctx, jobID, p.Outcome)
 			}
@@ -9586,7 +9592,7 @@ func (b *Bridge) applyOutcome(ctx context.Context, jobID, msgID string, p *proto
 		// A security challenge remains owned by the human gate instead.
 		lowerDetail := strings.ToLower(p.Detail)
 		driveEnded := p.Outcome == "wrong_work" || p.Outcome == "native_viewer_download_required" || (!strings.Contains(lowerDetail, "captcha") && !strings.Contains(lowerDetail, "security"))
-		if p.Outcome != "native_viewer_download_required" && b.canSwitchResolver(*rowForEvidence) && pageFailureNeedsUser(lowerDetail) {
+		if p.Outcome != "native_viewer_download_required" && b.automaticResolverSearch(*rowForEvidence) && pageFailureNeedsUser(lowerDetail) {
 			// A sign-in or challenge also rules out a local fallback.
 			driveEnded = false
 		}

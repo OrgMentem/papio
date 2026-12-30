@@ -417,6 +417,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	filing.join()
 	inspectCandidates(ctx, opts, pending)
 	report.Cancelled, report.Kept = cleanup(ctx, opts, pending)
+	if filing != nil {
+		opts.Evidence.refreshFolderReceipts(ctx, pending)
+	}
 	inspectEvidence(ctx, opts, pending)
 
 	for i := range report.Results {
@@ -849,7 +852,8 @@ func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, 
 				case !parking(detail.Job.State):
 					row.finish(now, outcome, detail)
 					if row.AuditedImport && outcome.ready() {
-						filing.enqueue(row, detail, opts.now().Sub(row.submittedAt) >= budget)
+						row.LateCompletion = opts.now().Sub(row.submittedAt) >= budget
+						filing.enqueue(row, detail)
 						continue
 					}
 					if row.importPending() && now.Sub(row.submittedAt) < budget {

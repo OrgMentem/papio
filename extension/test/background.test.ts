@@ -4652,6 +4652,36 @@ test("a passive probe never reloads a background credential form or challenge", 
   expect(h.tabs.reloaded).toEqual([61]);
 });
 
+test("a sign-in document replaced during a passive probe keeps its form at the same URL", async () => {
+  const origin = "https://resolver.example.edu";
+  const url = "https://idp.example.edu/sso";
+  const h = makeHarness({
+    ...emptyStore(), activeJobs: [{
+      job_id: "job_guard_commit", tab_id: 61, offered_at: 1, expires_at: 9_999_999_999_999,
+      status: "auth_pending", requires_auth: true, access_mode: "delegated",
+      provider_hosts: [PROVIDER_HOST], institution_origin: origin,
+    }],
+  });
+  h.tabs.seed({ id: 61, url, active: false, status: "complete" });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ resolver_origins: [origin] }));
+  signInPageReads(h, { text: ["Welcome back"] });
+  const read = h.deps.scripting.executeScript;
+  let replaced = false;
+  h.deps.scripting.executeScript = async injection => {
+    const result = await read(injection);
+    if (injection.func.name === "agentPage" && !replaced) {
+      replaced = true;
+      signInPageReads(h, { has_password: true });
+      await h.webNavigation.onCommitted.emit({ tabId: 61, frameId: 0, url });
+    }
+    return result;
+  };
+  await h.bridge.recordFreshSessionEvidence(freshEvidence(h, origin));
+  expect(replaced).toBe(true);
+  expect(h.tabs.reloaded).toEqual([]);
+});
+
 test("a queued session reload does not interrupt another sign-in document at the same URL", async () => {
   const h = makeHarness();
   await h.bridge.start();
@@ -6086,8 +6116,10 @@ test("a delayed probe cannot advance the evidence clock, restore a revoked sessi
   await h.bridge.recordFreshSessionEvidence(delayed);
   expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBe(latest.observedAt);
   expect(h.backend.store.lastAuthReturnedAt).toBe(latest.observedAt);
+  const sameTick = freshEvidence(h, origin);
   await h.bridge.revokeAuthEvidence(origin);
   await h.bridge.recordFreshSessionEvidence(latest);
+  await h.bridge.recordFreshSessionEvidence(sameTick);
   expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBeUndefined();
   const old = freshEvidence(h, origin);
   h.clock.now += 31 * 60_000;
@@ -22748,6 +22780,7 @@ test("a cold re-offer removes the obsolete warm queue entry but keeps the paper 
   await h.bridge.requestCancel("job_occupies_fifo");
   expect(findByJob(h.backend.store, id)).toMatchObject({ tab_id: -1, engagement_required: true });
   expect(trackedTab(h, "job_after_cold")).toBeGreaterThanOrEqual(0);
+  h.clock.now += 1;
   await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
   await offer();
   await h.bridge.requestCancel("job_after_cold");
@@ -25315,6 +25348,7 @@ test("a committed sign-out revokes that origin's release authority immediately",
   expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBeUndefined();
 
   // Signing back in re-grants it, so revocation is not a one-way latch.
+  h.clock.now += 1;
   await h.bridge.recordFreshSessionEvidence(freshEvidence(h, origin));
   expect(
     h.backend.store.activeJobs.find(
@@ -36208,6 +36242,23 @@ for (const landing of ["library", "slow library", "named publisher", "publisher"
     await h.tabs.completeNavigation(tabID, url);
     await settle();
     expect(heldCandidateClaims(h)).toBe(landing === "publisher" ? 0 : 1);
+  });
+
+for (const [path, text] of [["/logout.aspx", "Goodbye"], ["/account", "You are now signed out"]] as const)
+  test(`a signed-out resolver page at ${path} never proves access to another paper`, async () => {
+    const h = await unattendedCandidateHarness(true);
+    const first = { jobID: "job_signed_out", candidateID: "cand_signed_out", claimID: "claim_signed_out", bindingID: "bind_signed_out" };
+    const tabID = await navigatedClaimSurface(h, first, OPENURL, OPEN_AUTH_OFFER_HOSTS);
+    await h.tabs.completeNavigation(tabID, ONE_SIGNIN_IDP);
+    const wall = h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN];
+    expect(wall).toBeDefined();
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+    signInPageReads(h, { text: [text] });
+    h.clock.now += 1_000;
+    await h.tabs.completeNavigation(tabID, `${EVIDENCED_ORIGIN}${path}`);
+    await settle();
+    expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(wall);
+    expect(heldCandidateClaims(h)).toBe(0);
   });
 
 for (const outcome of ["resolver", "publisher", "newer wall", "denied", "challenge", "credentials"] as const) {

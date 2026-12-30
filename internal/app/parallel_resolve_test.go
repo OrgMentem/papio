@@ -12,6 +12,7 @@ import (
 	"papio/internal/config"
 	"papio/internal/job"
 	"papio/internal/resolver"
+	"papio/internal/syspause"
 	"papio/internal/work"
 )
 
@@ -191,6 +192,68 @@ func TestParallelResolveCancellation(t *testing.T) {
 		t.Fatalf("active job: %v", first.err)
 	}
 	assertResolveAttempts(t, jobs, a.ID, 2, "cancelled")
+}
+
+func TestParallelResolveCancelledDuringPauseCheck(t *testing.T) {
+	svc, jobs := newTestService(t)
+	row := parallelRow(t, svc, "wr_cancel_during_check")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	adapter := &fakeResolver{name: "fixture"}
+	svc.Resolvers = []ResolverEntry{{Adapter: adapter, Policy: config.Source{Enabled: true}}}
+	// Interrupt the final pause read, after budget admission has begun.
+	admitting := false
+	svc.Budgets = budget.New(jobs.S, budget.WithNow(func() time.Time {
+		admitting = true
+		return time.Now()
+	}))
+	svc.Pause = syspause.New(jobs)
+	svc.Pause.Now = func() time.Time {
+		if admitting {
+			cancel()
+		}
+		return time.Now()
+	}
+	_, err := svc.resolveSources(ctx, row, &retryPlan{})
+	if !errors.Is(err, context.Canceled) || adapter.calls != 0 {
+		t.Fatalf("adapter calls=%d, err=%v; want cancellation before the request", adapter.calls, err)
+	}
+	assertResolveAttempts(t, jobs, row.ID, 1, "cancelled")
+}
+
+func TestParallelResolvePreservesRetryAfterOnAbort(t *testing.T) {
+	for _, fault := range []string{"cancel", "finish"} {
+		t.Run(fault, func(t *testing.T) {
+			svc, jobs := newTestService(t)
+			svc.Budgets = budget.New(jobs.S)
+			row := parallelRow(t, svc, "wr_retry_after_abort")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if fault == "finish" {
+				if _, err := jobs.S.DB().ExecContext(ctx, `CREATE TRIGGER refuse_retry_finish BEFORE UPDATE ON attempts
+					WHEN NEW.outcome = 'retryable' BEGIN SELECT RAISE(ABORT, 'refused retry outcome'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := 0
+			adapter := controlledResolver{"fixture", func(context.Context, work.Work) ([]resolver.Candidate, error) {
+				calls++
+				if fault == "cancel" {
+					cancel()
+				}
+				return nil, &resolver.TemporaryError{Err: errors.New("429"), RetryAfter: time.Hour}
+			}}
+			svc.Resolvers = []ResolverEntry{{Adapter: adapter, Policy: config.Source{Enabled: true}}}
+			if _, err := svc.resolveSources(ctx, row, &retryPlan{}); err == nil {
+				t.Fatal("first pass did not report the interruption")
+			}
+			next := startReadPass(t, svc, parallelRow(t, svc, "wr_after_abort"))
+			<-next.done
+			if next.err != nil || calls != 1 || next.plan.closedSourceGates != 1 {
+				t.Fatalf("next paper: calls=%d plan=%+v err=%v; want the original Retry-After gate", calls, next.plan, next.err)
+			}
+		})
+	}
 }
 
 func TestParallelResolveGatesAndCredentialFallback(t *testing.T) {

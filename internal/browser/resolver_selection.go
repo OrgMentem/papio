@@ -57,9 +57,13 @@ func (b *Bridge) resolverAvailabilityLocked(ctx context.Context, names []string)
 	return ranks
 }
 
-func (b *Bridge) canSwitchResolver(row job.Row) bool {
-	return len(row.Policy.ResolverChoices) > 1 && b.cfg.EffectiveAccessMode(row.Policy.AccessMode) == config.ModeDelegated &&
+func (b *Bridge) automaticResolverSearch(row job.Row) bool {
+	return len(row.Policy.ResolverChoices) > 0 && b.cfg.EffectiveAccessMode(row.Policy.AccessMode) == config.ModeDelegated &&
 		row.Work.HasInstitutionalIdentifier()
+}
+
+func (b *Bridge) canSwitchResolver(row job.Row) bool {
+	return len(row.Policy.ResolverChoices) > 1 && b.automaticResolverSearch(row)
 }
 
 // Only automatic institutional routes can spend a resolver choice. In

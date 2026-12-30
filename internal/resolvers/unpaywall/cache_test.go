@@ -127,6 +127,35 @@ func TestNoStoreDoesNotServeAnOverlappingCaller(t *testing.T) {
 	})
 }
 
+func TestPrivateMalformedResponseDoesNotFailWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		r := cachedResolver(func(*http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				<-release
+				return responseFor(200, "{", map[string]string{"Cache-Control": "no-store"}), nil
+			}
+			return responseFor(200, copies, nil), nil
+		})
+		w := work.Work{DOI: "10.1000/example"}
+		go func() {
+			if _, err := r.Resolve(t.Context(), w); err == nil {
+				t.Error("accepted malformed response")
+			}
+		}()
+		synctest.Wait()
+		go func() {
+			if got, err := r.Resolve(t.Context(), w); err != nil || len(got) != 3 {
+				t.Errorf("waiter inherited private failure: %v, %v", got, err)
+			}
+		}()
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+	})
+}
+
 func TestRevalidationRejectsAnotherRepresentation(t *testing.T) {
 	for _, variant := range []string{"redirect", "different-tag"} {
 		t.Run(variant, func(t *testing.T) {
@@ -288,6 +317,38 @@ func TestDiskFreshMetadataAndExpiry(t *testing.T) {
 	})
 }
 
+func TestDiskRevalidationKeepsAbsoluteExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		opts := diskOptions(t.TempDir(), func(req *http.Request) (*http.Response, error) {
+			calls++
+			switch calls {
+			case 1:
+				return responseFor(200, landingRecord, map[string]string{
+					"Expires": time.Now().Add(time.Minute).UTC().Format(http.TimeFormat),
+					"ETag":    `"landing"`,
+				}), nil
+			case 2:
+				if tag := req.Header.Get("If-None-Match"); tag != `"landing"` {
+					t.Fatalf("missing validator: %q", tag)
+				}
+				return responseFor(304, "", nil), nil
+			default:
+				return responseFor(200, copies, nil), nil
+			}
+		})
+		w := work.Work{DOI: "10.1000/example"}
+		for i, want := range []int{1, 1, 3} {
+			if i == 1 {
+				time.Sleep(time.Minute)
+			}
+			if got, err := NewWithOptions(opts).Resolve(t.Context(), w); err != nil || len(got) != want {
+				t.Fatalf("lookup %d: %v, %v", i, got, err)
+			}
+		}
+	})
+}
+
 func TestDiskMissAndSourceIsolation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
@@ -364,6 +425,11 @@ func TestDiskRejectsPrivateAndInvalidResponses(t *testing.T) {
 		{"cookie", 200, landingRecord, map[string]string{"Set-Cookie": "name=value"}},
 		{"no-store miss", 404, "", map[string]string{"Cache-Control": "no-store"}},
 		{"challenge", 404, "<html>Access denied</html>", nil},
+		{"conflicting miss", 404, `{"HTTP_status_code":404,"error":true,"message":"DOI not found.","doi":"10.1000/other"}`, nil},
+		{"false miss", 404, `{"HTTP_status_code":404,"error":false,"message":"DOI not found."}`, nil},
+		{"incomplete open record", 200, `{"doi":"10.1000/example","is_oa":true,"oa_locations":[{}]}`, nil},
+		{"contradictory status", 200, `{"doi":"10.1000/example","is_oa":false,"HTTP_status_code":403}`, nil},
+		{"invalid public directive", 200, landingRecord, map[string]string{"Cache-Control": `public="private"`}},
 		{"refusal", 403, "", nil},
 		{"rate limited", 429, "", nil},
 		{"server error", 503, "", nil},
@@ -462,8 +528,111 @@ func TestDiskRejectsWrongStoredDOI(t *testing.T) {
 	defer func() { _ = dir.Close() }()
 	open := false
 	wrong := &response{DOI: "10.1000/other", DOIURL: "https://doi.org/" + w.DOI, IsOA: &open}
-	saveEntry(dir, files[0].Name(), r.disk.scope+w.DOI, newEntry(wrong, nil, nil))
+	info, err := files[0].Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveEntry(dir, files[0].Name(), r.disk.scope+w.DOI, info, newEntry(wrong, nil, nil))
 	if got, err := NewWithOptions(opts).Resolve(t.Context(), w); err != nil || len(got) != 1 || calls != 2 {
 		t.Fatalf("trusted conflicting stored DOI: %v, %v, calls %d", got, err, calls)
+	}
+}
+
+func TestDiskDropsSupersededValidatorAcrossResolvers(t *testing.T) {
+	for _, variant := range []string{"no-store", "oversized", "mismatch"} {
+		t.Run(variant, func(t *testing.T) {
+			calls := 0
+			opts := diskOptions(t.TempDir(), func(req *http.Request) (*http.Response, error) {
+				calls++
+				tag := req.Header.Get("If-None-Match")
+				switch calls {
+				case 1:
+					return responseFor(200, copies, map[string]string{"ETag": `"old"`}), nil
+				case 2:
+					if tag != `"old"` {
+						t.Fatalf("missing original validator: %q", tag)
+					}
+					switch variant {
+					case "no-store":
+						return responseFor(200, landingRecord, map[string]string{"Cache-Control": "no-store"}), nil
+					case "oversized":
+						body := strings.Replace(landingRecord, "Journal of Tests", strings.Repeat("x", maxDiskBytes), 1)
+						return responseFor(200, body, nil), nil
+					default:
+						return responseFor(304, "", map[string]string{"ETag": `"other"`}), nil
+					}
+				}
+				if tag != "" {
+					t.Fatalf("sent superseded validator: %q", tag)
+				}
+				return responseFor(200, landingRecord, nil), nil
+			})
+			first := NewWithOptions(opts)
+			w := work.Work{DOI: "10.1000/example"}
+			if got, err := first.Resolve(t.Context(), w); err != nil || len(got) != 3 {
+				t.Fatalf("initial: %v, %v", got, err)
+			}
+			if got, err := NewWithOptions(opts).Resolve(t.Context(), w); (err != nil) != (variant == "mismatch") || (len(got) == 1) != (err == nil) {
+				t.Fatalf("replacement: %v, %v", got, err)
+			}
+			if got, err := first.Resolve(t.Context(), w); err != nil || len(got) != 1 || got[0].Direct || calls != 3 {
+				t.Fatalf("after replacement: %v, %v, calls %d", got, err, calls)
+			}
+		})
+	}
+}
+
+func TestDiskLateRevalidationDoesNotReplaceNewerRecord(t *testing.T) {
+	w := work.Work{DOI: "10.1000/example"}
+	calls := 0
+	var opts Options
+	opts = diskOptions(t.TempDir(), func(req *http.Request) (*http.Response, error) {
+		calls++
+		switch calls {
+		case 1:
+			return responseFor(200, copies, map[string]string{"ETag": `"old"`}), nil
+		case 2:
+			// A second resolver finishes replacing the record before
+			// the first resolver receives its not-modified response.
+			if got, err := NewWithOptions(opts).Resolve(t.Context(), w); err != nil || len(got) != 1 || got[0].Direct {
+				t.Fatalf("replacement: %v, %v", got, err)
+			}
+			return responseFor(304, "", nil), nil
+		case 3:
+			return responseFor(200, landingRecord, nil), nil
+		default:
+			t.Fatalf("lost the newer landing record; request %d sent %q", calls, req.Header.Get("If-None-Match"))
+			return nil, nil
+		}
+	})
+	if got, err := NewWithOptions(opts).Resolve(t.Context(), w); err != nil || len(got) != 3 {
+		t.Fatalf("initial representation: %v, %v", got, err)
+	}
+	for range 2 {
+		if got, err := NewWithOptions(opts).Resolve(t.Context(), w); err != nil || len(got) != 1 || got[0].Direct {
+			t.Fatalf("after late 304: %v, %v", got, err)
+		}
+	}
+}
+
+func TestEncodedPDFLandingRequiresRevalidation(t *testing.T) {
+	calls := 0
+	r := cachedResolver(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			body := strings.Replace(landingRecord, "/article", "/file%2EPDF", 1)
+			return responseFor(200, body, map[string]string{"ETag": `"pdf"`}), nil
+		}
+		if tag := req.Header.Get("If-None-Match"); tag != `"pdf"` {
+			t.Fatalf("validator: %q", tag)
+		}
+		return responseFor(200, copies, nil), nil
+	})
+	w := work.Work{DOI: "10.1000/example"}
+	if got, err := r.Resolve(t.Context(), w); err != nil || len(got) != 1 {
+		t.Fatalf("initial: %v, %v", got, err)
+	}
+	if got, err := r.Resolve(t.Context(), w); err != nil || len(got) != 3 || !got[0].Direct {
+		t.Fatalf("changed copy: %v, %v", got, err)
 	}
 }

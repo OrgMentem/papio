@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"papio/internal/work"
 )
@@ -130,18 +132,20 @@ func (r ValidationReport) RecoveryBlocked() bool {
 func (r *ValidationReport) recoverFront(ctx context.Context, in ValidationInput, opt ValidationOptions, deadline time.Time) {
 	want := normalizeDOI(in.Target.DOI)
 	first, article, separated := strings.Cut(r.Text.Excerpt, "\f")
+	cover := recoveryCover(first)
+	if cover {
+		if !separated || r.Structural.Pages < 2 || !cleanRecoveryPage(first, want, 0) {
+			return
+		}
+		first, _, separated = strings.Cut(article, "\f")
+	}
 	if !RecoveryFrontCompatible(first, r.Metadata, in.Target) {
 		return
 	}
-	cover := recoveryCover(first)
-	if cover {
-		if !separated || r.Structural.Pages < 2 {
-			return
-		}
-		first, _, _ = strings.Cut(article, "\f")
-		if !cleanRecoveryPage(first, want) {
-			return
-		}
+	// A clipped article page can hide a competing DOI or a correction
+	// below the cut. Reordering the visible prefix cannot settle that.
+	if !separated && r.Text.Chars > int64(utf8.RuneCountInString(r.Text.Excerpt)) {
+		return
 	}
 	// Reflow can interleave columns. Require the original article page
 	// to carry the title words before trying another reading order.
@@ -163,14 +167,16 @@ func (r *ValidationReport) recoverFront(ctx context.Context, in ValidationInput,
 	}
 	if cover {
 		head, rest, ok := strings.Cut(layout, "\f")
-		if !ok || len(head) >= opt.Semantic.MaxExcerpt || !recoveryCover(head) || !cleanRecoveryPage(head, want) {
+		if !ok || len(head) >= opt.Semantic.MaxExcerpt || !recoveryCover(head) || !cleanRecoveryPage(head, want, 0) {
 			r.Evidence = append(r.Evidence, layoutConflict)
 			return
 		}
 		layout = rest
 	}
-	leaf, _, _ := strings.Cut(layout[:min(len(layout), opt.Semantic.MaxExcerpt)], "\f")
-	if !cleanRecoveryPage(leaf, want) {
+	// The bounded converter output still has the whole layout page.
+	// Check for conflicts before cutting the excerpt used for matching.
+	leaf, _, _ := strings.Cut(layout, "\f")
+	if recoveryCover(leaf) || !cleanRecoveryPage(leaf, want, in.Target.Year) {
 		r.Evidence = append(r.Evidence, layoutConflict)
 		return
 	}
@@ -184,6 +190,16 @@ func RecoveryTitleWords(page string, target work.Work) bool {
 	return len(tokens) != 0 && countTokens(documentTokens(identityByline(page)), tokens) == len(tokens)
 }
 
+// RecoveryAuthorPrinted checks that OCR did not invent the only matching
+// surname. Columns can put the native name below the byline window, but
+// the recovered byline must still qualify independently.
+func RecoveryAuthorPrinted(page string, target work.Work) bool {
+	segments := bylineSegments(page)
+	title, printed := printedTitleLine(segments, identityTitlePhrase(target.Title))
+	found, _ := reviewAuthors(segments, target.Authors, title, printed)
+	return found != 0
+}
+
 func recoveryCover(page string) bool {
 	line, _, _ := strings.Cut(strings.TrimSpace(page), "\n")
 	switch strings.ToLower(strings.TrimSpace(line)) {
@@ -194,29 +210,35 @@ func recoveryCover(page string) bool {
 	return strings.ContainsRune(page, unicode.ReplacementChar) && strings.Trim(page, " \t\r\n\ufeff\ufffd") == ""
 }
 
-// RecoveryFrontCompatible checks one physical page and the embedded
-// identifiers for conflicts before retrying extraction. It does not prove
-// identity: even an empty page can be compatible.
+// RecoveryFrontCompatible checks the article page and its embedded
+// identifiers for conflicts. A cover can quote the entire citation, but
+// neither a second cover nor OCR of the first can stand in for the article.
 func RecoveryFrontCompatible(page string, metadata MetadataFields, target work.Work) bool {
 	want := normalizeDOI(target.DOI)
-	if want == "" {
+	if want == "" || recoveryCover(page) {
 		return false
 	}
 	_, conflict := metadataDOIClaims(metadata, want)
-	return !conflict && cleanRecoveryPage(page, want)
+	return !conflict && cleanRecoveryPage(page, want, target.Year)
 }
 
-func cleanRecoveryPage(page, want string) bool {
-	lines := strings.Split(typographicFolder.Replace(page), "\n")
-	if correctionMarkerIn(lines) != "" || extendedDOIToken(page) {
+func cleanRecoveryPage(page, want string, year int) bool {
+	folded := typographicFolder.Replace(page)
+	lines := strings.Split(folded, "\n")
+	if correctionMarkerIn(lines) != "" || candidateNonArticleMarker(folded) != "" || extendedDOIToken(page) {
 		return false
 	}
 	for _, line := range lines {
-		line = strings.ToLower(strings.TrimSpace(line))
-		for _, marker := range nonArticleMarkers {
-			if strings.HasPrefix(line, marker) {
-				return false
-			}
+		if contentsHeadings[strings.ToLower(strings.TrimSpace(line))] {
+			return false
+		}
+	}
+	// Keep the candidate rule's year conflict even if a second reading
+	// loses the date. A repository cover can carry its own deposit date.
+	if year != 0 {
+		years := bylineYearPattern.FindAllString(identityByline(page), -1)
+		if len(years) > 0 && !slices.Contains(years, strconv.Itoa(year)) {
+			return false
 		}
 	}
 	ids, _ := documentDOIs(page, false)
@@ -234,14 +256,12 @@ func (r *ValidationReport) acceptNative(raw string, target work.Work, opt Valida
 	if len(ids) != 1 || ids[0] != normalizeDOI(target.DOI) {
 		return false
 	}
-	// A DOI pass alone can describe a citation. Require independent
-	// printed title and byline evidence on this same physical page.
-	segments := bylineSegments(identityByline(leaf))
-	title, printed := printedTitleLine(segments, identityTitlePhrase(target.Title))
-	if !printed {
-		return false
-	}
-	if found, compared := reviewAuthors(segments, target.Authors, title, true); compared > 0 && found == 0 {
+	// As for OCR, a DOI pass alone can describe a citation. A surname
+	// in the abstract is not a byline, even beside the exact title.
+	qualification := QualifyCandidate(BindDocument{Excerpt: leaf}, BindCandidate{Work: target, Bound: []string{target.DOI}})
+	// The candidate rule can fall back to names before the title when
+	// there is no author line. Keep the citation check on that fallback.
+	if !qualification.Qualifies || !RecoveryAuthorPrinted(identityByline(leaf), target) {
 		return false
 	}
 	if text.Chars < int64(opt.Semantic.MinChars) || uniqueTextChars(raw) < int64(opt.Semantic.MinChars) {
@@ -252,6 +272,7 @@ func (r *ValidationReport) acceptNative(raw string, target work.Work, opt Valida
 		return false
 	}
 	text.Evidence = []string{source}
+	decision.Evidence = append(decision.Evidence, qualification.Evidence...)
 	r.Text, r.Identity = text, decision
 	return true
 }

@@ -22,7 +22,9 @@ func ExtractFrontOCR(ctx context.Context, path string, cap Capability, opt Seman
 	if err != nil {
 		return TextReport{}, err
 	}
-	raw = strings.ReplaceAll(raw, "\f", "")
+	// A trailing form feed ends the raster. Preserve internal breaks:
+	// gluing a heading to the preceding run can hide a correction.
+	raw = strings.ReplaceAll(strings.TrimRight(raw, "\f"), "\f", "\n")
 	report := textReport(raw, true, opt)
 	report.Evidence = []string{"OCR of page 1"}
 	if report.Chars < int64(opt.MinChars) || uniqueTextChars(raw) < int64(opt.MinChars) {

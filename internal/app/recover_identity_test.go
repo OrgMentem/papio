@@ -81,6 +81,16 @@ func TestRecoverBrowserIdentityRequiresIndependentAgreement(t *testing.T) {
 		{"native text inconclusive", func(r *pdf.ValidationReport) { r.Text.NeedsReview = true }},
 		{"unsafe file", func(r *pdf.ValidationReport) { r.Structural.HasEmbeddedFiles = true }},
 		{"original correction", func(r *pdf.ValidationReport) { r.Text.Excerpt = "Correction to:\n" + r.Text.Excerpt }},
+		{"original year lost by OCR", func(r *pdf.ValidationReport) { r.Text.Excerpt = "2021\n" + r.Text.Excerpt }},
+		{"OCR reads cover instead of foreign article", func(r *pdf.ValidationReport) {
+			r.Text.Excerpt = "Repository cover sheet\n" + r.Text.Excerpt + "Unrelated study\nDOI: 10.9999/other\n\f"
+		}},
+		{"only OCR supplies the surname", func(r *pdf.ValidationReport) {
+			r.Text.Excerpt = strings.Replace(r.Text.Excerpt, "Helen Carter", "Helen Carters", 1)
+		}},
+		{"original supplement", func(r *pdf.ValidationReport) {
+			r.Text.Excerpt = "Journal  Supplementary material\n" + r.Text.Excerpt
+		}},
 		{"mixed front DOIs", func(r *pdf.ValidationReport) { r.Text.Excerpt = "10.9999/correction\n" + r.Text.Excerpt }},
 		{"foreign preprint", func(r *pdf.ValidationReport) {
 			r.Text.Excerpt = strings.ReplaceAll(r.Text.Excerpt, target.DOI, "10.9999/preprint")
@@ -104,10 +114,13 @@ func TestRecoverBrowserIdentityRequiresIndependentAgreement(t *testing.T) {
 	for name, alternate := range map[string]string{
 		"sparse":              image[:120],
 		"correction":          "Correction to:\n" + image,
+		"OCR break":           "Header\fCorrection to:\n" + image,
+		"cover citation":      "Repository cover sheet\n" + image,
 		"foreign DOI":         strings.ReplaceAll(image, target.DOI, "10.9999/preprint"),
 		"multiple DOIs":       "10.9999/other\n" + image,
 		"missing DOI":         strings.ReplaceAll(image, target.DOI, ""),
 		"wrong author":        strings.ReplaceAll(image, "Helen Carter", "Pat Jones"),
+		"cited author":        "Carter 2024\n" + strings.Replace(image, "Helen Carter\n2024", "Abstract", 1),
 		"wrong year":          strings.ReplaceAll(image, "2024", "2025"),
 		"title is a citation": strings.ReplaceAll(image, target.Title, "Update to "+target.Title),
 	} {

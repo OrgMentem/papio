@@ -105,6 +105,46 @@ func TestResolverFallbackFences(t *testing.T) {
 	}
 }
 
+func TestResolverFallbackPreservesPermissionAndFinalSignIn(t *testing.T) {
+	b := resolverBridge(t)
+	id := automaticHandoff(t, b, "")
+	runSync(t, b, helloWithFeatures(t, "1.2.3", protocol.HandoffPermissionYieldFeature))
+	refuse := func() *protocol.BrowserMessage {
+		t.Helper()
+		msgs, _ := runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "no_entitlement"}))
+		return firstOfType(msgs, protocol.MsgJobOffer)
+	}
+	offer := refuse()
+	if offer == nil {
+		t.Fatal("missing first fallback offer")
+	}
+	runSync(t, b, permissionYield(t, offer))
+	if !b.permissionOffers[id].yielded {
+		t.Fatal("browser did not park for permission")
+	}
+	if refuse() != nil || !b.permissionOffers[id].yielded {
+		t.Fatal("late refusal replaced the permission-held tab")
+	}
+	wantResolver(t, b, id, "a")
+	runSync(t, b, inFrame(t, protocol.MsgJobAccept, id, protocol.JobAcceptPayload{}))
+	if refuse() == nil {
+		t.Fatal("permission release did not allow the next fallback")
+	}
+	wantResolver(t, b, id, "b")
+	runSync(t, b, inFrame(t, protocol.MsgJobAccept, id, protocol.JobAcceptPayload{}),
+		inFrame(t, protocol.MsgAuthPending, id, map[string]any{}))
+	action := openHandoffAction(t, b.jobs, id)
+	refuse()
+	if got := openHandoffAction(t, b.jobs, id); got.ID != action.ID || got.Revision != action.Revision {
+		t.Fatal("late refusal replaced the last library's sign-in")
+	}
+	runSync(t, b, inFrame(t, protocol.MsgAuthReturned, id, map[string]any{"elapsed_ms": 750}))
+	refuse()
+	if state := jobState(t, b.jobs, id); state != job.StateResolving || retryReasons(t, b.jobs, id, resolverFallbackEventReason) != 2 {
+		t.Fatalf("expected rediscovery after one visit per library, got %s", state)
+	}
+}
+
 func TestResolverFallbackWaitsForCurrentSignIn(t *testing.T) {
 	for _, tc := range []struct{ name, outcome string }{
 		{"sign-in action", "no_entitlement"},

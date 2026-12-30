@@ -10,6 +10,20 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Search two sources at once.** *papio* can check independent sources
+  for the same paper in parallel. It respects the limits of each source and
+  can reuse recent public Unpaywall records after a restart.
+- **Try another library after sign-in.** In delegated mode, *papio* can
+  try another library if the publisher refuses access after you sign in.
+  It waits if you still need to complete a sign-in or accept terms.
+- **Check a PDF before asking for review.** If a cover page or mixed
+  columns obscure the citation, *papio* can check the article page again.
+  It requires the DOI, title and authors to agree.
+- **File selected papers in Zotero during a cohort run.** With
+  `-audited-import-key` and `-delivery-executable`, `live-cohort` imports
+  only fresh PDFs that pass an independent check. Offline replay can use
+  saved Crossref citations to recheck PDFs without importing them.
+
 - **Recover a missing Zotero reply.** If Zotero saves a parent item but
   the attachment reply goes missing, *papio* checks the receipt before
   it tries another attachment.

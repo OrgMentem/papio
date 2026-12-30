@@ -5,7 +5,6 @@ package unpaywall
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -53,20 +52,19 @@ func (r *Resolver) cachedFetch(ctx context.Context, doi string, prior *entry) (*
 	key := r.disk.scope + doi
 	sum := sha256.Sum256([]byte(key))
 	name := fmt.Sprintf("%04x", (int(sum[0])<<8|int(sum[1]))%diskSlots)
-	stored := loadEntry(dir, name, key, doi)
-	if stored != nil {
-		if stored.fresh() {
-			return stored, nil
-		}
-		prior = stored
+	info, _ := dir.Lstat(name)
+	stored := loadEntry(dir, name, key, doi, info)
+	if stored != nil && stored.fresh() {
+		return stored, nil
 	}
-	e, err := r.fetch(ctx, doi, prior)
-	if ctx.Err() == nil {
-		if e.reusable() {
-			saveEntry(dir, name, key, e)
-		} else if stored != nil {
-			// Drop the old validator on a refusal, mismatch or no-store.
-			_ = dir.Remove(name)
+	e, err := r.fetch(ctx, doi, stored)
+	if ctx.Err() == nil && (stored != nil || e.reusable()) {
+		replacement := saveEntry(dir, name, key, info, e)
+		if replacement != nil && stored != nil && e != nil && e.Record == stored.Record {
+			// The conditional request described an older representation.
+			if latest := loadEntry(dir, name, key, doi, replacement); latest != nil && latest.fresh() {
+				return latest, nil
+			}
 		}
 	}
 	return e, err
@@ -111,9 +109,8 @@ func checksum(key string, body []byte) []byte {
 	return h.Sum(nil)
 }
 
-func loadEntry(dir *os.Root, name, key, doi string) *entry {
-	info, err := dir.Lstat(name)
-	if err != nil || !info.Mode().IsRegular() || !private(info) || info.Size() <= sha256.Size || info.Size() > maxDiskBytes {
+func loadEntry(dir *os.Root, name, key, doi string, info os.FileInfo) *entry {
+	if info == nil || !info.Mode().IsRegular() || !private(info) || info.Size() <= sha256.Size || info.Size() > maxDiskBytes {
 		return nil
 	}
 	file, err := dir.Open(name)
@@ -150,21 +147,41 @@ func loadEntry(dir *os.Root, name, key, doi string) *entry {
 	return &e
 }
 
-func saveEntry(dir *os.Root, name, key string, e *entry) {
-	body, err := json.Marshal(e)
-	if err != nil || len(body)+sha256.Size > maxDiskBytes {
-		return
-	}
-	tmp := ".tmp-" + rand.Text()
+func saveEntry(dir *os.Root, name, key string, prior os.FileInfo, e *entry) os.FileInfo {
+	// Reserve only this slot, only for publication. A late 304 must not
+	// overwrite a replacement or resurrect a tag another resolver dropped.
+	tmp := ".tmp-" + name
 	file, err := dir.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return
+		return nil
 	}
-	if _, err = file.Write(checksum(key, body)); err == nil {
-		_, err = file.Write(body)
+	current, err := dir.Lstat(name)
+	unchanged := (prior == nil && errors.Is(err, os.ErrNotExist)) ||
+		(prior != nil && err == nil && os.SameFile(prior, current))
+	written := unchanged && e.reusable() && writeEntry(file, key, e)
+	if err := file.Close(); err == nil && written && dir.Rename(tmp, name) == nil {
+		return nil
 	}
-	if closeErr := file.Close(); err == nil && closeErr == nil && dir.Rename(tmp, name) == nil {
-		return
+	// A refusal, private response or oversized replacement invalidates
+	// the old validator even when we cannot store the new record.
+	if unchanged && prior != nil && prior.Mode().IsRegular() {
+		_ = dir.Remove(name)
 	}
 	_ = dir.Remove(tmp)
+	if !unchanged {
+		return current
+	}
+	return nil
+}
+
+func writeEntry(file *os.File, key string, e *entry) bool {
+	body, err := json.Marshal(e)
+	if err != nil || len(body)+sha256.Size > maxDiskBytes {
+		return false
+	}
+	if _, err := file.Write(checksum(key, body)); err != nil {
+		return false
+	}
+	_, err = file.Write(body)
+	return err == nil
 }

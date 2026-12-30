@@ -198,8 +198,10 @@ run always measures the daemon you meant. Flags worth knowing:
 | `-park-settle` | how long a job seen in `awaiting_human` or `needs_review` must stay there before the run believes it. Default 60s. Those states are **not terminal**. A stop that only a person can end needs at most 60s. |
 | `-keep` | keep every job the run created. By default a created job that produced no artifact is cancelled. |
 | `-no-store` | skip only the untried-candidate column. The runner still checks the store for submissions with missing responses. |
-| `-audited-import-key KEY` | request [audited delivery](#audited-delivery) to Zotero only when the independent audit confirms a fresh match. Pass this flag once per exact work key. |
-| `-delivery-executable ABSOLUTE` | require the daemon to use this exact absolute path to zotio for audited delivery. |
+| `-authenticated -resolver NAME` | require recent sign-in evidence for this resolver (incompatible with `-force` or `-auto-import-key`). |
+| `-auto-import-key KEY` | ask the daemon to import into Zotero without waiting for the independent audit. |
+| `-audited-import-key KEY` | request [audited delivery](#audited-delivery) to Zotero only after a fresh match (`-delivery-executable` required). |
+| `-delivery-executable ABSOLUTE` | specify the exact absolute path to zotio only with `-audited-import-key`. |
 | `-journal` | path to the durable submission journal. The default is `<data-dir>/live-cohort-journal.json`. Keep it with the data directory across interrupted runs. |
 | `-json` / `-out` | machine form, and write the report to a path as well as stdout. |
 
@@ -346,7 +348,9 @@ overlapping runs. It never forces acquisition or requests Zotero imports,
 even with `--authenticated`. The daemon can still retain PDFs and run
 configured filing hooks.
 
-For [audited delivery](#audited-delivery), run `live-cohort` directly.
+Before submitting jobs, the script rejects a `--baseline` that requests
+either kind of Zotero import. For [audited delivery](#audited-delivery),
+run `live-cohort` directly.
 
 Use `--authenticated PANEL` for a private panel of 1 to 48 works.
 Include subscription papers that require a browser and some open controls.
@@ -464,8 +468,8 @@ Read the evidence for each work separately:
   others. Use a local Crossref works response with one work or `message.items`.
   The first command writes private panel JSON to stdout. It fills gaps by
   original request DOI and rejects conflicting citations. Save the output
-  separately from the original. The second command checks retained PDFs
-  against the additional evidence and prints counts only.
+  separately from the original. The second command takes exactly one JSON
+  report, checks retained PDFs against the new evidence and prints counts only.
 
   ```sh
   go run ./cmd/live-cohort-replay -cohort ORIGINAL -citations CROSSREF
@@ -483,8 +487,8 @@ Read the evidence for each work separately:
   separately. The comparison flags a missing audit, damaged or unreadable
   bytes and any identity other than `match` in either run.
   An inconclusive result cannot establish a match. The audit does not
-  change the daemon's validation, acquisition grade or filing decision.
-  Only the separate audited delivery worker requires a fresh match.
+  change validation, acquisition grades or daemon auto-import. It determines
+  whether a selected PDF qualifies for [audited delivery](#audited-delivery).
   Include titles and authors when possible. A DOI alone can match an
   unmarked citation. Without a title, the audit reports uncertainty
   rather than a mismatch when it finds a different DOI.
@@ -605,8 +609,9 @@ part of the human wall it exists to measure. An instrument that misreports in
 the direction of its own thesis is worse than no instrument.
 
 So a parked observation is held for `-park-settle` (60 s by default) and
-re-read before it is recorded; a terminal state is recorded immediately, since
-nothing leaves one. The window does not *prove* a park is final — it bounds how
+re-read before it is recorded. The runner records a terminal acquisition
+state immediately. Delivery can still change `ready` to `imported`.
+The window does not *prove* a park is final — it bounds how
 wrong the human-boundary counts can be, and the report prints the window it
 used beside them for exactly that reason. Windows overlap, because one loop
 drives every job, so confirming every park in a thirty-work cohort costs about
@@ -642,25 +647,27 @@ By default, the runner requests no Zotero imports. For **real imports**,
 confirm the destination library separately. `papio zotio preflight --delivery`
 checks the route but cannot identify the library.
 
-Pass `-audited-import-key KEY` once for each paper you want in that library.
-Use the exact `key` from the panel, with an expectation of `autonomous_ready`
-or `ready_after_human_boundary`. The runner still submits the whole panel
-with `auto_import: false`. Its separate worker files only fresh, verified
-PDFs that match the selected works in the independent audit.
+For either import mode, use each exact panel `key` once. Its `expected_class`
+must be `autonomous_ready` or `ready_after_human_boundary`. The keys select
+imports only. The runner still processes the whole panel.
 
-Supply `-delivery-executable ABSOLUTE` once with the exact absolute path
-to zotio. Before submission the runner checks that path, stored attachments
-and a ready connector for both new and existing items. A failed check stops
-the run before any submission.
+For audited delivery, pass `-audited-import-key KEY` for each selected paper
+and `-delivery-executable ABSOLUTE` once for the exact absolute path to zotio.
+The runner checks the path and requires a ready connector that stores
+attachments for new and existing items. It checks before submission and
+again before planning each import.
 
-Authenticated runs also request no imports by default. For an authenticated
-run with audited delivery, add `-authenticated -resolver NAME` to the
-audited import command.
+The runner sends `auto_import: false` for every paper. It can file a PDF
+while other jobs run, but only for a new job that reaches `ready` on time.
+It skips cached PDFs and requires both verification and an independent
+match. Check `import_status` and `import_reason` for each selected paper.
+Only a receipt confirms delivery. Cleanup does not undo an import.
+
 Do not combine audited delivery with `-force`, `-no-store` or `-auto-import-key`.
-
-Compare runs with the same import mode for each key, including when
-comparing resolver profiles. Check receipts for delivery. Cleanup does
-not undo an import.
+For an authenticated run, add `-authenticated -resolver NAME` to the
+direct `live-cohort` command. To match the script's authenticated timing,
+also pass `-budget 30m -park-settle 15m`. Compare runs with the same import
+mode for each key, including when comparing resolver profiles.
 
 ## Side effects, stated plainly
 

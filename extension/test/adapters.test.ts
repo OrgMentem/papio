@@ -2137,6 +2137,11 @@ test("JAMA clicks only the institutional full-text PDF and revalidates the citat
     expect(await executePlannedPageEffect(serialized, spec.download!)).toMatchObject({ ok: true });
     expect(clicked).toHaveLength(1);
     expect(clicked[0]).toBe(doc.querySelector("a.article--full-text.js-pdfaccess")!);
+    const banner = doc.querySelector(".auth--inst")!;
+    const label = banner.textContent;
+    banner.textContent = "Access Provided by Another Library";
+    expect(await executePlannedPageEffect(serialized, spec.download!)).toMatchObject({ ok: false });
+    banner.textContent = label;
     doc.querySelector("meta[name='citation_pdf_url']")!.setAttribute("content", "/other.pdf");
     expect(await executePlannedPageEffect(serialized, spec.download!)).toMatchObject({ ok: false });
     expect(clicked).toHaveLength(1);
@@ -2147,6 +2152,11 @@ test("JAMA clicks only the institutional full-text PDF and revalidates the citat
 
 for (const [reason, mutate] of [
   ["no banner", (doc) => doc.querySelector(".auth--inst")!.remove()],
+  ["an empty banner", (doc) => doc.querySelector(".auth--inst")!.replaceChildren()],
+  ["a second banner", (doc) => doc.querySelector("header")!.append(doc.querySelector(".auth--inst")!.cloneNode(true))],
+  ["a different article route", (doc) => doc.defaultView!.history.replaceState(null, "", "/journals/example/fullarticle/1234568")],
+  ["a changed base origin", (doc) => doc.head.insertAdjacentHTML("beforeend", '<base href="https://other.example/">')],
+  ["a different access check", (_doc, link) => link.setAttribute("data-ajax-url", "/Content/Other")],
   ["a body-only banner", (doc) => doc.body.append(doc.querySelector(".auth--inst")!)],
   ["a hidden banner", (doc) => doc.querySelector("header")!.setAttribute("hidden", "")],
   ["no full text", (doc) => doc.querySelector(".article-full-text")!.remove()],
@@ -2173,13 +2183,26 @@ for (const [reason, mutate] of [
   ["a second citation PDF", (doc) => doc.head.append(doc.querySelector("meta[name='citation_pdf_url']")!.cloneNode())],
   ["a mismatched citation PDF", (doc) => doc.querySelector("meta[name='citation_pdf_url']")!.setAttribute("content", "/other.pdf")],
 ] satisfies [string, (doc: Document, link: Element) => void][]) {
-  test(`JAMA refuses the institutional layout with ${reason} without falling back to metadata`, () => {
-    const html = readFileSync(fixturePath("jamanetwork", "institutional"), "utf8");
-    const doc = parseHTML(html, captureOrigin(html)!);
+  test(`JAMA refuses the institutional layout with ${reason} before planning or clicking`, async () => {
+    const expected = { doi: "10.1001/example.2026.1234" };
+    const { doc, spec, plan } = publisherPlan("jamanetwork", "institutional", expected);
+    if ("assisted" in plan) throw new Error(plan.assisted);
+    const serialized = JSON.parse(JSON.stringify(plan, (_key, value) => value === null ? undefined : value));
     mutate(doc, doc.querySelector("a.article--full-text")!);
-    const spec = adapters.find(a => a.id === "jamanetwork")!;
-    const plan = planExecution(doc, spec, { doi: "10.1001/example.2026.1234" }, { access_mode: "delegated" });
-    expect(plan).toHaveProperty("assisted");
+    expect(planExecution(doc, spec, expected, { access_mode: "delegated" })).toHaveProperty("assisted");
+    let clicks = 0;
+    doc.addEventListener("click", event => {
+      event.preventDefault();
+      clicks++;
+    });
+    const previous = { document: globalThis.document, location: globalThis.location, HTMLElement: globalThis.HTMLElement };
+    Object.assign(globalThis, { document: doc, location: new URL(doc.URL), HTMLElement: doc.defaultView!.HTMLElement });
+    try {
+      expect(await executePlannedPageEffect(serialized, spec.download!)).toMatchObject({ ok: false });
+      expect(clicks).toBe(0);
+    } finally {
+      Object.assign(globalThis, previous);
+    }
   });
 }
 

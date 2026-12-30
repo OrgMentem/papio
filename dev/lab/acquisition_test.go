@@ -376,7 +376,8 @@ func startWith(t *testing.T, run context.Context, root, ext, id, name string, lc
 func (l *lab) submit(t *testing.T, f *fixture) string {
 	t.Helper()
 	_, label, _ := strings.Cut(f.doi, "lab.")
-	jid, err := l.jobs.CreateRequest(l.ctx, "wr_"+label, work.Work{DOI: f.doi, Title: title}, "", "", job.Policy{AccessMode: config.ModeDelegated, DesiredVersion: "any", FetchMaxBytes: 1 << 20}, nil, job.PrincipalUnknown)
+	target := work.Work{DOI: f.doi, Title: title, Authors: f.authors, Year: f.year}
+	jid, err := l.jobs.CreateRequest(l.ctx, "wr_"+label, target, "", "", job.Policy{AccessMode: config.ModeDelegated, DesiredVersion: "any", FetchMaxBytes: 1 << 20}, nil, job.PrincipalUnknown)
 	must(t, err)
 	if f.handoff != listedHandoff {
 		l.park(t, jid, f)

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"papio/internal/budget"
 	"papio/internal/config"
 	"papio/internal/fetch"
 	"papio/internal/job"
@@ -131,6 +132,51 @@ func TestPauseStopsResolvingBeforeTheNextSource(t *testing.T) {
 	if got := resumeAndProcess(t, svc, jobs, id); got.State != job.StateReady || fetches != 1 {
 		t.Fatalf("after resume state=%s fetches=%d", got.State, fetches)
 	}
+}
+
+func TestPauseStopsBetweenTypedSiblingLookups(t *testing.T) {
+	svc, jobs := newTestService(t)
+	svc.Pause = syspause.New(jobs)
+	svc.Budgets = budget.New(jobs.S)
+	svc.Enricher = &fakeRelations{siblings: []string{"10.1234/first", "10.1234/second"}}
+	first := &fakeResolver{name: "fixture"}
+	second := &fakeResolver{name: "other"}
+	policy := config.Source{Enabled: true}
+	svc.Resolvers = []ResolverEntry{
+		{Adapter: pausingResolver{first, svc.Pause}, Policy: policy},
+		{Adapter: second, Policy: policy},
+	}
+	row := parallelRow(t, svc, "wr_pause_siblings")
+	_, _, err := svc.typedSiblings(t.Context(), row)
+	if !errors.Is(err, syspause.ErrPaused) || first.calls != 1 || second.calls != 0 {
+		t.Fatalf("calls=%d/%d err=%v; want pause after the first sibling", first.calls, second.calls, err)
+	}
+	snapshot, err := svc.Budgets.Snapshot(t.Context(), first.name, policy)
+	if err != nil || snapshot.RequestsInWindow != 1 {
+		t.Fatalf("first source budget=%+v err=%v; want one lookup", snapshot, err)
+	}
+	var open int
+	if err := jobs.S.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM attempts WHERE job_id = ? AND ended_at IS NULL`, row.ID).Scan(&open); err != nil || open != 0 {
+		t.Fatalf("open attempts=%d err=%v", open, err)
+	}
+}
+
+func TestCancelledTypedSiblingSettlesLastLookup(t *testing.T) {
+	svc, jobs := newTestService(t)
+	svc.Enricher = &fakeRelations{siblings: []string{"10.1234/last"}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	adapter := controlledResolver{"fixture", func(context.Context, work.Work) ([]resolver.Candidate, error) {
+		cancel()
+		return []resolver.Candidate{pauseCandidate("fixture", "last.pdf", 1)}, nil
+	}}
+	svc.Resolvers = []ResolverEntry{{Adapter: adapter, Policy: config.Source{Enabled: true}}}
+	row := parallelRow(t, svc, "wr_cancel_last_sibling")
+	cands, _, err := svc.typedSiblings(ctx, row)
+	if !errors.Is(err, context.Canceled) || len(cands) != 0 {
+		t.Fatalf("candidates=%v err=%v; want cancellation", cands, err)
+	}
+	assertResolveAttempts(t, jobs, row.ID, 2, "success")
 }
 
 // A wrong first PDF is only a verdict once every other candidate was tried. A
