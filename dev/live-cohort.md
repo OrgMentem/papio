@@ -59,8 +59,11 @@ so only the queue can move the others.
 The log gives the drive order, the permit counts and the worker's own
 state: session evidence, sign-in wall, presence and each paper's status.
 A run that never confirms the sign-in, or then reads the library as signed
-out, fails as invalid. A `validation_error` stall means that the PDF
-checker ran out of time. Check the machine's load before you blame the queue.
+out, fails as invalid. For `validation_error`, check `validation_timed_out`
+in the job transition. A missing checker can also stop validation.
+The worker and the independent checker each have a 30-second limit.
+`validation_stage` distinguishes `structural_worker` from
+`structural_cross_check`. Elapsed time alone cannot tell them apart.
 
 The resolver and publisher run on loopback. The browser proxy rejects
 other destinations. The lab turns off graphics acceleration and background

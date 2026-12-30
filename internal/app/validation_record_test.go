@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"papio/internal/config"
@@ -375,6 +377,40 @@ func TestValidationErrorRecordsPartialEvidenceAndParksJob(t *testing.T) {
 	}
 	if document.Payload.Reason != report.Payload.Reason {
 		t.Fatalf("partial validation document = %+v, want stubbed partial evidence", document)
+	}
+}
+
+func TestValidationErrorDistinguishesStructuralDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage string
+		err         error
+		timeout     bool
+	}{
+		{"worker", "structural_worker", fmt.Errorf("worker: %w", context.DeadlineExceeded), true},
+		{"checker", "structural_cross_check", &pdf.CheckerInfrastructureError{Tool: "/private/tool", Err: context.DeadlineExceeded}, true},
+		{"unavailable", "structural_cross_check", &pdf.CheckerInfrastructureError{Tool: "/private/tool", Err: errors.New("failed")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := pdf.ValidationReport{Payload: pdf.PayloadReport{OK: true}}
+			svc := validationPipelineService(t, report, tc.err)
+			got := processOnce(t, svc, svc.Jobs, doiRequest("wr_validation_"+tc.name))
+			events, err := svc.Jobs.Events(t.Context(), got.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, event := range events {
+				detail, _ := event["detail"].(map[string]any)
+				if event["kind"] != "job.transition" || detail["reason"] != "validation_error" {
+					continue
+				}
+				if detail["to"] != job.StateNeedsReview || detail["validation_stage"] != tc.stage ||
+					detail["validation_timed_out"] != tc.timeout || strings.Contains(fmt.Sprint(detail), "/private/") {
+					t.Fatalf("unexpected validation failure: %v", detail)
+				}
+				return
+			}
+			t.Fatal("missing validation failure transition")
+		})
 	}
 }
 

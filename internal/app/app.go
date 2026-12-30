@@ -5008,9 +5008,19 @@ func (s *Service) validateCandidateWithReview(
 		if err := s.Jobs.MarkCandidate(ctx, stored.ID, "skipped"); err != nil {
 			return false, false, err
 		}
+		// Both structural checks have the same deadline. Distinguish them in
+		// the job timeline without recording the tool path or its stderr.
+		detail := map[string]any{"reason": "validation_error", "validation_timed_out": errors.Is(validateErr, context.DeadlineExceeded)}
+		var checker *pdf.CheckerInfrastructureError
+		switch {
+		case errors.As(validateErr, &checker):
+			detail["validation_stage"] = "structural_cross_check"
+		case report.Payload.OK && !report.Structural.Valid:
+			detail["validation_stage"] = "structural_worker"
+		}
 		if err := s.Jobs.ParkWithHumanAction(ctx, row.ID, job.StateValidating, job.StateNeedsReview,
 			"validation_error", "PDF validation could not complete within configured bounds",
-			withSuppressionDetail(ctx, map[string]any{"reason": "validation_error"}), job.Access(false, "")); err != nil {
+			withSuppressionDetail(ctx, detail), job.Access(false, "")); err != nil {
 			return false, false, err
 		}
 		s.notifyParked(ctx, row.ID, job.StateNeedsReview)
