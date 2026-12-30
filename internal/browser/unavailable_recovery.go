@@ -100,7 +100,7 @@ func boundedText(value string, max int) string {
 // pdfSupply gives a job the PDF the history page's picker saved. Every
 // outcome a person can cause is a structured result, never an error that
 // would drop the browser session. The caller holds b.mu; validation runs
-// without it, as adoptOutsideSessionLock does.
+// without it.
 func (b *Bridge) pdfSupply(ctx context.Context, request *protocol.PdfSupplyRequestPayload) ([]json.RawMessage, error) {
 	outcome, detail := b.supplyPickedPDF(ctx, request.JobID, request.Filename)
 	result := protocol.PdfSupplyResultPayload{

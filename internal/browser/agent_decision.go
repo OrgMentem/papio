@@ -115,7 +115,15 @@ func (b *Bridge) SetAgentLimits(maxDecisions int, attempt, request time.Duration
 
 // CloseAcquisitionBackend fences completions before the owning System closes
 // its database. Network cancellation cannot leave an asynchronous store writer.
+// It also ends the adoptions that a Sync started, and waits for them: one that is
+// cut short parks its job again with the file still in the landing directory.
 func (b *Bridge) CloseAcquisitionBackend() {
+	b.closeAcquisition()
+	b.stopAdoptions()
+	b.adoptionRuns.Wait()
+}
+
+func (b *Bridge) closeAcquisition() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.agentClosed = true

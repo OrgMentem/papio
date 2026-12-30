@@ -306,6 +306,7 @@ type pendingBrowserDownload struct {
 	Producer   *job.ArtifactProducerIdentity
 	Receipt    *verifiedAdapterReceipt
 	ReceivedAt time.Time
+	run        *adoptionRun
 }
 type pendingDeliveryContext struct {
 	Payload    protocol.DeliveryContextPayload
@@ -481,6 +482,20 @@ type Bridge struct {
 	// frames. Keep both briefly so either frame order is safe across a native
 	// host RPC boundary; values are never durable and expire quickly.
 	pendingDownloads map[browserDownloadKey]pendingBrowserDownload
+	// adoptions holds the newest adoption of each job that a Sync started and
+	// that has not settled; its channel closes when it has. adoptionAcks holds
+	// the job IDs whose download_complete ack each session is still owed. Both
+	// maps and pollAdopting, set while the poll's own directory scan has a file
+	// in validation, are guarded by b.mu. See startAdoption.
+	adoptions     map[string]chan struct{}
+	adoptionAcks  map[string][]adoptionAck
+	pollAdopting  bool
+	adoptionGrace time.Duration
+	// adoptionCtx ends every such adoption at shutdown, and adoptionRuns lets
+	// shutdown wait for them before the store closes.
+	adoptionCtx      context.Context
+	stopAdoptions    context.CancelFunc
+	adoptionRuns     sync.WaitGroup
 	deliveryContexts map[browserDownloadKey]pendingDeliveryContext
 	// materializationOffered tracks the current candidate offer by job. It is
 	// deliberately not a historical dedupe set: an offer is repeated on later
@@ -802,6 +817,7 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 			return jobs.NextMaterializationHolderGeneration(context.Background())
 		}
 	}
+	adoptionCtx, stopAdoptions := context.WithCancel(context.Background())
 	return &Bridge{
 		jobs: jobs, svc: svc, triage: triageService, watchRunner: watchRunner, preview: previewServer, captureStore: captureStore, holdings: holdings, zotio: zotioService, cfg: cfg, cohorts: cohorts,
 		grabs:                  grabs,
@@ -823,6 +839,11 @@ func NewBridge(jobs *job.Store, svc *app.Service, triageService *triage.Service,
 		lastSessionEvidenceAt:  map[string]time.Time{},
 		reofferRanThisSync:     map[string]bool{},
 		pendingDownloads:       map[browserDownloadKey]pendingBrowserDownload{},
+		adoptions:              map[string]chan struct{}{},
+		adoptionAcks:           map[string][]adoptionAck{},
+		adoptionGrace:          adoptionReplyGrace,
+		adoptionCtx:            adoptionCtx,
+		stopAdoptions:          stopAdoptions,
 		deliveryContexts:       map[browserDownloadKey]pendingDeliveryContext{},
 		focusPending:           map[string]bool{},
 		focusSent:              map[string]bool{},
@@ -1471,6 +1492,11 @@ func (b *Bridge) Sync(ctx context.Context, sessionID string, goodbye bool, frame
 		}
 		return append(out, required...), nil
 	}
+	acks, err := b.drainAdoptionAcks(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, acks...)
 	agentReplies, err := b.drainAgentDecisions(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -1699,6 +1725,7 @@ func (b *Bridge) settleCancelledCapture(sessionID string, pending *pendingPageCa
 // release forgets a departing session. The caller holds b.mu.
 func (b *Bridge) release(sessionID string) {
 	delete(b.hostDeclared, sessionID)
+	delete(b.adoptionAcks, sessionID)
 	b.retireAgentDecisions(sessionID)
 	departed, holderReleased := b.arbitration.release(sessionID)
 	if holderReleased {
@@ -1716,6 +1743,7 @@ func (b *Bridge) release(sessionID string) {
 }
 
 func (b *Bridge) finishReloadRelease(departed *browserSession) {
+	delete(b.adoptionAcks, departed.ID)
 	b.retireAgentDecisions(departed.ID)
 	log.Printf("papio: browser session %s (v%s) disconnected: reload latched", shortSession(departed.ID), departed.ExtensionVersion)
 	b.reofferSourceJobID = map[string]string{}
@@ -4203,78 +4231,32 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		pendingDownload := pendingBrowserDownload{
 			Filename: p.Filename, Adopting: true, Producer: producer, ReceivedAt: b.now(),
 			Spool: b.hostDeclared[sessionID].spool, SizeBytes: p.SizeBytes,
+			run: &adoptionRun{sessionID: sessionID},
+		}
+		var err error
+		if pendingDownload.run.attempt, err = b.jobs.MaterializationAttemptRevision(ctx, msg.JobID); err != nil {
+			return nil, err
+		}
+		if b.joinAdoption(key, pendingDownload) {
+			return nil, nil
 		}
 		b.pendingDownloads[key] = pendingDownload
-		var context *app.BrowserDeliveryContext
+		var provenance *app.BrowserDeliveryContext
 		if pending, ok := b.deliveryContexts[key]; ok {
-			context = browserDeliveryContext(&pending.Payload)
+			provenance = browserDeliveryContext(&pending.Payload)
 		}
 		// Only this delivery can claim the receipt. A later sweep or context
 		// retry cannot prove that it saw the same file at completion time.
 		pendingDownload.Receipt = b.verifyAdapterReceipt(ctx, sessionID, msg.JobID, p)
-		candidateID, err := b.adoptOutsideSessionLock(ctx, msg.JobID, pendingDownload, context)
-		pendingDownload.Receipt = nil
-		pendingDownload.Adopting = false
-		if current, ok := b.pendingDownloads[key]; ok {
-			current.Adopting = false
-			b.pendingDownloads[key] = current
-		}
-		switch {
-		case errors.Is(err, errDeliveryProvenanceUnconfirmed) || b.downloadAlreadyPromoted(ctx, key, p.Filename, err):
-			// A completion for bytes the sweep already promoted (and whose
-			// landing directory is already collected) is not a deferral.
-			if evErr := b.finishUnconfirmedDelivery(ctx, key, p.Filename); evErr != nil {
-				log.Printf("papio: recording unconfirmed browser delivery provenance: %v", evErr)
-			}
-		case errors.Is(err, errArtifactSuperseded):
-			// Another materialization already won this attempt. Retrying would
-			// re-deliver bytes that must never be attached, so the pending
-			// download is dropped instead of deferred.
-			delete(b.pendingDownloads, key)
-			delete(b.deliveryContexts, key)
-		case errors.Is(err, job.ErrAdoptNotAwaiting), errors.Is(err, job.ErrCandidateNotEligible):
-			// The picked job stopped awaiting this download before the bytes
-			// arrived (the human action was resolved or dismissed elsewhere).
-			// That is permanent, not environmental: deferring it would make
-			// the directory sweep retry an adoption the eligibility fence
-			// must refuse every time. Drop the pending frames and record the
-			// refusal so the reason is visible rather than silent.
-			if evErr := b.recordAdoptionDeferred(ctx, msg.JobID, p.Filename, err); evErr != nil {
-				log.Printf("papio: recording refused browser adoption: %v", evErr)
-			}
-			delete(b.pendingDownloads, key)
-			delete(b.deliveryContexts, key)
-		case err != nil:
-			// Environmental failure (file not there yet, Chrome rename race,
-			// user saved elsewhere) must not sever the bridge.
-			if evErr := b.recordAdoptionDeferred(ctx, msg.JobID, p.Filename, err); evErr != nil {
-				log.Printf("papio: recording deferred browser adoption: %v", evErr)
-			}
-		default:
-			pendingDownload.CandidateID = candidateID
-			b.pendingDownloads[key] = pendingDownload
-			if err := b.recordAdoptionConclusiveLatch(ctx, msg.JobID); err != nil {
-				log.Printf("papio: recording adoption safety latch: %v", err)
-			}
-			if pending, ok := b.deliveryContexts[key]; ok {
-				applied, applyErr := b.jobs.ApplyBrowserDeliveryContextToCandidate(
-					ctx, msg.JobID, candidateID,
-					pending.Payload.Route, pending.Payload.SessionEvidence, pageHostURL(pending.Payload.PageHost),
-				)
-				switch {
-				case applyErr != nil:
-					log.Printf("papio: applying browser delivery context after adoption: %v", applyErr)
-				case applied:
-					delete(b.deliveryContexts, key)
-					delete(b.pendingDownloads, key)
-				}
-			}
-		}
-		ack, err := b.frame(protocol.MsgAck, msg.JobID, protocol.EmptyPayload{})
-		if err != nil {
-			return nil, err
-		}
-		return []json.RawMessage{ack}, nil
+		wait, stopWaiting := context.WithTimeout(ctx, b.adoptionGrace)
+		defer stopWaiting()
+		b.startAdoption(wait, msg.JobID, pendingDownload, provenance,
+			func(ctx context.Context, candidateID int64, err error) {
+				b.settleDownloadComplete(ctx, key, pendingDownload, candidateID, err)
+			})
+		// Sync drains the ack: with this reply when the adoption has settled,
+		// else on a later poll.
+		return nil, nil
 
 	case protocol.MsgProviderDirectGetResult:
 		if err := b.providerDirectGetResultForSession(ctx, msg.JobID, msg.Payload.(*protocol.ProviderDirectGetResultPayload), b.arbitration.holderSession() != nil && b.arbitration.holderSession().ID == sessionID); err != nil {
@@ -7577,42 +7559,16 @@ func (b *Bridge) deliveryContext(ctx context.Context, jobID string, payload *pro
 		return nil
 	}
 	pending.Adopting = true
+	pending.run = &adoptionRun{}
 	b.pendingDownloads[key] = pending
-	candidateID, err := b.adoptOutsideSessionLock(ctx, jobID, pending, provenance)
-	if current, ok := b.pendingDownloads[key]; ok {
-		current.Adopting = false
-		b.pendingDownloads[key] = current
-	}
-	if errors.Is(err, errDeliveryProvenanceUnconfirmed) || b.downloadAlreadyPromoted(ctx, key, pending.Filename, err) {
-		return b.finishUnconfirmedDelivery(ctx, key, pending.Filename)
-	}
-	if err != nil {
-		_ = b.recordAdoptionDeferred(ctx, jobID, pending.Filename, err)
-		if errors.Is(err, job.ErrAdoptNotAwaiting) || errors.Is(err, job.ErrCandidateNotEligible) {
-			// Permanent, not environmental — see the same case in the
-			// download-complete handler. Retrying can only be refused again.
-			delete(b.deliveryContexts, key)
-			delete(b.pendingDownloads, key)
-		}
-		return nil
-	}
-	latest, ok := b.deliveryContexts[key]
-	if !ok {
-		delete(b.pendingDownloads, key)
-		return nil
-	}
-	applied, err := b.jobs.ApplyBrowserDeliveryContextToCandidate(
-		ctx, jobID, candidateID,
-		latest.Payload.Route, latest.Payload.SessionEvidence, pageHostURL(latest.Payload.PageHost),
-	)
-	if err != nil {
-		return err
-	}
-	if !applied {
-		return nil
-	}
-	delete(b.deliveryContexts, key)
-	delete(b.pendingDownloads, key)
+	wait, stopWaiting := context.WithTimeout(ctx, b.adoptionGrace)
+	defer stopWaiting()
+	b.startAdoption(wait, jobID, pending, provenance,
+		func(ctx context.Context, candidateID int64, err error) {
+			if err := b.settleDeliveryContext(ctx, key, pending, candidateID, err); err != nil {
+				log.Printf("papio: applying browser delivery context: %v", err)
+			}
+		})
 	return nil
 }
 
@@ -7855,7 +7811,7 @@ func (b *Bridge) persistArtifactCorrelation(ctx context.Context, jobID, filename
 
 // queueReoffer marks a job for priority re-offer at the next poll. Adoption
 // reaches commitArtifact both while Sync holds b.mu and without it (grab
-// confirmation, the adoption sweeper, adoptOutsideSessionLock), so
+// confirmation, the adoption sweeper, startAdoption), so
 // neither taking b.mu here nor writing reofferPending directly is safe: the
 // first deadlocks the session, the second is a concurrent map access that ends
 // the process. Commit-side additions land in their own small queue instead,
@@ -8032,26 +7988,6 @@ func (b *Bridge) ingestBrowserDownload(ctx context.Context, jobID string, downlo
 		return candidateID, commitErr
 	}
 	return candidateID, nil
-}
-
-// adoptOutsideSessionLock runs validation without blocking unrelated browser
-// syncs. The adoption service leases the durable job state before validation,
-// so releasing the in-memory session lock cannot admit a competing adoption.
-// The caller must hold b.mu; it is held again before this method returns.
-func (b *Bridge) adoptOutsideSessionLock(
-	ctx context.Context,
-	jobID string,
-	download pendingBrowserDownload,
-	provenance *app.BrowserDeliveryContext,
-) (int64, error) {
-	b.mu.Unlock()
-	defer b.mu.Lock()
-	if download.Spool != nil {
-		if err := b.landSpooledDownload(ctx, jobID, download); err != nil {
-			return 0, err
-		}
-	}
-	return b.ingestBrowserDownload(ctx, jobID, download, provenance)
 }
 
 // helloRequired tells a still-connected extension that the daemon lost its
@@ -12403,37 +12339,64 @@ func (b *Bridge) poll(ctx context.Context, scheduled []job.BrowserCandidateDescr
 			}
 		}
 	}
-	// adoptOutsideSessionLock releases b.mu; a concurrent claim/takeover in
-	// that window must abort this poll — its offers would go to a demoted
-	// session and its bookkeeping would pollute the new holder's maps.
+	settling := b.settlingJobs()
+	for id := range settling {
+		delete(handoff, id)
+	}
+	// startAdoption releases b.mu; a concurrent claim/takeover in that window
+	// must abort this poll — its offers would go to a demoted session and its
+	// bookkeeping would pollute the new holder's maps.
 	epoch := b.arbitration.generation()
+	// One budget for every file this poll finds. It must stay ended once it has
+	// ended, so it is a context and not a timer channel.
+	wait, stopWaiting := context.WithTimeout(ctx, b.adoptionGrace)
+	defer stopWaiting()
 	// commit reads err, so neither may be shadowed here.
 	for i := range awaiting {
+		if b.pollAdopting {
+			break // one slow file at a time; the sweeper takes the others
+		}
 		row := awaiting[i]
+		if b.adoptions[row.ID] != nil {
+			continue
+		}
 		// Directory-scan adoption: a file the user (or a steered Chrome
 		// download) placed in the job's adoption directory is the strongest
 		// job-scoped gesture available. Exactly one settled regular file
 		// adopts; zero or several (or an in-progress .crdownload) waits —
 		// ambiguity stays with the user, per the fail-closed rule.
-		if name, ok := b.scanAdoptionDir(ctx, row.ID); ok {
-			_, err := b.adoptOutsideSessionLock(ctx, row.ID, pendingBrowserDownload{Filename: name}, nil)
-			if b.arbitration.generation() != epoch {
-				return out, nil
-			}
-			if err != nil {
-				if evErr := b.recordAdoptionDeferred(ctx, row.ID, name, err); evErr != nil {
-					log.Printf("papio: recording deferred browser adoption: %v", evErr)
+		name, ok := b.scanAdoptionDir(ctx, row.ID)
+		if !ok {
+			continue
+		}
+		adopted := false
+		b.pollAdopting = true
+		settled := b.startAdoption(wait, row.ID, pendingBrowserDownload{Filename: name}, nil,
+			func(ctx context.Context, _ int64, err error) {
+				b.pollAdopting = false
+				if b.arbitration.generation() != epoch || errors.Is(err, job.ErrMaterializationStale) {
+					return
 				}
-			} else {
+				if err != nil {
+					if evErr := b.recordAdoptionDeferred(ctx, row.ID, name, err); evErr != nil {
+						log.Printf("papio: recording deferred browser adoption: %v", evErr)
+					}
+					return
+				}
+				adopted = true
 				if latchErr := b.recordAdoptionConclusiveLatch(ctx, row.ID); latchErr != nil {
 					log.Printf("papio: recording adoption safety latch: %v", latchErr)
 				}
 				delete(b.offered, row.ID)
 				delete(b.queuedOffers, row.ID)
 				delete(b.reofferPending, row.ID)
-				delete(handoff, row.ID)
-				continue // adopted; the job has left awaiting_human
-			}
+			})
+		if b.arbitration.generation() != epoch {
+			return out, nil
+		}
+		settling[row.ID] = !settled
+		if !settled || adopted {
+			delete(handoff, row.ID) // validating, or it has left awaiting_human
 		}
 	}
 
@@ -13000,6 +12963,9 @@ jobLoop:
 		})
 		focused := 0
 		for _, id := range ids {
+			if settling[id] {
+				continue // the open is kept for the poll after it settles
+			}
 			if _, ok := handoff[id]; !ok {
 				action, actionErr := b.openHandoffForJob(ctx, id)
 				switch {

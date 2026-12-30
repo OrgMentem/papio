@@ -114,6 +114,14 @@ Read this reference before work in this area. Paths in code spans and commands a
   every click on a stale review action was silently disconnecting the extension;
   inbox-count and stats reads repeated the same failure through their old
   raw-error paths.
+- **A `Sync` must not wait for a PDF's validation.** The native host relays inbound
+  frames one at a time (`internal/nativehost/host.go:handleInbound`), so a slow reply holds
+  every later frame of every paper. Releasing `b.mu` does not help. A drive's result frame
+  once held the queue for 30 s this way: it settled the permit, and the poll in the same
+  `Sync` then validated the finished file. Adopt through
+  `internal/browser/adoption_run.go:startAdoption`, which waits at most
+  `adoptionReplyGrace` and runs the adoptions of one job in order. `ack` still follows the
+  end of the validation; when that is late, a later poll carries it (`drainAdoptionAcks`).
 - **Adding a daemon feature flag breaks one hardcoded assertion** in
   `internal/browser/bridge_test.go`: the exact advertised list in the hello-ack test
   (`slices.Equal(payload.Features, …)`). Add the new feature to the `required` literal in

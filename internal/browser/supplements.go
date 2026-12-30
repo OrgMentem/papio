@@ -151,9 +151,9 @@ func (b *Bridge) supplementComplete(ctx context.Context, jobID string, p *protoc
 	})
 }
 
-// adoptSupplementOutsideSessionLock is adoptOutsideSessionLock for a
-// component: validation must not block unrelated browser syncs. The caller
-// holds b.mu; it is held again when this returns.
+// adoptSupplementOutsideSessionLock files a component without b.mu:
+// validation must not block unrelated browser syncs. The caller holds b.mu; it
+// is held again when this returns.
 func (b *Bridge) adoptSupplementOutsideSessionLock(ctx context.Context, jobID, filename string) error {
 	b.mu.Unlock()
 	defer b.mu.Lock()

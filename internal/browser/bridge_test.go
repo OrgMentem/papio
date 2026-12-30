@@ -130,6 +130,9 @@ func newBridgeWithHoldingsAndZotio(t *testing.T, holdings holdingsProvider, zoti
 	// These tests stand for a native host as new as the daemon; the host gate
 	// has its own test (host_features_test.go).
 	bridge.hostRelayed = nil
+	// A loaded machine must not turn a synchronous adoption into a late one.
+	// adoption_run_test.go covers the bound itself.
+	bridge.adoptionGrace = time.Minute
 	return bridge, jobs, cfg, data
 }
 
