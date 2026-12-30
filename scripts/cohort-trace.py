@@ -10,6 +10,7 @@ import argparse
 from collections import Counter
 from contextlib import closing
 from datetime import datetime
+import itertools
 import json
 from pathlib import Path
 import sqlite3
@@ -33,6 +34,13 @@ REASONS = set('''bind_deadline reservation_deadline provider_permission_missing
     stale exhausted unavailable challenge_required consent_required payment_required
     human_action_required backend_unavailable navigation_failed download_timeout
     save_failed authority_lost page_binding_failed'''.split())
+# These end a drive, or hand its slot to a sign-in. A drive-epoch result does not.
+DRIVE_ENDS = set('''provider_outcome download_complete auth_pending error ready imported
+    needs_review cancelled failed unavailable'''.split())
+FINISHED = {'ready', 'imported', 'needs_review', 'cancelled', 'failed', 'unavailable'}
+CLAIM_PHASES = set('claimed bound route_issued navigated settled abandoned'.split())
+# HANDOFF_DRIVE_TIMEOUT_MS in extension/src/background.ts, plus timer and wake delay.
+DRIVE_TIMEOUT_MS = (175_000, 200_000)
 
 
 def stamp(value):
@@ -53,6 +61,8 @@ def classify(kind, detail):
                      'cancelled', 'failed', 'unavailable'):
             return state, {}
         return None
+    if kind == 'job.retry_requested':
+        return 'retry_requested', {}
     if kind == 'drive.paced_open':
         wake = detail.get('wake_reason')
         if wake in ('initial', 'sign_in_wait_elapsed', 'reservation_lapsed', 'settle_elapsed',
@@ -105,6 +115,85 @@ def recent(database, limit):
         raise ValueError('no retained job creation events')
     works = Counter(name for names in observed.values() for name in names)
     return dict(schema=1, sampled_jobs=len(observed), jobs_with_event=works, occurrences=events)
+
+
+def slot_use(timeline):
+    """List each acknowledged drive, how it ended, and who was queued at its start.
+
+    The store records no slot release. `end` is the first event of that job
+    which normally ends a drive; a sign-in counts only when nothing else ended
+    it. Without one, `timeout_like` says that the gap before the next drive
+    matches the browser's drive timeout: an inference.
+    """
+    starts = [i for i, e in enumerate(timeline) if e['event'] == 'driving']
+    drives = []
+    for i, following in itertools.zip_longest(starts, starts[1:]):
+        begin = timeline[i]
+        drive = dict(job=begin['job'], ms=begin['ms'])
+        ends = [e for e in timeline[i + 1:following]
+                if e['job'] == begin['job'] and e['event'] in DRIVE_ENDS]
+        if ends:
+            end = min(ends, key=lambda e: e['event'] == 'auth_pending')
+            drive.update(end=end['event'], held_ms=end['ms'] - begin['ms'])
+        waiting = set()
+        for event in timeline[:i]:
+            if event['event'] == 'queued':
+                waiting.add(event['job'])
+            elif event['event'] == 'driving' or event['event'] in FINISHED:
+                waiting.discard(event['job'])
+        drive['queued_peers'] = len(waiting - {begin['job']})
+        if following is not None:
+            drive['next_drive_ms'] = timeline[following]['ms'] - begin['ms']
+            if 'end' not in drive:
+                low, high = DRIVE_TIMEOUT_MS
+                drive['timeout_like'] = low <= drive['next_drive_ms'] <= high
+        drives.append(drive)
+    return drives
+
+
+def queued_only(report, timeline, end_ms):
+    """Separate the meanings of a queued-only snapshot.
+
+    A snapshot counts one attempt. job.retry_requested starts another, so a
+    paper that drove, failed and rejoined the queue also reads as queued only.
+    """
+    rows = []
+    for number, row in enumerate(report['results'], 1):
+        if not (row.get('browser_queue') or {}).get('queued_only'):
+            continue
+        events = [e for e in timeline if e['job'] == number and not e.get('predecessor')]
+        times = {name: [e['ms'] for e in events if e['event'] == name]
+                 for name in ('driving', 'queued', 'handoff_reoffered', 'paced_open', 'cancelled')}
+        # The snapshot froze at the job's elapsed time, in whole seconds.
+        frozen = row['elapsed_seconds'] * 1000 + 999
+        drove = times['driving']
+        cancelled = next(iter(times['cancelled']), None)
+        if not drove:
+            kind = 'never_drove'
+        elif drove[0] <= frozen:
+            kind = 'drove_before_snapshot'
+        elif cancelled is not None and drove[0] >= cancelled:
+            kind = 'drove_after_cancel'
+        else:
+            kind = 'drove_after_snapshot'
+        last = max((t for t in times['queued'] if t <= frozen), default=None)
+        stop = min(t for t in (cancelled, end_ms) if t is not None)
+        if last is not None:
+            stop = min((t for t in drove if t > last), default=stop)
+        rows.append(dict(job=number, kind=kind, queued_ms=times['queued'], driving_ms=drove,
+                         reoffers=len(times['handoff_reoffered']), paced_ms=times['paced_open'],
+                         snapshot_ms=row['elapsed_seconds'] * 1000,
+                         last_wait_ms=None if last is None else stop - last))
+    return rows
+
+
+def paced_opens(timeline, claims):
+    """Show the browser claims that were open at some point before each paced open."""
+    opens = [e for e in timeline if e['event'] == 'paced_open']
+    return [dict(job=after['job'], ms=after['ms'], gap_ms=after['ms'] - before['ms'],
+                 claims=[dict(job=c['job'], until_open_ms=after['ms'] - c['until_ms']) for c in claims
+                         if c['ms'] < after['ms'] and before['ms'] < c['until_ms'] <= after['ms']])
+            for before, after in zip(opens, opens[1:])]
 
 
 def trace(report, database):
@@ -160,6 +249,16 @@ def trace(report, database):
             else:
                 counts[number - 1][event] += 1
             timeline.append(dict(ms=round((when-start).total_seconds()*1000), job=number, event=event, **fields))
+        claims = []
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='materialization_claims'").fetchone():
+            # Only the first and last write survive, not the phases between them.
+            for job, phase, created, updated in db.execute(f"""
+                    SELECT b.job_id, m.phase, m.created_at, m.updated_at FROM materialization_claims m
+                    JOIN browser_candidates b ON b.id = m.candidate_id
+                    WHERE b.job_id IN ({marks}) ORDER BY m.created_at""", tuple(index)):
+                begin, until = (round((stamp(t)-start).total_seconds()*1000) for t in (created, updated))
+                claims.append(dict(job=index[job], ms=begin, until_ms=until,
+                                   phase=phase if phase in CLAIM_PHASES else 'unknown'))
     if len(seen) != len(index):
         raise ValueError(f'events missing for {len(index)-len(seen)} jobs; check database and retention')
     # A result freezes at observation, but siblings can keep the run open.
@@ -177,8 +276,11 @@ def trace(report, database):
             value = snapshot.get(key)
             if type(value) is int and value != count[event]:
                 differences.append(dict(job=i, event=event, snapshot=value, run=count[event]))
+    end_ms = round((end-start).total_seconds()*1000)
     return dict(schema=1, jobs=len(index), rows=len(counts), rows_without_job_id=unsubmitted,
                 events=timeline, snapshot_differences=differences,
+                queued_only=queued_only(report, timeline, end_ms), drives=slot_use(timeline),
+                claims=claims, paced_opens=paced_opens(timeline, claims),
                 run_queued_only=[i for i, c in enumerate(counts, 1) if c['queued'] and not c['driving']],
                 repeated_auth=[i for i, c in enumerate(counts, 1) if c['auth_pending'] > 1])
 

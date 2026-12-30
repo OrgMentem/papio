@@ -195,6 +195,61 @@ class TraceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'duplicate'):
             trace(self.report, self.db)
 
+    def queue_run(self, rows, events):
+        """Replace the fixture with one event list: (job, seconds, event, detail)."""
+        with sqlite3.connect(self.db) as db:
+            db.execute('DELETE FROM events')
+            for job, second, event, detail in events:
+                kind = event if '.' in event else 'browser.' + event
+                db.execute('INSERT INTO events(job_id, at, kind, detail_json) VALUES (?,?,?,?)',
+                           (job, f'2026-01-01T00:{second // 60:02}:{second % 60:02}Z', kind, json.dumps(detail)))
+        db.close()
+        report = dict(started_at='2026-01-01T00:00:00Z', finished_at='2026-01-01T00:10:00Z',
+                      results=[dict(job_id=job, elapsed_seconds=elapsed, browser_queue=dict(queued_only=True))
+                               for job, elapsed in rows])
+        return trace(report, self.db)
+
+    def test_queued_only_separates_earlier_later_and_cleanup_drives(self):
+        queued, driving = ('job_accept', dict(disposition='queued')), ('job_accept', {})
+        cancelled = ('job.transition', dict(to='cancelled'))
+        result = self.queue_run([('never', 500), ('before', 500), ('later', 500), ('cleanup', 500)], [
+            ('never', 10, *queued), ('later', 11, *queued), ('cleanup', 12, *queued),
+            ('before', 20, *driving), ('before', 60, 'job.retry_requested', {}), ('before', 61, *queued),
+            ('later', 501, *driving), ('never', 590, *cancelled), ('before', 590, *cancelled),
+            ('later', 590, *cancelled), ('cleanup', 590, *cancelled), ('cleanup', 590, *driving)])
+        rows = result['queued_only']
+        self.assertEqual([r['kind'] for r in rows],
+                         ['never_drove', 'drove_before_snapshot', 'drove_after_snapshot', 'drove_after_cancel'])
+        self.assertEqual([r['last_wait_ms'] for r in rows], [580_000, 529_000, 490_000, 578_000])
+
+    def test_silent_drive_is_timeout_like_but_an_observed_end_is_not(self):
+        result = self.queue_run([('a', 500), ('b', 500), ('c', 500)], [
+            ('b', 1, 'job_accept', dict(disposition='queued')), ('a', 10, 'job_accept', {}),
+            ('a', 40, 'provider_drive_epoch_result', dict(outcome='cancelled')),
+            ('b', 195, 'job_accept', {}), ('b', 197, 'auth_pending', {}), ('b', 200, 'provider_outcome', {}),
+            ('c', 380, 'job_accept', {}), ('a', 430, 'job_accept', {})])
+        self.assertEqual(result['drives'], [
+            dict(job=1, ms=10_000, queued_peers=1, next_drive_ms=185_000, timeout_like=True),
+            dict(job=2, ms=195_000, end='provider_outcome', held_ms=5_000, queued_peers=0, next_drive_ms=185_000),
+            dict(job=3, ms=380_000, queued_peers=0, next_drive_ms=50_000, timeout_like=False),
+            dict(job=1, ms=430_000, queued_peers=0)])
+
+    def test_paced_gap_names_only_claims_that_ended_inside_it(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute('CREATE TABLE browser_candidates(id, job_id)')
+            db.execute('CREATE TABLE materialization_claims(candidate_id, phase, created_at, updated_at)')
+            db.execute("INSERT INTO browser_candidates VALUES ('x', 'a'), ('y', 'b')")
+            db.execute("""INSERT INTO materialization_claims VALUES
+                ('x', 'abandoned', '2026-01-01T00:00:05Z', '2026-01-01T00:03:20Z'),
+                ('y', 'secret', '2026-01-01T00:04:05Z', '2026-01-01T00:09:00Z')""")
+        db.close()
+        result = self.queue_run([('a', 500), ('b', 500)], [
+            ('a', 0, 'drive.paced_open', {}), ('b', 240, 'drive.paced_open', {}), ('a', 300, 'drive.paced_open', {})])
+        self.assertEqual([c['phase'] for c in result['claims']], ['abandoned', 'unknown'])
+        self.assertEqual(result['paced_opens'], [
+            dict(job=2, ms=240_000, gap_ms=240_000, claims=[dict(job=1, until_open_ms=40_000)]),
+            dict(job=1, ms=300_000, gap_ms=60_000, claims=[])])
+
     def test_missing_evidence_is_not_idle(self):
         self.report['results'].append(dict(job_id='absent'))
         with self.assertRaisesRegex(ValueError, 'events missing'):
