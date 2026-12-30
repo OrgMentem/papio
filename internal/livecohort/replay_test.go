@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"papio/internal/bench"
+	"papio/internal/job"
 )
 
 func historical(t *testing.T, id, day string, rows ...Result) HistoricalRun {
@@ -75,6 +76,39 @@ func TestReplayStopsAndCosts(t *testing.T) {
 	u := h.Preview(bench.Cohort{Works: []bench.Work{{Key: "a"}, {Key: "c"}}})
 	if u.Samples != 1 || u.Spend != 0.25 || u.Requests != 2 || !slices.Equal(u.Unknown, []string{"c"}) {
 		t.Fatal(u)
+	}
+}
+
+func TestReplayDistinguishesModelChoiceFromWinningFile(t *testing.T) {
+	base := Result{Request: "citation", Expected: bench.ReadyAfterHumanBoundary, Outcome: AssistedReady,
+		VerifiedFullText: true, ArtifactSHA256: strings.Repeat("b", 64), Producer: "agent",
+		Audit: &PDFAudit{Bytes: AuditIntact, Identity: AuditMatch}, Interventions: []job.Intervention{},
+		BrowserQueue: queueProgress{ModelRequests: 2, ModelDecisions: 2}}
+	rows := []Result{base, base, base, base, base, base, base}
+	for i, key := range []string{"agent", "unknown", "legacy", "sign_in", "unproven", "cached", "corrected"} {
+		rows[i].Key, rows[i].JobID = key, "job-"+key
+	}
+	rows[1].Producer = "unknown"
+	rows[2].Interventions = nil
+	rows[3].AuthReturns = 1
+	rows[4].Audit = &PDFAudit{Bytes: AuditIntact, Identity: AuditInconclusive}
+	rows[5].Cached = true
+	rows[6].Producer, rows[6].CorrectedJobID = "adapter", "replacement"
+	rows[6].PredecessorUsage = &modelUsage{Requests: 1, Decisions: 1}
+	rows[6].BrowserQueue = queueProgress{}
+	rows[6].Interventions = []job.Intervention{job.InterventionReview}
+	replay, err := ReplayHistory([]HistoricalRun{historical(t, "one", "01", rows...)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := replay.Timeline[0]
+	if u := s.Efficiency; u.Decisions != 13 || u.DecisionWorks != 7 || u.WithoutHistory != 7 || u.FreshMatches != 5 || u.AgentMatches != 3 || u.NoHelpSeen != 1 {
+		t.Fatalf("model or producer credit: %+v", u)
+	}
+	for i, o := range s.Stops {
+		if o.NoHelpSeen != (i == 0) || o.FreshMatch != (i != 4 && i != 5) || o.Grade == "fresh_autonomous_verified" {
+			t.Fatalf("action record and evidence diverged: %+v", o)
+		}
 	}
 }
 

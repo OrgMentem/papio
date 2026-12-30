@@ -92,7 +92,12 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 	r.ModelAdmission = detail.ModelAdmission()
 	var lastReturn string
 	var adopting, ready bool
-	for _, event := range detail.CurrentAttemptEvents() {
+	current := detail.CurrentAttemptEvents()
+	r.EarlierUsage = &modelUsage{}
+	for _, event := range detail.Events[:len(detail.Events)-len(current)] {
+		r.EarlierUsage.observe(event)
+	}
+	for _, event := range current {
 		d, _ := event["detail"].(map[string]any)
 		if event["kind"] == job.ArtifactProducerEvent {
 			if r.ArtifactSHA256 != "" && d["sha256"] == r.ArtifactSHA256 {

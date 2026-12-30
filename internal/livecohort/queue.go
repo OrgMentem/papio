@@ -19,6 +19,26 @@ func (m *modelUsage) observe(event map[string]any) {
 	}
 }
 
+type modelSummary struct {
+	modelUsage
+	DecisionWorks int `json:"works_with_model_decision"`
+}
+
+func (s *modelSummary) add(r *Result) {
+	requests, decisions := r.BrowserQueue.ModelRequests, r.BrowserQueue.ModelDecisions
+	for _, prior := range []*modelUsage{r.EarlierUsage, r.PredecessorUsage} {
+		if prior != nil {
+			requests += prior.Requests
+			decisions += prior.Decisions
+		}
+	}
+	s.Requests += requests
+	s.Decisions += decisions
+	if decisions > 0 {
+		s.DecisionWorks++
+	}
+}
+
 type queueProgress struct {
 	Offers              int  `json:"offers"`
 	Reoffers            int  `json:"reoffers"`

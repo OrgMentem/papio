@@ -43,6 +43,9 @@ type Result struct {
 	// BrowserQueue describes only the observed job. A corrected work also
 	// carries the original job's usage once we observe the replacement.
 	PredecessorUsage *modelUsage `json:"predecessor_usage,omitempty"`
+	// Nil on old reports and jobs without a snapshot. Never fold earlier
+	// decisions into the current attempt's queue or its admission reason.
+	EarlierUsage *modelUsage `json:"earlier_attempt_usage,omitempty"`
 
 	// Readiness, verified bytes, and destination receipts are distinct facts.
 	LateCompletion   bool   `json:"late_completion,omitempty"`
@@ -150,9 +153,10 @@ type GradeSummary struct {
 
 // Report is one complete live-cohort measurement.
 type Report struct {
-	BrowserQueue      queueSummary   `json:"browser_queue"`
-	ModelAdmission    map[string]int `json:"model_admission,omitempty"`
-	AgentGateRefusals map[string]int `json:"agent_gate_refusals,omitempty"`
+	BrowserQueue        queueSummary   `json:"browser_queue"`
+	ModelAcrossAttempts modelSummary   `json:"model_across_attempts"`
+	ModelAdmission      map[string]int `json:"model_admission,omitempty"`
+	AgentGateRefusals   map[string]int `json:"agent_gate_refusals,omitempty"`
 
 	Authenticated bool   `json:"authenticated"`
 	AuthEvidence  string `json:"auth_evidence,omitempty"`
@@ -240,6 +244,7 @@ func (r *Report) summarize() {
 	for i := range r.Results {
 		row := &r.Results[i]
 		r.BrowserQueue.add(row)
+		r.ModelAcrossAttempts.add(row)
 		if row.ModelAdmission != "" {
 			if r.ModelAdmission == nil {
 				r.ModelAdmission = make(map[string]int)
@@ -405,6 +410,9 @@ func (r Report) Render(w io.Writer) error {
 	}
 	if q := r.BrowserQueue; q.ModelRequests > 0 || q.ModelDecisions > 0 {
 		fmt.Fprintf(&b, "  model: requests=%d decisions=%d works with a decision=%d\n", q.ModelRequests, q.ModelDecisions, q.WithModelDecision)
+	}
+	if m := r.ModelAcrossAttempts; m.Requests > 0 || m.Decisions > 0 {
+		fmt.Fprintf(&b, "  model across attempts: requests=%d decisions=%d works with a decision=%d\n", m.Requests, m.Decisions, m.DecisionWorks)
 	}
 	for _, admission := range sortedBuckets(r.ModelAdmission) {
 		fmt.Fprintf(&b, "  model admission (works): %s=%d\n", admission.Label, admission.Count)

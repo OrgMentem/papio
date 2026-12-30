@@ -80,6 +80,7 @@ the database read-only. It does not start a daemon or contact a publisher.
 ```sh
 python3 scripts/cohort-trace.py "$REPORT" "$DATA_DIR/papio.db" > "$PRIVATE_DIR/trace.json"
 jq '{run_queued_only, repeated_auth, snapshot_differences}' "$PRIVATE_DIR/trace.json"
+jq '.model_admission.summary' "$PRIVATE_DIR/trace.json"
 python3 scripts/cohort-trace.py --job 1 "$REPORT" "$DATA_DIR/papio.db"
 ```
 
@@ -91,6 +92,14 @@ the start of the run. A paper
 can leave the queue after the runner records its result, while other papers
 still run. `snapshot_differences` compares those observations with the
 whole run. It does not prove why a paper waited or who took an action.
+
+`model_admission.summary.jobs_by_stage` groups report rows by the furthest
+point they reached across attempts. `decision_hidden_by_report` lists
+papers with a model decision outside the attempt the report shows.
+Inspect `papers[].when` and `papers[].attempts` under `model_admission`
+to distinguish a retry from a late decision. A gate after a download
+does not explain why the download started. A silent drive does not prove
+the model had an opportunity to act.
 
 `queued_only` explains each paper whose report snapshot says `queued_only`.
 A snapshot counts only the current attempt, and a retry starts a new one.
@@ -186,6 +195,20 @@ The timeline orders runs by start time. Check each work's stop reason,
 permission error, gate refusals and coverage gaps. Counters cannot establish
 event order or prove that a gate caused the final stop. An offer alone
 does not show that the browser acted.
+
+Read `efficiency.works_with_model_decision` before counting model calls.
+It counts each work once, even if the model acted on both sides of a DOI
+correction. `agent_audited_matches` counts fresh matches where the agent
+produced the winning file. A decision alone earns no credit.
+`samples_without_retry_history` counts samples where an older report
+can hide previous attempts. Use the event database to check those runs.
+
+`automatic_matches_no_recorded_intervention` counts fresh matches from
+the daemon, an adapter or the agent. The winning attempt must report an
+empty intervention list and no sign-in return. A missing list does not
+count. This measure can include a paper with a request for help that
+nobody answered. It does not change the grade or prove nobody helped.
+Check `unknown_keys` for works without complete usage records.
 
 Supply `-cohort` to check each panel against its source and find missing works.
 Use `-key` repeatedly to select specific works. `-outcome` targets the latest
@@ -403,6 +426,11 @@ Read the evidence for each work separately:
   `download_without_decision` do not establish why the model did not act.
   The comparison shows the label alongside producer evidence. It does
   not change the grade.
+- `model_across_attempts` counts requests, decisions and distinct works
+  with a decision across retries and DOI corrections. A retry resets
+  `browser_queue`, but it does not refund a model request.
+  `earlier_attempt_usage` covers retries of the observed job.
+  `predecessor_usage` covers the original job before a DOI correction.
 - `model_requests` counts reservations. `model_decisions` counts only
   `browser.agent_decision_completed` events with `outcome=decision`.
   A decision does not prove the browser executed it. At the report and

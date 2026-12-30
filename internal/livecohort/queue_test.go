@@ -46,6 +46,32 @@ func TestPermissionYieldIsNotAQueuePromotion(t *testing.T) {
 	}
 }
 
+func TestBrowserQueueKeepsDecisionsAcrossRetries(t *testing.T) {
+	request := cohortEvent("browser.agent_decision_requested", nil)
+	decision := cohortEvent("browser.agent_decision_completed", map[string]any{"outcome": "decision"})
+	retry := cohortEvent("job.retry_requested", nil)
+	queued := cohortEvent("browser.job_accept", map[string]any{"disposition": "queued"})
+	detail := &api.JobDetailV3{Events: []map[string]any{request, decision, retry, request, decision, retry, queued}}
+	row := Result{Key: "a", JobID: "paper", Request: "a", Expected: "autonomous_ready", Outcome: HumanBoundary}
+	row.observeBrowser(detail)
+	row.observeBrowser(detail) // Repeated polls must not double-count earlier attempts.
+	report := Report{Results: []Result{row}}
+	report.summarize()
+	if report.BrowserQueue.QueuedOnly != 1 || report.BrowserQueue.ModelDecisions != 0 || row.ModelAdmission != "queued_only" {
+		t.Fatalf("earlier decision leaked into the final attempt: %+v", row)
+	}
+	if m := report.ModelAcrossAttempts; m.Decisions != 2 || m.Requests != 2 || m.DecisionWorks != 1 {
+		t.Fatalf("lost or repeated earlier calls: %+v", m)
+	}
+	h, err := ReplayHistory([]HistoricalRun{historical(t, "run", "01", row)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := h.Timeline[0].Efficiency; u.modelSummary != report.ModelAcrossAttempts || u.WithoutHistory != 0 {
+		t.Fatalf("replay disagrees: %+v", u)
+	}
+}
+
 func TestBrowserQueueProgress(t *testing.T) {
 	e := func(name string) map[string]any { return cohortEvent("browser."+name, nil) }
 	queued := cohortEvent("browser.job_accept", map[string]any{"disposition": "queued"})

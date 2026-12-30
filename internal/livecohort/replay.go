@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"papio/internal/bench"
+	"papio/internal/job"
 )
 
 // HistoricalRun keeps absence distinct from a measured zero on older reports.
@@ -30,9 +31,10 @@ func DecodeHistory(data []byte) (HistoricalRun, error) {
 	}
 	var evidence struct {
 		Results []struct {
-			Spent       *float64 `json:"spent_usd"`
-			Queue       counters `json:"browser_queue"`
-			Predecessor counters `json:"predecessor_usage"`
+			Spent       *float64  `json:"spent_usd"`
+			Queue       counters  `json:"browser_queue"`
+			Predecessor counters  `json:"predecessor_usage"`
+			Earlier     *counters `json:"earlier_attempt_usage"`
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(data, &evidence); err != nil {
@@ -69,6 +71,9 @@ func DecodeHistory(data []byte) (HistoricalRun, error) {
 		}
 		seen[r.Key] = true
 		e := evidence.Results[i]
+		if p := r.EarlierUsage; p != nil && (p.Requests < 0 || p.Decisions < 0 || e.Earlier.Requests == nil || e.Earlier.Decisions == nil) {
+			return h, fmt.Errorf("run %q: invalid earlier attempts for work %q", h.RunID, r.Key)
+		}
 		if p := r.PredecessorUsage; p != nil && (r.CorrectedJobID == "" || p.Requests < 0 || p.Decisions < 0) {
 			return h, fmt.Errorf("run %q: invalid predecessor usage for work %q", h.RunID, r.Key)
 		}
@@ -119,29 +124,38 @@ type Observation struct {
 	AuthReturns int            `json:"auth_returns"`
 	Elapsed     int64          `json:"elapsed_seconds"`
 	Gaps        []string       `json:"gaps,omitempty"`
+	Producer    string         `json:"producer,omitempty"`
+	FreshMatch  bool           `json:"fresh_audited_match"`
+	NoHelpSeen  bool           `json:"automatic_match_no_recorded_intervention"`
 }
 
 type Usage struct {
-	Samples          int      `json:"samples"`
-	Unknown          []string `json:"unknown_keys,omitempty"`
-	Requests         int      `json:"model_requests"`
-	Decisions        int      `json:"model_decisions"`
+	Samples int      `json:"samples"`
+	Unknown []string `json:"unknown_keys,omitempty"`
+	modelSummary
+	WithoutHistory   int      `json:"samples_without_retry_history"`
 	Spend            float64  `json:"recorded_spend_usd"`
 	FreshMatches     int      `json:"fresh_audited_matches"`
+	AgentMatches     int      `json:"agent_audited_matches"`
+	NoHelpSeen       int      `json:"automatic_matches_no_recorded_intervention"`
 	RequestsPerMatch *float64 `json:"requests_per_fresh_audited_match"`
 }
 
 func (u *Usage) add(r Result) {
 	u.Samples++
-	u.Requests += r.BrowserQueue.ModelRequests
-	u.Decisions += r.BrowserQueue.ModelDecisions
-	if p := r.PredecessorUsage; p != nil {
-		u.Requests += p.Requests
-		u.Decisions += p.Decisions
+	u.modelSummary.add(&r)
+	if r.EarlierUsage == nil {
+		u.WithoutHistory++
 	}
 	u.Spend += r.SpentUSD
 	if freshMatch(r) {
 		u.FreshMatches++
+		if job.Producer(r.Producer) == job.ProducerAgent {
+			u.AgentMatches++
+		}
+		if automaticWithoutIntervention(r) {
+			u.NoHelpSeen++
+		}
 	}
 }
 
@@ -160,6 +174,9 @@ func freshMatch(r Result) bool {
 func observation(r Result, missing bool) Observation {
 	q := r.BrowserQueue
 	o := Observation{Key: r.Key, Outcome: r.Outcome, Grade: Grade(r), Reason: r.StopDetail, Permission: r.PermissionError, Admission: r.ModelAdmission, Gates: r.AgentGateRefusals, Queue: q, AuthReturns: r.AuthReturns, Elapsed: r.ElapsedSeconds}
+	o.Producer = r.Producer
+	o.FreshMatch = freshMatch(r)
+	o.NoHelpSeen = o.FreshMatch && automaticWithoutIntervention(r)
 	gap := func(label string) { o.Gaps = append(o.Gaps, label) }
 	if missing {
 		gap("incomplete_usage")

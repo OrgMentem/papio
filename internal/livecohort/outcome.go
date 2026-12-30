@@ -92,13 +92,8 @@ func Grade(r Result) string {
 		if r.Cached {
 			return "cached_verified"
 		}
-		// Older reports omit interventions. Only an explicit empty list
-		// establishes that the producer recorded none.
-		if r.Outcome == AutonomousReady && r.Interventions != nil && len(r.Interventions) == 0 && r.AuthReturns == 0 {
-			switch job.Producer(r.Producer) {
-			case job.ProducerAdapter, job.ProducerAgent, job.ProducerDaemonFetch:
-				return "fresh_autonomous_verified"
-			}
+		if r.Outcome == AutonomousReady && automaticWithoutIntervention(r) {
+			return "fresh_autonomous_verified"
 		}
 		return "assisted_verified"
 	case Unavailable, SubmitFailed:
@@ -108,6 +103,19 @@ func Grade(r Result) string {
 	default:
 		return string(Failed)
 	}
+}
+
+// This describes the winning attempt, not whether a person ever helped.
+// Older reports omit interventions; only an explicit empty list counts.
+func automaticWithoutIntervention(r Result) bool {
+	if r.Interventions == nil || len(r.Interventions) != 0 || r.AuthReturns != 0 {
+		return false
+	}
+	switch job.Producer(r.Producer) {
+	case job.ProducerAdapter, job.ProducerAgent, job.ProducerDaemonFetch:
+		return true
+	}
+	return false
 }
 
 // classify derives the observed outcome from a settled job detail.
