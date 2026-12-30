@@ -4,10 +4,12 @@ package browser
 
 import (
 	"context"
+	"strings"
 
 	"papio/internal/app"
 	"papio/internal/config"
 	"papio/internal/job"
+	"papio/internal/protocol"
 )
 
 func (b *Bridge) ResolverAvailability(ctx context.Context, names []string) map[string]int {
@@ -55,8 +57,9 @@ func (b *Bridge) resolverAvailabilityLocked(ctx context.Context, names []string)
 	return ranks
 }
 
-// The local publisher and library routes have already had their turn. Only
-// a definitive refusal earns another profile, never a challenge or a timeout.
+// The local publisher and library routes have already had their turn. A
+// definitive refusal earns another profile, never a challenge or a timeout.
+// fallbackResolverAfterPageFailure owns the diagnosed page failures.
 func (b *Bridge) fallbackResolver(ctx context.Context, row job.Row, outcome string) (bool, error) {
 	choices := row.Policy.ResolverChoices
 	if len(choices) < 2 || b.cfg.EffectiveAccessMode(row.Policy.AccessMode) != config.ModeDelegated || !row.Work.HasInstitutionalIdentifier() {
@@ -67,6 +70,45 @@ func (b *Bridge) fallbackResolver(ctx context.Context, row job.Row, outcome stri
 		return false, err
 	}
 	return b.advanceResolver(ctx, row, *action, outcome)
+}
+
+// fallbackResolverAfterPageFailure gives an unused institution its turn when
+// the last library or publisher route of the current one reached a wrong work
+// or a page papio could not drive. The caller has already tried the other
+// routes of this institution and retired the finished binding, and passes the
+// job's only open action. An explicit retry, an open-access route and any page
+// that waits for the user stay put.
+func (b *Bridge) fallbackResolverAfterPageFailure(ctx context.Context, row job.Row, action job.HumanAction, p *protocol.ProviderOutcomePayload) (bool, error) {
+	if len(row.Policy.ResolverChoices) < 2 || b.cfg.EffectiveAccessMode(row.Policy.AccessMode) != config.ModeDelegated ||
+		!row.Work.HasInstitutionalIdentifier() || pageFailureNeedsUser(p.Detail) ||
+		action.Kind != handoffActionKind || action.Quiesced(b.now()) ||
+		b.cancelSent[row.ID] || b.queuedOffers[row.ID] || hasSettledDownload(b.pendingDownloads, row.ID) {
+		return false, nil
+	}
+	switch action.Detail {
+	case app.InstitutionalOpenURLHandoffDetail, job.OpenURLFallbackDetail, job.PublisherFirstHandoffDetail:
+	default:
+		return false, nil
+	}
+	if requeued, err := b.institutionalRouteRequeued(ctx, row.ID); err != nil || requeued {
+		return false, err
+	}
+	if quiet, _, err := b.handoffQuiescedByEvidence(ctx, row.ID, action); err != nil || quiet {
+		return false, err
+	}
+	return b.advanceResolver(ctx, row, action, p.Outcome)
+}
+
+// pageFailureNeedsUser reports a page failure whose diagnosis names a
+// credential or security step. Another institution must not route around it.
+func pageFailureNeedsUser(detail string) bool {
+	lower := strings.ToLower(detail)
+	for _, step := range [...]string{"captcha", "security", "challenge", "sign-in", "sign in", "login", "log in", "credential", "password", "authentication", "mfa"} {
+		if strings.Contains(lower, step) {
+			return true
+		}
+	}
+	return false
 }
 
 // A daemon can start before any browser connects. Reconsider the cold choice

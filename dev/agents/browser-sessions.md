@@ -136,7 +136,10 @@ Read this reference before work in this area. Paths in code spans and commands a
   a visible password field; on a login-like path of another host (`isSignInPathURL`),
   a username field in a sign-in form; anywhere, a page whose only form is a username
   field and a submit (`username_only_form`). Search, newsletter and alert forms do not
-  count. All waits enter through `enterSignInWait`. The wait ends only when the tab has
+  count. A one-time code field, a phone approval prompt on a sign-in page
+  or a sign-in challenge still requires the person.
+  A redirect notice needs the three-second quiet check even after the page loads.
+  All waits enter through `enterSignInWait`. The wait ends only when the tab has
   settled on a page that is neither a sign-in page nor the redirector: its load
   completes, or no further top-frame commit follows for `SIGN_IN_SETTLE_MS` (3 s), and
   the page shows no credential field (`onSignInCommit` → `settleSignInPage`). Keep the

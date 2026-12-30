@@ -333,6 +333,11 @@ Consequences, by owner:
    the first form of this amendment, which trusted library-site evidence and
    had no per-institution latch, opened four sign-in tabs for one institution
    (`dev/live-cohort.md`, "Agent actions v2: first live runs").
+   *Amended 2026-12-30:* the wait can start on a stale request.
+   A confirmed stale request can use the same single retry even before
+   the first redirect. Other errors require progress and a readable page
+   that names the failure. A code prompt or a request for phone approval
+   keeps the wait open. A silent redirect alone proves no failure.
    *Amended 2026-12-11, second note:* that one re-issue failed again, because
    an identity provider whose own session cookie is old answers every later
    sign-in with the same stale page until that host's cookies go. Immediately

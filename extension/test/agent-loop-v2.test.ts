@@ -670,6 +670,208 @@ test("identical sibling buttons have separate repeat budgets and a warning befor
   expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["budget_exhausted"]);
 });
 
+// Repeated actions on pages that never come back exactly as they were.
+
+const words = ["amber", "birch", "cedar", "delta", "ember", "fjord", "grove", "heath"];
+/** Render `n` of one article: another clock, request id and tip, other
+ * unrelated links before the controls, and new control ids. */
+const churned = (n: number) => `<h1>Example article</h1><p>Abstract text.</p><p>Published by an example society.</p>
+<p>Checked at 10:0${n}:17, request a${n}f93c0${n}</p><p>Today: ${words[n]}</p>
+<a href="/topics/${words[n]}?nonce=${n}">${words[n]} news</a>${n % 2 ? `<a href="/topics/${words[n]}/more">More ${words[n]}</a>` : ""}
+<button type="button">Try again</button><button type="button">Formats</button>`;
+const notRun = "not run: it led nowhere new before";
+const clicksOf = (h: Harness) => h.pageCalls.filter(call => call.op === "click").length;
+/** Three clicks on "Try again", each answered by nothing but churn. */
+async function churnedClicks(waits: boolean) {
+  const h = await harness({ html: `<title>Example article</title><main>${churned(0)}</main>` });
+  const main = h.win.document.querySelector("main")!;
+  let render = 0;
+  main.addEventListener("click", event => {
+    if ((event.target as unknown as Element).textContent === "Formats") main.insertAdjacentHTML("beforeend", `<button type="button">Download PDF</button>`);
+    else main.innerHTML = churned(++render);
+  });
+  let n = 1;
+  let frame = await firstDecision(h);
+  const advice: string[] = [];
+  for (let click = 1; click <= 3; click++) {
+    await h.answer(frame, { kind: "click", control: controlID(frame, "Try again") });
+    frame = await h.decisionAfterWaits(++n);
+    advice.push(observationOf(frame).history.at(-1)!);
+    if (!waits) continue;
+    await h.answer(frame, { kind: "wait" });
+    await h.paused();
+    main.innerHTML = churned(++render);
+    frame = await h.decisionAfterWaits(++n);
+    expect(observationOf(frame).history.at(-1)).toMatch(/^wait -> page changed/);
+  }
+  expect(advice[0]).not.toContain("progress");
+  expect(advice[1]).toContain("After one more try this action is refused");
+  expect(advice[2]).toContain("will not run again here");
+  expect(clicksOf(h)).toBe(3);
+  return { h, frame, n };
+}
+
+for (const waits of [false, true])
+  test(`a click that only churns the page is refused after three tries${waits ? " with waits between them" : ""}; another action still runs and frees it`, async () => {
+    const run = await churnedClicks(waits);
+    const h = run.h;
+    let { frame, n } = run;
+    await h.answer(frame, { kind: "click", control: controlID(frame, "Try again") });
+    frame = await h.decisionAfterWaits(++n);
+    expect(observationOf(frame).history.at(-1)).toContain(notRun);
+    expect(clicksOf(h)).toBe(3);
+    await h.answer(frame, { kind: "click", control: controlID(frame, "Formats") });
+    frame = await h.decisionAfterWaits(++n);
+    // The menu is a new state: the old action may work now.
+    await h.answer(frame, { kind: "click", control: controlID(frame, "Try again") });
+    frame = await h.decisionAfterWaits(++n);
+    expect(clicksOf(h)).toBe(5);
+    await h.answer(frame, { kind: "click", control: controlID(frame, "Formats") });
+    frame = await h.decisionAfterWaits(++n);
+    h.setBeforePage(async request => {
+      if (request.op === "click") await h.downloads.onCreated.emit({ id: 901, tabId: tabID, url: `https://${host}/file`, state: "in_progress" });
+    });
+    await h.answer(frame, { kind: "click", control: controlID(frame, "Download PDF") });
+    await until(() => clicksOf(h) === 7);
+    h.downloads.items.set(901, { id: 901, tabId: tabID, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 123, mime: "application/pdf", state: "complete" });
+    const completing = h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+    expect((await h.settle()).payload["outcome"]).toBe("success");
+    await completing;
+    expect(gates(h)).toHaveLength(0);
+  });
+
+test("a model that keeps choosing a refused action ends the attempt without another dispatch", async () => {
+  const run = await churnedClicks(false);
+  const h = run.h;
+  let { frame, n } = run;
+  for (let refusal = 1; refusal <= 3; refusal++) {
+    await h.answer(frame, { kind: "click", control: controlID(frame, "Try again") });
+    if (refusal < 3) frame = await h.decisionAfterWaits(++n);
+  }
+  expect((await h.settle()).payload["outcome"]).toBe("unknown");
+  expect(gates(h).map(gate => gate.payload)).toEqual([{ ...epoch, gate: "budget_exhausted" }]);
+  await until(() => h.of("provider_outcome").length === 1);
+  expect(String(h.of("provider_outcome")[0]!.payload["detail"])).toContain("had already led nowhere new");
+  expect(clicksOf(h)).toBe(3);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(6);
+  expect(Reflect.get(h.bridge, "effectGovernorOwner")).toBeUndefined();
+});
+
+test("a sign-in page that arrives with the last refused choice still goes to the person", async () => {
+  const run = await churnedClicks(false);
+  const h = run.h;
+  let { frame, n } = run;
+  for (let refusal = 1; refusal <= 3; refusal++) {
+    if (refusal === 3) h.win.document.querySelector("main")!.innerHTML =
+      `<h1>Sign in</h1><label>Password <input type="password"></label><button type="button">Sign in</button>`;
+    await h.answer(frame, { kind: "click", control: controlID(frame, "Try again") });
+    if (refusal < 3) frame = await h.decisionAfterWaits(++n);
+  }
+  expect((await h.settle()).payload["outcome"]).toBe("cancelled");
+  expect(gates(h).map(gate => gate.payload["gate"])).toEqual(["credentials_required"]);
+  expect(clicksOf(h)).toBe(3);
+});
+
+const articleAt = `https://${host}/article/one`;
+const readerAt = `https://${host}/article/two`;
+const loopArticle = (n: number) => `<title>Example article</title><main><h1>Example article</h1><p>Abstract text.</p>
+<p>Visit ${n}</p><p>Today: ${words[n]}</p><a href="${readerAt}">Reader</a><button type="button">Next view</button></main>`;
+const loopReader = (n: number) => `<title>Reader</title><main><h1>Reader</h1><p>Nothing to read here.</p>
+<p>Visit ${n}</p><p>Today: ${words[n]}</p><button type="button">Next view</button><button type="button">Formats</button></main>`;
+for (const route of ["back", "goto", "click", "mixed"] as const)
+  for (const waits of [false, true])
+    test(`two pages that lead back to each other by ${route}${waits ? " with waits between them" : ""} are a loop: it is refused and another action still runs`, async () => {
+      const h = await harness({ html: loopArticle(0), backTo: articleAt, sites: {} });
+      let arrivals = 0;
+      h.webNavigation.onCommitted.addListener(() => { arrivals++; });
+      let n = 1;
+      let frame = await firstDecision(h);
+      const move = async (step: number) => {
+        const away = step % 2 === 1;
+        // The query changes on every visit; it never tells pages apart.
+        const target = away ? readerAt : route === "goto" ? `${articleAt}?visit=${step}` : articleAt;
+        h.sites[target] = away ? loopReader(step) : loopArticle(step);
+        const kind = route === "mixed" ? (["open", "back", "click", "goto"] as const)[(step - 1) % 4]!
+          : route === "click" ? "click" : away ? "open" : route;
+        if (kind === "click") {
+          h.pages.get(tabID)!.document.querySelector("button")!.addEventListener("click", () => void h.arrive(tabID, target));
+          await h.answer(frame, { kind, control: controlID(frame, "Next view") });
+        } else if (kind === "open") await h.answer(frame, { kind, control: controlID(frame, "Reader") });
+        else await h.answer(frame, kind === "goto" ? { kind, url: target } : { kind });
+        frame = await h.decisionAfterWaits(++n);
+      };
+      for (let step = 1; step <= 5; step++) {
+        await move(step);
+        expect(arrivals).toBe(step);
+        const line = observationOf(frame).history.at(-1)!;
+        expect(line).toContain("navigated to");
+        if (step < 4) expect(line).not.toContain("already seen");
+        if (step === 4) expect(line).toContain("already seen");
+        if (step === 5) expect(line).toContain("will not run again");
+        if (!waits) continue;
+        await h.answer(frame, { kind: "wait" });
+        await h.paused();
+        h.pages.get(tabID)!.document.querySelectorAll("p")[2]!.textContent = `Today: ${words[step + 1]}`;
+        frame = await h.decisionAfterWaits(++n);
+      }
+      await move(6);
+      expect(arrivals).toBe(5);
+      expect(observationOf(frame).history.at(-1)).toContain(notRun);
+      expect(observationOf(frame).page.path).toBe("/article/two");
+      const formats = controlID(frame, "Formats");
+      await h.answer(frame, { kind: "click", control: formats });
+      frame = await h.decisionAfterWaits(++n);
+      expect(observationOf(frame).history.at(-1)).toBe(`click ${formats} -> no page change`);
+      expect(gates(h)).toHaveLength(0);
+      expect(JSON.stringify(h.frames)).not.toContain("visit=");
+      await h.answer(frame, { kind: "blocked", blocker: "other" });
+      await h.settle();
+    });
+
+const fields = ["Country", "Region", "City", "Library type", "Library", "Branch"];
+for (const [name, label, render] of [
+  ["a form whose fields change", "Continue", (n: number) => `<h1>Find your library</h1><p>Answer to go on.</p>
+<label>${fields[n]} <input type="text"></label><button type="button">Continue</button>`],
+  ["numbered steps", "Continue", (n: number) => `<h1>Before you read</h1><p>Read the note.</p><p>Step ${n + 1} of 6</p>
+<button type="button">Continue</button>`],
+  ["a list that grows", "Load more", (n: number) => `<h1>All issues</h1><p>Shown ${n + 1}</p>
+${Array.from({ length: n + 1 }, (_, i) => `<a href="/issue/${i}">Issue ${i}</a>`).join("")}<button type="button">Load more</button>`],
+] as const) test(`the same control clicked five times through ${name} is never refused`, async () => {
+  const h = await harness({ html: `<title>Example</title><main>${render(0)}</main>` });
+  const main = h.win.document.querySelector("main")!;
+  let step = 0;
+  main.addEventListener("click", () => { main.innerHTML = render(++step); });
+  let frame = await firstDecision(h);
+  for (let n = 1; n <= 5; n++) {
+    await h.answer(frame, { kind: "click", control: controlID(frame, label) });
+    frame = await h.decisionAfterWaits(n + 1);
+    expect(observationOf(frame).history.at(-1)).toMatch(/^click c\d+ -> page changed(?:: \+1 control)?$/);
+  }
+  expect(clicksOf(h)).toBe(5);
+  expect(gates(h)).toHaveLength(0);
+  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("controls that share a label have their own tries on a page that churns", async () => {
+  const render = (n: number) => `<h1>Example article</h1><p>Abstract text.</p><p>Today: ${words[n]}</p>
+${`<button type="button">Details</button>`.repeat(3)}`;
+  const h = await harness({ html: `<title>Example article</title><main>${render(0)}</main>` });
+  const main = h.win.document.querySelector("main")!;
+  let clicks = 0;
+  main.addEventListener("click", () => { main.innerHTML = render(++clicks); });
+  let frame = await firstDecision(h);
+  for (const [i, index] of [0, 1, 2, 0, 1, 2].entries()) {
+    await h.answer(frame, { kind: "click", control: observationOf(frame).controls[index]!.id });
+    frame = await h.decisionAfterWaits(i + 2);
+    expect(observationOf(frame).history.at(-1)).not.toContain(notRun);
+  }
+  expect(clicks).toBe(6);
+  expect(gates(h)).toHaveLength(0);
+  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
 for (const outcome of ["exhausted", "unavailable"] as const) {
   test(`decision ${outcome} reports both the admission reason and the terminal gate`, async () => {
     const h = await harness({ features: [...v2Features, admission] });

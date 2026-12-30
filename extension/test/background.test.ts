@@ -90,6 +90,7 @@ import {
   type PageBulkSnapshotView,
   type PdfGrabCorrelation,
 } from "../src/background";
+import type { AgentPageObservation } from "../src/agent-page";
 import type { TabChangeInfo, TabInfo } from "../src/browser-types";
 import type { PresenceState, SignInLifecycle } from "../src/signin-surface";
 import type { SurfaceCloseDisposition, SurfaceLifecycle } from "../src/surface-lifecycle";
@@ -6071,6 +6072,8 @@ test("a sign-in the operator walks away from is never closed, and a push approve
 
   // The push is approved on the phone: the tab navigates with nobody here.
   h.deps.permissions.contains = async ({ origins }) => origins[0] === `https://${PROVIDER_HOST}/*`;
+  // Its address still names a sign-in step, so the page has to be read.
+  signInPageReads(h, { text: ["Example article"] });
   const signedIn = `https://${PROVIDER_HOST}/stable/sign-in?approved=1`;
   await h.webNavigation.onCommitted.emit({ tabId: tabID, frameId: 0, url: signedIn });
   await h.tabs.completeNavigation(tabID, signedIn);
@@ -35547,7 +35550,7 @@ for (const wall of [false, true]) {
     await h.tabs.userNavigate(tab, `${ONE_SIGNIN_IDP}&ticket=second`);
     h.clock.now += 4_000;
     h.tabs.patch(tab, { url: ONE_SIGNIN_LANDING, status: "complete" });
-    h.deps.scripting.executeScript = async () => [{ result: { ok: true, has_password: wall } }];
+    signInPageReads(h, { text: ["Example article"], has_password: wall });
     const next = restartWorker(h);
     await next.bridge.start();
     await next.port.inbound(helloAck({ features: [AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
@@ -36139,7 +36142,8 @@ for (const landing of ["provider", "adapter", "library"] as const)
   });
 
 test("a generic identity-provider error page is re-issued with every cookie kept: only a confirmed stale request removes any", async () => {
-  const { cookies, stale, answerLink, reissues } = await staleCookieSignIn("job_stale_cookie_error_page", { hostPermission: true });
+  const { next, cookies, stale, answerLink, reissues } = await staleCookieSignIn("job_stale_cookie_error_page", { hostPermission: true });
+  signInPageReads(next, { text: ["Something went wrong."] });
   await stale("Example University Login Service - Error");
   await answerLink();
   expect(reissues()).toHaveLength(1);
@@ -36177,7 +36181,7 @@ test("a removal the browser answers with null is not counted", async () => {
 });
 
 test("a sign-in the person starts while the cookies are checked keeps them", async () => {
-  const { next, tabID, cookies, stale, answerLink } = await staleCookieSignIn("job_stale_cookie_new_sign_in", { hostPermission: true });
+  const { next, tabID, cookies, stale, answerLink, reissues } = await staleCookieSignIn("job_stale_cookie_new_sign_in", { hostPermission: true });
   cookies.duringGet = async () => {
     await next.tabs.userNavigate(tabID, "https://idp.example.edu/idp/profile/SAML2/Redirect/SSO?execution=e2s1");
   };
@@ -36185,6 +36189,273 @@ test("a sign-in the person starts while the cookies are checked keeps them", asy
   await answerLink().catch(() => undefined);
   expect(cookies.removed).toEqual([]);
   expect(cookies.jar).toHaveLength(6);
+  // The decided re-issue does not land on the sign-in the person began.
+  expect(reissues()).toEqual([]);
+});
+
+/** The page function's answer for every sign-in page read from now on.
+ * Undefined: papio cannot read the page. */
+function signInPageReads(h: Harness, page: Partial<AgentPageObservation> | undefined): void {
+  h.deps.scripting.executeScript = async ({ func }) => func.name !== "agentPage" || page === undefined ? [] : [{ result: {
+    ok: true, page: { host: "", path: "/", title: "", content_type: "text/html" }, text: [], controls: [], revision: "0".repeat(64),
+    has_password: false, has_username: false, username_only_form: false, ...page,
+  } satisfies AgentPageObservation }];
+}
+/** Run the settle checks that are due. */
+async function runSettleChecks(h: Harness): Promise<void> {
+  for (const timer of h.timers.splice(0)) if (timer.ms === 3_000) await timer.fn();
+  await settle();
+}
+const signInReturns = (h: Harness) => h.frames().filter((frame) => frame.type === "auth_returned").length;
+/** An ordinary offer whose tab waits at the identity provider. */
+async function waitsAtIdP(jobID: string): Promise<{ h: Harness; tab: number }> {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  await h.port.inbound(jobOffer(jobID));
+  const tab = trackedTab(h, jobID);
+  await h.tabs.completeNavigation(tab, ONE_SIGNIN_IDP);
+  expect(findByJob(h.backend.store, jobID)?.status).toBe("auth_pending");
+  return { h, tab };
+}
+/** The worker stops, `asleep` happens unseen, and a new worker connects. */
+async function sleepsThrough(h: Harness, asleep: () => void): Promise<Harness> {
+  asleep();
+  h.timers.splice(0);
+  const next = restartWorker(h);
+  await next.bridge.start();
+  await next.port.inbound(helloAck());
+  await settle();
+  return next;
+}
+
+for (const [prompt, url, page] of [
+  ["one-time code", "https://accounts.example.org/session/step", { controls: [{ id: "c1", role: "textbox", label: "Verification code", disabled: false }] }],
+  ["approval on a phone", "https://accounts.example.org/login/step", { text: ["Approve the sign-in request on your phone."] }],
+  ["challenge", "https://accounts.example.org/login/step", { text: ["Verify you are human"], gate: "challenge_required" }],
+] as const satisfies readonly (readonly [string, string, unknown])[])
+  test(`sign-in: a ${prompt} off the identity provider keeps the wait, also across a worker restart`, async () => {
+    const id = "job_signin_prompt";
+    const { h, tab } = await waitsAtIdP(id);
+    signInPageReads(h, page as unknown as Partial<AgentPageObservation>);
+    await h.tabs.completeNavigation(tab, url);
+    await runSettleChecks(h);
+    expect(signInReturns(h)).toBe(0);
+    const next = await sleepsThrough(h, () => {});
+    await runSettleChecks(next);
+    expect(signInReturns(next)).toBe(0);
+    expect(findByJob(next.backend.store, id)).toMatchObject({ status: "auth_pending", tab_id: tab });
+
+    signInPageReads(next, { text: ["Example article"] });
+    await next.tabs.completeNavigation(tab, ONE_SIGNIN_LANDING);
+    await settle();
+    expect(signInReturns(next)).toBe(1);
+  });
+
+for (const moves of [true, false])
+  test(`sign-in: a loaded relay page is no return ${moves ? "while it passes the sign-in on" : "until it stays quiet"}`, async () => {
+    const id = "job_signin_relay";
+    const { h, tab } = await waitsAtIdP(id);
+    signInPageReads(h, { text: ["You are being redirected. Please wait."] });
+    await h.tabs.completeNavigation(tab, "https://sp.example.org/session/relay");
+    await settle();
+    expect(signInReturns(h)).toBe(0);
+    if (moves) await h.tabs.userNavigate(tab, `${ONE_SIGNIN_IDP}&hop=2`);
+    await runSettleChecks(h);
+    expect(signInReturns(h)).toBe(moves ? 0 : 1);
+    expect(findByJob(h.backend.store, id)?.status).toBe(moves ? "auth_pending" : "awaiting_download");
+  });
+
+for (const ending of ["reaches the article while the worker sleeps", "never finishes loading"] as const)
+  test(`sign-in: a sign-in address that is still loading is no return; one that ${ending} ends the wait once`, async () => {
+    const id = "job_signin_loading";
+    const { h, tab } = await waitsAtIdP(id);
+    const url = "https://accounts.example.org/login/continue";
+    h.tabs.patch(tab, { url, status: "loading" });
+    await h.webNavigation.onCommitted.emit({ tabId: tab, frameId: 0, url });
+    await settle();
+    await runSettleChecks(h);
+    expect(signInReturns(h)).toBe(0);
+    const next = await sleepsThrough(h, () => {
+      h.clock.now += 61_000;
+      if (ending.startsWith("reaches")) h.tabs.patch(tab, { url: ONE_SIGNIN_LANDING, status: "complete" });
+    });
+    await runSettleChecks(next);
+    expect(signInReturns(next)).toBe(1);
+    expect(findByJob(next.backend.store, id)).toMatchObject({ status: "awaiting_download", tab_id: tab });
+    await next.alarms.onAlarm.emit({ name: "papio-keepalive" });
+    await settle();
+    await runSettleChecks(next);
+    expect(signInReturns(next)).toBe(1);
+  });
+
+test("sign-in: a loaded sign-in address papio may read but cannot holds the return for a minute, then ends the wait once", async () => {
+  const id = "job_signin_unread";
+  const { h, tab } = await waitsAtIdP(id);
+  h.deps.permissions.contains = async () => true;
+  signInPageReads(h, undefined);
+  await h.tabs.completeNavigation(tab, "https://accounts.example.org/login/approved");
+  await runSettleChecks(h);
+  expect(signInReturns(h)).toBe(0);
+  expect(findByJob(h.backend.store, id)).toMatchObject({ status: "auth_pending", tab_id: tab });
+  h.clock.now += 61_000;
+  await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+  await settle();
+  await runSettleChecks(h);
+  expect(signInReturns(h)).toBe(1);
+});
+
+for (const seen of ["the article", "the form", "a page it cannot read"] as const)
+  test(`sign-in: a wait that began on a publisher form ${seen === "the article" ? "ends once" : "stays"} when a restarted worker finds ${seen}`, async () => {
+    const id = "job_signin_form_missed";
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(helloAck());
+    await h.port.inbound(jobOffer(id));
+    const tab = trackedTab(h, id);
+    signInPageReads(h, { has_password: true });
+    await h.tabs.completeNavigation(tab, "https://accounts.example.org/login/start");
+    expect(findByJob(h.backend.store, id)?.status).toBe("auth_pending");
+    const next = await sleepsThrough(h, () => {
+      if (seen === "the form") return;
+      h.tabs.patch(tab, { url: ONE_SIGNIN_LANDING, status: "complete" });
+      signInPageReads(h, seen === "the article" ? { text: ["Example article"] } : undefined);
+    });
+    await runSettleChecks(next);
+    expect(signInReturns(next)).toBe(seen === "the article" ? 1 : 0);
+    expect(findByJob(next.backend.store, id)?.status).toBe(seen === "the article" ? "awaiting_download" : "auth_pending");
+  });
+
+for (const page of ["nothing to do", "a password form", "a sign-in begun meanwhile"] as const)
+  test(`sign-in: a stale-request page a sleeping worker missed, with ${page}, ${page === "nothing to do" ? "is re-issued once" : "is left to the person"}`, async () => {
+    const id = "job_signin_stale_missed";
+    const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, id, { windows: true, idle: true });
+    await h.idle!.set("idle");
+    const tab = await firstWaitsAtSignIn(h, id);
+    signInPageReads(h, page === "a password form" ? { text: ["Stale Request"], has_password: true } : { text: ["Stale Request"] });
+    // No navigation event reaches either worker.
+    const missed = { url: STALE_IDP_URL, title: STALE_IDP_TITLE, status: "complete" };
+    h.tabs.patch(tab, missed);
+    const next = restartWorker(h);
+    await next.bridge.start();
+    await next.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+    await settle();
+    const links = () => next.frames().filter((frame) => frame.type === "handoff_link_request");
+    const fresh = "https://resolver.example.edu/openurl?fresh=missed";
+    const reissues = () => next.tabs.navigations.filter((navigation) => navigation.url === fresh);
+    if (page === "a password form") {
+      expect(links()).toEqual([]);
+      expect(findByJob(next.backend.store, id)).toMatchObject({ status: "auth_pending", tab_id: tab });
+      return;
+    }
+    expect(links()).toHaveLength(1);
+    if (page === "a sign-in begun meanwhile") {
+      // The working login form has the stale page's address.
+      next.tabs.patch(tab, { title: "Example University Login Service" });
+      await next.tabs.userNavigate(tab, STALE_IDP_URL);
+      await next.tabs.completeNavigation(tab, STALE_IDP_URL);
+    }
+    await next.port.inbound(nativeResult("handoff_link_result", {
+      request_id: links()[0]!.payload["request_id"], outcome: "opened", url: fresh,
+    }));
+    await settle();
+    expect(reissues()).toHaveLength(page === "nothing to do" ? 1 : 0);
+    if (page !== "nothing to do") return;
+    // The fresh route ends on the stale page too: nothing more is spent.
+    next.tabs.patch(tab, missed);
+    next.clock.now += 60_000;
+    await next.alarms.onAlarm.emit({ name: "papio-keepalive" });
+    await settle();
+    expect(links()).toHaveLength(1);
+    expect(reissues()).toHaveLength(1);
+    expect(findByJob(next.backend.store, id)).toMatchObject({ status: "auth_pending", tab_id: tab });
+  });
+
+for (const [label, page] of [
+  ["a silent relay page", {}],
+  ["an approval prompt", { text: ["Check your phone to approve this sign-in."] }],
+  ["a password form under an error title", { text: ["Login error"], has_password: true }],
+  ["an error page papio cannot read", undefined],
+] as const)
+  test(`sign-in: ${label} at the identity provider is never re-issued`, async () => {
+    const id = "job_signin_not_dead";
+    const { next, tabID, stale, linkRequests } = await staleCookieSignIn(id, { hostPermission: true });
+    signInPageReads(next, page as Partial<AgentPageObservation> | undefined);
+    next.clock.now += 1_000;
+    await stale(page === undefined || "has_password" in page ? "Example University Login Service - Error" : "Example University Login Service");
+    await next.tabs.completeNavigation(tabID, STALE_IDP_URL);
+    await settle();
+    expect(linkRequests()).toEqual([]);
+    expect(findByJob(next.backend.store, id)).toMatchObject({ status: "auth_pending", tab_id: tabID });
+    expect(signInReturns(next)).toBe(0);
+  });
+
+for (const [failure, becomes, page] of [
+  ["a named error", "unreadable", undefined],
+  ["a named error", "a form", { text: ["Something went wrong."], controls: [{ id: "c1", role: "button", label: "Try again", disabled: false }] }],
+  ["a named error", "a challenge", { text: ["Something went wrong."], gate: "challenge_required" }],
+  ["a stale request", "a challenge", { text: ["Stale Request"], gate: "challenge_required" }],
+] as const)
+  test(`sign-in: ${failure} that becomes ${becomes} while the fresh link is on its way is not navigated away`, async () => {
+    const id = "job_signin_dead_changes";
+    const { next, tabID, cookies, stale, answerLink, reissues, linkRequests } = await staleCookieSignIn(id, { hostPermission: true });
+    signInPageReads(next, { text: ["Something went wrong."] });
+    await stale(failure === "a stale request" ? STALE_IDP_TITLE : "Example University Login Service - Error");
+    expect(linkRequests()).toHaveLength(1);
+    signInPageReads(next, page as unknown as Partial<AgentPageObservation> | undefined);
+    await answerLink();
+    expect(reissues()).toEqual([]);
+    expect(cookies.removed).toEqual([]);
+    const job = findByJob(next.backend.store, id);
+    expect(job).toMatchObject({ status: "auth_pending", tab_id: tabID });
+    // Nothing was re-issued, so the wait keeps its one re-issue.
+    expect((job as { signin_dead_reissued?: true } | undefined)?.signin_dead_reissued).toBeUndefined();
+  });
+
+test("sign-in: a challenge that appears on a stale-request page during the cookie check is not navigated away", async () => {
+  const { next, cookies, stale, answerLink, reissues } = await staleCookieSignIn("job_signin_late_challenge", { hostPermission: true });
+  cookies.duringGet = async () => signInPageReads(next, { text: ["Stale Request"], gate: "challenge_required" });
+  await stale();
+  await answerLink();
+  expect(cookies.getAllCalls).toBe(1);
+  expect(reissues()).toEqual([]);
+});
+
+for (const live of ["the article", "a password form", "a challenge"] as const)
+  test(`sign-in: a stale-request title never re-drives over ${live}`, async () => {
+    const id = "job_signin_late_title";
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(helloAck());
+    await h.port.inbound(jobOffer(id));
+    const tab = trackedTab(h, id);
+    const old = { id: tab, url: STALE_IDP_URL, title: STALE_IDP_TITLE, status: "complete" };
+    h.tabs.patch(tab, live === "the article" ? { url: ONE_SIGNIN_LANDING, title: "Example article", status: "complete" } : old);
+    signInPageReads(h, live === "the article" ? { text: ["Example article"] }
+      : live === "a challenge" ? { gate: "challenge_required" } : { has_password: true });
+    const before = h.tabs.navigations.length;
+    // Chrome delivers the old document's title after the tab moved on.
+    await h.tabs.onUpdated.emit(tab, { title: STALE_IDP_TITLE }, old);
+    await settle();
+    expect(h.tabs.navigations).toHaveLength(before);
+    expect(h.tabs.snapshot(tab)?.url).toBe(live === "the article" ? ONE_SIGNIN_LANDING : STALE_IDP_URL);
+  });
+
+test("sign-in: a stale-request page is re-issued at once while another paper drives, not queued behind it", async () => {
+  const id = "job_signin_stale_busy";
+  const ctx = await staleCookieSignIn(id, { hostPermission: true, restart: false });
+  const { next, tabID } = ctx;
+  await next.port.inbound(noSignInOffer("job_signin_busy_drive"));
+  await settle();
+  expect(trackedTab(next, "job_signin_busy_drive")).toBeGreaterThanOrEqual(0);
+  const before = next.tabs.navigations.length;
+  await ctx.stale();
+  await ctx.answerLink();
+  expect(ctx.reissues()).toHaveLength(1);
+  // Nothing stays queued to navigate the tab later, when the person uses it.
+  await next.bridge.requestCancel("job_signin_busy_drive");
+  await settle();
+  expect(next.tabs.navigations.slice(before).filter((navigation) => navigation.tabID === tabID && navigation.url === OPENURL)).toEqual([]);
 });
 
 for (const presence of ["idle", "active"] as const)

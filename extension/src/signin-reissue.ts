@@ -1,5 +1,7 @@
+import type { AgentPageObservation } from "./agent-page";
+import { detectAuthFailure } from "./authfail";
 import type { TabInfo, WindowInfo } from "./browser-types";
-import { isAuthenticationURL } from "./keepalive";
+import { isAuthenticationURL, isEbookCentralSignInRefusalURL, isSignInPathURL } from "./keepalive";
 import type { SignInLifecycle, SignInReissueFence } from "./signin-surface";
 import { findByJob, patchJob, type ActiveJob, type StoreShape } from "./state";
 
@@ -27,6 +29,9 @@ export interface SignInRouteState {
    * recover a missed commit, unlike a wait on a publisher form or a
    * daemon-held park that may still show the original provider page. */
   signin_idp_wait?: true | undefined;
+  /** A credential prompt off the identity provider was seen during this wait.
+   * A readable page without one can then recover a missed return. */
+  signin_form_wait?: true | undefined;
   /** A second wait on the same offer can be a relay cycling through
    * different tickets. Require a quiet landing before another return. */
   signin_repeat?: true | undefined;
@@ -38,6 +43,79 @@ export interface SignInRouteState {
    * surface as it looked then. Kept until the navigation, or until the
    * surface no longer matches. */
   signin_reissue?: SignInReissueFence | undefined;
+}
+
+/** Whole path segments that name a sign-in step. LOGIN_ROUTE (keepalive.ts)
+ * also matches inside article words such as "author", so it cannot hold a wait
+ * on a page that shows no prompt. */
+const SIGN_IN_STEP = /^(?:log[-_]?in|sign[-_]?in|signon|sso|auth|authenticate|authentication|authorize|mfa|2fa|otp|passcode)(?:\.[a-z]{1,8})?$/i;
+const CODE_PROMPT = /\b(?:one[- ]time (?:pass(?:code|word)|code|pin)|(?:verification|authentication|authenticator|two[- ]factor|multi[- ]factor|2fa|mfa|sms|login|sign[- ]in) (?:code|token)|passcode|otp|totp)\b/i;
+const APPROVAL_PROMPT = /\b(?:approve (?:the |this |your )?(?:sign|log)[- ]?in|(?:push|notification) (?:was |has been )?sent|sent (?:you )?a (?:push|notification)|check your (?:phone|mobile device|authenticator)|open your (?:\w+ )?authenticator|duo push|(?:tap|insert|use) your (?:security key|passkey))\b/i;
+const RELAY = /\b(?:redirecting|(?:be|being) redirected|please wait|(?:signing|logging) (?:you )?in|(?:completing|continuing) (?:your )?(?:sign|log)[- ]?in|browser does not support javascript)\b/i;
+const FAILURE = /\b(?:stale request|request (?:has )?expired|authentication failed|too many redirects|invalid (?:saml )?(?:response|assertion))\b/i;
+
+/** A path that names a sign-in step on any host. */
+export function isSignInStepURL(rawURL: string): boolean {
+  try {
+    return !isEbookCentralSignInRefusalURL(rawURL) &&
+      new URL(rawURL).pathname.split("/").some((segment) => SIGN_IN_STEP.test(segment));
+  } catch {
+    return false;
+  }
+}
+
+/** The identity provider's terminal "stale request" page. Its address is also
+ * the working login form's, so only the title tells them apart, and a tab
+ * already on its way elsewhere is not that page any more. */
+export function isStaleRequestTab(tab: TabInfo): boolean {
+  return typeof tab.url === "string" && !tab.pendingUrl &&
+    detectAuthFailure(tab.url, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? "");
+}
+
+/** The page asks the person for a sign-in step: a password; a username in a
+ * sign-in form; a one-time code; on a sign-in address, a second factor that
+ * is approved on another device. */
+export function signInPagePrompts(page: AgentPageObservation, rawURL: string, proxyOrigin?: string): boolean {
+  if (page.has_password || page.username_only_form) return true;
+  const step = isAuthenticationURL(rawURL, proxyOrigin) || isSignInStepURL(rawURL);
+  if (page.has_username && (step || isSignInPathURL(rawURL, proxyOrigin))) return true;
+  const fields = page.controls.filter((control) => !control.disabled && control.role === "textbox");
+  if (fields.some((field) => CODE_PROMPT.test(field.label))) return true;
+  return step && page.text.some((line) => APPROVAL_PROMPT.test(line) || (fields.length > 0 && CODE_PROMPT.test(line)));
+}
+
+/** A challenge that stands in the way of a sign-in step. A challenge on any
+ * other page belongs to the provider challenge path. */
+export function signInPageChallenged(page: AgentPageObservation, rawURL: string): boolean {
+  return page.gate === "challenge_required" && isSignInStepURL(rawURL);
+}
+
+/** A page that only passes the browser on: blank, or a short redirect notice
+ * with at most its own continue button. */
+export function signInPageRelays(page: AgentPageObservation): boolean {
+  if (page.gate || !/html/i.test(page.page.content_type)) return false;
+  const controls = page.controls.filter((control) => !control.disabled && control.role !== "link");
+  if (controls.length > 1 || controls.some((control) => control.role !== "button")) return false;
+  const text = page.text.join(" ");
+  return text === "" ? page.controls.length === controls.length : text.length <= 600 && RELAY.test(text);
+}
+
+/** A page that names a terminal sign-in failure and leaves the person nothing
+ * to do. A silent page can be a relay or a second factor, so it is no proof. */
+export function signInPageFailed(page: AgentPageObservation, tab: TabInfo, proxyOrigin?: string): boolean {
+  if (tab.url === undefined || page.gate || page.controls.some((control) => !control.disabled && control.role !== "link") ||
+      signInPagePrompts(page, tab.url, proxyOrigin)) return false;
+  return FAILURE.test(tab.title ?? "") || page.text.some((line) => FAILURE.test(line)) ||
+    (detectAuthFailure(tab.url, tab.title) !== undefined && page.text.length > 0 && !signInPageRelays(page));
+}
+
+/** Whether a fresh route may replace the page the tab shows now. The stale
+ * request's title is proof by itself, unless the page shows a prompt or a
+ * challenge. Any other failure has to be read on the page. */
+export function signInPageReplaceable(page: AgentPageObservation | undefined, tab: TabInfo, proxyOrigin?: string): boolean {
+  if (tab.url === undefined || tab.pendingUrl) return false;
+  if (!isStaleRequestTab(tab)) return page !== undefined && signInPageFailed(page, tab, proxyOrigin);
+  return page === undefined || (page.gate !== "challenge_required" && !signInPagePrompts(page, tab.url, proxyOrigin));
 }
 
 export function clearSignInReissue(store: StoreShape, jobID: string, fence: SignInReissueFence): StoreShape {

@@ -412,6 +412,12 @@ Each place where the build differs from the text above:
   except the tab a human gate keeps. A child that closes (a download) returns
   the attempt to the job's tab. `wait` observes again as soon as the page
   changes, at the latest after 20 seconds.
+- **Repeated clicks and navigation.** A clock tick or a new control ID does
+  not make a click productive. After three ineffective attempts, the agent
+  can choose another control. After four returns to familiar pages, the
+  worker refuses the steps that led back there. Three refusals without
+  progress end the attempt as `budget_exhausted`. A new step, form state
+  or PDF link can still move the attempt forward.
 - **Limit of three `wait` actions.** The agent sees a warning after the
   second. If the third reveals a change, the agent can still act on it. A fourth
   `wait` ends the attempt as `budget_exhausted`. A new host and path

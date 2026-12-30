@@ -85,10 +85,10 @@ Read this reference before work in this area. Paths in code spans and commands a
   caches of that record. Rules for which pages count as sign-in are in
   [Browser sessions](browser-sessions.md).
 - **A dead identity-provider page gets one re-issue; a stale-request page
-  loses its host's session cookies first.** A waiting tab that made progress
-  and settles on an identity-provider page with nothing to do
-  (`reissueDeadSignInPage`: a stale-request or error page) is re-issued once
-  per sign-in occurrence; the durable `signin_dead_reissued` marker is the
+  loses its host's session cookies first.** The worker can retry a confirmed
+  stale request even if the sign-in starts there. Other errors require prior
+  progress and a readable failure page with no prompt. `reissueDeadSignInPage`
+  tries once per sign-in occurrence; the durable `signin_dead_reissued` marker is the
   once-only latch. While the worker still holds the offer URL, a
   stale-request page is re-driven through it instead (`redriveStaleHandoff`).
   Immediately before either navigation, `clearStaleIdentityProviderCookies`

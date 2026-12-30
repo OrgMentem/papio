@@ -12,11 +12,20 @@ const resolverFallbackReason = "resolver_fallback"
 
 const ResolverDisconnected = "resolver_disconnected"
 
-// AdvanceResolver consumes the refused profile, never the next one. The action
+func resolverRouteEnded(outcome string) bool {
+	switch outcome {
+	case "no_entitlement", "document_delivery_available", "wrong_work", "ui_changed", ResolverDisconnected:
+		return true
+	default:
+		return false
+	}
+}
+
+// AdvanceResolver consumes the ended profile, never the next one. The action
 // revision fences concurrent outcomes. The shrinking list survives restarts and
 // cannot grow when a profile is added to the daemon configuration.
 func (js *Store) AdvanceResolver(ctx context.Context, action HumanAction, current, next, detail, outcome string) (bool, error) {
-	if current == next || next == "" || (outcome != "no_entitlement" && outcome != "document_delivery_available" && outcome != ResolverDisconnected) {
+	if current == next || next == "" || !resolverRouteEnded(outcome) {
 		return false, nil
 	}
 	tx, err := js.S.DB().BeginTx(ctx, nil)

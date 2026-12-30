@@ -82,6 +82,10 @@ Read this reference before work in this area. Paths in code spans and commands a
     exhaustion end the job `unavailable`/`no_entitlement` or move it to an open-access
     route. Each fallback opens a fresh action, so the age-based offer rules see a new
     one.
+  - **Other libraries.** After the last route fails with `wrong_work` or
+    `ui_changed`, an automatic delegated job can try an unused library.
+    Each switch consumes one choice and starts a fresh browser attempt.
+    Keep the current library for an explicit choice or a sign-in challenge.
   - **Open links after a refusal.** Sources can list the same open link.
     After the library refuses access, *papio* skips links the browser already
     tried and starts a fresh attempt for each remaining link in turn.

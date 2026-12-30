@@ -17,6 +17,10 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Resume after sign-in.** The extension checks for a missed return after
+  it wakes. It leaves code prompts and phone approvals to you.
+- **Break navigation loops.** When clicks keep returning to the same pages,
+  the agent can try another link instead of repeating those steps.
 - **Review missing site access before retrying.** In Settings, select the
   publisher sites you want to allow. The extension remembers missing sites
   in this browser even after a job ends.

@@ -9456,6 +9456,14 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 					return err
 				}
 			}
+			// This institution has no route left. An unused one goes before
+			// the manual download. A second open action is a sign-in, terms
+			// or other step that still belongs to the user.
+			if len(actions) == 1 {
+				if handled, err := b.fallbackResolverAfterPageFailure(ctx, *rowForEvidence, actions[0], p); err != nil || handled {
+					return err
+				}
+			}
 		}
 		if err := b.resolveHandoff(ctx, jobID, "resolved"); err != nil {
 			return err
@@ -14406,7 +14414,7 @@ func (b *Bridge) offerLatched(
 		if event["kind"] == "job.retry_requested" {
 			detail, _ := event["detail"].(map[string]any)
 			switch stringDetail(detail, "reason") {
-			case "adapter_upgraded", "operator_redrive", job.LibKeyFallbackReason, job.OAAlternativeReason:
+			case "adapter_upgraded", "operator_redrive", "resolver_fallback", job.LibKeyFallbackReason, job.OAAlternativeReason:
 				start = i + 1
 			}
 		}
@@ -14867,8 +14875,8 @@ func (b *Bridge) providerDriveEpochForOffer(row job.Row, action job.HumanAction,
 	} else if b.jobs != nil {
 		// The last handoff may be the DOI route, or the same institutional
 		// route whose epoch ended terminally. A fresh institutional attempt
-		// (adapter upgrade, operator redrive, or the fallback after a failed
-		// publisher-first DOI offer) must not inherit either its
+		// (adapter upgrade, operator redrive, another institution, or the
+		// fallback after a failed publisher-first DOI offer) must not inherit either its
 		// provider safety domain or a terminal epoch: the extension keeps
 		// `generic_terminal` per epoch, so reusing one reports "this browser
 		// attempt is already terminal" (measured 2026-09-23 on ai.jmir.org).
@@ -14877,7 +14885,7 @@ func (b *Bridge) providerDriveEpochForOffer(row job.Row, action job.HumanAction,
 			if event["kind"] == "job.retry_requested" {
 				detail, _ := event["detail"].(map[string]any)
 				switch stringDetail(detail, "reason") {
-				case "adapter_upgraded", "operator_redrive", job.PublisherFirstFallbackReason, job.LibKeyFallbackReason, job.OAFallbackReason, job.OAAlternativeReason:
+				case "adapter_upgraded", "operator_redrive", "resolver_fallback", job.PublisherFirstFallbackReason, job.LibKeyFallbackReason, job.OAFallbackReason, job.OAAlternativeReason:
 					institutionalRetryPending = true
 				}
 			}

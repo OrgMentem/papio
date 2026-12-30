@@ -10,6 +10,8 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Try another library when a page fails.** In delegated mode, *papio* can try an unused library if the first one shows the wrong paper or a page it cannot use. Your choice of a specific library still takes priority.
+
 - **Try a different open copy after a refusal.** If library access fails, *papio* skips the open link that already failed and looks for another copy.
 - **Recover finished native downloads on restart.** If the file matches its saved receipt, Papio checks it on the first scan instead of waiting for another browser message.
 
