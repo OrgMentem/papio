@@ -29796,6 +29796,24 @@ test("Slice 1: a navigation error on a managed handoff tab never charges an auth
   expect(control.backend.store.activeJobs[0]?.status).toBe("auth_pending");
 });
 
+test("a failed claimless sign-in route frees the drive and the institution's next paper without waiting for timeout", async () => {
+  const first = "job_naverr_first";
+  const next = "job_naverr_next";
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, first, { windows: true, idle: true });
+  await offerRequiringAuth(h, first, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  const tab = trackedTab(h, first);
+  await offerRequiringAuth(h, next, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  expect(findByJob(h.backend.store, next)?.tab_id).toBe(-1);
+
+  await h.webNavigation.emitError(tab);
+  await h.tabs.completeNavigation(tab, ONE_SIGNIN_IDP);
+  await settle();
+  expect(findByJob(h.backend.store, first)).toMatchObject({ tab_id: tab, parked_with_tab: true });
+  expect(h.frames().some(f => f.type === "auth_pending" || f.type === "auth_returned")).toBe(false);
+  expect(trackedTab(h, next)).toBeGreaterThanOrEqual(0);
+  expect(h.tabs.created).toHaveLength(2);
+});
+
 test("Slice 1: the navigation-error marker clears on the next successful navigation", async () => {
   const h = makeHarness();
   await h.bridge.start();

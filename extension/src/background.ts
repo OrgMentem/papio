@@ -20562,8 +20562,7 @@ export class Bridge {
     // failed top-frame load lands here as an unsuccessful document, same as
     // a genuine auth wall. Consult the marker before challenge assessment or
     // auth-wall detection ever runs for it — a dead end must not charge an
-    // auth attempt, enter challenge cooldown, or send auth_pending. The job
-    // is left untouched; a daemon-side disposition is Slice 3's addition.
+    // auth attempt, enter challenge cooldown, or send auth_pending.
     const documentSettled =
       change.status === "complete" || change.title !== undefined;
     if (
@@ -20571,11 +20570,25 @@ export class Bridge {
       !successfulLanding &&
       this.navigationErrors.delete(tabID)
     ) {
-      // §2.2.1 navigation_error (Slice 3): a daemon-committed park with no
-      // auth charge, no cooldown — this early return already leaves the
-      // job untouched and charges nothing; only the observation is new.
       this.clearNavigationErrorMarker(tabID);
-      void this.emitClaimObservation(job.job_id, tabID, "navigation_error");
+      if (this.claimGrants.has(job.job_id)) {
+        // The daemon owns the disposition of a claimed surface.
+        void this.emitClaimObservation(job.job_id, tabID, "navigation_error");
+        return;
+      }
+      // A legacy offer has no claim acknowledgement to retire the failed
+      // route. Keep the tab for the operator, not the slot or sign-in latch.
+      const id = job.job_id;
+      const current = findByJob(this.store, id);
+      if (materialization || drive?.tabID !== tabID || this.handoffDrives.get(id) !== drive ||
+          current?.tab_id !== tabID || current.status !== "accepted" ||
+          current.download_initiated || this.downloads.has(id)) return;
+      this.classifyRetries.delete(id);
+      await this.releaseProviderDrainWhenUnused(this.providerKeyForJob(current), id);
+      if (this.handoffDrives.get(id) !== drive ||
+          (this.staleRecoveryEpochs.get(id) ?? 0) !== staleRecoveryEpoch) return;
+      await this.settleSignInRoute(id);
+      await this.parkFinishedDrive(id, drive);
       return;
     }
     if (successfulLanding) {
