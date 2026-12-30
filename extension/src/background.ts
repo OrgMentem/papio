@@ -2054,6 +2054,8 @@ interface QueuedHandoffDrive {
   purpose: ManagedTabPurpose;
   /** A busy lane allows another observation, never a replacement tab. */
   laneRetry?: { key: string; tabID: number; generic: boolean };
+  /** The sign-in finished in this tab. Priority belongs to this tab only. */
+  signedInTabID?: number;
   surfaceFallback?: boolean;
   focusExisting?: boolean;
   /** An explicit operator gesture (inbox open, popup retry) queued only for
@@ -3711,6 +3713,7 @@ export class Bridge {
   private handoffOpening = false;
   /** FIFO for accepted offers that are waiting only for a governor slot. */
   private readonly handoffDriveQueue: QueuedHandoffDrive[] = [];
+  private lastDriveWasSignInReturn = false;
   private readonly queuedDriveJobIDs = new Set<string>();
   private readonly handoffDrives = new Map<string, HandoffDrive>();
   private readonly handoffDriveTimeouts = new Map<string, object>();
@@ -5792,7 +5795,7 @@ export class Bridge {
     // The slot was yielded during the wait. Take it back, or queue for it:
     // registerHandoffDrive arms the bound when the slot is granted.
     if (this.signInYieldedDrives.delete(jobID))
-      this.signInEvent(this.resumeHandoffAfterManual(jobID));
+      this.signInEvent(this.resumeHandoffAfterManual(jobID, true));
   }
 
   /** A sign-in page for this job stands in `pageTabID`: its own surface, or a
@@ -7307,6 +7310,33 @@ export class Bridge {
     this.clearParkedMarker(request.jobID);
   }
 
+  /** Resume a finished sign-in before its session goes stale. Two returns
+   * never run in a row while another paper waits between them, so repeated
+   * sign-ins cannot starve the queue. */
+  private enqueueSignInReturn(jobID: string, tabID: number): void {
+    const queue = this.handoffDriveQueue;
+    const at = queue.findIndex((request) => request.jobID === jobID);
+    const queued = queue[at];
+    if (queued !== undefined) {
+      // A lane retry, a redrive and an operator open keep their own terms.
+      if (queued.signedInTabID === tabID || queued.laneRetry || queued.operator ||
+          (queued.purpose !== "handoff" && queued.purpose !== "reoffer")) return;
+      queue.splice(at, 1);
+    } else if (this.handoffDrives.has(jobID) || findByJob(this.store, jobID) === undefined) return;
+    let afterReturn = this.lastDriveWasSignInReturn;
+    let index = 0;
+    for (; index < queue.length; index += 1) {
+      const isReturn = queue[index]!.signedInTabID !== undefined;
+      if (!isReturn && !afterReturn) break;
+      afterReturn = isReturn;
+    }
+    queue.splice(index, 0, {
+      ...(queued ?? { jobID, purpose: "handoff", focusExisting: false }), signedInTabID: tabID,
+    });
+    this.queuedDriveJobIDs.add(jobID);
+    this.clearParkedMarker(jobID);
+  }
+
   private releaseHandoffDrive(jobID: string): void {
     if (this.handoffDrives.delete(jobID) && this.grantWaitingForCapacity) {
       // A grant can arrive while another paper owns the only slot. Retry off
@@ -7560,6 +7590,14 @@ export class Bridge {
         }
       }
       if (this.handoffDriveQueue[0] !== request) continue;
+      if (request.signedInTabID !== undefined && request.signedInTabID !== tabID) {
+        // The signed-in page is gone. A replacement tab waits its turn.
+        if (!dequeue()) continue;
+        const { signedInTabID: _signedInTabID, ...ordinary } = request;
+        this.handoffDriveQueue.push(ordinary);
+        this.queuedDriveJobIDs.add(request.jobID);
+        continue;
+      }
       if (this.port !== port || this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT) return;
       // Signed adapter control (control.ts): an autonomous drive opens or
       // navigates a tab, which is an effect; the operator's own open is the
@@ -7776,6 +7814,7 @@ export class Bridge {
       if (this.port !== port) return;
       if (!dequeue()) continue;
       this.registerHandoffDrive(request.jobID, tabID, mustNavigate);
+      this.lastDriveWasSignInReturn = request.signedInTabID !== undefined;
       this.preferQueuedHandoff = true;
       this.sendJobAccept(request.jobID);
       // Materialization may have finished navigation while another job held
@@ -7832,19 +7871,22 @@ export class Bridge {
   /** Reclaim a slot after the operator completes a challenge on the same tab.
    * No navigation occurs here; the next page update drives normal assessment.
    * Classification must wait when all governor slots remain occupied. */
-  async resumeHandoffAfterManual(jobID: string): Promise<boolean> {
+  async resumeHandoffAfterManual(jobID: string, signInReturned = false): Promise<boolean> {
     await this.ready;
     const job = findByJob(this.store, jobID);
     if (job === undefined || job.tab_id < 0) return false;
     if (!this.handoffDrives.has(jobID)) {
-      if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT) {
+      if (this.handoffDrives.size < HANDOFF_DRIVE_LIMIT) {
+        this.registerHandoffDrive(jobID, job.tab_id);
+        this.lastDriveWasSignInReturn = signInReturned;
+      } else if (signInReturned) {
+        this.enqueueSignInReturn(jobID, job.tab_id);
+      } else {
         this.enqueueHandoffDrive({
           jobID,
           purpose: "handoff",
           focusExisting: false,
         });
-      } else {
-        this.registerHandoffDrive(jobID, job.tab_id);
       }
     }
     await this.drainHandoffDriveQueue();
@@ -18003,6 +18045,7 @@ export class Bridge {
           }
           this.registerHandoffDrive(queued.job_id, tabID, true);
           this.preferQueuedHandoff = false;
+          this.lastDriveWasSignInReturn = false;
           // Retire the daemon's queued disposition only after winning a slot.
           if (this.handoffDrives.has(queued.job_id) && this.hasCurrentHello() && this.holderRole())
             this.sendJobAccept(queued.job_id);
@@ -20604,7 +20647,7 @@ export class Bridge {
       // landing on the provider takes a slot back (or queues for one) whatever
       // path reports the return.
       if (this.signInYieldedDrives.delete(job.job_id))
-        await this.resumeHandoffAfterManual(job.job_id);
+        await this.resumeHandoffAfterManual(job.job_id, true);
       this.navigationErrors.delete(tabID);
       this.clearNavigationErrorMarker(tabID);
       // A loaded page with no credential field: this route has settled and
@@ -21004,7 +21047,7 @@ export class Bridge {
     // just signed in for. Measured live 2026-09-24: job_cb931061ba returned
     // eight minutes after its drive timed out and was never driven. A job
     // whose drive is still live is unchanged.
-    await this.resumeHandoffAfterManual(jobID);
+    await this.resumeHandoffAfterManual(jobID, true);
     this.noteSignInReturned(jobID);
     this.emitSessionEvidence("auth_returned", this.jobInstitutionOrigin(job));
     await this.recollapseHandoffGroup(job.tab_id);
@@ -22239,13 +22282,41 @@ export class Bridge {
       return;
     }
 
+    // Chrome can leave executeScript pending on an occluded tab. These reads
+    // have no effect, so a late answer is dropped and the slot moves on.
+    const drive = this.handoffDrives.get(jobID);
+    const pageEpoch = this.staleRecoveryEpochs.get(jobID);
+    const readCurrent = (): boolean => {
+      const live = findByJob(this.store, jobID);
+      return live?.tab_id === currentJob.tab_id && live.status === currentJob.status &&
+        this.handoffDrives.get(jobID) === drive && this.staleRecoveryEpochs.get(jobID) === pageEpoch &&
+        this.permissionOffers.get(jobID) === observedOffer && !live.download_initiated &&
+        !this.downloads.has(jobID) && !this.agentLoops.has(jobID);
+    };
+    const parkUnansweredRead = async (): Promise<void> => {
+      if (disposition !== "apply" || !readCurrent() || currentJob.status === "auth_pending" ||
+          this.signInPageTabs.has(jobID) || !this.holderRole() || !this.hasCurrentHello()) return;
+      this.noteAgentAdmission(currentJob, "no_observation");
+      this.classifyRetries.delete(jobID);
+      await this.parkFinishedDrive(jobID, drive);
+    };
+    // A page that gave no plan gets the bounded retries, then the slot moves on.
+    const retryUnplanned = async (): Promise<void> => {
+      if (disposition !== "apply" || currentJob.status === "auth_pending") return;
+      if (!this.scheduleClassifyRetry(jobID)) await this.parkFinishedDrive(jobID, drive);
+    };
     let assessmentKind: DrivenPageAssessmentKind | undefined;
     try {
-      const results = await this.deps.scripting.executeScript({
+      const read = this.deps.scripting.executeScript({
         target: { tabId: currentJob.tab_id },
         func: assessDrivenPage,
         args: [null],
       });
+      const results = await this.beforeDeadline(read, AGENT_V2_CALL_MS);
+      if (results === "timeout") {
+        await parkUnansweredRead();
+        return undefined;
+      }
       const result = results[0]?.result as DrivenPageAssessment | undefined;
       if (
         result?.kind === "challenge" ||
@@ -22289,7 +22360,7 @@ export class Bridge {
     let plan: Plan | undefined;
     let refused: Extract<PlanResult, { assisted: string }> | undefined;
     try {
-      const results = await this.deps.scripting.executeScript({
+      const read = this.deps.scripting.executeScript({
         target: { tabId: currentJob.tab_id },
         func: planExecution,
         // planExecution(null, spec, expected, policy): doc arrives null and
@@ -22303,6 +22374,12 @@ export class Bridge {
             : { access_mode: currentJob.access_mode },
         ],
       });
+      // The planner may use its whole settle window before it answers.
+      const results = await this.beforeDeadline(read, AGENT_V2_CALL_MS + (spec.settleTimeoutMs ?? 0));
+      if (results === "timeout") {
+        await parkUnansweredRead();
+        return undefined;
+      }
       const first = results[0]?.result as PlanResult | undefined;
       if (
         first !== undefined &&
@@ -22318,6 +22395,7 @@ export class Bridge {
       }
     } catch (e) {
       console.error("papio: adapter planning failed; staying assisted", e);
+      if (readCurrent()) await retryUnplanned();
       return;
     }
     if (permitted && !await permitted()) return;
@@ -22358,7 +22436,10 @@ export class Bridge {
       this.scheduleClassifyRetry(jobID);
       return refused.verdict;
     }
-    if (plan === undefined) return undefined;
+    if (plan === undefined) {
+      if (readCurrent()) await retryUnplanned();
+      return undefined;
+    }
     const verdict = plan.verdict;
     if (disposition === "evidence_only") return verdict;
     if (verdict.kind === "unknown") {
@@ -22503,9 +22584,9 @@ export class Bridge {
     jobID: string,
     kind: ClassifyRetryKind = "unknown",
     allowUnregistered = false,
-  ): void {
+  ): boolean {
     const retry = this.classifyRetries.get(jobID);
-    if (kind === "unknown" && retry?.kind === "federated_evidence") return;
+    if (kind === "unknown" && retry?.kind === "federated_evidence") return true;
     const attempts = retry?.kind === kind ? retry.attempts : 0;
     const job = findByJob(this.store, jobID);
     const spec = this.deps.adapterSpecs.find(candidate => candidate.id === job?.adapter_id);
@@ -22514,7 +22595,7 @@ export class Bridge {
       : MAX_CLASSIFY_RETRIES;
     if (attempts >= maxAttempts) {
       this.classifyRetries.delete(jobID);
-      return;
+      return false;
     }
     const next: ClassifyRetry = { kind, attempts: attempts + 1, allowUnregistered };
     this.classifyRetries.set(jobID, next);
@@ -22522,6 +22603,7 @@ export class Bridge {
       () => this.retryClassify(jobID, next),
       CLASSIFY_RETRY_MS,
     );
+    return true;
   }
 
   /** Consume only the browser lifecycle generated by our own federated route.
@@ -24826,6 +24908,15 @@ export class Bridge {
     return promise;
   }
 
+  /** `work`, or "timeout" when it does not answer in `ms`. A failure of
+   * `work` stays a failure, unlike `within`. */
+  private beforeDeadline<T>(work: Promise<T>, ms: number): Promise<T | "timeout"> {
+    const { promise, resolve, reject } = Promise.withResolvers<T | "timeout">();
+    this.deps.setTimeout(() => resolve("timeout"), ms);
+    work.then(resolve, reject);
+    return promise;
+  }
+
   /** save_pdf's one download (spec 5). The offscreen document turns the bytes
    * the page read into a blob URL, because a service worker cannot; the
    * worker downloads that URL into the job's folder and tracks the returned
@@ -25860,9 +25951,14 @@ export class Bridge {
         // With agent actions v2 an adapter effect that refused or failed
         // hands the drive to the agent (spec 1.4). Its loop waits for this
         // effect's slot and lease before it observes the page.
-        const effectFailed = (reason: string): void => {
+        // Without a successor, nothing on this page can use the drive slot.
+        const attemptDrive = this.handoffDrives.get(jobID);
+        const yieldFailedEffect = async (): Promise<void> => {
+          if (!this.startAgentAfterRoute(jobID)) await this.parkFinishedDrive(jobID, attemptDrive);
+        };
+        const effectFailed = async (reason: string): Promise<void> => {
           declineDownload(reason);
-          this.startAgentAfterRoute(jobID);
+          await yieldFailedEffect();
         };
         if (!this.hasDelegatedAuthority(job) && dl !== undefined) {
           declineDownload(
@@ -25890,13 +25986,13 @@ export class Bridge {
           return;
         }
         if (plan.method !== dl.method) {
-          effectFailed(
+          await effectFailed(
             `plan method ${String(plan.method)} does not match the adapter's ${dl.method}`,
           );
           return;
         }
         if (plan.target_ref === null) {
-          effectFailed("plan resolved no download target");
+          await effectFailed("plan resolved no download target");
           return;
         }
         if (job.download_initiated === true) {
@@ -25950,7 +26046,7 @@ export class Bridge {
           // target, verdict, or URL loses authority and stays assisted.
           let freshPlan: Plan | undefined;
           try {
-            const results = await this.deps.scripting.executeScript({
+            const read = this.deps.scripting.executeScript({
               target: { tabId: job.tab_id },
               func: planExecution,
               args: [
@@ -25962,6 +26058,13 @@ export class Bridge {
                   : { access_mode: job.access_mode },
               ],
             });
+            const results = await this.beforeDeadline(read, AGENT_V2_CALL_MS + (spec.settleTimeoutMs ?? 0));
+            if (results === "timeout") {
+              declineDownload("the page did not answer the plan revalidation");
+              const live = findByJob(this.store, jobID);
+              if (live?.tab_id === job.tab_id && !live.download_initiated) await yieldFailedEffect();
+              return;
+            }
             const fresh = results[0]?.result as PlanResult | undefined;
             if (
               fresh !== undefined &&
@@ -25976,11 +26079,11 @@ export class Bridge {
               "papio: execution plan revalidation failed; staying assisted",
               e,
             );
-            this.startAgentAfterRoute(jobID);
+            await yieldFailedEffect();
             return;
           }
           if (freshPlan === undefined) {
-            effectFailed("the page no longer plans");
+            await effectFailed("the page no longer plans");
             return;
           }
           const revalidated = freshPlan;
@@ -26014,14 +26117,14 @@ export class Bridge {
             // The re-plan runs one injection round trip after the first, so a
             // page still settling can move a positional fingerprint under it.
             // Losing authority is correct; losing it silently is not.
-            effectFailed(`plan revalidation drifted: ${drift}`);
+            await effectFailed(`plan revalidation drifted: ${drift}`);
             return;
           }
           if (
             (dl.method === "click" || dl.method === "api") &&
             freshPlan.target_ref === null
           ) {
-            effectFailed("revalidated plan lost its target");
+            await effectFailed("revalidated plan lost its target");
             return;
           }
           if (permitted && !await permitted()) return;
@@ -26032,7 +26135,7 @@ export class Bridge {
           }
           const freshTarget = freshPlan.target_ref;
           if (freshTarget === null) {
-            effectFailed("revalidated plan has no target");
+            await effectFailed("revalidated plan has no target");
             return;
           }
           const effectToken = this.claimEffectGovernor(jobID);
@@ -26090,7 +26193,7 @@ export class Bridge {
                   patchJob(s, jobID, { download_initiated: false }),
                 );
               }
-              this.startAgentAfterRoute(jobID);
+              await yieldFailedEffect();
               return;
             }
             const effect = result[0]?.result as
@@ -26101,7 +26204,7 @@ export class Bridge {
                   patchJob(s, jobID, { download_initiated: false }),
                 );
               }
-              effectFailed(
+              await effectFailed(
                 `the page-side effect refused: ${effect?.why ?? "no reason reported"}`,
               );
               return;
@@ -26122,7 +26225,7 @@ export class Bridge {
             }
             const url = effect.url;
             if (typeof url !== "string" || !url.startsWith("https://")) {
-              effectFailed(
+              await effectFailed(
                 `the effect returned no https url (${typeof url})`,
               );
               return;

@@ -26474,15 +26474,43 @@ describe("generic settled-unknown acquisition", () => {
       ],
     });
     expect(h.downloads.started).toHaveLength(1);
+    await h.port.inbound(noSignInOffer("job_after_interruption"));
     await h.downloads.onChanged.emit({
       id: 901,
       state: { current: "interrupted" },
       error: { current: "NETWORK_FAILED" },
     });
+    await settle();
+    expect(driving(h)).toEqual(["job_after_interruption"]);
     expect(h.downloads.started.map((entry) => entry.url)).toEqual([
       "https://www.jstor.org/download/missing.pdf",
     ]);
   });
+  test("a citation download interrupted before its id is known yields the drive", async () => {
+    const h = makeHarness();
+    const id = "job_generic_early_interrupt";
+    const start = h.deps.downloads.download.bind(h.deps.downloads);
+    let interrupted = 0;
+    h.deps.downloads.download = async (options) => {
+      const download = await start(options);
+      interrupted += 1;
+      await h.downloads.onChanged.emit({ id: download, state: { current: "interrupted" } });
+      return download;
+    };
+    await reachUnknown(h, id, "delegated", {
+      evidence: ["e0:citation-doi=exact"],
+      candidates: [{
+        strategy_id: "generic-citation-pdf/1", strategy_version: "1",
+        url: "https://www.jstor.org/download/missing.pdf",
+      }],
+    }, undefined, true, false, async () => {
+      if (findByJob(h.backend.store, "job_after_early") === undefined) await h.port.inbound(noSignInOffer("job_after_early"));
+    });
+    await settle();
+    expect(interrupted).toBe(1);
+    expect(driving(h)).toEqual(["job_after_early"]);
+  });
+
   test("identity revalidation failure stops generic execution without a download", async () => {
     const h = makeHarness();
     let plans = 0;
@@ -36112,4 +36140,168 @@ test("without the negotiated feature no page is read for supplements", async () 
   expect(frames("download_complete")).toHaveLength(1);
   expect(reads).toHaveLength(0);
   expect(frames("supplement_request")).toHaveLength(0);
+});
+
+// --- drive slot progress (paired cohort run, 2026-12-30) --------------------
+// A finished sign-in waited up to twelve minutes behind the drive queue, and a
+// provider page that stopped answering held the only slot for three minutes.
+
+const driving = (h: Harness) =>
+  [...(h.bridge as unknown as { handoffDrives: Map<string, unknown> }).handoffDrives.keys()];
+
+test("a finished sign-in drives its own tab before the papers that were already queued", async () => {
+  const id = "job_return_first";
+  const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, id, { windows: true, idle: true });
+  const tab = await firstWaitsAtSignIn(h, id);
+  const peers = ["job_return_peer_a", "job_return_peer_b", "job_return_peer_c"];
+  for (const peer of peers) await h.port.inbound(noSignInOffer(peer));
+  await settle();
+  expect(driving(h)).toEqual([peers[0]!]);
+  const created = h.tabs.created.length;
+
+  await h.tabs.userNavigate(tab, ONE_SIGNIN_LANDING);
+  await h.tabs.completeNavigation(tab, ONE_SIGNIN_LANDING);
+  await settle();
+  expect(h.frames().filter((f) => f.type === "auth_returned" && f.job_id === id)).toHaveLength(1);
+  // The paper that holds the slot keeps it.
+  expect(driving(h)).toEqual([peers[0]!]);
+
+  await h.bridge.parkHandoffForManual(peers[0]!);
+  await settle();
+  expect(driving(h)).toEqual([id]);
+  expect(findByJob(h.backend.store, id)?.tab_id).toBe(tab);
+  expect(h.tabs.created).toHaveLength(created);
+
+  await h.bridge.parkHandoffForManual(id);
+  await settle();
+  expect(driving(h)).toEqual([peers[1]!]);
+});
+
+async function returnQueue(ids: string[], returned: string[]) {
+  const h = makeHarness({
+    ...emptyStore(),
+    activeJobs: ids.map((job_id, i) => ({
+      job_id, tab_id: 700 + i, offered_at: 1_700_000_000_000, expires_at: 1_900_000_000_000,
+      status: "accepted" as const, provider_hosts: [PROVIDER_HOST], access_mode: "delegated" as const,
+      parked_with_tab: true,
+    })),
+  });
+  ids.forEach((_, i) => h.tabs.seed({ id: 700 + i, url: `https://${PROVIDER_HOST}/stable/${i}` }));
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  for (const id of ids) await h.bridge.resumeHandoffAfterManual(id, returned.includes(id));
+  const order: string[] = [];
+  const drain = async () => {
+    while (driving(h).length > 0) {
+      const id = driving(h)[0]!;
+      order.push(id);
+      if (order.length > 20) throw new Error("the queue does not drain");
+      await h.bridge.parkHandoffForManual(id);
+      await settle();
+    }
+    return order;
+  };
+  return { h, drain };
+}
+
+test("sign-in returns never run twice in a row while another paper waits", async () => {
+  const { drain } = await returnQueue(["job_queue_holder", "job_queue_a", "job_queue_b", "job_queue_r1", "job_queue_r2", "job_queue_r3"], ["job_queue_r1", "job_queue_r2", "job_queue_r3"]);
+  expect(await drain()).toEqual(["job_queue_holder", "job_queue_r1", "job_queue_a", "job_queue_r2", "job_queue_b", "job_queue_r3"]);
+});
+
+test("one paper that signs in again and again cannot keep a queued paper from the slot", async () => {
+  const { h } = await returnQueue(["job_queue_holder", "job_queue_a", "job_queue_b", "job_queue_r"], ["job_queue_r"]);
+  const order: string[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    const id = driving(h)[0]!;
+    order.push(id);
+    await h.bridge.parkHandoffForManual(id);
+    await settle();
+    if (id === "job_queue_r") await h.bridge.resumeHandoffAfterManual("job_queue_r", true);
+  }
+  expect(order.slice(0, 5)).toEqual(["job_queue_holder", "job_queue_r", "job_queue_a", "job_queue_r", "job_queue_b"]);
+});
+
+test("a finished sign-in whose tab is gone waits its turn", async () => {
+  const { h, drain } = await returnQueue(["job_queue_holder", "job_queue_a", "job_queue_r"], ["job_queue_r"]);
+  const get = h.tabs.get.bind(h.tabs);
+  h.tabs.get = async (id) => {
+    if (id === 702) throw new Error("No tab with id: 702");
+    return get(id);
+  };
+  expect((await drain()).slice(0, 2)).toEqual(["job_queue_holder", "job_queue_a"]);
+});
+
+for (const stuck of ["assessment", "plan", "revalidation"] as const)
+  test(`a registered provider page whose ${stuck} never answers yields the drive and its late answer has no effect`, async () => {
+    const h = makeHarness();
+    h.deps.adapterSpecs.push({
+      ...PROVIDER_ADAPTER, download: { method: "click", selector: "button.download", requireKind: "article" },
+    });
+    h.deps.permissions.contains = async () => true;
+    const entered = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
+    let plans = 0;
+    let clicks = 0;
+    h.deps.scripting.executeScript = async (injection) => {
+      if (injection.func === assessDrivenPage) {
+        if (stuck === "assessment") { entered.resolve(); await answer.promise; }
+        return [{ result: { kind: "normal" } }];
+      }
+      if (injection.func === planExecution) {
+        plans += 1;
+        if (stuck === "plan" || (stuck === "revalidation" && plans === 2)) { entered.resolve(); await answer.promise; }
+        return plannerResult(injection, { kind: "article" });
+      }
+      if (injection.func === executePlannedPageEffect) { clicks += 1; return [{ result: { ok: true } }]; }
+      return [];
+    };
+    await h.bridge.start();
+    await h.port.inbound(helloAck());
+    const [id, peer] = ["job_stuck_page", "job_after_stuck_page"];
+    const offer = jobOffer(id) as { payload: Record<string, unknown> };
+    offer.payload["requires_auth"] = false;
+    await h.port.inbound(offer);
+    const tab = trackedTab(h, id);
+    await h.port.inbound(noSignInOffer(peer));
+    const from = h.timers.length;
+    const landing = h.tabs.completeNavigation(tab, `https://${PROVIDER_HOST}/stable/article`);
+    await entered.promise;
+    await settle();
+    expect(driving(h)).toEqual([id]);
+    h.clock.now += 25_000;
+    for (const timer of h.timers.slice(from).filter((t) => t.ms >= 20_000 && t.ms <= 35_000)) await timer.fn();
+    await landing;
+    await settle();
+    expect(driving(h)).toEqual([peer]);
+    expect(findByJob(h.backend.store, id)).toMatchObject({ tab_id: tab, parked_with_tab: true });
+    answer.resolve();
+    await settle();
+    expect(clicks).toBe(0);
+    expect(h.tabs.removed).not.toContain(tab);
+  });
+
+test("an adapter effect that the page refuses yields the drive when no article agent can take it", async () => {
+  const h = makeHarness();
+  h.deps.adapterSpecs.push({
+    ...PROVIDER_ADAPTER, download: { method: "click", selector: "button.download", requireKind: "article" },
+  });
+  h.deps.permissions.contains = async () => true;
+  h.deps.scripting.executeScript = async (injection) => {
+    if (injection.func === assessDrivenPage) return [{ result: { kind: "normal" } }];
+    if (injection.func === planExecution) return plannerResult(injection, { kind: "article" });
+    if (injection.func === executePlannedPageEffect) return [{ result: { ok: false, why: "target changed" } }];
+    return [];
+  };
+  await h.bridge.start();
+  await h.port.inbound(helloAck());
+  const offer = jobOffer("job_refused_effect") as { payload: Record<string, unknown> };
+  offer.payload["requires_auth"] = false;
+  await h.port.inbound(offer);
+  await h.port.inbound(noSignInOffer("job_after_refusal"));
+  const tab = trackedTab(h, "job_refused_effect");
+  await h.tabs.completeNavigation(tab, `https://${PROVIDER_HOST}/stable/article`);
+  await settle();
+  expect(driving(h)).toEqual(["job_after_refusal"]);
+  expect(h.tabs.removed).not.toContain(tab);
 });
