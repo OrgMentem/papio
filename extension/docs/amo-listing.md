@@ -118,12 +118,10 @@ contains the human-readable inputs. To reproduce the exact bundle:
    plus `dist/{background,options,popup}.js`, HTML shells, and `icons/`). The
    submitted XPI is packaged from `firefox/`.
 
-`SOURCE_REVISION` holds the source commit that the submitted background script
-names, with `_dirty` added if the source differed from that commit. The archive
-always holds the source that was built. The add-on reports this value to the
-local *papio* app so that a problem can be matched to a build. Without the
-variable the build still succeeds, but `firefox/dist/background.js` differs
-from the submitted file in that one value.
+`SOURCE_REVISION` names the commit that the background script reports to
+the local *papio* app. The submission script rejects builds with uncommitted
+changes to the extension inputs. If the archive includes `SOURCE_REVISION`,
+omitting the variable changes the revision in `firefox/dist/background.js`.
 
 The build is deterministic and requires no network access. `build.ts` bundles
 `src/*.ts` into plain browser JavaScript; the Firefox background is a classic

@@ -869,6 +869,8 @@ func queuedReservationLapsed(events []job.EventRecord, openSeq int64, cutoff tim
 	released, reserved := false, false
 	for _, event := range slices.Backward(events) {
 		switch {
+		case event.Kind == "browser.queue_hold":
+			continue // A queue diagnostic is not a new drive or sign-in.
 		case event.Seq > openSeq && !released && reservationDeadline(event):
 			released = true
 		case event.Seq > openSeq && released && !reserved && event.Kind == job.AuthenticationClaimReservedEvent:

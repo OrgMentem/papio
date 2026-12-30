@@ -853,6 +853,137 @@ ${Array.from({ length: n + 1 }, (_, i) => `<a href="/issue/${i}">Issue ${i}</a>`
   await h.settle();
 });
 
+/** A results page with no page number: a heading, `fixed` links that never
+ * change, article links and "Next". */
+const results = (titles: readonly string[], fixed: number) => `<h1>Results</h1><p>Articles in this collection.</p>
+${Array.from({ length: fixed }, (_, i) => `<a href="/subject/${i}">Subject ${i}</a>`).join("")}
+${titles.map(title => `<a href="/article/${title}">Study of ${title}</a>`).join("")}<button type="button">Next</button>`;
+const pageOf = (n: number) => ["coast", "forest", "river", "valley"].map(place => `${words[n]}-${place}`);
+/** Answer "Next" with render 1, 2, ... of the list. */
+async function pagedList(fixed: number, render: (n: number) => readonly string[]) {
+  const h = await harness({ html: `<title>Results</title><main>${results(render(0), fixed)}</main>` });
+  const main = h.win.document.querySelector("main")!;
+  let shown = 0;
+  main.addEventListener("click", () => { main.innerHTML = results(render(++shown), fixed); });
+  let frame = await firstDecision(h);
+  let n = 1;
+  const next = async () => {
+    await h.answer(frame, { kind: "click", control: controlID(frame, "Next") });
+    frame = await h.decisionAfterWaits(++n);
+    return observationOf(frame).history.at(-1)!;
+  };
+  const end = async () => {
+    expect(gates(h)).toHaveLength(0);
+    await h.answer(frame, { kind: "blocked", blocker: "other" });
+    await h.settle();
+  };
+  return { h, next, end };
+}
+
+for (const fixed of [0, 20]) test(`Next through result pages of the same size, heading and text is never refused beside ${fixed} fixed links`, async () => {
+  const { h, next, end } = await pagedList(fixed, pageOf);
+  for (let click = 1; click <= 6; click++) {
+    expect(await next()).toMatch(/^click c\d+ -> page changed$/);
+    expect(clicksOf(h)).toBe(click);
+  }
+  await end();
+});
+
+for (const fixed of [0, 20]) test(`Next that replaces only a minority of the links is refused after three tries beside ${fixed} fixed links`, async () => {
+  const { h, next, end } = await pagedList(fixed, n => [...pageOf(0), `${words[n]}-news`]);
+  expect(await next()).not.toContain("progress");
+  expect(await next()).toContain("After one more try this action is refused");
+  expect(await next()).toContain("will not run again here");
+  expect(await next()).toContain(notRun);
+  expect(clicksOf(h)).toBe(3);
+  await end();
+});
+
+for (const fixed of [0, 20]) test(`Next that only alternates between two result pages is a loop beside ${fixed} fixed links`, async () => {
+  const { h, next, end } = await pagedList(fixed, n => pageOf(n % 2));
+  for (let click = 1; click <= 3; click++) expect(await next()).not.toContain("already seen");
+  expect(await next()).toContain("already seen");
+  expect(await next()).toContain("will not run again");
+  expect(await next()).toContain(notRun);
+  expect(clicksOf(h)).toBe(5);
+  await end();
+});
+
+/** goto addresses that differ only in their query and all show the page the
+ * attempt is already on. */
+async function unchangedGotos() {
+  const html = `<title>Example article</title><main><h1>Example article</h1><p>Abstract text.</p></main>`;
+  const h = await harness({ html });
+  const go = async (frame: BrowserMessage, id: string) => {
+    const target = `https://${host}/article/one?id=${id}`;
+    h.sites[target] = html;
+    await h.answer(frame, { kind: "goto", url: target });
+  };
+  return { h, go, frame: await firstDecision(h) };
+}
+
+test("goto addresses that differ only in their query have separate repeat budgets", async () => {
+  const run = await unchangedGotos();
+  const { h, go } = run;
+  let frame = run.frame;
+  for (const [i, id] of ["a", "b", "c", "d", "e"].entries()) {
+    await go(frame, id);
+    frame = await h.decisionAfterWaits(i + 2);
+    expect(observationOf(frame).history.at(-1)).toBe("goto -> no page change");
+  }
+  expect(h.pages.get(tabID)!.location.search).toBe("?id=e");
+  expect(gates(h)).toHaveLength(0);
+  expect(JSON.stringify(h.frames)).not.toContain("?id=");
+  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("goto addresses that differ only in their query have separate tries on a page that churns, and one address still runs out", async () => {
+  const render = (n: number) => `<title>Example article</title><main><h1>Example article</h1><p>Not available.</p>
+<p>Request a${n}f93c0${n}</p></main>`;
+  const h = await harness({ html: render(0) });
+  let n = 0;
+  let frame = await firstDecision(h);
+  const go = async (id: string) => {
+    const target = `https://${host}/article/one?id=${id}`;
+    h.sites[target] = render(++n);
+    await h.answer(frame, { kind: "goto", url: target });
+    frame = await h.decisionAfterWaits(n + 1);
+    return observationOf(frame).history.at(-1)!;
+  };
+  for (const id of ["a", "b", "c", "d", "e"]) {
+    expect(await go(id)).toBe("goto -> page changed");
+    expect(h.pages.get(tabID)!.location.search).toBe(`?id=${id}`);
+  }
+  expect(await go("a")).toContain("After one more try this action is refused");
+  expect(await go("a")).toContain("will not run again here");
+  // An address not used yet still runs, and does not free the refused one.
+  expect(await go("f")).toBe("goto -> page changed");
+  expect(await go("a")).toContain(notRun);
+  expect(h.pages.get(tabID)!.location.search).toBe("?id=f");
+  expect(gates(h)).toHaveLength(0);
+  expect(JSON.stringify(h.frames)).not.toContain("?id=");
+  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("a cycle of goto addresses that changes nothing ends at the third use of one address", async () => {
+  const run = await unchangedGotos();
+  const { h, go } = run;
+  let frame = run.frame;
+  for (const [i, id] of ["a", "b", "a", "b"].entries()) {
+    await go(frame, id);
+    frame = await h.decisionAfterWaits(i + 2);
+    const line = observationOf(frame).history.at(-1)!;
+    if (i < 2) expect(line).toBe("goto -> no page change");
+    else expect(line).toContain("Another unchanged repeat ends this attempt");
+  }
+  await go(frame, "a");
+  await h.settle();
+  expect(gates(h).map(gate => gate.payload["gate"])).toEqual(["budget_exhausted"]);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(5);
+});
+
 test("controls that share a label have their own tries on a page that churns", async () => {
   const render = (n: number) => `<h1>Example article</h1><p>Abstract text.</p><p>Today: ${words[n]}</p>
 ${`<button type="button">Details</button>`.repeat(3)}`;

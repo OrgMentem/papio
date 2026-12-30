@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -13,8 +14,15 @@ import (
 
 	"papio/internal/api"
 	"papio/internal/bench"
+	"papio/internal/bootstrap"
+	"papio/internal/config"
+	"papio/internal/drive"
+	"papio/internal/ipc"
 	"papio/internal/job"
+	"papio/internal/protocol"
 	"papio/internal/store"
+	"papio/internal/store/storetest"
+	paperwork "papio/internal/work"
 )
 
 var stageStart = time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -347,6 +355,100 @@ func TestMeasurementJoinsCorrectedJob(t *testing.T) {
 	checkMeasurement(t, run(), Measurement{
 		StageMS: map[string]int64{stageQueue: 30, stageDiscovery: 70}, Partial: true,
 	})
+}
+
+// One retry command writes several events. Each command must count once, on
+// the first DOI retry and on the later retry that an adapter upgrade permits.
+func TestMeasurementCountsEachPublisherRetryOnce(t *testing.T) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Default()
+	cfg.AccessMode = config.ModeDelegated
+	cfg.Browser.OpenURLBase = "https://resolver.example.edu/openurl"
+	cfg.DataDir = storetest.DataDir(t)
+	cfg.Browser.AdoptionRoot = filepath.Join(cfg.DataDir, "adoptions")
+	system, err := bootstrap.New(ctx, cfg)
+	check(err)
+	t.Cleanup(func() { _ = system.Close() })
+	router := api.Router(system)
+	call := func(method string, params map[string]any) {
+		t.Helper()
+		raw, err := json.Marshal(params)
+		check(err)
+		if _, rpcErr := router.Handle(ctx, ipc.Request{Method: method, Params: raw}); rpcErr != nil {
+			t.Fatalf("%s: %+v", method, rpcErr)
+		}
+	}
+	// The browser already has a newer adapter than the one that refuses below.
+	call("browser.sync", map[string]any{
+		"session_id": "aaaabbbbccccddddeeeeffff00001111",
+		"messages": []any{map[string]any{
+			"protocol": protocol.BrowserProtocolVersion, "type": "hello", "msg_id": "retry-hello", "seq": 0,
+			"payload": map[string]any{
+				"extension_version": "0.21.0", "adapter_versions": map[string]string{"proquest": "1.0.1"},
+				"features": []string{protocol.InstitutionalMaterializationFeature, protocol.EffectPermitFeature},
+			},
+		}},
+	})
+
+	js := system.Jobs
+	id, err := js.CreateRequest(ctx, "wr-retry", paperwork.Work{DOI: "10.1000/retry"}, "", "",
+		job.Policy{AccessMode: config.ModeDelegated, DesiredVersion: "any"}, nil, job.PrincipalCLI)
+	check(err)
+	check(js.Transition(ctx, id, job.StateQueued, job.StateResolving, nil))
+	check(js.RecordEvent(ctx, id, "browser.provider_outcome", map[string]any{
+		"outcome": "wrong_work", "adapter_id": "proquest", "adapter_version": "1.0.0",
+	}))
+	check(js.ParkWithHumanAction(ctx, id, job.StateResolving, job.StateAwaitingHuman, "manual_download", "different work", nil,
+		job.Access(true, "landing_page"), job.WithHumanActionDiagnosis(job.DiagnosisReasonWrongWork)))
+	openAction := func() job.HumanAction {
+		t.Helper()
+		actions, err := js.ListOpenHumanActionsForJobs(ctx, []string{id})
+		check(err)
+		if len(actions) != 1 {
+			t.Fatalf("open actions = %+v, want one", actions)
+		}
+		return actions[0]
+	}
+	retry := func() {
+		t.Helper()
+		action := openAction()
+		call("actions.retry_publisher", map[string]any{"action_id": action.ID, "expected_revision": action.Revision})
+	}
+	checkActions := func(want map[string]int) {
+		t.Helper()
+		events, err := js.Events(ctx, id)
+		check(err)
+		d := detailFor(id, job.StateAwaitingHuman, "")
+		d.Events = events
+		if got := measureJob(&d).Actions; !maps.Equal(got, want) {
+			t.Fatalf("actions = %v, want %v", got, want)
+		}
+	}
+
+	retry()
+	checkActions(map[string]int{actionPublisherRetry: 1})
+
+	// The DOI attempt fails too.
+	_, err = js.S.DB().ExecContext(ctx, `UPDATE human_actions SET status='resolved' WHERE id=?`, openAction().ID)
+	check(err)
+	_, err = js.OpenHumanAction(ctx, id, "manual_download", job.PublisherHandoffDetail+"\nstill wrong",
+		job.Access(true, "landing_page"), job.WithHumanActionDiagnosis(job.DiagnosisReasonWrongWork))
+	check(err)
+	retry()
+	if job.IsPublisherHandoff(openAction()) {
+		t.Fatal("the second retry did not take the adapter-upgrade path")
+	}
+	checkActions(map[string]int{actionPublisherRetry: 2})
+
+	// A separate open is a command of its own.
+	drive.RecordHandoffOpened(ctx, js, []string{id}, job.PrincipalCLI)
+	checkActions(map[string]int{actionPublisherRetry: 2, actionHandoffOpen: 1})
 }
 
 // The daemon's own writer must produce the keys that the stages read.

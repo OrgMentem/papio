@@ -57,10 +57,51 @@ test("a terminal failure is named by the page and leaves nothing to do", () => {
   const tab = { url: idp, title: "Login Service" };
   expect(signInPageFailed(observed({ text: ["Authentication failed"] }), tab)).toBe(true);
   expect(signInPageFailed(observed({ text: ["Something went wrong"] }), { ...tab, title: "Login Service - Error" })).toBe(true);
+  const errorTab = { ...tab, title: "Login Service - Error" };
+  expect(signInPageFailed(observed({ text: ["Sorry, there was a problem logging you in. Contact the help desk."] }), errorTab)).toBe(true);
+  expect(signInPageFailed(observed({ text: ["Please wait while we are logging you in."] }), errorTab)).toBe(false);
   expect(signInPageFailed(observed({ text: ["Authentication failed"], controls: [control("button", "Try again")] }), tab)).toBe(false);
   expect(signInPageFailed(observed({ text: ["Authentication failed"], has_password: true }), tab)).toBe(false);
   expect(signInPageFailed(observed(), { ...tab, title: "Login Service - Error" })).toBe(false);
   expect(signInPageFailed(observed({ text: ["Choose a method"] }), tab)).toBe(false);
+});
+
+test("reported trouble on an error page outweighs its progress wording", () => {
+  const error = { url: idp, title: "Login Service - Error" };
+  for (const line of [
+    "An error occurred while logging you in.",
+    "An error has occurred. Please wait and try again.",
+    "A problem occurred while signing you in. If the problem persists, contact the help desk.",
+    "We are having trouble logging you in.",
+    "We ran into some trouble. Please wait a few minutes.",
+    "Something went wrong while completing your sign-in.",
+    "We could not complete your request. Please wait and try again.",
+  ]) {
+    expect(signInPageFailed(observed({ text: [line] }), error), line).toBe(true);
+    expect(signInPageReplaceable(observed({ text: [line] }), error), line).toBe(true);
+  }
+  expect(signInPageFailed(observed({ text: ["Please wait", "An error occurred"] }), error)).toBe(true);
+});
+
+test("a relay, an approval, a credential and a challenge still hold on an error page", () => {
+  const error = { url: idp, title: "Login Service - Error" };
+  for (const line of [
+    "You are being redirected. If you have trouble, select Continue.",
+    "Please wait while we are logging you in. Trouble signing in? Contact the help desk.",
+    "Redirecting. Having problems signing in, contact the help desk.",
+    "Please wait. Do not refresh this page, to avoid errors.",
+    "Please wait. Should an error occur, contact the help desk.",
+  ]) expect(signInPageFailed(observed({ text: [line] }), error), line).toBe(false);
+  const text = ["An error occurred while logging you in."];
+  for (const page of [
+    observed({ text: [...text, "Approve the sign-in to continue."] }),
+    observed({ text, has_password: true }),
+    observed({ text, controls: [control("textbox", "One-time code")] }),
+    observed({ text, controls: [control("button", "Continue")] }),
+    observed({ text, gate: "challenge_required" }),
+  ]) expect(signInPageReplaceable(page, error)).toBe(false);
+  // Without a recognized error page, the wording alone is no proof.
+  expect(signInPageFailed(observed({ text }), { ...error, title: "Login Service" })).toBe(false);
 });
 
 test("a fresh route replaces an unread page only on the stale-request title, and never a challenge or a prompt", () => {

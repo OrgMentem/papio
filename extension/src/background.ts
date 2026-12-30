@@ -24375,8 +24375,8 @@ export class Bridge {
     const history: string[] = [];
     let pending = undefined as { key: string; view: View } | undefined;
     // Count unchanged dispatches per action and control since the last
-    // change to the bound document.
-    let acted: string | undefined;
+    // change to the bound document. Keep the key private: it includes the full URL.
+    let acted: { key: string; kind: AgentActionV2["kind"] } | undefined;
     const stalls = new Map<string, number>();
     // The same question for pages that never come back exactly as they were.
     const progress = new AgentProgress();
@@ -24406,7 +24406,7 @@ export class Bridge {
     // scroll and `done` are not such actions and renew no waits.
     const acting = (step: string): void => {
       waits = 0;
-      if (acted !== undefined) progress.dispatched(acted);
+      if (acted !== undefined) progress.dispatched(acted.key, acted.kind);
       leave(step);
     };
     const stopAt = (gate: AgentGateName, next: AgentV2FollowUp = "failed", blocked?: AgentV2Stop["blocked"],
@@ -25156,8 +25156,8 @@ export class Bridge {
         }
         // The repeat bound: the action the model chose last left the bound
         // document as it was (same tab, host and path, and view).
-        const repeats = acted === undefined ? 0 : (stalls.get(acted) ?? 0) + 1;
-        if (acted !== undefined) stalls.set(acted, repeats);
+        const repeats = acted === undefined ? 0 : (stalls.get(acted.key) ?? 0) + 1;
+        if (acted !== undefined) stalls.set(acted.key, repeats);
         if (repeats >= AGENT_V2_REPEAT_LIMIT) {
           stopAt("budget_exhausted", "failed", undefined, { detail: AGENT_V2_REPEAT_DETAIL });
           return;
@@ -25279,7 +25279,7 @@ export class Bridge {
           record(`${action.kind}${action.control === undefined ? "" : ` ${action.control}`} -> not run: it led nowhere new before. Choose a different action.`);
           continue;
         }
-        acted = chosen;
+        acted = { key: chosen, kind: action.kind };
         waited = action.kind === "wait";
         if (!(await dispatch(action, observation))) return;
       }

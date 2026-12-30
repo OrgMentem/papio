@@ -26,6 +26,6 @@ func retryPublisher(ctx context.Context, raw json.RawMessage, system *bootstrap.
 	if err != nil {
 		return failure(err)
 	}
-	drive.RecordHandoffOpened(ctx, system.Jobs, []string{id}, PrincipalFrom(ctx))
+	drive.RecordPublisherRetryOpened(ctx, system.Jobs, id, PrincipalFrom(ctx))
 	return marshal(SubmitResult{JobID: id})
 }

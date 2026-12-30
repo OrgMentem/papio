@@ -270,7 +270,9 @@ func checkExtensionRevision(ctx context.Context, caller livecohort.Caller, expec
 	}
 
 	var list struct {
-		Sessions []browser.SessionSummary `json:"sessions"`
+		Sessions     []browser.SessionSummary `json:"sessions"`
+		DeniedHellos int                      `json:"denied_hellos"`
+		Takeovers    int                      `json:"takeovers"`
 	}
 	if err := caller.Call(ctx, "browser.sessions_v3", struct{}{}, &list); err != nil {
 		return "", fmt.Errorf("cannot read the extension revision: %w", err)

@@ -36,6 +36,11 @@ const PublisherFirstHandoffDetail = PublisherHandoffDetail + "\npackaged publish
 // drive epoch instead of inheriting the finished DOI attempt's.
 const PublisherFirstFallbackReason = "publisher_first_fallback"
 
+// PublisherRetryCommand is the event detail "command" of records that belong
+// to one explicit publisher retry but have a kind or reason other paths share:
+// the adapter-upgrade job.retry_requested and the retry's own handoff.opened.
+const PublisherRetryCommand = "publisher_retry"
+
 // FallBackFromPublisherFirstHandoff resolves an open publisher-first handoff
 // and opens a fresh institutional handoff (its own creation time, so offer
 // pacing does not age it by the publisher attempt) and starts the next
@@ -231,14 +236,17 @@ func (js *Store) RetryPublisherHandoff(ctx context.Context, actionID, revision i
 	if _, err := js.OpenHumanActionTx(ctx, tx, jobID, "openurl_handoff", handoffDetail, now, Access(requiresAuth, "landing_page")); err != nil {
 		return "", err
 	}
-	reason := "explicit_publisher_retry"
-	if publisherRetried {
-		reason = "adapter_upgraded"
-	}
-	detail, _ := json.Marshal(map[string]any{
-		"reason": reason, "action_id": actionID, "action_revision": revision,
+	eventDetail := map[string]any{
+		"reason": "explicit_publisher_retry", "action_id": actionID, "action_revision": revision,
 		"adapter_id": adapterID, "old_adapter_version": previousVersion, "new_adapter_version": currentVersion,
-	})
+	}
+	if publisherRetried {
+		// No browser.publisher_retry_requested follows, so this event is the
+		// only record of the command.
+		eventDetail["reason"] = "adapter_upgraded"
+		eventDetail["command"] = PublisherRetryCommand
+	}
+	detail, _ := json.Marshal(eventDetail)
 	if !publisherRetried {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO events(job_id,at,kind,detail_json) VALUES(?,?,?,?)`,
 			jobID, now, "browser.publisher_retry_requested", string(detail)); err != nil {

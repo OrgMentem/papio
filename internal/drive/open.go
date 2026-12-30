@@ -115,6 +115,17 @@ func RediscoverManualDownloads(ctx context.Context, jobs *job.Store, openURLBase
 // A failed write is dropped: the tabs are already open, and losing an audit line
 // must not turn a completed handoff into a reported error.
 func RecordHandoffOpened(ctx context.Context, jobs *job.Store, jobIDs []string, principal job.Principal) {
+	recordHandoffOpened(ctx, jobs, jobIDs, principal, "")
+}
+
+// RecordPublisherRetryOpened records the open that is part of an explicit
+// publisher retry. It names that command, so an audit does not count the
+// retry again as a separate `papio actions open`.
+func RecordPublisherRetryOpened(ctx context.Context, jobs *job.Store, jobID string, principal job.Principal) {
+	recordHandoffOpened(ctx, jobs, []string{jobID}, principal, job.PublisherRetryCommand)
+}
+
+func recordHandoffOpened(ctx context.Context, jobs *job.Store, jobIDs []string, principal job.Principal, command string) {
 	if jobs == nil || len(jobIDs) == 0 {
 		return
 	}
@@ -132,6 +143,9 @@ func RecordHandoffOpened(ctx context.Context, jobs *job.Store, jobIDs []string, 
 		}
 		if consumer, ok := consumers[jobID]; ok {
 			detail["consumer"] = consumer
+		}
+		if command != "" {
+			detail["command"] = command
 		}
 		_ = jobs.RecordEvent(ctx, jobID, HandoffOpenedEvent, detail)
 	}

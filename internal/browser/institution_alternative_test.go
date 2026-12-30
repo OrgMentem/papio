@@ -186,29 +186,82 @@ func TestPageFailureKeepsInstitution(t *testing.T) {
 }
 
 // Two institutions can share one resolver host. The next one still needs its
-// own drive tuple and must not inherit the ended route's latch.
+// own drive tuple, whether a poll or an explicit open offers it, even after the
+// ended route's drive started and settled. Its own drive then counts as spent.
 func TestNextInstitutionGetsAFreshDrive(t *testing.T) {
-	b, jobs, _, _ := newBridgeWithHoldingsAndZotio(t, nil, nil, func(cfg *config.Config) {
-		cfg.Browser.OpenURLBase = "https://shared.example.edu/first"
-		cfg.Browser.Resolvers = map[string]config.Institution{"a": {OpenURLBase: "https://shared.example.edu/second"}}
-	})
-	b.svc.ResolverAvailability = b.ResolverAvailability
-	id := automaticHandoff(t, b, "")
-	runSync(t, b, routeEpochHello(t))
-	first, _ := offeredGenericEpoch(t, b, jobs, id)
-	if err := b.outcome(t.Context(), id, "wrong-work", &protocol.ProviderOutcomePayload{Outcome: "wrong_work"}); err != nil {
-		t.Fatal(err)
-	}
-	wantResolver(t, b, id, "a")
-	row, err := jobs.Get(t.Context(), id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if latched, err := b.browserOfferLatched(t.Context(), *row, openHandoffAction(t, jobs, id)); err != nil || latched {
-		t.Fatalf("next institution latched=%t err=%v", latched, err)
-	}
-	second, _ := offeredGenericEpoch(t, b, jobs, id)
-	if second.DriveAttemptID == first.DriveAttemptID || !strings.HasPrefix(second.OpenURL, "https://shared.example.edu/second?") {
-		t.Fatalf("next institution offer = %+v, want its own URL and a fresh drive", second)
+	for _, explicit := range []bool{false, true} {
+		name := "poll"
+		if explicit {
+			name = "explicit open"
+		}
+		t.Run(name, func(t *testing.T) {
+			b, _, _, _ := newBridgeWithHoldingsAndZotio(t, nil, nil, func(cfg *config.Config) {
+				cfg.Browser.OpenURLBase = "https://shared.example.edu/first"
+				cfg.Browser.Resolvers = map[string]config.Institution{"a": {OpenURLBase: "https://shared.example.edu/second"}}
+			})
+			b.svc.ResolverAvailability = b.ResolverAvailability
+			id := automaticHandoff(t, b, "")
+
+			// drive starts and settles the generic epoch that an offer carries.
+			drive := func(msgs []*protocol.BrowserMessage) *protocol.JobOfferPayload {
+				t.Helper()
+				msg := firstOfType(msgs, protocol.MsgJobOffer)
+				if msg == nil {
+					t.Fatal("no job offer")
+				}
+				offer := msg.Payload.(*protocol.JobOfferPayload)
+				if offer.DriveAttemptID == "" || offer.DriveOrdinal == nil {
+					t.Fatalf("offer carries no drive epoch: %+v", offer)
+				}
+				if got := startOutcome(t, b, id, &protocol.ProviderDriveEpochStartRequestPayload{
+					DriveAttemptID: offer.DriveAttemptID, Ordinal: *offer.DriveOrdinal,
+					Strategy: offer.DriveStrategy, Revision: offer.DriveRevision,
+				}); got != "started" {
+					t.Fatalf("drive start = %q, want started", got)
+				}
+				frames, err := b.providerDriveEpochResult(t.Context(), id, &protocol.ProviderDriveEpochResultRequestPayload{
+					DriveAttemptID: offer.DriveAttemptID, Ordinal: *offer.DriveOrdinal,
+					Strategy: offer.DriveStrategy, Revision: offer.DriveRevision, Outcome: "html",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := permitOutcome(t, frames); got != "applied" {
+					t.Fatalf("drive result = %q, want applied", got)
+				}
+				return offer
+			}
+			poll := func() []*protocol.BrowserMessage {
+				t.Helper()
+				if explicit {
+					if queued, live, err := b.FocusHandoffs(t.Context(), []string{id}); err != nil || !live || queued != 1 {
+						t.Fatalf("explicit open: queued=%d live=%t err=%v", queued, live, err)
+					}
+				}
+				msgs, _ := runSync(t, b)
+				return msgs
+			}
+
+			msgs, _ := runSync(t, b, routeEpochHello(t))
+			first := drive(msgs)
+			if err := b.outcome(t.Context(), id, "wrong-work", &protocol.ProviderOutcomePayload{Outcome: "wrong_work"}); err != nil {
+				t.Fatal(err)
+			}
+			wantResolver(t, b, id, "a")
+
+			msgs = poll()
+			if explicit && firstOfType(msgs, protocol.MsgHandoffFocus) == nil {
+				t.Fatal("explicit open sent no focus")
+			}
+			second := drive(msgs)
+			if second.DriveAttemptID == first.DriveAttemptID || !strings.HasPrefix(second.OpenURL, "https://shared.example.edu/second?") {
+				t.Fatalf("next institution offer = %+v, want its own URL and a fresh drive", second)
+			}
+
+			delete(b.offered, id)
+			if firstOfType(poll(), protocol.MsgJobOffer) != nil {
+				t.Fatal("the next institution's spent drive was offered again")
+			}
+		})
 	}
 }

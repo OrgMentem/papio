@@ -76,6 +76,10 @@ VERSION=$(python3 -c "import json; print(json.load(open('manifest.json'))['versi
 # no repository to derive it from, so the archive carries the same value. Pass
 # it to the build explicitly: build.ts then refuses a checkout that has moved.
 REVISION=$(bun run build.ts --print-revision)
+if [[ $REVISION == *_dirty ]]; then
+  echo "error: commit the extension build inputs before submitting to AMO" >&2
+  exit 1
+fi
 if [[ -n $REVISION ]]; then
   export PAPIO_EXTENSION_REVISION="$REVISION"
 fi

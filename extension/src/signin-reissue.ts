@@ -53,6 +53,10 @@ const CODE_PROMPT = /\b(?:one[- ]time (?:pass(?:code|word)|code|pin)|(?:verifica
 const APPROVAL_PROMPT = /\b(?:approve (?:the |this |your )?(?:sign|log)[- ]?in|(?:push|notification) (?:was |has been )?sent|sent (?:you )?a (?:push|notification)|check your (?:phone|mobile device|authenticator)|open your (?:\w+ )?authenticator|duo push|(?:tap|insert|use) your (?:security key|passkey))\b/i;
 const RELAY = /\b(?:redirecting|(?:be|being) redirected|please wait|(?:signing|logging) (?:you )?in|(?:completing|continuing) (?:your )?(?:sign|log)[- ]?in|browser does not support javascript)\b/i;
 const FAILURE = /\b(?:stale request|request (?:has )?expired|authentication failed|too many redirects|invalid (?:saml )?(?:response|assertion))\b/i;
+/** Help and conditions name a problem without saying that one happened: "If you
+ * have trouble, select Continue", "Trouble signing in?". */
+const HYPOTHETICAL = /[^.!?]*\?|\b(?:if|in case|in the event|should (?:you|an?|any|the|this)|(?:may|might) (?!have\b))\b[^.!?]*|(?<=^\s*|[.!?]\s*)having\b[^.!?]*/gi;
+const TROUBLE = /(?<!\b(?:no|not|any|without|avoid|prevent|report|for) (?:an? |any )?)\b(?:errors?|problems?|troubles?|difficult(?:y|ies)|(?:an|some|technical) issues?)\b(?! (?:may|might|can|could) (?!have\b))|\bwent wrong\b|\b(?:unable to|could not|couldn[’']t|cannot|can[’']t|failed to) (?:be )?(?:complete|process|log|sign|verify|authenticate)/i;
 
 /** A path that names a sign-in step on any host. */
 export function isSignInStepURL(rawURL: string): boolean {
@@ -97,16 +101,22 @@ export function signInPageRelays(page: AgentPageObservation): boolean {
   const controls = page.controls.filter((control) => !control.disabled && control.role !== "link");
   if (controls.length > 1 || controls.some((control) => control.role !== "button")) return false;
   const text = page.text.join(" ");
-  return text === "" ? page.controls.length === controls.length : text.length <= 600 && RELAY.test(text);
+  if (text === "") return page.controls.length === controls.length;
+  // “There was a problem logging you in” describes a failure, not progress.
+  return text.length <= 600 && RELAY.test(text) &&
+    !/\b(?:problem|error|difficulty) (?:while )?(?:logging|signing) (?:you )?in\b/i.test(text);
 }
 
 /** A page that names a terminal sign-in failure and leaves the person nothing
- * to do. A silent page can be a relay or a second factor, so it is no proof. */
+ * to do. A silent page can be a relay or a second factor, so it is no proof.
+ * On a recognized error page, reported trouble outweighs progress wording:
+ * "An error occurred while logging you in" is not a relay. */
 export function signInPageFailed(page: AgentPageObservation, tab: TabInfo, proxyOrigin?: string): boolean {
   if (tab.url === undefined || page.gate || page.controls.some((control) => !control.disabled && control.role !== "link") ||
       signInPagePrompts(page, tab.url, proxyOrigin)) return false;
   return FAILURE.test(tab.title ?? "") || page.text.some((line) => FAILURE.test(line)) ||
-    (detectAuthFailure(tab.url, tab.title) !== undefined && page.text.length > 0 && !signInPageRelays(page));
+    (detectAuthFailure(tab.url, tab.title) !== undefined && page.text.length > 0 &&
+      (!signInPageRelays(page) || page.text.some((line) => TROUBLE.test(line.replace(HYPOTHETICAL, " ")))));
 }
 
 /** Whether a fresh route may replace the page the tab shows now. The stale

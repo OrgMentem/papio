@@ -320,10 +320,15 @@ func recordedAction(kind string, d map[string]any) string {
 		if d["reason"] == "explicit_retry" && d["retry_budget_reset"] == true {
 			return actionExplicitRetry
 		}
+		// A repeated publisher retry after an adapter upgrade has only this record.
+		if d["command"] == job.PublisherRetryCommand {
+			return actionPublisherRetry
+		}
 	case "browser.publisher_retry_requested":
 		return actionPublisherRetry
 	case "handoff.opened":
-		if d["principal"] == string(job.PrincipalCLI) {
+		// A publisher retry opens its own handoff and was counted when requested.
+		if d["principal"] == string(job.PrincipalCLI) && d["command"] != job.PublisherRetryCommand {
 			return actionHandoffOpen
 		}
 	}

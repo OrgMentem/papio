@@ -60,7 +60,7 @@ func (d revisionDaemon) Call(_ context.Context, method string, _, out any) error
 		out.(*api.DaemonStatusResult).Version = d.version
 		return nil
 	case method == "browser.sessions_v3" && d.sessions != "":
-		return json.Unmarshal([]byte(d.sessions), out)
+		return ipc.DecodeResult([]byte(d.sessions), out)
 	}
 	return &ipc.RemoteError{Code: "unknown_method", Message: method}
 }
@@ -80,7 +80,7 @@ func TestCheckExtensionRevision(t *testing.T) {
 		return string(data)
 	}
 	list := func(sessions ...string) string {
-		return `{"sessions":[` + strings.Join(sessions, ",") + `]}`
+		return `{"denied_hellos":1,"takeovers":2,"sessions":[` + strings.Join(sessions, ",") + `]}`
 	}
 	good := list(session(true, "page_capture_v1", "build_"+commit))
 	for _, tc := range []struct {

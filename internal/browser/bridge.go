@@ -14679,8 +14679,9 @@ func browserOfferHostMatches(offerHosts []string, latchHost string) bool {
 // providerDriveEpochSuppressed reports whether a generic epoch is already
 // started or terminal. A merely offered tuple still needs its job_offer frame
 // after a daemon/extension hello; suppressing that frame would strand legacy
-// ordinary handoffs. An open-access alternative is a new attempt: an epoch of
-// an earlier route on the same host says nothing about it.
+// ordinary handoffs. An open-access alternative or another institution is a
+// new attempt: an epoch of an earlier route on the same host says nothing
+// about it.
 func providerDriveEpochSuppressed(events []map[string]any, domain string) bool {
 	domain = strings.TrimSpace(domain)
 	if domain == "" {
@@ -14698,7 +14699,8 @@ func providerDriveEpochSuppressed(events []map[string]any, domain string) bool {
 		)
 		switch event["kind"] {
 		case "job.retry_requested":
-			if stringDetail(detail, "reason") == job.OAAlternativeReason {
+			switch stringDetail(detail, "reason") {
+			case "resolver_fallback", job.OAAlternativeReason:
 				current, started, result, successor = "", false, false, false
 			}
 		case "browser.provider_drive_epoch_offered":

@@ -399,6 +399,9 @@ func TestPacerQueuedFocusReservationDeadline(t *testing.T) {
 				disposition = "driving"
 			}
 			record("browser.job_accept", map[string]any{"disposition": disposition})
+			if mode == "late peer" {
+				record("browser.queue_hold", map[string]any{"reason": "session_evidence"})
+			}
 			h.run()
 			reserved := time.Now()
 			h.appendEventAt(id, job.AuthenticationClaimReservedEvent, reserved)
@@ -406,6 +409,9 @@ func TestPacerQueuedFocusReservationDeadline(t *testing.T) {
 				"reason": job.ClaimReleaseReservationDeadline, "state": "reserved",
 				"bound": true, "effect_in_flight": mode == "effect",
 			})
+			if mode == "late peer" {
+				record("browser.queue_hold", map[string]any{"reason": "drive_slot"})
+			}
 			h.clock = reserved.Add(h.pacer.Config.Drive.EffectiveSignInWait() - time.Second)
 			if h.status().InFlight == nil {
 				t.Fatal("released the focus inside the sign-in wait")
