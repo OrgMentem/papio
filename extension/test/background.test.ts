@@ -26554,6 +26554,54 @@ describe("generic settled-unknown acquisition", () => {
       expect(h.tabs.removed).not.toContain(tab);
     });
 
+  for (const [file, mime] of [["PDF", "application/pdf"], ["HTML page", "text/html"], ["image", "image/png"]] as const)
+    for (const reply of ["times out", "fails", "is applied"] as const)
+      test(`a finished generic ${file} yields the drive when its result reply ${reply}`, async () => {
+        const h = makeHarness();
+        const id = "job_generic_finished";
+        const peer = "job_after_finished";
+        await reachUnknown(h, id, "delegated", {
+          evidence: ["e0:citation-doi=exact"],
+          candidates: [{
+            strategy_id: "generic-citation-pdf/1", strategy_version: "1",
+            url: "https://www.jstor.org/download/paper.pdf",
+          }],
+        });
+        expect(h.downloads.started).toHaveLength(1);
+        await h.port.inbound(noSignInOffer(peer));
+        expect(driving(h)).toEqual([id]);
+        const asked = Promise.withResolvers<void>();
+        const answer = Promise.withResolvers<void>();
+        stubCorrelatedRequests(h.bridge, async (...args: unknown[]) => {
+          const payload = (args[1] ?? {}) as Record<string, unknown>;
+          if (args[0] === "provider_drive_epoch_result_request") {
+            asked.resolve();
+            await answer.promise;
+            if (reply === "times out") return { kind: "timeout" };
+            if (reply === "fails") return { kind: "response", payload: { ...payload, outcome: "error" } };
+          }
+          return { kind: "response", payload: { ...payload, outcome: "applied" } };
+        });
+        h.downloads.items.set(901, {
+          id: 901, state: "complete", mime, fileSize: 12_345,
+          filename: "/Users/test/Downloads/papio/job_generic_finished/paper.pdf",
+          url: "https://www.jstor.org/download/paper.pdf",
+        });
+        const finished = h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+        await asked.promise;
+        await settle();
+        // The effect is not settled yet, so no other paper may start.
+        expect(driving(h)).toEqual([id]);
+        answer.resolve();
+        await finished;
+        await settle();
+        expect(driving(h)).toEqual([peer]);
+        expect(h.downloads.started).toHaveLength(1);
+        // Only an acknowledged PDF is reported as this drive's file.
+        expect(h.frames().filter((f) => f.type === "download_complete" && f.job_id === id))
+          .toHaveLength(file === "PDF" && reply === "is applied" ? 1 : 0);
+      });
+
   test("identity revalidation failure stops generic execution without a download", async () => {
     const h = makeHarness();
     let plans = 0;

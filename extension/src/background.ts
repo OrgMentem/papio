@@ -27605,6 +27605,8 @@ export class Bridge {
         observation.payload?.["outcome"] === "applied";
       if (outcome === "not_pdf" && acknowledged) {
         await this.advanceGenericCandidate(owner.job_id, track.generic);
+        // The successor needs a new offer. Do not hold the queue for it.
+        await this.parkFinishedDrive(owner.job_id, downloadDrive);
         return;
       }
       await this.retainGenericCandidate(owner.job_id, track.generic);
@@ -27616,6 +27618,8 @@ export class Bridge {
         await this.emitGenericUnknown(owner.job_id,
           agentSkip === undefined ? detail : `${detail}; ${AGENT_FALLBACK_SKIP_DETAIL[agentSkip]}`,
           track.generic.epoch);
+      // Without that outcome nothing else ends this drive.
+      await this.parkFinishedDrive(owner.job_id, downloadDrive);
       return;
     }
     if (track.viewerRefetch !== undefined && (mime === "text/html" || mime === "application/xhtml+xml")) {
@@ -27769,7 +27773,10 @@ export class Bridge {
         result.payload?.["revision"] === track.generic.epoch.revision &&
         result.payload?.["outcome"] === "applied";
       if (!acknowledged) {
+        // The daemon still owns the permit and any adopted file. The transfer
+        // is over, so this tab has no more use for the drive slot.
         await this.retainGenericCandidate(owner.job_id, track.generic);
+        await this.parkFinishedDrive(owner.job_id, downloadDrive);
         return;
       }
       await this.update((s) =>
