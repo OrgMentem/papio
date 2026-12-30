@@ -22,6 +22,10 @@ import (
 // status and both item keys from ONE receipt, never from separate attempts.
 // Neither a duplicate nor a no-op proves a new attachment was delivered.
 func (r *Result) observeImport(detail *api.JobDetailV3) {
+	// Only the explicit plan's own receipt can satisfy an audited import.
+	if r.AuditedImport {
+		return
+	}
 	r.ImportStatus = "opt_out"
 	r.ImportReason = ""
 	r.ZoteroReceipt = false
@@ -216,7 +220,7 @@ func inspectEvidence(ctx context.Context, opts Options, pending []*Result) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	for _, row := range pending {
-		if !row.Outcome.ready() && !row.LateCompletion {
+		if row.VerifiedFullText || row.VerificationNote != "" || (!row.Outcome.ready() && !row.LateCompletion) {
 			continue
 		}
 		switch {
@@ -230,7 +234,7 @@ func inspectEvidence(ctx context.Context, opts Options, pending []*Result) {
 				continue
 			}
 			row.VerifiedFullText = true
-			row.Delivered = row.FolderReceipt || (row.AutoImport && row.ZoteroReceipt)
+			row.Delivered = row.VerifiedDelivery()
 		}
 	}
 }

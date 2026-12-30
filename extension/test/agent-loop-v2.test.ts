@@ -1307,6 +1307,18 @@ test("a daemon that stops returning agent_actions_v2 mid-attempt ends the attemp
   expect(h.of("agent_decide_request_v1")).toHaveLength(0);
 });
 
+test("admission: a planner with no answer leaves the password prompt to the person", async () => {
+  const h = await harness({ adapters: [adapter], plan: () => undefined,
+    html: `<main><h1>Sign in</h1><form><input type="password"><button>Continue</button></form></main>` });
+  await h.classify();
+  await h.started();
+  expect((await h.settle()).payload["outcome"]).toBe("cancelled");
+  expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["credentials_required"]);
+  expect(h.job()?.status).toBe("auth_pending");
+  expect(h.of("agent_decide_request_v2")).toHaveLength(0);
+  expect(h.downloads.started).toHaveLength(0);
+});
+
 test("admission: an adapter effect that refused starts the v2 loop", async () => {
   const h = await harness({ adapters: [downloadAdapter], plan: () => plan("article"), effect: { ok: false, why: "target missing" } });
   await h.classify();
@@ -1314,6 +1326,17 @@ test("admission: an adapter effect that refused starts the v2 loop", async () =>
   await h.decision(1);
   expect(h.counts().effects).toBe(1);
   expect(h.downloads.started).toHaveLength(0);
+});
+
+test("admission: a click with no result may already have run, so the model cannot repeat it", async () => {
+  const click: AdapterSpec = { ...adapter, download: { selector: "a", requireKind: "article", method: "click" } };
+  const h = await harness({ adapters: [click], plan: () => ({ ...plan("article"), method: "click" }) });
+  await h.classify();
+  await flush();
+  expect(h.counts().effects).toBe(1);
+  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+  expect(h.drives().has(jobID)).toBe(false);
+  expect(h.tabs.removed).not.toContain(tabID);
 });
 
 test("admission: an adapter whose effect starts a download stays first and the agent does not start", async () => {

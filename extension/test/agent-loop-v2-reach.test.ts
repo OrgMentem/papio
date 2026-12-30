@@ -172,6 +172,86 @@ test("goto a host papio has no access to is a history line and no navigation", a
   expect(JSON.stringify(h.frames)).not.toContain("SIGNED");
 });
 
+test("a rejected goto and an open of the same link cost one navigation; another signed link still works", async () => {
+  const bad = `https://${other}/paper?sig=EXPIRED`;
+  const good = `https://${other}/paper?sig=RENEWED`;
+  const h = await harness({
+    html: `<main><a href="${bad}">Reader</a><a href="${good}">Other copy</a></main>`,
+    sites: { [good]: "<main><h1>Full paper</h1></main>" },
+  });
+  const update = h.tabs.update.bind(h.tabs);
+  const attempts: string[] = [];
+  h.tabs.update = async (id, props) => {
+    if (props.url) attempts.push(props.url);
+    if (props.url === bad) throw new Error(`Could not load ${bad}`);
+    return update(id, props);
+  };
+  const first = await firstDecision(h);
+  await h.answer(first, { kind: "goto", url: bad });
+  const second = await h.decision(2);
+  expect(history(second)).toEqual(["goto -> the page did not load"]);
+  await h.answer(second, { kind: "open", control: controlID(second, "Reader") });
+  const third = await h.decision(3);
+  expect(history(third).at(-1)).toContain("Choose another link or control");
+  await h.answer(third, { kind: "open", control: controlID(third, "Other copy") });
+  const fourth = await h.decision(4);
+  expect(observationOf(fourth).page).toMatchObject({ host: other, path: "/paper" });
+  expect(attempts).toEqual([bad, good]);
+  expect(JSON.stringify(h.frames)).not.toMatch(/EXPIRED|RENEWED/);
+  await end(h, fourth);
+  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(1);
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
+});
+
+test("a changed article can offer the same failed address again and deliver its attachment", async () => {
+  const h = await harness();
+  const first = await firstDecision(h);
+  const target = `https://${other}/paper.pdf?token=PRIVATE`;
+  let attempts = 0;
+  h.tabs.update = async id => {
+    if (++attempts === 1) throw new Error("Failed to navigate");
+    await h.downloads.onCreated.emit({ id: 950, url: target, startTime: new Date(h.now()).toISOString(), state: "in_progress" });
+    return h.tabs.snapshot(id)!;
+  };
+  await h.answer(first, { kind: "goto", url: target });
+  const second = await h.decision(2);
+  h.win.document.querySelector("p")!.textContent = "Your document is ready.";
+  await h.answer(second, { kind: "wait" });
+  const third = await h.decisionAfterWaits(3);
+  expect(observationOf(third).revision).not.toBe(observationOf(second).revision);
+  await h.answer(third, { kind: "goto", url: target });
+  await until(() => track(h)?.ids.has(950) === true);
+  h.downloads.items.set(950, { id: 950, url: target, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 99, mime: "application/pdf", state: "complete" });
+  const completing = h.downloads.onChanged.emit({ id: 950, state: { current: "complete" } });
+  expect((await h.settle()).payload["outcome"]).toBe("success");
+  await completing;
+  expect(attempts).toBe(2);
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
+  expect(JSON.stringify(h.frames)).not.toContain("PRIVATE");
+});
+
+test("a goto whose browser call has not settled cannot be sent a second time", async () => {
+  const h = await harness();
+  const first = await firstDecision(h);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  h.tabs.update = async id => {
+    entered.resolve();
+    await release.promise;
+    return h.tabs.snapshot(id)!;
+  };
+  await h.answer(first, { kind: "goto", url: `https://${other}/paper` });
+  await entered.promise;
+  await h.expire(20_000);
+  await h.settle();
+  release.resolve();
+  await h.loopEnded();
+  expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["navigation_failed"]);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
+  released(h);
+});
+
 test("back with no earlier page is a history line; back with one binds the earlier document without ending the attempt", async () => {
   const none = await harness();
   const first = await firstDecision(none);

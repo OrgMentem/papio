@@ -3,6 +3,7 @@
 package unpaywall
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,7 @@ type Options struct {
 	ContactEmail     string
 	BaseURL          string
 	MaxResponseBytes int64
+	CacheDir         string // Parent for a private metadata cache. Empty disables disk reuse.
 }
 
 // Resolver implements resolver.Resolver using Unpaywall's DOI-only API.
@@ -46,6 +48,7 @@ type Resolver struct {
 	email   string
 	baseURL string
 	maxBody int64
+	disk    diskCache
 	lookups lookupCache
 }
 
@@ -61,11 +64,13 @@ func NewWithOptions(opts Options) *Resolver {
 	if maxBody <= 0 {
 		maxBody = defaultMaxBody
 	}
+	email := strings.TrimSpace(opts.ContactEmail)
 	return &Resolver{
 		client:  opts.Client,
-		email:   strings.TrimSpace(opts.ContactEmail),
+		email:   email,
 		baseURL: baseURL,
 		maxBody: maxBody,
+		disk:    newDiskCache(opts.CacheDir, baseURL, email, maxBody),
 	}
 }
 
@@ -111,8 +116,8 @@ func (r *Resolver) fetch(ctx context.Context, doi string, prior *entry) (*entry,
 		return nil, errors.New("unpaywall: could not construct request")
 	}
 	req.Header.Set("Accept", "application/json")
-	if prior != nil && prior.etag != "" {
-		req.Header.Set("If-None-Match", prior.etag)
+	if prior != nil && prior.ETag != "" {
+		req.Header.Set("If-None-Match", prior.ETag)
 	}
 
 	resp, err := r.client.Do(req)
@@ -129,17 +134,17 @@ func (r *Resolver) fetch(ctx context.Context, doi string, prior *entry) (*entry,
 	// there. Never send it to the original DOI endpoint on the next lookup.
 	redirected := resp.Request != nil && resp.Request.URL != nil && *resp.Request.URL != *req.URL
 	switch {
-	case resp.StatusCode == http.StatusNotModified && prior != nil && prior.etag != "":
-		tag := resp.Header.Get("ETag")
-		if redirected || (tag != "" && strings.TrimPrefix(tag, "W/") != strings.TrimPrefix(prior.etag, "W/")) {
+	case resp.StatusCode == http.StatusNotModified && prior != nil && prior.ETag != "":
+		tags := resp.Header.Values("ETag")
+		if redirected || len(tags) > 1 || (len(tags) == 1 && strings.TrimPrefix(tags[0], "W/") != strings.TrimPrefix(prior.ETag, "W/")) {
 			return nil, &resolver.TemporaryError{Err: errors.New("unpaywall: validator mismatch")}
 		}
-		return newEntry(prior.record, resp.Header, prior.etag), nil
+		return newEntry(prior.Record, resp.Header, prior), nil
 	case resp.StatusCode == http.StatusNotFound:
-		if redirected {
+		if redirected || !cleanMiss(resp, r.maxBody) {
 			return &entry{}, nil
 		}
-		return newEntry(nil, resp.Header, ""), nil
+		return newEntry(nil, resp.Header, nil), nil
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return nil, errors.New("unpaywall: request was rejected (check the configured contact email and API access)")
 	case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests:
@@ -153,16 +158,23 @@ func (r *Resolver) fetch(ctx context.Context, doi string, prior *entry) (*entry,
 		return nil, errors.New("unpaywall: response body is missing")
 	}
 
-	var record response
-	if err := decodeBoundedJSON(resp.Body, r.maxBody, &record); err != nil {
+	var payload struct {
+		response
+		Error json.RawMessage `json:"error"`
+	}
+	if err := decodeBoundedJSON(resp.Body, r.maxBody, &payload); err != nil {
 		return nil, fmt.Errorf("unpaywall: invalid response: %w", err)
 	}
-	if !matchesDOI(record, doi) {
+	record := &payload.response
+	if !matchesDOI(*record, doi) || record.IsOA == nil {
+		return nil, nil
+	}
+	if len(payload.Error) != 0 && string(payload.Error) != "false" && string(payload.Error) != "null" {
 		return nil, nil
 	}
 	// Keep the provider's best copy first, but do not let publisher variants
 	// crowd a repository copy out of the three available PDF slots.
-	if record.IsOA && record.BestOALocation != nil && record.BestOALocation.HostType == "publisher" && pdfURL(record.BestOALocation) != "" {
+	if *record.IsOA && record.BestOALocation != nil && record.BestOALocation.HostType == "publisher" && pdfURL(record.BestOALocation) != "" {
 		best, _, _ := strings.Cut(pdfURL(record.BestOALocation), "#")
 		for i := range record.OALocations {
 			loc := &record.OALocations[i]
@@ -178,10 +190,32 @@ func (r *Resolver) fetch(ctx context.Context, doi string, prior *entry) (*entry,
 			}
 		}
 	}
-	if redirected {
-		return &entry{record: &record}, nil
+	if redirected || resp.StatusCode != http.StatusOK {
+		return &entry{Record: record}, nil
 	}
-	return newEntry(&record, resp.Header, ""), nil
+	return newEntry(record, resp.Header, nil), nil
+}
+
+// A gateway refusal can also arrive as a 404. Only remember an empty
+// miss or the API's DOI-not-found response, never the body itself.
+func cleanMiss(resp *http.Response, maxBody int64) bool {
+	if resp.Body == nil {
+		return false
+	}
+	limit := min(maxBody, 4096)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || int64(len(body)) > limit {
+		return false
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return true
+	}
+	var miss struct {
+		Status  int    `json:"HTTP_status_code"`
+		Message string `json:"message"`
+	}
+	return json.Unmarshal(body, &miss) == nil && miss.Status == http.StatusNotFound &&
+		strings.EqualFold(strings.TrimSuffix(miss.Message, "."), "DOI not found")
 }
 
 // Build fresh candidates and report the venue to each caller's own sink.
@@ -189,7 +223,7 @@ func candidatesFor(ctx context.Context, record response) []resolver.Candidate {
 	// Before the open-access check: a paywalled record still names its journal.
 	resolver.ReportVenue(ctx, work.NewVenue(record.JournalName,
 		append([]string{record.JournalISSNL}, strings.Split(record.JournalISSNs, ",")...)...))
-	if !record.IsOA {
+	if !*record.IsOA {
 		return nil
 	}
 
@@ -240,7 +274,7 @@ func (r *Resolver) endpointURL(doi string) (*url.URL, error) {
 type response struct {
 	DOI             string     `json:"doi"`
 	DOIURL          string     `json:"doi_url"`
-	IsOA            bool       `json:"is_oa"`
+	IsOA            *bool      `json:"is_oa"`
 	BestOALocation  *location  `json:"best_oa_location"`
 	OALocations     []location `json:"oa_locations"`
 	Title           string     `json:"title"`
@@ -302,11 +336,14 @@ func resolvedWork(record response) work.Work {
 
 func matchesDOI(record response, requested string) bool {
 	for _, raw := range []string{record.DOI, record.DOIURL} {
-		if doi, err := work.NormalizeDOI(raw); err == nil && strings.EqualFold(doi, requested) {
-			return true
+		if raw == "" {
+			continue
+		}
+		if doi, err := work.NormalizeDOI(raw); err != nil || doi != requested {
+			return false
 		}
 	}
-	return false
+	return record.DOI != "" || record.DOIURL != ""
 }
 
 func pdfURL(loc *location) string {
@@ -375,7 +412,7 @@ func decodeBoundedJSON(body io.Reader, max int64, destination any) error {
 	if int64(len(payload)) > max {
 		return errors.New("response exceeds size limit")
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(payload)))
+	decoder := json.NewDecoder(bytes.NewReader(payload))
 	if err := decoder.Decode(destination); err != nil {
 		return err
 	}

@@ -69,6 +69,7 @@ func TestProfileMismatch(t *testing.T) {
 		"request reuse":   func(a, b *livecohort.Report) { b.Results[1].RequestID = a.Results[1].RequestID },
 		"forced":          func(a, b *livecohort.Report) { a.Force, b.Force = true, true },
 		"auto import":     func(a, b *livecohort.Report) { a.Results[1].AutoImport, b.Results[1].AutoImport = true, true },
+		"audited import":  func(_, b *livecohort.Report) { b.Results[1].AuditedImport = true },
 		"audit":           func(_, b *livecohort.Report) { b.Results[1].Audit = nil },
 	} {
 		t.Run(name, func(t *testing.T) {

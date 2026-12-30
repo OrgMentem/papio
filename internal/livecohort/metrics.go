@@ -476,7 +476,7 @@ func deliveryRank(r *Result) int {
 	if _, complete := m.evidence(); signIn || !complete || !automaticWithoutIntervention(*r) {
 		return deliveryAttendanceUnknown
 	}
-	if !r.AutoImport {
+	if !r.importRequested() {
 		return deliveryImportUnknown
 	}
 	if r.ZoteroReceipt {

@@ -256,10 +256,30 @@ func TestInstructionsNameSignInLoadingAndRepeats(t *testing.T) {
 		"even when its header offers an account or sign-in link; such a link is not a blocker",
 		"blocked:sign_in only when the page demands credentials before it shows any content",
 		"a page that is still loading (a loading message or spinner, little or no content yet) calls for wait, not blocked",
-		"when it says no page change, the same action on the same control will not help",
+		"prefer an untried route over a failed save",
 	} {
 		if !strings.Contains(Instructions, rule) {
 			t.Errorf("Instructions lack %q", rule)
+		}
+	}
+}
+
+func TestStalledStepRequiresSpecificEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		line, key string
+		stalled   bool
+	}{
+		{"save_pdf -> the PDF could not be fetched", "save_pdf", true},
+		{"save_pdf pdf -> a viewer, not a PDF file. Try open pdf", "save_pdf:pdf", true},
+		{"click pdf -> already tried without a change; choose another control", "click:pdf", true},
+		{"goto -> no page change", "", true},
+		{"open pdf -> navigated to viewer.example", "", false},
+		{"click pdf -> page changed: +2 controls", "", false},
+		{"save_pdf -> the page changed before the action", "", false},
+		{"other text about no page change", "", false},
+	} {
+		if key, stalled := stalledStep(tc.line); key != tc.key || stalled != tc.stalled {
+			t.Errorf("%q: got (%q, %t), want (%q, %t)", tc.line, key, stalled, tc.key, tc.stalled)
 		}
 	}
 }

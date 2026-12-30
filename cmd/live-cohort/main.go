@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -46,14 +47,13 @@ import (
 type socketCaller struct {
 	client  *ipc.Client
 	timeout time.Duration
-	seq     int
+	seq     atomic.Uint64 // audited filing can overlap settlement RPCs
 }
 
 func (c *socketCaller) Call(ctx context.Context, method string, params, result any) error {
-	c.seq++
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	return c.client.Call(ctx, fmt.Sprintf("live-cohort-%d", c.seq), method, params, result)
+	return c.client.Call(ctx, fmt.Sprintf("live-cohort-%d", c.seq.Add(1)), method, params, result)
 }
 
 func main() {
@@ -68,31 +68,24 @@ func main() {
 
 	cohortPath := flag.String("cohort", "", "path to a papio-bench-cohort/1 document (required)")
 	dataDir := flag.String("data-dir", cfg.DataDir, "papio data directory holding papio.sock and papio.db")
-	budget := flag.Duration("budget", 5*time.Minute, "per-work settlement budget; a work still working at the budget is recorded as timed_out")
-	poll := flag.Duration("poll", 2*time.Second, "interval between settlement checks")
-	parkSettle := flag.Duration("park-settle", time.Minute, "how long to confirm awaiting_human or needs_review; a confirmed manual review waits at most one minute")
+	var opts livecohort.Options
+	flag.DurationVar(&opts.PerWorkBudget, "budget", 5*time.Minute, "per-work settlement budget; a work still working at the budget is recorded as timed_out")
+	flag.DurationVar(&opts.Poll, "poll", 2*time.Second, "interval between settlement checks")
+	flag.DurationVar(&opts.ParkSettle, "park-settle", time.Minute, "how long to confirm awaiting_human or needs_review; a confirmed manual review waits at most one minute")
 	rpcTimeout := flag.Duration("rpc-timeout", 30*time.Second, "per-RPC timeout")
-	force := flag.Bool("force", false, "submit even when the daemon already holds a live job for a work; without it such works are skipped and disclosed")
-	var resolver string
+	flag.BoolVar(&opts.Force, "force", false, "submit even when the daemon already holds a live job for a work; without it such works are skipped and disclosed")
 	flag.Func("resolver", "named institutional OpenURL resolver profile (otherwise the daemon default)", func(name string) error {
-		if name == "" || resolver != "" {
+		if name == "" || opts.Resolver != "" {
 			return errors.New("specify one nonempty resolver name")
 		}
 		if _, ok := cfg.OpenURLBaseFor(name); !ok {
 			return fmt.Errorf("unknown resolver %q", name)
 		}
-		resolver = name
+		opts.Resolver = name
 		return nil
 	})
-	authenticated := flag.Bool("authenticated", false, "require recent sign-in evidence for -resolver before submitting; no imports or forced submissions")
-	importKeys := make(map[string]bool)
-	flag.Func("auto-import-key", "request a REAL Zotero import for this exact cohort work key only (repeat for each wanted paper; default none)", func(key string) error {
-		if key == "" || importKeys[key] {
-			return errors.New("specify each nonempty work key once")
-		}
-		importKeys[key] = true
-		return nil
-	})
+	authenticated := flag.Bool("authenticated", false, "require recent sign-in evidence for -resolver before submitting; no daemon auto-import or forced submissions")
+	registerImportFlags(flag.CommandLine, &opts)
 	keep := flag.Bool("keep", false, "keep the jobs this run created; by default every created job that produced no artifact is cancelled")
 	noStore := flag.Bool("no-store", false, "skip the read-only store read that fills the untried-candidate column; the safety lookup that names a submitted job stays on")
 	journalPath := flag.String("journal", "", "durable record of the request ids this run submits, so a later run reconciles a lost submission instead of submitting the paper again; defaults to <data-dir>/live-cohort-journal.json")
@@ -114,8 +107,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	if *rpcTimeout <= 0 || (*authenticated && (resolver == "" || *force || len(importKeys) > 0)) {
-		fmt.Fprintln(os.Stderr, "live-cohort: require a positive RPC timeout; -authenticated requires -resolver and excludes -force and -auto-import-key")
+	opts.Cohort = cohort
+	if err := checkRunFlags(&opts, *rpcTimeout, *authenticated, *noStore); err != nil {
+		fmt.Fprintln(os.Stderr, "live-cohort:", err)
 		os.Exit(1)
 	}
 
@@ -131,18 +125,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	opts := livecohort.Options{
-		Cohort:         cohort,
-		Caller:         caller,
-		RunID:          livecohort.NewRunID(time.Now()),
-		PerWorkBudget:  *budget,
-		Poll:           *poll,
-		ParkSettle:     *parkSettle,
-		Force:          *force,
-		Resolver:       resolver,
-		AutoImportKeys: importKeys,
-		Cleanup:        !*keep,
-	}
+	opts.Caller = caller
+	opts.RunID = livecohort.NewRunID(time.Now())
+	opts.Cleanup = !*keep
 	// The store and the journal are safety dependencies, not evidence. The
 	// lookup names the job a lost submit response committed, and the
 	// journal lets a later run find it instead of submitting the paper
@@ -170,7 +155,7 @@ func main() {
 
 	var evidence, workerRevision string
 	if *authenticated {
-		evidence, err = signInEvidence(ctx, caller, resolver)
+		evidence, err = signInEvidence(ctx, caller, opts.Resolver)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "live-cohort: authenticated run not started:", err)
 			os.Exit(1)
@@ -187,11 +172,19 @@ func main() {
 		fmt.Fprintln(os.Stderr, "live-cohort: extension revision:", shown)
 	}
 
-	fmt.Fprintf(os.Stderr, "live-cohort: %d work(s), budget %s each, cleanup %v — this submits REAL jobs to %s\n",
-		len(cohort.Works), *budget, !*keep, socket)
+	if err := preflightAuditedDelivery(ctx, &opts); err != nil {
+		fmt.Fprintln(os.Stderr, "live-cohort: no jobs submitted:", err)
+		os.Exit(1)
+	}
 
-	if len(importKeys) > 0 {
-		fmt.Fprintf(os.Stderr, "live-cohort: requesting REAL Zotero imports for %d selected work(s); the daemon may retry after this run\n", len(importKeys))
+	fmt.Fprintf(os.Stderr, "live-cohort: %d work(s), budget %s each, cleanup %v — this submits REAL jobs to %s\n",
+		len(cohort.Works), opts.PerWorkBudget, opts.Cleanup, socket)
+
+	if len(opts.AutoImportKeys) > 0 {
+		fmt.Fprintf(os.Stderr, "live-cohort: requesting REAL Zotero imports for %d selected work(s); the daemon may retry after this run\n", len(opts.AutoImportKeys))
+	}
+	if len(opts.AuditedImportKeys) > 0 {
+		fmt.Fprintf(os.Stderr, "live-cohort: requesting REAL Zotero imports for fresh independent matches among %d selected work(s); daemon auto-import stays off\n", len(opts.AuditedImportKeys))
 	}
 	report, runErr := livecohort.Run(ctx, opts)
 	report.RPCTimeout = rpcTimeout.String()

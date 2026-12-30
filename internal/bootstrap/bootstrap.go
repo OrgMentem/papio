@@ -905,6 +905,10 @@ func resolverEntries(cfg config.Config, budgets *budget.Manager, client *fetch.S
 	observed := func(name string) *fetch.SecureHTTPClient {
 		return providerClient(client, budgets, name, source.SourcePolicy(name))
 	}
+	unpaywallDir := os.Getenv("PAPIO_PROVIDER_BUDGET_DIR")
+	if unpaywallDir == "" {
+		unpaywallDir = cfg.DataDir
+	}
 	return []app.ResolverEntry{
 		{Adapter: arxiv.NewWithOptions(arxiv.Options{Client: observed(config.SourceArXiv), BaseURL: cfg.Sources[config.SourceArXiv].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceArXiv)},
 		{Adapter: europepmc.NewWithOptions(europepmc.Options{
@@ -913,7 +917,10 @@ func resolverEntries(cfg config.Config, budgets *budget.Manager, client *fetch.S
 				return budgets.Acquire(ctx, config.SourceEuropePMC, source.SourcePolicy(config.SourceEuropePMC), 0)
 			},
 		}), Policy: source.SourcePolicy(config.SourceEuropePMC)},
-		{Adapter: unpaywall.NewWithOptions(unpaywall.Options{Client: observed(config.SourceUnpaywall), ContactEmail: cfg.Email, BaseURL: cfg.Sources[config.SourceUnpaywall].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceUnpaywall)},
+		{Adapter: unpaywall.NewWithOptions(unpaywall.Options{
+			Client: observed(config.SourceUnpaywall), ContactEmail: cfg.Email,
+			BaseURL: cfg.Sources[config.SourceUnpaywall].BaseURLForDev, CacheDir: unpaywallDir,
+		}), Policy: source.SourcePolicy(config.SourceUnpaywall)},
 		{Adapter: openalex.NewWithOptions(openalex.Options{Client: mustOpenAlexClient(budgets, cfg, source), ContactEmail: cfg.Email, APIKey: source.SourcePolicy(config.SourceOpenAlex).APIKey, BaseURL: cfg.Sources[config.SourceOpenAlex].BaseURLForDev, SiblingTitleSearch: cfg.Sources[config.SourceOpenAlex].SiblingTitleSearch}), Policy: source.SourcePolicy(config.SourceOpenAlex)},
 		{Adapter: semanticscholar.NewWithOptions(semanticscholar.Options{Client: observed(config.SourceSemanticScholar), APIKey: source.SourcePolicy(config.SourceSemanticScholar).APIKey, BaseURL: cfg.Sources[config.SourceSemanticScholar].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceSemanticScholar)},
 		{Adapter: coreresolver.NewWithOptions(coreresolver.Options{Client: observed(config.SourceCORE), APIKey: source.SourcePolicy(config.SourceCORE).APIKey, BaseURL: cfg.Sources[config.SourceCORE].BaseURLForDev}), Policy: source.SourcePolicy(config.SourceCORE)},

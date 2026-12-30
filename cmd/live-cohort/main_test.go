@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"papio/internal/api"
 	"papio/internal/bench"
@@ -45,6 +46,30 @@ func TestSignInEvidence(t *testing.T) {
 	checks := readiness{other, ok, {Name: "automatic delivery", Status: doctor.Fail}}
 	if got, err := signInEvidence(t.Context(), checks, "wanted"); err != nil || got != ok.Detail {
 		t.Fatalf("unrelated delivery failure blocked sign-in evidence: %q, %v", got, err)
+	}
+}
+
+func TestRunFlagsWithoutAuditedDelivery(t *testing.T) {
+	d := new(deliveryDaemon)
+	opts := livecohort.Options{Caller: d, Resolver: "wanted"}
+	if err := checkRunFlags(&opts, time.Second, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := preflightAuditedDelivery(t.Context(), &opts); err != nil || d.calls != 0 {
+		t.Fatalf("authenticated measurement contacted Zotero: %v, calls=%d", err, d.calls)
+	}
+	if err := parseImports(&opts, "-auto-import-key", "paper"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRunFlags(&opts, time.Second, true, false); err == nil || !strings.Contains(err.Error(), "-auto-import-key") {
+		t.Fatalf("authenticated daemon auto-import: %v", err)
+	}
+	opts.Force = true
+	if err := checkRunFlags(&opts, time.Second, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := preflightAuditedDelivery(t.Context(), &opts); err != nil || d.calls != 0 || !opts.AutoImportKeys["paper"] {
+		t.Fatalf("daemon auto-import now requires audited delivery: %v, calls=%d", err, d.calls)
 	}
 }
 

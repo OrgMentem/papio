@@ -188,6 +188,25 @@ for (const ending of ["tab closed", "cancelled", "blocked no_access", "budget ex
       : ending === "blocked no_access" ? ["no_entitlement"] : ["ui_changed"]);
   });
 
+test("lane: repeatedly choosing a denied goto spends the refusal budget and frees the drive once", async () => {
+  const h = await harness({ providerHosts: [host], denied: ["closed.example"] });
+  const route = { kind: "goto", url: "https://closed.example/reader?ticket=PRIVATE" } as const;
+  let frame = await ownerAndQueued(h);
+  for (let i = 0; i < 3; i++) {
+    await h.answer(frame, route);
+    frame = await h.decision(i + 2);
+    expect(observationOf(frame).history.at(-1)).toContain(i === 0 ? "no access" : "not run");
+  }
+  await h.answer(frame, route);
+  await h.settle();
+  await until(() => queuedOpened(h));
+  expect(h.tabs.navigations.some(nav => nav.tabID === tabID)).toBe(false);
+  expect(h.of("agent_gate_v2").map(frame => frame.payload["gate"])).toEqual(["budget_exhausted"]);
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
+  expect(ownerOutcomes(h)).toEqual(["ui_changed"]);
+  expect(JSON.stringify(h.frames)).not.toContain("PRIVATE");
+});
+
 // --- sign-in in a child tab --------------------------------------------------
 
 test("lane: a sign-in page in a child tab the agent opened is waited on there, and the page the child settles on becomes the job's landing", async () => {

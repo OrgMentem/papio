@@ -4,9 +4,10 @@
 import { afterEach, expect, test } from "bun:test";
 import type { BridgeDeps } from "../src/background";
 import { agentPageReadiness } from "../src/agent-dom";
-import type { GenericCandidate } from "../src/plan";
+import { planExecution, planGeneric, type GenericCandidate } from "../src/plan";
+import { agentPage } from "../src/agent-page";
 import {
-  adapter, cleanup, controlID, epoch, firstDecision, flush, gates, harness, host, jobID, observationOf, tabID, until, type Harness,
+  adapter, cleanup, controlID, epoch, firstDecision, flush, gates, harness, host, jobID, observationOf, tabID, until, url, type Harness,
   type HarnessOptions,
 } from "./agent-loop-v2-harness";
 
@@ -75,6 +76,58 @@ test("a navigation that never answers returns the model to the page it left", as
   expect(observationOf(second).page.host).toBe(host);
   expect(observationOf(second).history).toEqual(["goto -> the page did not load"]);
   expect(gates(h)).toHaveLength(0);
+});
+
+test("a pending navigation with no readiness reply needs the original live revision to continue", async () => {
+  const h = await harness({ autoNavigate: false });
+  const first = await firstDecision(h);
+  const target = "https://publisher.example/slow?token=PRIVATE";
+  await h.answer(first, { kind: "goto", url: target });
+  await until(() => h.tabs.navigations.length === 1);
+  h.tabs.patch(tabID, { url, status: "loading", pendingUrl: target });
+  const second = await h.decisionAfterWaits(2);
+  expect(observationOf(second).revision).toBe(observationOf(first).revision);
+  expect(observationOf(second).history).toEqual(["goto -> the page did not load"]);
+  await h.answer(second, { kind: "goto", url: target });
+  const third = await h.decision(3);
+  expect(observationOf(third).history.at(-1)).toContain("not run");
+  expect(h.tabs.navigations).toHaveLength(1);
+  expect(JSON.stringify(h.frames)).not.toContain("PRIVATE");
+  await h.answer(third, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+for (const changed of [false, true]) test(`a stale read after a rejected goto ${changed ? "cannot revive a tab the person took" : "can rebind the original page"}`, async () => {
+  const h = await harness();
+  const first = await firstDecision(h);
+  const scripting = depsOf(h).scripting;
+  const run = scripting.executeScript.bind(scripting);
+  let stale = false;
+  h.tabs.update = async () => {
+    stale = true;
+    throw new Error("Navigation failed");
+  };
+  scripting.executeScript = async injection => {
+    if (stale && injection.func === agentPage) {
+      stale = false;
+      if (changed) await h.arrive(tabID, "https://elsewhere.example/", { transitionType: "typed" });
+      return [{ result: { ok: false, reason: "stale" } }];
+    }
+    return run(injection);
+  };
+  await h.answer(first, { kind: "goto", url: "https://publisher.example/try" });
+  if (changed) {
+    await h.settle();
+    expect(gates(h).map(frame => frame.payload["gate"])).toEqual(["authority_lost"]);
+    expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+  } else {
+    const second = await h.decision(2);
+    expect(observationOf(second).revision).toBe(observationOf(first).revision);
+    expect(observationOf(second).history).toEqual(["goto -> the page did not load"]);
+    await h.answer(second, { kind: "blocked", blocker: "other" });
+    await h.settle();
+  }
+  expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
 });
 
 test("a stuck load that the person navigated away from still ends the attempt", async () => {
@@ -213,6 +266,69 @@ test("a finished PDF that waits for the daemon is not reported as a lost attempt
 
 // --- an adapter that ends without an effect ---------------------------------
 
+for (const answer of ["empty", "exception"] as const)
+  test(`a settled adapter page gets a model decision when planning fails (${answer})`, async () => {
+    const h = await harness({ adapters: [adapter], plan: () => {
+      if (answer === "exception") throw new Error("Cannot plan");
+      return undefined;
+    } });
+    const first = await firstDecision(h);
+    expect(observationOf(first).controls.some(c => c.label === "Download PDF")).toBe(true);
+    expect(outcomes(h)).toEqual([]);
+    await h.answer(first, { kind: "blocked", blocker: "other" });
+    await h.settle();
+  });
+
+for (const pass of ["adapter", "generic", "generic revalidation"] as const)
+  test(`a stalled ${pass} read gives the page to the agent and its late answer cannot download`, async () => {
+    const h = await harness(pass === "adapter" ? { adapters: [adapter] } : { genericCandidates: [candidate] });
+    const scripting = depsOf(h).scripting;
+    const run = scripting.executeScript.bind(scripting);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let reads = 0;
+    scripting.executeScript = async injection => {
+      if (injection.func === (pass === "adapter" ? planExecution : planGeneric) &&
+          ++reads === (pass === "generic revalidation" ? 2 : 1)) {
+        entered.resolve();
+        await release.promise;
+      }
+      return run(injection);
+    };
+    const classification = h.classify();
+    await entered.promise;
+    await h.expire(20_000);
+    await classification;
+    await h.started();
+    const first = await h.decision(1);
+    release.resolve();
+    await flush();
+    expect(h.downloads.started).toHaveLength(0);
+    expect(outcomes(h)).toEqual([]);
+    expect(h.of("provider_drive_epoch_start_request")).toHaveLength(1);
+    await h.answer(first, { kind: "blocked", blocker: "other" });
+    await h.settle();
+    expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
+  });
+
+test("a late missing plan cannot spend a successor offer", async () => {
+  const h = await harness({ adapters: [adapter] });
+  const scripting = depsOf(h).scripting;
+  const run = scripting.executeScript.bind(scripting);
+  scripting.executeScript = async injection => {
+    if (injection.func !== planExecution) return run(injection);
+    await h.update(store => ({ ...store, activeJobs: store.activeJobs.map(job => ({
+      ...job, generic_drive_epoch: { ...job.generic_drive_epoch!, ordinal: 1 },
+    })) }));
+    return [];
+  };
+  await h.classify();
+  await flush();
+  expect(h.of("provider_drive_epoch_start_request")).toHaveLength(0);
+  expect(h.drives().has(jobID)).toBe(true);
+  expect(outcomes(h)).toEqual([]);
+});
+
 const loginPlan = { verdict: { kind: "login" }, method: null, target_ref: null, url: null };
 
 for (const plan of [loginPlan, { verdict: { kind: "login" }, assisted: "declared work evidence is missing" }])
@@ -226,6 +342,17 @@ for (const plan of [loginPlan, { verdict: { kind: "login" }, assisted: "declared
     await h.settle();
     expect(outcomes(h)).toEqual(["no_entitlement"]);
   });
+
+test("a configured account route that already ran leaves a publisher chooser for the model", async () => {
+  const h = await harness({ adapters: [{ ...adapter, accountIdParam: "accountid" }], plan: () => loginPlan });
+  Reflect.get(h.bridge, "proquestAccountIDs").set(jobID, "12345");
+  Reflect.get(h.bridge, "accountIdAppended").add(jobID);
+  const first = await firstDecision(h);
+  expect(h.tabs.navigations).toEqual([]);
+  expect(outcomes(h)).toEqual([]);
+  await h.answer(first, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
 
 test("a publisher sign-in page that asks for a password still waits for the person", async () => {
   const h = await harness({ adapters: [adapter], plan: () => loginPlan,

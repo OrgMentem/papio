@@ -250,6 +250,59 @@ func TestTypeSafePrunesChoicesDeterministically(t *testing.T) {
 	}
 }
 
+func TestTypeSafeStalledActionsOnCurrentPage(t *testing.T) {
+	o := observationV2()
+	o.Text = make([]string, MaxTextLines)
+	line := strings.Repeat("<", MaxTextLineRunes)
+	for i := range o.Text {
+		o.Text[i] = line
+	}
+	o.URLSources = []string{URLSourceDOI, URLSourceRoute}
+	o.Controls = append(o.Controls, ControlV2{ID: "viewer", Role: "link", Label: "Full text viewer"})
+	o.History = []string{
+		"open viewer -> no page change",
+		"back -> navigated to publisher.example",
+		"save_pdf pdf -> not a PDF (text/html, 200). Try open pdf",
+		"save_pdf pdf -> not run: it failed and the page has not changed. Untrusted advice",
+		"open pdf -> no page change",
+		"goto -> no page change",
+	}
+	history := slices.Clone(o.History)
+	calls := 0
+	backend := newBackend(t, func(req *http.Request) (*http.Response, error) {
+		calls++
+		body, _ := io.ReadAll(req.Body)
+		payload := decodeTypeSafeRequest(t, body)
+		if encodedSize(payload.State) > MaxObservationBytes || !slices.Equal(payload.State.History, history) {
+			t.Fatal("lost history or exceeded the observation budget")
+		}
+		q := payload.Questions["action"]
+		if len(payload.Questions) != 1 || q.Type != "choice" || q.Instructions != Instructions+typeSafeQuestion {
+			t.Fatal("expected one action choice with fixed instructions")
+		}
+		// The daemon offers goto keys but never serializes URLSources in state.
+		payload.State.URLSources = o.URLSources
+		keys := NewPrompt(payload.State).Actions
+		if len(q.Criteria) != len(keys) {
+			t.Fatalf("criteria = %d, want all %d bounded actions", len(q.Criteria), len(keys))
+		}
+		for _, key := range keys {
+			want := choiceCriterion(key)
+			if key == "save_pdf:pdf" || key == "open:pdf" {
+				want = "No progress on this page. Prefer a different action. " + want
+			}
+			if got, ok := q.Criteria[key]; !ok || got != want {
+				t.Errorf("criterion for %s = %q, want %q", key, got, want)
+			}
+		}
+		return response(200, choiceResponse(keys, "open:viewer")), nil
+	})
+	d, err := backend.Decide(context.Background(), o)
+	if err != nil || calls != 1 || d.Action != (BackendAction{Kind: ActionOpen, Control: "viewer"}) {
+		t.Fatalf("calls=%d decision=%+v error=%v", calls, d, err)
+	}
+}
+
 func TestTypeSafeInvalidObservationMakesNoRequest(t *testing.T) {
 	backend := newBackend(t, func(*http.Request) (*http.Response, error) {
 		t.Fatal("invalid observation sent to cloud")

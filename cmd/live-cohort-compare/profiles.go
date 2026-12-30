@@ -41,7 +41,7 @@ func profileCoverage(w io.Writer, old map[string]livecohort.Result, current []li
 	// Validate the whole panel before printing any apparent gains.
 	for _, row := range current {
 		prev, ok := old[row.Key]
-		if !ok || prev.Request != row.Request || prev.Expected != row.Expected || prev.AutoImport != row.AutoImport {
+		if !ok || !sameWorkAndPolicy(&prev, &row) {
 			return fmt.Errorf("work %q changed key, request, expectation or import policy", row.Key)
 		}
 		for _, r := range []livecohort.Result{prev, row} {

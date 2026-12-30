@@ -143,6 +143,7 @@ type Service struct {
 	Artifacts         *artifact.Store
 	Budgets           *budget.Manager
 	Resolvers         []ResolverEntry
+	resolverReads     resolverReadGate
 	Enricher          MetadataEnricher
 	MetadataEnrichers []MetadataEnricherEntry
 	Discovery         WorkLookup
@@ -886,88 +887,14 @@ func (s *Service) resolve(ctx context.Context, row *job.Row) (map[string]resolve
 	if err := s.Jobs.ResetCandidates(ctx, row.ID); err != nil {
 		return nil, plan, err
 	}
-	var all []resolver.Candidate
 	enrichPlan, err := s.enrich(ctx, row, anchor)
 	if err != nil {
 		return nil, plan, err
 	}
 	plan.merge(enrichPlan)
-	for _, entry := range s.Resolvers {
-		if entry.Adapter == nil {
-			continue
-		}
-		name := entry.Adapter.Name()
-		if !row.Policy.SourceAllowed(name) || !entry.Policy.Enabled {
-			continue
-		}
-		if err := s.Pause.Check(ctx); err != nil {
-			return nil, plan, err
-		}
-		attempt, err := s.Jobs.StartAttempt(ctx, row.ID, 0, "resolve", name)
-		if err != nil {
-			return nil, plan, err
-		}
-		chosen := entry.Policy
-		if s.Budgets != nil {
-			var err error
-			chosen, err = s.Budgets.AcquireAny(ctx, name, acquirePolicies(name, entry.Policy), entry.EstimatedCost)
-			if err != nil {
-				if finishErr := s.Jobs.FinishAttempt(ctx, attempt, "budget_blocked", 0, safeType(err)); finishErr != nil {
-					return nil, plan, finishErr
-				}
-				if plan.observeBudgetRefusal(err) {
-					continue
-				}
-				return nil, plan, err
-			}
-		}
-		plan.observeSourceCalled()
-		var venue work.Venue
-		cands, err := entry.Adapter.Resolve(
-			resolver.WithVenueSink(anonymousIfFallback(ctx, entry.Policy, chosen), &venue), row.Work)
-		s.recordVenue(ctx, row, name, venue)
-		if err != nil {
-			if ctx.Err() != nil {
-				s.settleCancelledAttempt(ctx, attempt, "cancelled", "context_cancelled")
-				return nil, plan, ctx.Err()
-			}
-			if plan.observeWireRefusal(err) {
-				if finishErr := s.Jobs.FinishAttempt(ctx, attempt, "budget_blocked", 0, safeType(err)); finishErr != nil {
-					return nil, plan, finishErr
-				}
-				continue
-			}
-			if delay, temporary := resolver.Temporary(err); temporary {
-				sourceRetry := plan.observeResolverTemporary(s.Now(), delay, s.RetryDelay)
-				if finishErr := s.Jobs.FinishAttempt(ctx, attempt, "retryable", 0, safeType(err)); finishErr != nil {
-					return nil, plan, finishErr
-				}
-				if s.Budgets != nil {
-					if err := s.Budgets.Defer(ctx, name, chosen, sourceRetry); err != nil {
-						return nil, plan, err
-					}
-				}
-			} else {
-				if finishErr := s.Jobs.FinishAttempt(ctx, attempt, "failed", 0, safeType(err)); finishErr != nil {
-					return nil, plan, finishErr
-				}
-			}
-			continue
-		}
-		valid := 0
-		for _, c := range cands {
-			if c.Source == "" {
-				c.Source = name
-			}
-			if c.Source != name || resolver.ValidateCandidate(c) != nil || conflicts(row.Work, c.ResolvedWork) {
-				continue
-			}
-			all = append(all, c)
-			valid++
-		}
-		if err := s.Jobs.FinishAttempt(ctx, attempt, "success", 0, fmt.Sprintf("candidates=%d", valid)); err != nil {
-			return nil, plan, err
-		}
+	all, err := s.resolveSources(ctx, row, &plan)
+	if err != nil {
+		return nil, plan, err
 	}
 
 	var searchedBasis string

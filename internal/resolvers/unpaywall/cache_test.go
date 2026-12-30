@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -242,5 +245,225 @@ func TestNoReuseAfterRefusalMismatchOrNoStore(t *testing.T) {
 				t.Fatalf("retry: %v %v, calls %d", got, err, calls)
 			}
 		})
+	}
+}
+
+const landingRecord = `{"doi":"10.1000/example","is_oa":true,"journal_name":"Journal of Tests","best_oa_location":{"url_for_landing_page":"https://pub.example/article"}}`
+
+func diskOptions(dir string, client clientFunc) Options {
+	return Options{Client: client, ContactEmail: "contact@example.org", BaseURL: "https://api.test/v2", CacheDir: dir}
+}
+
+func TestDiskFreshMetadataAndExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		opts := diskOptions(t.TempDir(), func(req *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return responseFor(200, landingRecord, map[string]string{
+					"Cache-Control": "public, max-age=60", "Age": "50", "ETag": `"landing"`,
+				}), nil
+			}
+			if req.Header.Get("If-None-Match") != `"landing"` {
+				t.Error("lost the expired record's validator")
+			}
+			return responseFor(200, copies, nil), nil
+		})
+		w := work.Work{DOI: "10.1000/EXAMPLE"}
+		first, second := NewWithOptions(opts), NewWithOptions(opts)
+		for _, r := range []*Resolver{first, second, second} {
+			var venue work.Venue
+			got, err := r.Resolve(resolver.WithVenueSink(t.Context(), &venue), w)
+			if err != nil || calls != 1 || venue.Container != "Journal of Tests" || len(got) != 1 ||
+				got[0].URL != "https://pub.example/article" || got[0].Authority != resolver.AuthorityExactEcho {
+				t.Fatalf("fresh lookup: %v, venue %v, err %v, calls %d", got, venue, err, calls)
+			}
+			got[0].URL = "caller-owned"
+		}
+		time.Sleep(10 * time.Second)
+		got, err := NewWithOptions(opts).Resolve(t.Context(), w)
+		if err != nil || calls != 2 || len(got) != 3 || !got[0].Direct {
+			t.Fatalf("expired lookup: %v, err %v, calls %d", got, err, calls)
+		}
+	})
+}
+
+func TestDiskMissAndSourceIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		opts := diskOptions(t.TempDir(), func(*http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return responseFor(404, `{"HTTP_status_code":404,"error":true,"message":"DOI not found."}`, nil), nil
+			}
+			return responseFor(200, copies, nil), nil
+		})
+		w := work.Work{DOI: "10.1000/example"}
+		for range 2 {
+			if got, err := NewWithOptions(opts).Resolve(t.Context(), w); err != nil || len(got) != 0 || calls != 1 {
+				t.Fatalf("clean miss: %v, %v, calls %d", got, err, calls)
+			}
+		}
+		official, other := opts, opts
+		official.BaseURL = ""
+		other.ContactEmail = "another@example.org"
+		for _, isolated := range []Options{official, other} {
+			if got, err := NewWithOptions(isolated).Resolve(t.Context(), w); err != nil || len(got) != 3 {
+				t.Fatalf("crossed source boundary: %v, %v", got, err)
+			}
+		}
+		time.Sleep(missTTL)
+		if got, err := NewWithOptions(opts).Resolve(t.Context(), w); err != nil || len(got) != 3 || calls != 4 {
+			t.Fatalf("expired miss: %v, %v, calls %d", got, err, calls)
+		}
+	})
+}
+
+func TestDiskPDFRequiresRevalidation(t *testing.T) {
+	calls := 0
+	opts := diskOptions(t.TempDir(), func(req *http.Request) (*http.Response, error) {
+		calls++
+		tag := req.Header.Get("If-None-Match")
+		switch calls {
+		case 1:
+			return responseFor(200, copies, map[string]string{"ETag": `"a"`, "Cache-Control": "public, max-age=3600"}), nil
+		case 2, 3:
+			if tag != `"a"` {
+				t.Fatalf("validator = %q", tag)
+			}
+			if calls == 2 {
+				return responseFor(304, "", nil), nil
+			}
+			return responseFor(304, "", map[string]string{"ETag": `"other"`}), nil
+		default:
+			if tag != "" {
+				t.Fatalf("validator survived mismatch: %q", tag)
+			}
+			return responseFor(200, landingRecord, nil), nil
+		}
+	})
+	w := work.Work{DOI: "10.1000/example"}
+	for i, want := range []int{3, 3, 0, 1} {
+		got, err := NewWithOptions(opts).Resolve(t.Context(), w)
+		if calls != i+1 || len(got) != want || (err != nil) != (i == 2) {
+			t.Fatalf("lookup %d: %v, %v, calls %d", i, got, err, calls)
+		}
+	}
+}
+
+func TestDiskRejectsPrivateAndInvalidResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		header map[string]string
+	}{
+		{"no-store", 200, landingRecord, map[string]string{"Cache-Control": "public, no-store"}},
+		{"private", 200, landingRecord, map[string]string{"Cache-Control": `private="other"`}},
+		{"vary", 200, landingRecord, map[string]string{"Vary": "Accept"}},
+		{"cookie", 200, landingRecord, map[string]string{"Set-Cookie": "name=value"}},
+		{"no-store miss", 404, "", map[string]string{"Cache-Control": "no-store"}},
+		{"challenge", 404, "<html>Access denied</html>", nil},
+		{"refusal", 403, "", nil},
+		{"rate limited", 429, "", nil},
+		{"server error", 503, "", nil},
+		{"policy", 200, `{"doi":"10.1000/example","is_oa":false,"error":"denied"}`, nil},
+		{"missing flag", 200, `{"doi":"10.1000/example"}`, nil},
+		{"conflict", 200, `{"doi":"10.1000/example","doi_url":"https://doi.org/10.1000/other","is_oa":false}`, nil},
+		{"signed", 200, strings.Replace(copies, "/3.pdf", "/3.pdf?signature=SECRET", 1), nil},
+		{"userinfo", 200, strings.Replace(landingRecord, "pub.example", "user:SECRET@pub.example", 1), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			opts := diskOptions(t.TempDir(), func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					resp := responseFor(tc.status, tc.body, tc.header)
+					resp.Header.Set("ETag", `"bad"`)
+					return resp, nil
+				}
+				if tag := req.Header.Get("If-None-Match"); tag != "" {
+					t.Errorf("reused invalid validator %q", tag)
+				}
+				return responseFor(200, copies, nil), nil
+			})
+			w := work.Work{DOI: "10.1000/example"}
+			_, _ = NewWithOptions(opts).Resolve(t.Context(), w)
+			if files, err := os.ReadDir(filepath.Join(opts.CacheDir, diskDir)); !errors.Is(err, os.ErrNotExist) && (err != nil || len(files) != 0) {
+				t.Fatalf("retained unsafe response: %v, %v", files, err)
+			}
+			if got, err := NewWithOptions(opts).Resolve(t.Context(), w); err != nil || len(got) != 3 || calls != 2 {
+				t.Fatalf("retry: %v, %v, calls %d", got, err, calls)
+			}
+		})
+	}
+}
+
+func TestDiskCorruptionAndUnavailableStorage(t *testing.T) {
+	calls := 0
+	opts := diskOptions(t.TempDir(), func(*http.Request) (*http.Response, error) {
+		calls++
+		return responseFor(200, landingRecord, nil), nil
+	})
+	w := work.Work{DOI: "10.1000/example"}
+	lookup := func(wantCalls int) {
+		t.Helper()
+		got, err := NewWithOptions(opts).Resolve(t.Context(), w)
+		if err != nil || len(got) != 1 || calls != wantCalls {
+			t.Fatalf("lookup: %v, %v, calls %d, want %d", got, err, calls, wantCalls)
+		}
+	}
+	lookup(1)
+	dir := filepath.Join(opts.CacheDir, diskDir)
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("cache files: %v, %v", files, err)
+	}
+	path := filepath.Join(dir, files[0].Name())
+	if runtime.GOOS != "windows" {
+		for _, p := range []string{dir, path} {
+			if info, err := os.Stat(p); err != nil || info.Mode().Perm()&0o077 != 0 {
+				t.Fatalf("not private: %v, %v", info, err)
+			}
+		}
+	}
+	if data, err := os.ReadFile(path); err != nil || strings.Contains(string(data), opts.ContactEmail) {
+		t.Fatalf("unreadable entry or persisted contact, err %v", err)
+	}
+	if err := os.WriteFile(path, []byte("truncated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lookup(2)
+	lookup(2)
+	opts.CacheDir = path // A file, not a cache parent.
+	lookup(3)
+}
+
+func TestDiskRejectsWrongStoredDOI(t *testing.T) {
+	calls := 0
+	opts := diskOptions(t.TempDir(), func(*http.Request) (*http.Response, error) {
+		calls++
+		return responseFor(200, landingRecord, nil), nil
+	})
+	w := work.Work{DOI: "10.1000/example"}
+	r := NewWithOptions(opts)
+	if _, err := r.Resolve(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(filepath.Join(opts.CacheDir, diskDir))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("cache files: %v, %v", files, err)
+	}
+	// A valid checksum does not grant authority for a different paper.
+	dir := r.disk.open()
+	if dir == nil {
+		t.Fatal("cannot open the cache")
+	}
+	defer func() { _ = dir.Close() }()
+	open := false
+	wrong := &response{DOI: "10.1000/other", DOIURL: "https://doi.org/" + w.DOI, IsOA: &open}
+	saveEntry(dir, files[0].Name(), r.disk.scope+w.DOI, newEntry(wrong, nil, nil))
+	if got, err := NewWithOptions(opts).Resolve(t.Context(), w); err != nil || len(got) != 1 || calls != 2 {
+		t.Fatalf("trusted conflicting stored DOI: %v, %v, calls %d", got, err, calls)
 	}
 }

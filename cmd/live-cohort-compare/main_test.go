@@ -237,6 +237,23 @@ func TestCompare(t *testing.T) {
 		{"blank job", func(_, r *livecohort.Report) { r.Results[1].JobID = " " }, "invalid job ID", false},
 		{"verified without digest", func(_, r *livecohort.Report) { r.Results[1].ArtifactSHA256 = "" }, "artifact digest", false},
 		{"delivered without receipt", func(_, r *livecohort.Report) { r.Results[1].Delivered = true }, "delivery conflicts", false},
+		{"authenticated audited delivery", func(b, r *livecohort.Report) {
+			authenticate(b, r)
+			for _, report := range []*livecohort.Report{b, r} {
+				row := &report.Results[1]
+				row.AuditedImport, row.ZoteroReceipt, row.Delivered = true, true, true
+			}
+		}, "delivered=true -> true", true},
+		{"changed audited selection", func(_, r *livecohort.Report) { r.Results[1].AuditedImport = true }, "import policy", false},
+		{"audited becomes automatic", func(b, r *livecohort.Report) {
+			b.Results[1].AuditedImport, r.Results[1].AutoImport = true, true
+		}, "import policy", false},
+		{"mixed import modes", func(_, r *livecohort.Report) {
+			r.Results[1].AuditedImport, r.Results[1].AutoImport = true, true
+		}, "audited imports exclude", false},
+		{"forced audited delivery", func(_, r *livecohort.Report) {
+			r.Force, r.Results[1].AuditedImport = true, true
+		}, "audited imports exclude", false},
 		{"skip", func(_, r *livecohort.Report) { r.Skipped = []livecohort.Skip{{Key: "extra", Reason: "existing job"}} }, "existing job", false},
 		{"duplicate", func(_, r *livecohort.Report) { r.Results[1] = r.Results[0] }, "duplicate", false},
 		{"authenticated", func(b, r *livecohort.Report) { authenticate(b, r) }, "paired_institutional=1", true},

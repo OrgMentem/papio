@@ -207,7 +207,7 @@ func observation(r Result, missing bool) Observation {
 		case r.Audit.Identity != AuditMatch:
 			gap("audit_inconclusive")
 		}
-		if r.AutoImport && !r.ZoteroReceipt {
+		if r.importRequested() && !r.ZoteroReceipt {
 			gap("missing_import_receipt")
 		}
 	} else {

@@ -73,15 +73,42 @@ func (r pausingResolver) Resolve(ctx context.Context, requested work.Work) ([]re
 }
 
 func TestPauseStopsResolvingBeforeTheNextSource(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	svc, jobs := newTestService(t)
-	svc.Config.Sources["second"] = config.Source{Enabled: true}
+	svc.Config.Sources["third"] = config.Source{Enabled: true}
 	svc.Pause = syspause.New(jobs)
+	secondStarted, paused := make(chan struct{}), make(chan struct{})
 	first := &fakeResolver{name: "fixture"}
-	second := &fakeResolver{name: "second", cands: []resolver.Candidate{pauseCandidate("second", "p.pdf", 1)}}
+	second := &fakeResolver{name: "second"}
+	third := &fakeResolver{name: "third", cands: []resolver.Candidate{pauseCandidate("third", "p.pdf", 1)}}
 	svc.Resolvers = []ResolverEntry{
-		{Adapter: pausingResolver{first, svc.Pause}, Policy: config.Source{Enabled: true}},
-		{Adapter: second, Policy: config.Source{Enabled: true}},
+		{Adapter: controlledResolver{first.name, func(ctx context.Context, w work.Work) ([]resolver.Candidate, error) {
+			if first.calls == 0 {
+				select {
+				case <-secondStarted:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				if _, err := svc.Pause.Pause(ctx, ""); err != nil {
+					return nil, err
+				}
+				close(paused)
+			}
+			return first.Resolve(ctx, w)
+		}}, Policy: config.Source{Enabled: true}},
+		{Adapter: controlledResolver{second.name, func(ctx context.Context, w work.Work) ([]resolver.Candidate, error) {
+			if second.calls == 0 {
+				close(secondStarted)
+				select {
+				case <-paused:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return second.Resolve(ctx, w)
+		}}, Policy: config.Source{Enabled: true}},
+		{Adapter: third, Policy: config.Source{Enabled: true}},
 	}
 	fetches := 0
 	svc.Fetch, svc.Validate = fakeDownload(&fetches), passValidation()
@@ -94,9 +121,13 @@ func TestPauseStopsResolvingBeforeTheNextSource(t *testing.T) {
 		t.Fatalf("Process = %v, want ErrPaused", err)
 	}
 	got, _ := jobs.Get(ctx, id)
-	if got.State != job.StateResolving || first.calls != 1 || second.calls != 0 || fetches != 0 {
-		t.Fatalf("paused job state=%s first=%d second=%d fetches=%d", got.State, first.calls, second.calls, fetches)
+	if got.State != job.StateResolving || first.calls != 1 || second.calls != 1 || third.calls != 0 || fetches != 0 {
+		t.Fatalf("paused job state=%s calls=%d/%d/%d fetches=%d", got.State, first.calls, second.calls, third.calls, fetches)
 	}
+	if actions, err := jobs.ListOpenHumanActionsForJobs(ctx, []string{id}); err != nil || len(actions) != 0 {
+		t.Fatalf("a pause opened human work: %+v, %v", actions, err)
+	}
+	assertResolveAttempts(t, jobs, id, 2, "success")
 	if got := resumeAndProcess(t, svc, jobs, id); got.State != job.StateReady || fetches != 1 {
 		t.Fatalf("after resume state=%s fetches=%d", got.State, fetches)
 	}

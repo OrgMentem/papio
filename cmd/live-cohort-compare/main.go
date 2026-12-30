@@ -89,6 +89,7 @@ func index(r livecohort.Report, jobs, requests map[string]bool) (map[string]live
 	}
 	budget, _ := time.ParseDuration(r.PerWorkBudget)
 	rows := make(map[string]livecohort.Result, r.Measured)
+	var autoImport, auditedImport bool
 	for _, row := range r.Results {
 		if _, exists := rows[row.Key]; exists {
 			return nil, fmt.Errorf("run %q: duplicate work %q", r.RunID, row.Key)
@@ -98,6 +99,11 @@ func index(r livecohort.Report, jobs, requests map[string]bool) (map[string]live
 		}
 		if r.Authenticated && row.AutoImport {
 			return nil, fmt.Errorf("run %q: authenticated work %q cannot request auto-import", r.RunID, row.Key)
+		}
+		autoImport = autoImport || row.AutoImport
+		auditedImport = auditedImport || row.AuditedImport
+		if auditedImport && (autoImport || r.Force) {
+			return nil, fmt.Errorf("run %q: audited imports exclude auto-import and forced submissions", r.RunID)
 		}
 		if row.RequestID == "" || strings.TrimSpace(row.RequestID) != row.RequestID {
 			return nil, fmt.Errorf("run %q: work %q has a missing or invalid request_id", r.RunID, row.Key)
@@ -162,7 +168,7 @@ func rowProblem(row livecohort.Result, resolver string, budget time.Duration) st
 		return "verified PDF without an accepted artifact digest"
 	case row.Cached && (!accepted || row.ArtifactSHA256 == ""):
 		return "cache hit without an accepted artifact"
-	case row.Delivered != (row.VerifiedFullText && (row.FolderReceipt || row.AutoImport && row.ZoteroReceipt)):
+	case row.Delivered != row.VerifiedDelivery():
 		return "delivery conflicts with the PDF evidence and receipts"
 	case resolver != "" && row.Resolver != resolver && (row.Resolver != "" || accepted):
 		return fmt.Sprintf("job used resolver %q, not %q", row.Resolver, resolver)
@@ -225,6 +231,11 @@ func renderMetrics(w io.Writer, before, after []livecohort.Result) error {
 		}
 	}
 	return nil
+}
+
+func sameWorkAndPolicy(a, b *livecohort.Result) bool {
+	return a.Request == b.Request && a.Expected == b.Expected &&
+		a.AutoImport == b.AutoImport && a.AuditedImport == b.AuditedImport
 }
 
 func compareReports(w io.Writer, before, after livecohort.Report, pairedProfiles bool, cohort *bench.Cohort) error {
@@ -292,7 +303,7 @@ func compareReports(w io.Writer, before, after livecohort.Report, pairedProfiles
 	paired := 0
 	for _, row := range after.Results {
 		prev, ok := old[row.Key]
-		if !ok || prev.Request != row.Request || prev.Expected != row.Expected || prev.AutoImport != row.AutoImport || prev.Resolver != "" && row.Resolver != "" && prev.Resolver != row.Resolver {
+		if !ok || !sameWorkAndPolicy(&prev, &row) || prev.Resolver != "" && row.Resolver != "" && prev.Resolver != row.Resolver {
 			return fmt.Errorf("work %q changed key, request, expectation, resolver or import policy", row.Key)
 		}
 		if prev.JobID == "" {

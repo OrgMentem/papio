@@ -52,6 +52,7 @@ import (
 // Caller sends one RPC to the daemon. The interface exists so a test can
 // drive Run without a daemon, and so the command wiring owns socket and
 // timeout policy.
+// For audited imports the caller must allow polling during a delivery RPC.
 type Caller interface {
 	Call(ctx context.Context, method string, params, result any) error
 }
@@ -100,6 +101,10 @@ type Options struct {
 	Resolver string
 	// AutoImportKeys is explicit import intent, never inferred from a cohort.
 	AutoImportKeys map[string]bool
+	// AuditedImportKeys authorizes explicit plan/apply only after a fresh
+	// match. The daemon receives auto_import=false, even for these keys.
+	AuditedImportKeys  map[string]bool
+	DeliveryExecutable string
 	// Lookup resolves a request id to the job the daemon committed for it.
 	// Without one, a submission whose response was lost stays an explicit
 	// ambiguity: this run never resubmits on a guess, because the daemon
@@ -173,7 +178,8 @@ func (o Options) now() time.Time {
 	return time.Now()
 }
 
-func (o Options) validate() error {
+// Validate checks the run and import selections without contacting the daemon.
+func (o Options) Validate() error {
 	if o.Caller == nil {
 		return errors.New("livecohort: a Caller is required")
 	}
@@ -186,6 +192,16 @@ func (o Options) validate() error {
 	if strings.TrimSpace(o.Resolver) != o.Resolver {
 		return errors.New("livecohort: resolver name contains surrounding whitespace")
 	}
+	if len(o.AuditedImportKeys) != 0 {
+		if o.Force || len(o.AutoImportKeys) != 0 {
+			return errors.New("livecohort: audited imports exclude force and auto-import")
+		}
+		if o.Evidence == nil || o.Evidence.db == nil || !validDeliveryExecutable(o.DeliveryExecutable) {
+			return errors.New("livecohort: audited imports require the store inspector and an absolute zotio executable path")
+		}
+	} else if o.DeliveryExecutable != "" {
+		return errors.New("livecohort: the delivery executable requires an audited import selection")
+	}
 	// A collision would make two works share a journal entry and, on a
 	// lost reply, let one work claim the other's import or cancellation.
 	seen := make(map[string]bool, len(o.Cohort.Works))
@@ -196,12 +212,18 @@ func (o Options) validate() error {
 			return fmt.Errorf("livecohort: ambiguous request id for work %q", work.Key)
 		}
 		seen[id] = true
-		if o.AutoImportKeys[work.Key] {
+		if o.AutoImportKeys[work.Key] || o.AuditedImportKeys[work.Key] {
 			if work.ExpectedClass != bench.AutonomousReady && work.ExpectedClass != bench.ReadyAfterHumanBoundary {
 				return fmt.Errorf("livecohort: cannot request an import for %q with expectation %s", work.Key, work.ExpectedClass)
 			}
 			selected++
 		}
+	}
+	if len(o.AuditedImportKeys) != 0 {
+		if selected != len(o.AuditedImportKeys) {
+			return errors.New("livecohort: every audited import key must name a work in the cohort")
+		}
+		return nil
 	}
 	if selected != len(o.AutoImportKeys) {
 		return errors.New("livecohort: every -auto-import-key must name a work in the cohort")
@@ -218,7 +240,7 @@ func (o Options) validate() error {
 // works that went wrong is the report that made the current situation
 // invisible for twenty-three days.
 func Run(ctx context.Context, opts Options) (Report, error) {
-	if err := opts.validate(); err != nil {
+	if err := opts.Validate(); err != nil {
 		return Report{}, err
 	}
 	budget := opts.PerWorkBudget
@@ -268,6 +290,10 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		req := workRequest(work, opts.RunID)
 		req.Resolver = opts.Resolver
 		result.AutoImport = opts.AutoImportKeys[work.Key]
+		result.AuditedImport = opts.AuditedImportKeys[work.Key]
+		if result.AuditedImport {
+			result.ImportStatus, result.ImportReason = "skipped", "not_ready"
+		}
 		result.RequestID = req.RequestID
 		if ctx.Err() != nil {
 			result.Outcome = TimedOut
@@ -332,6 +358,10 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 					continue
 				}
 				jobID, existing, err = recovered, false, nil
+				if result.AuditedImport {
+					// The lookup recovers a job, not the missing Existing bit.
+					result.ImportReason = "ambiguous_submission"
+				}
 			} else {
 				result.Outcome = SubmitFailed
 				result.StopDetail = err.Error()
@@ -375,7 +405,16 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		pending = append(pending, &report.Results[len(report.Results)-1])
 	}
 
-	settle(ctx, opts, pending, budget, poll, parkSettle)
+	var citations map[string]bench.Request
+	if opts.Evidence != nil {
+		citations = make(map[string]bench.Request, len(opts.Cohort.Works))
+		for _, work := range opts.Cohort.Works {
+			citations[work.Key] = work.Citation()
+		}
+	}
+	filing := startAuditedFiling(ctx, opts, citations)
+	settle(ctx, opts, pending, budget, poll, parkSettle, filing)
+	filing.join()
 	inspectCandidates(ctx, opts, pending)
 	report.Cancelled, report.Kept = cleanup(ctx, opts, pending)
 	inspectEvidence(ctx, opts, pending)
@@ -393,12 +432,8 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		}
 	}
 	if opts.Evidence != nil {
-		citations := make(map[string]bench.Request, len(opts.Cohort.Works))
-		for _, work := range opts.Cohort.Works {
-			citations[work.Key] = work.Citation()
-		}
 		for _, row := range pending {
-			if row.ArtifactSHA256 != "" {
+			if row.ArtifactSHA256 != "" && row.Audit == nil {
 				row.Audit = opts.Evidence.AuditRetained(ctx, row.ArtifactSHA256, citations[row.Key])
 			}
 		}
@@ -774,7 +809,7 @@ func requestIDSafe(s string) bool {
 // than no instrument, so the parked observation is confirmed before it is
 // believed. Unchanged evidence of a human-only stop is confirmed sooner; see
 // definitivePark.
-func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, parkSettle time.Duration) {
+func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, parkSettle time.Duration, filing *auditedFiling) {
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	watches := make(map[*Result]*parkWatch)
@@ -813,6 +848,10 @@ func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, 
 					remaining++
 				case !parking(detail.Job.State):
 					row.finish(now, outcome, detail)
+					if row.AuditedImport && outcome.ready() {
+						filing.enqueue(row, detail, opts.now().Sub(row.submittedAt) >= budget)
+						continue
+					}
 					if row.importPending() && now.Sub(row.submittedAt) < budget {
 						remaining++
 					}
@@ -984,6 +1023,9 @@ func cleanup(ctx context.Context, opts Options, pending []*Result) (cancelled, k
 		}
 		if detail.Job.State == job.StateReady || detail.Job.State == job.StateImported {
 			row.LateCompletion = true
+			if row.AuditedImport {
+				row.ImportReason = "late_completion"
+			}
 			row.observeArtifact(detail)
 			row.SpentUSD = row.originalSpend + detail.Job.SpentUSD
 			kept = append(kept, id)

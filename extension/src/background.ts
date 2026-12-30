@@ -23207,9 +23207,11 @@ export class Bridge {
     // have no effect, so a late answer is dropped and the slot moves on.
     const drive = this.handoffDrives.get(jobID);
     const pageEpoch = this.staleRecoveryEpochs.get(jobID);
+    const navigation = this.pageNavSeq.get(currentJob.tab_id);
     const readCurrent = (): boolean => {
       const live = findByJob(this.store, jobID);
-      return live?.tab_id === currentJob.tab_id && live.status === currentJob.status &&
+      return live !== undefined && this.sameAgentOffer(currentJob, live) && live.status === currentJob.status &&
+        this.pageNavSeq.get(currentJob.tab_id) === navigation &&
         this.handoffDrives.get(jobID) === drive && this.staleRecoveryEpochs.get(jobID) === pageEpoch &&
         this.permissionOffers.get(jobID) === observedOffer && !live.download_initiated &&
         !this.downloads.has(jobID) && !this.agentLoops.has(jobID);
@@ -23221,10 +23223,27 @@ export class Bridge {
       this.classifyRetries.delete(jobID);
       await this.parkFinishedDrive(jobID, drive);
     };
-    // A page that gave no plan gets the bounded retries, then the slot moves on.
-    const retryUnplanned = async (): Promise<void> => {
-      if (disposition !== "apply" || currentJob.status === "auth_pending") return;
-      if (!this.scheduleClassifyRetry(jobID)) await this.parkFinishedDrive(jobID, drive);
+    // A missing plan is not a failed effect. Let a rendering page settle,
+    // then try the agent's independent observation before giving up the slot.
+    const retryUnplanned = async (timedOut = false): Promise<void> => {
+      if (disposition !== "apply" || currentJob.status === "auth_pending" || !readCurrent()) return;
+      if (!timedOut) {
+        const now = this.deps.now();
+        const v2 = this.agentActionsV2Negotiated();
+        const first = !currentJob.unknown_count || currentJob.last_unknown_ms === undefined;
+        if (v2 && first) {
+          await this.update(store => readCurrent()
+            ? patchJob(store, jobID, { unknown_count: 1, last_unknown_ms: now }) : store);
+          if (!readCurrent()) return;
+        }
+        if ((!v2 || first || now - currentJob.last_unknown_ms! < unknownGraceMs(spec)) &&
+            this.scheduleClassifyRetry(jobID)) return;
+      }
+      if (permitted && !await permitted()) return;
+      if (!readCurrent()) return;
+      this.classifyRetries.delete(jobID);
+      this.noteAgentAdmission(currentJob, "no_observation");
+      await this.offerIdlePage(currentJob, drive);
     };
     let assessmentKind: DrivenPageAssessmentKind | undefined;
     try {
@@ -23298,7 +23317,7 @@ export class Bridge {
       // The planner may use its whole settle window before it answers.
       const results = await this.beforeDeadline(read, AGENT_V2_CALL_MS + (spec.settleTimeoutMs ?? 0));
       if (results === "timeout") {
-        await parkUnansweredRead();
+        await retryUnplanned(true);
         return undefined;
       }
       const first = results[0]?.result as PlanResult | undefined;
@@ -23314,9 +23333,9 @@ export class Bridge {
         typeof first.assisted === "string") {
         refused = first;
       }
-    } catch (e) {
-      console.error("papio: adapter planning failed; staying assisted", e);
-      if (readCurrent()) await retryUnplanned();
+    } catch {
+      console.error("papio: adapter planning failed");
+      await retryUnplanned();
       return;
     }
     if (permitted && !await permitted()) return;
@@ -23336,9 +23355,7 @@ export class Bridge {
       // render window as an unknown page. With agent actions v2 a refusal
       // that outlasts the window hands the drive to the agent (spec 1.4).
       const live = findByJob(this.store, jobID);
-      if (live?.tab_id !== currentJob.tab_id ||
-        (live.status !== "accepted" && live.status !== "awaiting_download") ||
-        live.download_initiated === true || this.downloads.has(jobID)) return;
+      if (!live || !readCurrent() || (live.status !== "accepted" && live.status !== "awaiting_download")) return;
       const refusal = `Adapter plan refused: ${refused.assisted}`;
       // A sign-in or refusal page that names no work cannot run its own
       // branch either. Terms stay with the recorded consent.
@@ -23349,6 +23366,7 @@ export class Bridge {
       await this.recordUnknown(live, host, spec, toAgent, refusal,
         (diagnostic) => { captureDiagnostic = diagnostic; });
       if (toAgent) {
+        if (!readCurrent()) return;
         const reportAgentSkip = async (reason: true | AgentFallbackSkipReason): Promise<void> => {
           if (reason !== true) await this.reportAdapterDrift(jobID, live.tab_id, spec, host, refusal, reason, captureDiagnostic);
         };
@@ -23361,11 +23379,12 @@ export class Bridge {
       return refused.verdict;
     }
     if (plan === undefined) {
-      if (readCurrent()) await retryUnplanned();
+      await retryUnplanned();
       return undefined;
     }
     const verdict = plan.verdict;
     if (disposition === "evidence_only") return verdict;
+    if ((verdict.kind === "login" || (verdict.kind === "article" && !spec.download)) && !readCurrent()) return;
     if (verdict.kind === "unknown") {
       let fallbackKind: ChallengeBlockKind | undefined;
       try {
@@ -23449,6 +23468,7 @@ export class Bridge {
     permitted?: ProviderReplayCheck,
   ): Promise<void> {
     const jobID = classified.job_id;
+    const retry = this.classifyRetries.get(jobID);
     let releasedProviderLease = false;
     try {
       await this.applyVerdict(classified, spec, plan, host, permitted);
@@ -23484,7 +23504,8 @@ export class Bridge {
       (plan.verdict.kind !== "terms" && awaitingTermsGate)
     ) {
       this.scheduleClassifyRetry(jobID);
-    } else {
+    } else if (this.classifyRetries.get(jobID) === retry) {
+      // Do not erase an effect retry that applyVerdict just scheduled.
       this.classifyRetries.delete(jobID);
     }
   }
@@ -23607,7 +23628,8 @@ export class Bridge {
     try {
       await this.deps.tabs.update(job.tab_id, { url });
     } catch (e) {
-      // Let a later classify retry route again if this navigation failed.
+      // The browser refused the navigation; there are no events to consume.
+      this.federatedLoginRouteEvents.delete(jobID);
       this.federatedLoginRouted.delete(jobID);
       await this.update((store) =>
         patchJob(store, jobID, {
@@ -24089,6 +24111,33 @@ export class Bridge {
   private startAgentAfterRoute(jobID: string, held?: GenericHeldResult): boolean {
     const job = findByJob(this.store, jobID);
     return job !== undefined && this.canUseAgentAfterRoute(job) && this.startAgentFallback(job, held) === true;
+  }
+
+  private sameAgentOffer(before: ActiveJob, live: ActiveJob): boolean {
+    const previous = before.generic_drive_epoch, current = live.generic_drive_epoch;
+    return live.tab_id === before.tab_id && live.offered_at === before.offered_at &&
+      live.expected?.doi === before.expected?.doi && (previous === current ||
+        (previous !== undefined && current !== undefined &&
+          this.genericEpochKey(before.job_id, previous) === this.genericEpochKey(before.job_id, current)));
+  }
+
+  /** A read-only planner ran out of answers. Never take over an outstanding
+   * effect, a person's wait, or the next offer that replaced this page. */
+  private async offerIdlePage(before: ActiveJob, drive: HandoffDrive | undefined): Promise<void> {
+    const id = before.job_id;
+    const live = findByJob(this.store, id);
+    if (!live || !this.sameAgentOffer(before, live) || this.handoffDrives.get(id) !== drive ||
+        (drive && drive.tabID !== live.tab_id) || !this.hasCurrentHello() || !this.holderRole() ||
+        (live.status !== "accepted" && live.status !== "awaiting_download") ||
+        live.download_initiated || live.generic_drive_epoch?.in_flight_download_id !== undefined ||
+        this.downloads.has(id) || this.completedDownloadTabs.has(id) ||
+        live.challenge_blocked || live.needs_terms_consent || live.engagement_required || live.manual_delivery_required ||
+        this.signInPageTabs.has(id) || this.queuedDriveJobIDs.has(id) || this.agentLoops.has(id)) return;
+    if (this.canUseAgentAfterRoute(live)) {
+      const result = this.startAgentFallback(live);
+      if (result === true || await this.skipWithoutDrive(id, result)) return;
+    }
+    await this.parkFinishedDrive(id, drive);
   }
 
   /** A classification can outlive its drive: a queued retry, or a page that
@@ -24858,6 +24907,10 @@ export class Bridge {
     // Click, open and save_pdf can all resolve to the same file. A failed
     // transfer is evidence for another route, not three more identical GETs.
     const requestedFiles = new Set<string>();
+    // The revision binds both the document and its live links. Share a
+    // failed address between open and goto, without sending its query back.
+    const failedRoutes = new Set<string>();
+    let navigating = undefined as { key: string; tabID: number; from: string; revision: string } | undefined;
     // Only a dispatched click counts. A refused or stale click must not
     // consume the replacement link, even if just its private query changed.
     const clickedDownloads = new Set<string>();
@@ -25006,7 +25059,11 @@ export class Bridge {
       for (;;) {
         if (!authorized()) return false;
         if (operatorNavigated) return stopAt("authority_lost");
-        const tab = await liveTab();
+        let tab = await liveTab();
+        // The first tab snapshot during a failed load can be empty. Read
+        // the binding once more, never repeat the navigation itself.
+        if (tab?.url === undefined && navigating?.tabID === bound.tabID && authorized() && !operatorNavigated)
+          tab = await liveTab();
         if (!authorized()) return false;
         if (operatorNavigated) return stopAt("authority_lost");
         if (tab === undefined && bound.tabID !== job.tab_id) {
@@ -25036,10 +25093,15 @@ export class Bridge {
             AGENT_V2_CALL_MS, []))[0]?.result as AgentPageReadiness | undefined;
           if (!authorized()) return false;
           if (operatorNavigated) return stopAt("authority_lost");
-          if (readiness === undefined || readiness.readyState === "loading") return stopAt("navigation_failed");
-          // The new address never answered, so the tab still shows the page
-          // the action left. The model chooses another route from there.
-          if (tab.pendingUrl !== undefined && pending !== undefined) {
+          if (readiness === undefined || readiness.readyState === "loading") {
+            // A pending load may still leave the original parsed document
+            // accessible. A matching URL alone cannot prove that.
+            if (navigating?.tabID !== bound.tabID || navigating.from !== tab.url ||
+                !(await sameRevision(navigating.revision))) return stopAt("navigation_failed");
+            if (!authorized()) return false;
+            if (operatorNavigated) return stopAt("authority_lost");
+          }
+          if (tab.pendingUrl !== undefined && pending !== undefined && !navigating) {
             record(`${pending.key} -> the page did not load`);
             pending = undefined;
           }
@@ -25049,6 +25111,7 @@ export class Bridge {
         const allowed = await permitted(url);
         if (!authorized()) return false;
         // No further step is possible on a page papio cannot read.
+        if (operatorNavigated) return stopAt("authority_lost");
         if (!allowed) return stopAt("permission_missing");
         if (bound.url !== undefined && bound.url.href !== url.href) moved = true;
         bound.url = url;
@@ -25090,6 +25153,10 @@ export class Bridge {
     // receipt path, which settles the epoch, and this loop only ends. A body
     // that is not a PDF, or an interrupted transfer, becomes a history line.
     const awaitDownload = async (): Promise<boolean> => {
+      // A failed direct attachment must not turn into another identical
+      // navigation when the receipt gives the page back to the model.
+      if (navigating) failedRoutes.add(navigating.key);
+      navigating = undefined;
       record(`${pending?.key ?? "page"} -> download started`);
       pending = undefined;
       const until = Math.min(deadline, this.deps.now() + AGENT_V2_RECEIPT_MS);
@@ -25108,6 +25175,7 @@ export class Bridge {
       }
       const event = downloadEvent;
       downloadEvent = undefined;
+      if (track) delete track.agentSource;
       record(event.kind === "interrupted" ? "download -> interrupted" : `download -> not a PDF (${event.type})`);
       // The discarded file's id must not reconcile after a worker restart.
       await persist(store => {
@@ -25219,82 +25287,66 @@ export class Bridge {
       }
       return true;
     };
-    // `open` and `goto`: load the address in the bound tab, on a host papio
-    // may read. The address never goes to the daemon or into history.
-    const navigateTo = async (address: string, step: string, revision: string): Promise<boolean> => {
+    // One child at a time: a new-tab link in the child loads there.
+    const navigateTo = async (address: string, step: string, revision: string, newTab = false): Promise<boolean> => {
       let target: URL | undefined;
       try { target = new URL(address); } catch { target = undefined; }
-      if (target === undefined || (target.protocol !== "https:" && target.protocol !== "http:")) {
-        record(`${step} -> not a web address`);
+      const key = `${revision}:${target?.href ?? address}`;
+      if (failedRoutes.has(key)) {
+        acted = undefined;
+        progress.refusals++;
+        record(`${step} -> not run: this address failed on the same page. Choose another link or control.`);
         return true;
       }
+      const refused = (reason: string): true => {
+        failedRoutes.add(key);
+        navigating ??= { key, tabID: bound.tabID, from: bound.url!.href, revision };
+        record(`${step} -> ${reason}`);
+        return true;
+      };
+      if (!target || (target.protocol !== "https:" && target.protocol !== "http:") || target.username || target.password)
+        return refused("not a web address");
       const allowed = await permitted(target);
       if (!authorized()) return false;
-      if (!allowed) {
-        record(`${step} -> no access to ${target.hostname}`);
-        return true;
-      }
-      if (this.deps.tabs.update === undefined) {
-        record(`${step} -> not supported by this browser`);
-        return true;
-      }
-      // A direct attachment starts a download and commits no page: its
-      // receipt is armed for this navigation's address.
+      if (!allowed) return refused(`no access to ${target.hostname}`);
+      const create = newTab && bound.tabID === job.tab_id;
+      const tabs = this.deps.tabs;
+      if (!create && !tabs.update) return refused("not supported by this browser");
       if (!(await armDownload())) return false;
       const tabsNow = await openTabs();
+      const opener = create ? await liveTab() : undefined;
       if (!(await stillCurrent(step, revision))) return !stop && (receipt() || authorized());
-      openActionWindow(tabsNow);
-      track!.agentSource = { url: bound.url!.href, tabID: bound.tabID, dispatchedAt: this.deps.now(),
+      // Direct attachments commit no page. Arm the exact address before
+      // dispatch, but retire the source if the browser rejects the call.
+      const from = bound.url!.href;
+      track!.agentSource = { url: from, tabID: bound.tabID, dispatchedAt: this.deps.now(),
         originOnly: originExclusive(tabsNow), navigation: target.href };
+      if (!create) openActionWindow(tabsNow);
+      navigating = { key, tabID: bound.tabID, from, revision };
+      // A timeout is ambiguous: the browser could still act after the
+      // deadline. Only a definite rejection returns control to the model.
+      const result = await this.beforeDeadline<TabInfo | boolean>((create
+        ? tabs.create({ url: address, active: false, openerTabId: bound.tabID,
+          ...(opener?.windowId === undefined ? {} : { windowId: opener.windowId }) })
+        : tabs.update!(bound.tabID, { url: address }).then(() => true as const)
+      ).catch(() => false as const), AGENT_V2_CALL_MS);
+      if (result === "timeout") return receipt() || stopAt("navigation_failed");
+      if (result === false || (result !== true && result.id === undefined)) {
+        adoptWindow = undefined;
+        if (receipt()) return true;
+        delete track!.agentSource;
+        return authorized() && refused(create ? "the new tab did not open" : "the page did not load");
+      }
       acting(step);
-      if (!(await this.within(this.deps.tabs.update(bound.tabID, { url: address }).then(() => true), AGENT_V2_CALL_MS, false))) {
-        pending = undefined;
-        record(`${step} -> the page did not load`);
-        return authorized();
-      }
-      return awaitDeparture();
-    };
-    // A link that names a new browsing context opens in a tab the worker
-    // creates: inactive, beside and grouped with the bound tab, opened by
-    // it. It becomes the bound tab; the old one stays the job's surface.
-    // One child at a time (spec 1.5): from the child, the address loads in
-    // the child. A new tab whose address is a file starts a download and
-    // commits no page, so its receipt is armed for that address, as
-    // navigateTo arms it.
-    const openChild = async (address: string, step: string, revision: string): Promise<boolean> => {
-      if (bound.tabID !== job.tab_id) return navigateTo(address, step, revision);
-      let target: URL | undefined;
-      try { target = new URL(address); } catch { target = undefined; }
-      if (target === undefined || (target.protocol !== "https:" && target.protocol !== "http:")) {
-        record(`${step} -> not a web address`);
-        return true;
-      }
-      const allowed = await permitted(target);
-      if (!authorized()) return false;
-      if (!allowed) {
-        record(`${step} -> no access to ${target.hostname}`);
-        return true;
-      }
-      if (!(await armDownload())) return false;
-      const tabsNow = await openTabs();
-      const opener = await liveTab();
-      if (!(await stillCurrent(step, revision))) return !stop && (receipt() || authorized());
-      track!.agentSource = { url: bound.url!.href, tabID: bound.tabID, dispatchedAt: this.deps.now(),
-        originOnly: originExclusive(tabsNow), navigation: target.href };
-      const child = await this.within(this.deps.tabs.create({ url: address, active: false, openerTabId: bound.tabID,
-        ...(opener?.windowId === undefined ? {} : { windowId: opener.windowId }) }), AGENT_V2_CALL_MS, undefined);
-      if (child?.id === undefined) {
-        record(`${step} -> the new tab did not open`);
-        return authorized();
-      }
-      children.add(child.id);
-      if (this.deps.tabs.group !== undefined && opener?.groupId !== undefined && opener.groupId >= 0)
-        await this.within(this.deps.tabs.group({ tabIds: [child.id], groupId: opener.groupId }), AGENT_V2_CALL_MS, undefined);
-      await this.within(this.surfaces.recordProviderChild(child.id, jobID), AGENT_V2_CALL_MS, undefined);
-      acting(step);
-      bound = { tabID: child.id, url: undefined };
-      watch.tabID = child.id;
-      if (openedChild === child.id) openedChild = undefined;
+      if (result === true) return awaitDeparture();
+      const childID = result.id!;
+      children.add(childID);
+      if (tabs.group !== undefined && opener?.groupId !== undefined && opener.groupId >= 0)
+        await this.within(tabs.group({ tabIds: [childID], groupId: opener.groupId }), AGENT_V2_CALL_MS, undefined);
+      await this.within(this.surfaces.recordProviderChild(childID, jobID), AGENT_V2_CALL_MS, undefined);
+      bound = { tabID: childID, url: undefined };
+      watch.tabID = childID;
+      if (openedChild === childID) openedChild = undefined;
       return authorized();
     };
     // A typed value never enters history, only the source it came from. The
@@ -25464,7 +25516,7 @@ export class Bridge {
             return true;
           }
           if ("effect" in result && result.effect === "download") return downloadFile(result.url, step, revision);
-          if ("effect" in result && result.effect === "new_tab") return openChild(result.url, step, revision);
+          if ("effect" in result && result.effect === "new_tab") return navigateTo(result.url, step, revision, true);
           if (downloadClick) clickedDownloads.add(`${revision}:${id}`);
           acting(step);
           await wait(1000);
@@ -25520,7 +25572,7 @@ export class Bridge {
             record(`${step} -> ${agentV2Refusal(link)}`);
             return true;
           }
-          return link.new_tab ? openChild(link.url, step, revision) : navigateTo(link.url, step, revision);
+          return navigateTo(link.url, step, revision, link.new_tab);
         }
         case "goto":
           return navigateTo(action.url ?? "", "goto", revision);
@@ -25616,8 +25668,25 @@ export class Bridge {
         if ((await boundDocument()) === false) return;
         // The action's window for a child tab ends at the next observation.
         adoptWindow = undefined;
-        const observed = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
+        let observed = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
         if (receipt()) continue;
+        // Chrome may discard the first injection as the navigation fails.
+        // Rebind and repeat only the read, once, on the original live page.
+        if (navigating?.tabID === bound.tabID && !pageTimedOut &&
+            (observed === undefined || (!observed.ok && observed.reason === "stale") ||
+              (observed.ok && "revision" in observed && observed.revision === navigating.revision && bound.url?.href !== navigating.from))) {
+          if (await boundDocument() === false) return;
+          if (navigating.from !== bound.url?.href || navigating.tabID !== bound.tabID) {
+            stopAt("page_binding_failed");
+            return;
+          }
+          observed = await page({ op: "observe", maxBytes: AGENT_V2_OBSERVE_MAX_BYTES });
+          if (receipt()) continue;
+        }
+        if (operatorNavigated) {
+          stopAt("authority_lost");
+          return;
+        }
         if (pageTimedOut) {
           stopAt("page_binding_failed");
           return;
@@ -25627,6 +25696,21 @@ export class Bridge {
           stopAt("page_binding_failed");
           return;
         }
+        if (navigating && observed.revision === navigating.revision) {
+          // A new document has its own revision, even at the same address.
+          // Do not bind an old renderer result to a different tab or URL.
+          if (bound.tabID !== navigating.tabID || bound.url?.href !== navigating.from) {
+            stopAt("page_binding_failed");
+            return;
+          }
+          if (pending) {
+            failedRoutes.add(navigating.key);
+            record(`${pending.key} -> the page did not load`);
+            pending = undefined;
+            if (track) delete track.agentSource;
+          }
+        }
+        navigating = undefined;
         const where = bound.url === undefined ? "" : `${bound.url.hostname}${bound.url.pathname}`;
         const { page: location, text, controls, content } = agentV2View(observed);
         const seen: View = { tabID: bound.tabID, place: where, content, controls };
@@ -26216,6 +26300,7 @@ export class Bridge {
     const epoch = this.staleRecoveryEpochs.get(id);
     const offer = this.permissionOffers.get(id);
     if (!drive || drive.tabID !== job.tab_id) return "stop";
+    const navigation = this.pageNavSeq.get(job.tab_id);
     const results = await this.within(
       this.deps.scripting.executeScript({
         target: { tabId: job.tab_id },
@@ -26226,15 +26311,16 @@ export class Bridge {
     );
     const current = findByJob(this.store, id);
     if (this.handoffDrives.get(id) !== drive || this.staleRecoveryEpochs.get(id) !== epoch ||
-        this.permissionOffers.get(id) !== offer || current?.tab_id !== job.tab_id ||
-        current.status !== job.status || current.access_mode !== job.access_mode ||
-        current.download_initiated || this.downloads.has(id)) return "stop";
+        this.permissionOffers.get(id) !== offer || this.pageNavSeq.get(job.tab_id) !== navigation ||
+        !current || !this.sameAgentOffer(job, current) || current.status !== job.status ||
+        current.access_mode !== job.access_mode || current.download_initiated ||
+        this.downloads.has(id) || this.agentLoops.has(id)) return "stop";
     if (results === null) {
       if (current.status !== "auth_pending" && !this.signInPageTabs.has(id) &&
           !this.agentLoops.has(id) && this.hasCurrentHello() && this.holderRole()) {
         this.noteAgentAdmission(current, "no_observation");
         this.classifyRetries.delete(id);
-        await this.parkReadyHandoff(id);
+        await this.offerIdlePage(current, drive);
       }
       return "stop";
     }
@@ -26335,6 +26421,7 @@ export class Bridge {
       }
     }
     if (candidate === undefined) {
+      if (this.startAgentAfterRoute(jobID)) return;
       await this.emitGenericUnknown(jobID);
       return;
     }
@@ -26372,6 +26459,7 @@ export class Bridge {
           ? { ...priorEpoch, strategy_id: candidate.strategy_id }
           : undefined;
     if (epoch === undefined) {
+      if (this.startAgentAfterRoute(jobID)) return;
       await this.emitGenericUnknown(jobID);
       return;
     }
@@ -27022,14 +27110,11 @@ export class Bridge {
     if (this.agentLoops.has(jobID)) return;
     const verdict = plan.verdict;
     const av = spec.version;
-    // A delayed classification-only verdict must not reset a successor's
+    // A delayed verdict must not reset a successor's
     // render window or spend its offer on the previous article.
-    if (verdict.kind === "article" && spec.download === undefined) {
-      const previous = classified.generic_drive_epoch;
-      const current = job.generic_drive_epoch;
-      if (job.tab_id !== classified.tab_id || (previous !== current && (!previous || !current ||
-          this.genericEpochKey(jobID, previous) !== this.genericEpochKey(jobID, current)))) return;
-    }
+    if (!this.sameAgentOffer(classified, job)) return;
+    const attemptDrive = this.handoffDrives.get(jobID);
+    const attemptPage = this.pageNavSeq.get(job.tab_id);
     if (verdict.kind !== "unknown" && (job.unknown_count ?? 0) !== 0) {
       // Any decisive verdict breaks the unknown streak.
       await this.update((s) => patchJob(s, jobID, { unknown_count: 0 }));
@@ -27054,9 +27139,9 @@ export class Bridge {
         // hands the drive to the agent (spec 1.4). Its loop waits for this
         // effect's slot and lease before it observes the page.
         // Without a successor, nothing on this page can use the drive slot.
-        const attemptDrive = this.handoffDrives.get(jobID);
         const yieldFailedEffect = async (): Promise<void> => {
-          if (!this.startAgentAfterRoute(jobID)) await this.parkFinishedDrive(jobID, attemptDrive);
+          if (permitted && !await permitted()) return;
+          if (this.pageNavSeq.get(job.tab_id) === attemptPage) await this.offerIdlePage(job, attemptDrive);
         };
         const effectFailed = async (reason: string): Promise<void> => {
           declineDownload(reason);
@@ -27077,14 +27162,7 @@ export class Bridge {
         if (dl === undefined) {
           // Classification alone cannot acquire the article. This is a
           // decisive verdict, not an unknown page waiting for hydration.
-          if (permitted && !await permitted()) return;
-          const current = findByJob(this.store, jobID);
-          if (current?.tab_id === job.tab_id && current.generic_drive_epoch && job.generic_drive_epoch &&
-              this.genericEpochKey(jobID, current.generic_drive_epoch) === this.genericEpochKey(jobID, job.generic_drive_epoch) &&
-              (current.status === "accepted" || current.status === "awaiting_download") &&
-              !this.queuedDriveJobIDs.has(jobID) && !current.challenge_blocked && !current.needs_terms_consent) {
-            this.startAgentAfterRoute(jobID);
-          }
+          await yieldFailedEffect();
           return;
         }
         if (plan.method !== dl.method) {
@@ -27286,16 +27364,16 @@ export class Bridge {
             effectSettled = true;
             // A timed-out attempt keeps running under the governor lease: its
             // late reply must not start a download after the slot moved on.
-            // A click attempt that timed out held the download_initiated
-            // latch: reset it like the refuse/catch paths so a retry is not
-            // declined as "another path already claimed".
+            // A click may have reached the page. Do not let the model
+            // duplicate it. A new landing retains its normal classification.
             if (result === undefined || effectTimedOut) {
               if (claimedDownload) {
                 await this.update((s) =>
                   patchJob(s, jobID, { download_initiated: false }),
                 );
               }
-              await yieldFailedEffect();
+              if (claimedDownload) await this.parkFinishedDrive(jobID, drive);
+              else await yieldFailedEffect();
               return;
             }
             const effect = result[0]?.result as
@@ -27306,7 +27384,8 @@ export class Bridge {
                   patchJob(s, jobID, { download_initiated: false }),
                 );
               }
-              await effectFailed(
+              if (claimedDownload && effect?.ok !== false) await this.parkFinishedDrive(jobID, drive);
+              else await effectFailed(
                 `the page-side effect refused: ${effect?.why ?? "no reason reported"}`,
               );
               return;
@@ -27361,13 +27440,12 @@ export class Bridge {
               "papio: adapter download initiation failed; staying assisted",
               e,
             );
-            // A failed URL download has no outstanding click. Do not take
-            // the slot from a fallback that actually started.
-            if (!this.startAgentAfterRoute(jobID) && claimedDownload && dl.method !== "click") {
-              this.releaseEffectGovernor(jobID, effectToken);
-              governorHeld = false;
-              await this.parkFinishedDrive(jobID, drive);
-            }
+            // A failed URL download has no outstanding click. An injection
+            // error, however, cannot prove that a click did not run.
+            this.releaseEffectGovernor(jobID, effectToken);
+            governorHeld = false;
+            if (dl.method === "click") await this.parkFinishedDrive(jobID, drive);
+            else await yieldFailedEffect();
           } finally {
             if (governorHeld) this.releaseEffectGovernor(jobID, effectToken);
           }
@@ -27382,27 +27460,30 @@ export class Bridge {
         // for the user. Without the agent, leave the tab for the user, not
         // the only drive slot. A login verdict alone is not a confirmed
         // sign-in wall.
-        if ((!spec.accountIdParam || !this.proquestAccountIDs.has(jobID)) &&
-            (!spec.federatedLogin || !this.loginEntityIDs.has(jobID))) {
-          const drive = this.handoffDrives.get(jobID);
-          if (!job.download_initiated && !this.startAgentAfterRoute(jobID)) await this.parkFinishedDrive(jobID, drive);
-          return;
-        }
-        const effectToken = this.claimEffectGovernor(jobID);
-        if (effectToken === undefined) return;
-        try {
-          // A provider login wall. If the adapter has a federated-login route
-          // and the offer carried the institution entityID, auto-select the
-          // institution by navigating the handoff tab straight to the IdP
-          // (skipping the provider's picker); the human still enters
-          // credentials there. Then stay auth_pending, emit nothing.
-          // Prefer the autonomous account-id unlock; fall back to federated login.
-          if (!(await this.maybeAppendAccountId(jobID, job, spec))) {
-            await this.maybeRouteFederatedLogin(jobID, job, spec);
+        if (permitted && !await permitted()) return;
+        if ((spec.accountIdParam && this.proquestAccountIDs.has(jobID)) ||
+            (spec.federatedLogin && this.loginEntityIDs.has(jobID))) {
+          const effectToken = this.claimEffectGovernor(jobID);
+          if (effectToken === undefined) {
+            this.scheduleClassifyRetry(jobID, "effect");
+            return;
           }
-        } finally {
-          this.releaseEffectGovernor(jobID, effectToken);
+          try {
+            if (await this.maybeAppendAccountId(jobID, job, spec)) return;
+            await this.maybeRouteFederatedLogin(jobID, job, spec);
+          } finally {
+            this.releaseEffectGovernor(jobID, effectToken);
+          }
+          // A configured route can be inapplicable (the account is already
+          // in the address), or the browser can refuse it. Only a settled,
+          // unchanged landing with no sign-in in flight is still ours.
+          if (this.federatedLoginRouted.has(jobID) || job.federated_login_routed_ms !== undefined) return;
+          const tab = await this.deps.tabs.get(job.tab_id).catch(() => undefined);
+          if (!tab?.url || tab.pendingUrl || tab.status === "loading" || isNonLandingURL(tab.url, job.ezproxy_origin) ||
+              !URL.canParse(tab.url) || new URL(tab.url).hostname !== host ||
+              (permitted && !await permitted())) return;
         }
+        if (this.pageNavSeq.get(job.tab_id) === attemptPage) await this.offerIdlePage(job, attemptDrive);
         return;
       }
       case "terms": {

@@ -183,6 +183,18 @@ func (t *TypeSafe) Decide(ctx context.Context, o ObservationV2) (DecisionV2, err
 	for _, key := range keys {
 		criteria[key] = choiceCriterion(key)
 	}
+	// A hint changes neither the allowed actions nor response validation.
+	// Never copy history prose into criteria.
+	const stalledHint = "No progress on this page. Prefer a different action. "
+	for i := len(o.History) - 1; i >= 0; i-- {
+		key, stalled := stalledStep(o.History[i])
+		if !stalled {
+			break
+		}
+		if criterion, offered := criteria[key]; offered && !strings.HasPrefix(criterion, stalledHint) {
+			criteria[key] = stalledHint + criterion
+		}
+	}
 	requestBody := struct {
 		Model     string                    `json:"model"`
 		State     ObservationV2             `json:"state"`

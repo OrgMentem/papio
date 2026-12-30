@@ -64,6 +64,8 @@ type Result struct {
 	VerifiedFullText bool   `json:"verified_full_text"`
 	VerificationNote string `json:"verification_note,omitempty"`
 	AutoImport       bool   `json:"auto_import"`
+	AuditedImport    bool   `json:"audited_import,omitempty"`
+	ImportPlanID     string `json:"import_plan_id,omitempty"`
 	ImportStatus     string `json:"import_status,omitempty"`
 	ImportReason     string `json:"import_reason,omitempty"`
 	ZoteroReceipt    bool   `json:"zotero_receipt"`
@@ -104,6 +106,13 @@ type Result struct {
 	// parked sighting can be confirmed before it is recorded. Zeroed again
 	// if the job leaves that state, which is the case this field exists for.
 	parkedSince time.Time
+}
+
+func (r *Result) importRequested() bool { return r.AutoImport || r.AuditedImport }
+
+// VerifiedDelivery requires verified bytes and a receipt for a requested destination.
+func (r *Result) VerifiedDelivery() bool {
+	return r.VerifiedFullText && (r.FolderReceipt || r.importRequested() && r.ZoteroReceipt)
 }
 
 // Institutional excludes original-candidate provenance carried by cache hits.
@@ -295,7 +304,7 @@ func (r *Report) summarize() {
 		case HumanBoundary, IdentityReview:
 			r.Parked++
 		}
-		if !row.AutoImport || row.ImportStatus == "opt_out" {
+		if !row.importRequested() || row.ImportStatus == "opt_out" {
 			r.ImportOptOut++
 		}
 		if row.LateCompletion {
@@ -313,7 +322,7 @@ func (r *Report) summarize() {
 		}
 		if row.Delivered {
 			r.Delivered++
-			if row.AutoImport && row.ZoteroReceipt {
+			if row.importRequested() && row.ZoteroReceipt {
 				r.ZoteroDelivered++
 			}
 			if row.FolderReceipt {
@@ -496,6 +505,12 @@ func (r Report) Render(w io.Writer) error {
 		}
 		if row.PermissionError != "" {
 			detail += " [" + row.PermissionError + ": check extension site access for the provider]"
+		}
+		if row.AuditedImport {
+			detail += " [audited import=" + row.ImportStatus + "]"
+			if row.ImportPlanID != "" {
+				detail += " [plan=" + row.ImportPlanID + "]"
+			}
 		}
 		if row.Outcome.ready() || row.LateCompletion {
 			if row.BrowserAdoption {
