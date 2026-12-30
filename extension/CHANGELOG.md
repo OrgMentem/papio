@@ -354,6 +354,7 @@ for the full pre-split extension history.
   helper set up, nothing changes except that the helper is never used.
 
 ### Fixed
+- **Limit repeated waits on a publisher page.** Changes to page text no longer reset the limit of three waits.
 - **Wait for PDF checks in the inbox.** The extension allows up to a minute for *papio* to suggest matching papers or confirm your choice.
 - **Keep simultaneous downloads separate.** The extension uses the browser’s download ID to distinguish its own file from a file you save from the same page.
 - **Choose the full text first.** On library pages with several services, *papio* prefers links that name the PDF or full text. It can still follow a matching Primo PDF after returning from Alma.

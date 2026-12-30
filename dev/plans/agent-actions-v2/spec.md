@@ -411,8 +411,14 @@ Each place where the build differs from the text above:
   opens replaces it; the attempt closes the tabs it opened when it ends,
   except the tab a human gate keeps. A child that closes (a download) returns
   the attempt to the job's tab. `wait` observes again as soon as the page
-  changes, at the latest after 20 seconds. A `sign_in` blocker on a page with
-  no credential field waits up to 30 seconds for the page to change and asks
+  changes, at the latest after 20 seconds.
+- **Limit of three `wait` actions.** The agent sees a warning after the
+  second. If the third reveals a change, the agent can still act on it. A fourth
+  `wait` ends the attempt as `budget_exhausted`. A new host and path
+  combination or an action to get the paper resets the count. Changes to text, controls
+  or query parameters alone do not reset it.
+- **Sign-in re-check.** A `sign_in` blocker on a page with no credential
+  field waits up to 30 seconds for the page to change and asks
   again, at most twice; then the sign-in wait starts unconfirmed: it records
   no wall and holds no institution until its page asks for credentials. The
   agent's own failure names no packaged adapter, and the effect slot's lease

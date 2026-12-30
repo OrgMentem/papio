@@ -5,7 +5,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { MIN_DAEMON_VERSION } from "../src/background";
 import { NATIVE_CLICK_ADOPTION_FEATURE } from "../src/native-download";
-import { MAX_BROWSER_MESSAGE_BYTES, type AgentActionV2 } from "../src/protocol";
+import { MAX_BROWSER_MESSAGE_BYTES, type AgentActionV2, type BrowserMessage } from "../src/protocol";
 import type { GenericCandidate } from "../src/plan";
 import type { AdapterSpec } from "../src/adapters/types";
 import type { StoreShape } from "../src/state";
@@ -248,6 +248,126 @@ test("wait on a page that is still loading observes again as soon as the page ch
   expect(observationOf(second).history).toEqual(["wait -> page changed: +1 control"]);
   await h.answer(second, { kind: "blocked", blocker: "other" });
   await h.settle();
+});
+
+const preparing = `<title>Example article</title><main><h1>Example article</h1><p>Preparing</p><button type="button">Help</button></main>`;
+const lastWait = "The next wait is the last.";
+const noWaits = "Another wait ends this attempt.";
+/** Answer `frame` with a wait that the page ends by rewriting its text and
+ * its controls, and return decision request `n`. */
+async function churnedWait(h: Harness, frame: BrowserMessage, n: number, more = ""): Promise<BrowserMessage> {
+  await h.answer(frame, { kind: "wait" });
+  await h.paused();
+  h.pages.get(tabID)!.document.querySelector("main")!.innerHTML =
+    `<h1>Example article</h1><p>Still preparing${" and preparing".repeat(n)}</p>${`<button type="button">Help</button>`.repeat(n % 3 + 1)}${more}`;
+  await h.tick();
+  return h.decision(n);
+}
+const waitExhausted = async (h: Harness) => {
+  expect((await h.settle()).payload["outcome"]).toBe("unknown");
+  expect(gates(h).map(gate => gate.payload)).toEqual([{ ...epoch, gate: "budget_exhausted" }]);
+  await until(() => h.of("provider_outcome").length === 1 && !h.drives().has(jobID));
+  expect(Reflect.get(h.bridge, "effectGovernorOwner")).toBeUndefined();
+};
+
+test("a page that rewrites itself on every wait does not renew the waits: the model is warned, then the attempt ends and frees the drive", async () => {
+  const h = await harness({ html: preparing });
+  const second = await churnedWait(h, await firstDecision(h), 2);
+  expect(observationOf(second).history.at(-1)).not.toContain(lastWait);
+  const third = await churnedWait(h, second, 3);
+  expect(observationOf(third).history.at(-1)).toMatch(/^wait -> page changed/);
+  expect(observationOf(third).history.at(-1)).toContain(lastWait);
+  const fourth = await churnedWait(h, third, 4);
+  expect(observationOf(fourth).history.at(-1)).toMatch(/^wait -> page changed/);
+  expect(observationOf(fourth).history.at(-1)).toContain(noWaits);
+  await h.answer(fourth, { kind: "wait" });
+  await waitExhausted(h);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(4);
+});
+
+test("a page that stays as it was ends the attempt at the third wait", async () => {
+  const h = await harness({ html: preparing });
+  let frame = await firstDecision(h);
+  for (let n = 2; n <= 4; n++) {
+    await h.answer(frame, { kind: "wait" });
+    await h.paused();
+    h.advance(20_000);
+    await h.tick();
+    if (n < 4) frame = await h.decision(n);
+  }
+  expect(observationOf(frame).history.at(-1)).toContain(lastWait);
+  await waitExhausted(h);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(3);
+});
+
+test("a PDF control that the last wait reveals can still be clicked, and its download is adopted", async () => {
+  const h = await harness({ html: preparing });
+  let frame = await firstDecision(h);
+  for (let n = 2; n <= 4; n++)
+    frame = await churnedWait(h, frame, n, n === 4 ? `<button type="button">Download PDF</button>` : "");
+  h.setBeforePage(async request => {
+    if (request.op === "click") await h.downloads.onCreated.emit({ id: 901, tabId: tabID, url: `https://${host}/file`, state: "in_progress" });
+  });
+  await h.answer(frame, { kind: "click", control: controlID(frame, "Download PDF") });
+  await until(() => h.pageCalls.some(call => call.op === "click"));
+  h.downloads.items.set(901, { id: 901, tabId: tabID, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 123, mime: "application/pdf", state: "complete" });
+  const completing = h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+  const result = await h.settle();
+  await completing;
+  expect(result.payload["outcome"]).toBe("success");
+  expect(gates(h)).toHaveLength(0);
+});
+
+test("a click renews the waits, a scroll does not", async () => {
+  const h = await harness({ html: preparing });
+  let frame = await churnedWait(h, await firstDecision(h), 2);
+  frame = await churnedWait(h, frame, 3);
+  expect(observationOf(frame).history.at(-1)).toContain(lastWait);
+  await h.answer(frame, { kind: "click", control: controlID(frame, "Help") });
+  await h.tick();
+  frame = await churnedWait(h, await h.decision(4), 5);
+  expect(observationOf(frame).history.at(-1)).not.toContain(lastWait);
+  await h.answer(frame, { kind: "scroll", direction: "down" });
+  await h.tick();
+  frame = await churnedWait(h, await h.decision(6), 7);
+  expect(observationOf(frame).history.at(-1)).toContain(lastWait);
+  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("a wait that reaches a new page renews the waits, a return to a page already seen does not", async () => {
+  const next = `https://${host}/article/two`;
+  const h = await harness({ html: preparing, sites: { [url]: preparing, [next]: preparing } });
+  let frame = await churnedWait(h, await firstDecision(h), 2);
+  frame = await churnedWait(h, frame, 3);
+  const arriveDuringWait = async (address: string, n: number) => {
+    await h.answer(frame, { kind: "wait" });
+    await h.paused();
+    await h.arrive(tabID, address);
+    await h.tick();
+    return h.decision(n);
+  };
+  frame = await arriveDuringWait(next, 4);
+  expect(observationOf(frame).history.at(-1)).toBe(`wait -> navigated to ${host}/article/two`);
+  frame = await churnedWait(h, frame, 5);
+  expect(observationOf(frame).history.at(-1)).not.toContain(lastWait);
+  frame = await arriveDuringWait(url, 6);
+  expect(observationOf(frame).history.at(-1)).toContain(lastWait);
+  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("an address whose query changes during every decision does not make waits free", async () => {
+  const h = await harness({ html: preparing });
+  let frame = await firstDecision(h);
+  for (let n = 2; n <= 5; n++) {
+    h.tabs.patch(tabID, { url: `https://${host}/article/one?poll=${n}` });
+    await h.answer(frame, { kind: "wait" });
+    if (n < 5) frame = await h.decision(n);
+  }
+  expect(observationOf(frame).history.at(-1)).toContain(noWaits);
+  await waitExhausted(h);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(4);
 });
 
 test("a sign_in blocker on a page with no sign-in form waits for the page to change and asks again, at most twice, then waits for the person without holding the institution", async () => {

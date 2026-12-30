@@ -1955,6 +1955,12 @@ const AGENT_V2_OPERATOR_TRANSITIONS: Record<string, true> = {
 const AGENT_V2_REPEAT_LIMIT = 3;
 /** The operator detail of that stop: fixed text, never page data. */
 const AGENT_V2_REPEAT_DETAIL = "the same action on the same control changed nothing three times.";
+/** `wait` has the same bound, but a page that keeps rewriting its text or
+ * controls does not renew it: only a dispatched action or a host and path the
+ * attempt has not shown before does. A last wait that changed the page still
+ * earns one decision, because it may have revealed the PDF; that decision
+ * cannot be another wait. */
+const AGENT_V2_WAIT_DETAIL = "three waits led to no action and no new page.";
 /** `wait` observes again as soon as the bound document changes, else after
  * this. */
 const AGENT_V2_WAIT_MS = 20_000;
@@ -24044,6 +24050,12 @@ export class Bridge {
     // change to the bound document.
     let acted: string | undefined;
     const stalls = new Map<string, number>();
+    // Waits since the last dispatched action or new place, whatever changed
+    // on the page meanwhile. Places the attempt has shown never renew it, so
+    // two pages that redirect to each other stay bounded.
+    let waits = 0;
+    let waited = false;
+    const places = new Set<string>();
     // Click, open and save_pdf can all resolve to the same file. A failed
     // transfer is evidence for another route, not three more identical GETs.
     const requestedFiles = new Set<string>();
@@ -24059,6 +24071,12 @@ export class Bridge {
     const leave = (key: string): void => {
       unfinished = undefined;
       if (view !== undefined) pending = { key, view };
+    };
+    // An action that can lead to the file was dispatched. A refused action, a
+    // scroll and `done` are not such actions and renew no waits.
+    const acting = (step: string): void => {
+      waits = 0;
+      leave(step);
     };
     const stopAt = (gate: AgentGateName, next: AgentV2FollowUp = "failed", blocked?: AgentV2Stop["blocked"],
       more?: Pick<AgentV2Stop, "detail" | "unconfirmed">): false => {
@@ -24406,7 +24424,7 @@ export class Bridge {
       openActionWindow(tabsNow);
       track!.agentSource = { url: bound.url!.href, tabID: bound.tabID, dispatchedAt: this.deps.now(),
         originOnly: originExclusive(tabsNow), navigation: target.href };
-      leave(step);
+      acting(step);
       if (!(await this.within(this.deps.tabs.update(bound.tabID, { url: address }).then(() => true), AGENT_V2_CALL_MS, false))) {
         pending = undefined;
         record(`${step} -> the page did not load`);
@@ -24451,7 +24469,7 @@ export class Bridge {
       if (this.deps.tabs.group !== undefined && opener?.groupId !== undefined && opener.groupId >= 0)
         await this.within(this.deps.tabs.group({ tabIds: [child.id], groupId: opener.groupId }), AGENT_V2_CALL_MS, undefined);
       await this.within(this.surfaces.recordProviderChild(child.id, jobID), AGENT_V2_CALL_MS, undefined);
-      leave(step);
+      acting(step);
       bound = { tabID: child.id, url: undefined };
       watch.tabID = child.id;
       if (openedChild === child.id) openedChild = undefined;
@@ -24501,7 +24519,7 @@ export class Bridge {
         return true;
       }
       requestedFiles.add(target.href);
-      leave(step);
+      acting(step);
       try {
         const started = await this.startAgentDownload(jobID, track!, target.href);
         if (typeof started === "string") {
@@ -24547,7 +24565,7 @@ export class Bridge {
           record(`save_pdf -> not a PDF (${/^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(type) ? type : "unknown type"}, ${begin.status})`);
           return true;
         }
-        leave("save_pdf");
+        acting("save_pdf");
         const saved = await this.startAgentPDFDownload(jobID, track!, begin, async (index) => {
           const chunk = await page({ op: "pdf_chunk", index }, AGENT_V2_PDF_READ_MS);
           return chunk?.ok === true && "base64" in chunk ? chunk.base64 : undefined;
@@ -24599,7 +24617,7 @@ export class Bridge {
           }
           const result = await page(request);
           if (receipt()) {
-            leave(step);
+            acting(step);
             return true;
           }
           if (pageTimedOut) return stopAt("page_binding_failed");
@@ -24611,7 +24629,7 @@ export class Bridge {
           if ("effect" in result && result.effect === "download") return downloadFile(result.url, step, revision);
           if ("effect" in result && result.effect === "new_tab") return openChild(result.url, step, revision);
           if (downloadClick) clickedDownloads.add(`${revision}:${id}`);
-          leave(step);
+          acting(step);
           await wait(1000);
           return downloadClick ? awaitDownloadGrace(observation) : receipt() || authorized();
         }
@@ -24679,7 +24697,7 @@ export class Bridge {
             record("back -> no earlier page");
             return true;
           }
-          leave("back");
+          acting("back");
           return awaitDeparture();
         }
         case "save_pdf":
@@ -24752,6 +24770,9 @@ export class Bridge {
       for (;;) {
         if (receipt()) {
           if (!(await awaitDownload())) return;
+          // A file that arrived during a wait and failed is new evidence: the
+          // wait still counts, but the model may answer it.
+          if (waited) acted = undefined;
           continue;
         }
         if ((await boundDocument()) === false) return;
@@ -24799,21 +24820,38 @@ export class Bridge {
           if (receipt()) continue;
           if (!authorized()) return;
         }
+        if (!places.has(where)) {
+          places.add(where);
+          waits = 0;
+          waited = false;
+        }
         // The repeat bound: the action the model chose last left the bound
         // document as it was (same tab, host and path, and view).
-        if (acted !== undefined) {
-          const count = (stalls.get(acted) ?? 0) + 1;
-          stalls.set(acted, count);
-          if (count === AGENT_V2_REPEAT_LIMIT - 1) {
-            const last = history.pop();
-            record(`${last ? `${agentV2Text(last, 110)}. ` : ""}No progress twice. Another unchanged repeat ends this attempt. Choose a different route.`);
-          }
-          if (count >= AGENT_V2_REPEAT_LIMIT) {
-            stopAt("budget_exhausted", "failed", undefined, { detail: AGENT_V2_REPEAT_DETAIL });
-            return;
-          }
-          acted = undefined;
+        const repeats = acted === undefined ? 0 : (stalls.get(acted) ?? 0) + 1;
+        if (acted !== undefined) stalls.set(acted, repeats);
+        if (repeats >= AGENT_V2_REPEAT_LIMIT) {
+          stopAt("budget_exhausted", "failed", undefined, { detail: AGENT_V2_REPEAT_DETAIL });
+          return;
         }
+        // The wait bound. After the last wait, only a changed view is worth
+        // another decision.
+        if (waited) waits++;
+        if (waited && (waits > AGENT_V2_REPEAT_LIMIT || (waits === AGENT_V2_REPEAT_LIMIT && acted !== undefined))) {
+          stopAt("budget_exhausted", "failed", undefined, { detail: AGENT_V2_WAIT_DETAIL });
+          return;
+        }
+        // With the 110 code points kept from the last line, each advice fits
+        // one history line.
+        const advice = waited && waits === AGENT_V2_REPEAT_LIMIT ? "Another wait ends this attempt. Act on a control or take a different route."
+          : waited && waits === AGENT_V2_REPEAT_LIMIT - 1 ? "Two waits used. The next wait is the last. Act on a control or take a different route."
+          : repeats === AGENT_V2_REPEAT_LIMIT - 1 ? "No progress twice. Another unchanged repeat ends this attempt. Choose a different route."
+          : undefined;
+        if (advice !== undefined) {
+          const last = history.pop();
+          record(`${last ? `${agentV2Text(last, 110)}. ` : ""}${advice}`);
+        }
+        acted = undefined;
+        waited = false;
         const observation: AgentObservationV2 = {
           revision: observed.revision, doi, title,
           page: location, text, controls,
@@ -24846,7 +24884,20 @@ export class Bridge {
         // Nor one about a document that is no longer the bound one.
         const place = await boundDocument();
         if (place === false) return;
-        if (place === "moved") continue;
+        if (place === "moved") {
+          // The change a wait asks for has already happened. It counts, or an
+          // address that never stops changing would renew the waits.
+          if (action.kind === "wait") {
+            waited = true;
+            pending = { key: "wait", view: seen };
+          }
+          continue;
+        }
+        if (action.kind === "wait" && waits >= AGENT_V2_REPEAT_LIMIT) {
+          if (receipt()) continue;
+          stopAt("budget_exhausted", "failed", undefined, { detail: AGENT_V2_WAIT_DETAIL });
+          return;
+        }
         if (action.kind === "blocked") {
           if (!(await sameRevision(observation.revision))) {
             if (pageTimedOut) {
@@ -24891,6 +24942,7 @@ export class Bridge {
           return;
         }
         acted = signatureOf(action, observation);
+        waited = action.kind === "wait";
         if (!(await dispatch(action, observation))) return;
       }
     } finally {
