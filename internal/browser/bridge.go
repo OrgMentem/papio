@@ -10317,9 +10317,19 @@ func (b *Bridge) refusedByValidation(ctx context.Context, jobID, path string) (b
 // cfg.AdoptionRoots order, so the effective root wins and the drain-only
 // legacy root is only consulted when it holds the job's directory.
 func (b *Bridge) scanAdoptionDir(ctx context.Context, jobID string) (string, bool) {
+	name, waiting := b.adoptionCandidate(ctx, jobID)
+	if waiting != nil {
+		return "", false
+	}
+	return name, name != ""
+}
+
+// adoptionCandidate also tells the sweep which receipt the poll awaits.
+// Only the sweep can check a published native file without blocking Sync.
+func (b *Bridge) adoptionCandidate(ctx context.Context, jobID string) (string, *job.EffectPermit) {
 	name, ok := b.scanAdoptionDirWithProbe(jobID, probeAdoptionPDF)
 	if !ok {
-		return "", false
+		return "", nil
 	}
 	// Chrome publishes the final filename before the worker can report the
 	// download. Winning that race closes the job and can strand its permit.
@@ -10327,7 +10337,7 @@ func (b *Bridge) scanAdoptionDir(ctx context.Context, jobID string) (string, boo
 	// of the worker. A deadline never identifies a producer or frees a permit.
 	permit, err := b.jobs.LiveEffectPermit(ctx)
 	if err != nil {
-		return "", false
+		return "", nil
 	}
 	if permit != nil && permit.JobID == jobID && permit.Kind == job.GenericDrive && permit.Status == job.EffectPermitHeld {
 		now := b.now()
@@ -10339,10 +10349,10 @@ func (b *Bridge) scanAdoptionDir(ctx context.Context, jobID string) (string, boo
 		wait := now.Before(b.receiptDeadline)
 		b.adoptionScanMu.Unlock()
 		if wait {
-			return "", false
+			return name, permit
 		}
 	}
-	return name, true
+	return name, nil
 }
 
 // settledFileIn is scanAdoptionDir's directory-scan rule, factored out so
@@ -10455,8 +10465,17 @@ func (b *Bridge) sweepAdoptionsIn(ctx context.Context, root string, orphan *job.
 			continue
 		}
 		b.reclaimNativePart(ctx, root, jobID)
-		name, ok := b.scanAdoptionDir(ctx, jobID)
-		if !ok {
+		name, waiting := b.adoptionCandidate(ctx, jobID)
+		if waiting != nil {
+			// Native publication follows durable admission. After a crash the
+			// exact bytes already have their receipt, even if the permit is
+			// still held. Ingest rechecks the admission and fences the attempt.
+			adm := b.nativeAdmissionForFile(ctx, jobID, name)
+			if adm == nil || adm.PermitID != waiting.ID || adm.JobAttemptRevision != waiting.JobAttemptRevision {
+				name = ""
+			}
+		}
+		if name == "" {
 			// The directory is ambiguous (e.g. contains a pre-existing file
 			// alongside a deferred auto-bind staging). Try the filename-keyed
 			// deferred recovery, which names the exact file the committed claim

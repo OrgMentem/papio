@@ -779,6 +779,29 @@ func TestNativePublishedPDFSweepIsAttemptFenced(t *testing.T) {
 	_ = digest
 }
 
+func TestNativePublishedReceiptRequiresMatchingBytes(t *testing.T) {
+	b, jobs, id, landing, stage, _ := admittedNativeCrash(t)
+	reservation := strings.TrimSuffix(strings.TrimPrefix(stage, nativeStagePrefix), nativeStageSuffix)
+	body, err := os.ReadFile(filepath.Join(landing, stage))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same native name, size and PDF header, but not the admitted bytes.
+	body[len(body)/2] ^= 1
+	writeAdoptionProbeFile(t, filepath.Join(landing, id, reservation+".pdf"), body)
+	if err := b.SweepAdoptions(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	row, err := jobs.Get(t.Context(), id)
+	if err != nil || row.State != job.StateAwaitingHuman || row.SelectedCandidateID != 0 {
+		t.Fatalf("unconfirmed PDF bypassed the receipt wait: %+v %v", row, err)
+	}
+	permit, err := jobs.LiveEffectPermit(t.Context())
+	if err != nil || permit == nil || permit.JobID != id || permit.Status != job.EffectPermitHeld {
+		t.Fatalf("unconfirmed PDF released the permit: %+v %v", permit, err)
+	}
+}
+
 // A crash between the link and the .part removal leaves both names; the sweep
 // must reclaim the part when the final PDF matches its admission.
 func TestNativeFinalPDFWithStalePartIsReclaimed(t *testing.T) {

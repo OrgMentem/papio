@@ -10,6 +10,8 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Recover finished native downloads on restart.** If the file matches its saved receipt, Papio checks it on the first scan instead of waiting for another browser message.
+
 - **Keep other papers moving during PDF checks.** A slow file check no longer holds up browser messages for unrelated papers. The browser still waits for the result before it reports success.
 
 - **Keep provider limits across benchmark runs.** Set `PAPIO_PROVIDER_BUDGET_DIR` on each daemon and runner to share a budget across separate data directories. `live-cohort` checks that the daemon uses the requested budget before submitting papers.
