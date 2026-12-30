@@ -26511,6 +26511,49 @@ describe("generic settled-unknown acquisition", () => {
     expect(driving(h)).toEqual(["job_after_early"]);
   });
 
+  for (const arrival of ["before the result is acknowledged", "after the drive is released"] as const)
+    test(`an interrupted download yields the drive when its ordinal 1 offer arrives ${arrival}`, async () => {
+      const h = makeHarness();
+      const id = "job_generic_ordinal_one";
+      const peer = "job_after_ordinal_one";
+      await reachUnknown(h, id, "delegated", {
+        evidence: ["e0:citation-doi=exact"],
+        candidates: [{
+          strategy_id: "generic-citation-pdf/1", strategy_version: "1",
+          url: "https://www.jstor.org/download/missing.pdf",
+        }],
+      });
+      expect(h.downloads.started).toHaveLength(1);
+      const tab = trackedTab(h, id);
+      await h.port.inbound(noSignInOffer(peer));
+      const next = jobOffer(id, OPENURL, "delegated") as { payload: Record<string, unknown> };
+      Object.assign(next.payload, {
+        expected: { doi: "10.1000/generic" }, drive_attempt_id: "generic-test-epoch-1",
+        drive_ordinal: 1, drive_strategy: "generic", drive_revision: "1",
+      });
+      const results: unknown[] = [];
+      stubCorrelatedRequests(h.bridge, async (...args: unknown[]) => {
+        const payload = (args[1] ?? {}) as Record<string, unknown>;
+        if (args[0] === "provider_drive_epoch_result_request") {
+          results.push([payload["ordinal"], payload["outcome"]]);
+          if (arrival === "before the result is acknowledged") await h.port.inbound(next);
+        }
+        return { kind: "response", payload: { ...payload, outcome: "applied" } };
+      });
+      await h.downloads.onChanged.emit({ id: 901, state: { current: "interrupted" } });
+      if (arrival === "after the drive is released") {
+        expect(driving(h)).toEqual([peer]);
+        await h.port.inbound(next);
+      }
+      await settle();
+      expect(results).toEqual([[0, "cancelled"]]);
+      expect(driving(h)).toEqual([peer]);
+      expect(findByJob(h.backend.store, id)?.tab_id).toBe(tab);
+      expect(findByJob(h.backend.store, id)?.generic_drive_epoch).toMatchObject({ ordinal: 1 });
+      expect(h.downloads.started).toHaveLength(1);
+      expect(h.tabs.removed).not.toContain(tab);
+    });
+
   test("identity revalidation failure stops generic execution without a download", async () => {
     const h = makeHarness();
     let plans = 0;
@@ -36305,3 +36348,43 @@ test("an adapter effect that the page refuses yields the drive when no article a
   expect(driving(h)).toEqual(["job_after_refusal"]);
   expect(h.tabs.removed).not.toContain(tab);
 });
+
+for (const failure of ["returns nothing", "throws"] as const)
+  test(`a planner that ${failure} is retried a bounded number of times, then the waiting paper drives`, async () => {
+    const h = makeHarness();
+    h.deps.adapterSpecs.push({
+      ...PROVIDER_ADAPTER, download: { method: "click", selector: "button.download", requireKind: "article" },
+    });
+    h.deps.permissions.contains = async () => true;
+    let plans = 0;
+    h.deps.scripting.executeScript = async (injection) => {
+      if (injection.func === assessDrivenPage) return [{ result: { kind: "normal" } }];
+      if (injection.func !== planExecution) return [];
+      plans += 1;
+      if (failure === "throws") throw new Error("Cannot access contents of the page");
+      return [];
+    };
+    await h.bridge.start();
+    await h.port.inbound(helloAck());
+    const [id, peer] = ["job_no_plan", "job_after_no_plan"];
+    const offer = jobOffer(id) as { payload: Record<string, unknown> };
+    offer.payload["requires_auth"] = false;
+    await h.port.inbound(offer);
+    await h.port.inbound(noSignInOffer(peer));
+    const tab = trackedTab(h, id);
+    let from = h.timers.length;
+    await h.tabs.completeNavigation(tab, `https://${PROVIDER_HOST}/stable/article`);
+    await settle();
+    for (let round = 0; round < 20 && driving(h)[0] === id; round += 1) {
+      const retry = h.timers.slice(from).filter((t) => t.ms === 2_500);
+      expect(retry).toHaveLength(1);
+      from = h.timers.length;
+      h.clock.now += 2_500;
+      await retry[0]!.fn();
+      await settle();
+    }
+    expect(plans).toBe(9);
+    expect(driving(h)).toEqual([peer]);
+    expect(findByJob(h.backend.store, id)).toMatchObject({ tab_id: tab, parked_with_tab: true });
+    expect(h.tabs.removed).not.toContain(tab);
+  });
