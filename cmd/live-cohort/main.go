@@ -26,12 +26,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 
 	"papio/internal/api"
 	"papio/internal/bench"
+	"papio/internal/browser"
 	"papio/internal/budget"
 	"papio/internal/config"
 	"papio/internal/doctor"
@@ -166,13 +168,23 @@ func main() {
 		os.Exit(1)
 	}
 
-	var evidence string
+	var evidence, workerRevision string
 	if *authenticated {
 		evidence, err = signInEvidence(ctx, caller, resolver)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "live-cohort: authenticated run not started:", err)
 			os.Exit(1)
 		}
+		workerRevision, err = checkExtensionRevision(ctx, caller, os.Getenv("PAPIO_EXTENSION_REVISION"))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "live-cohort: authenticated run not started:", err)
+			os.Exit(1)
+		}
+		shown := workerRevision
+		if shown == "" {
+			shown = "not checked (release daemon and no PAPIO_EXTENSION_REVISION)"
+		}
+		fmt.Fprintln(os.Stderr, "live-cohort: extension revision:", shown)
 	}
 
 	fmt.Fprintf(os.Stderr, "live-cohort: %d work(s), budget %s each, cleanup %v — this submits REAL jobs to %s\n",
@@ -185,6 +197,7 @@ func main() {
 	report.RPCTimeout = rpcTimeout.String()
 	report.Authenticated = *authenticated
 	report.AuthEvidence = evidence
+	report.WorkerRevision = workerRevision
 	os.Exit(finish(os.Stdout, os.Stderr, report, runErr, *jsonOut, *out))
 }
 
@@ -212,6 +225,81 @@ func signInEvidence(ctx context.Context, caller livecohort.Caller, resolver stri
 		return "", errors.New("no sign-in evidence for the requested resolver")
 	}
 	return evidence, nil
+}
+
+var (
+	fullRevisionRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	devVersionRE   = regexp.MustCompile(`-dev\.([0-9a-f]{7,40})$`) // git abbreviates to 7 or more
+)
+
+// checkExtensionRevision confirms that the browser session holding the papio
+// flow runs the extension source this run means to measure, and returns that
+// revision. An unpacked extension keeps its manifest version across rebuilds,
+// so only the worker's own build stamp shows that it reloaded.
+//
+// A development daemon must share the worker's commit. expected, when set, pins
+// the full commit for any daemon. A release daemon without expected returns ""
+// unchecked, because released extensions need not carry a stamp.
+func checkExtensionRevision(ctx context.Context, caller livecohort.Caller, expected string) (string, error) {
+	if expected != "" && !fullRevisionRE.MatchString(expected) {
+		return "", errors.New("PAPIO_EXTENSION_REVISION must be a full 40-digit lowercase commit")
+	}
+	var status api.DaemonStatusResult
+	err := caller.Call(ctx, "daemon.status_v1", struct{}{}, &status)
+	var remote *ipc.RemoteError
+	if errors.As(err, &remote) && remote.Code == "unknown_method" {
+		// Daemons older than daemon.status_v1 report the version through ping.
+		err = caller.Call(ctx, "ping", struct{}{}, &status)
+	}
+	if err != nil {
+		return "", fmt.Errorf("cannot read the daemon version: %w", err)
+	}
+	if status.Version == "" {
+		return "", errors.New("the daemon did not report its version")
+	}
+	daemonCommit := ""
+	if strings.Contains(status.Version, "-dev") {
+		match := devVersionRE.FindStringSubmatch(status.Version)
+		if match == nil {
+			return "", fmt.Errorf("development daemon %s does not name its commit; build it with `make dev-deploy`", status.Version)
+		}
+		daemonCommit = match[1]
+	}
+	if daemonCommit == "" && expected == "" {
+		return "", nil
+	}
+
+	var list struct {
+		Sessions []browser.SessionSummary `json:"sessions"`
+	}
+	if err := caller.Call(ctx, "browser.sessions_v3", struct{}{}, &list); err != nil {
+		return "", fmt.Errorf("cannot read the extension revision: %w", err)
+	}
+	var holder *browser.SessionSummary
+	for i := range list.Sessions {
+		if !list.Sessions[i].Holder {
+			continue
+		}
+		if holder != nil {
+			return "", errors.New("the daemon reports more than one holder browser session")
+		}
+		holder = &list.Sessions[i]
+	}
+	if holder == nil {
+		return "", errors.New("no browser session holds the papio flow")
+	}
+	revision := browser.WorkerRevision(holder.Features)
+	switch {
+	case revision == "":
+		return "", fmt.Errorf("holder session %s reports no single build revision; rebuild and reload its extension", holder.ID)
+	case strings.HasSuffix(revision, "_dirty"):
+		return "", fmt.Errorf("holder session %s runs an extension built with uncommitted changes (%s)", holder.ID, revision)
+	case daemonCommit != "" && !strings.HasPrefix(revision, daemonCommit):
+		return "", fmt.Errorf("holder session %s runs extension %s, but the daemon is %s", holder.ID, revision, status.Version)
+	case expected != "" && revision != expected:
+		return "", fmt.Errorf("holder session %s runs extension %s, not the expected %s", holder.ID, revision, expected)
+	}
+	return revision, nil
 }
 
 // finish emits whatever the run measured even when the run reports an

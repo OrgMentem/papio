@@ -46,6 +46,52 @@ func TestPermissionYieldIsNotAQueuePromotion(t *testing.T) {
 	}
 }
 
+func TestBrowserQueueHolds(t *testing.T) {
+	hold := func(reason any) map[string]any {
+		return cohortEvent("browser.queue_hold", map[string]any{"reason": reason, "offer_id": "private-offer"})
+	}
+	retry := cohortEvent("job.retry_requested", nil)
+	queued := cohortEvent("browser.job_accept", map[string]any{"disposition": "queued"})
+	driving := cohortEvent("browser.job_accept", nil)
+	ready := cohortEvent("job.transition", map[string]any{"to": job.StateReady, "sha256": "accepted"})
+	var report Report
+	for _, tc := range []struct {
+		name, hash string
+		events     []map[string]any
+		want       queueProgress
+	}{
+		{"latest wins", "", []map[string]any{queued, hold("drive_slot"), hold("provider_lease")},
+			queueProgress{QueuedAccepts: 1, QueuedOnly: true, QueueHolds: 2, LatestHoldReason: "provider_lease"}},
+		{"retry clears", "", []map[string]any{hold("sign_in"), hold("pause"), retry, queued},
+			queueProgress{QueuedAccepts: 1, QueuedOnly: true}},
+		{"retry restarts", "", []map[string]any{hold("sign_in"), retry, hold("presence")},
+			queueProgress{QueueHolds: 1, LatestHoldReason: "presence"}},
+		{"unfamiliar name", "", []map[string]any{hold("control"), hold("private-reason")},
+			queueProgress{QueueHolds: 2, LatestHoldReason: "unknown"}},
+		{"malformed reason", "", []map[string]any{hold(7)},
+			queueProgress{QueueHolds: 1, LatestHoldReason: "unknown"}},
+		{"after readiness", "accepted", []map[string]any{hold("effect_lane"), driving, ready, hold("pause")},
+			queueProgress{DrivingAccepts: 1, QueueHolds: 1, LatestHoldReason: "effect_lane"}},
+	} {
+		row := Result{ArtifactSHA256: tc.hash}
+		d := &api.JobDetailV3{Events: tc.events}
+		row.observeBrowser(d)
+		row.observeBrowser(d) // Repeated polls must not add holds.
+		if row.BrowserQueue != tc.want {
+			t.Errorf("%s: got %+v, want %+v", tc.name, row.BrowserQueue, tc.want)
+		}
+		report.Results = append(report.Results, row)
+	}
+	report.summarize()
+	if q := report.BrowserQueue; q.QueueHolds != 7 || q.WithQueueHold != 5 || q.Promoted != 0 || q.PermissionYields != 0 {
+		t.Fatalf("summary: %+v", q)
+	}
+	data, err := json.Marshal(report)
+	if err != nil || strings.Contains(string(data), "private") {
+		t.Fatalf("unexpected hold data: %s, %v", data, err)
+	}
+}
+
 func TestBrowserQueueKeepsDecisionsAcrossRetries(t *testing.T) {
 	request := cohortEvent("browser.agent_decision_requested", nil)
 	decision := cohortEvent("browser.agent_decision_completed", map[string]any{"outcome": "decision"})

@@ -1779,6 +1779,7 @@ test("hello is the first outgoing frame with a valid msg_id and seq 0", async ()
     "supplements_v1",
     "handoff_queue_yield_v1",
     "handoff_permission_yield_v1",
+    "queue_hold_v1",
   ]);
 });
 
@@ -10026,6 +10027,217 @@ test("a permission yield names the offer once and a busy grant reclaims on relea
   expect(clicks).toEqual([tab]);
   expect(accepts()).toEqual([{}, { disposition: "queued", yield_offer_id: "offer_00000001" }, {}]);
   expect(h.tabs.created).toHaveLength(2);
+});
+
+const QUEUE_HOLD_FEATURES = ["handoff_permission_yield_v1", "queue_hold_v1"];
+
+/** Every hold sent, in order, as [paper, offer, reason]. */
+function queueHolds(h: Harness): unknown[][] {
+  return h.frames().filter(f => f.type === "queue_hold_v1")
+    .map(f => [f.job_id, f.payload["offer_id"], f.payload["reason"]]);
+}
+
+function holdReasons(h: Harness, id: string): unknown[] {
+  return queueHolds(h).filter(([job]) => job === id).map(([, , reason]) => reason);
+}
+
+function queueInternals(h: Harness) {
+  return h.bridge as unknown as {
+    update(change: (s: StoreShape) => StoreShape): Promise<void>;
+    releaseQueuedHandoffs(): Promise<void>;
+    claimEffectGovernor(id: string): string | undefined;
+  };
+}
+
+function reoffer(offer: unknown, msgID: string): unknown {
+  return { ...offer as object, msg_id: msgID };
+}
+
+test("a slot wait is reported once per offer, after its queued accept, and ends with the drive", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: QUEUE_HOLD_FEATURES }));
+  await h.port.inbound(noSignInOffer("job_hold_owner"));
+  const id = "job_hold_waiter";
+  await h.port.inbound(noSignInOffer(id));
+  await queueInternals(h).releaseQueuedHandoffs();
+  expect(queueHolds(h)).toEqual([[id, "offer_00000001", "drive_slot"]]);
+  const own = h.frames().filter(f => f.job_id === id).map(f => f.type);
+  expect(own).toEqual(["job_accept", "queue_hold_v1"]);
+
+  await h.port.inbound(reoffer(noSignInOffer(id), "offer_hold_newer"));
+  await queueInternals(h).releaseQueuedHandoffs();
+  expect(queueHolds(h)).toEqual([
+    [id, "offer_00000001", "drive_slot"],
+    [id, "offer_hold_newer", "drive_slot"],
+  ]);
+
+  await h.bridge.requestCancel("job_hold_owner");
+  await settle();
+  expect(trackedTab(h, id)).toBeGreaterThanOrEqual(0);
+  await queueInternals(h).releaseQueuedHandoffs();
+  expect(queueHolds(h)).toHaveLength(2);
+});
+
+for (const features of [[], ["handoff_permission_yield_v1"], ["queue_hold_v1"]])
+  test(`a daemon that advertises ${features.join() || "neither feature"} receives no queue hold`, async () => {
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ features }));
+    await h.port.inbound(noSignInOffer("job_hold_owner"));
+    await h.port.inbound(noSignInOffer("job_hold_waiter"));
+    await queueInternals(h).releaseQueuedHandoffs();
+    expect(h.frames().filter(f => f.type === "job_accept")).toHaveLength(2);
+    expect(queueHolds(h)).toEqual([]);
+  });
+
+test("a queue hold that could not be posted is retried by the next stopped drain", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: QUEUE_HOLD_FEATURES }));
+  await h.port.inbound(noSignInOffer("job_hold_owner"));
+  const post = h.port.postMessage.bind(h.port);
+  let failures = 0;
+  h.port.postMessage = (message) => {
+    if ("type" in message && message.type === "queue_hold_v1" && failures++ === 0)
+      throw new Error("port busy");
+    post(message);
+  };
+  await h.port.inbound(noSignInOffer("job_hold_waiter"));
+  expect(failures).toBe(1);
+  expect(queueHolds(h)).toEqual([]);
+  await queueInternals(h).releaseQueuedHandoffs();
+  expect(holdReasons(h, "job_hold_waiter")).toEqual(["drive_slot"]);
+});
+
+test("a queue hold never names an offer from an earlier holder generation", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: QUEUE_HOLD_FEATURES, browser_holder_generation: 1 }));
+  await h.port.inbound(noSignInOffer("job_hold_owner"));
+  const id = "job_hold_waiter";
+  await h.port.inbound(noSignInOffer(id));
+  await h.port.inbound(helloAck({ features: QUEUE_HOLD_FEATURES, browser_holder_generation: 2 }));
+  await queueInternals(h).releaseQueuedHandoffs();
+  await settle();
+  expect(queueHolds(h)).toHaveLength(1);
+  await h.port.inbound(reoffer(noSignInOffer(id), "offer_new_holder"));
+  expect(queueHolds(h).at(-1)).toEqual([id, "offer_new_holder", "drive_slot"]);
+});
+
+test("a sign-in held for the absent operator reports presence, then the missing session evidence on return", async () => {
+  const h = makeHarness(undefined, { windows: true, idle: true });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: [...QUEUE_HOLD_FEATURES, AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+  await h.idle!.set("idle");
+  const id = "job_hold_presence";
+  await offerRequiringAuth(h, id, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  expect(holdReasons(h, id)).toEqual(["presence"]);
+  await h.idle!.set("active");
+  await settle();
+  expect(holdReasons(h, id)).toEqual(["presence", "session_evidence"]);
+  expect(h.tabs.created).toEqual([]);
+});
+
+test("a paper behind its institution's unresolved sign-in reports sign_in even while the slot is full", async () => {
+  const h = makeHarness({ ...emptyStore(), authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 } });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: [...QUEUE_HOLD_FEATURES, AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+  await offerRequiringAuth(h, "job_hold_first", OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  expect(h.tabs.created).toHaveLength(1);
+  await offerRequiringAuth(h, "job_hold_second", OPEN_AUTH_OFFER_HOSTS, `${OPENURL}&paper=2`);
+  await queueInternals(h).releaseQueuedHandoffs();
+  expect(queueHolds(h)).toEqual([["job_hold_second", "offer_00000001", "sign_in"]]);
+});
+
+for (const reason of ["challenge_cooldown", "provider_lease"] as const)
+  test(`an evidenced drain that meets a ${reason} reports it and opens nothing`, async () => {
+    const h = makeHarness();
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ features: [...QUEUE_HOLD_FEATURES, AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+    const id = "job_hold_provider";
+    await offerRequiringAuth(h, id, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    expect(holdReasons(h, id)).toEqual(["session_evidence"]);
+    const key = [...OPEN_AUTH_OFFER_HOSTS].sort().join(",");
+    const expiresAt = h.clock.now + 60_000;
+    await queueInternals(h).update((s) => reason === "provider_lease"
+      ? { ...s, providerDrainLeases: { [key]: { providerKey: key, expiresAt } } }
+      : { ...s, challengeCooldowns: { "example.edu": expiresAt } });
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await queueInternals(h).releaseQueuedHandoffs();
+    expect(holdReasons(h, id)).toEqual(["session_evidence", reason]);
+    expect(h.tabs.created).toEqual([]);
+  });
+
+test("an offer that is not acknowledged during a cooldown sends no queue hold", async () => {
+  const h = makeHarness({ ...emptyStore(), challengeCooldowns: { "example.org": 1_700_000_600_000 } });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: QUEUE_HOLD_FEATURES }));
+  await h.port.inbound(noSignInOffer("job_hold_unacknowledged"));
+  await queueInternals(h).releaseQueuedHandoffs();
+  expect(h.frames().filter(f => f.type === "job_accept")).toEqual([]);
+  expect(queueHolds(h)).toEqual([]);
+});
+
+test("an occupied effect lane is reported for the offer it stopped", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: QUEUE_HOLD_FEATURES }));
+  expect(queueInternals(h).claimEffectGovernor("busy")).toBeDefined();
+  await h.port.inbound(noSignInOffer("job_hold_lane"));
+  expect(holdReasons(h, "job_hold_lane")).toEqual(["effect_lane"]);
+  expect(h.tabs.created).toEqual([]);
+});
+
+test("offers parked for the person name engagement or the closed sign-in gate", async () => {
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: QUEUE_HOLD_FEATURES }));
+  await h.port.inbound(jobOffer("job_hold_assisted", OPENURL, "assisted"));
+  await offerRequiringAuth(h, "job_hold_gate", OPEN_AUTH_OFFER_HOSTS, OPENURL);
+  // A later drain does not consider parked papers, so the reason stands.
+  await queueInternals(h).releaseQueuedHandoffs();
+  expect(queueHolds(h)).toEqual([
+    ["job_hold_assisted", "offer_00000001", "engagement"],
+    ["job_hold_gate", "offer_00000001", "session_gate"],
+  ]);
+});
+
+test("an offer on a suspended adapter reports control", async () => {
+  const h = controlHarness([], new FakeControlStorage());
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ features: QUEUE_HOLD_FEATURES, adapter_control: true }));
+  await resolveControl(h, await currentResponse(1, ["alpha@1.0.0"]));
+  await h.port.inbound(jobOfferForHosts("job_hold_control", [ALPHA_HOST]));
+  expect(holdReasons(h, "job_hold_control")).toEqual(["control"]);
+  expect(h.tabs.created).toEqual([]);
+});
+
+test("a permission wait reports permission, then the full slot that stops its grant", async () => {
+  const { h, access, origins, id, clicks, tab, article } =
+    await permissionPark(QUEUE_HOLD_FEATURES, false, ["job_busy"]);
+  access.granted = false;
+  await h.tabs.completeNavigation(tab, article);
+  expect(holdReasons(h, id)).toEqual(["permission"]);
+  access.granted = true;
+  await h.bridge.onPermissionsChanged(origins);
+  expect(holdReasons(h, id)).toEqual(["permission", "drive_slot"]);
+  await h.bridge.requestCancel("job_busy");
+  await settle();
+  expect(clicks).toEqual([tab]);
+  expect(holdReasons(h, id)).toHaveLength(2);
+});
+
+test("a grant that meets the daemon pause reports pause", async () => {
+  const { h, origins, id, clicks } = await permissionPark([...QUEUE_HOLD_FEATURES, "acquisition_pause_v1"]);
+  const grant = h.bridge.onPermissionsChanged(origins);
+  const request = await h.port.waitForFrame("system_pause_status_request");
+  await h.port.inbound(nativeResult("system_pause_status_response", {
+    request_id: request.payload["request_id"], paused: true, paused_at: "2026-01-02T03:04:05Z",
+  }));
+  await grant;
+  expect(clicks).toEqual([]);
+  expect(holdReasons(h, id)).toEqual(["permission", "pause"]);
 });
 
 test("a late permission denial cannot yield a newer offer on the same tab", async () => {

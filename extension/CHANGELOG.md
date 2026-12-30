@@ -17,6 +17,9 @@ for the full pre-split extension history.
 ## [Unreleased]
 
 ### Added
+- **Check which extension is running.** The extension reports its build
+  revision and can tell a matching daemon why a paper waits in the queue.
+  It sends no page text with that reason.
 - **Resume after sign-in.** The extension checks for a missed return after
   it wakes. It leaves code prompts and phone approvals to you.
 - **Break navigation loops.** When clicks keep returning to the same pages,

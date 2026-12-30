@@ -55,6 +55,7 @@ export type BrowserMessageType =
   | "agent_decide_result_v2"
   | "agent_gate_v2"
   | "agent_admission_v1"
+  | "queue_hold_v1"
   | "native_download_rebind_request_v1"
   | "native_download_rebind_result_v1"
   | "native_download_arm_request_v1"
@@ -655,6 +656,18 @@ interface AgentAdmissionPayload {
   strategy: "generic";
   revision: string;
   reason: AgentAdmissionReason;
+}
+const QUEUE_HOLD_REASONS = [
+  "drive_slot", "provider_lease", "challenge_cooldown", "permission", "control",
+  "engagement", "offer_missing", "session_evidence", "session_gate", "sign_in",
+  "presence", "effect_lane", "pause",
+] as const;
+export type QueueHoldReason = typeof QUEUE_HOLD_REASONS[number];
+/** A job-scoped notice with no reply: this extension holds the offer in its queue. */
+export interface QueueHoldPayload {
+  /** The msg_id of the held job_offer. */
+  offer_id: string;
+  reason: QueueHoldReason;
 }
 /** A job-scoped notice with no reply: an agent gate refused the attempt. */
 export interface AgentGateV2Payload {
@@ -2129,6 +2142,7 @@ const MSG_TYPES: Record<BrowserMessageType, true> = {
   agent_decide_result_v2: true,
   agent_gate_v2: true,
   agent_admission_v1: true,
+  queue_hold_v1: true,
   native_download_rebind_request_v1: true,
   native_download_rebind_result_v1: true,
   native_download_arm_request_v1: true,
@@ -2252,6 +2266,7 @@ const JOB_SCOPED: Record<string, true> = {
   agent_decide_result_v2: true,
   agent_gate_v2: true,
   agent_admission_v1: true,
+  queue_hold_v1: true,
   native_download_rebind_request_v1: true,
   native_download_rebind_result_v1: true,
   native_download_arm_request_v1: true,
@@ -4057,7 +4072,8 @@ export function parseBrowserMessageWithLegacyInstitutionalNavigation(
     if (!JOB_ID_RE.test(jobID)) fail(`invalid job_id ${JSON.stringify(jobID)}`);
   }
   if (type === "agent_decide_request_v1" || type === "agent_decide_result_v1" ||
-      type === "agent_decide_request_v2" || type === "agent_decide_result_v2" || type === "agent_gate_v2" || type === "agent_admission_v1") {
+      type === "agent_decide_request_v2" || type === "agent_decide_result_v2" || type === "agent_gate_v2" || type === "agent_admission_v1" ||
+      type === "queue_hold_v1") {
     if (!isAgentControlID(msgID) ||
         (jobID !== undefined && /[^A-Za-z0-9_-]/u.test(jobID)))
       fail(`${type} envelope identifiers must contain only ASCII identifier characters`);
@@ -5756,6 +5772,13 @@ function validatePayload(
       agentDriveTuple(p, type);
       if (p["strategy"] !== "generic" || !(ADMISSION_REASONS as readonly string[]).includes(str(p, "reason", type, 32)))
         fail(`${type} invalid strategy or reason`);
+      break;
+    }
+    case "queue_hold_v1": {
+      requireAgentDecideFields<QueueHoldPayload>(p, type, { offer_id: "required", reason: "required" });
+      agentDecideCorrelationID(p, "offer_id", type);
+      if (!(QUEUE_HOLD_REASONS as readonly string[]).includes(str(p, "reason", type, 32)))
+        fail(`${type}.reason is unknown`);
       break;
     }
     case "agent_gate_v2": {

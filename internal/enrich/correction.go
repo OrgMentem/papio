@@ -70,6 +70,49 @@ func (e *Enricher) CheckCitation(ctx context.Context, w work.Work, allowReplacem
 	return result, nil
 }
 
+// DOIRecordCheck says what the registry record of one exact DOI spelling says
+// about a citation. It explains a review and never grants an identity.
+type DOIRecordCheck string
+
+const (
+	DOIRecordMatches      DOIRecordCheck = "matches"      // title, authors and any given year agree
+	DOIRecordConflicts    DOIRecordCheck = "conflicts"    // another title by other authors
+	DOIRecordInconclusive DOIRecordCheck = "inconclusive" // neither of the two
+	DOIRecordMissing      DOIRecordCheck = "missing"      // Crossref has no record; another agency can
+)
+
+// CheckDOIRecord reads one DOI's own record, slash runs preserved, and compares
+// it with w's title, authors and year. w.DOI plays no part. A record that echoes
+// any other spelling is an error, never an answer for this one. It makes at most
+// one request, which admit charges.
+func (e *Enricher) CheckDOIRecord(ctx context.Context, doi string, w work.Work, admit func() error) (DOIRecordCheck, error) {
+	doi, err := work.NormalizeDOI(doi)
+	if err != nil {
+		return "", err
+	}
+	if normalizeTitle(w.Title) == "" || len(w.Authors) == 0 {
+		return DOIRecordInconclusive, nil
+	}
+	if work.HasDotSegment(doi) {
+		return "", errors.New("enrich: DOI has a dot path segment")
+	}
+	if err := admit(); err != nil {
+		return "", err
+	}
+	payload, err := e.doiResponse(ctx, doi, true)
+	switch {
+	case errors.Is(err, ErrPublicationSourceUnsupported):
+		return DOIRecordMissing, nil
+	case err != nil:
+		return "", err
+	case payload.Message.corroborates(w):
+		return DOIRecordMatches, nil
+	case payload.Message.contradicts(w):
+		return DOIRecordConflicts, nil
+	}
+	return DOIRecordInconclusive, nil
+}
+
 // Crossref can split the citation at the colon. Require the complete title
 // in both records; neither the prefix nor the subtitle alone suffices.
 func (r record) correctionTitle() string {

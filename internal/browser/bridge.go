@@ -1904,6 +1904,9 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 && slices.Contains(peerFeatures, protocol.HandoffPermissionYieldFeature) {
 		features = append(features, protocol.HandoffPermissionYieldFeature)
 	}
+	if b.queueHoldNegotiated(peerVersion, peerFeatures, hostFeatures) {
+		features = append(features, protocol.MsgQueueHoldV1)
+	}
 	if institutionNameNegotiated(peerVersion, peerFeatures) {
 		features = append(features, institutionNameFeature)
 	}
@@ -3989,6 +3992,11 @@ func (b *Bridge) handle(ctx context.Context, sessionID string, msg *protocol.Bro
 		return b.agentDecideV2(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.AgentDecideRequestV2Payload))
 	case protocol.MsgAgentAdmissionV1:
 		return nil, b.agentAdmission(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.AgentAdmissionV1Payload))
+	case protocol.MsgQueueHoldV1:
+		if err := b.recordQueueHold(ctx, sessionID, msg); err != nil {
+			log.Printf("papio: recording browser.queue_hold: %v", err)
+		}
+		return nil, nil
 	case protocol.MsgAgentGateV2:
 		return b.agentGate(ctx, sessionID, msg.JobID, msg.Payload.(*protocol.AgentGateV2Payload))
 	case protocol.MsgAdapterControlRequest:

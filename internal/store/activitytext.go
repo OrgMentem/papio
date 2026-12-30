@@ -59,6 +59,8 @@ func ActivityText(kind string, detail map[string]any) string {
 		return "Drive attempt count reset by repair"
 	case "browser.job_accept":
 		return "Job accepted"
+	case "browser.queue_hold":
+		return queueHoldText(activityDetailString(detail, "reason"))
 	case "browser.job_reject":
 		return "Job rejected"
 	case "browser.oa_handoff_fallback":
@@ -258,6 +260,41 @@ func ActivityText(kind string, detail map[string]any) string {
 	default:
 		return clampActivityText(kind)
 	}
+}
+
+// queueHoldText says what a paper in the browser's queue waits for. The
+// reasons are the closed set of protocol.IsQueueHoldReason; an unknown one is
+// not shown.
+func queueHoldText(reason string) string {
+	switch reason {
+	case "drive_slot":
+		return "Waiting in the browser: other papers are open"
+	case "provider_lease":
+		return "Waiting for another paper from this publisher to finish"
+	case "challenge_cooldown":
+		return "Waiting after a security check on this site"
+	case "permission":
+		return "Waiting for browser permission to open this site"
+	case "control":
+		return "Waiting: papio has paused automatic work on this site"
+	case "engagement":
+		return "Waiting for you to open this paper from papio"
+	case "offer_missing":
+		return "Waiting for a new link to this paper"
+	case "session_evidence":
+		return "Waiting for proof that your library session works"
+	case "session_gate":
+		return "Waiting: the browser cannot open a library sign-in page now"
+	case "sign_in":
+		return "Waiting for a library sign-in that another paper started"
+	case "presence":
+		return "Waiting for you to return to the browser"
+	case "effect_lane":
+		return "Waiting for another browser action to finish"
+	case "pause":
+		return "Waiting: acquisition is paused"
+	}
+	return "Waiting in the browser queue"
 }
 
 func activityDetailString(detail map[string]any, key string) string {

@@ -21,7 +21,7 @@ import {
   parseBrowserMessageBytes,
   parseBrowserMessageWithLegacyInstitutionalNavigation,
 } from "../src/protocol";
-import type { BrowserMessageType } from "../src/protocol";
+import type { BrowserMessageType, QueueHoldReason } from "../src/protocol";
 
 const corpusRoot = join(import.meta.dir, "..", "..", "testdata", "protocol");
 
@@ -232,6 +232,64 @@ test("permission yields require a queued accept and an exact offer ID", () => {
     { yield_offer_id }, { disposition: "driving", yield_offer_id },
     { disposition, yield_offer_id: null }, { disposition, yield_offer_id: "short" },
   ]) expect(() => accept(invalid)).toThrow(ProtocolError);
+});
+
+const queueHoldFrame = (payload: unknown, envelope: Record<string, unknown> = {}) => ({
+  protocol: "papio-browser/1", type: "queue_hold_v1", msg_id: "hold_0001",
+  job_id: "job_hold_001", seq: 1, payload, ...envelope,
+});
+
+test("queue_hold_v1 accepts exactly the closed reasons of the shared schema", () => {
+  const reasons: Record<QueueHoldReason, true> = {
+    drive_slot: true, provider_lease: true, challenge_cooldown: true, permission: true, control: true,
+    engagement: true, offer_missing: true, session_evidence: true, session_gate: true, sign_in: true,
+    presence: true, effect_lane: true, pause: true,
+  };
+  const schema = JSON.parse(
+    readFileSync(join(import.meta.dir, "..", "..", "protocol", "browser-v1.schema.json"), "utf8"),
+  ) as {
+    allOf: {
+      if?: { properties?: { type?: { const?: string } } };
+      then?: { properties?: { payload?: { properties?: { reason?: { enum?: string[] } } } } };
+    }[];
+  };
+  const branch = schema.allOf.find((entry) => entry.if?.properties?.type?.const === "queue_hold_v1");
+  expect(branch?.then?.properties?.payload?.properties?.reason?.enum?.sort()).toEqual(
+    Object.keys(reasons).sort(),
+  );
+  for (const reason of Object.keys(reasons)) {
+    const frame = queueHoldFrame({ offer_id: "offer_001", reason });
+    expect(parseBrowserMessageBytes(JSON.stringify(frame)) as unknown).toEqual(frame);
+  }
+});
+
+test("queue_hold_v1 rejects malformed, unbound and newer-peer frames", () => {
+  const offer_id = "offer_001";
+  const reason = "drive_slot";
+  for (const payload of [
+    {}, { offer_id }, { reason }, null, [],
+    { offer_id: null, reason }, { offer_id, reason: null },
+    { offer_id: 12345678, reason }, { offer_id, reason: [reason] },
+    { offer_id: "short", reason }, { offer_id: "a".repeat(65), reason },
+    { offer_id: "offer 001", reason }, { offer_id: "offer_001\n", reason },
+    { offer_id, reason: "" }, { offer_id, reason: "Drive_Slot" }, { offer_id, reason: " drive_slot" },
+    { offer_id, reason: "toString" }, { offer_id, reason: "waiting for publisher.example" },
+    { offer_id, reason: "future_reason" },
+    { offer_id, reason, detail: "text" }, { offer_id, reason, job_id: "job_hold_001" },
+    { offer_id, reason, toString: "text" }, { offer_id, Reason: reason },
+  ]) {
+    const text = JSON.stringify(queueHoldFrame(payload));
+    expect(() => parseBrowserMessageBytes(text), text).toThrow(ProtocolError);
+  }
+  const { job_id: _, ...unbound } = queueHoldFrame({ offer_id, reason });
+  expect(() => parseBrowserMessage(unbound)).toThrow(ProtocolError);
+  for (const envelope of [
+    { job_id: null }, { job_id: "" }, { job_id: "short" }, { job_id: "job hold 001" },
+    { type: "queue_hold_v2" }, { offer_id }, { reason },
+  ]) {
+    expect(() => parseBrowserMessage(queueHoldFrame({ offer_id, reason }, envelope)), JSON.stringify(envelope))
+      .toThrow(ProtocolError);
+  }
 });
 
 test("handoff_focus is an empty job-scoped frame listed by the shared schema", () => {

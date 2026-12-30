@@ -24,7 +24,9 @@ ln "$LAB_ROOT/papio" "$LAB_ROOT/papio-native-host"
 mkdir "$LAB_ROOT/extension"
 for input in src tools icons node_modules; do ln -s "$PWD/extension/$input" "$LAB_ROOT/extension/"; done
 cp extension/{manifest.json,build.ts} "$LAB_ROOT/extension/"
-(cd "$LAB_ROOT/extension" && env -i HOME="$LAB_ROOT" PATH="$PATH" bun --no-install build.ts)
+# The staged copy has no repository, so tell it which source it was built from.
+revision=$(cd extension && bun --no-install build.ts --print-revision)
+(cd "$LAB_ROOT/extension" && env -i HOME="$LAB_ROOT" PATH="$PATH" ${revision:+PAPIO_EXTENSION_REVISION="$revision"} bun --no-install build.ts)
 rm "$LAB_ROOT/extension/"{src,tools,node_modules,build.ts}
 go test -race -p 2 -count=1 -timeout 30m -v ./dev/lab "$@" -lab-root="$LAB_ROOT"
 # go test exits zero even if -run selected no test or no matching subtest.

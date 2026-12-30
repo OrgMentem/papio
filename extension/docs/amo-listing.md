@@ -109,11 +109,21 @@ authored source. The `--upload-source-code` archive submitted with each version
 contains the human-readable inputs. To reproduce the exact bundle:
 
 1. Install [Bun](https://bun.sh) (version pinned by `bun.lock`).
-2. `cd extension && bun install --frozen-lockfile`
-3. `bun run build`
+2. Unpack the archive, open a terminal in the unpacked directory (the one that
+   contains `build.ts`), and run `bun install --frozen-lockfile`.
+3. Build the bundle. If the archive contains a `SOURCE_REVISION` file, run
+   `PAPIO_EXTENSION_REVISION="$(cat SOURCE_REVISION)" bun run build`.
+   If it does not, run `bun run build`.
 4. The Firefox add-on is the generated `firefox/` directory (`manifest.json`
    plus `dist/{background,options,popup}.js`, HTML shells, and `icons/`). The
    submitted XPI is packaged from `firefox/`.
+
+`SOURCE_REVISION` holds the source commit that the submitted background script
+names, with `_dirty` added if the source differed from that commit. The archive
+always holds the source that was built. The add-on reports this value to the
+local *papio* app so that a problem can be matched to a build. Without the
+variable the build still succeeds, but `firefox/dist/background.js` differs
+from the submitted file in that one value.
 
 The build is deterministic and requires no network access. `build.ts` bundles
 `src/*.ts` into plain browser JavaScript; the Firefox background is a classic

@@ -3,6 +3,13 @@
 Read this reference before work in this area. Paths in code spans and commands are repository-root-relative unless stated otherwise.
 
 ### Protocol (dual Go/TS)
+- **Queue observations.** `queue_hold_v1` requires both peers and the native
+  host to support it and `handoff_permission_yield_v1`. The worker names
+  the offer and one reason from a closed list. A `browser.queue_hold` event
+  carries only the reason. It neither releases a slot nor grants a drive.
+- **Build identity.** A worker can include `build_<git revision>` in the
+  hello features. A `_dirty` suffix indicates local changes. This label
+  identifies the build the worker reports. It grants no capability.
 - **Document-delivery reconciliation now has ONE implementation, and the ordering inside
   it is still the load-bearing part.** `internal/api/delivery.go:deliveryConfirmRequestAbsent`
   and `internal/browser/bridge.go` both delegate to `internal/app`'s

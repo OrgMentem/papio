@@ -138,6 +138,13 @@ func (r *Result) observeBrowser(detail *api.JobDetailV3) {
 				q.DrivingAccepts++
 				q.Promoted = q.QueuedAccepts > 0
 			}
+		case "browser.queue_hold":
+			reason, _ := d["reason"].(string)
+			if !protocol.IsQueueHoldReason(reason) {
+				reason = "unknown"
+			}
+			q.QueueHolds++
+			q.LatestHoldReason = reason
 		case "browser.agent_gate_refused":
 			gate, _ := d["gate"].(string)
 			if !protocol.IsAgentGate(gate) {

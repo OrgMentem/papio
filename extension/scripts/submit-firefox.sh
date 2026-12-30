@@ -72,6 +72,14 @@ esac
 
 VERSION=$(python3 -c "import json; print(json.load(open('manifest.json'))['version'])")
 
+# The build stamps the background script with its source revision. A reviewer has
+# no repository to derive it from, so the archive carries the same value. Pass
+# it to the build explicitly: build.ts then refuses a checkout that has moved.
+REVISION=$(bun run build.ts --print-revision)
+if [[ -n $REVISION ]]; then
+  export PAPIO_EXTENSION_REVISION="$REVISION"
+fi
+
 echo "==> building extension (Chrome dist/ + Firefox firefox/)"
 bun run build
 
@@ -86,6 +94,28 @@ source_entries=(manifest.json build.ts package.json tsconfig.json bun.lock web-e
 [[ -d test ]] && source_entries+=(test)
 [[ -f docs/amo-listing.md ]] && source_entries+=(docs/amo-listing.md)
 zip -X -q -r "$SOURCE_ZIP" "${source_entries[@]}"
+if [[ -n $REVISION ]]; then
+  evidence_dir=$(mktemp -d)
+  trap 'rm -rf "$evidence_dir"' EXIT
+  printf '%s\n' "$REVISION" >"$evidence_dir/SOURCE_REVISION"
+  zip -X -q -j "$SOURCE_ZIP" "$evidence_dir/SOURCE_REVISION"
+fi
+
+# The bundle and the archive were read from the working tree at different
+# moments. Stop before upload if it changed revision, or if another build (a
+# running `bun run dev`, for example) replaced the stamped bundle.
+revision_now=$(bun run build.ts --print-revision)
+if [[ $revision_now != "$REVISION" ]]; then
+  echo "error: source revision changed during the build: '${REVISION:-unknown}' -> '${revision_now:-unknown}'" >&2
+  exit 1
+fi
+if [[ -n $REVISION ]]; then
+  stamped=$(grep -oE "${REVISION}(_dirty)?" firefox/dist/background.js | sort -u || true)
+  if [[ $stamped != "$REVISION" ]]; then
+    echo "error: firefox/dist/background.js is not stamped with $REVISION" >&2
+    exit 1
+  fi
+fi
 
 echo "==> web-ext sign (channel=$CHANNEL) from firefox/"
 sign_args=(

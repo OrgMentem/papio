@@ -128,7 +128,8 @@ Look for a `handoff_parked` close at that time in the daemon log.
 between them. `paced_opens` starts with the second paced open. It lists the
 claims that ended since the previous one. A live claim can block the pacer,
 but the store does not record the blocker, so a match does not prove the cause.
-An empty slot with papers in the queue also has no recorded reason.
+For an idle slot, check `browser.queue_hold` in the timeline. The extension
+reports the condition it saw at that check. Older runs lack these events.
 
 For ordinary use, run `python3 scripts/cohort-trace.py --recent 100 "$DATA_DIR/papio.db"`.
 This counts distinct jobs and event occurrences separately. A paper can
@@ -283,6 +284,15 @@ recent sign-in evidence from the active browser for the exact resolver.
 A passing check for a different library does not count. A failed drive or
 delegation check stops this measurement, not ordinary acquisition.
 
+For an authenticated run with a development daemon, the active extension
+must report a clean build from the same commit. Check `papio browser sessions`
+before the run. A pending session does not count. The runner records
+`worker_revision` at the start. It cannot detect a later browser switch.
+
+To require an exact revision with a release daemon too, set
+`PAPIO_EXTENSION_REVISION` to the full 40-character lowercase Git commit.
+Without this setting, a release daemon skips the revision check.
+
 Preview either panel offline:
 
 ```sh
@@ -412,6 +422,11 @@ Read the evidence for each work separately:
   `download_completions` separately. Completions count browser reports
   with a download ID, not unique files or verified PDFs.
   Older reports lack these diagnostics.
+- `queue_holds` counts observations and `with_queue_hold` counts works.
+  For each work, `latest_hold_reason` names the last condition the browser
+  saw. For example, `presence` means the browser needed someone present.
+  `session_evidence` means it lacked evidence of a working session.
+  A later drive can succeed. No event means no observation, not a free slot.
 - `model_admission` counts works by the label in `results[].model_admission`.
   A work with no browser evidence or open handoff has no label. For the
   current attempt, `decision` wins even if a later action fails. Otherwise

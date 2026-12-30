@@ -21,7 +21,7 @@ import sys
 EVENTS = set('''handoff_offered handoff_reoffered job_accept auth_pending auth_returned
     authentication_claim_reserved authentication_claim_released challenge_cleared
     error provider_outcome agent_decision_requested agent_decision_completed agent_admission
-    agent_gate_refused download_started download_complete page_capture
+    agent_gate_refused queue_hold download_started download_complete page_capture
     provider_drive_epoch_started provider_drive_epoch_result sign_in_shared
     institutional_effect_authorized institutional_effect_result'''.split())
 REASONS = set('''bind_deadline reservation_deadline provider_permission_missing
@@ -51,6 +51,10 @@ GATES = set('''credentials_required challenge_required consent_required payment_
     human_action_required permission_missing budget_exhausted backend_unavailable
     model_blocked navigation_failed download_timeout save_failed authority_lost
     page_binding_failed'''.split())
+# protocol.IsQueueHoldReason. Kept out of REASONS: only a queue hold uses these.
+QUEUE_HOLDS = set('''drive_slot provider_lease challenge_cooldown permission control
+    engagement offer_missing session_evidence session_gate sign_in presence
+    effect_lane pause'''.split())
 REASONS |= ADMISSION | GATES
 BLOCKING_ERRORS = {'challenge_blocked', 'provider_permission_missing', 'provider_permission_lost'}
 MODEL_FIELDS = dict(
@@ -116,6 +120,9 @@ def classify(kind, detail):
         if disposition in (None, '', 'driving'):
             return 'driving', {}
         return 'unknown_accept', {}
+    if event == 'queue_hold':
+        # What the browser reported at that moment, not why the paper stopped.
+        return event, {'reason': closed(detail, reason=QUEUE_HOLDS).get('reason', 'unknown')}
     if event == 'download_complete' and 'download_id' not in detail:
         return 'adoption_event', {}
     fields = {k: detail[k] for k in ('requires_auth', 'bound', 'effect_in_flight', 'backend_available')
@@ -539,7 +546,8 @@ def trace(report, database):
             continue
         snapshot = row.get('browser_queue') or {}
         for event, key in [('driving', 'driving_accepts'), ('queued', 'queued_accepts'),
-                           ('auth_pending', 'auth_pending'), ('permission_yield', 'permission_yields')]:
+                           ('auth_pending', 'auth_pending'), ('permission_yield', 'permission_yields'),
+                           ('queue_hold', 'queue_holds')]:
             value = snapshot.get(key)
             if type(value) is int and value != count[event]:
                 differences.append(dict(job=i, event=event, snapshot=value, run=count[event]))

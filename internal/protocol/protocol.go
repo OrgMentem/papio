@@ -1018,6 +1018,7 @@ const (
 	MsgAgentDecideResultV2  = "agent_decide_result_v2"
 	MsgAgentGateV2          = "agent_gate_v2"
 	MsgAgentAdmissionV1     = "agent_admission_v1"
+	MsgQueueHoldV1          = "queue_hold_v1"
 	// Supplement capture (supplement.go): job-scoped, and none carries a
 	// provider URL. The extension keeps the addresses it read from the page.
 	MsgSupplementRequest             = "supplement_request"
@@ -1460,7 +1461,7 @@ var jobScoped = map[string]bool{
 	MsgProviderDriveEpochResultRequest: true, MsgProviderDriveEpochResult: true,
 	MsgAgentDecideRequestV1: true, MsgAgentDecideResultV1: true,
 	MsgAgentDecideRequestV2: true, MsgAgentDecideResultV2: true, MsgAgentGateV2: true,
-	MsgAgentAdmissionV1: true,
+	MsgAgentAdmissionV1: true, MsgQueueHoldV1: true,
 	MsgSupplementRequest: true, MsgSupplementGrant: true, MsgSupplementComplete: true,
 	MsgNativeDownloadRebindRequestV1: true, MsgNativeDownloadRebindResultV1: true,
 	MsgNativeDownloadArmRequestV1: true, MsgNativeDownloadArmResultV1: true,
@@ -1532,6 +1533,7 @@ var HostRelayedFeatures = []string{
 	TriageBatchRetryFeature,
 	AdapterDownloadReceiptFeature,
 	HandoffPermissionYieldFeature,
+	MsgQueueHoldV1, // the frame and its feature share one name
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
@@ -2114,6 +2116,33 @@ func IsAgentAdmissionReason(reason string) bool {
 	return false
 }
 
+// QueueHoldV1Payload is a job-scoped diagnostic notice, never answered: the
+// extension holds the offer it names in its queue. OfferID is the msg_id of
+// that job_offer, so a late notice cannot describe a newer offer. The notice
+// carries no authority and changes no credit or schedule.
+type QueueHoldV1Payload struct {
+	OfferID string `json:"offer_id"`
+	Reason  string `json:"reason"`
+}
+
+func (p *QueueHoldV1Payload) Validate() error {
+	if !IsQueueHoldReason(p.Reason) {
+		return fmt.Errorf("%s.reason is unknown", MsgQueueHoldV1)
+	}
+	return validateCorrelationID(MsgQueueHoldV1+".offer_id", p.OfferID)
+}
+
+// IsQueueHoldReason excludes page material and unrecognized diagnostics.
+func IsQueueHoldReason(reason string) bool {
+	switch reason {
+	case "drive_slot", "provider_lease", "challenge_cooldown", "permission", "control",
+		"engagement", "offer_missing", "session_evidence", "session_gate", "sign_in",
+		"presence", "effect_lane", "pause":
+		return true
+	}
+	return false
+}
+
 // AgentGateV2Payload is a job-scoped diagnostic notice, never answered: an
 // agent gate refused the attempt it names. Blocker and RequestID are present
 // exactly when Gate is model_blocked.
@@ -2287,13 +2316,13 @@ type TriageWatch struct {
 // the wire to keep each snapshot schema stable.
 type TriageSnapshotItem struct {
 	ReviewEvidence *review.Evidence `json:"review_evidence,omitempty"`
-	Kind  string       `json:"kind"`
-	ID    string       `json:"id"`
-	Rank  int64        `json:"rank"`
-	Title string       `json:"title"`
-	Facts []TriageFact `json:"facts"`
-	Links []TriageLink `json:"links"`
-	Ops   []string     `json:"ops"`
+	Kind           string           `json:"kind"`
+	ID             string           `json:"id"`
+	Rank           int64            `json:"rank"`
+	Title          string           `json:"title"`
+	Facts          []TriageFact     `json:"facts"`
+	Links          []TriageLink     `json:"links"`
+	Ops            []string         `json:"ops"`
 
 	// Attention is triage-snapshot/3's closed presentation-priority signal:
 	// required on every schema-3 item, forbidden below schema 3. "working"
@@ -3011,7 +3040,7 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 		return nil, err
 	}
 	switch env.Type {
-	case MsgAgentDecideRequestV1, MsgAgentDecideResultV1, MsgAgentDecideRequestV2, MsgAgentDecideResultV2, MsgAgentGateV2, MsgAgentAdmissionV1:
+	case MsgAgentDecideRequestV1, MsgAgentDecideResultV1, MsgAgentDecideRequestV2, MsgAgentDecideResultV2, MsgAgentGateV2, MsgAgentAdmissionV1, MsgQueueHoldV1:
 		if _, err := agentDecideObjectFields(data, "browser message",
 			[]string{"protocol", "type", "msg_id", "job_id", "seq", "payload"}); err != nil {
 			return nil, err
@@ -3534,6 +3563,16 @@ func decodeBrowserMessage(data []byte, allowLegacyInstitutionalNavigation bool) 
 		p := &AgentAdmissionV1Payload{}
 		_, err = agentDecideObjectFields(env.Payload, MsgAgentAdmissionV1,
 			[]string{"drive_attempt_id", "ordinal", "strategy", "revision", "reason"})
+		if err == nil {
+			err = strictDecode(env.Payload, p)
+		}
+		if err == nil {
+			err = p.Validate()
+		}
+		msg.Payload = p
+	case MsgQueueHoldV1:
+		p := &QueueHoldV1Payload{}
+		_, err = agentDecideObjectFields(env.Payload, MsgQueueHoldV1, []string{"offer_id", "reason"})
 		if err == nil {
 			err = strictDecode(env.Payload, p)
 		}
@@ -7249,23 +7288,23 @@ func (item *TriageSnapshotItem) UnmarshalJSON(data []byte) error {
 		Watches     []TriageWatch `json:"watches"`
 		FirstSeenAt string        `json:"first_seen_at"`
 
-		ActionID         int64           `json:"action_id"`
-		JobID            string          `json:"job_id"`
-		ActionKind       string          `json:"action_kind"`
-		JobState         string          `json:"job_state"`
-		Revision         int64           `json:"revision"`
-		SHA256           string          `json:"sha256"`
-		SizeBytes        int64           `json:"size_bytes"`
-		RequiresAuth     *bool           `json:"requires_auth"`
-		BlockedBy        string          `json:"blocked_by"`
-		RouteClass       string          `json:"route_class"`
-		AuthRequirement  string          `json:"auth_requirement"`
-		Delivery         *TriageDelivery `json:"delivery"`
+		ActionID         int64            `json:"action_id"`
+		JobID            string           `json:"job_id"`
+		ActionKind       string           `json:"action_kind"`
+		JobState         string           `json:"job_state"`
+		Revision         int64            `json:"revision"`
+		SHA256           string           `json:"sha256"`
+		SizeBytes        int64            `json:"size_bytes"`
+		RequiresAuth     *bool            `json:"requires_auth"`
+		BlockedBy        string           `json:"blocked_by"`
+		RouteClass       string           `json:"route_class"`
+		AuthRequirement  string           `json:"auth_requirement"`
+		Delivery         *TriageDelivery  `json:"delivery"`
 		ReviewEvidence   *review.Evidence `json:"review_evidence"`
-		RunKey           string          `json:"run_key"`
-		NextActor        string          `json:"next_actor"`
-		GuidanceVariant  string          `json:"guidance_variant"`
-		OperationVariant string          `json:"operation_variant"`
+		RunKey           string           `json:"run_key"`
+		NextActor        string           `json:"next_actor"`
+		GuidanceVariant  string           `json:"guidance_variant"`
+		OperationVariant string           `json:"operation_variant"`
 
 		DOI       string `json:"doi"`
 		Nature    string `json:"nature"`
@@ -7350,7 +7389,7 @@ func (item *TriageSnapshotItem) UnmarshalJSON(data []byte) error {
 		RequiresAuth: wire.RequiresAuth, BlockedBy: wire.BlockedBy,
 		RouteClass: wire.RouteClass, AuthRequirement: wire.AuthRequirement, Delivery: wire.Delivery,
 		ReviewEvidence: wire.ReviewEvidence,
-		RunKey: wire.RunKey, NextActor: wire.NextActor, GuidanceVariant: wire.GuidanceVariant, OperationVariant: wire.OperationVariant,
+		RunKey:         wire.RunKey, NextActor: wire.NextActor, GuidanceVariant: wire.GuidanceVariant, OperationVariant: wire.OperationVariant,
 		DOI: wire.DOI, Nature: wire.Nature, NoticedAt: wire.NoticedAt, NoticeDOI: wire.NoticeDOI,
 		Label: wire.Label, Grab: wire.Grab,
 	}

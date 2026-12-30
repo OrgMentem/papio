@@ -6,6 +6,10 @@
 //   dist/offscreen.{js,html}                    Chrome-only offscreen document (agent save_pdf)
 //   firefox/dist/{...same...}.{js,html} Firefox extension pages
 //
+// Each bundle carries the source revision it was built from. A staged copy
+// outside the repository passes it in PAPIO_EXTENSION_REVISION; pass
+// --print-revision in the repository to print that value without building.
+//
 // Pass --watch to rebuild on changes to src/, icons/, or manifest.json — the
 // dev loop (see `bun run dev`) pairs this with `web-ext run`, which reloads the
 // Firefox add-on whenever firefox/ changes. Nothing here uses WebDriver/CDP, so
@@ -13,6 +17,7 @@
 
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { watch as fsWatch } from "node:fs";
+import { resolveBuildRevision } from "./src/build-revision";
 import { pageSpikeBuildConfig } from "./tools/page-spike-delivery";
 
 const firefoxRoot = "firefox";
@@ -67,7 +72,25 @@ async function copyExtensionPages(outdir: string): Promise<void> {
 }
 
 
-async function build(entrypoints: string[], outdir: string, format: "esm" | "iife"): Promise<number> {
+function git(...args: string[]): string | null {
+  try {
+    const result = Bun.spawnSync(["git", "--no-optional-locks", ...args], {
+      // A git hook exports its own repository and index; ask about this one.
+      env: { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined },
+      stderr: "ignore",
+    });
+    return result.success ? result.stdout.toString().trim() : null;
+  } catch {
+    return null; // git is not installed
+  }
+}
+
+async function build(
+  entrypoints: string[],
+  outdir: string,
+  format: "esm" | "iife",
+  revision: string | null,
+): Promise<number> {
   const result = await Bun.build({
     entrypoints,
     // Every entry point lives in src/; name the root, or Bun derives it from
@@ -78,6 +101,7 @@ async function build(entrypoints: string[], outdir: string, format: "esm" | "iif
     format,
     sourcemap: "none",
     define: {
+      __PAPIO_BUILD_REVISION__: JSON.stringify(revision),
       __PAPIO_DAEMON_VERSION__: JSON.stringify(buildDaemonVersion),
       __PAPIO_DEV_CAPTURE__: JSON.stringify(captureToolsInDevBuild),
       __PAPIO_PAGE_SPIKE__: JSON.stringify(outdir === "dist" ? pageSpikeConfig : null),
@@ -91,10 +115,14 @@ async function build(entrypoints: string[], outdir: string, format: "esm" | "iif
 }
 
 async function buildAll(): Promise<void> {
+  // Read per build, so a --watch rebuild does not keep the first one's answer.
+  const revision = resolveBuildRevision(process.env.PAPIO_EXTENSION_REVISION, git);
+  console.log(`extension revision: ${revision ?? "unknown"}`);
   const chromeBundles = await build(
     ["src/background.ts", "src/history.ts", "src/inbox.ts", "src/materialize.ts", "src/offscreen.ts", "src/options.ts", "src/page-bulk.ts", "src/popup.ts", "src/toast.ts"],
     "dist",
     "esm",
+    revision,
   );
   await copyExtensionPages("dist");
   // Chrome only: the offscreen document that turns a PDF the page fetched
@@ -108,11 +136,12 @@ async function buildAll(): Promise<void> {
   console.log(`built Chrome: ${chromeBundles} bundles + ${extensionPageNames.length + 1} html shells into dist/`);
 
   await mkdir(firefoxDist, { recursive: true });
-  const firefoxBackgroundBundles = await build(["src/background.ts"], firefoxDist, "iife");
+  const firefoxBackgroundBundles = await build(["src/background.ts"], firefoxDist, "iife", revision);
   const firefoxPageBundles = await build(
     ["src/history.ts", "src/inbox.ts", "src/materialize.ts", "src/options.ts", "src/page-bulk.ts", "src/popup.ts", "src/toast.ts"],
     firefoxDist,
     "esm",
+    revision,
   );
   await Promise.all([
     copyExtensionPages(firefoxDist),
@@ -169,6 +198,11 @@ async function buildAll(): Promise<void> {
   console.log(
     `built Firefox: ${firefoxBackgroundBundles + firefoxPageBundles} bundles + ${extensionPageNames.length} html shells + icons into firefox/`,
   );
+}
+
+if (process.argv.includes("--print-revision")) {
+  console.log(resolveBuildRevision(process.env.PAPIO_EXTENSION_REVISION, git) ?? "");
+  process.exit(0);
 }
 
 const watching = process.argv.includes("--watch");

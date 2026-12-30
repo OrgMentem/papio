@@ -222,6 +222,32 @@ class TraceTest(unittest.TestCase):
                          ['never_drove', 'drove_before_snapshot', 'drove_after_snapshot', 'drove_after_cancel'])
         self.assertEqual([r['last_wait_ms'] for r in rows], [580_000, 529_000, 490_000, 578_000])
 
+    def test_queue_holds_keep_order_and_closed_names(self):
+        names = '''drive_slot provider_lease challenge_cooldown permission control engagement
+            offer_missing session_evidence session_gate sign_in presence effect_lane pause'''.split()
+        result = self.queue_run([('a', 500)], [
+            ('a', i, 'queue_hold', dict(reason=reason, offer_id='private', bound=True))
+            for i, reason in enumerate([*names, 'private', ['private'], None])])
+        self.assertEqual(result['events'], [
+            dict(ms=i * 1000, job=1, event='queue_hold', reason=reason)
+            for i, reason in enumerate(names + ['unknown'] * 3)])
+        self.assertNotIn('private', json.dumps(result))
+
+    def test_queue_hold_spans_retries_but_does_not_end_a_drive(self):
+        self.queue_run([('a', 500)], [
+            ('a', 1, 'queue_hold', dict(reason='drive_slot')), ('a', 2, 'job.retry_requested', {}),
+            ('b', 3, 'queue_hold', dict(reason='pause')), ('a', 10, 'job_accept', {}),
+            ('a', 11, 'queue_hold', dict(reason='effect_lane'))])
+        report = dict(started_at='2026-01-01T00:00:00Z', finished_at='2026-01-01T00:10:00Z',
+                      results=[dict(job_id='a', browser_queue=dict(queue_holds=1)),
+                               # An older report has no hold counter to compare.
+                               dict(job_id='b', browser_queue=dict(queued_accepts=0))])
+        result = trace(report, self.db)
+        self.assertEqual([(e['job'], e['reason']) for e in result['events'] if e['event'] == 'queue_hold'],
+                         [(1, 'drive_slot'), (2, 'pause'), (1, 'effect_lane')])
+        self.assertEqual(result['snapshot_differences'], [dict(job=1, event='queue_hold', snapshot=1, run=2)])
+        self.assertEqual(result['drives'], [dict(job=1, ms=10_000, queued_peers=0)])
+
     def test_silent_drive_is_timeout_like_but_an_observed_end_is_not(self):
         result = self.queue_run([('a', 500), ('b', 500), ('c', 500)], [
             ('b', 1, 'job_accept', dict(disposition='queued')), ('a', 10, 'job_accept', {}),

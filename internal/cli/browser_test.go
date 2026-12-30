@@ -19,8 +19,8 @@ import (
 func TestBrowserSessionsRendersBrowserFamily(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	root := NewInProcessRoot(&stdout, &stderr, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
-		if method != "browser.sessions_v2" {
-			t.Fatalf("method = %q, want browser.sessions_v2", method)
+		if method != "browser.sessions_v3" {
+			t.Fatalf("method = %q, want browser.sessions_v3", method)
 		}
 		*result.(*browserSessionsResult) = browserSessionsResult{Sessions: []browser.SessionSummary{
 			{ID: "aaaa1111aaaa1111", Browser: "chrome", Holder: true, ExtensionVersion: "0.15.0", LastSyncAt: "2026-07-21T12:00:05Z"},
@@ -37,6 +37,51 @@ func TestBrowserSessionsRendersBrowserFamily(t *testing.T) {
 		if !strings.Contains(stdout.String(), line) {
 			t.Fatalf("sessions output = %q, missing %q", stdout.String(), line)
 		}
+	}
+}
+
+func TestBrowserSessionsShowsWorkerBuild(t *testing.T) {
+	const a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	for _, tc := range []struct {
+		name     string
+		features []string
+		v2Only   bool
+		want     string
+	}{
+		{name: "clean", features: []string{"page_capture_v1", "build_" + a}, want: "aaaaaaaaaaaa"},
+		{name: "dirty", features: []string{"build_" + a + "_dirty"}, want: "aaaaaaaaaaaa (dirty)"},
+		{name: "unstamped", features: []string{"page_capture_v1"}, want: "unknown"},
+		{name: "two stamps", features: []string{"build_" + a, "build_" + b}, want: "unknown"},
+		{name: "clean and dirty", features: []string{"build_" + a, "build_" + a + "_dirty"}, want: "unknown"},
+		{name: "short", features: []string{"build_" + a[:39]}, want: "unknown"},
+		{name: "uppercase", features: []string{"build_" + strings.ToUpper(a)}, want: "unknown"},
+		{name: "extra suffix", features: []string{"build_" + a + "_dirty_dirty"}, want: "unknown"},
+		{name: "malformed second stamp", features: []string{"build_" + a, "build_x"}, want: "unknown"},
+		{name: "older daemon", v2Only: true, want: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			root := NewInProcessRoot(&stdout, &stderr, config.Config{}, func(_ context.Context, method string, _ any, result any) error {
+				if tc.v2Only && method == "browser.sessions_v3" {
+					return &ipc.RemoteError{Code: "unknown_method"}
+				}
+				if want := map[bool]string{true: "browser.sessions_v2", false: "browser.sessions_v3"}[tc.v2Only]; method != want {
+					t.Fatalf("method = %q, want %q", method, want)
+				}
+				*result.(*browserSessionsResult) = browserSessionsResult{Sessions: []browser.SessionSummary{
+					{ID: "aaaa1111aaaa1111", Browser: "chrome", Holder: true, Features: tc.features},
+				}}
+				return nil
+			})
+			root.SetArgs([]string{"browser", "sessions"})
+			if err := root.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasSuffix(stdout.String(), "\tbuild "+tc.want+"\n") {
+				t.Fatalf("sessions output = %q, want build %q", stdout.String(), tc.want)
+			}
+		})
 	}
 }
 

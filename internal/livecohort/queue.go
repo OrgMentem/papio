@@ -54,6 +54,11 @@ type queueProgress struct {
 	DownloadCompletions int  `json:"download_completions"`
 	ModelRequests       int  `json:"model_requests"`
 	ModelDecisions      int  `json:"model_decisions"`
+
+	// A hold is what the browser reported at one moment. The latest one can
+	// precede a drive, so it does not say why the work stopped.
+	QueueHolds       int    `json:"queue_holds"`
+	LatestHoldReason string `json:"latest_hold_reason,omitempty"`
 }
 
 type queueSummary struct {
@@ -62,6 +67,7 @@ type queueSummary struct {
 	QueuedAccepts    int `json:"queued_accepts"`
 	DrivingAccepts   int `json:"driving_accepts"`
 	PermissionYields int `json:"permission_yields"`
+	QueueHolds       int `json:"queue_holds"`
 	AuthPending      int `json:"auth_pending"`
 	AuthReturns      int `json:"auth_returns"`
 	ModelRequests    int `json:"model_requests"`
@@ -70,6 +76,7 @@ type queueSummary struct {
 	// Count works separately so one busy job cannot mask a stalled queue.
 	WithQueuedAccept    int `json:"with_queued_accept"`
 	WithDrivingAccept   int `json:"with_driving_accept"`
+	WithQueueHold       int `json:"with_queue_hold"`
 	QueuedOnly          int `json:"queued_only"`
 	QueuedOnlyReoffered int `json:"queued_only_reoffered"`
 	Promoted            int `json:"promoted"`
@@ -88,6 +95,10 @@ func (s *queueSummary) add(r *Result) {
 	s.QueuedAccepts += q.QueuedAccepts
 	s.DrivingAccepts += q.DrivingAccepts
 	s.PermissionYields += q.PermissionYields
+	s.QueueHolds += q.QueueHolds
+	if q.QueueHolds > 0 {
+		s.WithQueueHold++
+	}
 	if q.DrivingAccepts > 0 {
 		s.WithDrivingAccept++
 	}

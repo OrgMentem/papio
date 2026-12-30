@@ -21,6 +21,19 @@ type browserSessionsResult struct {
 	Takeovers    int                      `json:"takeovers"`
 }
 
+// workerBuild shortens a worker's source revision for the text listing. JSON
+// output carries the full stamp in features.
+func workerBuild(features []string) string {
+	revision, dirty := strings.CutSuffix(browser.WorkerRevision(features), "_dirty")
+	if revision == "" {
+		return "unknown"
+	}
+	if dirty {
+		return revision[:12] + " (dirty)"
+	}
+	return revision[:12]
+}
+
 func newBrowserCommand(opt *options) *cobra.Command {
 	command := &cobra.Command{Use: "browser", Short: "Inspect and switch connected browser sessions"}
 
@@ -31,16 +44,11 @@ func newBrowserCommand(opt *options) *cobra.Command {
 		Args:        cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var result browserSessionsResult
-			if opt.jsonOutput {
-				err := opt.call(cmd.Context(), "browser.sessions_v3", map[string]any{}, &result)
-				if err == nil {
-					return opt.printJSON(result)
-				}
-				if !isUnknownMethod(err) {
-					return err
-				}
+			err := opt.call(cmd.Context(), "browser.sessions_v3", map[string]any{}, &result)
+			if isUnknownMethod(err) {
+				err = opt.call(cmd.Context(), "browser.sessions_v2", map[string]any{}, &result)
 			}
-			if err := opt.call(cmd.Context(), "browser.sessions_v2", map[string]any{}, &result); err != nil {
+			if err != nil {
 				return err
 			}
 			if opt.jsonOutput {
@@ -63,8 +71,8 @@ func newBrowserCommand(opt *options) *cobra.Command {
 				if browserName != "chrome" && browserName != "firefox" {
 					browserName = "-"
 				}
-				if _, err := fmt.Fprintf(opt.out, "%s\t%s\t%s\tv%s\tlast sync %s\n",
-					shortSessionID(session.ID), browserName, role, session.ExtensionVersion, sessionAge(session.LastSyncAt)); err != nil {
+				if _, err := fmt.Fprintf(opt.out, "%s\t%s\t%s\tv%s\tlast sync %s\tbuild %s\n",
+					shortSessionID(session.ID), browserName, role, session.ExtensionVersion, sessionAge(session.LastSyncAt), workerBuild(session.Features)); err != nil {
 					return err
 				}
 			}

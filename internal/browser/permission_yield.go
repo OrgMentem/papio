@@ -16,6 +16,8 @@ type permissionOffer struct {
 	id      string
 	seq     int64
 	yielded bool
+	// hold is diagnostic only. It lives here so it ends with the offer.
+	hold queueHold
 }
 
 // PacingHeld excludes work the holder already owns from unattended focus.

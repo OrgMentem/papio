@@ -23,6 +23,7 @@
 import { createPageSpikeDeliveryHandler, PAGE_SPIKE_DELIVERY, type PageSpikeDeliveryFence } from "../tools/page-spike-delivery";
 declare const __PAPIO_PAGE_SPIKE__: unknown;
 
+import { buildRevisionFeatures } from "./build-revision";
 import { WORK_INPUT_MAX, WORK_RECEIPT_KEY, wireOmnibox, type WorkAcquireReply } from "./work-entry";
 import {
   TOAST_PAGE_ACTION_MESSAGE,
@@ -57,6 +58,7 @@ import {
   MsgPageCaptureRequestResult,
   parseBrowserMessage,
   parseBrowserMessageWithLegacyInstitutionalNavigation,
+  type QueueHoldReason,
   isBareLowercaseHTTPSOrigin,
   isCanonicalKey,
   isDetectorText,
@@ -331,6 +333,8 @@ const AGENT_LANE_WAIT_MS = 10 * 60_000;
  * stabilization. Descriptor/offer counts remain independent of this cap. */
 const HANDOFF_DRIVE_LIMIT = 1;
 const PERMISSION_YIELD_FEATURE = "handoff_permission_yield_v1";
+/** The feature and its one frame share this name. */
+const QUEUE_HOLD_FEATURE = "queue_hold_v1";
 const HANDOFF_DRIVE_TIMEOUT_MS = 3 * 60_000;
 // (custom elements, React roots) upgrade after the tab reports complete and
 // after the SSO landing. Re-drive the idempotent classify path on a bounded
@@ -3831,7 +3835,11 @@ export class Bridge {
   // Permission callbacks, holder promotion and worker wake can describe the
   // same grant. Only one pass may consume the persisted job marker at a time.
   private providerResumeChain = Promise.resolve();
-  private readonly permissionOffers = new Map<string, { id: string; accepted: boolean }>();
+  /** `queued` is the last acknowledgement's disposition; `hold` is the last
+   * reason sent for that wait. Both belong to this exact offer. */
+  private readonly permissionOffers = new Map<string, {
+    id: string; accepted: boolean; queued?: boolean; hold?: QueueHoldReason | undefined;
+  }>();
   private grantWaitingForCapacity = false;
   private preferQueuedHandoff = false;
   private permissionDrainPending = false;
@@ -4956,7 +4964,10 @@ export class Bridge {
     const driving = this.handoffDrives.get(jobID)?.tabID === job.tab_id;
     const yieldSlot = job.tab_id >= 0 && (driving || this.queuedDriveJobIDs.has(jobID));
     const reported = !newHost && job.blocked_provider_host === host;
-    if (reported && !yieldSlot) return remembered;
+    if (reported && !yieldSlot) {
+      this.reportQueueHold(jobID, "permission", offer);
+      return remembered;
+    }
     const key = this.providerKeyForJob(job);
     const owner = this.providerDrainLeaseJobs.get(key) === jobID &&
       this.currentProviderDrainLease(key)?.parkedReason === undefined
@@ -4977,6 +4988,7 @@ export class Bridge {
     if (driving && !job.handoffAckPending && offer?.accepted &&
         this.hasCurrentHello() && this.helloRole === "holder")
       this.sendJobAccept(jobID);
+    this.reportQueueHold(jobID, "permission", offer);
     await saved;
     if (owner !== undefined) await this.releaseProviderDrainLease(key, owner);
     if (yieldSlot || owner !== undefined) {
@@ -5089,7 +5101,11 @@ export class Bridge {
     };
     if (!eligible()) return;
     const pause = await this.requestSystemPause();
-    if (!pause.ok || pause.paused || !eligible()) return;
+    if (!pause.ok || !eligible()) return;
+    if (pause.paused) {
+      this.reportQueueHold(id, "pause", offer);
+      return;
+    }
     const surface = await this.handoffSurface();
     const livePage = async (claimed = false): Promise<TabInfo | undefined> => {
       if (!eligible(claimed) || await this.hasEffectiveProviderAccess(host) !== true) return;
@@ -5113,6 +5129,7 @@ export class Bridge {
     if (!this.handoffDrives.has(id)) {
       if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT) {
         this.grantWaitingForCapacity = true;
+        this.reportQueueHold(id, "drive_slot", offer);
         return;
       }
       this.registerHandoffDrive(id, tabID);
@@ -5205,7 +5222,11 @@ export class Bridge {
       )
         return;
       const pause = await this.requestSystemPause();
-      if (!pause.ok || pause.paused || !current()) return;
+      if (!pause.ok || !current()) return;
+      if (pause.paused) {
+        if (!opening) this.reportPauseHolds();
+        return;
+      }
       if (!opening) {
         for (const [jobID, laneRetry] of this.pendingLaneRetries) {
           this.pendingLaneRetries.delete(jobID);
@@ -7637,6 +7658,7 @@ export class Bridge {
     const port = this.port;
     if (port === null) return;
     let heldForOperator = 0;
+    const observed = new Set<string>();
     while (
       this.port === port && this.holderRole() &&
       this.handoffDrives.size < HANDOFF_DRIVE_LIMIT &&
@@ -7693,7 +7715,8 @@ export class Bridge {
         this.queuedDriveJobIDs.add(request.jobID);
         continue;
       }
-      if (this.port !== port || this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT) return;
+      if (this.port !== port) return;
+      if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT) break;
       // Signed adapter control (control.ts): an autonomous drive opens or
       // navigates a tab, which is an effect; the operator's own open is the
       // human's and is never held. While the reply that decides control is
@@ -7705,6 +7728,7 @@ export class Bridge {
         request.purpose !== "inbox-open" &&
         this.controlWithholds(job)
       ) {
+        this.reportQueueHold(request.jobID, "control");
         if (this.controlResolutionPending()) return;
         dequeue();
         await this.update((s) =>
@@ -7722,6 +7746,7 @@ export class Bridge {
         request.purpose !== "inbox-open"
       ) {
         if (!this.institutionalAuthGateOpen()) {
+          this.reportQueueHold(request.jobID, "session_gate");
           dequeue();
           // Slice 0 containment: a drive-queue entry with no live tab would
           // CREATE a sign-in surface. Autonomous callers (governor overflow,
@@ -7742,6 +7767,8 @@ export class Bridge {
           // institution waits at a sign-in page or has not settled after its
           // route opened. The entry keeps its place in line behind the rest;
           // the end of that sign-in wakes this drain.
+          this.reportQueueHold(request.jobID, "sign_in");
+          observed.add(request.jobID);
           if (!dequeue()) continue;
           this.handoffDriveQueue.push(request);
           this.queuedDriveJobIDs.add(request.jobID);
@@ -7749,6 +7776,7 @@ export class Bridge {
           if (heldForOperator >= this.handoffDriveQueue.length) return;
           continue;
         }
+        const offer = this.permissionOffers.get(request.jobID);
         if (
           !this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job)) &&
           (await this.signIn.presenceGate(request.jobID)) !== "open"
@@ -7758,6 +7786,8 @@ export class Bridge {
           // session is known to be live. The entry keeps its place in
           // line (behind whatever else is waiting, so an OA paper is not
           // stalled by it) and is held durably; the return wakes this drain.
+          if (offer) this.reportQueueHold(request.jobID, "presence", offer);
+          observed.add(request.jobID);
           await this.signIn.holdOffer(request.jobID);
           if (!dequeue()) continue;
           this.handoffDriveQueue.push(request);
@@ -7805,6 +7835,7 @@ export class Bridge {
           // Preserve FIFO and retry when the current effect releases. Do not
           // reject an explicit offer merely because an unlike effect won the
           // slot first.
+          this.reportDriveQueueHolds("effect_lane", observed);
           return;
         }
       }
@@ -7849,6 +7880,7 @@ export class Bridge {
           // re-offer, a worker restart), not a provider refusal. `job_reject`
           // would retire the paper as unavailable; park it for the daemon's
           // re-offer instead.
+          this.reportQueueHold(request.jobID, "offer_missing");
           dequeue();
           await this.parkUndrivableHandoff(
             request.jobID,
@@ -7919,6 +7951,8 @@ export class Bridge {
       if (request.surfaceFallback === true) await this.surfaceWorkTab(tabID);
       this.wakeEffectGovernor();
     }
+    if (this.port === port && this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT)
+      this.reportDriveQueueHolds("drive_slot", observed);
   }
 
   private drainHandoffDriveQueue(): Promise<void> {
@@ -9777,6 +9811,7 @@ export class Bridge {
       // another job of this institution has one. Tabless; the end of that
       // sign-in wakes it.
       this.mintingFreshHandoffs.delete(jobID);
+      this.reportQueueHold(jobID, "sign_in");
       await this.parkOnClaim(jobID);
       return failure("handoff_opening", "Another sign-in for this institution is in progress");
     }
@@ -9841,10 +9876,12 @@ export class Bridge {
               "The claimed sign-in surface is no longer live",
             );
           }
+          this.reportQueueHold(jobID, "sign_in");
           await this.parkOnClaim(jobID);
           return { ok: true, opened: true };
         }
         if (consult.kind === "park") {
+          this.reportQueueHold(jobID, "sign_in");
           await this.parkOnClaim(jobID, consult.dependentCount);
           return failure(
             "handoff_busy",
@@ -10747,6 +10784,7 @@ export class Bridge {
    * request: refuse, stay tabless — the standing Slice 0 containment
    * behavior for a closed or failed gate. */
   private async parkForEngagement(jobID: string): Promise<void> {
+    this.reportQueueHold(jobID, "engagement");
     await this.update((s) =>
       patchJob(s, jobID, {
         status: "queued",
@@ -15899,6 +15937,7 @@ export class Bridge {
           // array by shape only ([a-z0-9_]{1,64}, max 32, no duplicates), so
           // an older daemon accepts a name it does not know.
           features: [
+            ...buildRevisionFeatures(),
             EFFECT_PERMIT_FEATURE,
             PDF_GRAB_FEATURE,
             NATIVE_VIEWER_DOWNLOAD_FEATURE,
@@ -15922,6 +15961,7 @@ export class Bridge {
             // adapter versions from one that yields a blocked paper's slot.
             "handoff_queue_yield_v1",
             PERMISSION_YIELD_FEATURE,
+            QUEUE_HOLD_FEATURE,
           ],
         },
         undefined,
@@ -17944,15 +17984,16 @@ export class Bridge {
     if (drain) await this.releaseQueuedHandoffs();
   }
 
-  /** Whether an autonomous sign-in surface may open now: the containment gate
-   * and an operator who is there, read the way offerGate reads presence. When
-   * only the operator is missing, every queued sign-in this scope could have
-   * released without a live session is held durably so the transition back
-   * to active wakes it (ADR-0028 amendment 2026-10-14, item 2). */
+  /** Whether an autonomous sign-in surface may open now, or what holds it: the
+   * containment gate, then an operator who is there, read the way offerGate
+   * reads presence. When only the operator is missing, every queued sign-in
+   * this scope could have released without a live session is held durably so
+   * the transition back to active wakes it (ADR-0028 amendment 2026-10-14,
+   * item 2). */
   private async signInMayOpenNow(
     inScope: (job: ActiveJob) => boolean,
-  ): Promise<boolean> {
-    if (!this.institutionalAuthGateOpen()) return false;
+  ): Promise<"open" | "presence" | "session_gate"> {
+    if (!this.institutionalAuthGateOpen()) return "session_gate";
     const waiting = this.store.activeJobs.filter(
       (job) =>
         job.status === "queued" &&
@@ -17961,10 +18002,103 @@ export class Bridge {
         !this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job)) &&
         inScope(job),
     );
-    if (waiting.length === 0) return true;
-    if (await this.signIn.operatorPresent()) return true;
+    if (waiting.length === 0) return "open";
+    if (await this.signIn.operatorPresent()) return "open";
     for (const job of waiting) await this.signIn.holdOffer(job.job_id);
-    return false;
+    return "presence";
+  }
+
+  /** The first gate that keeps a queued job from opening in this drain, or
+   * undefined when it may open. `auth` is this pass's signInMayOpenNow answer;
+   * without one, presence was not read and is not judged. */
+  private queuedJobHold(
+    job: ActiveJob,
+    auth: "open" | "presence" | "session_gate" | undefined,
+    needsEvidence = true,
+  ): QueueHoldReason | undefined {
+    if (!this.offerURLs.has(job.job_id)) return "offer_missing";
+    if (this.controlWithholds(job)) return "control";
+    const origin = this.jobInstitutionOrigin(job);
+    if (job.requires_auth === true) {
+      if (this.signInLatched(job)) return "sign_in";
+      if (auth !== "open") {
+        if (!this.institutionalAuthGateOpen()) return "session_gate";
+        if (auth !== undefined && !this.sessionLiveWaivesPresence(origin)) return auth;
+      }
+    }
+    if (needsEvidence && !this.hasHandoffReleaseEvidence(origin, job.requires_auth))
+      return "session_evidence";
+    if (this.challengeCooldownActiveForHosts(job.provider_hosts)) return "challenge_cooldown";
+    return this.hasActiveProviderDrainLease(job) ? "provider_lease" : undefined;
+  }
+
+  private queueHoldsNegotiated(): boolean {
+    const features = this.store.daemonFeatures ?? [];
+    return this.hasCurrentHello() && this.holderRole() &&
+      features.includes(PERMISSION_YIELD_FEATURE) && features.includes(QUEUE_HOLD_FEATURE);
+  }
+
+  /** Tell the daemon which gate stopped a queued offer. Diagnostic only: it
+   * changes no gate, timer or slot. It names the exact offer this holder
+   * acknowledged as queued, once per change of reason. A caller that awaited
+   * its reading passes the offer it read for, so a late answer cannot name a
+   * newer one. A failed send stays unrecorded and is retried by the next stop. */
+  private reportQueueHold(
+    jobID: string,
+    reason: QueueHoldReason,
+    offer = this.permissionOffers.get(jobID),
+  ): void {
+    if (!offer?.queued || offer.hold === reason || this.permissionOffers.get(jobID) !== offer ||
+        this.handoffDrives.has(jobID) || !this.queueHoldsNegotiated()) return;
+    if (this.send(QUEUE_HOLD_FEATURE, { offer_id: offer.id, reason }, jobID)) offer.hold = reason;
+  }
+
+  /** A queue drain stopped before it could try the rest. A job with a gate of
+   * its own names that gate; `stop` explains the others. Jobs parked for
+   * engagement are not part of a drain and keep the reason they parked with. */
+  private reportQueuedHolds(
+    inScope: (job: ActiveJob) => boolean,
+    stop?: QueueHoldReason,
+    observed?: ReadonlySet<string>,
+  ): void {
+    if (!this.queueHoldsNegotiated()) return;
+    for (const job of this.store.activeJobs) {
+      if (job.status !== "queued" || job.engagement_required === true ||
+          observed?.has(job.job_id) || !this.permissionOffers.get(job.job_id)?.queued || !inScope(job)) continue;
+      const own = this.queuedJobHold(job, undefined, !this.pendingForcedReleases.has(job.job_id));
+      // The paper that fills the slot or the lane usually also holds the lease.
+      const reason = own === undefined || own === "provider_lease" ? (stop ?? own) : own;
+      if (reason !== undefined) this.reportQueueHold(job.job_id, reason);
+    }
+  }
+
+  /** The drive queue stopped at `stop` for every entry, or for `only`. */
+  private reportDriveQueueHolds(stop: QueueHoldReason, observed?: ReadonlySet<string>, only?: string): void {
+    if (!this.queueHoldsNegotiated()) return;
+    for (const request of this.handoffDriveQueue) {
+      if (observed?.has(request.jobID) || (only !== undefined && request.jobID !== only)) continue;
+      const job = findByJob(this.store, request.jobID);
+      const latched = job !== undefined && job.tab_id < 0 && request.operator !== true &&
+        request.purpose !== "inbox-open" && this.signInLatched(job);
+      this.reportQueueHold(request.jobID, latched ? "sign_in" : stop);
+    }
+  }
+
+  /** A wake stopped at the daemon-wide pause. Only a paper that nothing else
+   * is known to hold waits for the pause. */
+  private reportPauseHolds(): void {
+    if (!this.queueHoldsNegotiated() || this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT ||
+        this.effectGovernorOwner !== undefined) return;
+    for (const job of this.store.activeJobs) {
+      const offer = this.permissionOffers.get(job.job_id);
+      // This wake does not read presence, so it cannot replace that reason.
+      if (!offer?.queued || offer.hold === "presence") continue;
+      const held = this.queuedDriveJobIDs.has(job.job_id)
+        ? job.tab_id < 0 && this.signInLatched(job)
+        : job.status !== "queued" || job.engagement_required === true ||
+          this.queuedJobHold(job, undefined, !this.pendingForcedReleases.has(job.job_id)) !== undefined;
+      if (!held) this.reportQueueHold(job.job_id, "pause", offer);
+    }
   }
 
   /** The operator is back: run every held offer's drain. Evidence, presence
@@ -18013,6 +18147,15 @@ export class Bridge {
       originScope === undefined
         ? (_job: ActiveJob) => true
         : (job: ActiveJob) => jobOrigin(job) === originScope;
+    const observed = new Set<string>();
+    const hold = (jobID: string, reason: QueueHoldReason): void => {
+      observed.add(jobID);
+      this.reportQueueHold(jobID, reason);
+    };
+    const stopPass = (reason: QueueHoldReason): void => {
+      if (explicit) this.reportQueueHold(explicit.job_id, reason);
+      else this.reportQueuedHolds(matchesOrigin, reason, observed);
+    };
     // Alternate when both queues have work. A blocked fallback must still
     // let the drive FIFO run, even when the provider lease prevents opening.
     const queuedFirst = this.preferQueuedHandoff &&
@@ -18025,7 +18168,10 @@ export class Bridge {
     // Signed adapter control (control.ts): releasing a queued handoff opens a
     // tab, which is an effect. The operator's own action (forceProvider) is
     // the human's, and still runs.
-    if (!forceProvider && this.control.blocksPositiveEffects()) return;
+    if (!forceProvider && this.control.blocksPositiveEffects()) {
+      stopPass("control");
+      return;
+    }
     const anyQueuedEligible = this.store.activeJobs.some(
       (job) =>
         matchesOrigin(job) &&
@@ -18033,7 +18179,10 @@ export class Bridge {
         job.engagement_required !== true &&
         runnable(job) && this.hasHandoffReleaseEvidence(jobOrigin(job), job.requires_auth),
     );
-    if (!forceProvider && !anyQueuedEligible && this.pendingForcedReleases.size === 0) return;
+    if (!forceProvider && !anyQueuedEligible && this.pendingForcedReleases.size === 0) {
+      this.reportQueuedHolds(matchesOrigin);
+      return;
+    }
     try {
       await this.expireProviderDrainLeases();
       await this.expireChallengeCooldowns();
@@ -18041,7 +18190,11 @@ export class Bridge {
       // stays with that tab until it proves normal, becomes a challenge park,
       // or expires.
       while (this.handoffDrives.size < HANDOFF_DRIVE_LIMIT) {
-        if (!forceProvider && this.control.blocksPositiveEffects()) return;
+        observed.clear();
+        if (!forceProvider && this.control.blocksPositiveEffects()) {
+          stopPass("control");
+          return;
+        }
         let selected: ActiveJob | undefined;
         let forcedJobID: string | undefined;
         for (const jobID of explicit ? [explicit.job_id] : this.pendingForcedReleases) {
@@ -18071,12 +18224,14 @@ export class Bridge {
           if (!forceProvider && this.controlWithholds(candidate)) {
             // Signed adapter control: a suspended adapter's queued job is not
             // released by a timer; the operator's own open still is.
+            hold(jobID, "control");
             this.pendingForcedReleases.delete(jobID);
             continue;
           }
           if (candidate.engagement_required === true && !forceProvider) {
             // Timer-driven forced release never admits engagement-gated work.
             // The marker is permanently ineligible under this drain mode.
+            hold(jobID, "engagement");
             this.pendingForcedReleases.delete(jobID);
             continue;
           }
@@ -18088,6 +18243,7 @@ export class Bridge {
             // Slice 0 containment: a timer/expiry-driven forced release may
             // not mint a sign-in surface. Park for explicit engagement; the
             // operator's own open passes forceProvider and stays admitted.
+            hold(jobID, "session_gate");
             this.pendingForcedReleases.delete(jobID);
             await this.update((s) =>
               patchJob(s, jobID, { engagement_required: true }),
@@ -18097,8 +18253,10 @@ export class Bridge {
           if (candidate.requires_auth === true && !forceProvider && this.signInLatched(candidate)) {
             // Keep the due marker: resolving the sibling's latch wakes a
             // drain, but does not itself supply release evidence.
+            hold(jobID, "sign_in");
             continue;
           }
+          const offer = this.permissionOffers.get(jobID);
           if (
             candidate.requires_auth === true &&
             !forceProvider &&
@@ -18111,12 +18269,20 @@ export class Bridge {
             // the return wakes a drain, and the periodic expiry sweep forces
             // it again. Nothing here parks it for engagement: the operator
             // did not decline anything.
+            observed.add(jobID);
+            if (offer) this.reportQueueHold(jobID, "presence", offer);
             if (findByJob(this.store, jobID) === candidate)
               await this.signIn.holdOffer(jobID);
             continue;
           }
-          if (this.challengeCooldownActiveForHosts(candidate.provider_hosts) ||
-              this.hasActiveProviderDrainLease(candidate)) continue;
+          if (this.challengeCooldownActiveForHosts(candidate.provider_hosts)) {
+            hold(jobID, "challenge_cooldown");
+            continue;
+          }
+          if (this.hasActiveProviderDrainLease(candidate)) {
+            hold(jobID, "provider_lease");
+            continue;
+          }
           selected = candidate;
           forcedJobID = jobID;
           break;
@@ -18125,26 +18291,18 @@ export class Bridge {
         // An explicit open, in contrast, never substitutes a different job.
         if (selected === undefined) {
           if (forceProvider) return;
-          const authMayOpen = await this.signInMayOpenNow(matchesOrigin);
-          selected = this.store.activeJobs.find(
-            (job) =>
-              matchesOrigin(job) &&
-              job.status === "queued" &&
-              job.engagement_required !== true &&
-              runnable(job) &&
-              !this.controlWithholds(job) &&
-              (job.requires_auth !== true ||
-                (!this.signInLatched(job) &&
-                  (authMayOpen ||
-                    (this.institutionalAuthGateOpen() &&
-                      this.sessionLiveWaivesPresence(jobOrigin(job)))))) &&
-              this.hasHandoffReleaseEvidence(
-                jobOrigin(job),
-                job.requires_auth,
-              ) &&
-              !this.challengeCooldownActiveForHosts(job.provider_hosts) &&
-              !this.hasActiveProviderDrainLease(job),
-          );
+          const auth = await this.signInMayOpenNow(matchesOrigin);
+          for (const job of this.store.activeJobs) {
+            if (!matchesOrigin(job) || job.status !== "queued" || job.engagement_required === true ||
+                deferred?.has(this.providerKeyForJob(job))) continue;
+            const reason = this.queuedJobHold(job, auth);
+            if (reason === undefined) {
+              selected = job;
+              break;
+            }
+            // A due paper was already judged above, without needing evidence.
+            if (!observed.has(job.job_id)) hold(job.job_id, reason);
+          }
         }
         if (selected === undefined) return;
 
@@ -18153,7 +18311,10 @@ export class Bridge {
         const owner = await this.claimProviderDrainLease(queued);
         if (owner === undefined) {
           // Re-select past the new owner without losing the timer marker.
-          if (forceProvider) return;
+          if (forceProvider) {
+            if (this.hasActiveProviderDrainLease(queued)) stopPass("provider_lease");
+            return;
+          }
           continue;
         }
         let opened = false;
@@ -18166,6 +18327,7 @@ export class Bridge {
           if (url === undefined) {
             // Lost worker-local state, not a provider refusal: see
             // parkUndrivableHandoff. The daemon re-offers with the URL.
+            hold(queued.job_id, "offer_missing");
             this.pendingForcedReleases.delete(queued.job_id);
             await this.parkUndrivableHandoff(
               queued.job_id,
@@ -18197,6 +18359,7 @@ export class Bridge {
             // Keep the queued offer and release only this provider's drain
             // lease. The global effect owner will wake the drain when its
             // bounded browser consequence settles.
+            stopPass("effect_lane");
             return;
           }
           this.queuedHandoffTimers.delete(queued.job_id);
@@ -18254,6 +18417,7 @@ export class Bridge {
           if (!opened) await this.releaseProviderDrainLease(providerKey, owner);
         }
       }
+      stopPass("drive_slot");
     } finally {
       if (queuedFirst && this.handoffDrives.size < HANDOFF_DRIVE_LIMIT)
         await this.drainHandoffDriveQueue();
@@ -18532,7 +18696,12 @@ export class Bridge {
       driving ? {} : { disposition: "queued", ...(yielded ? { yield_offer_id: offer.id } : {}) },
       jobID,
     );
-    if (sent && offer) offer.accepted = true;
+    if (sent && offer) {
+      offer.accepted = true;
+      offer.queued = !driving;
+      // A drive ends the wait: a later stop is news even for the same reason.
+      if (driving) offer.hold = undefined;
+    }
     return sent;
   }
 
@@ -19712,6 +19881,7 @@ export class Bridge {
       if (requiresAuth === undefined) delete parked.requires_auth;
       await this.upsertJobWithOffer(parked, openurl);
       this.sendJobAccept(jobID);
+      this.reportQueueHold(jobID, authorityMode === "delegated" ? "control" : "engagement");
       return;
     }
     // A resolver fallback replaces an untested link. It is not permission
@@ -19823,8 +19993,10 @@ export class Bridge {
       if (this.queuedDriveJobIDs.has(jobID)) this.releaseHandoffDrive(jobID);
       this.queuedHandoffTimers.delete(jobID);
       this.pendingForcedReleases.delete(jobID);
+      const gateOpen = this.institutionalAuthGateOpen();
       await this.upsertJobWithoutOffer(coldJob);
       this.sendJobAccept(jobID);
+      this.reportQueueHold(jobID, gateOpen ? "session_evidence" : "session_gate");
       return;
     }
     if (freshLinks && requiresAuth === true && existing !== undefined) {
@@ -19879,6 +20051,9 @@ export class Bridge {
           } else {
             this.sendJobAccept(jobID);
           }
+          if (existing.engagement_required === true) this.reportQueueHold(jobID, "engagement");
+          else if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT)
+            this.reportDriveQueueHolds("drive_slot", undefined, jobID);
           if (existing.status === "queued") {
             this.scheduleQueuedHandoffRelease(jobID);
             await this.releaseQueuedHandoffs();
@@ -19917,6 +20092,7 @@ export class Bridge {
               openurl,
             );
             this.sendJobAccept(jobID);
+            this.reportQueueHold(jobID, "session_gate");
             return;
           }
           const latched = requiresAuth === true && this.signInLatchedFor(offerOrigin, jobID);
@@ -19944,6 +20120,7 @@ export class Bridge {
             if (!latched) await this.signIn.holdOffer(jobID);
             this.scheduleQueuedHandoffRelease(jobID);
             this.sendJobAccept(jobID);
+            this.reportQueueHold(jobID, latched ? "sign_in" : "presence");
             return;
           }
           const recoveredTabID = await this.openManagedTab({
@@ -19994,6 +20171,9 @@ export class Bridge {
           } else {
             this.sendJobAccept(jobID);
           }
+          if (this.signInYieldedDrives.has(jobID)) this.reportQueueHold(jobID, "sign_in");
+          else if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT)
+            this.reportDriveQueueHolds("drive_slot", undefined, jobID);
           if (existing.blocked_provider_host && this.permissionOffers.has(jobID)) {
             void this.resumeGrantedProviders([`https://${existing.blocked_provider_host}/*`]);
             return;
@@ -20061,6 +20241,8 @@ export class Bridge {
             } else {
               this.sendJobAccept(jobID);
             }
+            if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT)
+              this.reportDriveQueueHolds("drive_slot", undefined, jobID);
             return;
           }
           const effectToken = this.claimEffectGovernor(jobID);
@@ -20203,6 +20385,7 @@ export class Bridge {
         openurl,
       );
       this.sendJobAccept(jobID);
+      this.reportQueueHold(jobID, "session_gate");
       return;
     }
 
@@ -20257,8 +20440,16 @@ export class Bridge {
       } else {
         if (holdForOperator) await this.signIn.holdOffer(jobID);
         this.scheduleQueuedHandoffRelease(jobID);
-        if (!providerParked && !challengeCooldown)
+        // A cooling or leased provider's offer is not acknowledged yet, so it
+        // has no queued wait to explain: the drain after its acknowledgement
+        // reports what still holds it.
+        if (!providerParked && !challengeCooldown) {
           this.sendJobAccept(jobID);
+          this.reportQueueHold(
+            jobID,
+            holdForSignIn ? "sign_in" : holdForOperator ? "presence" : "session_evidence",
+          );
+        }
       }
       return;
     }

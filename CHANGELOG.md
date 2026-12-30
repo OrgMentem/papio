@@ -10,6 +10,13 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Compare DOI spellings in review.** If a PDF prints an extra slash or
+  omits one, *papio* can check both spellings with Crossref against the
+  title and authors you supplied. You still decide whether to accept the PDF.
+- **See why a paper waits.** A matching extension can report when a paper
+  needs a free browser slot, a session check or a person. `papio browser sessions`
+  also shows the revision of the extension that connected.
+
 - **Try another library when a page fails.** In delegated mode, *papio* can try an unused library if the first one shows the wrong paper or a page it cannot use. Your choice of a specific library still takes priority.
 
 - **Try a different open copy after a refusal.** If library access fails, *papio* skips the open link that already failed and looks for another copy.

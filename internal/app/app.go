@@ -2864,6 +2864,8 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 	// Materialize it before this pass can release its lease or clean quarantine
 	// on a later Process call.
 	if deferredReview != nil {
+		// Only the review that opens is worth the lookups, not every candidate.
+		s.explainDOISpellings(ctx, row, deferredReview)
 		if errors.Is(context.Cause(ctx), job.ErrLeaseLost) {
 			// Abandoned mid-queue: the job may belong to another worker now,
 			// so do not materialize against it.
@@ -5008,6 +5010,7 @@ type candidateIdentityReview struct {
 	reason    string
 	detail    string
 	binding   job.HumanActionBinding
+	spellings *doiSpellings // Set when only a slash run separates the DOIs.
 }
 
 func (r *candidateIdentityReview) classification() string {
@@ -5089,6 +5092,14 @@ func (s *Service) materializeDeferredIdentityReview(ctx context.Context, jobID s
 func (s *Service) validateCandidate(ctx context.Context, row *job.Row, stored *job.Candidate, result fetch.Result, leaseOwners ...*string) (accepted, parked bool, err error) {
 	return s.validateCandidateWithReview(ctx, row, stored, result, nil,
 		func(ctx context.Context, row *job.Row, review *candidateIdentityReview) (bool, error) {
+			if review.spellings != nil {
+				s.explainDOISpellings(ctx, row, review)
+				// The verdict stands before the lookups. A shutdown or a lost
+				// browser connection during them must not lose the review.
+				if ctx.Err() != nil && !errors.Is(context.Cause(ctx), job.ErrLeaseLost) {
+					ctx = context.WithoutCancel(ctx)
+				}
+			}
 			markErr := s.Jobs.MarkCandidate(ctx, review.binding.CandidateID, "skipped")
 			reviewErr := s.openIdentityReview(ctx, row.ID, job.StateValidating, review)
 			return true, errors.Join(markErr, reviewErr)
@@ -5301,6 +5312,7 @@ func (s *Service) validateCandidateWithReview(
 				CandidateID: stored.ID, QuarantinePath: result.TempPath, QuarantineSHA256: result.SHA256,
 				ReviewEvidence: pdf.ReviewEvidence(validationTarget(anchor, row), report, conclusiveVeto),
 			},
+			spellings: ambiguousSpellings(anchor, report.Text.Excerpt, conclusiveVeto),
 		}
 		reason := review.classification()
 		if review.uncertain {

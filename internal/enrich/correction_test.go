@@ -107,3 +107,46 @@ func TestCitationCorrectionRequiresUniqueEcho(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckDOIRecordKeepsSpellingsApart(t *testing.T) {
+	const one, two = "10.1000/paper", "10.1000//paper"
+	const match = `{"DOI":"10.1000/PAPER","title":["Forest Survey"],"author":[{"family":"Smith","given":"Ada"}],"issued":{"date-parts":[[2024]]}}`
+	conflict := strings.NewReplacer("/PAPER", "//PAPER", "Forest Survey", "River Atlas", "Smith", "Green").Replace(match)
+	for _, tc := range []struct {
+		name, doi, record string
+		want              DOIRecordCheck
+		failed            bool
+	}{
+		{"same work", one, match, DOIRecordMatches, false},
+		{"separately registered work", two, conflict, DOIRecordConflicts, false},
+		{"echo of the other spelling", two, match, "", true},
+		{"no echo", one, strings.Replace(match, "10.1000/PAPER", "", 1), "", true},
+		{"other year", one, strings.Replace(match, "2024", "2023", 1), DOIRecordInconclusive, false},
+		{"same authors only", one, strings.Replace(match, "Forest Survey", "River Atlas", 1), DOIRecordInconclusive, false},
+		{"no record", two, "", DOIRecordMissing, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				if tc.record == "" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_, _ = io.WriteString(w, `{"message":`+tc.record+`}`)
+			}))
+			defer server.Close()
+			e := NewWithOptions(Options{BaseURL: server.URL + "/works"})
+			w := work.Work{Title: "Forest Survey", Authors: []string{"Ada Smith"}, Year: 2024}
+			admitted := 0
+			got, err := e.CheckDOIRecord(context.Background(), tc.doi, w, func() error { admitted++; return nil })
+			if got != tc.want || (err != nil) != tc.failed || admitted != 1 || len(paths) != 1 || paths[0] != "/works/"+tc.doi {
+				t.Fatalf("check=%q err=%v admitted=%d paths=%q", got, err, admitted, paths)
+			}
+			refused := errors.New("refused")
+			if _, err := e.CheckDOIRecord(context.Background(), tc.doi, w, func() error { return refused }); !errors.Is(err, refused) || len(paths) != 1 {
+				t.Fatalf("refused admission: err=%v paths=%q", err, paths)
+			}
+		})
+	}
+}

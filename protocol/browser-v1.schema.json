@@ -49,6 +49,7 @@
         "agent_decide_result_v2",
         "agent_gate_v2",
         "agent_admission_v1",
+        "queue_hold_v1",
         "native_download_rebind_request_v1",
         "native_download_rebind_result_v1",
         "native_download_arm_request_v1",
@@ -2464,6 +2465,7 @@
               "agent_decide_result_v2",
               "agent_gate_v2",
               "agent_admission_v1",
+              "queue_hold_v1",
               "terms_effect_start_request",
               "terms_effect_start_result",
               "terms_effect_result_request",
@@ -3855,6 +3857,22 @@
             "drive_features_missing", "access_mode_not_delegated", "drive_unavailable", "tab_unavailable",
             "job_state_ineligible", "attempt_terminal", "download_pending", "expected_doi_missing",
             "native_adoption_unavailable", "attempt_consumed", "budget_exhausted", "backend_unavailable"
+          ] }
+        }
+      } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "queue_hold_v1" } } },
+      "then": { "properties": { "payload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["offer_id", "reason"],
+        "properties": {
+          "offer_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+          "reason": { "enum": [
+            "drive_slot", "provider_lease", "challenge_cooldown", "permission", "control",
+            "engagement", "offer_missing", "session_evidence", "session_gate", "sign_in",
+            "presence", "effect_lane", "pause"
           ] }
         }
       } } }

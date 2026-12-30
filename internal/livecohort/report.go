@@ -158,18 +158,19 @@ type Report struct {
 	ModelAdmission      map[string]int `json:"model_admission,omitempty"`
 	AgentGateRefusals   map[string]int `json:"agent_gate_refusals,omitempty"`
 
-	Authenticated bool   `json:"authenticated"`
-	AuthEvidence  string `json:"auth_evidence,omitempty"`
-	PanelSHA256   string `json:"panel_sha256"`
-	Force         bool   `json:"force"`
-	Poll          string `json:"poll"`
-	RPCTimeout    string `json:"rpc_timeout"`
-	CohortID      string `json:"cohort_id"`
-	Resolver      string `json:"resolver,omitempty"`
-	RunID         string `json:"run_id"`
-	StartedAt     string `json:"started_at"`
-	FinishedAt    string `json:"finished_at"`
-	PerWorkBudget string `json:"per_work_budget"`
+	Authenticated  bool   `json:"authenticated"`
+	AuthEvidence   string `json:"auth_evidence,omitempty"`
+	WorkerRevision string `json:"worker_revision,omitempty"`
+	PanelSHA256    string `json:"panel_sha256"`
+	Force          bool   `json:"force"`
+	Poll           string `json:"poll"`
+	RPCTimeout     string `json:"rpc_timeout"`
+	CohortID       string `json:"cohort_id"`
+	Resolver       string `json:"resolver,omitempty"`
+	RunID          string `json:"run_id"`
+	StartedAt      string `json:"started_at"`
+	FinishedAt     string `json:"finished_at"`
+	PerWorkBudget  string `json:"per_work_budget"`
 	// ParkSettle records the window a parked observation was confirmed over,
 	// because it bounds how wrong the human-boundary counts below can be.
 	ParkSettle string `json:"park_settle"`
@@ -360,6 +361,9 @@ func (r Report) Render(w io.Writer) error {
 	fmt.Fprintf(&b, "live-cohort %s  run %s\n", r.CohortID, r.RunID)
 	if r.Authenticated {
 		fmt.Fprintf(&b, "sign-in at start: %s\n", r.AuthEvidence)
+		if r.WorkerRevision != "" {
+			fmt.Fprintf(&b, "extension revision at start: %s\n", r.WorkerRevision)
+		}
 		fmt.Fprintf(&b, "fresh verified institutional PDFs: %d\n", r.InstitutionalPDFs)
 	}
 	fmt.Fprintf(&b, "started %s  finished %s\n", r.StartedAt, r.FinishedAt)
@@ -407,6 +411,9 @@ func (r Report) Render(w io.Writer) error {
 		fmt.Fprintf(&b, "  works with a driving acknowledgement=%d\n", q.WithDrivingAccept)
 		fmt.Fprintf(&b, "  events: offers=%d reoffers=%d queued=%d driving=%d permission yields=%d auth pending=%d returns=%d\n",
 			q.Offers, q.Reoffers, q.QueuedAccepts, q.DrivingAccepts, q.PermissionYields, q.AuthPending, q.AuthReturns)
+		if q.QueueHolds > 0 {
+			fmt.Fprintf(&b, "  queue holds: %d events across %d works\n", q.QueueHolds, q.WithQueueHold)
+		}
 	}
 	if q := r.BrowserQueue; q.ModelRequests > 0 || q.ModelDecisions > 0 {
 		fmt.Fprintf(&b, "  model: requests=%d decisions=%d works with a decision=%d\n", q.ModelRequests, q.ModelDecisions, q.WithModelDecision)
@@ -440,6 +447,9 @@ func (r Report) Render(w io.Writer) error {
 		if q := row.BrowserQueue; q != (queueProgress{}) {
 			detail += fmt.Sprintf(" [offers=%d reoffers=%d queued=%d driving=%d promoted=%t auth pending=%d captures=%d downloads started=%d complete=%d permission errors=%d]",
 				q.Offers, q.Reoffers, q.QueuedAccepts, q.DrivingAccepts, q.Promoted, q.AuthPending, q.PageCaptures, q.DownloadStarts, q.DownloadCompletions, q.PermissionErrors)
+		}
+		if q := row.BrowserQueue; q.QueueHolds > 0 {
+			detail += fmt.Sprintf(" [queue holds=%d last=%s]", q.QueueHolds, q.LatestHoldReason)
 		}
 		if row.BrowserQueue.PermissionYields > 0 {
 			detail += fmt.Sprintf(" [permission yields=%d]", row.BrowserQueue.PermissionYields)

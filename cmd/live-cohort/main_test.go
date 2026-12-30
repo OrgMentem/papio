@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"papio/internal/api"
 	"papio/internal/bench"
 	"papio/internal/doctor"
 	"papio/internal/ipc"
@@ -43,6 +45,89 @@ func TestSignInEvidence(t *testing.T) {
 	checks := readiness{other, ok, {Name: "automatic delivery", Status: doctor.Fail}}
 	if got, err := signInEvidence(t.Context(), checks, "wanted"); err != nil || got != ok.Detail {
 		t.Fatalf("unrelated delivery failure blocked sign-in evidence: %q, %v", got, err)
+	}
+}
+
+type revisionDaemon struct {
+	version  string
+	sessions string // sessions_v3 result; empty means the method is unknown
+	pingOnly bool
+}
+
+func (d revisionDaemon) Call(_ context.Context, method string, _, out any) error {
+	switch {
+	case method == "daemon.status_v1" && !d.pingOnly, method == "ping" && d.pingOnly:
+		out.(*api.DaemonStatusResult).Version = d.version
+		return nil
+	case method == "browser.sessions_v3" && d.sessions != "":
+		return json.Unmarshal([]byte(d.sessions), out)
+	}
+	return &ipc.RemoteError{Code: "unknown_method", Message: method}
+}
+
+func TestCheckExtensionRevision(t *testing.T) {
+	const (
+		commit  = "0123456789abcdef0123456789abcdef01234567"
+		other   = "fedcba9876543210fedcba9876543210fedcba98"
+		dev     = "0.18.1-dev.01234567"
+		release = "0.18.0"
+	)
+	session := func(holder bool, features ...string) string {
+		data, err := json.Marshal(map[string]any{"id": "s", "holder": holder, "features": features})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	list := func(sessions ...string) string {
+		return `{"sessions":[` + strings.Join(sessions, ",") + `]}`
+	}
+	good := list(session(true, "page_capture_v1", "build_"+commit))
+	for _, tc := range []struct {
+		name     string
+		daemon   revisionDaemon
+		expected string
+		want     string
+		wantErr  string
+	}{
+		{name: "dev match", daemon: revisionDaemon{version: dev, sessions: good}, want: commit},
+		{name: "dev and expected match", daemon: revisionDaemon{version: dev, sessions: good}, expected: commit, want: commit},
+		{name: "dev match without status method", daemon: revisionDaemon{version: dev, sessions: good, pingOnly: true}, want: commit},
+		{name: "dev mismatch", daemon: revisionDaemon{version: dev, sessions: list(session(true, "build_"+other))}, wantErr: "but the daemon is"},
+		{name: "expected cannot excuse dev mismatch", daemon: revisionDaemon{version: dev, sessions: list(session(true, "build_"+other))}, expected: other, wantErr: "but the daemon is"},
+		{name: "dev match but not expected", daemon: revisionDaemon{version: dev, sessions: good}, expected: other, wantErr: "not the expected"},
+		{name: "pending match behind wrong holder", daemon: revisionDaemon{version: dev, sessions: list(session(true, "build_"+other), session(false, "build_"+commit))}, wantErr: "but the daemon is"},
+		{name: "pending match without holder", daemon: revisionDaemon{version: dev, sessions: list(session(false, "build_"+commit))}, wantErr: "no browser session holds"},
+		{name: "two holders", daemon: revisionDaemon{version: dev, sessions: list(session(true, "build_"+commit), session(true, "build_"+commit))}, wantErr: "more than one holder"},
+		{name: "old extension", daemon: revisionDaemon{version: dev, sessions: list(session(true, "page_capture_v1"))}, wantErr: "no single build revision"},
+		{name: "two stamps", daemon: revisionDaemon{version: dev, sessions: list(session(true, "build_"+commit, "build_"+other))}, wantErr: "no single build revision"},
+		{name: "dirty", daemon: revisionDaemon{version: dev, sessions: list(session(true, "build_"+commit+"_dirty"))}, wantErr: "uncommitted changes"},
+		{name: "dirty against expected", daemon: revisionDaemon{version: release, sessions: list(session(true, "build_"+commit+"_dirty"))}, expected: commit, wantErr: "uncommitted changes"},
+		{name: "dev daemon without sessions_v3", daemon: revisionDaemon{version: dev}, wantErr: "cannot read the extension revision"},
+		{name: "dev daemon without commit", daemon: revisionDaemon{version: "0.1.0-dev", sessions: good}, wantErr: "does not name its commit"},
+		{name: "dev match on seven digits", daemon: revisionDaemon{version: "0.18.1-dev.0123456", sessions: good}, want: commit},
+		{name: "dev mismatch on seven digits", daemon: revisionDaemon{version: "0.18.1-dev.0123457", sessions: good}, wantErr: "but the daemon is"},
+		{name: "dev daemon with six digits", daemon: revisionDaemon{version: "0.18.1-dev.012345", sessions: good}, wantErr: "does not name its commit"},
+		{name: "release unpinned with old extension", daemon: revisionDaemon{version: release, sessions: list(session(true))}},
+		{name: "release unpinned with old daemon", daemon: revisionDaemon{version: release, pingOnly: true}},
+		{name: "release pinned match", daemon: revisionDaemon{version: release, sessions: good}, expected: commit, want: commit},
+		{name: "release pinned mismatch", daemon: revisionDaemon{version: release, sessions: good}, expected: other, wantErr: "not the expected"},
+		{name: "release pinned with old daemon", daemon: revisionDaemon{version: release, pingOnly: true}, expected: commit, wantErr: "cannot read the extension revision"},
+		{name: "abbreviated pin", daemon: revisionDaemon{version: release, sessions: good}, expected: commit[:12], wantErr: "full 40-digit"},
+		{name: "no version", daemon: revisionDaemon{sessions: good}, wantErr: "did not report its version"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := checkExtensionRevision(t.Context(), tc.daemon, tc.expected)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got %q, error %v, want error containing %q", got, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("got %q, %v, want %q", got, err, tc.want)
+			}
+		})
 	}
 }
 
