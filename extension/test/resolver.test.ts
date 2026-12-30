@@ -1,9 +1,15 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
 
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import type { Window } from "happy-dom";
 
+import { adapters } from "../src/adapters/types";
+import type { BridgeDeps } from "../src/background";
 import { routeResolverService } from "../src/resolver";
+import { cleanup, doi as agentDOI, harness, jobID, observationOf, tabID } from "./agent-loop-v2-harness";
 import { loadFixture, parseHTML } from "./harness";
+
+afterEach(cleanup);
 
 const doi = "10.1007/978-1-4899-2271-7";
 const direct = `https://doi.org/${doi}`;
@@ -110,6 +116,81 @@ test("a spent Alma link leaves the render window open for a late Primo PDF", asy
      <nde-full-display-links><div data-qa="full_display_links_online_links"><a class="anchor-tag-style" href="${direct}">Get PDF</a></div></nde-full-display-links>`);
   expect(await pending).toEqual({ kind: "primo", href: direct });
 });
+
+const recordURL = "https://resolver.example.edu/nde/openurl?request=private";
+/** A Primo record whose library add-on draws buttons in place of links. */
+function buttonRecord(work: string, buttons = `<button aria-label="Read Article"><span>Read Article</span></button>`): string {
+  return `<div data-qa="brief_result_identifier"><nde-highlight><span><b>ISSN: </b>1234-5678</span></nde-highlight>
+      <nde-highlight><span><b>DOI: </b>${work}</span></nde-highlight></div>
+    <nde-record-availability><button>Check for available services</button>${buttons}<button>View Issue Contents</button></nde-record-availability>
+    <nde-full-display-links><div data-qa="full_display_links_online_links"><ul><li>
+      <a class="anchor-tag-style" href="/discovery/blankIll">Get It from another library</a></li></ul></div></nde-full-display-links>`;
+}
+
+test("a script-only full-text button counts only on the requested work's record", async () => {
+  const request = { source: recordURL, doi };
+  const scan = (html: string, address = recordURL) => routeResolverService(parseHTML(html, address), 0, request);
+  expect(await scan(buttonRecord(doi))).toEqual({ kind: "work_control" });
+  // Primo can rewrite the query of the record it already shows.
+  expect(await scan(buttonRecord(doi), "https://resolver.example.edu/nde/openurl?record=1")).toEqual({ kind: "work_control" });
+  for (const [html, address] of [
+    [buttonRecord("10.1000/different")],
+    [buttonRecord(doi) + buttonRecord("10.1000/different")],
+    [buttonRecord(doi), "https://other.example/nde/openurl"],
+    [buttonRecord(doi), "https://resolver.example.edu/nde/search"],
+    [buttonRecord(doi, "")],
+    [buttonRecord(doi, `<button disabled>Read Article</button><div hidden><button>Get PDF</button></div>`)],
+    [buttonRecord(doi, `<button>No full text</button>`)],
+  ] as [string, string?][]) expect(await scan(html, address)).toEqual({ kind: "no_service" });
+  expect(await routeResolverService(parseHTML(buttonRecord(doi), recordURL), 0)).toEqual({ kind: "no_service" });
+});
+
+test("a checked link wins over a script-only button, and the button over an empty link list", async () => {
+  const request = { source: recordURL, doi };
+  const doc = parseHTML(buttonRecord(doi), recordURL);
+  const pending = routeResolverService(doc, 200, request);
+  doc.querySelector("[data-qa='full_display_links_online_links']")!
+    .insertAdjacentHTML("beforeend", `<a class="anchor-tag-style" href="${direct}">Get PDF</a>`);
+  expect(await pending).toEqual({ kind: "primo", href: direct });
+  const empty = parseHTML(buttonRecord(doi) + "<li>No full text available</li>", recordURL);
+  expect(await routeResolverService(empty, 0, request)).toEqual({ kind: "work_control" });
+});
+
+for (const scenario of ["released", "auth_pending", "moved", "new_drive", "revoked"] as const) {
+  test(`a record with only a script button goes to the article agent once: ${scenario}`, async () => {
+    const denied: string[] = [];
+    const h = await harness({
+      adapters: [adapters.find((spec) => spec.id === "primo")!], resolverOrigins: ["https://resolver.example.edu"], denied,
+      ...(scenario === "auth_pending" ? { job: { status: "auth_pending" as const } } : {}),
+    });
+    const doc = parseHTML(buttonRecord(agentDOI), recordURL);
+    h.pages.set(tabID, doc.defaultView as unknown as Window);
+    h.tabs.seed({ id: tabID, url: recordURL, status: "complete" });
+    const { scripting } = Reflect.get(h.bridge, "deps") as BridgeDeps;
+    const inject = scripting.executeScript;
+    let scans = 0;
+    scripting.executeScript = async (injection) => {
+      if (injection.func !== routeResolverService) return inject(injection);
+      scans++;
+      const result = await routeResolverService(doc, 0, injection.args![2] as { source: string; doi: string });
+      expect(result).toEqual({ kind: "work_control" });
+      if (scenario === "moved") h.tabs.seed({ id: tabID, url: "https://resolver.example.edu/nde/search", status: "complete" });
+      if (scenario === "new_drive") h.drives().set(jobID, { tabID, token: {} });
+      if (scenario === "revoked") denied.push("resolver.example.edu");
+      return [{ result }];
+    };
+    const route = () => Reflect.get(h.bridge, "maybeRouteResolver").call(h.bridge, h.job(), recordURL) as Promise<boolean>;
+    const loops = Reflect.get(h.bridge, "agentLoops") as Map<string, unknown>;
+    expect(await route()).toBe(scenario === "released");
+    expect(loops.has(jobID)).toBe(scenario === "released");
+    if (scenario !== "released") return;
+    // A late route retry must not inspect or move the agent's page.
+    expect(await route()).toBe(true);
+    expect(scans).toBe(1);
+    await h.started();
+    expect(observationOf(await h.decision(1)).controls.map((control) => control.label)).toContain("Read Article");
+  });
+}
 
 test("resolver routing rejects request links and cross-origin lookalikes", async () => {
   const doc = parseHTML(

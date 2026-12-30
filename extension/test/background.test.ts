@@ -37212,3 +37212,92 @@ for (const failure of ["returns nothing", "throws"] as const)
     expect(findByJob(h.backend.store, id)).toMatchObject({ tab_id: tab, parked_with_tab: true });
     expect(h.tabs.removed).not.toContain(tab);
   });
+
+describe("held sign-in wake recovery", () => {
+  /** The next presence reading says "idle", and `during` happens before the
+   * caller can record the hold it decides on that reading. Resolves when that
+   * reading is answered: a candidate offer runs off the inbound chain, and
+   * `during` spends a whole settle() of its own before the hold follows. */
+  function duringPresenceRead(h: Harness, during: () => Promise<unknown>): Promise<void> {
+    const idle = h.idle!;
+    const queryState = idle.queryState.bind(idle);
+    const answered = Promise.withResolvers<void>();
+    idle.queryState = async () => {
+      idle.queryState = queryState;
+      await during();
+      answered.resolve();
+      return "idle";
+    };
+    return answered.promise;
+  }
+
+  async function awayHarness(evidence: boolean): Promise<Harness> {
+    const h = makeHarness(
+      { ...emptyStore(), ...(evidence ? { authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 } } : {}) },
+      { windows: true, idle: true },
+    );
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ features: [AUTH_CLAIM], resolver_origins: [EVIDENCED_ORIGIN] }));
+    await h.idle!.set("idle");
+    return h;
+  }
+
+  for (const scenario of [
+    { name: "the operator returns", returns: "operator", wall: true, cooling: false, opens: true },
+    { name: "the session proves live", returns: "session", wall: false, cooling: false, opens: true },
+    { name: "the session proves live behind a standing wall", returns: "session", wall: true, cooling: false, opens: false },
+    { name: "the operator returns during a challenge cooldown", returns: "operator", wall: true, cooling: true, opens: false },
+  ] as const)
+    test(`a queued handoff ${scenario.opens ? "opens" : "stays held"} when ${scenario.name} while its hold is being recorded`, async () => {
+      const jobID = "job_wake_race";
+      const h = await awayHarness(scenario.returns === "operator");
+      if (scenario.wall) h.backend.store.signInWallsByOrigin = { [EVIDENCED_ORIGIN]: h.clock.now };
+      if (scenario.cooling) h.backend.store.challengeCooldowns = { "example.edu": h.clock.now + 30_000 };
+      const answered = duringPresenceRead(h, () => scenario.returns === "operator"
+        ? h.idle!.set("active")
+        : h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN)));
+
+      await offerRequiringAuth(h, jobID, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+      await answered;
+      await settle();
+
+      // No timer ran: the 45 s fallback is not what opened it.
+      expect(h.tabs.created.map((tab) => tab.url)).toEqual(scenario.opens ? [OPENURL] : []);
+      if (!scenario.opens)
+        expect(findByJob(h.backend.store, jobID)).toMatchObject({ status: "queued", tab_id: -1 });
+    });
+
+  test("an operator return while a hold is being recorded does not pass another paper's unresolved sign-in", async () => {
+    const [first, second] = ["job_wake_latch_a", "job_wake_latch_b"] as [string, string];
+    const h = await awayHarness(true);
+    await firstWaitsAtSignIn(h, first);
+    const answered = duringPresenceRead(h, () => h.idle!.set("active"));
+    await offerRequiringAuth(h, second, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    await answered;
+    await settle();
+    expect(h.tabs.created).toHaveLength(1);
+    expect(findByJob(h.backend.store, second)).toMatchObject({ status: "queued", tab_id: -1 });
+  });
+
+  for (const dismissed of [false, true])
+    test(`a held candidate ${dismissed ? "the operator closed stays closed" : "takes its turn"} when the operator returns while its hold is being recorded`, async () => {
+      const h = await unattendedCandidateHarness(false);
+      const { signIn } = h.bridge as unknown as {
+        signIn: { serialize(change: (records: Record<string, object>) => void): Promise<void> };
+      };
+      const answered = duringPresenceRead(h, async () => {
+        if (dismissed)
+          await signIn.serialize((records) => {
+            records[HELD_CANDIDATE.jobID] = {
+              job_id: HELD_CANDIDATE.jobID, tab_id: -1, phase: "closed",
+              opened_at: h.clock.now, attended: true, last_navigation_at: h.clock.now,
+            };
+          });
+        await h.idle!.set("active");
+      });
+      await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+      await answered;
+      await settle();
+      expect(heldCandidateClaims(h)).toBe(dismissed ? 0 : 1);
+    });
+});

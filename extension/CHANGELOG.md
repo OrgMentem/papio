@@ -16,6 +16,12 @@ for the full pre-split extension history.
 
 ## [Unreleased]
 
+### Fixed
+- After a PDF link fails, the agent can try another route instead of
+  immediately requesting the same file again.
+- A paper that waits for your return checks again if you came back
+  just as it entered the queue.
+
 ### Added
 - **Check which extension is running.** The extension reports its build
   revision and can tell a matching daemon why a paper waits in the queue.

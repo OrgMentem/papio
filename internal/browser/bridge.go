@@ -9465,12 +9465,9 @@ func (b *Bridge) outcome(ctx context.Context, jobID, msgID string, p *protocol.P
 				}
 			}
 			// This institution has no route left. An unused one goes before
-			// the manual download. A second open action is a sign-in, terms
-			// or other step that still belongs to the user.
-			if len(actions) == 1 {
-				if handled, err := b.fallbackResolverAfterPageFailure(ctx, *rowForEvidence, actions[0], p); err != nil || handled {
-					return err
-				}
+			// the manual download, unless a step still belongs to the user.
+			if handled, err := b.fallbackResolverAfterPageFailure(ctx, *rowForEvidence, actions, p); err != nil || handled {
+				return err
 			}
 		}
 		if err := b.resolveHandoff(ctx, jobID, "resolved"); err != nil {
@@ -15247,6 +15244,17 @@ func (b *Bridge) fallbackOAHandoff(ctx context.Context, jobID, failure string) (
 		if err := b.jobs.RecordEvent(ctx, jobID, job.OAHandoffFallbackEvent,
 			map[string]any{"reason": failure, "route_key": job.OARouteKey(target)}); err != nil {
 			return false, err
+		}
+		if detail != job.PublisherFirstHandoffDetail && routeEndingOutcome(failure) {
+			// The library gets its own attempt, as after a diagnosed page
+			// failure. Otherwise a second report of the open-access page's
+			// refusal spends a library no browser has opened, and the library
+			// offer carries the drive epoch that page already finished.
+			if err := b.jobs.RecordEvent(ctx, jobID, "job.retry_requested",
+				map[string]any{"reason": job.OAFallbackReason, "failure": failure}); err != nil {
+				return false, err
+			}
+			delete(b.materializationTracked, jobID)
 		}
 		delete(b.offered, jobID)
 		delete(b.queuedOffers, jobID)

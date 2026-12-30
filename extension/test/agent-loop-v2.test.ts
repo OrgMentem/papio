@@ -772,6 +772,85 @@ test("a sign-in page that arrives with the last refused choice still goes to the
   expect(clicksOf(h)).toBe(3);
 });
 
+const readsOf = (h: Harness) => h.pageCalls.filter(call => call.op === "pdf_begin").length;
+const refusedBody = (status: number) => new Response("<html>No access</html>", { status, headers: { "content-type": "text/html" } });
+
+test("a link whose save_pdf returned HTML is not read again on the unchanged page; the model hears which control failed and can open it", async () => {
+  let fetches = 0;
+  const h = await harness({
+    fetch: async () => { fetches++; return refusedBody(403); },
+    sites: { [`https://${host}/article/one/pdf`]: "<title>No access</title><main><h1>Purchase access</h1></main>" },
+  });
+  const first = await firstDecision(h);
+  const pdf = controlID(first, "PDF");
+  await h.answer(first, { kind: "save_pdf", control: pdf });
+  const second = await h.decisionAfterWaits(2);
+  expect(observationOf(second).history).toEqual([
+    `save_pdf ${pdf} -> not a PDF (text/html, 403). Try open ${pdf} to read what the link returns, or another control`]);
+  const spent = fetches;
+  await h.answer(second, { kind: "save_pdf", control: pdf });
+  const third = await h.decisionAfterWaits(3);
+  expect(observationOf(third).history.at(-1)).toContain(`save_pdf ${pdf} -> not run: it failed and the page has not changed. Try open ${pdf}`);
+  expect(readsOf(h)).toBe(1);
+  expect(fetches).toBe(spent);
+  await h.answer(third, { kind: "open", control: pdf });
+  const fourth = await h.decisionAfterWaits(4);
+  expect(observationOf(fourth).history.at(-1)).toBe(`open ${pdf} -> navigated to ${host}/article/one/pdf`);
+  expect(observationOf(fourth).text.join(" ")).toContain("Purchase access");
+  expect(gates(h)).toHaveLength(0);
+  await h.answer(fourth, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
+test("a PDF the server prepares after a failed save_pdf is saved by the same action after a wait, though the page never changed", async () => {
+  let ready = false;
+  const h = await harness({ fetch: async () => ready
+    ? new Response("%PDF-1.7 example", { headers: { "content-type": "application/pdf" } }) : refusedBody(202) });
+  const first = await firstDecision(h);
+  const pdf = controlID(first, "PDF");
+  await h.answer(first, { kind: "save_pdf", control: pdf });
+  const second = await h.decisionAfterWaits(2);
+  await h.answer(second, { kind: "save_pdf", control: pdf });
+  const third = await h.decisionAfterWaits(3);
+  expect(readsOf(h)).toBe(1);
+  ready = true;
+  await h.answer(third, { kind: "wait" });
+  await h.paused();
+  const fourth = await h.decisionAfterWaits(4);
+  expect(observationOf(fourth).revision).toBe(observationOf(first).revision);
+  await h.answer(fourth, { kind: "save_pdf", control: pdf });
+  await until(() => h.downloads.started.length === 1);
+  await h.paused();
+  h.downloads.items.set(901, { ...h.downloads.items.get(901)!, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 16, mime: "application/pdf", state: "complete" });
+  const completing = h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+  expect((await h.settle()).payload["outcome"]).toBe("success");
+  await completing;
+  expect(gates(h)).toHaveLength(0);
+});
+
+test("a save_pdf that keeps failing on a page that churns is refused after three reads", async () => {
+  const render = (n: number) => `${churned(n)}<a href="/article/one/pdf">Download PDF</a>`;
+  const h = await harness({ html: `<title>Example article</title><main>${render(0)}</main>`, fetch: async () => refusedBody(403) });
+  const main = h.win.document.querySelector("main")!;
+  let shown = 0;
+  h.setBeforePage(request => { if (request.op === "pdf_end") main.innerHTML = render(++shown); });
+  let frame = await firstDecision(h);
+  const lines: string[] = [];
+  for (let n = 2; n <= 5; n++) {
+    await h.answer(frame, { kind: "save_pdf", control: controlID(frame, "Download PDF") });
+    frame = await h.decisionAfterWaits(n);
+    lines.push(observationOf(frame).history.at(-1)!);
+  }
+  expect(lines[0]).toContain("not a PDF (text/html, 403)");
+  expect(lines[1]).toContain("After one more try this action is refused");
+  expect(lines[2]).toContain("will not run again here");
+  expect(lines[3]).toContain(notRun);
+  expect(readsOf(h)).toBe(3);
+  expect(gates(h)).toHaveLength(0);
+  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.settle();
+});
+
 const articleAt = `https://${host}/article/one`;
 const readerAt = `https://${host}/article/two`;
 const loopArticle = (n: number) => `<title>Example article</title><main><h1>Example article</h1><p>Abstract text.</p>

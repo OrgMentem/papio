@@ -10,6 +10,10 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Check more of the citation.** A PDF review now shows how many author
+  names match. A cohort can supply a separate citation for its independent
+  audit without changing what *papio* requests.
+
 - **Count distinct papers across runs.** Cohort reports now separate papers
   from download counts, and requests for help from explicit commands.
   They also show how long jobs spent at each stage.

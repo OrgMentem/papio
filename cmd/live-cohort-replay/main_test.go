@@ -4,9 +4,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +17,146 @@ import (
 	"papio/internal/bench"
 	"papio/internal/livecohort"
 )
+
+func TestReauditBindsPanelAndRedacts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell script converter")
+	}
+	tools := t.TempDir()
+	t.Setenv("PATH", tools)
+	// Page 1 prints the retained file. This one-page PDF has no page 2.
+	script := "#!/bin/sh\n[ \"$2\" = 1 ] || exit 99\nfor last; do file=$path; path=$last; done\n/bin/cat \"$file\"\n"
+	if err := os.WriteFile(filepath.Join(tools, "pdftotext"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	data := filepath.Join(dir, "data")
+	if err := os.MkdirAll(filepath.Join(data, "artifacts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path string, body []byte) string {
+		t.Helper()
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	encode := func(name string, value any) string {
+		t.Helper()
+		body, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return write(filepath.Join(dir, name), body)
+	}
+	write(filepath.Join(data, "papio.db"), nil)
+	const title = "Adaptive sampling for community detection in sparse networks"
+	page := []byte(title + "\nElena Vargas\nDepartment of Examples\n")
+	sha := fmt.Sprintf("%x", sha256.Sum256(page))
+	write(filepath.Join(data, "artifacts", sha+".pdf"), page)
+
+	panel := func(change func([]bench.Work)) bench.Cohort {
+		c := bench.Cohort{ID: "secret-cohort", SchemaVersion: bench.CohortSchemaVersion}
+		for _, k := range []string{"secret-a", "secret-b"} {
+			c.Works = append(c.Works, bench.Work{Key: k, Request: bench.Request{DOI: "10.5555/" + k}, ExpectedClass: bench.AutonomousReady, Source: "note"})
+		}
+		if change != nil {
+			change(c.Works)
+		}
+		return c
+	}
+	cite := func(works []bench.Work) {
+		works[0].ExpectedCitation = &bench.ExpectedCitation{Title: title, Authors: []string{"Elena Vargas"}, Year: 2024}
+	}
+	report := func(name string, c bench.Cohort) string {
+		s, err := livecohort.SelectPanel(c, nil, livecohort.PanelOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ready := livecohort.Result{
+			Key: "secret-a", Request: "doi:10.5555/secret-a", Expected: bench.AutonomousReady, Outcome: livecohort.AutonomousReady, ArtifactSHA256: sha,
+			Audit: &livecohort.PDFAudit{Bytes: livecohort.AuditIntact, Identity: livecohort.AuditInconclusive, Evidence: []string{"secret-evidence"}},
+		}
+		missing := livecohort.Result{Key: "secret-b", Request: "doi:10.5555/secret-b", Expected: bench.AutonomousReady, Outcome: livecohort.Unavailable}
+		ready.Verdict, missing.Verdict = ready.ExpectedVerdict(), missing.ExpectedVerdict()
+		return encode(name, livecohort.Report{
+			CohortID: c.ID, PanelSHA256: s.PanelDigest, RunID: "secret-run", StartedAt: "2026-02-01T00:00:00Z", FinishedAt: "2026-02-01T01:00:00Z",
+			Measured: 2, Results: []livecohort.Result{ready, missing},
+		})
+	}
+	past, cited := report("secret-past", panel(nil)), report("secret-cited", panel(cite))
+
+	for _, tc := range []struct {
+		name   string
+		report string
+		change func([]bench.Work)
+		added  int
+		after  livecohort.AuditIdentity
+	}{
+		{"original panel", past, nil, 0, livecohort.AuditInconclusive},
+		{"added citation", past, cite, 1, livecohort.AuditMatch},
+		{"citation in the original", cited, cite, 0, livecohort.AuditMatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := run([]string{"-reaudit-dir", data, "-cohort", encode("cohort", panel(tc.change)), tc.report}, &buf); err != nil {
+				t.Fatal(err)
+			}
+			for _, private := range []string{"secret", "10.5555", title, "Vargas", sha, dir} {
+				if strings.Contains(buf.String(), private) {
+					t.Fatalf("output names %q: %s", private, buf.String())
+				}
+			}
+			var got struct {
+				Measured int          `json:"measured"`
+				Without  int          `json:"without_retained_pdf"`
+				Audited  int          `json:"audited"`
+				Added    int          `json:"audited_with_added_citation"`
+				Audits   []auditCount `json:"audits"`
+			}
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			want := []auditCount{{auditChange{livecohort.AuditIntact, livecohort.AuditInconclusive, livecohort.AuditIntact, tc.after}, 1}}
+			if got.Measured != 2 || got.Without != 1 || got.Audited != 1 || got.Added != tc.added || !slices.Equal(got.Audits, want) {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+
+	reject := func(name string, args ...string) {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			err := run(args, &buf)
+			if err == nil || buf.Len() != 0 {
+				t.Fatalf("accepted: %v %s", err, buf.String())
+			}
+			if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), dir) {
+				t.Fatalf("error names private data: %v", err)
+			}
+		})
+	}
+	for name, change := range map[string]func([]bench.Work){
+		"request":     func(w []bench.Work) { cite(w); w[0].Request.PMID = "12345" },
+		"expectation": func(w []bench.Work) { cite(w); w[1].ExpectedClass = bench.HonestUnavailable },
+		"source":      func(w []bench.Work) { cite(w); w[1].Source = "changed" },
+		"key":         func(w []bench.Work) { cite(w); w[0].Key = "secret-c" },
+	} {
+		reject("changed "+name, "-reaudit-dir", data, "-cohort", encode("changed-"+name, panel(change)), past)
+	}
+	reject("changed original citation", "-reaudit-dir", data, "-cohort", encode("recited", panel(func(w []bench.Work) {
+		cite(w)
+		w[0].ExpectedCitation.Year = 2020
+	})), cited)
+	cohort := encode("cohort", panel(cite))
+	reject("missing store", "-reaudit-dir", filepath.Join(dir, "absent"), "-cohort", cohort, past)
+	reject("unreadable report", "-reaudit-dir", data, "-cohort", cohort, filepath.Join(dir, "absent"))
+	reject("invalid cohort", "-reaudit-dir", data, "-cohort", past, past)
+	reject("empty directory", "-reaudit-dir", "", "-cohort", cohort, past)
+	reject("no cohort", "-reaudit-dir", data, past)
+	reject("two reports", "-reaudit-dir", data, "-cohort", cohort, past, cited)
+	reject("another flag", "-reaudit-dir", data, "-cohort", cohort, "-metrics-only", past)
+}
 
 func TestMetricsOnlyAcrossCohorts(t *testing.T) {
 	dir := t.TempDir()

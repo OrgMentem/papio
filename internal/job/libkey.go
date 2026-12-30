@@ -121,7 +121,9 @@ func (js *Store) AdvanceLibKey(ctx context.Context, action HumanAction, next, fa
 }
 
 // AdvanceBlockedHandoff retires the exact surface and replaces its action in
-// one transaction. A failed admission leaves the manual route intact.
+// one transaction. A failed admission leaves the manual route intact. Like a
+// switch of institution, it starts no effect, so another job's effect does not
+// hold it back (resolverFallbackGate).
 func (js *Store) AdvanceBlockedHandoff(ctx context.Context, action HumanAction, next, failure, binding string) (bool, error) {
 	reason := OAFallbackReason
 	if IsLibKeyHandoff(action.Detail) {
@@ -159,7 +161,7 @@ func (js *Store) advanceLibraryAction(ctx context.Context, action HumanAction, n
 			AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id=j.id AND
 				(e.kind='browser.no_entitlement_requeue' OR
 				(e.kind='job.retry_requested' AND json_extract(e.detail_json,'$.reason')=?)))
-			`+publisherRetryGate+`)`, publisherRetryGateArgs(now, action.JobID, reason)...).Scan(&eligible)
+			`+resolverFallbackGate+`)`, publisherRetryGateArgs(now, action.JobID, reason)...).Scan(&eligible)
 		if err != nil || !eligible {
 			return false, err
 		}

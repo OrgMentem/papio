@@ -3,13 +3,16 @@
 package browser
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"papio/internal/app"
 	"papio/internal/config"
+	"papio/internal/fetch"
 	"papio/internal/job"
 	"papio/internal/protocol"
+	"papio/internal/resolver"
 	"papio/internal/work"
 )
 
@@ -79,6 +82,120 @@ func TestLibKeyFailureTriesOwnOpenURLBeforeAnotherInstitution(t *testing.T) {
 			wantResolver(t, b, id, "a")
 			if retryReasons(t, jobs, id, job.LibKeyFallbackReason) != 1 || retryReasons(t, jobs, id, resolverFallbackEventReason) != 1 {
 				t.Fatal("expected one attempt per route")
+			}
+		})
+	}
+}
+
+// An unpinned paper opens every library once before rediscovery, although an
+// open copy comes first and each refusal is reported twice. The repair pass
+// must not end a library's turn, and the open copy that rediscovery offers
+// must not bring a refused library back.
+func TestAutomaticPaperTriesEveryLibraryAroundOpenAccess(t *testing.T) {
+	const (
+		first  = "https://repository.example.org/item/1"
+		second = "https://repository.example.org/item/2"
+	)
+	for _, outcome := range []string{"no_entitlement", "document_delivery_available"} {
+		t.Run(outcome, func(t *testing.T) {
+			b := resolverBridge(t)
+			ctx := t.Context()
+			// The candidates rank by source name.
+			for i, target := range []string{first, second} {
+				b.svc.Resolvers = append(b.svc.Resolvers, app.ResolverEntry{Adapter: landingSource{
+					Source: "source-" + string(rune('a'+i)), URL: target, Version: resolver.VersionPublished,
+					AccessBasis: resolver.AccessOpen, ReuseLicense: "unknown", IdentityConfidence: 1,
+				}, Policy: config.Source{Enabled: true}})
+			}
+			b.svc.Fetch = func(context.Context, resolver.Candidate, string) (fetch.Result, error) {
+				t.Error("a landing page reached the daemon downloader")
+				return fetch.Result{}, &fetch.Error{Class: fetch.ClassInvalid}
+			}
+			id, err := b.svc.Submit(ctx, protocol.WorkRequest{
+				SchemaVersion: protocol.WorkRequestSchemaVersion, RequestID: "wr_every_library",
+				Identifiers: &protocol.Identifiers{DOI: handoffWork().DOI},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := func(want string) *job.Row {
+				t.Helper()
+				row, err := b.jobs.Get(ctx, id)
+				if err != nil || row.State != want {
+					t.Fatalf("job = %+v, %v; want %s", row, err, want)
+				}
+				return row
+			}
+			process := func(from string) {
+				t.Helper()
+				if err := b.svc.Process(ctx, state(from)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			attempts := map[string]bool{}
+			// open takes the one new offer, lets the repair pass run while the
+			// route is parked, and finishes the route's drive.
+			open := func(msgs []*protocol.BrowserMessage, library, want string) {
+				t.Helper()
+				if n := countType(msgs, protocol.MsgJobOffer); n != 1 {
+					t.Fatalf("job offers = %d, want one for %s", n, want)
+				}
+				offer := firstOfType(msgs, protocol.MsgJobOffer).Payload.(*protocol.JobOfferPayload)
+				if offer.OpenURL != want || offer.DriveOrdinal == nil || attempts[offer.DriveAttemptID] {
+					t.Fatalf("offer = %+v, want a new drive attempt at %s", offer, want)
+				}
+				attempts[offer.DriveAttemptID] = true
+				action := openHandoffAction(t, b.jobs, id)
+				if err := b.svc.HandoffRepairer().RunDue(ctx); err != nil {
+					t.Fatal(err)
+				}
+				wantResolver(t, b, id, library)
+				if got := openHandoffAction(t, b.jobs, id); got.ID != action.ID || got.Detail != action.Detail {
+					t.Fatalf("the repair pass replaced %+v with %+v", action, got)
+				}
+				runSync(t, b, inFrame(t, protocol.MsgJobAccept, id, protocol.JobAcceptPayload{}))
+				for _, kind := range []string{"browser.provider_drive_epoch_started", "browser.provider_drive_epoch_result"} {
+					if err := b.jobs.RecordEvent(ctx, id, kind, map[string]any{
+						"drive_attempt_id": offer.DriveAttemptID, "ordinal": *offer.DriveOrdinal,
+						"strategy": offer.DriveStrategy, "revision": offer.DriveRevision,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			refusal := func() []byte {
+				return inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": outcome})
+			}
+
+			process(job.StateQueued)
+			msgs, _ := runSync(t, b, routeEpochHello(t))
+			open(msgs, "default", first)
+			for _, library := range []struct{ name, base string }{
+				{"default", b.cfg.Browser.OpenURLBase},
+				{"a", "https://a.example.edu/open"},
+				{"b", "https://b.example.edu/open"},
+			} {
+				msgs, _ = runSync(t, b, refusal(), refusal())
+				if n := countEvents(t, b.jobs, id, "browser.no_entitlement_requeue"); n != 0 {
+					t.Fatalf("libraries were marked spent before %s had its turn", library.name)
+				}
+				open(msgs, library.name, submittedOpenURL(library.base))
+			}
+			runSync(t, b, refusal())
+			process(job.StateResolving)
+
+			msgs, _ = runSync(t, b)
+			open(msgs, "b", second)
+			msgs, _ = runSync(t, b, refusal())
+			if row := state(job.StateUnavailable); row.TerminalReason != outcome {
+				t.Fatalf("terminal reason = %q, want %q", row.TerminalReason, outcome)
+			}
+			if countType(msgs, protocol.MsgJobOffer) != 0 {
+				t.Fatal("a refused library was offered again")
+			}
+			if fallbacks, requeues := retryReasons(t, b.jobs, id, resolverFallbackEventReason),
+				countEvents(t, b.jobs, id, "browser.no_entitlement_requeue"); fallbacks != 2 || requeues != 1 {
+				t.Fatalf("library switches = %d, requeues = %d; want 2 and 1", fallbacks, requeues)
 			}
 		})
 	}
@@ -180,6 +297,63 @@ func TestPageFailureKeepsInstitution(t *testing.T) {
 			wantResolver(t, b, id, want)
 			if countEvents(t, b.jobs, id, "job.retry_requested") != 0 {
 				t.Fatal("page failure started another attempt")
+			}
+		})
+	}
+}
+
+// Papers run in parallel and share one effect lane. A sibling's live effect
+// must not end this paper's search while an institution is unused.
+func TestSiblingEffectDoesNotEndInstitutionSearch(t *testing.T) {
+	for _, outcome := range []string{"no_entitlement", "wrong_work", "ui_changed"} {
+		t.Run(outcome, func(t *testing.T) {
+			b := resolverBridge(t)
+			id := automaticHandoff(t, b, "")
+			sibling := park(t, b.jobs, "wr_sibling", work.Work{DOI: "10.1002/example.43", Title: "Another Paper"})
+			runSync(t, b, hello())
+			if _, err := b.jobs.S.DB().ExecContext(t.Context(), `INSERT INTO effect_permits
+				(id,job_id,job_attempt_revision,browser_holder_generation,safety_domain_id,effect_kind,drive_attempt_id,ordinal,strategy,revision,status,created_at,updated_at)
+				VALUES ('sibling',?,1,1,'domain','generic_drive','attempt',1,'generic','1','held',datetime('now'),datetime('now'))`, sibling); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.outcome(t.Context(), id, "route-ended", &protocol.ProviderOutcomePayload{Outcome: outcome}); err != nil {
+				t.Fatal(err)
+			}
+			wantResolver(t, b, id, "a")
+		})
+	}
+}
+
+// A sign-in that returned is finished, although its action stays open. A
+// sign-in that started again still belongs to the user.
+func TestPageFailureAfterSignIn(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		name, want := "returned", "a"
+		if again {
+			name, want = "started again", "default"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := resolverBridge(t)
+			id := automaticHandoff(t, b, "")
+			runSync(t, b, hello())
+			if err := b.outcome(t.Context(), id, "sign-in", &protocol.ProviderOutcomePayload{Outcome: "human_auth_required"}); err != nil {
+				t.Fatal(err)
+			}
+			wantResolver(t, b, id, "default")
+			runSync(t, b, inFrame(t, protocol.MsgAuthReturned, id, map[string]any{"elapsed_ms": 900}))
+			if again {
+				runSync(t, b, inFrame(t, protocol.MsgAuthPending, id, map[string]any{}))
+			}
+			if err := b.outcome(t.Context(), id, "page-failure", &protocol.ProviderOutcomePayload{Outcome: "ui_changed"}); err != nil {
+				t.Fatal(err)
+			}
+			wantResolver(t, b, id, want)
+			if again {
+				return
+			}
+			actions, err := b.jobs.ListOpenHumanActionsForJobs(t.Context(), []string{id})
+			if err != nil || len(actions) != 1 || actions[0].Kind != handoffActionKind {
+				t.Fatalf("open actions = %+v, %v; want only the next institution's handoff", actions, err)
 			}
 		})
 	}

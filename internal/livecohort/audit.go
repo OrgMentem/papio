@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -67,10 +68,10 @@ const (
 )
 
 // AuditRetained hashes the retained artifact and compares its opening pages
-// with the citation the cohort requested. Every failure is a stated result,
+// with the citation the cohort supplied. Every failure is a stated result,
 // so the audit is never nil. The caller owns cancellation; one audit is also
 // bounded by its own deadline.
-func (s *StoreInspector) AuditRetained(ctx context.Context, sha256 string, request bench.Request) *PDFAudit {
+func (s *StoreInspector) AuditRetained(ctx context.Context, sha256 string, supplied bench.Request) *PDFAudit {
 	audit := &PDFAudit{Bytes: AuditUnreadable, Identity: AuditInconclusive}
 	if !auditDigest.MatchString(sha256) {
 		return audit.note("artifact digest is not a SHA-256 value")
@@ -101,7 +102,7 @@ func (s *StoreInspector) AuditRetained(ctx context.Context, sha256 string, reque
 		}
 		return audit.note("text extraction failed for page 1")
 	}
-	want := newCitation(request)
+	want := newCitation(supplied)
 	audit.Identity, audit.Evidence = want.judge(first.Text, "", false)
 	if audit.Identity == AuditMatch {
 		return audit
@@ -141,6 +142,10 @@ var (
 	auditArXiv  = regexp.MustCompile(`(?i)\barxiv:\s*([a-z-]+(?:\.[a-z]{2})?/[0-9]{7}|[0-9]{4}\.[0-9]{4,5})(v[0-9]+)?\b`)
 	auditPMID   = regexp.MustCompile(`(?i)\bpmid:?\s*([0-9]{1,10})\b`)
 	auditYear   = regexp.MustCompile(`^(?:19|20)[0-9]{2}[a-z]?$`)
+	// auditDated reads a copyright or publication statement. "Published in
+	// 2015" is prose about another work, so only a date can come between.
+	auditDated = regexp.MustCompile(`(?i)(?:©|\bcopyright\b|\bpublished(?:[ \t]+online)?\b)[ \t:]*(?:(?:©|\(c\))[ \t]*)?(?:the[ \t]+author(?:s|\(s\))?,?[ \t]+)?` +
+		`(?:(?:[0-9]{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)[.,]?[ \t]+){0,2}((?:19|20)[0-9]{2})\b`)
 
 	auditReferences  = regexp.MustCompile(`(?im)^[\W\d]*(?:references|references and notes|reference list|bibliography|works cited|literature cited)\W*$`)
 	auditSelfCite    = regexp.MustCompile(`(?i)\b(?:citation|cite)\b`)
@@ -170,10 +175,11 @@ type citation struct {
 	doi, arxiv, arxivVersion, pmid string
 	title                          []auditWord
 	families                       []string
+	year                           int
 }
 
 func newCitation(r bench.Request) citation {
-	var c citation
+	c := citation{year: r.Year}
 	c.doi, _ = workid.NormalizeDOI(r.DOI)
 	arxiv, err := workid.NormalizeArXiv(r.ArXiv)
 	if err != nil {
@@ -254,12 +260,29 @@ func (c citation) judge(front, next string, ocr bool) (AuditIdentity, []string) 
 		evidence = append(evidence, "no requested author is printed beside the title")
 	}
 
+	// The statement must be on the page that carries the title: a repository
+	// cover states its own year.
+	dated := front
+	if cover {
+		dated = next
+	}
+	year, yearConflict := c.statedYear(dated)
+	if yearConflict {
+		evidence = append(evidence, fmt.Sprintf("states publication year %d, not the requested %d", year, c.year))
+	} else if year != 0 {
+		evidence = append(evidence, fmt.Sprintf("states publication year %d, consistent with the requested %d", year, c.year))
+	}
+
 	if heading && (author != "" || len(c.families) == 0) {
 		switch {
 		case printed != "" && (cover || frontIDs.printed != "" || len(frontIDs.other) == 0):
 			return AuditMatch, evidence
 		case len(frontIDs.other) != 0:
 			// The same work can carry a second DOI, and so can another version.
+			return AuditInconclusive, evidence
+		case yearConflict:
+			// One title by one author can head a preprint, a talk and an
+			// article. Without an identifier, only the year separates them.
 			return AuditInconclusive, evidence
 		case author != "" && len(c.title) >= auditTitleWords:
 			return AuditMatch, evidence
@@ -270,6 +293,25 @@ func (c citation) judge(front, next string, ocr bool) (AuditIdentity, []string) 
 		return AuditInconclusive, evidence
 	}
 	return c.contradiction(pages, frontIDs.other, evidence)
+}
+
+// statedYear returns a year from the page's copyright and publication
+// statements, or 0 when it has none or none was requested. Online and issue
+// dates often fall in adjacent years, so only a wider gap is a conflict.
+func (c citation) statedYear(page string) (year int, conflict bool) {
+	if c.year == 0 {
+		return 0, false
+	}
+	for _, m := range auditDated.FindAllStringSubmatch(page, -1) {
+		stated, _ := strconv.Atoi(m[1]) // The pattern admits only digits.
+		if stated >= c.year-1 && stated <= c.year+1 {
+			return stated, false
+		}
+		if year == 0 {
+			year = stated
+		}
+	}
+	return year, year != 0
 }
 
 // contradiction decides a page that prints neither the requested title nor

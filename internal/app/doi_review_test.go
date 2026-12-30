@@ -300,6 +300,42 @@ func TestAmbiguousDOISpellingReviewHonorsSourceControls(t *testing.T) {
 	}
 }
 
+// A request can name only a DOI. The title and authors then come from a source,
+// so the spellings are not looked up, but the reviewer still sees how the PDF
+// compares with them. Full agreement does not accept the file.
+func TestAmbiguousDOISpellingReviewComparesSourceMetadata(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t)
+	registry := newSpellingRegistry(t, svc, nil)
+	svc.Validate = printsDOI(twoSlashDOI)
+	wr := spellingRequest("wr_spelling_doi_only", oneSlashDOI)
+	citation := work.Work{Title: wr.Title, Authors: wr.Authors, Year: 2024}
+	wr.Title, wr.Authors, wr.Year = "", nil, 0
+	submitted, err := svc.Submit(ctx, wr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Jobs.FillWorkMetadata(ctx, submitted, citation); err != nil {
+		t.Fatal(err)
+	}
+	wr.RequestID += "_again" // joins the live job for the same DOI
+	id, accepted, parked, err := validateSpelling(ctx, t, svc, wr)
+	if err != nil || id != submitted || accepted || !parked {
+		t.Fatalf("id=%s accepted=%v parked=%v err=%v; want a review of %s", id, accepted, parked, err, submitted)
+	}
+	const want = slashAdvice + " Title and author agree, but works can still differ."
+	if detail := parkedSpellingDetail(t, svc, id, oneSlashDOI, twoSlashDOI); detail != want {
+		t.Fatalf("detail = %q, want %q", detail, want)
+	}
+	reviews, _, err := svc.Jobs.ReviewActions(ctx, true, "", 10, 0)
+	if err != nil || len(reviews) != 1 || !strings.Contains(reviews[0].ReviewEvidence.TitleMatch, "5 of 5 author names found") {
+		t.Fatalf("reviews = %+v, %v; want the author comparison", reviews, err)
+	}
+	if got := registry.requested(); len(got) != 0 {
+		t.Fatalf("requests = %q, want none", got)
+	}
+}
+
 // The verdict exists before the lookup. A shutdown during the lookup must not
 // lose the review, and the interrupted attempt must not stay open.
 func TestAmbiguousDOISpellingReviewSurvivesCancellation(t *testing.T) {

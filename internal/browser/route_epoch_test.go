@@ -455,3 +455,116 @@ func TestLibraryFallbackIsNeverAPublisherDirectGet(t *testing.T) {
 		t.Fatalf("library fallback direct routes = %+v err=%v, want none", candidates, err)
 	}
 }
+
+// Papers share one effect lane. Only a paper's own unsettled drive keeps it on
+// a failed open-access route. A sibling's drive still delays the library drive.
+func TestBlockedHandoffWaitsOnlyForItsOwnDrive(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		own    bool
+		status job.EffectPermitStatus
+	}{
+		{"own held", true, job.EffectPermitHeld},
+		{"own unknown", true, job.EffectPermitUnknownCompletion},
+		{"sibling held", false, job.EffectPermitHeld},
+		{"sibling unknown", false, job.EffectPermitUnknownCompletion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, jobs, _, _ := newBridge(t)
+			id := park(t, jobs, "blocked-open-access", handoffWork())
+			if _, err := jobs.OpenHumanAction(ctx, id, handoffActionKind, app.OABrowserHandoffActionDetail("https://repository.example.org/paper.pdf"), job.Access(false, "anti_bot")); err != nil {
+				t.Fatal(err)
+			}
+			owner := id
+			if !tc.own {
+				owner = parkInstitutional(t, jobs, "blocked-sibling", work.Work{DOI: "10.1002/example.43", Title: "Another Paper"}, "")
+				if _, err := jobs.OpenHumanAction(ctx, owner, handoffActionKind, app.InstitutionalOpenURLHandoffDetail, job.Access(true, "paywall")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runSync(t, b, routeEpochHello(t))
+			_, drive := offeredGenericEpoch(t, b, jobs, owner)
+			if got := startOutcome(t, b, owner, drive); got != "started" {
+				t.Fatalf("occupying drive = %q, want started", got)
+			}
+			setPermit := func(status job.EffectPermitStatus) {
+				t.Helper()
+				if _, err := jobs.S.DB().Exec(`UPDATE effect_permits SET status=? WHERE job_id=?`, string(status), owner); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setPermit(tc.status)
+			before := openHandoffAction(t, jobs, id)
+
+			changed, err := b.fallbackBlockedHandoff(ctx, id, "ui_changed")
+			if err != nil || changed == tc.own {
+				t.Fatalf("fallback = %t, %v; want %t", changed, err, !tc.own)
+			}
+			after := openHandoffAction(t, jobs, id)
+			if tc.own {
+				if after.ID != before.ID || after.Revision != before.Revision || after.Detail != before.Detail ||
+					retryReasons(t, jobs, id, job.OAFallbackReason) != 0 {
+					t.Fatalf("refused fallback changed the handoff from %+v to %+v", before, after)
+				}
+				return
+			}
+			if after.Detail != app.InstitutionalOpenURLHandoffDetail || retryReasons(t, jobs, id, job.OAFallbackReason) != 1 {
+				t.Fatalf("open action = %+v, want one library fallback", after)
+			}
+			_, library := offeredGenericEpoch(t, b, jobs, id)
+			if got := startOutcome(t, b, id, library); got == "started" {
+				t.Fatal("the library drive started while the sibling occupied the lane")
+			}
+			setPermit(job.EffectPermitSettled)
+			if got := startOutcome(t, b, id, library); got != "started" {
+				t.Fatalf("library drive after the sibling settled = %q, want started", got)
+			}
+		})
+	}
+}
+
+// The switch retires the exact claim it names. The job's own institutional
+// effect refuses the switch and keeps that claim; a sibling's effect does
+// neither, and the sibling keeps its claim and permit.
+func TestBlockedHandoffRetiresOnlyItsOwnClaim(t *testing.T) {
+	ctx := context.Background()
+	for _, own := range []bool{true, false} {
+		t.Run(map[bool]string{true: "own effect", false: "sibling effect"}[own], func(t *testing.T) {
+			b, jobs, _, _ := newBridge(t)
+			runSync(t, b, materializationHello(t))
+			sibling := seedSurfaceCloseClaim(t, b, jobs, "blocked-claim-sibling", "route_issued")
+			claim := seedSurfaceCloseClaim(t, b, jobs, "blocked-claim", "route_issued")
+			candidate, err := jobs.GetBrowserCandidate(ctx, claim.CandidateID)
+			if err != nil || candidate == nil {
+				t.Fatalf("candidate = %+v, %v", candidate, err)
+			}
+			if _, err := jobs.OpenHumanAction(ctx, candidate.JobID, handoffActionKind, job.LibKeyHandoffDetail, job.HandoffAccess(job.LibKeyHandoffDetail)); err != nil {
+				t.Fatal(err)
+			}
+			occupied, wantPhase, wantDetail := sibling, "abandoned", job.OpenURLFallbackDetail
+			if own {
+				occupied, wantPhase, wantDetail = claim, "route_issued", job.LibKeyHandoffDetail
+			}
+			seedLiveEffectPermitForClaim(t, jobs, occupied, "permit-blocked-claim")
+
+			changed, err := jobs.AdvanceBlockedHandoff(ctx, openHandoffAction(t, jobs, candidate.JobID),
+				job.OpenURLFallbackDetail, "provider_permission_missing", claim.BindingID)
+			if err != nil || changed == own {
+				t.Fatalf("advanced = %t, %v; want %t", changed, err, !own)
+			}
+			if got := openHandoffAction(t, jobs, candidate.JobID).Detail; got != wantDetail {
+				t.Fatalf("open action = %q, want %q", got, wantDetail)
+			}
+			for _, want := range []struct{ id, phase string }{{claim.ID, wantPhase}, {sibling.ID, "route_issued"}} {
+				if got, err := jobs.GetMaterializationClaim(ctx, want.id); err != nil || got == nil || got.Phase != want.phase {
+					t.Fatalf("claim %s = %+v, %v; want phase %s", want.id, got, err, want.phase)
+				}
+			}
+			var status string
+			if err := jobs.S.DB().QueryRow(`SELECT status FROM effect_permits WHERE id='permit-blocked-claim'`).Scan(&status); err != nil || status != "held" {
+				t.Fatalf("permit status = %q, %v; want held", status, err)
+			}
+		})
+	}
+}

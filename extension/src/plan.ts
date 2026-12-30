@@ -305,17 +305,31 @@ export function planGeneric(
   evidence.push(alternatePDFURLs.length === 0 ? "e0:alternate-pdf=missing" : "e0:alternate-pdf=present");
   const hasCitationDOI = citationDOIs.some((value) => expectedDOI.length > 0 && normalizeDOI(value) === expectedDOI);
   const hasJSONDOI = jsonRecords.length > 0;
-  if (!hasCitationDOI && !hasJSONDOI) {
+  // Some open-access chapter pages omit citation_doi. They name the work in
+  // publication_doi and declare that anyone can read the full text. Accept that
+  // identity only when every DOI tag agrees, and below only for a link whose
+  // path is the publisher's PDF route for this exact DOI.
+  const publicationDOIs = valuesFor('meta[name="publication_doi"]', "content");
+  const openPublication =
+    !hasJSONDOI && expectedDOI.length > 0 && citationDOIs.length === 0 && publicationDOIs.length > 0 &&
+    [...publicationDOIs, ...valuesFor('meta[name="dc.Identifier"][scheme="doi"]', "content")]
+      .every((value) => normalizeDOI(value) === expectedDOI) &&
+    root.querySelector('meta[name="citation_fulltext_world_readable"]') !== null;
+  if (!hasCitationDOI && !hasJSONDOI && !openPublication) {
     evidence.push("e0:citation-doi=missing");
     return { evidence, candidates: [] };
   }
-  evidence.push("e0:citation-doi=present");
-  // A matching tag does not bind a page-wide PDF to one of several works.
-  if (citationDOIs.some((value) => normalizeDOI(value) !== expectedDOI)) {
-    evidence.push("e0:citation-doi=mismatch");
-    return { evidence, candidates: [] };
+  if (openPublication) {
+    evidence.push("e0:citation-doi=missing", "e0:publication-doi=exact");
+  } else {
+    evidence.push("e0:citation-doi=present");
+    // A matching tag does not bind a page-wide PDF to one of several works.
+    if (citationDOIs.some((value) => normalizeDOI(value) !== expectedDOI)) {
+      evidence.push("e0:citation-doi=mismatch");
+      return { evidence, candidates: [] };
+    }
+    evidence.push("e0:citation-doi=exact");
   }
-  evidence.push("e0:citation-doi=exact");
 
   // A page can repeat its preview in PDF metadata. The page's DOI identifies
   // the work, not the completeness of every linked file. Exclude exact URLs
@@ -361,6 +375,13 @@ export function planGeneric(
     const path = pathname.toLowerCase();
     return path.endsWith(".pdf") || /\/(?:pdf|download|full[-_]?text)(?:\/|$)/.test(path);
   };
+  const namesRequestedPDF = (pathname: string): boolean => {
+    try {
+      return decodeURIComponent(pathname).toLowerCase() === `/doi/pdf/${expectedDOI}`;
+    } catch {
+      return false;
+    }
+  };
   const articleAnchors: Element[] = [];
   const anchorSeen = new Set<Element>();
   try {
@@ -380,6 +401,7 @@ export function planGeneric(
   for (const anchor of articleAnchors) {
     const parsed = safeURL(anchor.getAttribute("href") ?? "");
     if (parsed === null || parsed.href === page.href || !routeShape(parsed.pathname) || !sameAllowedOrigin(parsed)) continue;
+    if (openPublication && !namesRequestedPDF(parsed.pathname)) continue;
     if (partialDocumentURLs.has(parsed.href)) continue;
     if (declaredSeen.has(parsed.href) || articleSeen.has(parsed.href)) continue;
     articleSeen.add(parsed.href);

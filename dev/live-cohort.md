@@ -427,7 +427,18 @@ Two numbers, in a fixed order, and the order is the discipline:
 Read the evidence for each work separately:
 
 - `independent_audit` checks retained bytes against the digest and PDF
-  identity against the original panel request, even after a DOI correction.
+  identity against the original panel citation, even after a DOI correction.
+  For a DOI-only request, put `expected_citation` beside `request` to add
+  a title, authors and year for the audit alone. Take these values from
+  an independent bibliography, not the downloaded PDF or job metadata.
+  Do not repeat fields from `request`. The runner includes the citation in
+  the panel digest but does not send it to the daemon.
+
+  To check retained files again, add citations to a copy of a panel
+  that had none. Keep all other fields unchanged. Run
+  `go run ./cmd/live-cohort-replay -reaudit-dir DATA -cohort PANEL REPORT`.
+  This prints counts without changing the original report or grades.
+
   Install `pdftotext` for text extraction. Optional tools `pdftoppm` and
   `tesseract` can read a scanned first page. Read `bytes` and `identity`
   separately. The comparison flags a missing audit, damaged or unreadable

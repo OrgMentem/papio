@@ -124,6 +124,57 @@ func TestReviewEvidenceVetoExplainsMatcherPass(t *testing.T) {
 	}
 }
 
+func TestReviewEvidenceComparesCitationBesideDOIConflict(t *testing.T) {
+	const title = "River sediment transport in spring"
+	const doubled = "DOI: 10.1000//request\n"
+	target := work.Work{DOI: "10.1000/request", Title: title, Authors: []string{"Ada Marlowe", "Quillfeather, Jo"}, Year: 2002}
+	noAuthors := target
+	noAuthors.Authors = nil
+	for _, tc := range []struct {
+		name, text, match, detail string
+		target                    work.Work
+		sparse                    bool
+	}{
+		{"agreement", doubled + "June 2002\n" + title + "\nAda Marlowe and Jo Quillfeather\nprivate body",
+			"Requested title appears in the front matter; 2 of 2 author names found", "Title and author agree, but works can still differ.", target, false},
+		{"requested year follows three others", doubled + "1997 1998 1999 2002\n" + title + "\nAda Marlowe\n",
+			"1 of 2 author names found", "works can still differ", target, false},
+		{"another year", doubled + "2011\n" + title + "\nAda Marlowe\n",
+			"1 of 2 author names found", "Title and author agree, but the year does not.", target, false},
+		{"no printed year", doubled + title + "\nAda Marlowe\n",
+			"1 of 2 author names found", "works can still differ", target, false},
+		{"other authors", doubled + title + "\nBen Thistlewood\n2002\n",
+			"Requested title appears in the front matter; 0 of 2 author names found", "do not fully match", target, false},
+		{"one similar surname", doubled + title + "\nAda Marlowes\n2002\n",
+			"0 of 2 author names found", "do not fully match", target, false},
+		{"other title", doubled + "Harbor ecology\nAda Marlowe\n2002\n",
+			"No matching title line; 0 of 4 significant words found; 1 of 2 author names found", "do not fully match", target, false},
+		{"no requested authors", doubled + title + "\nAda Marlowe\n2002\n",
+			"Requested title appears in the front matter", "Different counts can identify different works.", noAuthors, false},
+		{"unreliable text", doubled + "Harbor ecology\n",
+			"0 of 2 author names found", "Different counts can identify different works.", target, true},
+		{"several DOIs", doubled + "10.1000/other\n" + title + "\nAda Marlowe\n2002\n",
+			"1 of 2 author names found", "Several DOIs", target, false},
+		{"foreign DOI", "DOI: 10.1000/other\n" + title + "\nAda Marlowe\n2002\n",
+			"1 of 2 author names found", "not linked", target, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			veto := CheckConclusiveIdentityOf(tc.text, tc.target, []string{tc.target.DOI})
+			got := ReviewEvidence(tc.target, ValidationReport{
+				Text:     TextReport{Excerpt: tc.text, Chars: int64(len(tc.text)), NeedsReview: tc.sparse},
+				Identity: MatchIdentity(tc.text, tc.target),
+			}, veto)
+			if !veto.Blocks() || !strings.HasSuffix(got.TitleMatch, tc.match) || !strings.Contains(got.Detail, tc.detail) {
+				t.Fatalf("veto %+v, evidence %+v", veto, got)
+			}
+			encoded, err := json.Marshal(got)
+			if err != nil || strings.Contains(string(encoded), "private") || strings.Contains(string(encoded), "Thistlewood") {
+				t.Fatalf("summary copied PDF text: %s, %v", encoded, err)
+			}
+		})
+	}
+}
+
 func TestReviewEvidenceDescribesTheDoubtWithoutTheExcerpt(t *testing.T) {
 	target := work.Work{DOI: "10.1000/request", Title: "River sediment transport in spring", Year: 2024}
 	for _, tc := range []struct {

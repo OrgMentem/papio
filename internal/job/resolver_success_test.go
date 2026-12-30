@@ -25,6 +25,45 @@ func resolverDownload(t *testing.T, js *Store, name, profile, doi, identity, rou
 	return id
 }
 
+// Only the job's own unsettled effect holds back its next institution.
+func TestAdvanceResolverEffectScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		own          bool
+	}{
+		{"own held", "held", true},
+		{"own unknown", "unknown_completion", true},
+		{"sibling held", "held", false},
+		{"sibling unknown", "unknown_completion", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			js := testStore(t)
+			ctx := context.Background()
+			id := routeMemoryJob(t, js, "ended", "first", "10.1234/ended", routeMemoryInstitutional)
+			owner := routeMemoryJob(t, js, "sibling", "first", "10.1234/sibling", routeMemoryInstitutional)
+			if tc.own {
+				owner = id
+			}
+			if _, err := js.S.DB().Exec(`UPDATE jobs SET policy_json=json_set(policy_json,'$.resolver_choices',json('["first","second"]')) WHERE id=?`, id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := js.S.DB().Exec(`INSERT INTO effect_permits
+				(id,job_id,job_attempt_revision,browser_holder_generation,safety_domain_id,effect_kind,drive_attempt_id,ordinal,strategy,revision,status,created_at,updated_at)
+				VALUES ('test',?,1,1,'domain','generic_drive','attempt',1,'generic','1',?,?,?)`, owner, tc.status, store.Now(), store.Now()); err != nil {
+				t.Fatal(err)
+			}
+			actions, err := js.ListOpenHumanActionsForJobs(ctx, []string{id})
+			if err != nil || len(actions) != 1 {
+				t.Fatalf("open actions = %+v, %v", actions, err)
+			}
+			advanced, err := js.AdvanceResolver(ctx, actions[0], "first", "second", routeMemoryInstitutional, "no_entitlement")
+			if err != nil || advanced == tc.own {
+				t.Fatalf("advanced = %t, %v; want %t", advanced, err, !tc.own)
+			}
+		})
+	}
+}
+
 func TestResolverSuccesses(t *testing.T) {
 	js := testStore(t)
 	ctx := context.Background()

@@ -4,12 +4,15 @@
 package main
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"papio/internal/bench"
@@ -32,6 +35,7 @@ func run(args []string, out io.Writer) error {
 	var opts livecohort.PanelOptions
 	path := fs.String("cohort", "", "source cohort for panel validation, gap analysis and cost preview")
 	metricsOnly := fs.Bool("metrics-only", false, "describe each report and their union, even across cohorts; not a matched comparison, accepts no other flags")
+	reauditDir := fs.String("reaudit-dir", "", "audit one report's retained PDFs again in this papio data directory and print only counts; requires -cohort with the report's panel, to which only expected_citation can be added")
 	only := fs.Bool("panel-only", false, "emit only a selected cohort for later use; requires -cohort")
 	fs.BoolVar(&opts.Resume, "resume", false, "exclude prior jobs and skips across supplied reports; requires -cohort")
 	fs.IntVar(&opts.Limit, "limit", 0, "maximum panel size (zero selects all eligible works)")
@@ -41,13 +45,17 @@ func run(args []string, out io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	var set []string
+	fs.Visit(func(f *flag.Flag) { set = append(set, "-"+f.Name) })
+	// An empty directory must not fall through to a mode that prints work keys.
+	if slices.Contains(set, "-reaudit-dir") {
+		if *reauditDir == "" || *path == "" || len(set) != 2 || fs.NArg() != 1 {
+			return errors.New("-reaudit-dir needs a data directory, -cohort and exactly one report, and accepts no other flags")
+		}
+		return reaudit(out, *reauditDir, *path, fs.Arg(0))
+	}
 	if *metricsOnly {
-		var extra []string
-		fs.Visit(func(f *flag.Flag) {
-			if f.Name != "metrics-only" {
-				extra = append(extra, "-"+f.Name)
-			}
-		})
+		extra := slices.DeleteFunc(set, func(name string) bool { return name == "-metrics-only" })
 		if len(extra) > 0 {
 			return fmt.Errorf("-metrics-only cannot be combined with %s", strings.Join(extra, ", "))
 		}
@@ -129,6 +137,110 @@ func readRuns(files []string) ([]livecohort.HistoricalRun, error) {
 		runs = append(runs, h)
 	}
 	return runs, nil
+}
+
+type auditChange struct {
+	BeforeBytes    livecohort.AuditBytes    `json:"before_bytes"`
+	BeforeIdentity livecohort.AuditIdentity `json:"before_identity"`
+	AfterBytes     livecohort.AuditBytes    `json:"after_bytes"`
+	AfterIdentity  livecohort.AuditIdentity `json:"after_identity"`
+}
+
+type auditCount struct {
+	auditChange
+	Count int `json:"count"`
+}
+
+// reaudit judges a past report's retained PDFs again. It changes neither the
+// report nor its grades. Its output and errors name no work, file or run:
+// evidence lines and the loaders' own errors would.
+func reaudit(out io.Writer, dataDir, cohortPath, reportPath string) error {
+	source, err := bench.LoadCohort(cohortPath)
+	if err != nil {
+		return errors.New("reaudit: the cohort is unreadable or invalid")
+	}
+	runs, err := readRuns([]string{reportPath})
+	if err != nil {
+		return errors.New("reaudit: the report is unreadable or invalid")
+	}
+	report := runs[0].Report
+
+	// The report's digest covers its panel as it was submitted. Added citations
+	// are the one difference allowed, so the panel must match without them. A
+	// panel that already had citations must match as it is.
+	original := source
+	original.Works = slices.Clone(source.Works)
+	for i := range original.Works {
+		original.Works[i].ExpectedCitation = nil
+	}
+	added := livecohort.ValidatePanel(original, report) == nil
+	if !added && livecohort.ValidatePanel(source, report) != nil {
+		return errors.New("reaudit: the cohort does not match the report's panel digest; only expected_citation can be added, and only to a panel that had none")
+	}
+
+	inspector, err := livecohort.OpenStoreInspector(dataDir)
+	if err != nil {
+		return errors.New("reaudit: the data directory has no readable papio store")
+	}
+	defer inspector.Close()
+
+	works := make(map[string]bench.Work, len(source.Works))
+	for _, w := range source.Works {
+		works[w.Key] = w
+	}
+	result := struct {
+		Measured       int          `json:"measured"`
+		WithoutPDF     int          `json:"without_retained_pdf"`
+		Audited        int          `json:"audited"`
+		AddedCitations int          `json:"audited_with_added_citation"`
+		Audits         []auditCount `json:"audits"`
+	}{Measured: len(report.Results), Audits: []auditCount{}}
+	counts := map[auditChange]int{}
+	for _, r := range report.Results {
+		if r.ArtifactSHA256 == "" {
+			result.WithoutPDF++
+			continue
+		}
+		work := works[r.Key]
+		result.Audited++
+		if added && work.ExpectedCitation != nil {
+			result.AddedCitations++
+		}
+		change := auditChange{BeforeBytes: "not_audited", BeforeIdentity: "not_audited"}
+		if r.Audit != nil {
+			change.BeforeBytes, change.BeforeIdentity = knownAudit(*r.Audit)
+		}
+		after := inspector.AuditRetained(context.Background(), r.ArtifactSHA256, work.Citation())
+		change.AfterBytes, change.AfterIdentity = after.Bytes, after.Identity
+		counts[change]++
+	}
+	for change, n := range counts {
+		result.Audits = append(result.Audits, auditCount{change, n})
+	}
+	slices.SortFunc(result.Audits, func(a, b auditCount) int {
+		return cmp.Or(
+			cmp.Compare(a.BeforeBytes, b.BeforeBytes), cmp.Compare(a.BeforeIdentity, b.BeforeIdentity),
+			cmp.Compare(a.AfterBytes, b.AfterBytes), cmp.Compare(a.AfterIdentity, b.AfterIdentity),
+		)
+	})
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(result)
+}
+
+// knownAudit keeps free text in a report's audit fields out of the output.
+func knownAudit(a livecohort.PDFAudit) (livecohort.AuditBytes, livecohort.AuditIdentity) {
+	switch a.Bytes {
+	case livecohort.AuditIntact, livecohort.AuditCorrupt, livecohort.AuditUnreadable:
+	default:
+		a.Bytes = "unknown"
+	}
+	switch a.Identity {
+	case livecohort.AuditMatch, livecohort.AuditMismatch, livecohort.AuditInconclusive:
+	default:
+		a.Identity = "unknown"
+	}
+	return a.Bytes, a.Identity
 }
 
 type arm struct {

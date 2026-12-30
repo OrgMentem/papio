@@ -388,13 +388,13 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		}
 	}
 	if opts.Evidence != nil {
-		requests := make(map[string]bench.Request, len(opts.Cohort.Works))
+		citations := make(map[string]bench.Request, len(opts.Cohort.Works))
 		for _, work := range opts.Cohort.Works {
-			requests[work.Key] = work.Request
+			citations[work.Key] = work.Citation()
 		}
 		for _, row := range pending {
 			if row.ArtifactSHA256 != "" {
-				row.Audit = opts.Evidence.AuditRetained(ctx, row.ArtifactSHA256, requests[row.Key])
+				row.Audit = opts.Evidence.AuditRetained(ctx, row.ArtifactSHA256, citations[row.Key])
 			}
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 )
 
 // CohortSchemaVersion is the only schema_version DecodeCohort accepts.
@@ -62,16 +63,71 @@ func (r Request) hasIdentity() bool {
 	return r.DOI != "" || r.ArXiv != "" || r.PMID != "" || r.Title != ""
 }
 
+// ExpectedCitation is what a human read about the work somewhere other than
+// papio: the publisher's page or a reference list. It lets a request stay
+// identifier-only and still have its PDF audited by title, author and year.
+// It is never submitted, so it cannot help the acquisition it checks.
+type ExpectedCitation struct {
+	Title   string   `json:"title,omitempty"`
+	Authors []string `json:"authors,omitempty"`
+	Year    int      `json:"year,omitempty"`
+}
+
 // Work is one cohort entry: a request plus the human-judged outcome it is
 // graded against.
 type Work struct {
 	Key           string        `json:"key"`
 	Request       Request       `json:"request"`
 	ExpectedClass ExpectedClass `json:"expected_class"`
+	// ExpectedCitation supplies only what Request leaves out, for the audit.
+	ExpectedCitation *ExpectedCitation `json:"expected_citation,omitempty"`
 	// Source is free-text provenance for the judgement above — a field
 	// report finding, a manual triage note. Bench never reads it; it exists
 	// so the cohort file carries its own paper trail.
 	Source string `json:"source,omitempty"`
+}
+
+// Citation returns the request completed with the expected citation. It is
+// for judging a retained PDF; submit Request instead.
+func (w Work) Citation() Request {
+	r := w.Request
+	if e := w.ExpectedCitation; e != nil {
+		if r.Title == "" {
+			r.Title = e.Title
+		}
+		if len(r.Authors) == 0 {
+			r.Authors = e.Authors
+		}
+		if r.Year == 0 {
+			r.Year = e.Year
+		}
+	}
+	return r
+}
+
+// validateCitation rejects an expected citation that repeats a request field,
+// because the two could disagree, or that leaves the audit without a title.
+func (w Work) validateCitation() error {
+	e := w.ExpectedCitation
+	if e == nil {
+		return nil
+	}
+	switch {
+	case e.Title != "" && w.Request.Title != "",
+		len(e.Authors) != 0 && len(w.Request.Authors) != 0,
+		e.Year != 0 && w.Request.Year != 0:
+		return fmt.Errorf("expected_citation repeats a field of the request")
+	case strings.TrimSpace(w.Citation().Title) == "":
+		return fmt.Errorf("expected_citation needs a title, here or in the request")
+	case e.Year < 0:
+		return fmt.Errorf("expected_citation year is negative")
+	}
+	for _, author := range e.Authors {
+		if strings.TrimSpace(author) == "" {
+			return fmt.Errorf("expected_citation has a blank author")
+		}
+	}
+	return nil
 }
 
 // Cohort is one papio-bench-cohort/1 document.
@@ -120,7 +176,8 @@ func LoadCohort(path string) (Cohort, error) {
 
 // Validate enforces the cohort schema's invariants: the exact schema
 // version, a non-empty id, at least one work, unique non-empty keys, an
-// identity-bearing request per work, and a closed expected_class.
+// identity-bearing request per work, a closed expected_class, and an expected
+// citation that only adds to the request.
 func (c Cohort) Validate() error {
 	if c.SchemaVersion != CohortSchemaVersion {
 		return fmt.Errorf("bench: cohort schema_version %q, want %q", c.SchemaVersion, CohortSchemaVersion)
@@ -145,6 +202,9 @@ func (c Cohort) Validate() error {
 		}
 		if !w.ExpectedClass.valid() {
 			return fmt.Errorf("bench: cohort %q work %q: expected_class %q is not one of autonomous_ready, ready_after_human_boundary, honest_unavailable, identity_review", c.ID, w.Key, w.ExpectedClass)
+		}
+		if err := w.validateCitation(); err != nil {
+			return fmt.Errorf("bench: cohort %q work %q: %w", c.ID, w.Key, err)
 		}
 	}
 	return nil

@@ -96,6 +96,46 @@ func TestAuditJudgesCitation(t *testing.T) {
 	}
 }
 
+// A publisher can print no DOI on the opening pages. An identifier-only
+// request then needs a citation from the cohort, and only the audit sees it.
+func TestAuditExpectedCitation(t *testing.T) {
+	page := "Synthetic Proceedings 2024 Downloaded from publisher.example\non 01/02/26.\n\n" +
+		auditTitle + "\n\nElena Ruiz-Vargas, Kenji Tanaka† , and Maria Okafor\nDepartment of Examples\n" + auditProse()
+	expected := func(author string, year int) *bench.ExpectedCitation {
+		return &bench.ExpectedCitation{Title: auditTitle, Authors: []string{author}, Year: year}
+	}
+	other := expected("Priya Nair", 2024)
+	other.Title = "Glacial sediment transport beneath coastal mountains"
+
+	for _, tc := range []struct {
+		name     string
+		expected *bench.ExpectedCitation
+		page     string
+		want     AuditIdentity
+	}{
+		{"identifier alone", nil, page, AuditInconclusive},
+		{"title author and adjacent year", expected("Elena Ruiz-Vargas", 2024), page + "\n© 2023 The Authors.\n", AuditMatch},
+		{"no year statement", expected("Kenji Tanaka", 2024), page, AuditMatch},
+		{"prose about another year", expected("Kenji Tanaka", 2024), page + "\nthe survey published in 2015\n", AuditMatch},
+		{"one of several years agrees", expected("Kenji Tanaka", 2024), page + "\nCopyright (c) 2019\nPublished online: 3 March 2024\n", AuditMatch},
+		{"other edition by year", expected("Kenji Tanaka", 2024), page + "\n© The Author(s) 2019\n", AuditInconclusive},
+		{"printed DOI outweighs year", expected("Kenji Tanaka", 2024), page + "\n© 2019\ndoi:10.5555/synth.2024.001\n", AuditMatch},
+		{"other author", expected("Priya Nair", 2024), page, AuditInconclusive},
+		{"other work", other, page, AuditMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := bench.Work{Key: "a", Request: bench.Request{DOI: "10.5555/synth.2024.001"}, ExpectedCitation: tc.expected}
+			got, evidence := newCitation(work.Citation()).judge(tc.page, "", false)
+			if got != tc.want {
+				t.Fatalf("got %s, want %s: %q", got, tc.want, evidence)
+			}
+			if sent := workRequest(work, "run"); sent.Title != "" || len(sent.Authors) != 0 || sent.Year != 0 {
+				t.Fatalf("submitted the expected citation: %+v", sent)
+			}
+		})
+	}
+}
+
 // Recognition errors remove words, so scanned text must not accuse a PDF.
 func TestAuditScannedTextNeverMismatches(t *testing.T) {
 	text := "Soil chemistry\ndoi:10.9999/x.1\n" + auditProse()

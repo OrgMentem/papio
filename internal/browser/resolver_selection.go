@@ -76,14 +76,33 @@ func (b *Bridge) fallbackResolver(ctx context.Context, row job.Row, outcome stri
 // the last library or publisher route of the current one reached a wrong work
 // or a page papio could not drive. The caller has already tried the other
 // routes of this institution and retired the finished binding, and passes the
-// job's only open action. An explicit retry, an open-access route and any page
+// job's open actions. An explicit retry, an open-access route and any page
 // that waits for the user stay put.
-func (b *Bridge) fallbackResolverAfterPageFailure(ctx context.Context, row job.Row, action job.HumanAction, p *protocol.ProviderOutcomePayload) (bool, error) {
+func (b *Bridge) fallbackResolverAfterPageFailure(ctx context.Context, row job.Row, actions []job.HumanAction, p *protocol.ProviderOutcomePayload) (bool, error) {
 	if len(row.Policy.ResolverChoices) < 2 || b.cfg.EffectiveAccessMode(row.Policy.AccessMode) != config.ModeDelegated ||
 		!row.Work.HasInstitutionalIdentifier() || pageFailureNeedsUser(p.Detail) ||
-		action.Kind != handoffActionKind || action.Quiesced(b.now()) ||
 		b.cancelSent[row.ID] || b.queuedOffers[row.ID] || hasSettledDownload(b.pendingDownloads, row.ID) {
 		return false, nil
+	}
+	var action *job.HumanAction
+	signIn := false
+	for i := range actions {
+		switch actions[i].Kind {
+		case handoffActionKind:
+			action = &actions[i]
+		case "human_auth_required":
+			signIn = true
+		default:
+			return false, nil // terms or another step that belongs to the user
+		}
+	}
+	if action == nil || action.Quiesced(b.now()) {
+		return false, nil
+	}
+	if signIn {
+		if done, err := b.signInCompleted(ctx, row.ID); err != nil || !done {
+			return false, err
+		}
 	}
 	switch action.Detail {
 	case app.InstitutionalOpenURLHandoffDetail, job.OpenURLFallbackDetail, job.PublisherFirstHandoffDetail:
@@ -93,10 +112,35 @@ func (b *Bridge) fallbackResolverAfterPageFailure(ctx context.Context, row job.R
 	if requeued, err := b.institutionalRouteRequeued(ctx, row.ID); err != nil || requeued {
 		return false, err
 	}
-	if quiet, _, err := b.handoffQuiescedByEvidence(ctx, row.ID, action); err != nil || quiet {
+	if quiet, _, err := b.handoffQuiescedByEvidence(ctx, row.ID, *action); err != nil || quiet {
 		return false, err
 	}
-	return b.advanceResolver(ctx, row, action, p.Outcome)
+	return b.advanceResolver(ctx, row, *action, p.Outcome)
+}
+
+// signInCompleted reports whether the job's last sign-in returned. The
+// sign-in action itself stays open after the return, so its status cannot
+// tell a finished step from one the user still owes.
+func (b *Bridge) signInCompleted(ctx context.Context, jobID string) (bool, error) {
+	events, err := b.jobs.Events(ctx, jobID)
+	if err != nil {
+		return false, err
+	}
+	done := false
+	for _, event := range events {
+		switch event["kind"] {
+		case "browser.auth_returned":
+			done = true
+		case "browser.auth_pending":
+			done = false
+		case "browser.provider_outcome":
+			detail, _ := event["detail"].(map[string]any)
+			if stringDetail(detail, "outcome") == "human_auth_required" {
+				done = false
+			}
+		}
+	}
+	return done, nil
 }
 
 // pageFailureNeedsUser reports a page failure whose diagnosis names a

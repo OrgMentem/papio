@@ -5,6 +5,9 @@ export type ResolverRoute =
   | { kind: "routed"; service: string }
   | { kind: "primo"; href: string }
   | { kind: "alma"; href: string }
+  /** The requested work's record offers its full text only through a script
+   * button. No address exists to check or follow. */
+  | { kind: "work_control" }
   | { kind: "no_entitlement" }
   | { kind: "no_service" };
 
@@ -25,6 +28,7 @@ export async function routeResolverService(
   const page = input ?? document;
   const view = page.defaultView ?? window;
   const pageURL = new URL(page.location?.href ?? view.location.href);
+  const notFullText = /\b(?:abstract only|indexing only|no full[- ]?text|no pdf|table of contents)\b/i;
   const bestService = (): HTMLAnchorElement | undefined => {
     let best: HTMLAnchorElement | undefined;
     let bestRank = -1;
@@ -44,7 +48,7 @@ export async function routeResolverService(
       // Labels rank already eligible links; they never authorize a URL.
       const label = `${anchor.getAttribute("aria-label") ?? ""} ${anchor.textContent ?? ""}`
         .replace(/\s+/g, " ");
-      const rank = /\b(?:abstract only|indexing only|no full[- ]?text|no pdf|table of contents)\b/i.test(label) ? 0
+      const rank = notFullText.test(label) ? 0
         : /\bpdf\b/i.test(label) ? 3
         : /\bfull[- ]?text\b/i.test(label) ? 2 : 1;
       if (rank === 3) return anchor;
@@ -72,12 +76,31 @@ export async function routeResolverService(
     );
   };
 
-  const primoLink = (): string | undefined => {
-    if (!primo || pageURL.href !== primo.source || page.location.href !== primo.source) return;
+  /** One record, and it names the requested DOI. */
+  const showsWork = (): boolean => {
     const ids = Array.from(page.querySelectorAll("[data-qa='brief_result_identifier'] nde-highlight > span"))
       .map((node) => node.textContent?.trim().toLowerCase())
       .filter((text) => text?.startsWith("doi:"));
-    if (ids.length !== 1 || ids[0]?.slice(4).trim() !== primo.doi) return;
+    return ids.length === 1 && ids[0]?.slice(4).trim() === primo?.doi;
+  };
+
+  // Library add-ons replace Primo's own links with script buttons. Primo can
+  // also rewrite its query after load, so the DOI, not the full address,
+  // identifies the record here. Nothing on this path supplies a URL.
+  const hasWorkControl = (): boolean => {
+    if (!primo) return false;
+    const source = new URL(primo.source);
+    if (page.location.origin !== source.origin || page.location.pathname !== source.pathname || !showsWork()) return false;
+    return Array.from(page.querySelectorAll<HTMLButtonElement>("nde-record-availability button")).some((button) => {
+      if (button.disabled || button.closest("[hidden], [aria-hidden='true']") !== null) return false;
+      const label = `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`.replace(/\s+/g, " ");
+      return !notFullText.test(label) &&
+        /\b(?:pdf|full[- ]?text|(?:read|view) (?:article|online)|article (?:link|page)|available online)\b/i.test(label);
+    });
+  };
+
+  const primoLink = (): string | undefined => {
+    if (!primo || pageURL.href !== primo.source || page.location.href !== primo.source || !showsWork()) return;
 
     const links = page.querySelectorAll<HTMLAnchorElement>(
       "nde-full-display-links div[data-qa='full_display_links_online_links'] > a.anchor-tag-style[href]",
@@ -135,6 +158,8 @@ export async function routeResolverService(
     selected = await promise;
   }
   if (!selected) {
+    // An empty link list does not refuse a work that its record still offers.
+    if (hasWorkControl()) return { kind: "work_control" };
     return hasNoEntitlementMarker() ? { kind: "no_entitlement" } : { kind: "no_service" };
   }
 

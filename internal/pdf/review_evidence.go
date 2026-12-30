@@ -4,6 +4,7 @@ package pdf
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -25,7 +26,9 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 	}
 	text := report.Text
 	byline := identityByline(text.Excerpt)
-	e.FoundYears = strings.Join(bylineYearPattern.FindAllString(byline, 3), ", ")
+	years := bylineYearPattern.FindAllString(byline, -1)
+	e.FoundYears = strings.Join(years[:min(len(years), 3)], ", ")
+	slashAdvice := "Different counts can identify different works."
 	if strings.TrimSpace(text.Excerpt) == "" && text.Chars == 0 {
 		e.Text = "No readable text"
 		e.Reason = "no_text"
@@ -36,7 +39,9 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 			e.Reason = "low_text"
 		}
 		if target.Title != "" && byline != "" {
-			if _, printed := printedTitleLine(bylineSegments(byline), identityTitlePhrase(target.Title)); printed {
+			segments := bylineSegments(byline)
+			title, printed := printedTitleLine(segments, identityTitlePhrase(target.Title))
+			if printed {
 				e.TitleMatch = "Requested title appears in the front matter"
 			} else {
 				e.TitleMatch = "No matching title line"
@@ -46,6 +51,21 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 				if !text.NeedsReview {
 					e.Reason = "title_mismatch"
 				}
+			}
+			found, compared := reviewAuthors(segments, target.Authors, title, printed)
+			if compared != 0 {
+				e.TitleMatch += fmt.Sprintf("; %d of %d author names found", found, compared)
+			}
+			// These lines stay short: a registry answer can precede them in the
+			// same 200-character field.
+			switch {
+			case text.NeedsReview || compared == 0:
+			case !printed || found == 0:
+				slashAdvice = "The title or authors do not fully match."
+			case target.Year != 0 && len(years) != 0 && !slices.Contains(years, e.RequestedYear):
+				slashAdvice = "Title and author agree, but the year does not."
+			default:
+				slashAdvice = "Title and author agree, but works can still differ."
 			}
 		}
 	}
@@ -66,7 +86,7 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 	case veto.Verdict == VetoAmbiguous:
 		e.Reason = "ambiguous_doi"
 		if len(veto.DOIs) == 1 {
-			advice = "Check the slash count after the DOI prefix. Different counts can identify different works."
+			advice = "Check the slash count after the DOI prefix. " + slashAdvice
 		} else {
 			advice = "Several DOIs appear up front. Check which one belongs to the article."
 		}
@@ -88,6 +108,32 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 	}
 	e.Detail = reviewLine(advice)
 	return e
+}
+
+// reviewAuthors counts the requested names in the byline under the identity
+// matcher's rules: a surname cited before the title does not count, and one
+// surname with a lettered marker can be a different surname. A name with no
+// usable token is not compared, so it cannot look like a conflict.
+func reviewAuthors(segments []titleSegment, authors []string, title printedTitleMatch, printed bool) (found, compared int) {
+	lettered := 0
+	for _, author := range authors {
+		family := familyToken(author)
+		if family == "" {
+			continue
+		}
+		compared++
+		exact, marked, numeric, _ := bylineAuthorMatch(segments, family, title, printed)
+		switch {
+		case exact || numeric:
+			found++
+		case marked:
+			lettered++
+		}
+	}
+	if lettered > 1 {
+		found += lettered
+	}
+	return found, compared
 }
 
 // Compare whole identifier values only. Never copy arbitrary XMP into an

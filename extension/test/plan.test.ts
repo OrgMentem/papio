@@ -723,6 +723,51 @@ test("planGeneric keeps distinct article URLs ambiguous, including meaningful qu
   expect(planned.evidence).toContain("e0:article-pdf-link=ambiguous");
 });
 
+// Synthetic page with the shape of an open-access chapter that has no
+// citation_doi: publication_doi names the work, two controls share one PDF
+// route, and a reader link and a related work's PDF sit in the same region.
+const openChapter = (options: { publication?: string; identifier?: string; head?: string; links?: string } = {}) =>
+  planGeneric(
+    parseHTML(
+      `<head><meta name="dc.Identifier" scheme="doi" content="${options.identifier ?? "10.1000/right_0001"}">` +
+        `<meta name="publication_doi" content="${options.publication ?? "10.1000/right_0001"}">` +
+        `${options.head ?? '<meta name="citation_fulltext_world_readable" content="">'}</head>` +
+        `<body><main><article><a href="/doi/reader/10.1000/right_0001">PDF/EPUB</a>${options.links ??
+          '<a href="/doi/pdf/10.1000/right_0001">Download PDF</a><a href="/doi/pdf/10.1000/right_0001">PDF download</a>'}` +
+        '<a href="/doi/pdf/10.1000/other_0002">Related PDF</a></article></main></body>',
+      "https://publisher.example/doi/10.1000/right_0001",
+    ),
+    { doi: "10.1000/RIGHT_0001" },
+    { access_mode: "delegated" },
+  );
+
+test("planGeneric follows an open chapter's PDF route for the exact publication DOI", () => {
+  const planned = openChapter();
+  expect(planned.candidates).toEqual([{
+    strategy_id: "generic-article-pdf-link/1",
+    strategy_version: "1",
+    url: "https://publisher.example/doi/pdf/10.1000/right_0001",
+  }]);
+  expect(planned.evidence).toContain("e0:publication-doi=exact");
+});
+
+test.each([
+  ["another publication DOI", { publication: "10.1000/other_0002" }],
+  ["DOI tags that disagree", { identifier: "10.1000/other_0002" }],
+  ["a conflicting citation DOI", {
+    head: '<meta name="citation_fulltext_world_readable" content=""><meta name="citation_doi" content="10.1000/other_0002">',
+  }],
+  ["no open full-text declaration", { head: "" }],
+  ["only another work's PDF", { links: "" }],
+  ["a PDF route for a longer DOI", { links: '<a href="/doi/pdf/10.1000/right_00010">Download PDF</a>' }],
+  ["a preview of the requested work", { links: '<a href="/doi/pdf/10.1000/right_0001">Preview PDF</a>' }],
+  ["two different files on the PDF route", {
+    links: '<a href="/doi/pdf/10.1000/right_0001?part=1">Download PDF</a><a href="/doi/pdf/10.1000/right_0001?part=2">Download PDF</a>',
+  }],
+] as const)("planGeneric refuses an open chapter page with %s", (_reason, options) => {
+  expect(openChapter(options).candidates).toEqual([]);
+});
+
 test("planGeneric does nothing when the page exposes no metadata", () => {
   const planned = planGeneric(
     parseHTML("<html><body><article><a href='/pdf/paper.pdf'>PDF</a></article></body></html>", "https://publisher.example/article"),

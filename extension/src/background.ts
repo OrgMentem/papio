@@ -3991,10 +3991,7 @@ export class Bridge {
       jobExists: (jobID) => findByJob(this.store, jobID) !== undefined,
       reissueRoute: (jobID, tabID, fence) =>
         this.signInEvent(this.decideSignInReissue(jobID, tabID, fence)),
-      wakeOffer: (jobID) => {
-        void this.scheduleMaterialization(jobID, true);
-        void this.releaseHeldHandoffs();
-      },
+      wakeOffer: (jobID) => this.wakeHeldOffer(jobID),
     });
     this.workerEpoch = deps.randomUUID().replace(/-/g, "");
     this.pageBulkRecovery =
@@ -7789,6 +7786,7 @@ export class Bridge {
           if (offer) this.reportQueueHold(request.jobID, "presence", offer);
           observed.add(request.jobID);
           await this.signIn.holdOffer(request.jobID);
+          await this.recheckPresenceHold(request.jobID);
           if (!dequeue()) continue;
           this.handoffDriveQueue.push(request);
           this.queuedDriveJobIDs.add(request.jobID);
@@ -12453,12 +12451,13 @@ export class Bridge {
       // of the other sign-in wakes it (wakeSignInSiblings).
       if (gatedJob !== undefined && (await this.materializationLatched(gatedJob))) return;
       const gate = await this.signIn.offerGate(jobID);
+      if (gate === "closed") return;
       if (
-        gate === "closed" ||
-        (gate === "presence" &&
-          !(gatedJob !== undefined && this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(gatedJob))))
+        gate === "presence" &&
+        !(gatedJob !== undefined && this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(gatedJob)))
       ) {
         await this.signIn.holdOffer(jobID);
+        await this.recheckPresenceHold(jobID);
         return;
       }
     }
@@ -18005,7 +18004,8 @@ export class Bridge {
     if (waiting.length === 0) return "open";
     if (await this.signIn.operatorPresent()) return "open";
     for (const job of waiting) await this.signIn.holdOffer(job.job_id);
-    return "presence";
+    // A return before the holds were recorded woke none of them.
+    return (await this.signIn.operatorPresent()) ? "open" : "presence";
   }
 
   /** The first gate that keeps a queued job from opening in this drain, or
@@ -18099,6 +18099,26 @@ export class Bridge {
           this.queuedJobHold(job, undefined, !this.pendingForcedReleases.has(job.job_id)) !== undefined;
       if (!held) this.reportQueueHold(job.job_id, "pause", offer);
     }
+  }
+
+  /** Ask a held offer's gates again, as a candidate and as a queued handoff. */
+  private wakeHeldOffer(jobID: string): void {
+    void this.scheduleMaterialization(jobID, true);
+    void this.releaseHeldHandoffs();
+  }
+
+  /** Call after a presence hold is recorded. The operator can return, or the
+   * session can prove live, between the gate's reading and that record; that
+   * wake found nothing held and does not repeat. Ask once more. Only a gate
+   * that would now pass wakes the offer, so a hold cannot spin, and the wake
+   * still meets every other gate, including the operator's own close. */
+  private async recheckPresenceHold(jobID: string): Promise<void> {
+    const job = findByJob(this.store, jobID);
+    if (
+      (job !== undefined && this.sessionLiveWaivesPresence(this.jobInstitutionOrigin(job))) ||
+      (await this.signIn.presenceGate(jobID)) === "open"
+    )
+      this.wakeHeldOffer(jobID);
   }
 
   /** The operator is back: run every held offer's drain. Evidence, presence
@@ -18271,8 +18291,10 @@ export class Bridge {
             // did not decline anything.
             observed.add(jobID);
             if (offer) this.reportQueueHold(jobID, "presence", offer);
-            if (findByJob(this.store, jobID) === candidate)
+            if (findByJob(this.store, jobID) === candidate) {
               await this.signIn.holdOffer(jobID);
+              await this.recheckPresenceHold(jobID);
+            }
             continue;
           }
           if (this.challengeCooldownActiveForHosts(candidate.provider_hosts)) {
@@ -20121,6 +20143,7 @@ export class Bridge {
             this.scheduleQueuedHandoffRelease(jobID);
             this.sendJobAccept(jobID);
             this.reportQueueHold(jobID, latched ? "sign_in" : "presence");
+            if (!latched) await this.recheckPresenceHold(jobID);
             return;
           }
           const recoveredTabID = await this.openManagedTab({
@@ -20450,6 +20473,7 @@ export class Bridge {
             holdForSignIn ? "sign_in" : holdForOperator ? "presence" : "session_evidence",
           );
         }
+        if (holdForOperator) await this.recheckPresenceHold(jobID);
       }
       return;
     }
@@ -22330,6 +22354,8 @@ export class Bridge {
     currentURL: string,
   ): Promise<boolean> {
     if (!this.hasDelegatedAuthority(job)) return false;
+    // A route retry can fire after the agent took this page.
+    if (this.agentLoops.has(job.job_id)) return true;
     const offered = this.offerURLs.get(job.job_id);
     let landingURL: URL;
     try {
@@ -22380,6 +22406,9 @@ export class Bridge {
       const primo = spec && doi && !job.primo_followed && landingURL.protocol === "https:" &&
         !this.control.isSuspended(spec) ? { source: currentURL, doi, almaFollowed: job.alma_followed === true } : undefined;
       const generation = this.portGeneration;
+      const drive = this.handoffDrives.get(job.job_id);
+      const pageEpoch = this.staleRecoveryEpochs.get(job.job_id);
+      const permissionOffer = this.permissionOffers.get(job.job_id);
       const results = await this.deps.scripting.executeScript({
         target: { tabId: job.tab_id },
         func: routeResolverService,
@@ -22429,6 +22458,24 @@ export class Bridge {
         this.noteAgentAdmission(job, "service_selected");
         this.resolverRoutes.add(job.job_id);
         return true;
+      }
+      if (result?.kind === "work_control") {
+        // Only a press can open this work, so the article agent takes the
+        // drive now. A sign-in return still settles first, and an agent that
+        // cannot start leaves the page to ordinary classification.
+        const permitted = await this.deps.permissions.contains({ origins: [`${landingURL.origin}/*`] });
+        const tab = await this.deps.tabs.get(job.tab_id);
+        const live = findByJob(this.store, job.job_id);
+        const at = tab.url !== undefined && URL.canParse(tab.url) ? new URL(tab.url) : undefined;
+        return permitted && tab.status !== "loading" &&
+          at?.origin === landingURL.origin && at.pathname === landingURL.pathname &&
+          live?.tab_id === job.tab_id && (live.status === "accepted" || live.status === "awaiting_download") &&
+          live.expected?.doi === job.expected?.doi && live.challenge_blocked !== true &&
+          !this.signInReturnLandings.has(job.job_id) &&
+          this.handoffDrives.get(job.job_id) === drive && this.staleRecoveryEpochs.get(job.job_id) === pageEpoch &&
+          this.permissionOffers.get(job.job_id) === permissionOffer &&
+          this.port !== null && generation === this.portGeneration &&
+          this.startAgentAfterRoute(job.job_id);
       }
       if (result?.kind === "no_entitlement") {
         this.noteAgentAdmission(job, "service_no_entitlement");
@@ -24393,6 +24440,11 @@ export class Bridge {
     // consume the replacement link, even if just its private query changed.
     const clickedDownloads = new Set<string>();
     let signInRechecks = 0;
+    // The save_pdf targets, by revision and control, whose read gave no PDF.
+    // The same read at once gives the same answer. A wait or another
+    // dispatched action may change what the server returns, so each one
+    // frees them.
+    const failedSaves = new Set<string>();
     let correctedDone = false;
     const record = (line: string): void => {
       history.push(agentV2Text(line, AGENT_V2_LIMITS.historyLineChars));
@@ -24406,6 +24458,7 @@ export class Bridge {
     // scroll and `done` are not such actions and renew no waits.
     const acting = (step: string): void => {
       waits = 0;
+      if (acted?.kind !== "save_pdf") failedSaves.clear();
       if (acted !== undefined) progress.dispatched(acted.key, acted.kind);
       leave(step);
     };
@@ -24869,6 +24922,17 @@ export class Bridge {
       // this tab or another, stays theirs.
       track!.agentSave = { url: "" };
       let reading = false;
+      // The read used up a try, also on a page that churns. A link names its
+      // control and, where its page can explain the failure, the action that
+      // shows that page.
+      const failedRead = (reason: string, openable: boolean): true => {
+        const id = action.control;
+        failedSaves.add(`${revision}:${id ?? ""}`);
+        if (acted !== undefined) progress.dispatched(acted.key, acted.kind);
+        record(id === undefined ? `save_pdf -> ${reason}`
+          : `save_pdf ${id} -> ${reason}${openable ? `. Try open ${id} to read what the link returns, or another control` : ""}`);
+        return true;
+      };
       try {
         const place = await boundDocument();
         if (place !== "same") return place === "moved";
@@ -24879,13 +24943,19 @@ export class Bridge {
         if (!authorized()) return false;
         if (begin?.ok === true && "effect" in begin && begin.effect === "download") return await downloadFile(begin.url, "save_pdf", revision);
         if (begin?.ok !== true || !("is_pdf" in begin)) {
-          record(`save_pdf -> ${agentV2Refusal(begin)}`);
-          return true;
+          const failure = begin?.ok === false ? begin.reason : undefined;
+          // No answer, or an answer about an older page, says nothing about
+          // the target.
+          if (failure === undefined || failure === "stale") {
+            record(`save_pdf -> ${agentV2Refusal(begin)}`);
+            return true;
+          }
+          return failedRead(failure === "no_pdf" ? "a viewer, not a PDF file" : agentV2Refusal(begin),
+            failure === "no_pdf" || failure === "fetch_failed");
         }
         if (!begin.is_pdf) {
           const type = begin.content_type.split(";", 1)[0]!.trim().toLowerCase();
-          record(`save_pdf -> not a PDF (${/^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(type) ? type : "unknown type"}, ${begin.status})`);
-          return true;
+          return failedRead(`not a PDF (${/^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(type) ? type : "unknown type"}, ${begin.status})`, true);
         }
         acting("save_pdf");
         const saved = await this.startAgentPDFDownload(jobID, track!, begin, async (index) => {
@@ -24973,6 +25043,7 @@ export class Bridge {
           // event is the case this action is for.
           leave("wait");
           const waited = await awaitChange(revision, AGENT_V2_WAIT_MS);
+          failedSaves.clear();
           return waited !== false && (receipt() || authorized());
         }
         case "done": {
@@ -25277,6 +25348,15 @@ export class Bridge {
         if (progress.exhausted(chosen)) {
           progress.refusals++;
           record(`${action.kind}${action.control === undefined ? "" : ` ${action.control}`} -> not run: it led nowhere new before. Choose a different action.`);
+          continue;
+        }
+        // A read that just failed on this same page is refused at once, and
+        // the line names what can still help.
+        if (action.kind === "save_pdf" && failedSaves.has(`${observation.revision}:${action.control ?? ""}`)) {
+          progress.refusals++;
+          record(action.control === undefined
+            ? "save_pdf -> not run: it failed and the page has not changed. Use a control, or wait before another try."
+            : `save_pdf ${action.control} -> not run: it failed and the page has not changed. Try open ${action.control} or another control, or wait before another try.`);
           continue;
         }
         acted = { key: chosen, kind: action.kind };

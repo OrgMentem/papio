@@ -106,6 +106,37 @@ func TestDecodeCohortAcceptsEveryClosedExpectedClass(t *testing.T) {
 	}
 }
 
+func TestDecodeCohortExpectedCitation(t *testing.T) {
+	for _, tc := range []struct {
+		name, request, expected string
+		ok                      bool
+	}{
+		{"completes an identifier", `{"doi": "10.1000/a"}`, `{"title": "T", "authors": ["A. Author"], "year": 2024}`, true},
+		{"completes a title", `{"title": "T"}`, `{"authors": ["A. Author"], "year": 2024}`, true},
+		{"repeats the title", `{"title": "T"}`, `{"title": "U"}`, false},
+		{"repeats the year", `{"title": "T", "year": 2024}`, `{"year": 2023}`, false},
+		{"no title anywhere", `{"doi": "10.1000/a"}`, `{"authors": ["A. Author"], "year": 2024}`, false},
+		{"blank author", `{"doi": "10.1000/a"}`, `{"title": "T", "authors": [" "]}`, false},
+		{"identifier is not a citation field", `{"doi": "10.1000/a"}`, `{"title": "T", "doi": "10.1000/b"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := `{"schema_version": "papio-bench-cohort/1", "id": "x", "works": [{"key": "a", "request": ` + tc.request +
+				`, "expected_class": "autonomous_ready", "expected_citation": ` + tc.expected + `}]}`
+			c, err := DecodeCohort(strings.NewReader(doc))
+			if (err == nil) != tc.ok {
+				t.Fatalf("DecodeCohort error = %v, want ok %v", err, tc.ok)
+			}
+			if !tc.ok {
+				return
+			}
+			got := c.Works[0].Citation()
+			if got.DOI != c.Works[0].Request.DOI || got.Title != "T" || len(got.Authors) != 1 || got.Year != 2024 {
+				t.Fatalf("Citation() = %+v", got)
+			}
+		})
+	}
+}
+
 func TestDecodeCohortRejectsTrailingContent(t *testing.T) {
 	doc := validCohortJSON() + `{"garbage": true}`
 	if _, err := DecodeCohort(strings.NewReader(doc)); err == nil {
