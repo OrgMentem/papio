@@ -10,6 +10,8 @@ execution records kept during the initial build.
 
 ## [Unreleased]
 
+- **Keep other papers moving during PDF checks.** A slow file check no longer holds up browser messages for unrelated papers. The browser still waits for the result before it reports success.
+
 - **Keep provider limits across benchmark runs.** Set `PAPIO_PROVIDER_BUDGET_DIR` on each daemon and runner to share a budget across separate data directories. `live-cohort` checks that the daemon uses the requested budget before submitting papers.
 - **Find the article inside a combined PDF.** Identity reviews now point to later pages with a matching title and DOI. You still decide whether to accept a disputed paper.
 - **Prefer routes that delivered distinct papers.** Repeated downloads of one paper no longer give a library extra weight. Open-access downloads do not count as evidence of library access.
