@@ -50,6 +50,10 @@ export interface SurfaceBirthRecord {
     reload_at: number;
     document_id?: string;
   };
+  /** Where papio placed a materialization scaffold: its work window's id, or
+   * its tab group. Absent when papio had no container, or the browser refused
+   * the grouping: such a tab can never be read as moved out. */
+  container?: number | "group";
   /** Daemon job this surface currently serves, when known. */
   job_id?: string;
   /** Daemon-issued authentication-claim identity this surface owns, when it
@@ -153,6 +157,8 @@ export function isSurfaceBirthRecord(value: unknown): value is SurfaceBirthRecor
         (typeof state.document_id !== "string" || state.document_id.length === 0)) return false;
     if (Object.keys(state).some((key) => !["paused", "left_origin", "reload_at", "document_id"].includes(key))) return false;
   }
+  if (value.container !== undefined && value.container !== "group" &&
+      (typeof value.container !== "number" || !Number.isInteger(value.container))) return false;
   if (value.job_id !== undefined && typeof value.job_id !== "string") return false;
   if (value.ceded !== undefined && typeof value.ceded !== "boolean") return false;
   if (value.content !== undefined && value.content !== true) return false;

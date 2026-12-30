@@ -200,6 +200,17 @@ func TestUnusedRouteRequiresOriginalTab(t *testing.T) {
 	if _, out, err := js.AcquireInstitutionalEffectPermit(ctx, in); out != Stale || !errors.Is(err, ErrEffectPermitStale) {
 		t.Fatalf("delivered the held route to a replacement tab: %s, %v", out, err)
 	}
+	if _, err := js.S.DB().ExecContext(ctx, `UPDATE materialization_claims SET lease_until=created_at WHERE id=?`, id.ClaimID); err != nil {
+		t.Fatal(err)
+	}
+	for _, generation := range []int64{3, 4} {
+		if err := js.ReturnUnusedInstitutionalRoute(ctx, id, generation, 1, 9); !errors.Is(err, ErrEffectPermitStale) {
+			t.Fatalf("expired replacement binding, generation %d: %v", generation, err)
+		}
+		if live, err := js.LiveEffectPermit(ctx); err != nil || live == nil || live.Status != Held {
+			t.Fatalf("changed tab or unconfirmed holder released the permit: %+v, %v", live, err)
+		}
+	}
 	for _, generation := range []int64{3, 4} {
 		if generation == 4 {
 			if _, err := js.AbandonStaleMaterializations(ctx, generation); err != nil {
@@ -226,13 +237,24 @@ func TestUnusedRouteRequiresOriginalTab(t *testing.T) {
 }
 
 func TestUnusedRouteHistoricalCleanup(t *testing.T) {
-	for _, reason := range []string{"closed handoff", "cancelled job", "reconnect", "reconnect after empty observation"} {
+	for _, reason := range []string{
+		"closed handoff", "cancelled job", "reconnect", "reconnect after empty observation",
+		"expired claim", "expired permit", "expired permit after empty observation",
+	} {
 		t.Run(reason, func(t *testing.T) {
 			ctx := t.Context()
 			js := testStore(t)
 			in, id := issueUnusedRoute(t, js)
 			generation := in.BrowserHolderGeneration
 			switch reason {
+			case "expired claim":
+				if _, err := js.S.DB().ExecContext(ctx, `UPDATE materialization_claims SET lease_until=created_at WHERE id=?`, id.ClaimID); err != nil {
+					t.Fatal(err)
+				}
+			case "expired permit", "expired permit after empty observation":
+				if _, err := js.S.DB().ExecContext(ctx, `UPDATE effect_permits SET lease_until=created_at WHERE claim_id=?`, id.ClaimID); err != nil {
+					t.Fatal(err)
+				}
 			case "closed handoff":
 				if _, err := js.S.DB().ExecContext(ctx, `UPDATE human_actions SET status='resolved' WHERE job_id=?`, id.JobID); err != nil {
 					t.Fatal(err)
@@ -255,7 +277,7 @@ func TestUnusedRouteHistoricalCleanup(t *testing.T) {
 			if err != nil || p == nil || p.Status != Held {
 				t.Fatalf("lost permit without proof: %+v, %v", p, err)
 			}
-			if reason == "reconnect after empty observation" {
+			if reason == "reconnect after empty observation" || reason == "expired permit after empty observation" {
 				p, err = js.ReconcileEffectPermit(ctx, EffectPermitObservation{PermitID: p.ID, BrowserHolderGeneration: generation})
 				if err != nil || p == nil || p.Status != UnknownCompletion {
 					t.Fatalf("empty observation: %+v, %v", p, err)
@@ -318,7 +340,10 @@ func TestReturnUnusedInstitutionalRouteRejectsLostAuthority(t *testing.T) {
 		{"candidate", `UPDATE browser_candidates SET status='suppressed'`},
 		{"domain", `UPDATE browser_candidates SET safety_domain_id='changed'`},
 		{"profile", `UPDATE institution_profiles SET revision=revision+1`},
-		{"lease", `UPDATE materialization_claims SET lease_until=created_at`},
+		{"expired disputed permit", `UPDATE effect_permits SET lease_until=created_at;
+			INSERT INTO events(job_id,at,kind,detail_json)
+			SELECT job_id,created_at,'browser.institutional_effect_result',json_object('institutional_request_id',institutional_request_id,
+			'outcome','acknowledged') FROM effect_permits`},
 		{"navigated", `UPDATE materialization_claims SET phase='navigated'`},
 		{"disputed", `INSERT INTO events(job_id,at,kind,detail_json)
 			SELECT job_id,created_at,'browser.institutional_effect_result',json_object('claim_id',claim_id,
@@ -334,13 +359,11 @@ func TestReturnUnusedInstitutionalRouteRejectsLostAuthority(t *testing.T) {
 			if err := js.ReturnUnusedInstitutionalRoute(ctx, id, 3, 1, 9); !errors.Is(err, ErrEffectPermitStale) {
 				t.Fatalf("return: %v", err)
 			}
-			if tc.name != "lease" {
-				if _, err := js.AbandonStaleMaterializations(ctx, 4); err != nil {
-					t.Fatal(err)
-				}
-				if err := js.ReturnUnusedInstitutionalRoute(ctx, id, 4, 1, 9); !errors.Is(err, ErrEffectPermitStale) {
-					t.Fatalf("historical return: %v", err)
-				}
+			if _, err := js.AbandonStaleMaterializations(ctx, 4); err != nil {
+				t.Fatal(err)
+			}
+			if err := js.ReturnUnusedInstitutionalRoute(ctx, id, 4, 1, 9); !errors.Is(err, ErrEffectPermitStale) {
+				t.Fatalf("historical return: %v", err)
 			}
 			if live, err := js.LiveEffectPermit(ctx); err != nil || live == nil || live.Status != Held {
 				t.Fatalf("lost permit: %+v, %v", live, err)
@@ -382,6 +405,81 @@ func TestUnusedRouteCannotClearReconciledDispatch(t *testing.T) {
 	}
 	if live, err := js.LiveEffectPermit(ctx); err != nil || live == nil || live.ID != p.ID {
 		t.Fatalf("historical return cleared dispatch: %+v, %v", live, err)
+	}
+}
+
+func TestUnusedRouteHistoricalExpiry(t *testing.T) {
+	for _, mode := range []string{"expired claim", "expired permit", "disputed", "later issue"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			js := testStore(t)
+			in, id := issueUnusedRoute(t, js)
+			if _, err := js.S.DB().ExecContext(ctx, `UPDATE effect_permits SET lease_until=created_at WHERE claim_id=?`, id.ClaimID); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "expired claim" {
+				if _, err := js.S.DB().ExecContext(ctx, `UPDATE materialization_claims SET lease_until=created_at WHERE id=?`, id.ClaimID); err != nil {
+					t.Fatal(err)
+				}
+				if rows, err := js.ReconcileMaterializationClaims(ctx, time.Now()); err != nil || len(rows) != 0 {
+					t.Fatalf("expired before receipt: %+v, %v", rows, err)
+				}
+			}
+			if err := js.ReturnUnusedInstitutionalRoute(ctx, id, 3, 1, 9); !errors.Is(err, ErrEffectPermitStale) {
+				t.Fatalf("historical return: %v", err)
+			}
+			if mode != "expired claim" {
+				if rows, err := js.ReconcileMaterializationClaims(ctx, time.Now()); err != nil || len(rows) != 0 {
+					t.Fatalf("retired live claim: %+v, %v", rows, err)
+				}
+			}
+			switch mode {
+			case "disputed":
+				if err := js.RecordEvent(ctx, id.JobID, "browser.institutional_effect_result", map[string]any{
+					"institutional_request_id": id.InstitutionalRequestID, "outcome": "acknowledged",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			case "later issue":
+				if _, err := js.S.DB().ExecContext(ctx, `UPDATE materialization_claims SET route_issuance_ordinal=2 WHERE id=?`, id.ClaimID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rows, err := js.ReconcileMaterializationClaims(ctx, in.LeaseUntil.Add(time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "disputed" || mode == "later issue" {
+				if len(rows) != 0 {
+					t.Fatalf("retired without uncontested proof: %+v", rows)
+				}
+				return
+			}
+			if len(rows) != 1 || rows[0].ID != id.ClaimID || rows[0].Phase != "route_issued" {
+				t.Fatalf("expired claims: %+v", rows)
+			}
+			next, err := js.ClaimMaterialization(ctx, MaterializationClaimInput{
+				CandidateID: rows[0].CandidateID, JobAttemptRevision: 1, InstitutionProfileRevision: 1, RouteRevision: 1,
+				MaterializationKind: "browser_tab", BrowserHolderGeneration: 3, LeaseUntil: time.Now().Add(time.Minute),
+			})
+			if err != nil || next == nil || next.ID == id.ClaimID || next.BindingID == id.BindingID {
+				t.Fatalf("replacement: %+v, %v", next, err)
+			}
+			if err := js.BindMaterialization(ctx, next.ID, next.BindingID, 3, 1, 10); err != nil {
+				t.Fatal(err)
+			}
+			in.ExpectedEffectOrdinal, in.InstitutionalRequestID = 1, "another"
+			if _, out, err := js.AcquireInstitutionalEffectPermit(ctx, in); out != Stale || !errors.Is(err, ErrEffectPermitStale) {
+				t.Fatalf("reissued old binding: %s, %v", out, err)
+			}
+			in.ClaimID, in.BindingID, in.ExpectedEffectOrdinal = next.ID, next.BindingID, 0
+			if _, out, err := js.AcquireInstitutionalEffectPermit(ctx, in); err != nil || out != Acquired {
+				t.Fatalf("replacement permit: %s, %v", out, err)
+			}
+			if old, err := js.GetMaterializationClaim(ctx, id.ClaimID); err != nil || old == nil || old.Phase != "abandoned" {
+				t.Fatalf("restored old claim: %+v, %v", old, err)
+			}
+		})
 	}
 }
 

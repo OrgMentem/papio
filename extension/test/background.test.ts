@@ -889,6 +889,8 @@ function makeHarness(
     tabs.onUpdated.snapshot(),
     tabs.onRemoved.snapshot(),
     tabs.onActivated.snapshot(),
+    tabs.onDetached.snapshot(),
+    tabs.onAttached.snapshot(),
     tabs.onCreated.snapshot(),
     downloads.onCreated.snapshot(),
     downloads.onChanged.snapshot(),
@@ -37836,10 +37838,10 @@ describe("delegated presence after a sign-in download", () => {
   async function returned(source: "generic" | "manual" | "agent" = "generic", blob?: {
     beforeID(h: Harness, id: number): Promise<void>;
     release(): Promise<void>;
-  }, greeting = hello(1, source === "agent")) {
+  }, greeting = hello(1, source === "agent"), surface: "work-window" | "tab-group" | "in-window" = "work-window") {
     const h = makeHarness({
       ...emptyStore(), authEvidenceByOrigin: { [EVIDENCED_ORIGIN]: 1_700_000_000_000 },
-    }, { windows: true, idle: true });
+    }, { windows: true, idle: true, tabGroups: surface === "tab-group", handoffSurface: surface });
     installManagedTabLedger(h, {});
     h.deps.permissions.contains = async () => true;
     stubCorrelatedRequests(h.bridge, async (type, payload) => ({
@@ -37905,6 +37907,263 @@ describe("delegated presence after a sign-in download", () => {
     }
     return { h, tab, wall, returnedAt };
   }
+
+  describe("release after a borrowed pass", () => {
+    async function bindScaffold(revoke: boolean, surface?: "work-window" | "tab-group" | "in-window",
+      onScaffoldSave?: (h: Harness, tabID: number) => void) {
+      const { h } = await returned("generic", undefined, undefined, surface);
+      await finishReceiptDownload(h, 901, filename);
+      await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+      const { jobID, candidateID, claimID, bindingID } = HELD_CANDIDATE;
+      await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+      const claim = await h.port.waitForFrame("institutional_claim_request");
+      const granted = institutionalClaimResponse(jobID, candidateID, claimID, bindingID) as { payload: Record<string, unknown> };
+      granted.payload["request_id"] = claim.payload["request_id"];
+      if (onScaffoldSave) {
+        const save = h.backend.save.bind(h.backend);
+        h.backend.save = async store => {
+          const entry = store.materializations?.[jobID];
+          if (entry?.phase === "claimed" && entry.tab_id >= 0) {
+            h.backend.save = save;
+            onScaffoldSave(h, entry.tab_id);
+          }
+          await save(store);
+        };
+      }
+      await h.port.inbound(granted);
+      const bind = await h.port.waitForFrame("institutional_bind_request");
+      const tabID = bind.payload["tab_id"] as number;
+      const bound = institutionalBindResponse(jobID, claimID, bindingID) as { payload: Record<string, unknown> };
+      Object.assign(bound.payload, {
+        request_id: bind.payload["request_id"], authentication_claim_id: `auth_${claimID}`, gate_occurrence_id: `occ_${claimID}`,
+      });
+      if (revoke) await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+      await h.port.inbound(bound);
+      await settle();
+      expect(h.backend.store.materializations?.[jobID]).toMatchObject({ phase: "bound", tab_id: tabID });
+      return { h, tabID, jobID, bindingID, claimID };
+    }
+
+    for (const takeover of ["pinned", "ceded"] as const)
+      test(`return and cancellation leave a ${takeover} scaffold alone`, async () => {
+        const { h, tabID, jobID, bindingID } = await bindScaffold(true);
+        const scaffold = h.tabs.snapshot(tabID)!.url;
+        if (takeover === "pinned") h.tabs.patch(tabID, { pinned: true });
+        else await (Reflect.get(h.bridge, "surfaces") as SurfaceLifecycle).cedeOwnedTab(tabID, bindingID, "operator_navigated");
+        await h.idle!.set("active");
+        expect(h.frames().some(frame => frame.type === "institutional_route_request")).toBe(false);
+        await h.port.inbound(daemonCancel(jobID, 7));
+        await settle();
+        expect(h.backend.store.materializations?.[jobID]).toBeUndefined();
+        expect(h.tabs.snapshot(tabID)?.url).toBe(scaffold);
+        expect(h.tabs.removed).not.toContain(tabID);
+      });
+
+    for (const surface of ["work-window", "tab-group"] as const)
+      for (const next of ["return", "cancellation"] as const)
+        test(`${next} leaves a scaffold moved out of the ${surface} alone`, async () => {
+          const { h, tabID, jobID, bindingID } = await bindScaffold(true, surface);
+          const scaffold = h.tabs.snapshot(tabID)!.url;
+          // No lifecycle sweep runs between the move and the wake.
+          h.tabs.patch(tabID, surface === "tab-group" ? { groupId: -1 } : { windowId: 1 });
+          if (next === "return") {
+            await h.idle!.set("active");
+            expect(h.frames().some(frame => frame.type === "institutional_route_request")).toBe(false);
+            const surfaces = Reflect.get(h.bridge, "surfaces") as SurfaceLifecycle;
+            expect((await surfaces.snapshotTabLedger())[String(tabID)]).toMatchObject({ binding_id: bindingID, ceded: true });
+          }
+          await h.port.inbound(daemonCancel(jobID, 7));
+          await settle();
+          expect(h.backend.store.materializations?.[jobID]).toBeUndefined();
+          expect(h.tabs.snapshot(tabID)?.url).toBe(scaffold);
+          expect(h.tabs.removed).not.toContain(tabID);
+        });
+
+    for (const surface of ["work-window", "tab-group"] as const)
+      test(`a move during the scaffold save preserves the original ${surface} placement`, async () => {
+        const { h, jobID, tabID } = await bindScaffold(false, surface, (h, id) => {
+          h.tabs.patch(id, surface === "work-window" ? { windowId: 1 } : { groupId: -1 });
+        });
+        expect(h.frames().some(frame => frame.type === "institutional_route_request")).toBe(false);
+        await h.port.inbound(daemonCancel(jobID, 7));
+        await settle();
+        expect(h.tabs.snapshot(tabID)).toBeDefined();
+        expect(h.tabs.removed).not.toContain(tabID);
+      });
+
+    test("an inactive tab moving during the cleanup lookup survives cancellation", async () => {
+      const { h, tabID, jobID } = await bindScaffold(true);
+      const get = h.tabs.get.bind(h.tabs);
+      h.tabs.get = async id => {
+        const tab = await get(id);
+        if (id === tabID) {
+          h.tabs.get = get;
+          h.tabs.patch(id, { windowId: 1, active: false });
+          await h.tabs.onDetached.emit(id);
+          await h.tabs.onAttached.emit(id);
+        }
+        return tab;
+      };
+      await h.port.inbound(daemonCancel(jobID, 7));
+      await settle();
+      expect(h.tabs.snapshot(tabID)?.windowId).toBe(1);
+      expect(h.tabs.removed).not.toContain(tabID);
+    });
+
+    test("a merge into another papio group is not a move", async () => {
+      const { h, tabID } = await bindScaffold(true, "tab-group");
+      const { windowId } = h.tabs.snapshot(tabID)!;
+      h.tabGroups!.live.set(799, { id: 799, collapsed: true, title: "papio", ...(windowId === undefined ? {} : { windowId }) });
+      h.tabs.patch(tabID, { groupId: 799 });
+      await h.idle!.set("active");
+      const route = await h.port.waitForFrame("institutional_route_request");
+      expect(route.payload["binding_id"]).toBe(HELD_CANDIDATE.bindingID);
+    });
+
+    test("without a managed container a scaffold in another window still resumes", async () => {
+      const { h, tabID } = await bindScaffold(true, "in-window");
+      h.tabs.patch(tabID, { windowId: 2 });
+      await h.idle!.set("active");
+      const route = await h.port.waitForFrame("institutional_route_request");
+      expect(route.payload["binding_id"]).toBe(HELD_CANDIDATE.bindingID);
+    });
+
+    test("a restart does not adopt the window a scaffold was moved to", async () => {
+      const { h, tabID } = await bindScaffold(true);
+      h.tabs.patch(tabID, { windowId: 1 });
+      const surfaces = Reflect.get(h.bridge, "surfaces") as SurfaceLifecycle;
+      const { [String(tabID)]: record } = await surfaces.snapshotTabLedger();
+      await surfaces.adoptWorkWindowFromOwnedMembers({ [String(tabID)]: record! }, true);
+      expect(h.backend.store.workWindowID).not.toBe(1);
+      expect(await surfaces.movedOutOfContainer(h.tabs.snapshot(tabID)!)).toBe(true);
+    });
+
+    test("cancellation leaves a newly pinned scaffold before the next ownership check", async () => {
+      const { h, jobID, tabID } = await bindScaffold(true);
+      h.tabs.patch(tabID, { pinned: true });
+      await h.port.inbound(daemonCancel(jobID, 7));
+      await settle();
+      expect(h.backend.store.materializations?.[jobID]).toBeUndefined();
+      expect(h.tabs.snapshot(tabID)?.pinned).toBe(true);
+      expect(h.tabs.removed).not.toContain(tabID);
+    });
+
+    for (const change of ["pin", "sign-out"] as const)
+      test(`a ${change} during the final scaffold lookup returns the permit without navigating`, async () => {
+        const { h, tabID, jobID, bindingID, claimID } = await bindScaffold(false);
+        const route = await h.port.waitForFrame("institutional_route_request");
+        const scaffold = h.tabs.snapshot(tabID)!.url;
+        const get = h.tabs.get.bind(h.tabs);
+        h.tabs.get = async id => {
+          const tab = await get(id);
+          if (id === tabID) {
+            h.tabs.get = get;
+            if (change === "sign-out") await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+            else {
+              h.tabs.patch(tabID, { pinned: true });
+              await h.tabs.onUpdated.emit(tabID, {}, h.tabs.snapshot(tabID)!);
+            }
+          }
+          return tab;
+        };
+        await h.port.inbound({
+          protocol: "papio-browser/1", type: "institutional_route_response", msg_id: "lookup_route", job_id: jobID, seq: 5,
+          payload: {
+            request_id: route.payload["request_id"], outcome: "issued", claim_id: claimID, binding_id: bindingID,
+            route_issuance_ordinal: 1, effect_ordinal: 1, institutional_request_id: route.payload["institutional_request_id"], url: OPENURL,
+          },
+        });
+        const receipt = await h.port.waitForFrame("institutional_navigated_request");
+        expect(receipt.payload).toMatchObject({ not_dispatched: true, tab_id: tabID, institutional_request_id: route.payload["institutional_request_id"] });
+        expect(h.tabs.snapshot(tabID)?.url).toBe(scaffold);
+        expect(h.tabs.removed).not.toContain(tabID);
+      });
+
+    for (const change of ["move", "scaffold load"] as const)
+      test(`a ${change} during the navigating save rechecks ownership before dispatch`, async () => {
+        const { h, jobID, tabID, bindingID, claimID } = await bindScaffold(false);
+        const route = await h.port.waitForFrame("institutional_route_request");
+        const scaffold = h.tabs.snapshot(tabID)!.url;
+        const save = h.backend.save.bind(h.backend);
+        h.backend.save = async store => {
+          if (store.materializations?.[jobID]?.phase === "navigating") {
+            h.backend.save = save;
+            if (change === "move") {
+              h.tabs.patch(tabID, { windowId: 1, active: false });
+              await h.tabs.onDetached.emit(tabID);
+              await h.tabs.onAttached.emit(tabID);
+            } else {
+              h.tabs.patch(tabID, { url: "about:blank", pendingUrl: scaffold });
+              void h.tabs.onUpdated.emit(tabID, { status: "loading" }, h.tabs.snapshot(tabID)!);
+            }
+          }
+          await save(store);
+        };
+        await h.port.inbound({
+          protocol: "papio-browser/1", type: "institutional_route_response", msg_id: "save_route", job_id: jobID, seq: 5,
+          payload: {
+            request_id: route.payload["request_id"], outcome: "issued", claim_id: claimID, binding_id: bindingID,
+            route_issuance_ordinal: 1, effect_ordinal: 1, institutional_request_id: route.payload["institutional_request_id"], url: OPENURL,
+          },
+        });
+        const receipt = await h.port.waitForFrame("institutional_navigated_request");
+        expect(receipt.payload["not_dispatched"] === true).toBe(change === "move");
+        expect(h.tabs.updates.some(update => update.id === tabID && update.properties.url === OPENURL)).toBe(change !== "move");
+        expect(h.tabs.snapshot(tabID)?.url).toBe(change === "move" ? scaffold : OPENURL);
+      });
+
+    test("only confirmed absence replaces the waiting scaffold", async () => {
+      const { h, tabID, jobID } = await bindScaffold(true);
+      const get = h.tabs.get.bind(h.tabs);
+      h.tabs.get = async id => {
+        if (id === tabID) throw new Error("temporary browser failure");
+        return get(id);
+      };
+      const before = h.timers.length;
+      await h.idle!.set("active");
+      expect(h.backend.store.materializations?.[jobID]).toMatchObject({ phase: "bound", tab_id: tabID });
+      expect(h.frames().some(frame => frame.type === "institutional_route_request")).toBe(false);
+      const retry = h.timers.slice(before).find(timer => timer.ms === 1_000)!;
+      h.tabs.get = get;
+      h.tabs.forget(tabID);
+      const offset = h.port.posted.length;
+      h.clock.now += retry.ms;
+      await retry.fn();
+      const bind = await h.port.waitForFrame("institutional_bind_request", offset);
+      expect(bind.payload["tab_id"]).not.toBe(tabID);
+      expect(heldCandidateClaims(h)).toBe(1);
+    });
+
+    test("sign-out during a queued lookup preserves the original 45-second fallback", async () => {
+      const { h } = await returned();
+      await finishReceiptDownload(h, 901, filename);
+      await h.port.inbound({ protocol: "papio-browser/1", type: "ack", msg_id: "fallback_adoption", job_id: owner, seq: 4, payload: {} });
+      await settle();
+      const before = h.timers.length;
+      await offerRequiringAuth(h, peer, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+      const fallback = h.timers.slice(before).find(timer => timer.ms === 45_000)!;
+      const query = h.tabs.query.bind(h.tabs);
+      let signedOut = false;
+      h.tabs.query = async options => {
+        if (!signedOut && Object.keys(options).length === 0) {
+          signedOut = true;
+          await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+        }
+        return query(options);
+      };
+      h.clock.now += 10_000;
+      await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+      await settle();
+      expect(signedOut).toBe(true);
+      await h.idle!.set("active");
+      expect(findByJob(h.backend.store, peer)).toMatchObject({ status: "queued", tab_id: -1 });
+      h.clock.now += 35_000;
+      await fallback.fn();
+      await settle();
+      expect(trackedTab(h, peer)).toBeGreaterThanOrEqual(0);
+      expect(h.tabs.created).toHaveLength(2);
+    });
+  });
 
   test("the drive queue fences a pass earned during its idle read through the tab lookup", async () => {
     const { h } = await returned();
@@ -38241,6 +38500,144 @@ describe("delegated presence after a sign-in download", () => {
     expect(h.frames().filter(frame => frame.type === "institutional_route_request")).toHaveLength(2);
     expect(h.tabs.snapshot(tabID)?.url).toBe(scaffold);
   });
+
+  test("a direct route issued to an earlier holder generation is returned after re-promotion", async () => {
+    const { jobID, candidateID, claimID, bindingID } = HELD_CANDIDATE;
+    const tabID = 911;
+    const scaffold = `chrome-extension://test/dist/materialize.html#${bindingID}`;
+    const h = makeHarness({
+      ...emptyStore(),
+      activeJobs: [{
+        ...materializationActiveJob(jobID), provider_hosts: OPEN_AUTH_OFFER_HOSTS, tab_id: tabID, requires_auth: false,
+      }],
+      materializations: {
+        [jobID]: {
+          job_id: jobID, candidate_id: candidateID, materialization_kind: "browser_tab",
+          candidate_expires_at: "2030-01-01T00:00:00Z", phase: "bound", tab_id: tabID,
+          binding_id: bindingID, claim_id: claimID, lease_until: "2030-01-01T00:05:00Z", browser_holder_generation: 1,
+        },
+      },
+    }, { idle: true });
+    h.tabs.seed({ id: tabID, url: scaffold, active: false });
+    await h.bridge.start();
+    await h.port.inbound(hello());
+    await drainReconcileRequests(h);
+    const request = await h.port.waitForFrame("institutional_route_request");
+    const tuple = {
+      claim_id: claimID, binding_id: bindingID, route_issuance_ordinal: 1, effect_ordinal: 1,
+      institutional_request_id: request.payload["institutional_request_id"],
+    };
+    const lookup = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const get = h.tabs.get.bind(h.tabs);
+    h.tabs.get = async id => {
+      if (id === tabID) {
+        h.tabs.get = get;
+        lookup.resolve();
+        await resume.promise;
+      }
+      return get(id);
+    };
+    await h.port.inbound({
+      protocol: "papio-browser/1", type: "institutional_route_response", msg_id: "earlier_route", job_id: jobID, seq: 5,
+      payload: { ...tuple, request_id: request.payload["request_id"], outcome: "issued", requires_auth: false, url: OPENURL },
+    });
+    await lookup.promise;
+    // The new holder's reconciliation stays unanswered, so the job is unchanged.
+    await h.port.inbound(sessionBusyError());
+    await h.port.inbound(hello(2));
+    await settle();
+    expect(h.backend.store.materializations?.[jobID]?.phase).toBe("route_issued");
+    resume.resolve();
+    const unused = await h.port.waitForFrame("institutional_navigated_request");
+    expect(unused.payload).toMatchObject({ ...tuple, tab_id: tabID, not_dispatched: true });
+    expect(h.tabs.snapshot(tabID)?.url).toBe(scaffold);
+    expect(h.tabs.navigations).toEqual([]);
+  });
+
+  for (const boundary of ["route_issued", "live run", "navigating", "navigated"] as const)
+    test(`a new holder generation reconciles ${boundary} without losing or inventing proof of non-dispatch`, async () => {
+      const phase = boundary === "live run" ? "route_issued" : boundary;
+      const { jobID, candidateID, claimID, bindingID } = HELD_CANDIDATE;
+      const tabID = 909;
+      const tuple = {
+        claim_id: claimID, binding_id: bindingID, tab_id: tabID, institutional_request_id: "issued_request_01",
+        route_issuance_ordinal: 7, effect_ordinal: 4,
+      };
+      const h = makeHarness({
+        ...emptyStore(),
+        activeJobs: [{ ...materializationActiveJob(jobID), tab_id: tabID, requires_auth: true }],
+        materializations: {
+          [jobID]: {
+            ...tuple, job_id: jobID, candidate_id: candidateID, materialization_kind: "browser_tab",
+            candidate_expires_at: "2030-01-01T00:00:00Z", phase, lease_until: "2030-01-01T00:05:00Z",
+            browser_holder_generation: 1, expected_effect_ordinal: 3,
+          },
+        },
+      }, { idle: true });
+      h.idle!.state = "idle";
+      h.tabs.seed({ id: tabID, active: false, url: phase === "route_issued"
+        ? `chrome-extension://test/dist/materialize.html#${bindingID}` : OPENURL });
+      await h.bridge.start();
+      // A reconnect can reach the same worker while the original run
+      // is still between the issuance save and its dispatch decision.
+      const run = Promise.withResolvers<void>();
+      if (boundary === "live run") Reflect.get(h.bridge, "materializationRuns").set(jobID, run.promise);
+      await h.port.inbound(hello(2));
+      const reconcile = await h.port.waitForFrame("institutional_reconcile_request");
+      await h.port.inbound(nativeResult("institutional_reconcile_response", {
+        request_id: reconcile.payload["request_id"], outcome: "reconciled",
+      }));
+      await settle();
+      run.resolve();
+      expect(h.backend.store.materializations?.[jobID]).toBeUndefined();
+      const reports = h.frames().filter(frame => frame.type === "institutional_navigated_request");
+      if (boundary === "route_issued") {
+        expect(h.backend.store.unusedInstitutionalRoutes?.[jobID]).toEqual(tuple);
+        expect(reports).toHaveLength(1);
+        expect(reports[0]!.payload).toMatchObject({ ...tuple, not_dispatched: true });
+      } else {
+        expect(h.backend.store.unusedInstitutionalRoutes?.[jobID]).toBeUndefined();
+        expect(reports.some(frame => frame.payload["not_dispatched"])).toBe(false);
+      }
+      expect(h.frames().some(frame => frame.type === "institutional_route_request")).toBe(false);
+    });
+
+  for (const busyFirst of [true, false])
+    test(`a stale refusal ${busyFirst ? "after" : "before"} session_busy preserves the receipt until promotion`, async () => {
+      const { jobID, claimID, bindingID } = HELD_CANDIDATE;
+      const tuple = {
+        claim_id: claimID, binding_id: bindingID, tab_id: 910, institutional_request_id: "demoted_request_01",
+        route_issuance_ordinal: 3, effect_ordinal: 2,
+      };
+      const h = makeHarness({ ...emptyStore(), unusedInstitutionalRoutes: { [jobID]: tuple } });
+      await h.bridge.start();
+      await h.port.inbound(hello());
+      const report = await h.port.waitForFrame("institutional_navigated_request");
+      if (busyFirst) await h.port.inbound(sessionBusyError());
+      await h.port.inbound({
+        protocol: "papio-browser/1", type: "institutional_navigated_response", msg_id: "demoted_stale", job_id: jobID, seq: 7,
+        payload: {
+          request_id: report.payload["request_id"], outcome: "stale",
+          ...(!busyFirst ? { detail: "only the current holder can return an unused route" } : {}),
+        },
+      });
+      await settle();
+      if (!busyFirst) await h.port.inbound(sessionBusyError());
+      expect(h.backend.store.unusedInstitutionalRoutes?.[jobID]).toEqual(tuple);
+      const before = h.port.posted.length;
+      await h.port.inbound(hello(3));
+      const replay = await h.port.waitForFrame("institutional_navigated_request", before);
+      expect(replay.payload).toMatchObject({ ...tuple, not_dispatched: true });
+      await h.port.inbound({
+        protocol: "papio-browser/1", type: "institutional_navigated_response", msg_id: "historical_stale", job_id: jobID, seq: 8,
+        payload: { request_id: replay.payload["request_id"], outcome: "stale", detail: "unused route is not current" },
+      });
+      await settle();
+      expect(h.backend.store.unusedInstitutionalRoutes).toBeUndefined();
+      expect(h.frames().some(frame => frame.type === "institutional_route_request")).toBe(false);
+      expect(h.tabs.created).toHaveLength(0);
+    });
 
   test("an absent permit on a lost request leaves the same key for a gated retry", async () => {
     const { jobID, candidateID, claimID, bindingID } = HELD_CANDIDATE;

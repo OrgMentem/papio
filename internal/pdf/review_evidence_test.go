@@ -65,10 +65,15 @@ func TestReviewEvidenceBundleByline(t *testing.T) {
 		{"DOI in references after abstract", title + "\nAda Marlowe\nAbstract  Private text\nReferences\n" + id, ""},
 		{"only in bibliography", "Bibliography:\n" + article, ""},
 		{"only under numbered references", "3. References\n" + article, ""},
+		{"only under section references", "Section 6: References\n" + article, ""},
+		{"only under selected references", "3. SELECTED REFERENCES:\n" + article, ""},
+		{"only under qualified references", "Notes and References\n" + article, ""},
+		{"only under qualified bibliography", "Bibliography (continued)\n" + article, ""},
 		{"only after wide gap", "Journal name  Works cited:\t" + article, ""},
 		{"DOI only in references", title + "\n" + names + "\nReferences\n" + id, ""},
 		{"wrong authors", title + "\nBen Thistlewood\n" + id, ""},
 		{"different subtitle", title + ": an update\n" + names + "\n" + id, ""},
+		{"wrapped subtitle", title + ":\nA Replication\n" + names + "\n" + id, ""},
 		{"supplement", "Supplementary information\n" + article, ""},
 		{"second correction", "Erratum\n" + article, ""},
 		{"competing DOI", "10.1000/other\n" + article, ""},
@@ -315,6 +320,35 @@ func TestReviewEvidenceForeignYear(t *testing.T) {
 				t.Fatalf("foreign DOI evidence: %+v", got)
 			}
 		})
+	}
+}
+
+func TestReviewEvidenceSectionWordsInTitle(t *testing.T) {
+	for _, section := range []struct{ heading, subject string }{
+		{"Abstract", "Abstract Art"},
+		{"References", "Bibliographic References"},
+		{"Keywords", "Search Keywords"},
+		{"Keyword", "Keyword Selection"},
+	} {
+		title := "The Economics of " + section.subject
+		target := work.Work{Title: title, Authors: []string{"Ada Marlowe"}, Year: 2002, DOI: "10.1000/request"}
+		for _, tc := range []struct {
+			front string
+			agree bool
+		}{
+			{title + "\nAda Marlowe\n2005", true},
+			{"The Economics of\n" + section.subject + "\nAda Marlowe\n2005", true},
+			{title + "\nBen Thistlewood\n" + section.heading + ": Ada Marlowe 2005", false},
+			{section.heading + "\n" + title + "\nAda Marlowe\n2005", false},
+		} {
+			text := tc.front + "\nDOI: 10.1000/other\n"
+			report := ValidationReport{Text: TextReport{Excerpt: text}, Identity: MatchIdentity(text, target)}
+			got := ReviewEvidence(target, report, CheckConclusiveIdentityOf(text, target, []string{target.DOI}))
+			if got.Reason != "foreign_doi" || (got.FoundYears == "2005") != tc.agree ||
+				strings.Contains(got.Detail, "author name match") != tc.agree || strings.Contains(got.Detail, "different year") != tc.agree {
+				t.Errorf("%q: %+v", tc.front, got)
+			}
+		}
 	}
 }
 

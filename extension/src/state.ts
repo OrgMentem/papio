@@ -551,7 +551,7 @@ const MATERIALIZATION_TRANSITIONS: Readonly<
     "navigated",
     "failed",
   ],
-  scaffold_lost: ["route_issued", "navigating"],
+  scaffold_lost: ["bound", "route_issued", "navigating"],
   bound: ["claimed"],
   route_prepared: ["bound"],
   route_issued: ["bound"],

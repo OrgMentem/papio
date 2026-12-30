@@ -59,12 +59,12 @@ const institutionalPermitEvidence = `e.job_id=p.job_id AND (
 		 AND json_extract(e.detail_json,'$.binding_id')=p.binding_id
 		 AND json_extract(e.detail_json,'$.effect_ordinal')=p.effect_ordinal))))`
 
-// A bound scaffold may have several consumed ordinals. Only an explicit,
-// uncontested return for EVERY permit makes that history safe to retire or
-// reissue. A replacement tab need not have the tab ID of an earlier return.
+// Every permit needs an uncontested unused return. A historical return leaves
+// the claim route_issued: expiry can retire it, but acquisition still requires
+// bound. A replacement tab need not have the tab ID of an earlier return.
 const noSpentInstitutionalPermit = `NOT EXISTS (
 	SELECT 1 FROM effect_permits p WHERE p.claim_id=m.id
-	AND (m.phase<>'bound' OR p.binding_id<>m.binding_id
+	AND (m.phase NOT IN ('bound','route_issued') OR p.binding_id<>m.binding_id
 	 OR p.status<>'settled' OR NOT (
 		SELECT count(*)=1 AND min(e.kind='browser.institutional_effect_result'
 		 AND json_extract(e.detail_json,'$.outcome') IS 'unused'
@@ -90,7 +90,7 @@ func institutionalPermitReturned(ctx context.Context, tx *sql.Tx, permitID strin
 
 // ReturnUnusedInstitutionalRoute accepts the current holder's explicit proof
 // that it never dispatched this route. Only a current claim can return to
-// bound. After cancellation or reconnect, commit the exact result but report
+// bound. After cancellation, reconnect or expiry, commit the exact result but report
 // stale: neither the old request nor the binding gains authority.
 func (js *Store) ReturnUnusedInstitutionalRoute(ctx context.Context, id EffectPermitIdentity, generation, routeOrdinal, tabID int64) error {
 	if id.Kind != Institutional || id.validate() != nil || generation < 0 || routeOrdinal < 1 || tabID < 0 {
@@ -150,13 +150,20 @@ func (js *Store) ReturnUnusedInstitutionalRoute(ctx context.Context, id EffectPe
 		return err
 	}
 	historical := closed || generation != permit.BrowserHolderGeneration
+	if !historical {
+		// Expiry removes authority, but does not excuse a changed tab.
+		if permit.Status != Settled && !sameTab {
+			return ErrEffectPermitStale
+		}
+		historical = !leased || (permit.LeaseUntil != nil && store.FormatTime(*permit.LeaseUntil) <= now)
+	}
 	if historical {
 		// Empty reconciliation can race a saved receipt on reconnect. Only
 		// the explicit receipt can settle it, never the empty observation.
 		if permit.Status != Held && permit.Status != UnknownCompletion {
 			return ErrEffectPermitStale
 		}
-	} else if !leased || (permit.Status != Settled && (permit.Status != Held || !sameTab)) {
+	} else if permit.Status != Settled && permit.Status != Held {
 		return ErrEffectPermitStale
 	}
 	result := EffectPermitEvent{Kind: "browser.institutional_effect_result", Detail: map[string]any{

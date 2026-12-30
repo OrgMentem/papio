@@ -1459,6 +1459,8 @@ export interface BridgeDeps {
       lastFocusedWindow?: boolean;
     }): Promise<TabInfo[]>;
     onRemoved: Listenable<[number]>;
+    onDetached?: Listenable<[number]>;
+    onAttached?: Listenable<[number]>;
     /** ADR-0013 privileges the focused tab: an activation with no matching
      * navigation event is still evidence the operator is looking at that
      * origin's resolver page. */
@@ -5438,10 +5440,12 @@ export class Bridge {
     surfaceFallback: boolean,
     onTabMaterialized?: (tabID: number) => void,
     allowed?: () => boolean,
+    onPlacement?: (container: NonNullable<SurfaceBirthRecord["container"]>) => void,
   ): Promise<number | undefined> {
     let materialized: number | undefined;
-    const report = (tabID: number): void => {
+    const report = (tabID: number, windowID?: number): void => {
       materialized = tabID;
+      if (windowID !== undefined) onPlacement?.(windowID);
       onTabMaterialized?.(tabID);
     };
     const surface = await this.handoffSurface();
@@ -5472,7 +5476,9 @@ export class Bridge {
       );
       this.workTabChain = opened.catch(() => undefined);
       try {
-        return await opened;
+        const tabID = await opened;
+        if (tabID !== undefined && this.deps.tabs.group) onPlacement?.("group");
+        return tabID;
       } catch (e) {
         console.error("papio: tab-group handoff incomplete", e);
         return materialized;
@@ -7303,7 +7309,7 @@ export class Bridge {
   private async openWorkWindowTab(
     url: string,
     visible: boolean,
-    onTabMaterialized?: (tabID: number) => void,
+    onTabMaterialized?: (tabID: number, windowID?: number) => void,
     allowed?: () => boolean,
   ): Promise<number | undefined> {
     const windows = this.deps.windows;
@@ -7323,7 +7329,7 @@ export class Bridge {
             windowId: existing,
           })
         ).id;
-        if (tabID !== undefined) onTabMaterialized?.(tabID);
+        if (tabID !== undefined) onTabMaterialized?.(tabID, existing);
         return tabID;
       } catch {
         // Window closed by the user (or the tab create raced its closing):
@@ -7337,7 +7343,7 @@ export class Bridge {
       state: visible ? "normal" : "minimized",
     });
     const tabID = created.tabs?.find((tab) => tab.id !== undefined)?.id;
-    if (tabID !== undefined) onTabMaterialized?.(tabID);
+    if (tabID !== undefined) onTabMaterialized?.(tabID, created.id);
     // macOS Firefox often ignores `state`/`focused` at creation time
     // (bugzilla 1271047): the "minimized" work window arrives front and
     // center. Re-asserting the state after creation is the reliable form.
@@ -11916,6 +11922,22 @@ export class Bridge {
       features.includes(INSTITUTIONAL_MATERIALIZATION_FEATURE) && features.includes(EFFECT_PERMIT_FEATURE);
   }
 
+  /** A worker can stop after saving the grant but before saving its return.
+   * Only an orphaned route_issued record proves dispatch never began.
+   * A live run still owns the decision, even during a new handshake. */
+  private recoverIssuedRoute(jobID: string): Promise<void> | undefined {
+    const issued = this.materializationCorrelation(jobID);
+    if (issued?.phase !== "route_issued" || this.materializationRuns.has(jobID) ||
+        this.store.unusedInstitutionalRoutes?.[jobID] || this.cancelledMaterializationJobs.has(jobID) ||
+        !issued.claim_id || !issued.binding_id || issued.tab_id < 0 || !issued.route_issuance_ordinal ||
+        !issued.effect_ordinal || !issued.institutional_request_id) return;
+    return this.returnUnusedRoute(jobID, {
+      claim_id: issued.claim_id, binding_id: issued.binding_id, tab_id: issued.tab_id,
+      route_issuance_ordinal: issued.route_issuance_ordinal, effect_ordinal: issued.effect_ordinal,
+      institutional_request_id: issued.institutional_request_id,
+    });
+  }
+
   /** Only the run that has not called tabs.update can make this receipt.
    * Save it independently of the job: cancellation can remove the scaffold
    * while storage or the native reply is outstanding. */
@@ -11956,6 +11978,8 @@ export class Bridge {
         this.unusedRouteReturns.has(route)) return;
     this.unusedRouteReturns.add(route);
     try {
+      const port = this.portGeneration;
+      const holder = this.lastKnownBrowserHolderGeneration;
       const response = await this.requestMaterializationResponse(
         "institutional_navigated_request", "institutional_navigated_response",
         { ...route, not_dispatched: true }, jobID,
@@ -11963,7 +11987,13 @@ export class Bridge {
       );
       if (this.store.unusedInstitutionalRoutes?.[jobID] !== route) return;
       const outcome = response?.payload["outcome"];
-      if (outcome !== "unused" && outcome !== "stale" && outcome !== "not_eligible") {
+      // A demoted session gets stale without settling the permit. The
+      // refusal can precede session_busy. Never use it to retire a receipt
+      // or retry the acquisition, even if another hello has since arrived.
+      if (!this.unusedRouteNegotiated()) return;
+      if (port !== this.portGeneration || holder !== this.lastKnownBrowserHolderGeneration ||
+          (outcome === "stale" && response?.payload["detail"] === "only the current holder can return an unused route") ||
+          (outcome !== "unused" && outcome !== "stale" && outcome !== "not_eligible")) {
         const delay = Math.min(MATERIALIZATION_RETRY_COOLDOWN_MS, MATERIALIZATION_RETRY_BASE_MS * 2 ** attempt);
         this.deps.setTimeout(() => this.signInEvent(this.sendUnusedRoute(jobID, route, attempt + 1)), delay);
         return;
@@ -12099,13 +12129,17 @@ export class Bridge {
     // is a member of the work window or papio tab group: closeOwnedTab's
     // ownership gate (inWorkWindow || inPapioGroup) would otherwise refuse
     // to ever remove it, even after a fully authorized close.
-    const createdID = await this.openBrokerTab(scaffoldURL, false, undefined, openingAllowed);
+    // Record the broker's placement before publishing the tab ID. A move
+    // during either save must not turn a managed tab into a fallback.
+    let container: SurfaceBirthRecord["container"];
+    const createdID = await this.openBrokerTab(scaffoldURL, false, undefined, openingAllowed,
+      placement => { container = placement; });
     if (createdID === undefined) return { reliable: false };
+    await this.surfaces.ledgerManagedTab(createdID, "materialization", false, jobID, bindingID, container);
     await this.applyMaterialization(jobID, {
       type: "scaffolded",
       tab_id: createdID,
     });
-    await this.surfaces.ledgerManagedTab(createdID, "materialization", false, jobID, bindingID);
     // A new binding for a paper that already had a surface: the earlier
     // attempt's tab (a redrive, a re-offer) is superseded, not kept beside it.
     await this.surfaces.retireSupersededSurfaces(jobID, createdID, bindingID);
@@ -12206,6 +12240,22 @@ export class Bridge {
       return;
     }
     this.scheduleMaterialization(jobID, true);
+  }
+
+  private async scaffoldStatus(tabID: number, bindingID: string): Promise<"owned" | "held" | "missing" | "unreadable"> {
+    let tab: TabInfo;
+    try {
+      tab = await this.deps.tabs.get(tabID);
+    } catch (error) {
+      return isTabAbsenceRejection(error) ? "missing" : "unreadable";
+    }
+    if (tab.pinned || (await this.surfaces.movedOutOfContainer(tab))) {
+      await this.surfaces.cedeOwnedTab(tabID, bindingID, "pinned_or_moved_out");
+      return "held";
+    }
+    const url = this.materializationURL(bindingID);
+    // Chrome can expose the initial scaffold as pending before it commits.
+    return tab.id === tabID && url !== undefined && (tab.pendingUrl || tab.url) === url ? "owned" : "held";
   }
 
   private async runMaterialization(jobID: string, openingAllowed?: () => boolean): Promise<void> {
@@ -12531,6 +12581,14 @@ export class Bridge {
     const currentTabID = correlation.tab_id;
     if (!this.deps.tabs.update || !(this.store.daemonFeatures ?? []).includes(EFFECT_PERMIT_FEATURE))
       return;
+    // The permit belongs to this connection and holder. A demotion and a new
+    // promotion can both finish while this run waits, so holding the slot
+    // again is not proof. An older daemon's hello names no generation; a
+    // later reply can supply the one this claim already carries.
+    const generation = this.portGeneration;
+    const holder = this.lastKnownBrowserHolderGeneration ?? correlation.browser_holder_generation;
+    const sameAuthority = () => this.portGeneration === generation &&
+      (this.lastKnownBrowserHolderGeneration ?? holder) === holder;
     // One route at a time per institution: a scaffold bound while another
     // paper's route has not settled waits for it (wakeSignInSiblings).
     const routeJob = findByJob(this.store, jobID);
@@ -12541,11 +12599,30 @@ export class Bridge {
         current.claim_id === routeClaimID && current.binding_id === routeBindingID && current.tab_id === currentTabID;
     };
     if (!boundHere() || this.store.unusedInstitutionalRoutes?.[jobID]) return;
+    const ownsBinding = () => {
+      const record = this.surfaces.tabLedgerCache?.[String(currentTabID)];
+      return record === undefined ? !this.deps.tabLedger :
+        !surfaceIsCeded(record) && record.binding_id === routeBindingID && record.browser_epoch === this.surfaces.browserEpoch;
+    };
+    // A wake can find the same binding long after the operator took the tab.
+    // Do not acquire (and repeatedly return) permits for that surface.
+    const status = await this.scaffoldStatus(currentTabID, routeBindingID);
+    if (!boundHere() || this.store.unusedInstitutionalRoutes?.[jobID]) return;
+    if (!sameAuthority()) {
+      this.materializationReruns.add(jobID);
+      return;
+    }
+    if (!this.materializationHolder() || this.materializationHeldByControl(jobID)) return;
+    if (status === "missing") {
+      await this.applyMaterialization(jobID, { type: "scaffold_lost" });
+      return;
+    }
+    if (status === "unreadable") return this.retryMaterializationAfterResponseLoss(jobID, "route");
+    if (status !== "owned" || !ownsBinding()) return;
     if (openingAllowed && !openingAllowed()) {
       this.materializationReruns.add(jobID);
       return;
     }
-    const generation = this.portGeneration;
     const canReturnUnused = this.unusedRouteNegotiated();
     const prepared = correlation.institutional_request_id !== undefined && correlation.expected_effect_ordinal !== undefined;
     const institutionalRequestID = prepared ? correlation.institutional_request_id! : this.deps.randomUUID().replace(/-/g, "");
@@ -12565,14 +12642,14 @@ export class Bridge {
     if (trackUnused && pending?.institutional_request_id !== institutionalRequestID) return;
     // Do not cross a reconnect or a revoked pass during the write. No
     // request went out, so there is nothing to report in this case.
-    if (!boundHere() || this.portGeneration !== generation || !this.materializationHolder() ||
+    if (!boundHere() || !sameAuthority() || !this.materializationHolder() ||
         !this.store.daemonFeatures?.includes(INSTITUTIONAL_MATERIALIZATION_FEATURE) ||
         !this.store.daemonFeatures.includes(EFFECT_PERMIT_FEATURE) ||
         (canReturnUnused && !this.unusedRouteNegotiated()) ||
         this.materializationCorrelation(jobID)?.institutional_request_id !== institutionalRequestID ||
         (openingAllowed && !openingAllowed())) {
       if (pending) await this.finishUnusedRoute(jobID, pending);
-      if (boundHere() && (this.portGeneration !== generation || openingAllowed)) this.materializationReruns.add(jobID);
+      if (boundHere() && (!sameAuthority() || openingAllowed)) this.materializationReruns.add(jobID);
       return;
     }
     const routeResponse = await this.requestMaterializationResponse(
@@ -12677,7 +12754,8 @@ export class Bridge {
     if (pending) await this.finishUnusedRoute(jobID, pending, issued);
     else await this.applyMaterialization(jobID, issued);
     const mayDispatch = (phase: "route_issued" | "navigating") =>
-      navigationCurrent(phase) && (!canReturnUnused || this.unusedRouteNegotiated()) &&
+      navigationCurrent(phase) && sameAuthority() && this.materializationHolder() &&
+      (!canReturnUnused || this.unusedRouteNegotiated()) &&
       !this.materializationHeldByControl(jobID) && (!openingAllowed || openingAllowed());
     if (!mayDispatch("route_issued")) return notDispatched();
     // A URL-free candidate first reveals its proxy in this one-use reply.
@@ -12712,8 +12790,25 @@ export class Bridge {
     if (!mayDispatch("route_issued")) return notDispatched();
     if (findByJob(this.store, jobID)?.requires_auth === true) await this.markSignInRoute(jobID);
     if (!mayDispatch("route_issued")) return notDispatched();
+    // Read the tab while the scaffold is still inert. An event invalidates
+    // the snapshot, not necessarily the ownership: Chrome also sends updates
+    // when the initial scaffold finishes loading or its group settles.
+    let touch = this.surfaces.tabTouchVersion(currentTabID);
+    const finalStatus = await this.scaffoldStatus(currentTabID, routeBindingID);
+    if (finalStatus !== "owned" || !ownsBinding() || !mayDispatch("route_issued")) {
+      // A returned permit schedules its own gated retry. Legacy replay
+      // needs a wake to rediscover a missing or temporarily unreadable tab.
+      if (!pending && (finalStatus === "missing" || finalStatus === "unreadable"))
+        this.materializationReruns.add(jobID);
+      return notDispatched();
+    }
     await this.applyMaterialization(jobID, { type: "navigating" });
-    if (!mayDispatch("navigating")) return notDispatched();
+    while (touch !== this.surfaces.tabTouchVersion(currentTabID)) {
+      if (!ownsBinding() || !mayDispatch("navigating")) return notDispatched();
+      touch = this.surfaces.tabTouchVersion(currentTabID);
+      if (await this.scaffoldStatus(currentTabID, routeBindingID) !== "owned") return notDispatched();
+    }
+    if (!ownsBinding() || !mayDispatch("navigating")) return notDispatched();
     const activeDrive = findByJob(this.store, jobID);
     if (activeDrive?.tab_id === currentTabID && activeDrive.generic_drive_epoch !== undefined) {
       // Register synchronously before dispatch: completion can beat the ack.
@@ -12783,19 +12878,9 @@ export class Bridge {
     // a real browser tab to bind, and a pending session that cannot claim would
     // leave that tab orphaned with nothing to attach it to.
     if (!this.materializationHolder() || this.store.unusedInstitutionalRoutes?.[jobID]) return;
-    // A worker can stop after saving the grant but before saving its
-    // return. Only route_issued proves dispatch never began. Never infer
-    // this from a tab URL or a navigating record.
-    const issued = this.materializationCorrelation(jobID);
-    if (issued?.phase === "route_issued" && !this.materializationRuns.has(jobID) &&
-        !this.cancelledMaterializationJobs.has(jobID) && this.unusedRouteNegotiated() &&
-        issued.claim_id && issued.binding_id && issued.tab_id >= 0 && issued.route_issuance_ordinal &&
-        issued.effect_ordinal && issued.institutional_request_id) {
-      return this.returnUnusedRoute(jobID, {
-        claim_id: issued.claim_id, binding_id: issued.binding_id, tab_id: issued.tab_id,
-        route_issuance_ordinal: issued.route_issuance_ordinal, effect_ordinal: issued.effect_ordinal,
-        institutional_request_id: issued.institutional_request_id,
-      });
+    if (this.unusedRouteNegotiated()) {
+      const recovery = this.recoverIssuedRoute(jobID);
+      if (recovery) return recovery;
     }
     // Signed adapter control: scaffold, claim and navigation are autonomous
     // effects. Remember the job; onControlChanged re-schedules it.
@@ -15846,6 +15931,9 @@ export class Bridge {
       this.viewerRules.noteViewerRuleTabRemoved(tabID);
       return this.onTabRemoved(tabID);
     });
+    // Moving an inactive tab between windows need not activate or update it.
+    this.deps.tabs.onDetached?.addListener(tabID => this.surfaces.touchTab(tabID));
+    this.deps.tabs.onAttached?.addListener(tabID => this.surfaces.touchTab(tabID));
     this.deps.tabs.onActivated.addListener(({ tabId }) => {
       this.surfaces.touchTab(tabId);
       this.signInEvent(this.signIn.tabActivated(tabId));
@@ -19040,7 +19128,8 @@ export class Bridge {
             stopPass("effect_lane");
             return;
           }
-          this.queuedHandoffTimers.delete(queued.job_id);
+          // Keep the original deadline if a borrowed pass ends during lookup.
+          const timer = this.queuedHandoffTimers.get(queued.job_id);
           let tabID: number | undefined;
           try {
             tabID = await this.openManagedTab({
@@ -19064,6 +19153,8 @@ export class Bridge {
             );
             continue;
           }
+          if (timer && this.queuedHandoffTimers.get(queued.job_id) === timer)
+            this.queuedHandoffTimers.delete(queued.job_id);
           this.beginProviderDrive(queued.job_id);
           await this.update((s) =>
             patchJob(s, queued.job_id, {
@@ -20162,6 +20253,13 @@ export class Bridge {
             await this.ready;
             for (const [jobID, route] of Object.entries(this.store.unusedInstitutionalRoutes ?? {}))
               if (!this.materializationRuns.has(jobID)) this.signInEvent(this.sendUnusedRoute(jobID, route));
+            // Reconciliation omits bindings from an earlier holder generation.
+            // Save the proof before it can remove the only copy of the tuple.
+            for (const [jobID, entry] of Object.entries(this.store.materializations ?? {})) {
+              if (entry.phase === "route_issued" && (this.unusedRouteNegotiated() ||
+                  (typeof ackHolderGeneration === "number" && entry.browser_holder_generation !== ackHolderGeneration)))
+                await this.recoverIssuedRoute(jobID);
+            }
             await this.reconcileMaterializationTabs();
             for (const [jobID, entry] of Object.entries(
               this.store.materializations ?? {},
@@ -31194,6 +31292,8 @@ function realDeps(): BridgeDeps {
       sendMessage: (tabID, message) => chrome.tabs.sendMessage(tabID, message),
       onUpdated: { addListener: (cb) => chrome.tabs.onUpdated.addListener(cb) },
       onRemoved: { addListener: (cb) => chrome.tabs.onRemoved.addListener(cb) },
+      onDetached: { addListener: (cb) => chrome.tabs.onDetached.addListener(cb) },
+      onAttached: { addListener: (cb) => chrome.tabs.onAttached.addListener(cb) },
       onCreated: { addListener: (cb) => chrome.tabs.onCreated.addListener(cb) },
       onActivated: {
         addListener: (cb) => chrome.tabs.onActivated.addListener(cb),

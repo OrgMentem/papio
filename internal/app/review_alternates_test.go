@@ -13,6 +13,7 @@ import (
 	"papio/internal/job"
 	"papio/internal/pdf"
 	"papio/internal/resolver"
+	"papio/internal/resolvers/libkey"
 	"papio/internal/work"
 )
 
@@ -147,6 +148,61 @@ func TestReviewAlternates(t *testing.T) {
 				if _, err := os.Stat(f.TempPath); !os.IsNotExist(err) {
 					t.Fatalf("unexpected quarantine file %s: %v", f.TempPath, err)
 				}
+			}
+		})
+	}
+}
+
+func TestTemporaryLandingFailureBeforeReviewHops(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		review      bool
+		sibling     bool
+		wantState   string
+		wantHops    int
+		wantLookups int
+	}{
+		{"review tries sibling", true, true, job.StateReady, 1, 0},
+		{"review tries LibKey after sibling miss", true, false, job.StateReady, 1, 1},
+		{"retry precedes both hops without review", false, true, job.StateRetryWait, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := resolvedLookup(libkey.InstitutionResolution{OpenCandidate: libKeyOpenCandidate()})
+			svc, jobs := newLibKeyService(t, config.ModeDelegated, router)
+			primary := primaryCandidate()
+			primary.Landing = "https://publisher.example/article"
+			adapter := &fakeSiblingResolver{
+				fakeResolver: fakeResolver{name: primary.Source, cands: []resolver.Candidate{primary}},
+			}
+			if tc.sibling {
+				adapter.siblings = []resolver.Candidate{siblingCandidate()}
+			}
+			svc.Resolvers = []ResolverEntry{{Adapter: adapter, Policy: config.Source{Enabled: true}}}
+			reader := &fakeLandingReader{err: &resolver.TemporaryError{
+				Err: &fetch.Error{Class: fetch.ClassRetryable, HTTPStatus: 503},
+			}}
+			svc.LandingReader = reader
+			var downloads int
+			if tc.review {
+				svc.Fetch = fakeDownload(&downloads)
+				svc.Validate = func(ctx context.Context, path, mime string, target work.Work) (pdf.ValidationReport, error) {
+					report, err := passValidation()(ctx, path, mime, target)
+					if downloads == 1 {
+						report.Identity = pdf.IdentityDecision{Result: pdf.IdentityReview}
+					}
+					return report, err
+				}
+			} else {
+				// A missing file permits landing recovery. A blocked request
+				// would bypass the landing and never exercise the 503.
+				svc.Fetch = func(context.Context, resolver.Candidate, string) (fetch.Result, error) {
+					return fetch.Result{}, &fetch.Error{Class: fetch.ClassInvalid, HTTPStatus: 404}
+				}
+			}
+			got := processOne(t, svc, jobs)
+			if got.State != tc.wantState || reader.calls != 1 || len(adapter.hopRequests) != tc.wantHops || len(router.asked) != tc.wantLookups {
+				t.Fatalf("state=%s landing reads=%d sibling hops=%d LibKey lookups=%d; want %s/1/%d/%d",
+					got.State, reader.calls, len(adapter.hopRequests), len(router.asked), tc.wantState, tc.wantHops, tc.wantLookups)
 			}
 		})
 	}

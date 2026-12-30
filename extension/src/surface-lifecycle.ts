@@ -342,7 +342,7 @@ export class SurfaceLifecycle {
         findByTab(this.ctx.store(), tabID) !== undefined)
     )
       return false;
-    // Captured before the first await below: any onActivated/onUpdated
+    // Captured before the first await below: any activation, update or move
     // listener that fires while the fresh tabs.get is in flight bumps this
     // tab's touch epoch synchronously (bindListeners), so a transient
     // activate-then-revert invisible to the fresh get's active/pinned
@@ -359,7 +359,8 @@ export class SurfaceLifecycle {
       if (
         base === undefined ||
         typeof tab.url !== "string" ||
-        (await this.operatorIsViewing(tab))
+        (await this.operatorIsViewing(tab)) ||
+        (await this.movedOutOfContainer(tab))
       )
         return false;
       try {
@@ -407,9 +408,11 @@ export class SurfaceLifecycle {
     // reconcile pass asks again once the tab has settled. A job that took
     // the tab back during the awaits above (a re-offer reusing it) keeps it:
     // removing a tracked tab is what onTabRemoved reads as a cancellation.
+    const current = this.tabLedgerCache?.[String(tabID)];
     if (
       (this.tabTouchEpoch.get(tabID) ?? 0) !== epochAtStart ||
-      this.isManualViewer(tabID, this.tabLedgerCache?.[String(tabID)]) ||
+      (materializationCleanup && (tab.pinned || (current && surfaceIsCeded(current)))) ||
+      this.isManualViewer(tabID, current) ||
       (!materializationCleanup && findByTab(this.ctx.store(), tabID) !== undefined) ||
       (unledgeredContainer && this.tabLedgerCache?.[String(tabID)] !== undefined)
     )
@@ -420,6 +423,20 @@ export class SurfaceLifecycle {
       return false;
     }
     return true;
+  }
+
+  /** Whether a scaffold left the container papio placed it in. A later work
+   * window and any papio group still count as papio's, so a replaced window
+   * or a group merge is not a move. Without a recorded container there is no
+   * evidence, and the answer is no. */
+  async movedOutOfContainer(tab: TabInfo): Promise<boolean> {
+    const container = this.tabLedgerCache?.[String(tab.id)]?.container;
+    if (container === undefined || tab.windowId === undefined) return false;
+    const { workWindowID, handoffGroupID } = this.ctx.store();
+    if (tab.windowId === container || tab.windowId === workWindowID) return false;
+    return tab.groupId === undefined || tab.groupId < 0 ||
+      (tab.groupId !== handoffGroupID &&
+        (await this.ctx.knownHandoffGroup(tab.groupId, tab.windowId)) === undefined);
   }
 
   /** Whether the operator is looking at this tab right now: it is the
@@ -607,6 +624,7 @@ export class SurfaceLifecycle {
     privateSurface = false,
     jobID?: string,
     bindingID?: string,
+    container?: SurfaceBirthRecord["container"],
   ): Promise<void> {
     if (this.deps.tabLedger === undefined) return;
     let tab: TabInfo;
@@ -621,6 +639,13 @@ export class SurfaceLifecycle {
     // is live exactly now: a worker restart erases claimGrants, and an owner
     // that closes afterwards can only report owner_closed from this record.
     const claim = jobID === undefined ? undefined : this.durableClaimIdentity(jobID);
+    if (purpose === "materialization" && container === undefined) {
+      if (tab.windowId !== undefined && tab.windowId === this.ctx.store().workWindowID)
+        container = tab.windowId;
+      else if (tab.groupId !== undefined && tab.groupId >= 0 &&
+          (await this.ctx.knownHandoffGroup(tab.groupId, tab.windowId)) !== undefined)
+        container = "group";
+    }
     await this.runTabLedgerTransaction(async (ledger) => {
       const key = String(tabID);
       const existing = ledger[key];
@@ -642,6 +667,7 @@ export class SurfaceLifecycle {
         extension_generation: this.deps.manifestVersion,
         created_at: this.deps.now(),
         ...(originDigest === undefined ? {} : { origin_digest: originDigest }),
+        ...(container === undefined ? {} : { container }),
         ...(jobID === undefined ? {} : { job_id: jobID }),
         ...(claim === undefined ? {} : { claim }),
       };
@@ -1358,8 +1384,12 @@ export class SurfaceLifecycle {
     const current = this.ctx.store().workWindowID;
     if (current !== undefined && owned.some((tab) => tab.windowId === current))
       return;
+    // A scaffold outside its recorded container names the operator's window.
     const adopted = adoptable
-      ? owned.find((tab) => tab.windowId !== undefined)?.windowId
+      ? owned.find((tab) => {
+          const container = ledger[String(tab.id)]?.container;
+          return tab.windowId !== undefined && (container === undefined || container === tab.windowId);
+        })?.windowId
       : undefined;
     if (adopted !== current) {
       await this.ctx.update((s) => {
@@ -1828,6 +1858,10 @@ export class SurfaceLifecycle {
    * own async handlers ever run. See tabTouchEpoch. */
   touchTab(tabID: number): void {
     this.tabTouchEpoch.set(tabID, (this.tabTouchEpoch.get(tabID) ?? 0) + 1);
+  }
+
+  tabTouchVersion(tabID: number): number {
+    return this.tabTouchEpoch.get(tabID) ?? 0;
   }
 
   /** The tab is gone: its touch counter goes with it. */

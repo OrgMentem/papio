@@ -228,6 +228,39 @@ func recoveryCover(page string) bool {
 	return strings.ContainsRune(page, unicode.ReplacementChar) && strings.Trim(page, " \t\r\n\ufeff\ufffd") == ""
 }
 
+// Keep byte offsets in the original text for both recovery and review.
+// Qualifiers can precede or follow a reference heading. Match whole
+// words, not substrings in identifiers or words such as "preferences".
+func reviewReferenceStart(window, reviewTitle string) int {
+	// A column gap or a line break can separate the two words of a heading.
+	var previous string
+	return reviewSectionStart(window, reviewTitle, func(run string) bool {
+		run = strings.ToLower(strings.TrimLeft(run, spaceCutset+zeroWidthCutset+"0123456789.():[]"))
+		contents, _, _ := strings.Cut(run, ":")
+		if contentsHeadings[strings.TrimSpace(strings.TrimSuffix(contents, "."))] {
+			return true
+		}
+		for word := range strings.FieldsFuncSeq(run, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}) {
+			switch word {
+			case "references", "bibliography":
+				return true
+			case "list":
+				if previous == "reference" {
+					return true
+				}
+			case "cited":
+				if previous == "works" || previous == "literature" {
+					return true
+				}
+			}
+			previous = word
+		}
+		return false
+	})
+}
+
 // RecoveryFrontCompatible checks the article page and its embedded
 // identifiers for conflicts. A cover can quote the entire citation, but
 // neither a second cover nor OCR of the first can stand in for the article.
@@ -240,7 +273,7 @@ func RecoveryFrontCompatible(page string, metadata MetadataFields, target work.W
 	if conflict || !cleanRecoveryPage(page, want) {
 		return false
 	}
-	end := reviewReferenceStart(page)
+	end := reviewReferenceStart(page, "")
 	body := page[:end]
 	if end < len(page) {
 		// Reflow can move the citation above its heading. Require
@@ -338,7 +371,7 @@ func (r *ValidationReport) acceptNative(raw string, target work.Work, opt Valida
 	if strings.TrimSpace(leaf) == "" || !complete && len(raw) > len(text.Excerpt) {
 		return false
 	}
-	leaf = leaf[:reviewReferenceStart(leaf)]
+	leaf = leaf[:reviewReferenceStart(leaf, "")]
 	front, truncated := identityFrontMatter(leaf)
 	_, ids := documentDOIs(front, truncated || !complete)
 	if len(ids) != 1 || ids[0] != normalizeDOI(target.DOI) {

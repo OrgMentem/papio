@@ -2540,7 +2540,9 @@ func (s *Service) fetchCandidates(ctx context.Context, row *job.Row, live map[st
 			// their next attempt first. A pure source gate is not an ordinary
 			// retry — no request was made — so it must not suppress a hop onto
 			// a sibling source that may not be gated at all.
-			if manual || plan.temporary().IsZero() || s.retryBudgetExhausted(ctx, row.ID) {
+			// A retained review takes precedence over retry below, so this
+			// pass is the last chance to try a sibling or LibKey copy.
+			if deferredReview != nil || manual || plan.temporary().IsZero() || s.retryBudgetExhausted(ctx, row.ID) {
 				if !hopTried {
 					hopTried = true
 					ok, err := s.siblingHop(ctx, row, live, &plan)

@@ -27,7 +27,8 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 		e.RequestedYear = strconv.Itoa(target.Year)
 	}
 	text := report.Text
-	byline, _ := reviewHeader(identityByline(text.Excerpt))
+	phrase := identityTitlePhrase(target.Title)
+	byline, _ := reviewHeader(identityByline(text.Excerpt), phrase)
 	years := bylineYearPattern.FindAllString(byline, -1)
 	e.FoundYears = strings.Join(years[:min(len(years), 3)], ", ")
 	otherYear := target.Year != 0 && len(years) != 0 && !slices.Contains(years, e.RequestedYear)
@@ -44,16 +45,15 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 			e.Reason = "low_text"
 		}
 		if target.Title != "" && byline != "" {
-			segments := bylineSegments(byline)
-			phrase := identityTitlePhrase(target.Title)
 			// A foreign DOI requires a complete title and a name below it
 			// before the advice can claim agreement with the citation.
 			var found, compared int
 			var printed bool
 			if foreign {
-				found, compared, printed = reviewArticleByline(segments, phrase, target.Authors)
+				found, compared, printed = reviewArticleByline(byline, phrase, target.Authors)
 				titleAndAuthor = printed && found > 0
 			} else {
+				segments := bylineSegments(byline)
 				var title printedTitleMatch
 				title, printed = printedTitleLine(segments, phrase)
 				found, compared = reviewAuthors(segments, target.Authors, title, printed)
@@ -180,32 +180,20 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 
 // A DOI can sit below the abstract, but not in a reference list. Authors
 // belong above both. Neither a year nor a name in a DOI counts as a match.
-func reviewHeader(window string) (byline string, beforeReferences int) {
-	beforeReferences = reviewReferenceStart(window)
+func reviewHeader(window, phrase string) (byline string, beforeReferences int) {
+	beforeReferences = reviewReferenceStart(window, phrase)
 	byline = window[:beforeReferences]
 	if strings.Contains(byline, "10.") {
 		byline = doiPattern.ReplaceAllString(byline, " ")
 	}
-	return reviewBeforeAbstract(typographicFolder.Replace(byline)), beforeReferences
-}
-
-// Keep byte offsets in the original text. A column, page number or section
-// number can precede the heading on the same physical line.
-func reviewReferenceStart(window string) int {
-	return reviewSectionStart(window, func(run string) bool {
-		run = strings.TrimLeft(run, spaceCutset+zeroWidthCutset+"0123456789.():[]")
-		heading, _, _ := strings.Cut(run, ":")
-		heading = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(heading, ".")))
-		return heading == "references" || heading == "bibliography" || heading == "works cited" ||
-			heading == "literature cited" || contentsHeadings[heading]
-	})
+	return reviewBeforeAbstract(typographicFolder.Replace(byline), phrase), beforeReferences
 }
 
 // Stop at the same printed segment as candidateAuthorTokenSet. A wide gap
 // can join an author to the heading or the heading to the abstract text.
-func reviewBeforeAbstract(byline string) string {
+func reviewBeforeAbstract(byline, phrase string) string {
 	var noticePrefix int
-	end := reviewSectionStart(byline, func(run string) bool {
+	end := reviewSectionStart(byline, phrase, func(run string) bool {
 		for word := range strings.FieldsFuncSeq(run, func(r rune) bool {
 			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 		}) {
@@ -223,15 +211,38 @@ func reviewBeforeAbstract(byline string) string {
 	return byline[:end+noticePrefix]
 }
 
-func reviewSectionStart(window string, heading func(string) bool) int {
+// Only review hints can skip a heading inside the first complete title.
+// Recovery always passes an empty phrase. Keep the original byte offsets
+// for the DOI check, but count hyphenated lines as one segment, just as
+// bylineSegments does.
+func reviewSectionStart(window, phrase string, heading func(string) bool) int {
+	var first, last int
+	var printed bool
+	if phrase != "" {
+		first, last, printed = findCandidateTitleRange(bylineSegments(window), phrase)
+	}
+	segment := -1
 	offset := 0
-	for line := range strings.SplitSeq(window, "\n") {
+	for offset < len(window) {
+		line, rest, more := strings.Cut(window[offset:], "\n")
+		for printed && more && (strings.HasSuffix(line, "-") || strings.HasSuffix(line, "-\r") || strings.HasSuffix(line, "\u00ad")) {
+			next, tail, found := strings.Cut(rest, "\n")
+			line = window[offset : offset+len(line)+1+len(next)]
+			rest, more = tail, found
+		}
 		for len(line) > 0 {
 			end, next := nextWideGap(line)
 			if end < 0 {
 				end, next = len(line), len(line)
 			}
-			if heading(line[:end]) {
+			run := line[:end]
+			if printed && strings.IndexFunc(run, func(r rune) bool {
+				return unicode.IsLetter(r) || unicode.IsDigit(r)
+			}) >= 0 {
+				segment++
+			}
+			inTitle := printed && first <= segment && segment <= last && strings.Contains(phrase, identityTitlePhrase(run))
+			if !inTitle && heading(run) {
 				return offset
 			}
 			line = line[next:]
@@ -260,9 +271,12 @@ func reviewNoticeAdvice(byline string, dois int) string {
 
 // Require a complete title, then look below it for names. A cited surname
 // above the title or one in the title itself cannot corroborate this page.
-func reviewArticleByline(segments []titleSegment, phrase string, authors []string) (found, compared int, printed bool) {
+func reviewArticleByline(header, phrase string, authors []string) (found, compared int, printed bool) {
+	segments := bylineSegments(header)
 	_, end, printed := findCandidateTitleRange(segments, phrase)
 	if printed {
+		// The word segments omit punctuation that can introduce a wrapped subtitle.
+		printed = !recoveryTitleConflict(header, phrase)
 		segments = segments[end+1:]
 	}
 	found, compared = reviewAuthors(segments, authors, printedTitleMatch{}, false)
@@ -375,7 +389,7 @@ func laterArticleHint(excerpt string, target work.Work, pages int) string {
 			continue
 		}
 		byline := identityByline(leaf)
-		header, beforeReferences := reviewHeader(byline)
+		header, beforeReferences := reviewHeader(byline, title)
 		if beforeReferences < len(front) || truncated || !complete {
 			if _, whole := documentDOIs(front[:min(beforeReferences, len(front))], true); len(whole) != 1 || whole[0] != doi {
 				continue
@@ -385,7 +399,7 @@ func laterArticleHint(excerpt string, target work.Work, pages int) string {
 		if recoveryCover(leaf) || correctionMarkerIn(strings.Split(folded, "\n")) != "" || candidateNonArticleMarker(folded) != "" {
 			continue
 		}
-		found, compared, printed := reviewArticleByline(bylineSegments(header), title, target.Authors)
+		found, compared, printed := reviewArticleByline(header, title, target.Authors)
 		if !printed || (compared > 0 && found == 0) {
 			continue
 		}

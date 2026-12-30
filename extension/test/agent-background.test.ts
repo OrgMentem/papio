@@ -131,6 +131,13 @@ async function harness(options: { features?: string[]; knownAdapter?: boolean; f
     setAfterAct: (fn: () => Promise<void>) => { afterAct = fn; }, setOnMenuCheck: (fn: () => Promise<void>) => { onMenuCheck = fn; }, advance: (ms: number) => { now += ms; }, inbound };
 }
 
+/** Put the harness tab on the binding's own scaffold page. A bound job waits
+ * there; the issued route is what takes it to the article. */
+function seedScaffold(h: { deps: BridgeDeps; tabs: ChromeTabsFake }, bindingID: string) {
+  h.deps.runtimeGetURL = path => `chrome-extension://test/${path}`;
+  h.tabs.patch(tabID, { url: `chrome-extension://test/dist/materialize.html#${bindingID}`, active: false });
+}
+
 test("a Duo prompt preserves the sign-in wait without consuming an article-agent attempt", async () => {
   const h = await harness({ status: "auth_pending" });
   const promptURL = "https://api-a1b2c3d4.duosecurity.com/prompt/EXAMPLE";
@@ -200,6 +207,7 @@ test("a delayed candidate refresh cannot re-park an authorized no-adapter materi
   const expiresAt = "2030-01-01T00:00:00Z";
   // Start at a bound scaffold, still waiting for a daemon-issued route. No
   // injected handoff drive: the real materialization path must establish it.
+  seedScaffold(h, bindingID);
   Reflect.get(h.bridge, "handoffDrives").clear();
   await h.update(store => ({ ...store,
     activeJobs: store.activeJobs.map(job => ({ ...job, status: "queued", requires_auth: true,
@@ -260,6 +268,7 @@ async function queuedMaterialization(knownAdapter = false) {
   const expiresAt = "2030-01-01T00:00:00Z";
   Reflect.get(h.bridge, "handoffDrives").clear();
   h.tabs.seed({ id: 78, url: "https://other.example/article", status: "complete" });
+  seedScaffold(h, bindingID);
   await h.update(store => ({ ...store,
     activeJobs: [
       { ...store.activeJobs[0]!, status: "queued", requires_auth: true, engagement_required: true, fresh_handoff: true },

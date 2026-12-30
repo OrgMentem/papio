@@ -400,9 +400,12 @@ class TraceTest(unittest.TestCase):
             db.execute("""INSERT INTO human_actions VALUES
                 (1, 'private', 'verify_identity', 'cancelled', '2026-01-01T00:00:05Z', '2026-01-01T00:00:10Z')""")
             db.execute("""INSERT INTO events(job_id, at, kind, detail_json) VALUES
-                ('other', '2026-01-01T00:00:10Z', 'browser.queue_hold', '{"reason":"presence"}')""")
+                ('other', '2026-01-01T00:00:10.000490Z', 'browser.queue_hold', '{"reason":"presence"}'),
+                ('other', '2026-01-01T00:00:11.000510Z', 'job.transition', '{"to":"cancelled"}')""")
         result = trace(self.report, self.db)
-        self.assertEqual(result['losses']['presence_never_drove'][0]['profile_link'], 'unknown')
+        hold, = result['losses']['presence_never_drove']
+        self.assertEqual(hold['profile_link'], 'unknown')
+        self.assertEqual(hold['duration_ms'], 1_000)
         self.assertEqual(result['losses']['verify_identity'][0]['duration_ms'], 5_000)
         with db:
             db.execute('ALTER TABLE human_actions ADD COLUMN review_evidence')

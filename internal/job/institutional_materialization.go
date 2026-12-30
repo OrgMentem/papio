@@ -1623,8 +1623,15 @@ func (js *Store) RenewMaterializationClaim(ctx context.Context, claimID string, 
 	return nil
 }
 
+// An earlier unused permit cannot clear a later issue. Pre-permit routes
+// have no effect ordinal and retain their existing expiry behavior.
 const expirableMaterializationClaim = `m.phase IN ('claimed','bound','route_issued','navigated')
 	AND m.lease_until IS NOT NULL AND m.lease_until <= ?
+	AND (m.phase<>'route_issued' OR m.effect_ordinal=0 OR EXISTS (
+		SELECT 1 FROM effect_permits p JOIN events a ON ` + institutionalAuthorizationKey + `
+		WHERE p.claim_id=m.id AND p.effect_ordinal=m.effect_ordinal
+		  AND a.kind='browser.institutional_effect_authorized'
+		  AND json_extract(a.detail_json,'$.route_issuance_ordinal')=m.route_issuance_ordinal))
 	AND ` + noSpentInstitutionalPermit
 
 // ReconcileMaterializationClaims fences expired claims in one transaction and

@@ -312,7 +312,8 @@ def presence_losses(db, report, timeline, holds, start, windows):
             continue
         row = report['results'][number - 1]
         job = row['job_id'] if previous else row.get('corrected_job_id') or row['job_id']
-        stalled[job] = dict(hold, duration_ms=hold['until_ms'] - hold['ms'], profile_link='unknown')
+        began, stopped, _ = windows[job]
+        stalled[job] = dict(hold, duration_ms=milliseconds(stopped - began), profile_link='unknown')
 
     if not stalled:
         return []
