@@ -2274,6 +2274,13 @@ class FakeDownloads {
     });
     this.items.set(id, { ...item, filename: `/Users/test/Downloads/${relative}` });
   }
+  /** The browser commits the terminal state to its record before onChanged. */
+  async complete(id: number): Promise<void> {
+    const item = this.items.get(id);
+    if (!item) throw new Error(`unknown fake download ${id}`);
+    this.items.set(id, { ...item, state: "complete" });
+    await this.onChanged.emit({ id, state: { current: "complete" } });
+  }
   async search(query: { id: number }): Promise<DownloadItemLike[]> {
     const item = this.items.get(query.id);
     return item ? [item] : [];
@@ -2832,7 +2839,7 @@ test("Annual Reviews sends one job-bound POST download through the production pl
   await landOnProvider(h, "job_post_0001", "www.annualreviews.org", href);
   expect(h.downloads.started).toHaveLength(1);
   expect(h.downloads.items.get(701)?.filename).toBe("/Users/test/Downloads/papio/job_post_0001/out.pdf");
-  await h.downloads.onChanged.emit({ id: 701, state: { current: "complete" } });
+  await h.downloads.complete(701);
   expect(h.frames().find(frame => frame.type === "download_complete")?.job_id).toBe("job_post_0001");
 });
 
@@ -3187,7 +3194,7 @@ test("a completed download clears the auth-failure budget", async () => {
   await h.tabs.userNavigate(tabID, prov);
   await h.tabs.completeNavigation(tabID, prov);
   expect(h.downloads.started.length).toBe(1);
-  await h.downloads.onChanged.emit({ id: 701, state: { current: "complete" } });
+  await h.downloads.complete(701);
 
   expect(h.backend.store.authAttempts?.["job_authreset_0001"]).toBeUndefined();
 });
@@ -3272,11 +3279,45 @@ test("article verdict starts one browser-managed job-scoped download, no signed 
   );
   // Completion is correlated by chrome.downloads.download's returned ID even
   // if onCreated raced before the Promise resolved.
-  await h.downloads.onChanged.emit({ id: 701, state: { current: "complete" } });
+  await h.downloads.complete(701);
   const complete = h.frames().find((f) => f.type === "download_complete");
   expect(complete?.job_id).toBe("job_article_0001");
   expect(complete?.payload["filename"]).toBe("out.pdf");
   expect(complete?.payload["size_bytes"]).toBe(12345);
+});
+
+test("a complete event over an in-progress record reports nothing and frees the queue at the drive deadline", async () => {
+  const h = makeMapHarness();
+  h.scripting.verdict = { kind: "article", adapter_id: "proquest", adapter_version: "0.3.1", evidence: [] };
+  await h.bridge.start();
+  await h.port.inbound(offer("job_stale_0001", { title: EXPECTED_TITLE }));
+  const tabID = await landOnProvider(h, "job_stale_0001");
+  await h.downloads.determine(701);
+  await h.port.inbound(offer("job_stale_0002", { title: EXPECTED_TITLE }));
+  const job = (id: string) => h.backend.store.activeJobs.find((j) => j.job_id === id);
+  const fileFrames = () => h.frames().filter((f) => f.type === "download_started" || f.type === "download_complete");
+  expect(job("job_stale_0002")?.tab_id).toBe(-1);
+
+  // The record never catches up and no metadata event follows.
+  await h.downloads.onChanged.emit({ id: 701, state: { current: "complete" } });
+  expect(fileFrames()).toEqual([]);
+  expect(job("job_stale_0001")?.download_initiated).toBe(true);
+  expect(job("job_stale_0002")?.tab_id).toBe(-1);
+
+  h.clock.now += 3 * 60_000;
+  for (const timer of h.timers.filter((t) => t.ms === 3 * 60_000)) await timer.fn();
+  expect(job("job_stale_0002")?.tab_id).toBeGreaterThanOrEqual(0);
+  expect(job("job_stale_0001")).toMatchObject({ tab_id: tabID, download_initiated: true });
+  expect(fileFrames()).toEqual([]);
+  expect(h.downloads.started).toHaveLength(1);
+
+  // The exact ID still belongs to its own job, and reports once.
+  await h.downloads.complete(701);
+  await h.downloads.complete(701);
+  expect(fileFrames().map((f) => [f.type, f.job_id, f.payload["download_id"]])).toEqual([
+    ["download_started", "job_stale_0001", 701],
+    ["download_complete", "job_stale_0001", 701],
+  ]);
 });
 
 test("declared shadow click reclassifies an in-page terms gate", async () => {
