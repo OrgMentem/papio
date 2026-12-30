@@ -35,8 +35,10 @@
 // loss of that tier means "retain and do not drive", which for this module is
 // "no staleness repair and no presence gate", never a close.
 
+import type { AgentPageObservation } from "./agent-page";
 import type { TabInfo, WindowInfo } from "./browser-types";
 import { isAuthenticationURL, isNonLandingURL } from "./keepalive";
+import { isSignInStepURL, signInPageFailed, signInPagePrompts, signInPageRelays } from "./signin-reissue";
 import { isTabAbsenceRejection } from "./surface-lifecycle";
 
 /** How long a sign-in tab can sit untouched, with the operator away, before
@@ -71,6 +73,26 @@ export const SIGNIN_IDLE_DETECTION_SECONDS = 60;
 export type PresenceState = "active" | "idle" | "locked";
 
 export type SignInPhase = "offered" | "open" | "attended" | "away" | "closed";
+
+const REFUSED_PATH = /\/(?:log[-_]?out|sign[-_]?out|logged[-_]?out|signed[-_]?out|access[-_]?denied|forbidden)(?:\/|[?#]|$)/i;
+const REFUSED_PAGE = /^(?:(?:401|403)\b|access (?:is )?denied|forbidden|(?:you are )?not authori[sz]ed|authentication failed|(?:you (?:are|have been) )?(?:signed|logged) out|(?:your )?session (?:has )?expired|sign[- ]in required|verify (?:that )?you are human|just a moment)\b/i;
+
+/** A return can end a human wait without proving access. In particular a
+ * resolver can show a refusal, a challenge or a signed-out page at the same
+ * address as a result. Keep the provider's normal handling of those pages. */
+export function signInLandingBlocked(
+  tab: TabInfo, page: AgentPageObservation | undefined, proxyOrigin?: string, settledProviderReturn = false,
+): boolean {
+  // A provider can finish sign-in at the same path. Only the wait's settle
+  // check can resolve that ambiguity, never a resolver or a later banner read.
+  if (!tab.url || tab.pendingUrl || tab.status === "loading" ||
+      isNonLandingURL(tab.url, proxyOrigin) || (!settledProviderReturn && isSignInStepURL(tab.url)) ||
+      REFUSED_PATH.test(tab.url)) return true;
+  if (page && (page.gate || signInPagePrompts(page, tab.url, proxyOrigin) ||
+      signInPageRelays(page) || signInPageFailed(page, tab, proxyOrigin))) return true;
+  return REFUSED_PAGE.test(tab.title?.trim() ?? "") || REFUSED_PAGE.test(page?.page.title.trim() ?? "") ||
+    page?.text.some(line => REFUSED_PAGE.test(line.trim())) === true;
+}
 
 /** One sign-in surface per job. URL-free by construction: ids, phases and
  * timestamps only. */
@@ -200,6 +222,8 @@ export interface SignInLifecycleDeps {
 export interface SignInLifecycleContext {
   /** The job still exists in the browser's managed state. */
   jobExists(jobID: string): boolean;
+  /** A credential form or a quiet settle check may be on a provider URL. */
+  waiting(jobID: string, tabID: number): boolean;
   proxyOrigin?(jobID: string): string | undefined;
   /** Re-issue the route in this surface's own tab. Fire and forget: the
    * implementation awaits a correlated daemon reply, which can only arrive
@@ -325,13 +349,14 @@ export class SignInLifecycle {
       if (record === undefined) return false;
       // The opener can already show an article while the child waits for
       // sign-in. Only the child's return or removal ends that wait.
-      if (record.page_tab_id !== undefined) return true;
+      if (record.page_tab_id !== undefined || this.ctx.waiting(record.job_id, tabID)) return true;
       try {
         // The daemon said a sign-in is in progress here (its entry lease is
         // live): that is authoritative over where the tab happens to stand,
         // e.g. an interstitial on the provider's own host.
         if (record.daemon_held === true) return true;
         const tab = await this.deps.tabs.get(tabID);
+        if (this.ctx.waiting(record.job_id, tabID)) return true;
         // The proxy's own login form, once it started a sign-in wait. The
         // same address without a wait is a refusal and holds nothing.
         const proxy = this.ctx.proxyOrigin?.(record.job_id);

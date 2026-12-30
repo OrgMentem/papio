@@ -129,6 +129,72 @@ func pipelineOptions(threshold float64) ValidationOptions {
 	}
 }
 
+func TestValidatePipelineNativeRecovery(t *testing.T) {
+	const cover = "Repository cover sheet\n\f"
+	front := pipelineTarget.Title + "\nAda Lovelace\n2026\ndoi:10.1234/abc.9\n"
+	article := pipelineDocument(front)
+	disordered := pipelineDocument("Scholarly validation deterministic identity article\n")
+	conflict := strings.Replace(pipelinePacket, "10.1234/abc.9", "10.1234/other", 1)
+	for _, tc := range []struct {
+		name, native, layout, packet string
+		ocr, recover, blocked        bool
+	}{
+		{name: "cover", native: cover + article, recover: true},
+		{name: "broken glyphs", native: "\ufffd\ufffd\f" + article, recover: true},
+		{name: "layout", native: disordered, layout: article, recover: true},
+		{name: "layout correction veto", native: disordered, layout: "Erratum:\n" + article, blocked: true},
+		{name: "layout foreign veto", native: disordered, layout: "doi:10.1234/other\n" + article, blocked: true},
+		{name: "unrelated first paper", native: "Unrelated research on atmospheric dynamics\f" + article, layout: article},
+		{name: "correction cover", native: "Cover sheet\nErratum: previous paper\f" + article},
+		{name: "correction article", native: cover + "Correction to:\n" + article, layout: cover + article},
+		{name: "correction layout", native: "Erratum:\n" + disordered, layout: article},
+		{name: "foreign article DOI", native: cover + "doi:10.1234/other\n" + article, layout: cover + article},
+		{name: "foreign XMP", native: cover + article, packet: conflict},
+		{name: "metadata only", native: cover + pipelineDocument(pipelineTarget.Title+"\nAda Lovelace\n"), packet: pipelinePacket},
+		{name: "wrong byline", native: cover + strings.Replace(article, "Lovelace", "Smith", 1)},
+		{name: "sparse", native: cover + front, layout: cover + article},
+		{name: "sparse after cover", native: "Cover sheet\n" + strings.Repeat("a", 1200) + "\f" + front},
+		{name: "OCR only", native: cover + article, ocr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker, _ := structuralTool(t, `{"Valid":true,"Pages":3}`)
+			info, _, _ := pipelineInfoTool(t, 3, tc.packet, "")
+			native, _ := textTool(t, tc.native)
+			layout, _ := textTool(t, tc.layout)
+			tools := Capability{PDFInfo: info, PDFToText: fakeTool(t, `if [ "$1" = -layout ]; then exec "`+layout+`"; fi
+exec "`+native+`"`)}
+			opt := pipelineOptions(0.6)
+			if tc.ocr {
+				tools = pageOCRTools(t, `printf '\f'`)
+				tools.Tesseract = native
+				opt.Semantic.OCRPages = 1
+			}
+			got, err := Validate(t.Context(), ValidationInput{
+				Path: writeTempPDF(t), WorkerBinary: worker, Capability: tools, Target: pipelineTarget,
+			}, opt)
+			if err != nil || got.Text.OCRUsed != tc.ocr {
+				t.Fatalf("extraction = %+v, err=%v", got.Text, err)
+			}
+			if got.RecoveryBlocked() != tc.blocked {
+				t.Fatalf("unexpected recovery guard: %v", got.Evidence)
+			}
+			if tc.ocr {
+				evidence := ReviewEvidence(pipelineTarget, got, ConclusiveIdentity{})
+				if !strings.Contains(evidence.Detail, "OCR") {
+					t.Fatalf("missing OCR review advice: %+v", evidence)
+				}
+			}
+			if tc.recover {
+				if got.Text.NeedsReview || got.Text.Excerpt != article || got.Identity.Result != IdentityPass {
+					t.Fatalf("expected native article: %+v", got)
+				}
+			} else if got.Identity.Result != IdentityReview || (!tc.ocr && got.Text.Excerpt != tc.native) {
+				t.Fatalf("lost original review: %+v", got)
+			}
+		})
+	}
+}
+
 func TestValidatePipelinePayloadGateRunsBeforeEveryTool(t *testing.T) {
 	worker, workerRan := structuralTool(t, `{"Valid":true,"Pages":1}`)
 	text, textRan := textTool(t, pipelineDocument("Deterministic validation of scholarly article identity.\n"))
@@ -399,6 +465,9 @@ func TestValidatePipelineMetadataTimeoutStillAcceptsValidPDF(t *testing.T) {
 	}
 	if !report.Payload.OK || !report.Structural.Valid || report.Text.NeedsReview {
 		t.Fatalf("report = %+v, want valid payload, structure, and text", report)
+	}
+	if !report.RecoveryBlocked() {
+		t.Fatal("metadata timeout must block alternate extraction, not ordinary validation")
 	}
 	if len(report.Metadata) != 0 || report.Identity.Result != IdentityPass {
 		t.Fatalf("metadata=%+v identity=%+v, want acceptance on text alone", report.Metadata, report.Identity)

@@ -124,6 +124,16 @@ export interface DownloadRule {
   requireKind: "article";
   /** Explicitly binds the selected effect to the requested work. */
   workTarget?: DownloadTargetContract;
+  /** A direct article link alongside a legacy click control. Both route
+   * patterns capture the journal and article ID, in that order. The link,
+   * its access-check URL and the citation must identify the same file. */
+  articlePDF?: {
+    selector: string;
+    accessSelector: string;
+    deniedSelector: string;
+    pagePattern: string;
+    pdfPattern: string;
+  };
   /** `href` extracts an HTTPS anchor and uses chrome.downloads.download.
    * `click` activates the explicitly selected element (or an explicitly
    * selected control in its open shadow root).
@@ -1622,8 +1632,11 @@ export const adapters: AdapterSpec[] = [
     // sign-in/purchase controls also appear on free pages and are not verdicts.
     // The page renders the control twice, in the contents tab and in the
     // article toolbar. Bind the toolbar copy so the target is unique.
+    // The 2026-12-30 institutional layout instead exposes one full-text
+    // anchor and a separate script-only navigation link. Keep the access
+    // check on the publisher's control for both layouts.
     id: "jamanetwork",
-    version: "0.2.0",
+    version: "0.3.0",
     hosts: ["jamanetwork.com"],
     workEvidence: { kind: "doi", selector: "meta[name='citation_doi']", attribute: "content" },
     classify: [
@@ -1632,14 +1645,32 @@ export const adapters: AdapterSpec[] = [
         all: [
           "meta[name='citation_doi']",
           ".article-full-text[data-userhasaccess='True']",
-          "a#pdf-link.pdfaccess[data-article-url$='.pdf'][data-ajax-url='/Content/CheckPdfAccess']",
+          ".toolbar-pdf-wrap > a#pdf-link.pdfaccess[data-article-url$='.pdf'][data-ajax-url='/Content/CheckPdfAccess']",
         ],
         any: [".meta-access-type.free-access", ".meta-access-type.open-access"],
+      },
+      {
+        kind: "article",
+        all: [
+          "meta[name='citation_doi']",
+          "meta[name='citation_pdf_url']",
+          "header .auth--inst",
+          ".article-full-text[data-userhasaccess='True']",
+          "a.article--full-text.js-pdfaccess[href][data-article-url][data-article-id][data-ajax-url='/Content/CheckPdfAccess']",
+        ],
       },
     ],
     download: {
       selector:
-        ".toolbar-pdf-wrap > a#pdf-link.pdfaccess[data-article-url$='.pdf'][data-ajax-url='/Content/CheckPdfAccess']",
+        ".toolbar-pdf-wrap > a#pdf-link.pdfaccess[data-article-url$='.pdf'][data-ajax-url='/Content/CheckPdfAccess'], " +
+        "a.article--full-text.js-pdfaccess",
+      articlePDF: {
+        selector: "a.article--full-text.js-pdfaccess",
+        accessSelector: "header .auth--inst",
+        deniedSelector: "[data-userhasaccess]:not([data-userhasaccess='True'])",
+        pagePattern: "^/journals/([^/]+)/fullarticle/(\\d+)/?$",
+        pdfPattern: "^/journals/([^/]+)/articlepdf/(\\d+)/[^/]+\\.pdf$",
+      },
       requireKind: "article",
       workTarget: { kind: "opaque" },
       method: "click",

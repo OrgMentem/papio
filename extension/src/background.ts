@@ -282,6 +282,7 @@ import {
 } from "./download-tracking";
 import {
   SignInLifecycle,
+  signInLandingBlocked,
   type PresenceState,
   type SignInReissueFence,
   type SignInSurfaceStorage,
@@ -313,6 +314,21 @@ const CHROME_PDF_VIEWER_HOST = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
 export const MIN_DAEMON_VERSION = "0.18.0";
 
 const AUTH_EVIDENCE_TTL_MS = 30 * 60_000;
+const PUBLISHER_BANNER_URL = /^https:\/\/(?:journals\.sagepub\.com|jamanetwork\.com)\//i;
+type AuthReload = { tabID: number; url: string; epoch: number; origin: string | undefined };
+/** Session-only facts about the tracked document. A worker reading a tab
+ * again did not see it navigate. Its clock cannot date that landing. */
+type SessionRoute = SignInRouteState & {
+  signin_observed_at?: number;
+  signin_revoked_tab?: number | undefined;
+  signin_unbound_wall_at?: number | undefined;
+};
+type SessionJob = ActiveJob & SessionRoute;
+
+function signInLandingBound(job: SessionJob): number {
+  return Math.max(job.offered_at, job.signin_observed_at ?? 0, job.signin_route_at ?? 0,
+    job.auth_started_ms ?? 0, job.signin_progress_at ?? 0);
+}
 const QUEUED_HANDOFF_RELEASE_MS = 45_000;
 /** A sign-in wall marker (store.signInWallsByOrigin) lapses after this: a
  * wall met a day ago says nothing about the session now, and the marker
@@ -3430,10 +3446,7 @@ export class Bridge {
     }
   >();
   private readonly pendingMaterializationEffects = new Set<string>();
-  private readonly pendingAuthReloads = new Map<
-    string,
-    { tabID: number; url: string; epoch: number }
-  >();
+  private readonly pendingAuthReloads = new Map<string, AuthReload>();
   private readonly pendingFreshHandoffs = new Map<
     string,
     { job: ActiveJob; trigger: "automatic" | "explicit" }
@@ -3525,7 +3538,7 @@ export class Bridge {
   /** Landings seen before the daemon named this session's libraries, by job
    * and site: a library landing often moves on to a publisher at once.
    * replayEarlyLandings records them at the holder's hello_ack. */
-  private readonly earlyLandings = new Map<string, Map<string, { url: string; now: number; landedAfter: number }>>();
+  private readonly earlyLandings = new Map<string, Map<string, { url: string; now: number; landedAfter: number; tabID: number }>>();
   /** A sign-in page shown in a tab other than the job's own surface (a child
    * tab the article agent opened). The wait, its renewal and its end follow
    * that tab; the job's binding stays with its own surface. Mirrored durably
@@ -4034,6 +4047,10 @@ export class Bridge {
     this.signIn = new SignInLifecycle(deps, {
       proxyOrigin: (jobID) => findByJob(this.store, jobID)?.ezproxy_origin,
       jobExists: (jobID) => findByJob(this.store, jobID) !== undefined,
+      waiting: (jobID, tabID) => {
+        const job = findByJob(this.store, jobID);
+        return job?.tab_id === tabID && job.status === "auth_pending";
+      },
       reissueRoute: (jobID, tabID, fence) =>
         this.signInEvent(this.decideSignInReissue(jobID, tabID, fence)),
       wakeOffers: (jobIDs) => this.signInEvent(this.wakeHeldOffers(jobIDs)),
@@ -5926,7 +5943,7 @@ export class Bridge {
    * Its page asking for credentials later confirms it (confirmSignInWait). */
   private async enterSignInWait(
     jobID: string, pageTabID: number, confirmed = true, observedURL?: string,
-    settled = true, quiet = false,
+    settled = true, quiet = false, observedAt = this.deps.now(),
   ): Promise<void> {
     const job = findByJob(this.store, jobID);
     if (job === undefined) return;
@@ -5964,11 +5981,16 @@ export class Bridge {
     // A loading IdP hop holds the latch immediately. Only a settled
     // wall (the same evidence as wall_observed) vetoes presence waivers
     // after the wait ends. Never erase a previous wall on a redirect.
-    const wall = confirmed && settled && origin !== undefined ? this.recordSignInWall(origin) : undefined;
-    const seen: SignInRouteState = shown !== undefined && isAuthenticationURL(shown, live.ezproxy_origin)
+    const wallAt = confirmed && settled ? observedAt : undefined;
+    const wall = wallAt !== undefined && origin !== undefined ? this.recordSignInWall(origin, wallAt) : undefined;
+    const seen: SessionRoute = shown !== undefined && isAuthenticationURL(shown, live.ezproxy_origin)
       ? { signin_idp_wait: true } : confirmed && shown !== undefined ? { signin_form_wait: true } : {};
+    if (wallAt !== undefined) {
+      seen.signin_observed_at = wallAt;
+      if (origin === undefined && !this.hasCurrentHello()) seen.signin_unbound_wall_at = wallAt;
+    }
     if (live.status !== "auth_pending") {
-      const route: SignInRouteState = {
+      const route: SessionRoute = {
         signin_unconfirmed: confirmed ? undefined : true,
         signin_repeat: live.auth_started_ms === undefined ? undefined : true,
         signin_idp_wait: undefined, signin_form_wait: undefined, ...seen,
@@ -6008,13 +6030,16 @@ export class Bridge {
 
   /** A job of `origin` met a sign-in page: record the wall (pruning walls
    * past SIGN_IN_WALL_TTL_MS). */
-  private async recordSignInWall(origin: string): Promise<void> {
+  private async recordSignInWall(origin: string, observedAt = this.deps.now()): Promise<void> {
     const now = this.deps.now();
+    const prior = this.store.signInWallsByOrigin?.[origin];
+    if (now < observedAt || now - observedAt >= SIGN_IN_WALL_TTL_MS ||
+        (prior !== undefined && prior <= now && prior >= observedAt)) return;
     await this.update((s) => {
       const signInWallsByOrigin: Record<string, number> = {};
       for (const [other, at] of Object.entries(s.signInWallsByOrigin ?? {}))
         if (now - at >= 0 && now - at < SIGN_IN_WALL_TTL_MS) signInWallsByOrigin[other] = at;
-      signInWallsByOrigin[origin] = now;
+      signInWallsByOrigin[origin] = observedAt;
       return { ...s, signInWallsByOrigin };
     });
   }
@@ -6407,11 +6432,13 @@ export class Bridge {
     if (!this.hasCurrentHello() || !this.holderRole()) return;
     let running: boolean | undefined;
     for (const { job_id: jobID } of [...this.store.activeJobs]) {
-      const job = findByJob(this.store, jobID) as (ActiveJob & SignInRouteState) | undefined;
+      const job: SessionJob | undefined = findByJob(this.store, jobID);
       if (job === undefined || job.tab_id < 0 || !this.hasDelegatedAuthority(job)) continue;
-      // A worker can sleep through the loading-only ticket's quiet timer.
-      // Re-read the live page, never a stored authentication URL.
-      if (job.status !== "auth_pending" && job.auth_started_ms !== undefined &&
+      // A worker can sleep through a route completion or a repeat ticket's
+      // quiet timer. Re-read the live page, never a stored authentication URL.
+      if ((job.status === "accepted" || job.status === "awaiting_download") &&
+          (job.auth_started_ms !== undefined || (job.requires_auth && !job.parked_with_tab)) &&
+          !job.challenge_blocked && !job.download_initiated &&
           job.signin_route_at !== undefined && this.deps.now() - job.signin_route_at >= SIGN_IN_SETTLE_MS &&
           !this.agentLoops.has(jobID)) {
         const epoch = this.staleRecoveryEpochs.get(jobID);
@@ -6435,9 +6462,21 @@ export class Bridge {
           if (findByJob(this.store, jobID) !== job || this.staleRecoveryEpochs.get(jobID) !== epoch ||
               !this.hasCurrentHello() || !this.holderRole() || !this.hasDelegatedAuthority(job) ||
               this.agentLoops.has(jobID)) continue;
-          if (idp || this.pageShowsCredentialField(page, url, job.ezproxy_origin))
+          if (idp || page?.gate === "credentials_required" || this.pageShowsCredentialField(page, url, job.ezproxy_origin))
             await this.enterSignInWait(jobID, job.tab_id, true, url, tab.status === "complete", true);
-          else if (!isProxyLogin(job, url)) await this.settleSignInRoute(jobID);
+          else if (!isProxyLogin(job, url) && !tab.pendingUrl) {
+            // An untouched route may still show its initial destination.
+            // Without a previous wait require a readable, settled result.
+            const blocked = signInLandingBlocked(tab, page, job.ezproxy_origin);
+            if (job.auth_started_ms === undefined && (!page || blocked)) continue;
+            const bound = signInLandingBound(job);
+            await this.settleSignInRoute(jobID, bound);
+            if (job.requires_auth && !blocked && job.signin_revoked_tab !== job.tab_id &&
+                this.staleRecoveryEpochs.get(jobID) === epoch) {
+              await this.recordInstitutionalSession(job, url, bound);
+              await this.observePublisherAccess(job, url, bound);
+            }
+          }
           continue;
         }
       }
@@ -6483,7 +6522,7 @@ export class Bridge {
       if (staleRequest) await this.reissueDeadSignInPage(job, pageTab, tab.url);
       else if (failedRetry) {
         if (current === job) await this.releaseFailedSignIn(job, tab.url);
-      } else await this.onSignInCommit(pageTab, tab.url);
+      } else await this.onSignInCommit(pageTab, tab.url, signInLandingBound(job));
     }
   }
 
@@ -15630,10 +15669,11 @@ export class Bridge {
         this.signInEvent(this.onSignInNavigation(tabID, change.url, false));
       // Ledgered before classification, so a child papio's paper opened is
       // papio's surface from its first event, never an unowned stray.
+      const observedAt = change.status === "complete" ? this.deps.now() : undefined;
       if (tab.openerTabId === undefined)
-        return this.onTabUpdated(tabID, change, tab);
+        return this.onTabUpdated(tabID, change, tab, observedAt);
       return this.surfaces.ledgerProviderChild(tabID, tab.openerTabId).then(() =>
-        this.onTabUpdated(tabID, change, tab),
+        this.onTabUpdated(tabID, change, tab, observedAt),
       );
     });
     this.deps.tabs.onRemoved.addListener((tabID) => {
@@ -16703,10 +16743,9 @@ export class Bridge {
     return age >= 0 && age <= AUTH_EVIDENCE_TTL_MS;
   }
 
-  // Replacing the set invalidates in-flight reads. A planner or restored
-  // offer can also re-read the same banner after sign-out: those tabs need
-  // a fresh landing, not another read of the old document.
-  private readonly authRevocations = new Map<string, Set<number>>();
+  // A distinct token invalidates in-flight reads even within one millisecond.
+  // The tab mark on the job also survives a sleeping worker.
+  private readonly authRevocations = new Map<string, { at: number }>();
 
   /** A committed probe says this origin is no longer authenticated, so its
    * evidence must stop authorizing releases immediately rather than idling
@@ -16714,16 +16753,18 @@ export class Bridge {
    * which fires only on a real committed change — never on a preserved
    * verdict, so a closed tab or an unreadable page cannot revoke. */
   async revokeAuthEvidence(origin: string): Promise<void> {
-    const stale = new Set<number>();
-    for (const job of this.store.activeJobs)
-      if (job.tab_id >= 0 && this.jobInstitutionOrigin(job) === origin) stale.add(job.tab_id);
-    this.authRevocations.set(origin, stale);
-    await this.ready;
-    if (this.store.authEvidenceByOrigin?.[origin] === undefined) return;
+    this.authRevocations.set(origin, { at: this.deps.now() });
+    if (!this.hydrated) await this.ready;
     await this.update((s) => {
       const authEvidenceByOrigin = { ...s.authEvidenceByOrigin };
       delete authEvidenceByOrigin[origin];
-      return { ...s, authEvidenceByOrigin };
+      const activeJobs = s.activeJobs.map(job => {
+        if (job.tab_id < 0 || this.jobInstitutionOrigin(job) !== origin) return job;
+        this.pendingAuthReloads.delete(job.job_id);
+        this.earlyLandings.delete(job.job_id);
+        return { ...job, signin_revoked_tab: this.signInPageTabs.get(job.job_id) ?? job.tab_id };
+      });
+      return { ...s, activeJobs, authEvidenceByOrigin };
     });
   }
 
@@ -17216,20 +17257,25 @@ export class Bridge {
     await this.reloadSignInDocument(jobID, pending);
   }
 
-  private async reloadSignInDocument(jobID: string, pending: { tabID: number; url: string; epoch: number }): Promise<void> {
+  private async reloadSignInDocument(jobID: string, pending: AuthReload): Promise<void> {
     const token = this.claimEffectGovernor(`auth-reload:${jobID}`);
     if (token === undefined) {
       this.pendingAuthReloads.set(jobID, pending);
       return;
     }
     try {
+      const page = await this.signInPage(pending.tabID);
       const tab = await this.deps.tabs.get(pending.tabID).catch(() => undefined);
-      const current = findByJob(this.store, jobID);
+      const current: SessionJob | undefined = findByJob(this.store, jobID);
       // Evidence for one wall must not reload the next form, even at the
       // same URL, or interrupt an automatic redirect through the IdP.
-      if (tab?.url === pending.url && tab.active !== true && tab.status !== "loading" &&
+      if (tab?.url === pending.url && !tab.pendingUrl && tab.active !== true && tab.status !== "loading" &&
           (this.staleRecoveryEpochs.get(jobID) ?? 0) === pending.epoch &&
           current?.tab_id === pending.tabID && this.hasDelegatedAuthority(current) &&
+          !current.challenge_blocked && current.signin_revoked_tab !== pending.tabID &&
+          (pending.origin === undefined || (this.jobInstitutionOrigin(current) === pending.origin &&
+            this.sessionLiveWaivesPresence(pending.origin))) &&
+          !(page && (page.gate || signInPagePrompts(page, pending.url, current.ezproxy_origin))) &&
           !this.signInPageTabs.has(jobID) && !this.authStalledReported.has(jobID) &&
           this.effectGovernorOwner?.token === token &&
           isAuthenticationURL(tab.url, current.ezproxy_origin))
@@ -17559,26 +17605,29 @@ export class Bridge {
    * institution name. Re-read that tab without replaying any page effect. */
   private async recheckPublisherAccess(job: ActiveJob): Promise<void> {
     const name = this.institutionNames.get(job.job_id);
-    if (!name || !this.hasDelegatedAuthority(job) ||
-      this.hasLatchedObservation(job.job_id, job.tab_id, "entitled_landing")) return;
+    if (!name || !this.hasDelegatedAuthority(job)) return;
+    // A prior claim report stays latched. It is not the answer to a later
+    // wall on this origin: a new document can prove access again locally.
     const origin = this.jobInstitutionOrigin(job);
+    if (!origin || (this.hasLatchedObservation(job.job_id, job.tab_id, "entitled_landing") &&
+        (!this.signInWallStands(origin) || (this.store.signInWallsByOrigin?.[origin] ?? 0) > signInLandingBound(job)))) return;
     const generation = this.portGeneration;
     const holder = this.lastKnownBrowserHolderGeneration;
     const tab = await this.deps.tabs.get(job.tab_id).catch(() => undefined);
     const live = findByJob(this.store, job.job_id);
     if (tab?.status !== "complete" || !tab.url || !URL.canParse(tab.url) ||
-      !["journals.sagepub.com", "jamanetwork.com"].includes(new URL(tab.url).hostname) || live?.tab_id !== job.tab_id ||
+      !PUBLISHER_BANNER_URL.test(tab.url) || live?.tab_id !== job.tab_id ||
       generation !== this.portGeneration || holder !== this.lastKnownBrowserHolderGeneration ||
       origin !== this.jobInstitutionOrigin(live) || name !== this.institutionNames.get(job.job_id) ||
       (live.status !== "accepted" && live.status !== "awaiting_download") ||
       live.expected?.doi !== job.expected?.doi) return;
-    await this.observePublisherAccess(live, tab.url);
+    await this.observePublisherAccess(live, tab.url, signInLandingBound(live));
   }
 
   /** A named publisher access banner is independent of both the IdP return
    * and the adapter verdict. The agent can own every effect on this tab;
    * this read-only check must not compete with it for navigation. */
-  private async observePublisherAccess(job: ActiveJob, url: string): Promise<PublisherAccess | undefined> {
+  private async observePublisherAccess(job: SessionJob, url: string, landedAfter = signInLandingBound(job)): Promise<PublisherAccess | undefined> {
     const name = this.institutionNames.get(job.job_id);
     if (!name || !this.holderRole() || !this.hasDelegatedAuthority(job) ||
       !this.store.daemonFeatures?.includes(INSTITUTION_NAME_FEATURE) ||
@@ -17601,7 +17650,8 @@ export class Bridge {
     const generation = this.portGeneration;
     const holder = this.lastKnownBrowserHolderGeneration;
     const revocation = this.authRevocations.get(origin);
-    if (revocation?.has(job.tab_id)) return;
+    if (job.signin_revoked_tab === job.tab_id || job.challenge_blocked || job.status === "auth_pending") return;
+    const epoch = this.staleRecoveryEpochs.get(job.job_id);
     const grant = this.claimGrants.get(job.job_id);
     const observedAt = this.deps.now();
     const results = await this.within(this.deps.scripting.executeScript({
@@ -17619,8 +17669,10 @@ export class Bridge {
     }
     if (!(await this.resolverAccessGranted(origin))) return;
     const tab = await this.deps.tabs.get(job.tab_id).catch(() => undefined);
-    const live = findByJob(this.store, job.job_id);
-    if (tab?.url !== url || tab.status === "loading" || live?.tab_id !== job.tab_id ||
+    const live: SessionJob | undefined = findByJob(this.store, job.job_id);
+    if (tab?.url !== url || signInLandingBlocked(tab, undefined, job.ezproxy_origin) || live?.tab_id !== job.tab_id ||
+      live.challenge_blocked || live.status === "auth_pending" || live.signin_revoked_tab === job.tab_id ||
+      epoch !== this.staleRecoveryEpochs.get(job.job_id) || live.offered_at !== job.offered_at ||
       generation !== this.portGeneration || holder !== this.lastKnownBrowserHolderGeneration ||
       revocation !== this.authRevocations.get(origin) || !this.holderRole() || !this.hasDelegatedAuthority(live) ||
       this.control.isSuspended(spec) || this.institutionNames.get(job.job_id) !== name ||
@@ -17629,7 +17681,9 @@ export class Bridge {
     this.emitSessionEvidence("warm_verified", origin, observedAt);
     if (access === "entitled" && grant && grant === this.claimGrants.get(job.job_id))
       void this.emitClaimObservation(job.job_id, job.tab_id, "entitled_landing", true);
-    await this.recordEntitledLanding(origin, job.job_id, observedAt);
+    // A signed-in header can also appear on an open article or a refusal.
+    // Keep the session report, but only access to the work clears a wall.
+    if (access === "entitled") await this.recordEntitledLanding(origin, job.job_id, observedAt, landedAfter);
     return access;
   }
 
@@ -17686,6 +17740,7 @@ export class Bridge {
         }
       }
       return (
+        landing.origin === this.jobInstitutionOrigin(job) ||
         landing.origin === offeredOrigin ||
         hostMatches(landing.hostname, job.provider_hosts) ||
         this.deps.adapterSpecs.some((adapter) =>
@@ -17740,23 +17795,24 @@ export class Bridge {
    * `landedAfter` is the latest time known to precede the landing. A caller
    * that did not see the landing happen must not pass the present time. */
   private async recordInstitutionalSession(
-    job: ActiveJob,
+    job: SessionJob,
     rawURL: string,
     now: number,
     landedAfter = now,
   ): Promise<boolean> {
     if (!this.isInstitutionalSessionLanding(job, rawURL)) return false;
+    if (job.signin_revoked_tab === job.tab_id || job.challenge_blocked) return true;
     const origin = this.jobInstitutionOrigin(job);
-    if (origin === undefined) {
-      if (!this.hasCurrentHello()) {
-        const site = new URL(rawURL).origin;
-        const landings = this.earlyLandings.get(job.job_id) ?? new Map();
-        // The startup look at a settled tab knows less than its own landing.
-        if ((landings.get(site)?.landedAfter ?? -Infinity) <= landedAfter) landings.set(site, { url: rawURL, now, landedAfter });
-        this.earlyLandings.set(job.job_id, landings);
-      }
+    if (!this.hasCurrentHello()) {
+      const site = new URL(rawURL).origin;
+      const landings = this.earlyLandings.get(job.job_id) ?? new Map();
+      if ((landings.get(site)?.landedAfter ?? -Infinity) <= landedAfter)
+        landings.set(site, { url: rawURL, now, landedAfter, tabID: job.tab_id });
+      this.earlyLandings.set(job.job_id, landings);
       return false;
     }
+    if (origin === undefined) return false;
+    if (this.controlWithholds(job)) return true;
     // §2.2.1 auth_returned (Slice 3): a RETURN, so only after this surface
     // met a sign-in wall. The route's first landing is often the provider
     // itself, before any wall, and that landing proves no sign-in. The report
@@ -17771,7 +17827,6 @@ export class Bridge {
       this.hasLatchedObservation(job.job_id, job.tab_id, "wall_observed")
     ) {
       void this.emitClaimObservation(job.job_id, job.tab_id, "auth_returned", true);
-      this.noteSignInReturned(job.job_id);
     }
     const generation = this.portGeneration;
     const holder = this.lastKnownBrowserHolderGeneration;
@@ -17783,14 +17838,18 @@ export class Bridge {
     // A publisher can show the article to anyone. Do not let its URL
     // alone clear a wall or waive presence for other papers.
     const landing = new URL(rawURL);
-    if (revocation?.has(job.tab_id) || (landing.origin !== origin && !proxyPublisher(landing, job.ezproxy_origin))) return true;
+    if (landing.origin !== origin && !proxyPublisher(landing, job.ezproxy_origin)) return true;
     if (!this.holderRole() || !(await this.resolverAccessGranted(origin))) return true;
-    const live = findByJob(this.store, job.job_id);
+    const live: SessionJob | undefined = findByJob(this.store, job.job_id);
+    const age = this.deps.now() - now;
     if (generation !== this.portGeneration || holder !== this.lastKnownBrowserHolderGeneration || !this.holderRole() ||
       revocation !== this.authRevocations.get(origin) || live?.tab_id !== job.tab_id || live.requires_auth !== true ||
-      this.jobInstitutionOrigin(live) !== origin || live.ezproxy_origin !== job.ezproxy_origin) return true;
+      live.signin_revoked_tab === job.tab_id || live.challenge_blocked || this.controlWithholds(live) ||
+      (live.status === "auth_pending" && live !== job && signInLandingBound(live) > landedAfter) ||
+      live.offered_at !== job.offered_at || this.jobInstitutionOrigin(live) !== origin || live.ezproxy_origin !== job.ezproxy_origin ||
+      !Number.isFinite(age) || age < 0 || age > AUTH_EVIDENCE_TTL_MS) return true;
     await this.recordEntitledLanding(origin, job.job_id, now, landedAfter);
-    await this.reloadAuthenticationHandoffs(origin);
+    if (this.sessionLiveWaivesPresence(origin)) await this.reloadAuthenticationHandoffs(origin);
     return true;
   }
 
@@ -17801,12 +17860,24 @@ export class Bridge {
    * its wait is what shows that the landing is no longer the last word. */
   private async replayEarlyLandings(): Promise<void> {
     await this.ready;
+    // A wall can also arrive before the list of configured origins.
+    // Bind those observations first, retaining their original ordering.
+    for (const job of this.store.activeJobs as SessionJob[]) {
+      if (job.signin_unbound_wall_at === undefined || !this.hasCurrentHello() || !this.holderRole()) continue;
+      const origin = this.jobInstitutionOrigin(job);
+      if (!origin) continue;
+      const at = job.signin_unbound_wall_at;
+      await this.recordSignInWall(origin, at);
+      const cleared: Partial<SessionJob> = { signin_unbound_wall_at: undefined };
+      await this.update(s => (findByJob(s, job.job_id) as SessionJob | undefined)?.signin_unbound_wall_at === at
+        ? patchJob(s, job.job_id, cleared) : s);
+    }
     for (const [jobID, landings] of [...this.earlyLandings]) {
       if (!this.hasCurrentHello() || !this.holderRole()) return;
       this.earlyLandings.delete(jobID);
-      for (const { url, now, landedAfter } of landings.values()) {
+      for (const { url, now, landedAfter, tabID } of landings.values()) {
         const job = findByJob(this.store, jobID);
-        if (job === undefined) break;
+        if (job === undefined || job.tab_id !== tabID || job.status === "auth_pending") break;
         const origin = this.jobInstitutionOrigin(job);
         if (this.store.activeJobs.some((other) => other.status === "auth_pending" &&
           (other.auth_started_ms ?? 0) > landedAfter && this.jobInstitutionOrigin(other) === origin)) continue;
@@ -18000,23 +18071,14 @@ export class Bridge {
     if (this.pendingForcedReleases.size > 0) await this.releaseQueuedHandoffs();
   }
 
-  /** Startup has no worker-local timer state. A tracked tab already settled
-   * away from an IdP is the same usable-session evidence as a warm landing. */
+  /** A standing tab is not a new institutional landing. recoverSignInWaits
+   * examines outstanding waits and repeat tickets after hello. */
   private async releaseQueuedHandoffsForLiveLanding(): Promise<void> {
     for (const job of this.store.activeJobs) {
-      if (job.tab_id < 0 || job.status === "queued" || this.signInPageTabs.has(job.job_id)) continue;
+      if (job.tab_id < 0 || job.status === "queued" || job.status === "auth_pending" ||
+          job.requires_auth || this.libraryRoute(job) || this.signInPageTabs.has(job.job_id)) continue;
       try {
         const tab = await this.deps.tabs.get(job.tab_id);
-        const institutionalSession =
-          typeof tab.url === "string" &&
-          (await this.recordInstitutionalSession(
-            job,
-            tab.url,
-            this.deps.now(),
-            // The page may have stood here since before another paper's wall.
-            job.auth_started_ms ?? job.offered_at,
-          ));
-        if (institutionalSession) return;
         if (typeof tab.url === "string" && !isNonLandingURL(tab.url)) {
           await this.recordOpenAccessLanding(job);
           return;
@@ -18113,17 +18175,24 @@ export class Bridge {
       generation === this.portGeneration && holder === this.lastKnownBrowserHolderGeneration && this.holderRole();
     await this.ready;
     if (!current() || !(await this.resolverAccessGranted(origin)) || !current()) return;
-    const now = this.deps.now();
+    // Time on the page, not the end of a permission lookup. A delayed
+    // probe cannot renew a session or reload a newer sign-in document.
+    const { observedAt } = evidence;
+    const age = this.deps.now() - observedAt;
+    const prior = this.store.authEvidenceByOrigin?.[origin];
+    if (!Number.isFinite(age) || age < 0 || age > AUTH_EVIDENCE_TTL_MS ||
+        observedAt < (revocation?.at ?? 0) ||
+        (prior !== undefined && prior <= this.deps.now() && observedAt < prior)) return;
     await this.update((s) => ({
       ...s,
-      lastAuthReturnedAt: now,
-      authEvidenceByOrigin: this.withAuthEvidence(s, origin, now),
+      lastAuthReturnedAt: Math.max(s.lastAuthReturnedAt ?? observedAt, observedAt),
+      authEvidenceByOrigin: this.withAuthEvidence(s, origin, observedAt),
     }));
     if (!current()) return;
     this.emitSessionEvidence("warm_verified", origin, evidence.observedAt);
     await this.wakeSignInSiblings(origin, undefined, false);
     await this.drainQueuedHandoffs(origin, undefined, false, true);
-    await this.reloadAuthenticationHandoffs(origin);
+    if (current() && !this.signInWallStands(origin)) await this.reloadAuthenticationHandoffs(origin);
   }
 
   /** Bypasses evidence for exactly one forced job — the 45s
@@ -18208,10 +18277,12 @@ export class Bridge {
 
   /** The job's route settled on a page that is not a sign-in page: it no
    * longer holds its institution's latch. */
-  private async settleSignInRoute(jobID: string): Promise<void> {
+  private async settleSignInRoute(jobID: string, landedAfter?: number): Promise<void> {
     const job = findByJob(this.store, jobID) as (ActiveJob & SignInRouteState) | undefined;
     if (job?.signin_route_at === undefined) return;
-    const settled: SignInRouteState = { signin_route_at: undefined };
+    const settled: Partial<SessionJob> = {
+      signin_route_at: undefined, ...(landedAfter === undefined ? {} : { signin_observed_at: landedAfter }),
+    };
     await this.update((s) => patchJob(s, jobID, settled as Partial<ActiveJob>));
     // A job still waiting at a sign-in page keeps the latch until its wait
     // ends, which wakes the institution then.
@@ -18610,6 +18681,8 @@ export class Bridge {
         if (selected === undefined) return;
 
         const queued = selected;
+        const reliedOnSession = !forceProvider && queued.requires_auth === true &&
+          this.sessionLiveWaivesPresence(jobOrigin(queued));
         const providerKey = this.providerKeyForJob(queued);
         const owner = await this.claimProviderDrainLease(queued);
         if (owner === undefined) {
@@ -18645,6 +18718,9 @@ export class Bridge {
             continue;
           }
           if (!forceProvider && (!this.port || !this.holderRole())) return;
+          // A wall can appear while we await the provider acknowledgement.
+          // Do not spend the earlier waiver. Re-select under the current gates.
+          if (reliedOnSession && !this.sessionLiveWaivesPresence(jobOrigin(queued))) continue;
           const current = findByJob(this.store, queued.job_id);
           if (current?.status !== "queued" || current.offered_at !== queued.offered_at ||
               this.offerURLs.get(queued.job_id) !== url ||
@@ -18747,7 +18823,7 @@ export class Bridge {
         const tab = await this.deps.tabs.get(job.tab_id);
         if (typeof tab.url !== "string" || tab.status === "loading" || tab.active === true ||
             !isAuthenticationURL(tab.url, job.ezproxy_origin)) continue;
-        await this.reloadSignInDocument(job.job_id, { tabID: job.tab_id, url: tab.url, epoch });
+        await this.reloadSignInDocument(job.job_id, { tabID: job.tab_id, url: tab.url, epoch, origin });
       } catch {
         // A closed handoff is handled by the normal tab-removal path.
       }
@@ -21099,9 +21175,9 @@ export class Bridge {
     tabID: number,
     change: TabChangeInfo,
     tab: TabInfo,
+    observedAt?: number,
+    settledPage?: AgentPageObservation,
   ): Promise<void> {
-    if (change.status === "complete" && this.authRevocations.size)
-      for (const stale of this.authRevocations.values()) stale.delete(tabID);
     const pageCaptureWaiter = this.pageCaptureLoadWaiters.get(tabID);
     if (pageCaptureWaiter !== undefined && change.status === "complete") {
       pageCaptureWaiter(true);
@@ -21124,7 +21200,17 @@ export class Bridge {
       );
     }
     await this.ready;
-    const job = findByTab(this.store, tabID);
+    const tracked = findByTab(this.store, tabID);
+    const owner: SessionJob | undefined = tracked ?? this.jobWaitingInPageTab(tabID);
+    // Only the browser's completion, not a replay after a restart or a
+    // permission change, replaces the document that preceded sign-out.
+    const replaced = observedAt !== undefined && owner?.signin_revoked_tab === tabID &&
+      observedAt >= (this.authRevocations.get(this.jobInstitutionOrigin(owner) ?? "")?.at ?? 0);
+    if (replaced) {
+      const fresh: Partial<SessionJob> = { signin_revoked_tab: undefined };
+      await this.update(s => patchJob(s, owner.job_id, fresh));
+    }
+    const job: SessionJob | undefined = replaced ? findByTab(this.store, tabID) : tracked;
     if (!job) {
       // A child tab that shows a job's sign-in page settles like the job's
       // own tab: a loaded page with no credential field ends the wait there.
@@ -21136,8 +21222,8 @@ export class Bridge {
           await this.noteSignInProgress(waiting);
         }
         if (change.status === "complete") {
-          if ((waiting as SignInRouteState).signin_repeat) await this.onSignInCommit(tabID, tab.url);
-          else await this.settleSignInPage(tabID);
+          if ((waiting as SignInRouteState).signin_repeat) await this.onSignInCommit(tabID, tab.url, observedAt);
+          else await this.settleSignInPage(tabID, undefined, observedAt);
         }
         return;
       }
@@ -21169,6 +21255,16 @@ export class Bridge {
       }
       return;
     }
+    const landedAfter = observedAt ?? signInLandingBound(job);
+    // A reload after the first return may not own a route or a wait. Keep
+    // its time for a banner that appears later, even after a worker restart.
+    if (observedAt !== undefined && job.requires_auth && job.status !== "auth_pending" &&
+        job.signin_route_at === undefined && observedAt > signInLandingBound(job) &&
+        tab.url && PUBLISHER_BANNER_URL.test(tab.url) &&
+        !signInLandingBlocked(tab, undefined, job.ezproxy_origin)) {
+      const observed: Partial<SessionJob> = { signin_observed_at: observedAt };
+      await this.update(s => patchJob(s, job.job_id, observed));
+    }
     const drive = this.handoffDrives.get(job.job_id);
     if (drive?.tabID === tabID && change.status === "complete" && tab.url?.startsWith("https://"))
       drive.observedComplete = true;
@@ -21181,7 +21277,7 @@ export class Bridge {
       if (pending && ((observedURL !== undefined && observedURL !== pending.sourceURL && observedURL !== pending.destination) ||
         ((pending.verifying || pending.acquiringPDF) && change.status === "loading"))) pending.stop();
       if (change.status === "complete" && observedURL && job.tab_id === tabID)
-        await this.observePublisherAccess(job, observedURL);
+        await this.observePublisherAccess(job, observedURL, landedAfter);
       return;
     }
     // While a child owns the wait, opener redirects are neither progress
@@ -21290,9 +21386,13 @@ export class Bridge {
     // provider page, such as a refusal or an organisation chooser, and
     // classification (the article agent) reads it.
     const loginPath = isSignInPathURL(url, job.ezproxy_origin);
-    const page = change.status === "complete" && !nonLanding && (proxyLogin || loginPath || job.status === "auth_pending")
-      ? await this.signInPage(tabID) : undefined;
-    const credentialSignIn = this.pageShowsCredentialField(page, url, job.ezproxy_origin);
+    const returning = job.auth_started_ms !== undefined && job.signin_route_at !== undefined;
+    const resolver = job.requires_auth && (location.origin === this.jobInstitutionOrigin(job) ||
+      !!proxyPublisher(location, job.ezproxy_origin));
+    const page = settledPage ?? (change.status === "complete" && !nonLanding &&
+      (proxyLogin || loginPath || job.status === "auth_pending" || returning || resolver)
+      ? await this.signInPage(tabID) : undefined);
+    const credentialSignIn = page?.gate === "credentials_required" || this.pageShowsCredentialField(page, url, job.ezproxy_origin);
     // A credential probe belongs to the document it read. A replacement
     // form can have the very same URL as the preceding return or refusal.
     if ((this.staleRecoveryEpochs.get(job.job_id) ?? 0) !== staleRecoveryEpoch) return;
@@ -21335,6 +21435,7 @@ export class Bridge {
       await this.parkFinishedDrive(id, drive);
       return;
     }
+    let landing: { institutional: boolean; blocked: boolean; after: number } | undefined;
     if (successfulLanding) {
       // A delayed completion must not settle the next sign-in or release
       // its durable latch. A child sign-in owns the return, not its opener.
@@ -21346,7 +21447,7 @@ export class Bridge {
         // loading, unread or behind a challenge are no return yet.
         if ((job as SignInRouteState).signin_repeat || (page !== undefined && signInPageChallenged(page, url)) ||
             await this.signInPageUndecided(job.job_id, live, page, true)) {
-          if ((this.staleRecoveryEpochs.get(job.job_id) ?? 0) === staleRecoveryEpoch) await this.onSignInCommit(tabID, url);
+          if ((this.staleRecoveryEpochs.get(job.job_id) ?? 0) === staleRecoveryEpoch) await this.onSignInCommit(tabID, url, landedAfter);
           return;
         }
       }
@@ -21359,15 +21460,20 @@ export class Bridge {
       this.clearNavigationErrorMarker(tabID);
       // A loaded page with no credential field: this route has settled and
       // no longer holds its institution's sign-in latch.
-      await this.settleSignInRoute(job.job_id);
-      const institutionalSession = await this.recordInstitutionalSession(
-        job,
-        url,
-        this.deps.now(),
-      );
-      if (!institutionalSession) await this.recordOpenAccessLanding(job);
-      if (job.status !== "auth_pending" && !this.signInReturnLandings.has(job.job_id))
-        await this.observePublisherAccess(job, url);
+      await this.settleSignInRoute(job.job_id, landedAfter);
+      const providerReturn = !resolver && (job.status === "auth_pending" || this.signInReturnLandings.get(job.job_id) === tabID);
+      const blocked = signInLandingBlocked(tab, page, job.ezproxy_origin, providerReturn);
+      // Resolver routing can consume this update and never navigate again.
+      // Finish the real return first. A close during persistence wins.
+      if (!blocked && resolver && job.status === "auth_pending" &&
+          !(await this.endSignInWait(job.job_id, tabID, url, landedAfter)) &&
+          this.signInReturnLandings.get(job.job_id) !== tabID) return;
+      if ((this.staleRecoveryEpochs.get(job.job_id) ?? 0) !== staleRecoveryEpoch) return;
+      const institutional = !blocked && await this.recordInstitutionalSession(job, url, landedAfter);
+      landing = { institutional, blocked, after: landedAfter };
+      if (!institutional) await this.recordOpenAccessLanding(job);
+      if (!blocked && job.status !== "auth_pending" && !this.signInReturnLandings.has(job.job_id))
+        await this.observePublisherAccess(job, url, landedAfter);
     } else if ((documentSettled && authURL) || credentialSignIn) {
       // §2.2.1 wall_observed (Slice 3): the tracked landing-on-the-wall
       // path. Latched so a settled tab sitting still never re-fires it.
@@ -21403,10 +21509,12 @@ export class Bridge {
       return;
     }
     if (
-      change.status === "complete" &&
+      change.status === "complete" && !credentialSignIn && !(resolver && landing?.blocked) &&
       (await this.maybeRouteResolver(job, url))
-    )
+    ) {
+      this.signInReturnLandings.delete(job.job_id);
       return;
+    }
     // The offer's provider_hosts list is capped by the protocol (20 entries);
     // the adapter registry is the authoritative host source for classification,
     // so a tracked handoff landing on any registered family is on-provider.
@@ -21472,7 +21580,7 @@ export class Bridge {
         // A waiting tab that settled here (loaded, no credential field) is
         // back from sign-in, whatever this page turns out to be; a return the
         // settle already ended has nothing left to finalize off the provider.
-        if (job.status === "auth_pending") await this.endSignInWait(job.job_id, tabID, url);
+        if (job.status === "auth_pending") await this.endSignInWait(job.job_id, tabID, url, landedAfter);
         this.signInReturnLandings.delete(job.job_id);
         await this.maybeClassify(job.job_id, host);
         return;
@@ -21480,14 +21588,14 @@ export class Bridge {
       // Only an identity-provider page, or a page that shows a credential
       // field, starts a sign-in wait. Loading an unregistered provider is
       // ordinary navigation, not an IdP visit.
-      if (authURL || credentialSignIn) await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled);
+      if (authURL || credentialSignIn) await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled, false, observedAt);
       return;
     }
     // The offer names its EZproxy as a provider host, so the proxy's own login
     // form is "on the provider". It is still a sign-in: wait for the person. A
     // rejected password posts back to `/login` without the destination.
-    if (job.ezproxy_origin && (authURL || credentialSignIn)) {
-      await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled);
+    if ((job.ezproxy_origin && authURL) || credentialSignIn) {
+      await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled, false, observedAt);
       return;
     }
     let currentFederatedClassification = false;
@@ -21546,6 +21654,7 @@ export class Bridge {
         url,
         host,
         currentFederatedClassification,
+        landing,
       ))
     ) {
       return;
@@ -21606,7 +21715,7 @@ export class Bridge {
    * sign-in address that still loads or cannot be read keeps the check owed
    * for a short time (signInPageUndecided), and a refusal page still ends it
    * as soon as it loads. */
-  private async onSignInCommit(tabID: number, url: string | undefined): Promise<void> {
+  private async onSignInCommit(tabID: number, url: string | undefined, landedAfter = this.deps.now()): Promise<void> {
     if (url === undefined) return;
     await this.ready;
     const job = findByTab(this.store, tabID) ?? this.jobWaitingInPageTab(tabID);
@@ -21626,25 +21735,25 @@ export class Bridge {
     const marker = {};
     this.signInSettles.set(tabID, marker);
     this.deps.setTimeout(() => {
-      const settling = this.settleSignInPage(tabID, marker);
+      const settling = this.settleSignInPage(tabID, marker, landedAfter);
       this.signInEvent(settling);
       return settling;
     }, SIGN_IN_SETTLE_MS);
-    await this.noteSignInSettleOwed(job.job_id, true);
+    await this.noteSignInSettleOwed(job.job_id, true, { signin_observed_at: landedAfter });
   }
 
   /** Record whether the waiting tab's settle check is still owed, so that a
    * restarted worker runs it (recoverSignInWaits), with what the tab was
    * `seen` to show. */
-  private noteSignInSettleOwed(jobID: string, owed: boolean, seen: SignInRouteState = {}): Promise<void> {
+  private noteSignInSettleOwed(jobID: string, owed: boolean, seen: SessionRoute = {}): Promise<void> {
     return this.patchSignInWait(jobID, { signin_settle_owed: owed ? true : undefined, ...seen });
   }
 
   /** Patch the sign-in state of a job that is still waiting. */
-  private async patchSignInWait(jobID: string, patch: SignInRouteState): Promise<void> {
-    const job = findByJob(this.store, jobID) as (ActiveJob & SignInRouteState) | undefined;
+  private async patchSignInWait(jobID: string, patch: SessionRoute): Promise<void> {
+    const job: SessionJob | undefined = findByJob(this.store, jobID);
     if (job?.status !== "auth_pending" ||
-        (Object.keys(patch) as (keyof SignInRouteState)[]).every((key) => job[key] === patch[key])) return;
+        (Object.keys(patch) as (keyof SessionRoute)[]).every((key) => job[key] === patch[key])) return;
     await this.update((s) => patchJob(s, jobID, patch as Partial<ActiveJob>));
   }
 
@@ -21652,7 +21761,7 @@ export class Bridge {
    * commit followed within SIGN_IN_SETTLE_MS for `marker`). End the wait
    * unless the page is a sign-in page, then replay the landing so the page
    * the person came back to is classified there. */
-  private async settleSignInPage(tabID: number, marker?: object): Promise<void> {
+  private async settleSignInPage(tabID: number, marker?: object, landedAfter = this.deps.now()): Promise<void> {
     if (marker !== undefined && this.signInSettles.get(tabID) !== marker) return;
     this.signInSettles.delete(tabID);
     await this.ready;
@@ -21670,7 +21779,7 @@ export class Bridge {
     }
     const page = await this.signInPage(tabID);
     if (this.staleRecoveryEpochs.get(job.job_id) !== epoch || this.signInSettles.has(tabID)) return;
-    if (this.pageShowsCredentialField(page, tab.url, job.ezproxy_origin)) {
+    if (page?.gate === "credentials_required" || this.pageShowsCredentialField(page, tab.url, job.ezproxy_origin)) {
       await this.noteSignInSettleOwed(job.job_id, false, { signin_form_wait: true });
       await this.confirmSignInWait(job);
       return;
@@ -21689,13 +21798,13 @@ export class Bridge {
     if (undecided) {
       // After the quiet check itself the check stays owed: the next commit,
       // load or keep-alive wake runs it again.
-      if (marker === undefined) await this.onSignInCommit(tabID, tab.url);
+      if (marker === undefined) await this.onSignInCommit(tabID, tab.url, landedAfter);
       return;
     }
-    if (!(await this.endSignInWait(job.job_id, tabID, tab.url))) return;
+    if (!(await this.endSignInWait(job.job_id, tabID, tab.url, landedAfter))) return;
     // Replay the landing so it is classified here: a page that has not
     // loaded is replayed as the URL change it is.
-    await this.onTabUpdated(tabID, tab.status === "complete" ? { status: "complete" } : { url: tab.url }, tab);
+    await this.onTabUpdated(tabID, tab.status === "complete" ? { status: "complete" } : { url: tab.url }, tab, undefined, page);
   }
 
   /** The job whose sign-in page stands in `tabID` when that is not the job's
@@ -21733,7 +21842,7 @@ export class Bridge {
    * the child the job's landing, where classification and the article agent
    * continue; the parent keeps the claim binding (`claim_tab_id`). False when
    * this is not that wait any more. */
-  private async endSignInWait(jobID: string, tabID: number, url: string): Promise<boolean> {
+  private async endSignInWait(jobID: string, tabID: number, url: string, landedAfter = this.deps.now()): Promise<boolean> {
     if ((await this.deps.tabs.get(tabID).catch(() => undefined))?.url !== url) return false;
     const job = findByJob(this.store, jobID);
     if (!job || job.status !== "auth_pending" || (this.signInPageTabs.get(jobID) ?? job.tab_id) !== tabID) return false;
@@ -21752,9 +21861,10 @@ export class Bridge {
           ...(childLanding ? { tab_id: tabID, claim_tab_id: job.claim_tab_id ?? job.tab_id } : {}),
           // The tab settled on a page that is not a sign-in page: this job no
           // longer holds its institution's latch.
-          ...({ signin_route_at: undefined, signin_progress_at: undefined, signin_dead_reissued: undefined, signin_cookies_cleared: undefined,
+          ...({ signin_observed_at: landedAfter, signin_route_at: undefined, signin_progress_at: undefined,
+            signin_dead_reissued: undefined, signin_cookies_cleared: undefined,
             signin_unconfirmed: undefined, signin_idp_wait: undefined, signin_form_wait: undefined, signin_repeat: undefined,
-            signin_settle_owed: undefined, signin_reissue: undefined } satisfies SignInRouteState),
+            signin_settle_owed: undefined, signin_reissue: undefined } satisfies Partial<SessionJob>),
         }),
       );
     } catch (error) {
@@ -21788,22 +21898,21 @@ export class Bridge {
     url: string,
     host: string,
     currentFederatedClassification: boolean,
+    landing?: { institutional: boolean; blocked: boolean; after: number },
   ): Promise<boolean> {
     const epoch = this.staleRecoveryEpochs.get(jobID) ?? 0;
     // The wait ends here unless a commit already ended it; either way the
     // landing on this tab finishes the return.
-    if (!(await this.endSignInWait(jobID, tabID, url)) && this.signInReturnLandings.get(jobID) !== tabID) return false;
+    if (!(await this.endSignInWait(jobID, tabID, url, landing?.after)) && this.signInReturnLandings.get(jobID) !== tabID) return false;
     this.signInReturnLandings.delete(jobID);
     const job = findByJob(this.store, jobID);
     if (job === undefined || job.tab_id !== tabID) return false;
-    const now = this.deps.now();
-    const institutionalSession = await this.recordInstitutionalSession(
-      job,
-      url,
-      now,
-    );
-    if (!institutionalSession) await this.recordOpenAccessLanding(job);
-    const access = await this.observePublisherAccess(job, url);
+    // A load already recorded its observation. Do not turn the same page
+    // into a later proof after awaiting a drive slot or the resolver.
+    const institutionalSession = landing?.institutional ??
+      await this.recordInstitutionalSession(job, url, this.deps.now(), signInLandingBound(job));
+    if (!landing && !institutionalSession) await this.recordOpenAccessLanding(job);
+    const access = landing?.blocked ? undefined : await this.observePublisherAccess(job, url, landing?.after);
     const completedFederatedSignIn =
       institutionalSession ||
       this.federatedLoginOperatorNavigated.has(jobID) ||
@@ -22278,6 +22387,9 @@ export class Bridge {
     if (!track || this.downloads.get(jobID) !== track) return;
     if (findByJob(this.store, jobID)?.download_initiated !== true)
       await this.update(s => patchJob(s, jobID, { download_initiated: true }));
+    // A child viewer bypasses the tracked tab's landing handler. Its own
+    // arrival, not the opener's standing page at startup, can release OA work.
+    if (tabID !== job.tab_id && !this.openAccessLandingObserved) await this.recordOpenAccessLanding(job);
     const id = track.ids.values().next().value;
     if (id !== undefined) await this.reconcileViewerDownload(jobID, track, id);
   }

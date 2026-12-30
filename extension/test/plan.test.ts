@@ -155,6 +155,54 @@ test("planExecution refuses an ambiguous action target instead of choosing the f
   });
 });
 
+const jamaHTML = fixtureHTML("jamanetwork", "institutional");
+const jamaOrigin = captureOrigin(jamaHTML)!;
+const jamaDOI = "10.1001/example.2026.1234";
+const jamaSpec = adapters.find(spec => spec.id === "jamanetwork")!;
+
+test("JAMA requires the exact requested DOI before it can click the institutional PDF", () => {
+  const doc = parseHTML(jamaHTML, jamaOrigin);
+  expect(planExecution(doc, jamaSpec, {}, {})).toHaveProperty("assisted");
+  expect(planExecution(doc, jamaSpec, { doi: "10.1001/example.2026.12345" }, {})).toMatchObject({
+    verdict: { kind: "wrong_work" }, required_consequence: "none", target_ref: null,
+  });
+  doc.head.append(doc.querySelector("meta[name='citation_doi']")!.cloneNode());
+  expect(planExecution(doc, jamaSpec, { doi: jamaDOI }, {})).toMatchObject({
+    assisted: "declared work evidence is ambiguous",
+  });
+});
+
+for (const [reason, change] of [
+  ["an abstract page", (s: string) => s.replace("/fullarticle/", "/abstract/")],
+  ["a sibling article", (s: string) => s.replace("/1234567", "/12345678")],
+  ["a sibling journal", (s: string) => s.replace("/example/", "/other/")],
+  ["a different origin", (s: string) => s.replace("jamanetwork.com", "other.example")],
+] as const) {
+  test(`JAMA refuses an institutional PDF on ${reason}`, () => {
+    const doc = parseHTML(jamaHTML, change(jamaOrigin));
+    expect(planExecution(doc, jamaSpec, { doi: jamaDOI }, {})).toHaveProperty("assisted");
+  });
+}
+
+for (const [reason, file] of [
+  ["a sibling ID", "/journals/example/articlepdf/12345678/study.pdf"],
+  ["a sibling journal", "/journals/other/articlepdf/1234567/study.pdf"],
+  ["a viewer", "/journals/example/articlepdf/1234567/study.pdf/view"],
+  ["an external host", "https://other.example/journals/example/articlepdf/1234567/study.pdf"],
+  ["a different port", "https://jamanetwork.com:8443/journals/example/articlepdf/1234567/study.pdf"],
+  ["an insecure URL", "http://jamanetwork.com/journals/example/articlepdf/1234567/study.pdf"],
+  ["a URL with credentials", "https://name@jamanetwork.com/journals/example/articlepdf/1234567/study.pdf"],
+] as const) {
+  test(`JAMA refuses ${reason} even when the control and citation agree`, () => {
+    const doc = parseHTML(jamaHTML, jamaOrigin);
+    const link = doc.querySelector("a.article--full-text")!;
+    link.setAttribute("href", file);
+    link.setAttribute("data-article-url", file);
+    doc.querySelector("meta[name='citation_pdf_url']")!.setAttribute("content", file);
+    expect(planExecution(doc, jamaSpec, { doi: jamaDOI }, {})).toHaveProperty("assisted");
+  });
+}
+
 test("planExecution matches textAny needles case-insensitively, as its readiness loop does", () => {
   const spec: AdapterSpec = {
     id: "text-case",

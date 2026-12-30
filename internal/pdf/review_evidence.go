@@ -75,6 +75,13 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 	if pages := report.Structural.Pages; pages > 1 {
 		e.Text += fmt.Sprintf("; PDF pages: %d", pages)
 	}
+	if report.RecoveryBlocked() {
+		if slices.Contains(report.Evidence, metadataTimeout) {
+			e.Text += "; PDF metadata timed out"
+		} else {
+			e.Text += "; alternate layout conflicts with the request"
+		}
+	}
 	if hint := metadataDOIHint(report.Metadata, target.DOI); hint != "" {
 		e.Text += "; " + hint
 	}
@@ -95,6 +102,9 @@ func ReviewEvidence(target work.Work, report ValidationReport, veto ConclusiveId
 		advice = "The front DOI is not linked to the request. Compare the title and authors with the citation."
 	case text.NeedsReview:
 		advice = "Check the title and authors on the page image."
+	}
+	if text.OCRUsed && report.Identity.Result == IdentityReview && advice == "" {
+		advice = "Compare the page image with the citation. OCR can misread the title or DOI."
 	}
 	// Failed extraction can put local paths in Identity.Evidence.
 	if !text.NeedsReview && !text.OCRUsed && strings.Contains(text.Excerpt, "\f") &&
@@ -146,7 +156,19 @@ func metadataDOIHint(fields MetadataFields, requested string) string {
 	if want == "" {
 		return ""
 	}
-	var same, other bool
+	same, other := metadataDOIClaims(fields, want)
+	switch {
+	case same && other:
+		return "PDF metadata lists the requested DOI and another DOI"
+	case other:
+		return "PDF metadata lists a different DOI"
+	case same:
+		return "PDF metadata lists the requested DOI"
+	}
+	return ""
+}
+
+func metadataDOIClaims(fields MetadataFields, want string) (same, other bool) {
 	for _, field := range fields {
 		value := field.Value
 		// A resolver link can carry tracking parameters or a page anchor.
@@ -165,15 +187,7 @@ func metadataDOIHint(fields MetadataFields, requested string) string {
 			}
 		}
 	}
-	switch {
-	case same && other:
-		return "PDF metadata lists the requested DOI and another DOI"
-	case other:
-		return "PDF metadata lists a different DOI"
-	case same:
-		return "PDF metadata lists the requested DOI"
-	}
-	return ""
+	return same, other
 }
 
 // A publisher can prepend a notice to the original article. Give the reviewer

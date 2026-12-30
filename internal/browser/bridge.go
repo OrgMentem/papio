@@ -9394,6 +9394,21 @@ func (b *Bridge) applyOutcome(ctx context.Context, jobID, msgID string, p *proto
 		if b.adoptionUnsettled(jobID, attempt) {
 			return b.holdOutcomeForAdoption(ctx, jobID, msgID, attempt, p)
 		}
+		// An old page can still report a refusal while the user signs in
+		// or the browser delivers a PDF. Check before clearing the login
+		// gate or retiring the binding, not just before the switch.
+		if b.canSwitchResolver(*rowForEvidence) && p.Outcome != "native_viewer_download_required" {
+			if b.cancelSent[jobID] || b.queuedOffers[jobID] || hasSettledDownload(b.pendingDownloads, jobID) {
+				return b.recordSupersededOutcome(ctx, jobID, p.Outcome)
+			}
+			pending, err := b.jobs.ResolverStepPending(ctx, jobID)
+			if err != nil {
+				return err
+			}
+			if pending {
+				return b.recordSupersededOutcome(ctx, jobID, p.Outcome)
+			}
+		}
 	}
 	if (p.Outcome == "human_auth_required" || p.Outcome == "terms_acceptance_required") &&
 		!rowForEvidence.Work.HasInstitutionalIdentifier() {
@@ -9522,7 +9537,7 @@ func (b *Bridge) applyOutcome(ctx context.Context, jobID, msgID string, p *proto
 			} else if fellBack {
 				return nil
 			}
-			if handled, err := b.fallbackResolver(ctx, *rowForEvidence, p.Outcome); err != nil || handled {
+			if handled, err := b.fallbackResolver(ctx, *rowForEvidence, nil, p); err != nil || handled {
 				return err
 			}
 			// Without a library, the refusal can be an open-access route's own.
@@ -9571,6 +9586,10 @@ func (b *Bridge) applyOutcome(ctx context.Context, jobID, msgID string, p *proto
 		// A security challenge remains owned by the human gate instead.
 		lowerDetail := strings.ToLower(p.Detail)
 		driveEnded := p.Outcome == "wrong_work" || p.Outcome == "native_viewer_download_required" || (!strings.Contains(lowerDetail, "captcha") && !strings.Contains(lowerDetail, "security"))
+		if p.Outcome != "native_viewer_download_required" && b.canSwitchResolver(*rowForEvidence) && pageFailureNeedsUser(lowerDetail) {
+			// A sign-in or challenge also rules out a local fallback.
+			driveEnded = false
+		}
 		if driveEnded && p.Outcome != "native_viewer_download_required" {
 			if changed, err := b.fallbackBlockedHandoff(ctx, jobID, p.Outcome); err != nil || changed {
 				return err
@@ -9618,7 +9637,7 @@ func (b *Bridge) applyOutcome(ctx context.Context, jobID, msgID string, p *proto
 			}
 			// This institution has no route left. An unused one goes before
 			// the manual download, unless a step still belongs to the user.
-			if handled, err := b.fallbackResolverAfterPageFailure(ctx, *rowForEvidence, actions, p); err != nil || handled {
+			if handled, err := b.fallbackResolver(ctx, *rowForEvidence, actions, p); err != nil || handled {
 				return err
 			}
 		}

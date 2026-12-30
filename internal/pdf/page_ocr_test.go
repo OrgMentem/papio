@@ -23,6 +23,25 @@ printf '%s' "$2" > "$prefix-$2.png"`),
 	}
 }
 
+func TestExtractFrontOCR(t *testing.T) {
+	tools := pageOCRTools(t, `exit 1`)
+	path := writePDFWithPages(t, 2)
+	opt := SemanticOptions{MinChars: 8, MaxExcerpt: 6}
+	got, err := ExtractFrontOCR(t.Context(), path, tools, opt)
+	if err != nil || !got.OCRUsed || got.NeedsReview || got.Excerpt != "scan 1" || got.Chars != 12 {
+		t.Fatalf("first page = %+v, err=%v", got, err)
+	}
+	tools.Tesseract = fakeTool(t, `printf 'stamp\nstamp\nstamp\n'`)
+	got, err = ExtractFrontOCR(t.Context(), path, tools, opt)
+	if err != nil || !got.NeedsReview || !got.OCRUsed {
+		t.Fatalf("repeated watermark = %+v, err=%v", got, err)
+	}
+	opt.OCRMaxOutput = 4
+	if _, err := ExtractFrontOCR(t.Context(), path, tools, opt); err == nil || !strings.Contains(err.Error(), "output exceeds") {
+		t.Fatalf("OCR cap: %v", err)
+	}
+}
+
 func TestExtractPageTextOCRPreservesMixedPagesAndResumes(t *testing.T) {
 	tools := pageOCRTools(t, `case "$2-$4" in
 2-6) printf 'native two\f\fnative four\fmark\f\f' ;;
@@ -41,6 +60,15 @@ esac`)
 	got, err = ExtractPageText(t.Context(), path, tools, opt, req)
 	if err != nil || !got.OCRUsed || got.Truncated || got.Text != "scan 6: café\f" || got.FirstPage != 6 || got.LastPage != 6 || got.PagesTotal != 9 {
 		t.Fatalf("resume = %+v, err=%v", got, err)
+	}
+}
+
+func TestExtractPageTextEmptyOCRPreservesNativeSpacing(t *testing.T) {
+	tools := pageOCRTools(t, `printf ' \n\f'`)
+	tools.Tesseract = fakeTool(t, `printf '\f'`)
+	got, err := ExtractPageText(t.Context(), writePDFWithPages(t, 1), tools, SemanticOptions{}, PageTextRequest{PagesTotal: 1})
+	if err != nil || got.OCRUsed || got.Text != " \n\f" {
+		t.Fatalf("empty OCR replaced native page: %+v, err=%v", got, err)
 	}
 }
 

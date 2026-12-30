@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -17,6 +18,77 @@ import (
 	"papio/internal/bench"
 	"papio/internal/livecohort"
 )
+
+func TestCitations(t *testing.T) {
+	dir := t.TempDir()
+	save := func(name, body string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	const panel = `{"schema_version":"papio-bench-cohort/1","id":"test","works":[
+		{"key":"z","request":{"doi":"https://doi.org/10.5555/A","year":2023},"source":"keep","expected_class":"autonomous_ready"},
+		{"key":"a","request":{"doi":"10.5555//a"},"expected_class":"honest_unavailable"},
+		{"key":"b","request":{"pmid":"123"},"expected_class":"identity_review"}]}`
+	const record = `{"DOI":"10.5555/a","title":["A test"],"subtitle":["Two sites"],"author":[{"family":"Doe"},{"family":"Lee"}],"issued":{"date-parts":[[2023,1,2]]}}`
+	list := func(items ...string) string {
+		return `{"status":"ok","message":{"items":[` + strings.Join(items, ",") + `]}}`
+	}
+	source := save("panel", panel)
+	var buf bytes.Buffer
+	if err := run([]string{"-cohort", source, "-citations", save("works", list(record, `{"DOI":"10.5555/b","title":["Correction to: A test"]}`))}, &buf); err != nil {
+		t.Fatal(err)
+	}
+	got, err := bench.DecodeCohort(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := bench.LoadCohort(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Works[0].ExpectedCitation = &bench.ExpectedCitation{Title: "A test: Two sites", Authors: []string{"Doe", "Lee"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+
+	for _, tc := range []struct{ name, panel, file string }{
+		{"duplicate record", panel, list(record, strings.Replace(record, "10.5555/a", "doi:10.5555/A", 1))},
+		{"duplicate request", strings.Replace(panel, "//a", "/a", 1), list(record)},
+		{"year conflict", panel, list(strings.Replace(record, "2023", "2020", 1))},
+		{"author conflict", strings.Replace(panel, `"year":2023`, `"authors":["Smith","Lee"]`, 1), list(record)},
+		{"citation conflict", strings.Replace(panel, `"source":"keep"`, `"expected_citation":{"title":"Different"}`, 1), list(record)},
+		{"two titles", panel, list(strings.Replace(record, `"A test"`, `"A test","Another"`, 1))},
+		{"notice", panel, list(strings.Replace(record, "A test", "Correction to: A test", 1))},
+		{"update", panel, list(strings.Replace(record, `"title"`, `"update-to":[{"DOI":"10.5555/b"}],"title"`, 1))},
+		{"missing family", panel, list(strings.Replace(record, "Doe", " ", 1))},
+		{"missing year", panel, list(strings.Replace(record, "2023,1,2", "", 1))},
+		{"report", panel, `{"results":[]}`},
+		{"mixed message", panel, `{"message":{"items":[],"DOI":"10.5555/a"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := run([]string{"-cohort", save("input", tc.panel), "-citations", save("records", tc.file)}, &out); err == nil || out.Len() != 0 {
+				t.Fatalf("got %v, %s", err, out.String())
+			}
+		})
+	}
+	valid := save("valid", list(record))
+	for _, args := range [][]string{
+		{"-cohort", source, "-citations", ""},
+		{"-citations", valid},
+		{"-cohort", source, "-citations", valid, "-panel-only"},
+		{"-cohort", source, "-citations", valid, "report"},
+	} {
+		var out bytes.Buffer
+		if err := run(args, &out); err == nil || out.Len() != 0 {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+}
 
 func TestReauditBindsPanelAndRedacts(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -85,21 +157,41 @@ func TestReauditBindsPanelAndRedacts(t *testing.T) {
 		})
 	}
 	past, cited := report("secret-past", panel(nil)), report("secret-cited", panel(cite))
+	citeSecond := func(w []bench.Work) { cite(w[1:]) }
+	mixed := report("secret-mixed", panel(citeSecond))
+	record := `{"DOI":"10.5555/secret-a","title":["` + title + `"],"author":[{"family":"Vargas"}],"issued":{"date-parts":[[2024]]}}`
+	works := write(filepath.Join(dir, "works"), []byte(`{"message":`+record+`}`))
+	second := write(filepath.Join(dir, "second"), []byte(`{"message":`+strings.Replace(record, "secret-a", "secret-b", 1)+`}`))
 
 	for _, tc := range []struct {
-		name   string
-		report string
-		change func([]bench.Work)
-		added  int
-		after  livecohort.AuditIdentity
+		name      string
+		report    string
+		change    func([]bench.Work)
+		citations string
+		added     int
+		after     livecohort.AuditIdentity
 	}{
-		{"original panel", past, nil, 0, livecohort.AuditInconclusive},
-		{"added citation", past, cite, 1, livecohort.AuditMatch},
-		{"citation in the original", cited, cite, 0, livecohort.AuditMatch},
+		{"original panel", past, nil, "", 0, livecohort.AuditInconclusive},
+		{"added citation", past, nil, "", 1, livecohort.AuditMatch},
+		{"citation in the original", cited, cite, "", 0, livecohort.AuditMatch},
+		{"mixed panel adds retained citation", mixed, citeSecond, works, 1, livecohort.AuditMatch},
+		{"mixed panel adds only missing PDF citation", cited, cite, second, 0, livecohort.AuditMatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			if err := run([]string{"-reaudit-dir", data, "-cohort", encode("cohort", panel(tc.change)), tc.report}, &buf); err != nil {
+			path := encode("cohort", panel(tc.change))
+			if tc.added != 0 && tc.citations == "" {
+				if err := run([]string{"-cohort", path, "-citations", works}, &buf); err != nil {
+					t.Fatal(err)
+				}
+				path = write(filepath.Join(dir, "augmented"), buf.Bytes())
+				buf.Reset()
+			}
+			args := []string{"-cohort", path}
+			if tc.citations != "" {
+				args = append(args, "-citations", tc.citations)
+			}
+			if err := run(append(args, "-reaudit-dir", data, tc.report), &buf); err != nil {
 				t.Fatal(err)
 			}
 			for _, private := range []string{"secret", "10.5555", title, "Vargas", sha, dir} {
@@ -144,11 +236,18 @@ func TestReauditBindsPanelAndRedacts(t *testing.T) {
 	} {
 		reject("changed "+name, "-reaudit-dir", data, "-cohort", encode("changed-"+name, panel(change)), past)
 	}
-	reject("changed original citation", "-reaudit-dir", data, "-cohort", encode("recited", panel(func(w []bench.Work) {
+	recited := encode("recited", panel(func(w []bench.Work) {
 		cite(w)
 		w[0].ExpectedCitation.Year = 2020
-	})), cited)
+	}))
+	reject("changed original citation", "-reaudit-dir", data, "-cohort", recited, cited)
 	cohort := encode("cohort", panel(cite))
+	conflict := write(filepath.Join(dir, "conflict"), []byte(`{"message":`+strings.Replace(record, "2024", "2020", 1)+`}`))
+	reject("substituted original citation", "-cohort", recited, "-citations", second, "-reaudit-dir", data, cited)
+	reject("pre-enriched original", "-cohort", cohort, "-citations", second, "-reaudit-dir", data, past)
+	reject("conflicting Crossref citation", "-cohort", cohort, "-citations", conflict, "-reaudit-dir", data, cited)
+	reject("empty Crossref path", "-cohort", cohort, "-citations", "", "-reaudit-dir", data, cited)
+	reject("extra panel flag", "-cohort", cohort, "-citations", second, "-reaudit-dir", data, "-limit", "0", cited)
 	reject("missing store", "-reaudit-dir", filepath.Join(dir, "absent"), "-cohort", cohort, past)
 	reject("unreadable report", "-reaudit-dir", data, "-cohort", cohort, filepath.Join(dir, "absent"))
 	reject("invalid cohort", "-reaudit-dir", data, "-cohort", past, past)

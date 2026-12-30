@@ -4629,6 +4629,29 @@ test("Slice 0: session evidence reloads parked auth tabs but never the operator-
   expect(h.tabs.reloaded).not.toContain(62);
 });
 
+test("a passive probe never reloads a background credential form or challenge", async () => {
+  const origin = "https://resolver.example.edu";
+  const h = makeHarness({
+    ...emptyStore(), activeJobs: [{
+      job_id: "job_guard_reload", tab_id: 61, offered_at: 1, expires_at: 9_999_999_999_999,
+      status: "auth_pending", requires_auth: true, access_mode: "delegated",
+      provider_hosts: [PROVIDER_HOST], institution_origin: origin,
+    }],
+  });
+  h.tabs.seed({ id: 61, url: "https://idp.example.edu/sso", active: false, status: "complete" });
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ resolver_origins: [origin] }));
+  for (const gate of ["credentials_required", "challenge_required"] as const) {
+    signInPageReads(h, { gate });
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, origin));
+    h.clock.now += 100;
+  }
+  expect(h.tabs.reloaded).toEqual([]);
+  signInPageReads(h, { text: ["Welcome back"] });
+  await h.bridge.recordFreshSessionEvidence(freshEvidence(h, origin));
+  expect(h.tabs.reloaded).toEqual([61]);
+});
+
 test("a queued session reload does not interrupt another sign-in document at the same URL", async () => {
   const h = makeHarness();
   await h.bridge.start();
@@ -5916,7 +5939,8 @@ for (const scenario of ["agent", "adapter", "closed login panel", "visible passw
       expect(warm.map(frame => frame.payload["origin_hint"])).toEqual([origin]);
     }
     expect(observations.includes("entitled_landing")).toBe(["agent", "adapter", "closed login panel", "name restored after landing", "newer wall"].includes(scenario));
-    expect(h.backend.store.signInWallsByOrigin?.[origin] !== undefined).toBe(scenario === "newer wall");
+    // A signed-in header without access to this work reports warmth only.
+    expect(h.backend.store.signInWallsByOrigin?.[origin] !== undefined).toBe(scenario === "newer wall" || scenario === "late banner");
     // This late read leaves another institution's newer evidence alone.
     if (scenario === "newer wall") expect(h.backend.store.authEvidenceByOrigin?.["https://other.example.edu"]).toBe(h.clock.now);
     await win.happyDOM.close();
@@ -5924,7 +5948,7 @@ for (const scenario of ["agent", "adapter", "closed login panel", "visible passw
 }
 
 for (const scenario of [
-  "article", "late banner", "restored name", "revoked during read", "other institution", "longer label",
+  "article", "late banner", "reloaded banner", "restored name", "revoked during read", "other institution", "longer label",
   "generic attribution", "transparent",
   "unrelated header", "hidden", "wrong DOI", "no PDF", "other PDF", "external PDF", "open access",
   "free access", "password", "challenge", "metadata only", "no article",
@@ -5945,7 +5969,7 @@ for (const scenario of [
     const tabID = await navigatedClaimSurface(h, ids, "https://doi.org/10.1234/example", hosts);
     const offer = claimSurfaceOffer(ids, hosts, "2030-01-02T00:00:00Z") as { payload: Record<string, unknown> };
     offer.payload["institution_name"] = "Example University";
-    if (scenario !== "restored name") {
+    if (scenario !== "restored name" && scenario !== "reloaded banner") {
       await h.port.inbound(offer);
       await settle();
     }
@@ -5984,7 +6008,7 @@ for (const scenario of [
         for (const element of doc.querySelectorAll("header, div, span, input"))
           Object.defineProperty(element, "getClientRects", { value: () => [{}] });
       };
-      if (scenario !== "late banner") render();
+      if (scenario !== "late banner" && scenario !== "reloaded banner") render();
       let revoked = false;
       h.deps.scripting.executeScript = async injection => {
         const { func, args } = injection;
@@ -6007,6 +6031,19 @@ for (const scenario of [
         return [{ result }];
       };
       await h.tabs.completeNavigation(tabID, url);
+      if (scenario === "reloaded banner") {
+        expect(h.backend.store.signInWallsByOrigin?.[origin]).toBe(wall);
+        h.clock.now += 1_000;
+        await (Reflect.get(h.bridge, "recordSignInWall") as (origin: string) => Promise<void>).call(h.bridge, origin);
+        h.clock.now += 1_000;
+        await h.tabs.completeNavigation(tabID, url);
+        // The new document predates this read, but it follows the new wall.
+        // Restoring the name must use the reload, not the first return.
+        h.clock.now += 500;
+        render();
+        await h.port.inbound(offer);
+        await settle();
+      }
       if (scenario === "restored name" || scenario === "revoked during read") {
         expect(await ackClaimObservations(h, acked)).not.toContain("entitled_landing");
         expect(h.backend.store.signInWallsByOrigin?.[origin]).toBe(wall);
@@ -6020,7 +6057,7 @@ for (const scenario of [
         }
         await settle();
       }
-      const entitled = ["article", "late banner", "restored name", "revoked during read"].includes(scenario);
+      const entitled = ["article", "late banner", "reloaded banner", "restored name", "revoked during read"].includes(scenario);
       const observations = await ackClaimObservations(h, acked);
       expect(observations.filter(kind => kind === "entitled_landing")).toHaveLength(entitled ? 1 : 0);
       const warm = h.frames().filter(frame => frame.type === "session_evidence" && frame.payload["evidence"] === "warm_verified");
@@ -6033,6 +6070,30 @@ for (const scenario of [
     }
   });
 }
+
+test("a delayed probe cannot advance the evidence clock, restore a revoked session or renew an expired one", async () => {
+  const origin = "https://resolver.example.edu";
+  const h = makeHarness();
+  await h.bridge.start();
+  await h.port.inbound(helloAck({ resolver_origins: [origin], features: ["session_evidence_v1"] }));
+  const delayed = freshEvidence(h, origin);
+  h.clock.now += 1_000;
+  await h.bridge.recordFreshSessionEvidence(delayed);
+  expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBe(delayed.observedAt);
+  const latest = freshEvidence(h, origin);
+  await h.bridge.recordFreshSessionEvidence(latest);
+  h.clock.now += 1_000;
+  await h.bridge.recordFreshSessionEvidence(delayed);
+  expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBe(latest.observedAt);
+  expect(h.backend.store.lastAuthReturnedAt).toBe(latest.observedAt);
+  await h.bridge.revokeAuthEvidence(origin);
+  await h.bridge.recordFreshSessionEvidence(latest);
+  expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBeUndefined();
+  const old = freshEvidence(h, origin);
+  h.clock.now += 31 * 60_000;
+  await h.bridge.recordFreshSessionEvidence(old);
+  expect(h.backend.store.authEvidenceByOrigin?.[origin]).toBeUndefined();
+});
 
 test("a sign-out during the resolver permission check cancels a pending warm probe", async () => {
   const origin = "https://resolver.example.edu";
@@ -9707,11 +9768,19 @@ test("a fresh resolver link routes after its one-use URL is retired", async () =
   const entityID = "https://idp.example.edu/entity";
   const freshURL = "https://resolver.example.edu/openurl?fresh=private";
   const h = makeHarness();
+  // The credential read and the routing effect have different result types.
+  signInPageReads(h, { text: ["JSTOR scholarly archive"] });
+  const readPage = h.deps.scripting.executeScript;
+  let credentialReads = 0;
   const injections: Parameters<BridgeDeps["scripting"]["executeScript"]>[0][] =
     [];
   h.deps.permissions.contains = async ({ origins }) =>
     origins.length === 1 && origins[0] === "https://resolver.example.edu/*";
   h.deps.scripting.executeScript = async (injection) => {
+    if (injection.func.name === "agentPage") {
+      credentialReads++;
+      return readPage(injection);
+    }
     injections.push(injection);
     return [{ result: { kind: "routed", service: "JSTOR scholarly archive" } }];
   };
@@ -9740,6 +9809,7 @@ test("a fresh resolver link routes after its one-use URL is retired", async () =
 
   const tabID = h.backend.store.activeJobs[0]?.tab_id ?? -1;
   await h.tabs.completeNavigation(tabID, freshURL);
+  expect(credentialReads).toBe(1);
   expect(injections).toHaveLength(1);
   expect(injections[0]?.func).toBe(routeResolverService);
 });
@@ -36139,6 +36209,96 @@ for (const landing of ["library", "slow library", "named publisher", "publisher"
     await settle();
     expect(heldCandidateClaims(h)).toBe(landing === "publisher" ? 0 : 1);
   });
+
+for (const outcome of ["resolver", "publisher", "newer wall", "denied", "challenge", "credentials"] as const) {
+  test(`repeat sign-in while away: the quiet return respects ${outcome} before waking a held candidate`, async () => {
+    const h = await unattendedCandidateHarness(true);
+    const first = { jobID: "job_repeat", candidateID: "cand_repeat", claimID: "claim_repeat", bindingID: "bind_repeat" };
+    const tabID = await navigatedClaimSurface(h, first, OPENURL, OPEN_AUTH_OFFER_HOSTS);
+    await h.tabs.completeNavigation(tabID, ONE_SIGNIN_IDP);
+    await h.tabs.completeNavigation(tabID, ONE_SIGNIN_LANDING);
+    await settle();
+    expect(signInReturns(h)).toBe(1);
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+    h.clock.now += 1_000;
+    await h.tabs.completeNavigation(tabID, `${ONE_SIGNIN_IDP}&ticket=second`);
+    await settle();
+    const wall = h.clock.now;
+    expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(wall);
+    await h.bridge.recordFreshSessionEvidence(freshEvidence(h, EVIDENCED_ORIGIN));
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(0);
+
+    if (outcome === "publisher") {
+      const named = claimSurfaceOffer(first, OPEN_AUTH_OFFER_HOSTS, "2030-01-02T00:00:00Z") as { payload: Record<string, unknown> };
+      named.payload["institution_name"] = "Example University";
+      await h.port.inbound(named);
+      h.deps.adapterSpecs.push(PROVIDER_ADAPTER);
+      h.deps.scripting.executeScript = async ({ func }) => func.name === "publisherAccess" ? [{ result: "entitled" }] : [];
+    } else {
+      signInPageReads(h, {
+        text: [outcome === "denied" ? "Access denied" : "Example article"],
+        ...(outcome === "challenge" ? { gate: "challenge_required" } : {}),
+        has_password: outcome === "credentials",
+      });
+    }
+    h.clock.now += 1_000;
+    await h.tabs.completeNavigation(tabID, outcome === "publisher" ? ONE_SIGNIN_LANDING : `${EVIDENCED_ORIGIN}/article`);
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(0);
+    if (outcome === "newer wall") {
+      h.clock.now += 1_000;
+      await (Reflect.get(h.bridge, "recordSignInWall") as (origin: string) => Promise<void>).call(h.bridge, EVIDENCED_ORIGIN);
+    }
+    const standing = h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN];
+    h.clock.now += 3_000;
+    await runSettleChecks(h);
+    const proved = outcome === "resolver" || outcome === "publisher";
+    expect(heldCandidateClaims(h)).toBe(proved ? 1 : 0);
+    expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(proved ? undefined : standing);
+    if (proved) expect(signInReturns(h)).toBe(2);
+    if (outcome === "credentials") expect(findByJob(h.backend.store, first.jobID)?.status).toBe("auth_pending");
+  });
+}
+
+for (const outcome of ["article", "later wall", "sign-out", "refusal"] as const) {
+  test(`repeat sign-in while away: a worker recovers the missed resolver load after ${outcome}`, async () => {
+    const h = await unattendedCandidateHarness(true);
+    const first = { jobID: "job_sleep", candidateID: "cand_sleep", claimID: "claim_sleep", bindingID: "bind_sleep" };
+    const tabID = await navigatedClaimSurface(h, first, OPENURL, OPEN_AUTH_OFFER_HOSTS);
+    await h.tabs.completeNavigation(tabID, ONE_SIGNIN_IDP);
+    await h.tabs.completeNavigation(tabID, ONE_SIGNIN_LANDING);
+    await h.port.inbound(claimSurfaceOffer(HELD_CANDIDATE, OPEN_AUTH_OFFER_HOSTS));
+    await settle();
+    expect(heldCandidateClaims(h)).toBe(0);
+    h.clock.now += 1_000;
+    await h.tabs.userNavigate(tabID, `${ONE_SIGNIN_IDP}&ticket=second`);
+    h.clock.now += 4_000;
+    h.tabs.patch(tabID, { url: `${EVIDENCED_ORIGIN}/article`, status: "complete" });
+    if (outcome === "later wall") h.backend.store.signInWallsByOrigin = { [EVIDENCED_ORIGIN]: h.clock.now };
+    if (outcome === "sign-out") await h.bridge.revokeAuthEvidence(EVIDENCED_ORIGIN);
+    const wall = h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN];
+    signInPageReads(h, { text: [outcome === "refusal" ? "Access denied" : "Example article"] });
+    h.timers.splice(0);
+    const next = restartWorker(h);
+    await next.bridge.start();
+    const before = heldCandidateClaims(next);
+    await next.port.inbound(helloAck({
+      features: CLAIM_SURFACE_FEATURES, resolver_origins: [EVIDENCED_ORIGIN], browser_holder_generation: 1,
+    }));
+    await settle();
+    expect(heldCandidateClaims(next)).toBe(before + (outcome === "article" ? 1 : 0));
+    expect(next.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBe(outcome === "article" ? undefined : wall);
+    expect(signInReturns(next)).toBe(1);
+    if (outcome === "sign-out") {
+      expect(next.backend.store.authEvidenceByOrigin?.[EVIDENCED_ORIGIN]).toBeUndefined();
+      next.clock.now += 1_000;
+      await next.tabs.completeNavigation(tabID, `${EVIDENCED_ORIGIN}/article`);
+      await settle();
+      expect(heldCandidateClaims(next)).toBe(before + 1);
+    }
+  });
+}
 
 for (const landing of ["after the wall", "after the wall and on to the publisher", "before a new sign-in page", "before another paper's wall"] as const) {
   const resolved = landing.startsWith("after the wall");

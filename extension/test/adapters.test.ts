@@ -2119,13 +2119,77 @@ test.skipIf(jamaArticle === null)(
   },
 );
 
-test("JAMA PDF controls without a Free or Open Access marker stay assisted", () => {
+test("JAMA clicks only the institutional full-text PDF and revalidates the citation", async () => {
+  const { doc, spec, plan } = publisherPlan("jamanetwork", "institutional", {
+    doi: "10.1001/example.2026.1234", title: "Example Study of Reading Habits",
+  });
+  if ("assisted" in plan) throw new Error(plan.assisted);
+  expect(plan).toMatchObject({ verdict: { kind: "article" }, method: "click", required_consequence: "download" });
+  const clicked: Element[] = [];
+  doc.addEventListener("click", event => {
+    event.preventDefault();
+    clicked.push(event.target as Element);
+  });
+  const previous = { document: globalThis.document, location: globalThis.location, HTMLElement: globalThis.HTMLElement };
+  Object.assign(globalThis, { document: doc, location: new URL(doc.URL), HTMLElement: doc.defaultView!.HTMLElement });
+  try {
+    const serialized = JSON.parse(JSON.stringify(plan, (_key, value) => value === null ? undefined : value));
+    expect(await executePlannedPageEffect(serialized, spec.download!)).toMatchObject({ ok: true });
+    expect(clicked).toHaveLength(1);
+    expect(clicked[0]).toBe(doc.querySelector("a.article--full-text.js-pdfaccess")!);
+    doc.querySelector("meta[name='citation_pdf_url']")!.setAttribute("content", "/other.pdf");
+    expect(await executePlannedPageEffect(serialized, spec.download!)).toMatchObject({ ok: false });
+    expect(clicked).toHaveLength(1);
+  } finally {
+    Object.assign(globalThis, previous);
+  }
+});
+
+for (const [reason, mutate] of [
+  ["no banner", (doc) => doc.querySelector(".auth--inst")!.remove()],
+  ["a body-only banner", (doc) => doc.body.append(doc.querySelector(".auth--inst")!)],
+  ["a hidden banner", (doc) => doc.querySelector("header")!.setAttribute("hidden", "")],
+  ["no full text", (doc) => doc.querySelector(".article-full-text")!.remove()],
+  ["access denied", (doc) => doc.querySelector(".article-full-text")!.setAttribute("data-userhasaccess", "False")],
+  ["conflicting access", (doc) => doc.body.insertAdjacentHTML("beforeend", '<div data-userhasaccess="False"></div>')],
+  ["only the navigation PDF", (_doc, link) => link.remove()],
+  ["a banner alone", (doc, link) => {
+    link.remove();
+    doc.querySelector("meta[name='citation_pdf_url']")!.remove();
+  }],
+  ["both toolbar and full-text controls", (doc) => doc.body.insertAdjacentHTML("beforeend",
+    '<div class="toolbar-pdf-wrap"><a id="pdf-link" class="pdfaccess" data-article-url="/other.pdf" ' +
+    'data-ajax-url="/Content/CheckPdfAccess">PDF</a></div>')],
+  ["a disabled link", (_doc, link) => link.setAttribute("aria-disabled", "true")],
+  ["a hidden link", (_doc, link) => link.setAttribute("hidden", "")],
+  ["a second control", (doc, link) => doc.body.append(link.cloneNode(true))],
+  ["a different control ID", (_doc, link) => link.setAttribute("data-article-id", "12345678")],
+  ["an absent href", (_doc, link) => link.removeAttribute("href")],
+  ["a script-only href", (_doc, link) => link.setAttribute("href", "javascript:void(0)")],
+  ["a mismatched href", (_doc, link) => link.setAttribute("href", "/journals/example/articlepdf/1234567/other.pdf")],
+  ["an absent access URL", (_doc, link) => link.removeAttribute("data-article-url")],
+  ["a mismatched access URL", (_doc, link) => link.setAttribute("data-article-url", link.getAttribute("href") + "?other")],
+  ["no citation PDF", (doc) => doc.querySelector("meta[name='citation_pdf_url']")!.remove()],
+  ["a second citation PDF", (doc) => doc.head.append(doc.querySelector("meta[name='citation_pdf_url']")!.cloneNode())],
+  ["a mismatched citation PDF", (doc) => doc.querySelector("meta[name='citation_pdf_url']")!.setAttribute("content", "/other.pdf")],
+] satisfies [string, (doc: Document, link: Element) => void][]) {
+  test(`JAMA refuses the institutional layout with ${reason} without falling back to metadata`, () => {
+    const html = readFileSync(fixturePath("jamanetwork", "institutional"), "utf8");
+    const doc = parseHTML(html, captureOrigin(html)!);
+    mutate(doc, doc.querySelector("a.article--full-text")!);
+    const spec = adapters.find(a => a.id === "jamanetwork")!;
+    const plan = planExecution(doc, spec, { doi: "10.1001/example.2026.1234" }, { access_mode: "delegated" });
+    expect(plan).toHaveProperty("assisted");
+  });
+}
+
+test("legacy JAMA PDF controls without a Free or Open Access marker stay assisted", () => {
   const spec = adapters.find((a) => a.id === "jamanetwork") as AdapterSpec;
   const page = parseHTML(
     "<html><head><meta name='citation_doi' content='10.1001/closed'></head>" +
       "<body><div class='article-full-text' data-userhasaccess='True'></div>" +
-      "<a id='pdf-link' class='pdfaccess' data-article-url='/article.pdf' " +
-      "data-ajax-url='/Content/CheckPdfAccess'>PDF</a></body></html>",
+      "<div class='toolbar-pdf-wrap'><a id='pdf-link' class='pdfaccess' data-article-url='/article.pdf' " +
+      "data-ajax-url='/Content/CheckPdfAccess'>PDF</a></div></body></html>",
   );
   expect(classifyFixture(page, spec).kind).toBe("unknown");
 });
@@ -3441,7 +3505,7 @@ test("click downloads correlate by adapter when concurrent handoffs share provid
   // observation of that resolver authorizes both queued handoffs.
   await h.bridge.recordFreshSessionEvidence({
     origin: new URL(OPENURL).origin,
-    observedAt: Date.now(),
+    observedAt: h.clock.now,
     generation: 1,
     source: "live_tab",
   });

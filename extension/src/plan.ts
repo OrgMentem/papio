@@ -483,6 +483,7 @@ export function planExecution(
     }
   };
   const pagePath = root.location?.pathname ?? "";
+  const articlePDF = spec.download?.articlePDF;
   // Read the path once for both readiness and classification.
   const chapterRule = spec.classify.find(rule => rule.kind === "chapter" &&
     rule.route.bookPaths.some(prefix => pagePath.startsWith(prefix)));
@@ -500,6 +501,7 @@ export function planExecution(
     if (!rule.all?.length && !rule.any?.length && !rule.textAny?.length) return false;
     if (rule.all?.length && !rule.all.every(selectorPresent)) return false;
     if (rule.any?.length && !rule.any.some(selectorPresent)) return false;
+    if (rule.kind === "article" && articlePDF && selectorPresent(articlePDF.deniedSelector)) return false;
     if (!rule.textAny?.length) return true;
     const bodyText = ruleText(rule.textSelector);
     return rule.textAny.some((needle) => bodyText.includes(needle.toLowerCase()));
@@ -797,6 +799,13 @@ export function planExecution(
     if (chapterRule && classified.verdict.kind === "unknown") {
       return { assisted: "no chapter PDF control on this book route" };
     }
+    // Never turn an incomplete or denied access check into a generic
+    // metadata download. The citation can survive a publisher refusal.
+    if (articlePDF && classified.verdict.kind === "unknown" &&
+        (selectorPresent("meta[name='citation_pdf_url']") || selectorPresent(articlePDF.selector) ||
+          selectorPresent(articlePDF.accessSelector) || selectorPresent(articlePDF.deniedSelector))) {
+      return { assisted: "no confirmed access to the article PDF" };
+    }
     const page = (() => {
       try {
         return new URL(pageHref);
@@ -976,8 +985,8 @@ export function planExecution(
     const workBindingFor = (
       rule: DownloadRule,
       element: Element,
+      contract = rule.workTarget,
     ): PlanTargetWorkBinding | AssistedReason => {
-      const contract = rule.workTarget;
       if (contract === undefined) {
         if (requestedDOI !== null || requestedTitle !== null) {
           return { assisted: "declared article effect has no requested-work target contract" };
@@ -1166,7 +1175,43 @@ export function planExecution(
       }
     })();
     if (element === null) return { assisted: "declared action target disappeared" };
-    const workBinding = workBindingFor(download, element);
+    let workTarget = download.workTarget;
+    if (articlePDF && element.matches(articlePDF.selector)) {
+      if (!expectedWork.doi) return { assisted: "the article PDF requires a requested DOI" };
+      const access = root.querySelectorAll(articlePDF.accessSelector);
+      const inactive = "[hidden], [inert], [disabled], [aria-disabled='true'], [aria-hidden='true']";
+      if (access.length !== 1 || access[0]!.closest(inactive) || element.closest(inactive)) {
+        return { assisted: "the article PDF control or access banner is unavailable" };
+      }
+      const selector = "meta[name='citation_pdf_url']";
+      // workBindingFor checks the citation's cardinality before binding it.
+      const citation = root.querySelector(selector)?.getAttribute("content")?.trim();
+      const href = element.getAttribute("href")?.trim();
+      const checked = element.getAttribute("data-article-url")?.trim();
+      if (!citation || !href || !checked) {
+        return { assisted: "the article PDF destination is missing" };
+      }
+      const article = new RegExp(articlePDF.pagePattern).exec(pagePath);
+      if (!page || page.protocol !== "https:" || page.username || page.password || !spec.hosts.includes(page.host) ||
+          !article || element.getAttribute("data-article-id") !== article[2]) {
+        return { assisted: "the PDF control does not identify this article" };
+      }
+      try {
+        const file = new URL(href, root.baseURI);
+        const route = new RegExp(articlePDF.pdfPattern).exec(file.pathname);
+        if (file.origin !== page.origin || file.username || file.password ||
+            !route || route[1] !== article[1] || route[2] !== article[2] ||
+            new URL(checked, root.baseURI).href !== file.href || new URL(citation, root.baseURI).href !== file.href) {
+          return { assisted: "the article and PDF destinations disagree" };
+        }
+      } catch {
+        return { assisted: "the article PDF destination is invalid" };
+      }
+      // The primary fingerprint already binds the clicked href. Bind the
+      // independent citation too, so a replacement before the click refuses.
+      workTarget = { kind: "opaque", selector };
+    }
+    const workBinding = workBindingFor(download, element, workTarget);
     if ("assisted" in workBinding) return workBinding;
     const routeBinding = routeBindingFor(download);
     if (routeBinding !== null && "assisted" in routeBinding)

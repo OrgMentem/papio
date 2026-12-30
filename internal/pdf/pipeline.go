@@ -4,6 +4,10 @@ package pdf
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
 
 	"papio/internal/work"
 )
@@ -67,6 +71,8 @@ func Validate(ctx context.Context, in ValidationInput, opt ValidationOptions) (V
 	if !structural.Valid {
 		return report, nil
 	}
+	opt.Semantic = normalizedSemanticOptions(opt.Semantic)
+	textDeadline := time.Now().Add(opt.Semantic.Timeout)
 	text, err := ExtractText(ctx, in.Path, in.Capability, opt.Semantic)
 	if err != nil {
 		return report, err
@@ -89,12 +95,165 @@ func Validate(ctx context.Context, in ValidationInput, opt ValidationOptions) (V
 		return report, err
 	}
 	report.Metadata = metadata
+	if err != nil {
+		report.Evidence = append(report.Evidence, metadataTimeout)
+	}
 	if text.NeedsReview {
 		report.Identity = IdentityDecision{Result: IdentityReview, Evidence: append([]string(nil), text.Evidence...)}
 		return report, nil
 	}
 	report.Identity = MatchIdentityWithThreshold(text.Excerpt, in.Target, opt.TitleMatchThreshold)
+	if report.Identity.Result == IdentityReview && !text.OCRUsed && err == nil {
+		report.recoverFront(ctx, in, opt, textDeadline)
+		if err := ctx.Err(); err != nil {
+			report.Identity = IdentityDecision{}
+			return report, err
+		}
+	}
 	return report, nil
+}
+
+const (
+	metadataTimeout = "PDF metadata timed out before recovery"
+	layoutConflict  = "alternate layout shows conflicting article evidence"
+)
+
+// RecoveryBlocked preserves negative evidence that is absent from the
+// original text report. It does not replace checks on the original page.
+func (r ValidationReport) RecoveryBlocked() bool {
+	return slices.Contains(r.Evidence, metadataTimeout) || slices.Contains(r.Evidence, layoutConflict)
+}
+
+// recoverFront never revisits a rejection or a sparse extraction. Try one
+// physical cover, not an arbitrary later match (often a cited article).
+// Layout extraction shares the native converter's deadline and output cap.
+func (r *ValidationReport) recoverFront(ctx context.Context, in ValidationInput, opt ValidationOptions, deadline time.Time) {
+	want := normalizeDOI(in.Target.DOI)
+	first, article, separated := strings.Cut(r.Text.Excerpt, "\f")
+	if !RecoveryFrontCompatible(first, r.Metadata, in.Target) {
+		return
+	}
+	cover := recoveryCover(first)
+	if cover {
+		if !separated || r.Structural.Pages < 2 {
+			return
+		}
+		first, _, _ = strings.Cut(article, "\f")
+		if !cleanRecoveryPage(first, want) {
+			return
+		}
+	}
+	// Reflow can interleave columns. Require the original article page
+	// to carry the title words before trying another reading order.
+	if !RecoveryTitleWords(first, in.Target) {
+		return
+	}
+	if cover {
+		if r.acceptNative(article, in.Target, opt, "native article after cover on page 1") {
+			return
+		}
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return
+	}
+	layout, err := runTextTool(ctx, remaining, opt.Semantic.MaxOutputBytes, in.Capability.PDFToText, "-layout", in.Path, "-")
+	if err != nil || strings.TrimSpace(layout) == "" {
+		return
+	}
+	if cover {
+		head, rest, ok := strings.Cut(layout, "\f")
+		if !ok || len(head) >= opt.Semantic.MaxExcerpt || !recoveryCover(head) || !cleanRecoveryPage(head, want) {
+			r.Evidence = append(r.Evidence, layoutConflict)
+			return
+		}
+		layout = rest
+	}
+	leaf, _, _ := strings.Cut(layout[:min(len(layout), opt.Semantic.MaxExcerpt)], "\f")
+	if !cleanRecoveryPage(leaf, want) {
+		r.Evidence = append(r.Evidence, layoutConflict)
+		return
+	}
+	r.acceptNative(layout, in.Target, opt, "pdftotext -layout recovered article front matter")
+}
+
+// RecoveryTitleWords checks for all significant requested title words in
+// the byline window. Word membership alone does not establish identity.
+func RecoveryTitleWords(page string, target work.Work) bool {
+	tokens := identityTitleTokens(target.Title)
+	return len(tokens) != 0 && countTokens(documentTokens(identityByline(page)), tokens) == len(tokens)
+}
+
+func recoveryCover(page string) bool {
+	line, _, _ := strings.Cut(strings.TrimSpace(page), "\n")
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "cover sheet", "repository cover sheet", "document cover sheet", "this page intentionally left blank":
+		return true
+	}
+	// Broken font maps can leave only replacement glyphs on a leaf.
+	return strings.ContainsRune(page, unicode.ReplacementChar) && strings.Trim(page, " \t\r\n\ufeff\ufffd") == ""
+}
+
+// RecoveryFrontCompatible checks one physical page and the embedded
+// identifiers for conflicts before retrying extraction. It does not prove
+// identity: even an empty page can be compatible.
+func RecoveryFrontCompatible(page string, metadata MetadataFields, target work.Work) bool {
+	want := normalizeDOI(target.DOI)
+	if want == "" {
+		return false
+	}
+	_, conflict := metadataDOIClaims(metadata, want)
+	return !conflict && cleanRecoveryPage(page, want)
+}
+
+func cleanRecoveryPage(page, want string) bool {
+	lines := strings.Split(typographicFolder.Replace(page), "\n")
+	if correctionMarkerIn(lines) != "" || extendedDOIToken(page) {
+		return false
+	}
+	for _, line := range lines {
+		line = strings.ToLower(strings.TrimSpace(line))
+		for _, marker := range nonArticleMarkers {
+			if strings.HasPrefix(line, marker) {
+				return false
+			}
+		}
+	}
+	ids, _ := documentDOIs(page, false)
+	return len(ids) == 0 || len(ids) == 1 && ids[0] == want
+}
+
+func (r *ValidationReport) acceptNative(raw string, target work.Work, opt ValidationOptions, source string) bool {
+	text := textReport(raw, false, opt.Semantic)
+	leaf, _, complete := strings.Cut(text.Excerpt, "\f")
+	if strings.TrimSpace(leaf) == "" {
+		return false
+	}
+	front, truncated := identityFrontMatter(leaf)
+	_, ids := documentDOIs(front, truncated || !complete)
+	if len(ids) != 1 || ids[0] != normalizeDOI(target.DOI) {
+		return false
+	}
+	// A DOI pass alone can describe a citation. Require independent
+	// printed title and byline evidence on this same physical page.
+	segments := bylineSegments(identityByline(leaf))
+	title, printed := printedTitleLine(segments, identityTitlePhrase(target.Title))
+	if !printed {
+		return false
+	}
+	if found, compared := reviewAuthors(segments, target.Authors, title, true); compared > 0 && found == 0 {
+		return false
+	}
+	if text.Chars < int64(opt.Semantic.MinChars) || uniqueTextChars(raw) < int64(opt.Semantic.MinChars) {
+		return false
+	}
+	decision := MatchIdentityWithThreshold(text.Excerpt, target, opt.TitleMatchThreshold)
+	if decision.Result != IdentityPass {
+		return false
+	}
+	text.Evidence = []string{source}
+	r.Text, r.Identity = text, decision
+	return true
 }
 
 // ValidateFile is the production entrypoint: unlike Validate it refuses to run

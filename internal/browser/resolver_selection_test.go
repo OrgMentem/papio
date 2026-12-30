@@ -105,6 +105,143 @@ func TestResolverFallbackFences(t *testing.T) {
 	}
 }
 
+func TestResolverFallbackWaitsForCurrentSignIn(t *testing.T) {
+	for _, tc := range []struct{ name, outcome string }{
+		{"sign-in action", "no_entitlement"},
+		{"sign-in action", "ui_changed"},
+		{"pending without action", "document_delivery_available"},
+		{"pending without action", "wrong_work"},
+	} {
+		t.Run(tc.name+"/"+tc.outcome, func(t *testing.T) {
+			b := resolverBridge(t)
+			id := automaticHandoff(t, b, "")
+			runSync(t, b, hello())
+			runSync(t, b, inFrame(t, protocol.MsgAuthReturned, id, map[string]any{"elapsed_ms": 500}))
+			runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "no_entitlement"}))
+			wantResolver(t, b, id, "a")
+			runSync(t, b, inFrame(t, protocol.MsgJobAccept, id, protocol.JobAcceptPayload{}))
+			if tc.name == "sign-in action" {
+				if _, err := b.jobs.OpenHumanAction(t.Context(), id, "human_auth_required", "sign in", job.Access(true, "paywall")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				runSync(t, b, inFrame(t, protocol.MsgAuthPending, id, map[string]any{}))
+			}
+			action := openHandoffAction(t, b.jobs, id)
+			end := inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": tc.outcome})
+			runSync(t, b, end)
+			wantResolver(t, b, id, "a")
+			if got := openHandoffAction(t, b.jobs, id); got.ID != action.ID || got.Revision != action.Revision {
+				t.Fatalf("late outcome replaced sign-in handoff: %+v", got)
+			}
+			if changed, err := b.jobs.AdvanceResolver(t.Context(), action, "a", "b", app.InstitutionalOpenURLHandoffDetail, tc.outcome); err != nil || changed {
+				t.Fatalf("switch during sign-in: changed=%v err=%v", changed, err)
+			}
+			runSync(t, b, inFrame(t, protocol.MsgAuthReturned, id, map[string]any{"elapsed_ms": 750}))
+			msgs, _ := runSync(t, b, end, end)
+			if got := offeredURL(t, msgs); got != submittedOpenURL("https://b.example.edu/open") {
+				t.Fatalf("after sign-in got %q", got)
+			}
+			wantResolver(t, b, id, "b")
+		})
+	}
+}
+
+func TestResolverFallbackAfterPublisherSignIn(t *testing.T) {
+	for _, detail := range []string{"A sign-in challenge is waiting.", "Page changed."} {
+		t.Run(detail, func(t *testing.T) {
+			b := resolverBridge(t)
+			id := automaticHandoff(t, b, "")
+			if ok, err := b.jobs.RecordPublisherFirstOffer(t.Context(), id, "sage", job.RouteMemoryKey{}); err != nil || !ok {
+				t.Fatalf("publisher-first = %v, %v", ok, err)
+			}
+			if _, err := b.jobs.OpenHumanAction(t.Context(), id, handoffActionKind, job.PublisherFirstHandoffDetail, job.Access(true, "paywall")); err != nil {
+				t.Fatal(err)
+			}
+			runSync(t, b, hello())
+			runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "human_auth_required"}))
+			runSync(t, b, inFrame(t, protocol.MsgAuthReturned, id, map[string]any{"elapsed_ms": 900}))
+			msgs, _ := runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "ui_changed", "detail": detail}))
+			wantResolver(t, b, id, "default")
+			if detail != "Page changed." {
+				if countType(msgs, protocol.MsgJobOffer) != 0 || countEvents(t, b.jobs, id, "job.retry_requested") != 0 {
+					t.Fatal("challenge started another route")
+				}
+				return
+			}
+			if got := offeredURL(t, msgs); got != submittedOpenURL(b.cfg.Browser.OpenURLBase) {
+				t.Fatalf("publisher failure skipped its library: %q", got)
+			}
+			runSync(t, b, inFrame(t, protocol.MsgJobAccept, id, protocol.JobAcceptPayload{}))
+			msgs, _ = runSync(t, b, inFrame(t, protocol.MsgProviderOutcome, id, map[string]any{"outcome": "no_entitlement"}))
+			if got := offeredURL(t, msgs); got != submittedOpenURL("https://a.example.edu/open") {
+				t.Fatalf("a completed publisher sign-in blocked the next library: %q", got)
+			}
+		})
+	}
+}
+
+func TestResolverLateConnectionCannotSpendProtectedRoute(t *testing.T) {
+	for _, tc := range []string{"rediscovery", "publisher retry", "download started", "sign-in returned"} {
+		t.Run(tc, func(t *testing.T) {
+			b := resolverBridge(t)
+			id := automaticHandoff(t, b, "")
+			ctx := t.Context()
+			var err error
+			switch tc {
+			case "rediscovery":
+				err = b.jobs.RecordNoEntitlementRequeue(ctx, id, "no_entitlement")
+			case "publisher retry":
+				_, err = b.jobs.OpenHumanAction(ctx, id, handoffActionKind, job.PublisherHandoffDetail, job.Access(true, "landing_page"))
+			case "download started":
+				err = b.jobs.RecordEvent(ctx, id, "browser.download_started", map[string]any{"download_id": 42})
+			case "sign-in returned":
+				err = b.jobs.RecordEvent(ctx, id, "browser.auth_returned", map[string]any{"elapsed_ms": 500})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile := "p-17"
+			b.cfg.Browser.ProfileResolvers = map[string]string{profile: "b"}
+			b.HostHello(sessA, protocol.HostRelayedFeatures, "", &profile)
+			runSyncAs(t, b, sessA, hello())
+			msgs, _ := runSyncAs(t, b, sessA)
+			wantResolver(t, b, id, "default")
+			if countType(msgs, protocol.MsgJobOffer) != 0 || retryReasons(t, b.jobs, id, resolverFallbackEventReason) != 0 {
+				t.Fatal("late connection replaced a protected route")
+			}
+		})
+	}
+}
+
+func TestResolverRefusalCannotReplaceDeliveryOrExplicitPublisher(t *testing.T) {
+	for _, tc := range []string{"delivery", "publisher retry"} {
+		t.Run(tc, func(t *testing.T) {
+			b := resolverBridge(t)
+			id := automaticHandoff(t, b, "")
+			if tc == "publisher retry" {
+				if _, err := b.jobs.OpenHumanAction(t.Context(), id, handoffActionKind, job.PublisherHandoffDetail, job.Access(true, "landing_page")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runSync(t, b, hello())
+			if tc == "delivery" {
+				b.pendingDownloads[browserDownloadKey{JobID: id}] = pendingBrowserDownload{ReceivedAt: b.now()}
+			}
+			if err := b.outcome(t.Context(), id, "refusal", &protocol.ProviderOutcomePayload{Outcome: "no_entitlement"}); err != nil {
+				t.Fatal(err)
+			}
+			row, err := b.jobs.Get(t.Context(), id)
+			if err != nil || row.Policy.Resolver != "default" || retryReasons(t, b.jobs, id, resolverFallbackEventReason) != 0 {
+				t.Fatalf("unexpected switch: row=%+v err=%v", row, err)
+			}
+			if tc == "delivery" && (row.State != job.StateAwaitingHuman || countEvents(t, b.jobs, id, "browser.no_entitlement_requeue") != 0) {
+				t.Fatal("refusal spent the route while delivery was pending")
+			}
+		})
+	}
+}
+
 func TestResolverFallbackConcurrent(t *testing.T) {
 	b := resolverBridge(t)
 	id := automaticHandoff(t, b, "")

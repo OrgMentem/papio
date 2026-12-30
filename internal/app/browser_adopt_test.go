@@ -498,6 +498,100 @@ func TestAdoptDownloadOfUntitledWrongPaperReparksForAnotherFile(t *testing.T) {
 	t.Fatal("missing replacement manual_download action")
 }
 
+func TestAdoptDownloadRecoversIdentityOrKeepsNativeReview(t *testing.T) {
+	target, native, image := browserIdentityFixture(t)
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		image  string
+		ready  bool
+	}{
+		{name: "matching page", image: image, ready: true},
+		{name: "image contradicts text", image: "Correction to:\n" + image},
+		{name: "unreadable image"},
+		{name: "foreign preprint", prefix: "DOI: 10.9999/preprint\n", image: image},
+		{name: "correction and target", prefix: "Correction to:\nDOI: 10.9999/correction\nDOI: " + target.DOI + "\n", image: image},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc, jobs := newTestService(t)
+			browserIdentityTools(t, tc.image)
+			req := submitDedupRequest("wr_adopt_layout")
+			req.Identifiers.DOI = target.DOI
+			req.Title, req.Authors, req.Year = target.Title, target.Authors, target.Year
+			id, err := svc.Submit(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(svc.Config.EffectiveAdoptionRoot(), id)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			body := pdfBytes("two columns")
+			path := filepath.Join(dir, "paper.pdf")
+			if err := os.WriteFile(path, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(body)
+			digest := hex.EncodeToString(sum[:])
+			report := native
+			report.Text.Excerpt = tc.prefix + native.Text.Excerpt
+			report.Text.Chars += int64(len(tc.prefix))
+			report.Identity = pdf.MatchIdentity(report.Text.Excerpt, target)
+			svc.Validate = func(context.Context, string, string, work.Work) (pdf.ValidationReport, error) {
+				return report, nil
+			}
+			candidate, err := svc.AdoptDownloadCandidate(ctx, id, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, err := jobs.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records, err := jobs.ValidationReports(ctx, id)
+			if err != nil || len(records) != 1 || records[0].SHA256 != digest || records[0].CandidateID != candidate {
+				t.Fatalf("validation lost browser provenance: %+v, %v", records, err)
+			}
+			actions, _, err := jobs.ReviewActions(ctx, true, "", 10, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.ready {
+				if row.State != job.StateReady || row.ArtifactSHA256 != digest || row.SelectedCandidateID != candidate ||
+					len(actions) != 0 || records[0].Outcome != validationPass {
+					t.Fatalf("recovery = %+v, actions = %+v, reports = %+v", row, actions, records)
+				}
+				art, err := jobs.GetArtifact(ctx, digest)
+				if err != nil || art == nil || !art.OCRUsed || art.IdentityResult != pdf.IdentityPass {
+					t.Fatalf("artifact = %+v, %v; want an automatic OCR pass", art, err)
+				}
+				if err := svc.Artifacts.Verify(digest); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			veto := pdf.CheckConclusiveIdentity(report.Text.Excerpt, []string{target.DOI})
+			wantOutcome := validationIdentityReview
+			if veto.Blocks() {
+				wantOutcome = validationConclusiveDOI
+			}
+			if row.State != job.StateNeedsReview || row.ArtifactSHA256 != "" || len(actions) != 1 || records[0].Outcome != wantOutcome {
+				t.Fatalf("failed recovery = %+v, actions = %+v, reports = %+v", row, actions, records)
+			}
+			action := actions[0].Action
+			got, err := fileSHA256(action.QuarantinePath)
+			if err != nil || got != digest || action.QuarantineSHA256 != digest || action.CandidateID != candidate || action.Kind != "verify_identity" {
+				t.Fatalf("review lost original bytes: %+v, digest = %q, %v", action, got, err)
+			}
+			evidence := actions[0].ReviewEvidence
+			if evidence == nil || *evidence != *pdf.ReviewEvidence(target, report, veto) {
+				t.Fatalf("review describes the failed alternate instead of the native page: %+v", evidence)
+			}
+		})
+	}
+}
+
 func TestAdoptDownloadRejectsPathOutsideAdoptionRoot(t *testing.T) {
 	svc, jobs := newTestService(t)
 	svc.Validate = passValidation()

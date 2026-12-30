@@ -34,6 +34,7 @@ func run(args []string, out io.Writer) error {
 	}
 	var opts livecohort.PanelOptions
 	path := fs.String("cohort", "", "source cohort for panel validation, gap analysis and cost preview")
+	citations := fs.String("citations", "", "add expected_citation from independent Crossref works JSON; print the panel with -cohort alone, or use the original panel with -reaudit-dir and one report")
 	metricsOnly := fs.Bool("metrics-only", false, "describe each report and their union, even across cohorts; not a matched comparison, accepts no other flags")
 	reauditDir := fs.String("reaudit-dir", "", "audit one report's retained PDFs again in this papio data directory and print only counts; requires -cohort with the report's panel, to which only expected_citation can be added")
 	only := fs.Bool("panel-only", false, "emit only a selected cohort for later use; requires -cohort")
@@ -49,10 +50,17 @@ func run(args []string, out io.Writer) error {
 	fs.Visit(func(f *flag.Flag) { set = append(set, "-"+f.Name) })
 	// An empty directory must not fall through to a mode that prints work keys.
 	if slices.Contains(set, "-reaudit-dir") {
-		if *reauditDir == "" || *path == "" || len(set) != 2 || fs.NArg() != 1 {
-			return errors.New("-reaudit-dir needs a data directory, -cohort and exactly one report, and accepts no other flags")
+		validFlags := len(set) == 2 || (len(set) == 3 && *citations != "")
+		if *reauditDir == "" || *path == "" || !validFlags || fs.NArg() != 1 {
+			return errors.New("-reaudit-dir needs a data directory, -cohort and exactly one report; only -citations FILE is optional")
 		}
-		return reaudit(out, *reauditDir, *path, fs.Arg(0))
+		return reaudit(out, *reauditDir, *path, *citations, fs.Arg(0))
+	}
+	if slices.Contains(set, "-citations") {
+		if *citations == "" || *path == "" || len(set) != 2 || fs.NArg() != 0 {
+			return errors.New("-citations needs a Crossref file and -cohort, without reports or other flags")
+		}
+		return citePanel(out, *path, *citations)
 	}
 	if *metricsOnly {
 		extra := slices.DeleteFunc(set, func(name string) bool { return name == "-metrics-only" })
@@ -154,7 +162,7 @@ type auditCount struct {
 // reaudit judges a past report's retained PDFs again. It changes neither the
 // report nor its grades. Its output and errors name no work, file or run:
 // evidence lines and the loaders' own errors would.
-func reaudit(out io.Writer, dataDir, cohortPath, reportPath string) error {
+func reaudit(out io.Writer, dataDir, cohortPath, citationPath, reportPath string) error {
 	source, err := bench.LoadCohort(cohortPath)
 	if err != nil {
 		return errors.New("reaudit: the cohort is unreadable or invalid")
@@ -165,17 +173,27 @@ func reaudit(out io.Writer, dataDir, cohortPath, reportPath string) error {
 	}
 	report := runs[0].Report
 
-	// The report's digest covers its panel as it was submitted. Added citations
-	// are the one difference allowed, so the panel must match without them. A
-	// panel that already had citations must match as it is.
+	// Only the pre-enriched panel mode can fall back to a citation-free digest.
+	// With a separate bibliography, bind every original field before the join.
 	original := source
-	original.Works = slices.Clone(source.Works)
-	for i := range original.Works {
-		original.Works[i].ExpectedCitation = nil
+	if livecohort.ValidatePanel(source, report) != nil {
+		mismatch := errors.New("reaudit: the cohort does not match the report's panel digest")
+		if citationPath != "" {
+			return mismatch
+		}
+		original.Works = slices.Clone(source.Works)
+		for i := range original.Works {
+			original.Works[i].ExpectedCitation = nil
+		}
+		if livecohort.ValidatePanel(original, report) != nil {
+			return mismatch
+		}
 	}
-	added := livecohort.ValidatePanel(original, report) == nil
-	if !added && livecohort.ValidatePanel(source, report) != nil {
-		return errors.New("reaudit: the cohort does not match the report's panel digest; only expected_citation can be added, and only to a panel that had none")
+	if citationPath != "" {
+		source.Works = slices.Clone(original.Works)
+		if err := addCitations(&source, citationPath); err != nil {
+			return errors.New("reaudit: cannot add citations from the Crossref file")
+		}
 	}
 
 	inspector, err := livecohort.OpenStoreInspector(dataDir)
@@ -184,9 +202,9 @@ func reaudit(out io.Writer, dataDir, cohortPath, reportPath string) error {
 	}
 	defer inspector.Close()
 
-	works := make(map[string]bench.Work, len(source.Works))
-	for _, w := range source.Works {
-		works[w.Key] = w
+	works := make(map[string]int, len(source.Works))
+	for i := range source.Works {
+		works[source.Works[i].Key] = i
 	}
 	result := struct {
 		Measured       int          `json:"measured"`
@@ -201,9 +219,10 @@ func reaudit(out io.Writer, dataDir, cohortPath, reportPath string) error {
 			result.WithoutPDF++
 			continue
 		}
-		work := works[r.Key]
+		i := works[r.Key]
+		work := &source.Works[i]
 		result.Audited++
-		if added && work.ExpectedCitation != nil {
+		if work.ExpectedCitation != original.Works[i].ExpectedCitation {
 			result.AddedCitations++
 		}
 		change := auditChange{BeforeBytes: "not_audited", BeforeIdentity: "not_audited"}

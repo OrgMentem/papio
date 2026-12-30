@@ -134,6 +134,8 @@ func confineToAdoptionRoots(roots []string, resolved string) error {
 	return last
 }
 
+const browserAdoptionKeyPrefix = "browser-adopt:sha256:"
+
 // AdoptDownload ingests a browser-supplied download for a job parked in
 // awaiting_human, or for a live queued/resolving/fetching job that the
 // browser has steered into its adoption directory. Live jobs are parked at
@@ -198,7 +200,7 @@ func (s *Service) AdoptDownload(ctx context.Context, jobID, path string) error {
 	_, err = s.adoptMainPDF(ctx, row, mainPDFOrigin{
 		source:    "browser",
 		url:       "browser://adopted-download",
-		keyPrefix: "browser-adopt:sha256:",
+		keyPrefix: browserAdoptionKeyPrefix,
 		copyInto:  func(dst string) (string, int64, error) { return copyHashed(resolved, dst) },
 		transition: func(ctx context.Context, jobID string, candidateID int64) error {
 			attempt, _ := ctx.Value(adoptionExpectedAttemptKey{}).(int64)

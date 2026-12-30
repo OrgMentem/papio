@@ -5166,7 +5166,20 @@ func (s *Service) validateCandidateWithReview(
 		}
 	}
 	operatorAccepted := acceptedSHA256 != "" && strings.EqualFold(acceptedSHA256, result.SHA256)
-	report, validateErr := s.Validate(ctx, result.TempPath, result.ContentType, validationTarget(anchor, row))
+	target := validationTarget(anchor, row)
+	report, validateErr := s.Validate(ctx, result.TempPath, result.ContentType, target)
+	// The validator already tried native reading orders. Only a browser
+	// delivery can try the image of that same first page. Keep the native
+	// review until the chapter and corrected-citation checks also pass.
+	var nativeReview *pdf.ValidationReport
+	if validateErr == nil && report.Identity.Result == pdf.IdentityReview && !stored.ReviewOverride &&
+		stored.Source == "browser" && stored.URLKey == browserAdoptionKeyPrefix+result.SHA256 {
+		if recovered := s.recoverBrowserIdentity(ctx, result, target, &report); recovered != nil {
+			native := report
+			nativeReview, report = &native, *recovered
+		}
+		validateErr = ctx.Err()
+	}
 	if validateErr != nil {
 		if ctx.Err() != nil {
 			s.settleCancelledAttempt(ctx, attempt, "cancelled", "context_cancelled")
@@ -5243,6 +5256,9 @@ func (s *Service) validateCandidateWithReview(
 			report = s.checkCorrectedByline(report, anchor)
 		}
 	}
+	if nativeReview != nil && report.Identity.Result != pdf.IdentityPass {
+		report = *nativeReview
+	}
 	// The override answers an identity doubt only for the bytes the operator
 	// was shown: other bytes, or an unsafe_pdf accept, leave the question open.
 	// The cost is one more review when a source serves a different file after
@@ -5313,7 +5329,7 @@ func (s *Service) validateCandidateWithReview(
 			reason:    uncoveredReason,
 			binding: job.HumanActionBinding{
 				CandidateID: stored.ID, QuarantinePath: result.TempPath, QuarantineSHA256: result.SHA256,
-				ReviewEvidence: pdf.ReviewEvidence(validationTarget(anchor, row), report, conclusiveVeto),
+				ReviewEvidence: pdf.ReviewEvidence(target, report, conclusiveVeto),
 			},
 			spellings: ambiguousSpellings(anchor, report.Text.Excerpt, conclusiveVeto),
 		}

@@ -7,6 +7,31 @@ import (
 	"strings"
 )
 
+// ExtractFrontOCR reads just the first page image, even if a dense text
+// layer obscures the byline. The result is not independent proof of identity.
+func ExtractFrontOCR(ctx context.Context, path string, cap Capability, opt SemanticOptions) (TextReport, error) {
+	if err := ctx.Err(); err != nil {
+		return TextReport{}, err
+	}
+	if !cap.OCR() {
+		return TextReport{}, ErrToolUnavailable
+	}
+	opt = normalizedSemanticOptions(opt)
+	var budget ocrBudget
+	raw, err := budget.extractOCR(ctx, path, cap, opt, 1, 1)
+	if err != nil {
+		return TextReport{}, err
+	}
+	raw = strings.ReplaceAll(raw, "\f", "")
+	report := textReport(raw, true, opt)
+	report.Evidence = []string{"OCR of page 1"}
+	if report.Chars < int64(opt.MinChars) || uniqueTextChars(raw) < int64(opt.MinChars) {
+		report.NeedsReview = true
+		report.Evidence = append(report.Evidence, "too little distinct text on page 1")
+	}
+	return report, nil
+}
+
 // fillSparsePages keeps the text layer of a mixed PDF. Render only sparse
 // pages, at their absolute page numbers, under one deadline and budget. A
 // form feed belongs to Poppler's page layout, not to the OCR engine.
@@ -34,7 +59,7 @@ func (r *PageText) fillSparsePages(parent context.Context, path string, cap Capa
 			ocr = strings.ReplaceAll(ocr, "\f", "")
 			// A short native page may be perfectly readable. Do not
 			// replace it with less text or an empty recognition result.
-			if signal == 0 || uniqueTextChars(ocr) > signal {
+			if uniqueTextChars(ocr) > signal {
 				native = ocr
 				r.OCRUsed = true
 			}
