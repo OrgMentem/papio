@@ -7,6 +7,7 @@ package lab
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -85,6 +86,60 @@ func credentialPaper() *fixture {
 		"GET publisher.test/article 200": 1,
 		"GET resolver.test/resolve 302":  1,
 		"GET idp.test/login 200":         1,
+	}
+	return f
+}
+
+const faultPath = "/ShibAuth/deliverInstCredentials"
+
+// faultyPaper signs in without a prompt. The identity provider then returns
+// the browser to the publisher's sign-in host, whose server fails that many
+// times before it opens the article. Its error page offers nothing to do and
+// is not on an identity provider's address.
+func faultyPaper(host string, faults int) *fixture {
+	f := newFixture("fault", 0)
+	f.auth = true
+	f.pages = map[string]page{
+		"resolver.test/resolve": {location: "https://idp.test/login?doi=" + f.doi},
+		"idp.test/login": {body: fmt.Sprintf(`<!doctype html><title>Signing you in</title><meta http-equiv="refresh" content="3;url=https://%s%s?doi=%s"><p>You are being redirected.</p>`,
+			host, faultPath, f.doi)},
+		host + faultPath: {location: f.landing(), faults: faults,
+			body: `<!doctype html><title>shibsp::ConfigurationException</title><p>The system encountered an error.</p>`},
+	}
+	f.want = map[string]int{
+		"GET resolver.test/resolve 302":    2,
+		"GET idp.test/login 200":           2,
+		"GET " + host + faultPath + " 500": min(faults, 2),
+	}
+	return f
+}
+
+// providerFault fails once. The second visit to the same route succeeds.
+func providerFault() *fixture {
+	f := faultyPaper("publisher.test", 1)
+	f.want["GET publisher.test"+faultPath+" 302"] = 1
+	f.want["GET publisher.test/article 200"] = 1
+	f.want["GET publisher.test/paper.pdf 200"] = 1
+	return f
+}
+
+// stuckFault never recovers, on a host papio may not read: only the tab's
+// title tells the failure. The library itself is signed in, so papio offers
+// the next paper with its route and only the first sign-in holds it back.
+func stuckFault() *fixture {
+	f := faultyPaper("ungranted.test", math.MaxInt)
+	f.session = true
+	return f
+}
+
+// queuedPaper needs the same library session as the paper ahead of it.
+func queuedPaper() *fixture {
+	f := newFixture("direct", 1)
+	f.auth = true
+	f.want = map[string]int{
+		"GET resolver.test/resolve 302":    1,
+		"GET publisher.test/article 200":   1,
+		"GET publisher.test/paper.pdf 200": 1,
 	}
 	return f
 }

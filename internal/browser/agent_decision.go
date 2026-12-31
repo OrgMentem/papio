@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -330,6 +331,49 @@ func (b *Bridge) agentDecideRequest(ctx context.Context, sessionID, jobID string
 	return nil, nil
 }
 
+var (
+	agentMediaType   = regexp.MustCompile(`^[a-z]+/[a-z0-9][a-z0-9.+-]*$`)
+	agentFileLabel   = regexp.MustCompile(`(?i)\b(?:pdf|download)\b`)
+	agentPDFPathPart = regexp.MustCompile(`(?i)/(?:pdf|epdf|pdfft|pdfdirect)(?:/|$)`)
+)
+
+// agentPageFacts says what kind of page the model decided on. It holds counts
+// and flags, never the page's host, path, title, text, labels, or addresses.
+// Controls, LinksPDF, and FileControls count enabled controls only. A v1
+// observation carries no page, so there only the control counts say anything.
+type agentPageFacts struct {
+	ContentType  string `json:"content_type,omitempty"`
+	HTTPStatus   int    `json:"http_status,omitempty"`
+	Controls     int    `json:"controls"`
+	LinksPDF     int    `json:"links_pdf"`
+	FileControls int    `json:"file_controls"`
+	TextLines    int    `json:"text_lines"`
+	PDFPath      bool   `json:"pdf_path"`
+}
+
+func agentPageFactsOf(o *acquisitionagent.ObservationV2) agentPageFacts {
+	facts := agentPageFacts{HTTPStatus: o.Page.HTTPStatus, TextLines: len(o.Text), PDFPath: agentPDFPathPart.MatchString(o.Page.Path)}
+	mediaType, _, _ := strings.Cut(o.Page.ContentType, ";")
+	if mediaType = strings.ToLower(strings.TrimSpace(mediaType)); agentMediaType.MatchString(mediaType) {
+		facts.ContentType = mediaType
+	}
+	for i := range o.Controls {
+		c := &o.Controls[i]
+		if c.Disabled {
+			continue
+		}
+		facts.Controls++
+		pdf := c.PDF != nil && *c.PDF
+		if pdf {
+			facts.LinksPDF++
+		}
+		if pdf || agentFileLabel.MatchString(c.Label) {
+			facts.FileControls++
+		}
+	}
+	return facts
+}
+
 func (b *Bridge) runAgentDecision(ctx context.Context, pending *pendingAgentDecision, backend acquisitionagent.Backend) {
 	defer pending.cancel()
 	finished := make(chan struct{})
@@ -367,7 +411,8 @@ func (b *Bridge) runAgentDecision(ctx context.Context, pending *pendingAgentDeci
 	// Keep receipts useful for local repair and cost measurement without storing
 	// the projection, typed text, raw model text, credentials, or a full URL.
 	detail := map[string]any{"permit_id": pending.permitID, "request_id": pending.request.requestID,
-		"observation_revision": pending.request.observation.Revision, "wire": pending.request.wire}
+		"observation_revision": pending.request.observation.Revision, "wire": pending.request.wire,
+		"page": agentPageFactsOf(&pending.request.observation)}
 	checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, _, current := b.agentAuthority(checkCtx, pending.sessionID, pending.jobID, &pending.request)

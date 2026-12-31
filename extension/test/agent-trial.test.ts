@@ -422,7 +422,9 @@ for (const [prompt, html] of [["account", accountPrompt], ["password", passwordP
   test(`trial B3: after an open-copy failure, a library route that ends at a real ${prompt} prompt stays with the person`, async () => {
     const readerAt = "https://reader.example/session/one";
     const h = await harness({ html: articleHTML, sites: { [readerAt]: "<title>Reader</title><main><p>Loading the reader</p></main>" } });
+    // The page still offers its PDF controls: the model is asked once more.
     await h.answer(await firstDecision(h), { kind: "blocked", blocker: "other" });
+    await h.answer(await h.decision(2), { kind: "blocked", blocker: "other" });
     await h.settle();
     await until(() => outcomes(h).length === 1);
     const openGate = gates(h).map(gate => gate.payload);
@@ -432,12 +434,12 @@ for (const [prompt, html] of [["account", accountPrompt], ["password", passwordP
 <button type="button">Show options</button></main>`);
     const options = documentIn(h).querySelector("button")!;
     options.addEventListener("click", () => options.insertAdjacentHTML("afterend", `<a href="${readerAt}">Go to reader</a>`));
-    const library = await h.decision(2);
+    const library = await h.decision(3);
     await h.answer(library, { kind: "click", control: controlID(library, "Show options") });
-    const listed = await h.decisionAfterWaits(3);
+    const listed = await h.decisionAfterWaits(4);
     const link = controlID(listed, "Go to reader");
     await h.answer(listed, { kind: "open", control: link });
-    const loading = await h.decision(4);
+    const loading = await h.decision(5);
     expect(lastLine(loading)).toBe(`open ${link} -> navigated to reader.example/session/one`);
     await h.answer(loading, { kind: "wait" });
     await h.paused();
@@ -446,7 +448,7 @@ for (const [prompt, html] of [["account", accountPrompt], ["password", passwordP
     documentIn(h).querySelector("main")!.innerHTML = html;
     let stop: Record<string, unknown> = { ...libraryEpoch, gate: "credentials_required" };
     if (prompt === "account") {
-      const asked = await h.decisionAfterWaits(5);
+      const asked = await h.decisionAfterWaits(6);
       await h.answer(asked, { kind: "blocked", blocker: "sign_in" });
       stop = { ...libraryEpoch, gate: "model_blocked", blocker: "sign_in", request_id: asked.payload["request_id"] };
     } else await h.tick();
@@ -455,7 +457,7 @@ for (const [prompt, html] of [["account", accountPrompt], ["password", passwordP
     await h.loopEnded();
     expect(gates(h).map(gate => gate.payload)).toEqual([...openGate, stop]);
     // A password field stops the attempt before the model sees the page.
-    expect(decisions(h)).toBe(prompt === "account" ? 5 : 4);
+    expect(decisions(h)).toBe(prompt === "account" ? 6 : 5);
 
     // The prompt reports another load: still the person's, in the same tab.
     await h.tabs.completeNavigation(tabID);

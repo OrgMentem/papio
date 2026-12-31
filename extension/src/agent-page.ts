@@ -454,6 +454,11 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       way: { text: string[]; accept: boolean; route: boolean } | undefined;
     }
     const secondary = /(?:^|[\s/_.-])(?:supp(?:l|lement(?:al|ary|s)?)?|supporting(?:[-_ ]information)?|appendi(?:x|ces)|figures?|tables?|citation[-_ ]export|related[-_ ]articles?)(?:$|[\s/_.-]|\d)/i;
+    const pdfPath = /(?:\.pdf|\/(?:e?pdf|pdfft|pdfdirect))(?:\/|$)/i;
+    // A part of the work under the work's own DOI: still a control, never the
+    // main file. background.ts keeps the same words.
+    const partPath = /\/(?:(?:pdf[-_])?(?:previews?|samples?|excerpts?|abstracts?|summar(?:y|ies)|table[-_]?of[-_]?contents|toc|front[-_]?matter|fmatter|covers?)(?:[-_.]pdf)?|media[-_]?\d+(?:\.\w+)?|mediaobjects)(?:\/|$)/i;
+    const partLabel = /\b(?:previews?|samples?|excerpts?|abstracts?|summar(?:y|ies)|table[\s_-]*of[\s_-]*contents|toc|front[\s_-]*matter|covers?)\b/i;
     const formatMenu = /\b(?:pdf|epub|download|formats?|full[ -]?text|viewer|more options)\b/i;
     const secondaryHeading = /^(?:supplement\w*|supporting information|appendix)\b/i;
     const secondaryRegion = (element: Element) => {
@@ -477,11 +482,23 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       };
       const otherArticle = Array.from(document.querySelectorAll('meta[name="citation_doi" i]'))
         .some(meta => otherDOI(meta.getAttribute("content") ?? ""));
-      const wrongFile = (url: URL) => {
+      // The DOI an address names, and whether it is the work's own. Only
+      // these may follow the DOI: a path, `~<title words>`, `.pdf`, `.full`
+      // and a version `v2`. Any other suffix (`.pub3`, `.ch1`, `-fm`,
+      // `.sa1`) names another work. `kind` is the path without the work's DOI
+      // and title words, which say nothing about the file. background.ts
+      // agentV2Address keeps the same rule.
+      const workOf = (url: URL) => {
         let path = url.pathname;
         try { path = decodeURIComponent(path); } catch { /* compare as published */ }
         const named = /\/(10\.\d{4,9}\/.+)$/.exec(path)?.[1];
-        return secondary.test(path) || (named !== undefined && otherDOI(named) && !named.toLowerCase().startsWith(`${doi}/`)) ||
+        const rest = doi && named?.toLowerCase().startsWith(doi) ? named.slice(doi.length) : undefined;
+        const own = named !== undefined && rest !== undefined && /^(?:v\d+)?(?:\.full)?(?:\.pdf(?:\+html)?)?(?:$|[/~])/i.test(rest);
+        return { named, own, kind: own ? path.slice(0, -named.length) + rest.replace(/^~[^/]*/, "") : path };
+      };
+      const wrongFile = (url: URL) => {
+        const { named, own, kind } = workOf(url);
+        return secondary.test(kind) || (named !== undefined && !own && otherDOI(named)) ||
           url.searchParams.getAll("doi").some(otherDOI) || /^(?:supplement\w*|supporting|appendix)$/i.test(url.searchParams.get("type") ?? "");
       };
       const media = new Map<Element, { url: URL; file: boolean }>();
@@ -647,7 +664,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
           media.set(element, { url, file });
           const control: ControlV2 = { id, role: "link", label: file ? "Download embedded PDF" : "Open PDF viewer",
             disabled: false, href: cut(`${url.hostname}${url.pathname}`, 300), ...(file ? { pdf: true } : {}) };
-          found.push({ element, control, extra: url.href, tier: -1, index: found.length });
+          found.push({ element, control, extra: url.href, tier: -2, index: found.length });
           if (file) declaredPDF = true;
           return;
         }
@@ -724,11 +741,22 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
             }
             const field = role === "textbox" || role === "combobox" || role === "select" || role === "checkbox" || role === "radio";
             const acquisition = !field && (control.pdf || formatMenu.test(label) || link?.hasAttribute("download") ||
-              /(?:\.pdf|\/(?:e?pdf|pdfdirect))(?:\/|$)/i.test(destination?.pathname ?? ""));
-            const unrelated = acquisition && (ref || secondary.test(label) || secondary.test(link?.getAttribute("download") ?? "") ||
-              (destination && wrongFile(destination)) || (otherArticle && (!destination || !doi || !destination.pathname.toLowerCase().includes(doi))));
+              pdfPath.test(destination?.pathname ?? ""));
+            const secondaryFile = acquisition && (secondary.test(label) || secondary.test(link?.getAttribute("download") ?? "") ||
+              (destination && wrongFile(destination)));
+            // The work's own PDF address is the main file wherever the page
+            // puts it, also in a block named after sharing or metrics.
+            const work = acquisition && destination ? workOf(destination) : undefined;
+            const part = partLabel.test(label) || (work !== undefined && partPath.test(work.kind));
+            const mainFile = work?.own === true && !secondaryFile && !part && pdfPath.test(destination!.pathname);
+            const unrelated = secondaryFile || (acquisition && !mainFile && (ref ||
+              (otherArticle && (!destination || !doi || !destination.pathname.toLowerCase().includes(doi)))));
             if (!unrelated) {
-              const tier = ref && !overlay ? 5 : acquisition ? -1 : overlay || field || useful.test(`${label} ${address}`) ? 0
+              // Below zero: what can lead to the file, the main PDF first, so
+              // the cap never drops it for the controls before it.
+              const tier = mainFile && !control.disabled ? -3 : ref && !overlay ? 5
+                : acquisition ? (!control.disabled && !part && (control.pdf || /\be?pdf\b/i.test(label)) ? -2 : -1)
+                : overlay || field || useful.test(`${label} ${address}`) ? 0
                 : content(context) ? 1 : 2;
               if (!control.disabled && declared) declaredPDF = true;
               if (link && !anchor) extra = link.href;
@@ -769,8 +797,8 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
       // A collapsed format menu can depend on hover, which an injected
       // click need not produce. Offer its unambiguous, same-origin declared
       // PDF alongside the visible opener. Never scan arbitrary hidden links.
-      for (const { element, control, tier } of found) {
-        if (tier !== -1 || control.disabled || media.has(element) || !formatMenu.test(control.label) ||
+      for (const { element, control, tier } of found.slice()) {
+        if (tier >= 0 || control.disabled || media.has(element) || !formatMenu.test(control.label) ||
           !/^(?:button|menuitem|tab|link)$/.test(control.role) || element.closest('[aria-hidden="true"]')) continue;
         const root = element.getRootNode() as Document | ShadowRoot;
         const target = element.getAttribute("aria-controls") || element.getAttribute("aria-owns") ||
@@ -798,7 +826,7 @@ export function agentPage(request: AgentPageRequest): AgentPageResult | Promise<
         if (!id) { id = `c${++current.next}`; current.ids.set(choice, id); }
         const file: ControlV2 = { id, role: "link", label: "Download PDF", disabled: false, pdf: true,
           href: cut(`${choice.hostname}${choice.pathname}`, 300) };
-        found.push({ element: choice, control: file, extra: [choice.href, control.id], tier: -2, index: found.length });
+        found.push({ element: choice, control: file, extra: [choice.href, control.id], tier: -3, index: found.length });
         declaredPDF = true;
       }
       if (declaredPDF) for (const control of viewerCandidates) delete control.pdf;

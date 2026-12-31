@@ -32,7 +32,7 @@ const pdfTab = (h: Harness) => {
   Object.defineProperty(h.win.document, "contentType", { value: "application/pdf", configurable: true });
 };
 async function end(h: Harness, frame: BrowserMessage) {
-  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.answer(frame, { kind: "blocked", blocker: "not_found" });
   return h.settle();
 }
 const released = (h: Harness) => {
@@ -442,6 +442,243 @@ test("a worker restart between handing over the bytes and starting the download 
   expect(Reflect.get(second.bridge, "downloads").has(jobID)).toBe(false);
   expect(second.pageCalls).toHaveLength(0);
 });
+
+// --- a model that gives up beside the file ---------------------------------------
+
+const giveUp = { kind: "blocked", blocker: "other" } as const;
+const workFile = `/jnls/example/pdf/${doi}~a-table-of-synthetic-results`;
+/** The toolbar's PDF button leads nowhere; the file link stands last. */
+const fileLastPage = `<title>Example article</title><main><h1>Example article</h1><button type="button">PDF</button>
+<p>Abstract text.</p><button type="button">Accept cookies</button><a href="${workFile}">Download PDF</a></main>`;
+const pageReads = (h: Harness) => h.pageCalls.filter(call => call.op === "pdf_begin").map(call => call.id);
+const refusedPDF = () => pdfResponse(new TextEncoder().encode("<html>No access</html>"), "text/html", 403);
+/** The one started download completes and settles the attempt as a success. */
+async function delivered(h: Harness) {
+  await until(() => h.downloads.started.length === 1);
+  await h.paused();
+  h.downloads.items.set(901, { ...h.downloads.items.get(901)!, filename: `/tmp/papio/${jobID}/paper.pdf`, fileSize: 4096, mime: "application/pdf", state: "complete" });
+  const completing = h.downloads.onChanged.emit({ id: 901, state: { current: "complete" } });
+  expect((await h.settle()).payload["outcome"]).toBe("success");
+  await completing;
+  expect(h.of("download_complete").map(frame => frame.payload["download_id"])).toEqual([901]);
+  expect(h.downloads.started).toHaveLength(1);
+  expect(gates(h)).toHaveLength(0);
+}
+/** The attempt ended on the model's `other`; answers the operator detail. */
+async function gaveUp(h: Harness, last: BrowserMessage): Promise<string> {
+  expect((await h.settle()).payload["outcome"]).toBe("unknown");
+  expect(gates(h).map(gate => gate.payload)).toEqual([{ ...epoch, gate: "model_blocked", blocker: "other", request_id: last.payload["request_id"] }]);
+  await until(() => h.of("provider_outcome").length === 1);
+  return String(h.of("provider_outcome")[0]!.payload["detail"]);
+}
+
+for (const kind of ["save_pdf", "open"] as const)
+  test(`blocked other beside an untried file link asks once more and names the link; ${kind} then delivers the paper`, async () => {
+    const h = await harness({ html: fileLastPage, sites: { [`https://${host}${workFile}`]: '<embed type="application/pdf" src="about:blank">' },
+      fetch: async () => pdfResponse(pdfBody(4096)) });
+    h.setBeforePage((_request, tab) => {
+      const page = h.pages.get(tab)!.document;
+      if (page.location.pathname === workFile) Object.defineProperty(page, "contentType", { value: "application/pdf", configurable: true });
+    });
+    const first = await firstDecision(h);
+    const link = controlID(first, "Download PDF");
+    await h.answer(first, giveUp);
+    const second = await h.decision(2);
+    expect(history(second)).toEqual([`blocked other -> untried: control ${link} "Download PDF". Try save_pdf or open on it.`]);
+    expect(gates(h)).toHaveLength(0);
+    expect(pageReads(h)).toEqual([]);
+    await h.answer(second, { kind, control: link });
+    if (kind === "open") await h.answer(await h.decisionAfterWaits(3), { kind: "save_pdf" });
+    await delivered(h);
+    expect(pageReads(h)).toEqual([kind === "open" ? undefined : link]);
+  });
+
+test("blocked other twice: the executor saves the one link that names the work, once", async () => {
+  const fetched: string[] = [];
+  const h = await harness({ html: fileLastPage, fetch: async address => { fetched.push(address); return pdfResponse(pdfBody(4096)); } });
+  const first = await firstDecision(h);
+  await h.answer(first, giveUp);
+  await h.answer(await h.decision(2), giveUp);
+  await delivered(h);
+  expect(fetched).toEqual([`https://${host}${workFile}`]);
+  expect(pageReads(h)).toEqual([controlID(first, "Download PDF")]);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(2);
+  expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
+});
+
+test("blocked other twice: a file link that returns HTML is a history line, is not read again, and the stop says a file was there", async () => {
+  const h = await harness({ html: fileLastPage, fetch: async () => refusedPDF() });
+  const first = await firstDecision(h);
+  const link = controlID(first, "Download PDF");
+  await h.answer(first, giveUp);
+  await h.answer(await h.decision(2), giveUp);
+  const third = await h.decisionAfterWaits(3);
+  expect(history(third).at(-1)).toContain(`save_pdf ${link} -> not a PDF (text/html, 403)`);
+  await h.answer(third, giveUp);
+  expect(await gaveUp(h, third)).toContain("Article agent stopped [model_blocked]: the decision model reported the page blocked (other): a PDF or file link was present but could not be read.");
+  expect(pageReads(h)).toEqual([link]);
+  expect(h.downloads.started).toHaveLength(0);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(3);
+});
+
+test("a file link the model already read without a PDF earns neither a second question nor a second read", async () => {
+  const h = await harness({ html: `<main><h1>Example article</h1><a href="${workFile}">Download PDF</a></main>`, fetch: async () => refusedPDF() });
+  const first = await firstDecision(h);
+  const link = controlID(first, "Download PDF");
+  await h.answer(first, { kind: "save_pdf", control: link });
+  const second = await h.decisionAfterWaits(2);
+  await h.answer(second, giveUp);
+  expect(await gaveUp(h, second)).toContain("(other): a PDF or file link was present but could not be read.");
+  expect(pageReads(h)).toEqual([link]);
+});
+
+test("a full file link beside a preview of the same DOI is the one the hint names and the executor saves", async () => {
+  const fetched: string[] = [];
+  const h = await harness({ html: `<main><h1>Example article</h1><a href="/preview/${doi}.pdf">Preview PDF</a><a href="/pdf/${doi}.pdf">PDF</a></main>`,
+    fetch: async address => { fetched.push(address); return pdfResponse(pdfBody(4096)); } });
+  const first = await firstDecision(h);
+  expect(observationOf(first).controls.map(control => control.label)).toEqual(["Preview PDF", "PDF"]);
+  await h.answer(first, giveUp);
+  const second = await h.decision(2);
+  expect(history(second).at(-1)).toContain(`control ${controlID(first, "PDF")} "PDF"`);
+  await h.answer(second, giveUp);
+  await delivered(h);
+  expect(fetched).toEqual([`https://${host}/pdf/${doi}.pdf`]);
+});
+
+test("a tab whose initial route shows a PDF is saved at once when the model answers wait", async () => {
+  const h = await harness({ fetch: async () => pdfResponse(pdfBody(4096)) });
+  pdfTab(h);
+  await h.answer(await firstDecision(h), { kind: "wait" });
+  await delivered(h);
+  expect(pageReads(h)).toEqual([undefined]);
+  expect(h.of("agent_decide_request_v2")).toHaveLength(1);
+});
+
+test("a goto away from a PDF tab runs, and the PDF is not read", async () => {
+  const target = `https://${other}/article/full`;
+  const h = await harness({ sites: { [target]: "<title>Full</title><main><button>Help</button></main>" }, fetch: async () => pdfResponse(pdfBody(4096)) });
+  pdfTab(h);
+  await h.answer(await firstDecision(h), { kind: "goto", url: target });
+  const second = await h.decisionAfterWaits(2);
+  expect(observationOf(second).page).toMatchObject({ host: other, path: "/article/full" });
+  expect(h.tabs.navigations).toEqual([{ tabID, url: target }]);
+  expect(pageReads(h)).toEqual([]);
+  await end(h, second);
+});
+
+/** Every document at `path` is a PDF in Chrome's viewer. */
+const showPDFAt = (h: Harness, path: string) => h.setBeforePage((_request, tab) => {
+  const page = h.pages.get(tab)!.document;
+  if (page.location.pathname === path) Object.defineProperty(page, "contentType", { value: "application/pdf", configurable: true });
+});
+
+for (const [name, path] of [
+  ["another DOI", "/doi/pdf/10.9999/another"],
+  ["a longer DOI", `/doi/pdf/${doi}.pub3`],
+  ["a preview", `/preview/${doi}.pdf`],
+  ["a supplement", `/doi/suppl/${doi}/suppl_file/one.pdf`],
+  ["a versioned supplement", `/pdf/${doi}v2.sa1.pdf`],
+  ["a media file", "/content/early/media-1.pdf"],
+  ["no DOI, reached by a goto", "/files/one"],
+] as const)
+  test(`a PDF tab whose address names ${name} is never read by the executor`, async () => {
+    const at = `https://${host}${path}`;
+    const h = await harness({ sites: { [at]: '<embed type="application/pdf" src="about:blank">' }, fetch: async () => pdfResponse(pdfBody(4096)) });
+    showPDFAt(h, path);
+    await h.answer(await firstDecision(h), { kind: "goto", url: at });
+    const second = await h.decisionAfterWaits(2);
+    expect(observationOf(second).page).toMatchObject({ path, content_type: "application/pdf" });
+    await h.answer(second, { kind: "wait" });
+    await h.paused();
+    h.pages.get(tabID)!.document.body.innerHTML = "<p>Page 1</p>";
+    const third = await h.decisionAfterWaits(3);
+    expect(history(third).at(-1)).toBe("wait -> page changed");
+    await h.answer(third, giveUp);
+    expect(await gaveUp(h, third)).toContain("(other): the page showed no usable control.");
+    expect(pageReads(h)).toEqual([]);
+    expect(h.downloads.started).toHaveLength(0);
+  });
+
+for (const [label, href, saved] of [["Download PDF", workFile, true], ["Read more", "/go/one", false]] as const)
+  test(`a PDF at an address with no DOI, reached from ${saved ? "the work's file link, is saved on a wait" : "a neutral link, is not read"}`, async () => {
+    const h = await harness({ autoNavigate: false, html: `<main><h1>Example article</h1><a href="${href}">${label}</a></main>`,
+      fetch: async () => pdfResponse(pdfBody(4096)) });
+    const at = "https://files.example/files/one";
+    h.sites[at] = '<embed type="application/pdf" src="about:blank">';
+    showPDFAt(h, "/files/one");
+    const first = await firstDecision(h);
+    await h.answer(first, { kind: "open", control: controlID(first, label) });
+    await until(() => h.tabs.navigations.length === 1);
+    await h.arrive(tabID, at, { transitionQualifiers: ["server_redirect"] });
+    const second = await h.decisionAfterWaits(2);
+    expect(observationOf(second).page).toMatchObject({ host: "files.example", content_type: "application/pdf" });
+    await h.answer(second, { kind: "wait" });
+    if (saved) {
+      await delivered(h);
+      expect(pageReads(h)).toEqual([undefined]);
+      return;
+    }
+    await h.paused();
+    expect(pageReads(h)).toEqual([]);
+    expect(h.downloads.started).toHaveLength(0);
+  });
+
+test("an empty HTML document at the work's PDF address gets its first wait, is read once on the second, and later waits are waits", async () => {
+  const at = `https://${host}/doi/pdf/${doi}`;
+  const h = await harness({ sites: { [at]: "<title></title><main></main>" }, fetch: async () => refusedPDF() });
+  await h.answer(await firstDecision(h), { kind: "goto", url: at });
+  const second = await h.decisionAfterWaits(2);
+  expect(observationOf(second).controls).toEqual([]);
+  await h.answer(second, { kind: "wait" });
+  await h.paused();
+  expect(pageReads(h)).toEqual([]);
+  h.pages.get(tabID)!.document.querySelector("main")!.innerHTML = "<p>Still nothing here</p>";
+  const third = await h.decisionAfterWaits(3);
+  expect(history(third).at(-1)).toBe("wait -> page changed");
+  expect(pageReads(h)).toEqual([]);
+  await h.answer(third, { kind: "wait" });
+  const fourth = await h.decisionAfterWaits(4);
+  expect(history(fourth).at(-1)).toBe("save_pdf -> not a PDF (text/html, 403)");
+  await h.answer(fourth, { kind: "wait" });
+  await h.paused();
+  h.pages.get(tabID)!.document.querySelector("main")!.innerHTML = "<p>Nothing at all</p>";
+  const fifth = await h.decisionAfterWaits(5);
+  expect(history(fifth).at(-1)).toMatch(/^wait -> page changed/);
+  // The document was tried: no second question, and the stop names the case.
+  await h.answer(fifth, giveUp);
+  expect(await gaveUp(h, fifth)).toContain("(other): a PDF or file link was present but could not be read.");
+  expect(pageReads(h)).toEqual([undefined]);
+});
+
+for (const [name, controls, asked, detail] of [
+  ["two different file links", `<a href="/doi/pdf/${doi}">Download PDF</a><a href="/doi/pdfdirect/${doi}">Accepted version PDF</a>`, 2,
+    "a PDF or file link was present but could not be read."],
+  ["a file link that names no work", `<a href="/article/one/pdf">Download PDF</a>`, 2, "a PDF or file link was present but could not be read."],
+  ["only links for other DOIs", `<button>Help</button><a href="/doi/pdf/10.9999/another">Download PDF</a><a href="/doi/pdf/${doi}2">PDF</a>`, 1,
+    "the page had controls but none led to the file."],
+  ["only a preview of the work", `<a href="/preview/${doi}.pdf">Preview PDF</a>`, 1, "the page had controls but none led to the file."],
+  ["only an abstract path under the work's DOI", `<a href="/doi/${doi}/pdf/abstract/en">PDF</a>`, 1, "the page had controls but none led to the file."],
+  ["only a sample by its label", `<a href="/doi/pdf/${doi}">Sample PDF</a>`, 1, "the page had controls but none led to the file."],
+  ["only the front matter", `<button>Help</button><a href="/doi/pdf/${doi}.fmatter">Download PDF</a>`, 1, "the page had controls but none led to the file."],
+  ["only purchase and login controls", `<button>Purchase PDF</button><a href="/login">Log in to download</a>`, 1,
+    "the page had controls but none led to the file."],
+  ["no control at all", "", 1, "the page showed no usable control."],
+] as const)
+  test(`blocked other on a page with ${name}: the executor reads nothing and the stop says why`, async () => {
+    const h = await harness({ html: `<title>Example article</title><main><h1>Example article</h1>${controls}</main>`,
+      fetch: async () => pdfResponse(pdfBody(4096)) });
+    let last = await firstDecision(h);
+    for (let n = 2; n <= asked; n++) {
+      await h.answer(last, giveUp);
+      last = await h.decision(n);
+    }
+    await h.answer(last, giveUp);
+    expect(await gaveUp(h, last)).toContain(`the decision model reported the page blocked (other): ${detail}`);
+    expect(h.of("agent_decide_request_v2")).toHaveLength(asked);
+    expect(h.pageCalls.filter(call => call.op !== "observe")).toHaveLength(0);
+    expect(h.downloads.started).toHaveLength(0);
+  });
 
 // --- loop review findings -------------------------------------------------------
 

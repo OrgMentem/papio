@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
+import { Window } from "happy-dom";
 import type { AgentPageObservation, ControlV2 } from "../src/agent-page";
 import {
-  checkSignInReissue, isSignInStepURL, isStaleRequestTab, signInPageFailed, signInPagePrompts, signInPageRelays, signInPageReplaceable,
+  checkSignInReissue, isSignInStepURL, isStaleRequestTab, signInPageEmbeds, signInPageFailed, signInPageNamesFailure, signInPagePrompts, signInPageRelays,
+  signInPageReplaceable,
 } from "../src/signin-reissue";
 
 const fence = { opened_at: 1, last_navigation_at: 2, activity_at: 3 };
@@ -122,4 +124,66 @@ test("a stale-request title does not count once the tab is on its way elsewhere"
   expect(isStaleRequestTab(tab)).toBe(true);
   expect(isStaleRequestTab({ ...tab, pendingUrl: idp })).toBe(false);
   expect(isStaleRequestTab({ ...tab, title: "Password expired" })).toBe(false);
+});
+
+test("a service provider's exception title proves the page dead unread, but never stale", () => {
+  const tab = { url: "https://connect.publisher.example.test/ShibAuth/deliverInstCredentials", title: "shibsp::ConfigurationException" };
+  expect(isStaleRequestTab(tab)).toBe(false);
+  expect(signInPageReplaceable(undefined, tab)).toBe(true);
+  expect(signInPageReplaceable(observed({ text: ["The system encountered an error."] }), tab)).toBe(true);
+  expect(signInPageReplaceable(observed({ has_password: true }), tab)).toBe(false);
+  expect(signInPageReplaceable(observed({ gate: "challenge_required" }), tab)).toBe(false);
+  expect(signInPageReplaceable(undefined, { ...tab, pendingUrl: idp })).toBe(false);
+  expect(signInPageReplaceable(undefined, { ...tab, title: "Handling shibsp::ConfigurationException in practice" })).toBe(false);
+});
+
+test("off the identity provider, only a page that names its failure and offers nothing to do is a dead end", () => {
+  const tab = { url: "https://proxy.example.test/session", title: "Example" };
+  const text = ["An error occurred. Your session could not start."];
+  expect(signInPageNamesFailure(observed({ text, controls: [control("link", "Help")] }), tab)).toBe(true);
+  expect(signInPageNamesFailure(observed({ text }), { ...tab, pendingUrl: idp })).toBe(false);
+  for (const page of [
+    observed({ text: ["Two-step login required"] }),
+    observed({ text: ["If an error occurs, contact the help desk."] }),
+    observed({ text, has_password: true }),
+    observed({ text, username_only_form: true }),
+    observed({ text, gate: "credentials_required" }),
+    observed({ text, gate: "challenge_required" }),
+    observed({ text, controls: [control("textbox", "Enter the 6-digit code")] }),
+    observed({ text, controls: [control("button", "Send me a push"), control("button", "Call me")] }),
+    observed({ text: [...text, "Enter the verification code we sent you."] }),
+    observed({ text: [...text, "Approve the sign-in request on your phone."] }),
+    observed({ text: ["You are being redirected. Please wait."] }),
+    observed(),
+  ]) expect(signInPageNamesFailure(page, tab)).toBe(false);
+});
+
+test("a visible frame or field is reported, also inside an open shadow root; hidden ones are not", () => {
+  const globals = globalThis as { document?: unknown };
+  const before = globals.document;
+  const embeds = (html: string, size = 100, shadow = false): boolean => {
+    const { document } = new Window();
+    let root: { innerHTML: string } = document.body;
+    if (shadow) {
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      root = host.attachShadow({ mode: "open" });
+    }
+    root.innerHTML = html;
+    const all = (from: { querySelectorAll(selector: string): Iterable<unknown> }) => [...from.querySelectorAll("*")];
+    for (const element of [...all(document), ...(shadow ? all(root as unknown as Parameters<typeof all>[0]) : [])])
+      (element as { getBoundingClientRect: unknown }).getBoundingClientRect = () => ({ width: size, height: size });
+    globals.document = document;
+    return signInPageEmbeds();
+  };
+  try {
+    expect(embeds("<p>An error occurred.</p><a href='#'>Help</a>")).toBe(false);
+    expect(embeds("<iframe></iframe>")).toBe(true);
+    expect(embeds("<iframe></iframe>", 1)).toBe(false);
+    expect(embeds("<input name='code'>")).toBe(true);
+    expect(embeds("<input type='hidden' name='state'>")).toBe(false);
+    expect(embeds("<iframe></iframe>", 100, true)).toBe(true);
+  } finally {
+    globals.document = before;
+  }
 });

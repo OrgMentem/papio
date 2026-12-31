@@ -563,6 +563,10 @@ type Bridge struct {
 	// explicit-open path several times a second. A new FocusHandoffs request
 	// clears it, so asking again sends it again.
 	focusSent map[string]bool
+	// routeEnded marks papers whose sign-in route ended on an error page. It
+	// only tells PacingHeld to read the stored report, which decides. The
+	// report handler sets it, and after a restart the first offer poll does.
+	routeEnded map[string]bool
 	// focusPriorityFrom tracks the claim and the end of the first free
 	// window for an owed focus, even across scheduler pages. The deferral lasts
 	// at most job.AuthenticationEntryBindDeadline: a focus that never reaches
@@ -1029,8 +1033,10 @@ func (b *Bridge) FocusHandoffs(ctx context.Context, jobIDs []string) (queued int
 			// one-navigation-per-attempt invariant waits for; without it
 			// prepareMaterializationCandidate below returns the same pinned
 			// candidate forever and every claim answers 'busy'. A no-op unless
-			// that attempt is provably spent.
-			if started, startErr := b.jobs.StartNextMaterializationAttemptForSpentCandidate(ctx, row.ID); startErr != nil {
+			// that attempt is provably spent. A sign-in route that ended on an
+			// error page is spent once its hold lapses; until then the poll
+			// raises its tab.
+			if started, startErr := b.jobs.StartNextMaterializationAttemptForSpentCandidate(ctx, row.ID, now); startErr != nil {
 				log.Printf("papio: starting the next materialization attempt for %s: %v", row.ID, startErr)
 			} else if started {
 				log.Printf("papio: %s asked again for a spent institutional attempt; starting the next one", row.ID)
@@ -1298,6 +1304,18 @@ func (b *Bridge) recoverMaterializationFocus(ctx context.Context) error {
 		}
 		if candidate.Status != "eligible" && candidate.Status != "claimed" && candidate.Status != "materializing" {
 			continue
+		}
+		if !pending {
+			// Recovered focus overrides the hold on a failed sign-in, and
+			// nobody asked for this paper by name.
+			ended, endedErr := b.jobs.SignInRouteEndedJobs(ctx, []string{row.ID}, b.now())
+			if endedErr != nil {
+				return endedErr
+			}
+			if ended[row.ID] {
+				b.materializationTracked[row.ID] = true
+				continue
+			}
 		}
 		b.focusPending[row.ID] = true
 		b.materializationTracked[row.ID] = true
@@ -1942,6 +1960,10 @@ func (b *Bridge) helloAck(role, peerVersion string, peerFeatures []string, hostF
 		slices.Contains(peerFeatures, protocol.InstitutionalRouteUnusedFeature) {
 		features = append(features, protocol.InstitutionalRouteUnusedFeature)
 	}
+	if compareVersion(peerVersion, WideHelloAckMinExtensionVersion) >= 0 &&
+		slices.Contains(peerFeatures, protocol.HandoffRouteEndedFeature) {
+		features = append(features, protocol.HandoffRouteEndedFeature)
+	}
 	// Last, so no conditional entry can bring back a feature whose frames this
 	// session's host would reject, and the legacy prefix stays as truncated.
 	features = slices.DeleteFunc(features, func(feature string) bool {
@@ -2155,7 +2177,8 @@ func (b *Bridge) termsPendingJobs(ctx context.Context, ids []string) (map[string
 }
 
 // operatorClosedSignIns names the requires_auth handoff jobs among ids whose
-// sign-in surface the operator closed and that nothing has since reopened.
+// sign-in surface the operator closed, or whose sign-in route ended on an error
+// page (job.SignInRouteEndedJobs), and that nothing has since reopened.
 // Three things lift the hold, because each is the operator or fresh evidence
 // speaking: an explicit open (focusPending), an offer already outstanding
 // (inFlight, which an explicit open or a pre-restart grant produced and which
@@ -2173,7 +2196,22 @@ func (b *Bridge) operatorClosedSignIns(ctx context.Context, ids []string, handof
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	return b.jobs.OperatorClosedSurfaceJobs(ctx, candidates)
+	closed, err := b.jobs.OperatorClosedSurfaceJobs(ctx, candidates)
+	if err != nil {
+		return nil, err
+	}
+	// The browser holds the failed page in its tab. A new surface would take
+	// the institution back from the papers it was freed for.
+	ended, err := b.jobs.SignInRouteEndedJobs(ctx, candidates, b.now())
+	if err != nil {
+		return closed, err
+	}
+	b.noteRouteEnded(ended)
+	if closed == nil {
+		return ended, nil
+	}
+	maps.Copy(closed, ended)
+	return closed, nil
 }
 
 func (b *Bridge) openHandoffForJob(ctx context.Context, jobID string) (*job.HumanAction, error) {
@@ -13544,9 +13582,13 @@ jobLoop:
 				// candidate keeps the explicit path's re-offer. A candidate the
 				// scheduler did not hand us this poll (nil frame, no surface)
 				// sends nothing and keeps the request owed.
-				surfaced, surfaceErr := b.materializationSurfaceBound(ctx, id)
+				surfaced, parked, surfaceErr := b.materializationSurfaceBound(ctx, id)
 				if surfaceErr != nil {
 					log.Printf("papio: reading the focused materialization surface for %s: %v", id, surfaceErr)
+				}
+				if parked {
+					// Nothing binds for this offer: it must not keep a slot.
+					delete(b.materializationOffered, id)
 				}
 				sendFocus := surfaced || (frame != nil && !b.focusSent[id])
 				if sendFocus {
@@ -13757,19 +13799,25 @@ jobLoop:
 }
 
 // materializationSurfaceBound reports whether jobID's current attempt holds a
-// live claim, under the current holder generation, that has already navigated
-// a browser tab. An explicit Open raises such a surface with a focus frame even
-// in a poll that refreshed no candidate offer. The caller holds b.mu.
-func (b *Bridge) materializationSurfaceBound(ctx context.Context, jobID string) (bool, error) {
+// claim, under the current holder generation, whose browser tab an explicit
+// Open can raise: a live claim that has navigated, or a parked one, which waits
+// for the operator on that tab. An explicit Open raises such a surface with a
+// focus frame even in a poll that refreshed no candidate offer. The caller
+// holds b.mu.
+func (b *Bridge) materializationSurfaceBound(ctx context.Context, jobID string) (bound, parked bool, err error) {
 	attempt, err := b.jobs.MaterializationAttemptRevision(ctx, jobID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	claim, _, err := b.jobs.LiveMaterializationClaimForJob(ctx, jobID, attempt, b.arbitration.generation())
-	if err != nil || claim == nil {
-		return false, err
+	if err != nil {
+		return false, false, err
 	}
-	return claim.Phase == "navigated" && claim.TabID > 0, nil
+	if claim != nil {
+		return claim.Phase == "navigated" && claim.TabID > 0, false, nil
+	}
+	parked, err = b.jobs.ParkedMaterializationSurface(ctx, jobID, attempt, b.arbitration.generation())
+	return parked, parked, err
 }
 
 // serviceMaterializationCandidate resolves, refreshes, or clears one
@@ -15437,7 +15485,29 @@ func (b *Bridge) handoffOutcome(ctx context.Context, jobID string, p *protocol.H
 	if !open {
 		return nil
 	}
-	if err := b.jobs.S.AppendEvent(ctx, jobID, "browser.handoff_failed",
+	if p.Outcome == job.HandoffRouteEnded {
+		// handle has refused every session but the current holder.
+		if err := b.jobs.EndSignInRoute(ctx, jobID, b.arbitration.generation(), p.FinalHost, b.now()); err != nil {
+			return err
+		}
+		b.noteRouteEnded(map[string]bool{jobID: true})
+		// The offer this route used no longer spends a transport slot.
+		delete(b.materializationOffered, jobID)
+		b.materializationScheduleVersion++
+		// A holder change marks every paper with a candidate as focused
+		// (recoverMaterializationFocus), and focus overrides the hold. Only
+		// an open somebody still waits for may keep it.
+		events, err := b.jobs.Events(ctx, jobID)
+		if err != nil {
+			return err
+		}
+		if pending, _ := explicitOpenPending(events); !pending {
+			delete(b.focusPending, jobID)
+			delete(b.focusSent, jobID)
+		}
+		return nil
+	}
+	if err := b.jobs.S.AppendEvent(ctx, jobID, job.HandoffFailedEvent,
 		map[string]any{"outcome": p.Outcome, "final_host": p.FinalHost}); err != nil {
 		return err
 	}

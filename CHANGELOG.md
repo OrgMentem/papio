@@ -24,6 +24,10 @@ execution records kept during the initial build.
   another copy. Each new PDF must pass the same identity check.
   *papio* reports a version or license only if it can confirm that
   detail for the new copy.
+- **Move on after a failed sign-in page.** When the extension reports that
+  a paper's sign-in ended on an error page, *papio* lets the next paper from
+  the same library start. The failed paper stays open. This needs a matching
+  extension.
 - **File selected papers in Zotero during a cohort run.** With
   `-audited-import-key` and `-delivery-executable`, `live-cohort` imports
   only fresh PDFs that pass an independent check. Offline replay can use

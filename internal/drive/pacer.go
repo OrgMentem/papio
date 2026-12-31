@@ -106,13 +106,17 @@ var settleKinds = map[string]bool{
 // A lost surface cannot answer the paced open. A lease transfer, on the
 // other hand, need not end the drive. Never infer settlement from age alone.
 func interruptedSurface(event job.EventRecord) bool {
+	// A paper on another paper's sign-in has no lease to release.
+	if event.Kind == job.HandoffFailedEvent {
+		return event.Detail["outcome"] == job.HandoffRouteEnded
+	}
 	if event.Kind != job.AuthenticationClaimReleasedEvent || event.Detail["effect_in_flight"] != false {
 		return false
 	}
 	switch event.Detail["reason"] {
 	case job.ClaimReleaseOwnerClosed, job.ClaimReleaseSurfaceLost, job.ClaimReleaseSurfaceRetired,
 		job.ClaimReleaseSurfaceStranded, job.ClaimReleaseBindDeadline, job.ClaimReleaseClaimExpired,
-		job.ClaimReleaseHolderCannotBind:
+		job.ClaimReleaseHolderCannotBind, job.ClaimReleaseSignInFailed:
 		return true
 	}
 	return false

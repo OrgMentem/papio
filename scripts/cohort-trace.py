@@ -67,6 +67,10 @@ MODEL_FIELDS = dict(
     kind=set('click type select open goto save_pdf scroll wait back done blocked'.split()),
     blocker=set('no_access sign_in challenge payment terms not_found other'.split()),
     refusal=set('invalid_decision not_v1_action source_unavailable private_address'.split()))
+# agentPageFacts in internal/browser records any plain media type. Name only common ones here.
+MEDIA_TYPES = set('''application/pdf text/html application/xhtml+xml text/plain text/xml
+    application/xml application/json application/octet-stream'''.split())
+PAGE_COUNTS = 'controls links_pdf file_controls text_lines'.split()
 # protocol.ViewerCapturePayload: how papio saves the response of a signed PDF viewer.
 VIEWER_MECHANISMS = {'stream_capture', 'download_rule'}
 # What a model action asks for. A scroll or a wait need not change the page.
@@ -413,6 +417,46 @@ def identity_reviews(db, report, index, start, end):
     return [reviews[job] for job in index if job in reviews]
 
 
+def page_facts(page):
+    """Keep only counts, flags and known names. An older event has no page."""
+    if not isinstance(page, dict):
+        return None
+    facts = {}
+    if 'content_type' in page:
+        facts['content_type'] = closed(page, content_type=MEDIA_TYPES).get('content_type', 'unknown')
+    status = page.get('http_status')
+    if type(status) is int and 100 <= status <= 599:
+        facts['http_status'] = status
+    facts.update((k, page[k]) for k in PAGE_COUNTS if type(page.get(k)) is int and page[k] >= 0)
+    if isinstance(page.get('pdf_path'), bool):
+        facts['pdf_path'] = page['pdf_path']
+    return facts or None
+
+
+def stop_kind(page):
+    """Say what the page offered when the model stopped, not why it stopped."""
+    if page is None:
+        return 'unknown'
+    if page.get('content_type') == 'application/pdf' or page.get('pdf_path'):
+        return 'pdf_shown'
+    if page.get('file_controls'):
+        return 'file_control_present'
+    if 'controls' not in page or 'file_controls' not in page:
+        return 'unknown'
+    return 'controls_only' if page['controls'] else 'empty'
+
+
+def model_stops(records):
+    """List each stop that the model asked for, with the page of its last decision."""
+    stops = []
+    for (number, predecessor), events in records.items():
+        for attempt in collect_attempts(events):
+            for stop in attempt.stops:
+                stops.append(dict(job=number, **stop, kind=stop_kind(stop['page']),
+                                  **(dict(predecessor=True) if predecessor else {})))
+    return sorted(stops, key=lambda s: (s['job'], s['ms']))
+
+
 def paced_opens(timeline, claims):
     """Show the browser claims that were open at some point before each paced open."""
     opens = [e for e in timeline if e['event'] == 'paced_open']
@@ -429,6 +473,8 @@ class Attempt:
         self.ms, self.end, self.end_ms, self.retry = ms, None, None, None
         self.offers, self.accepts, self.unclear = [], [], set()
         self.backend_missing = False
+        # The page of each model decision, and each stop that the model asked for.
+        self.pages, self.stops = [], []
         self.reasons_for_offer = set()
         # Evidence before the first driving accept has no drive to belong to.
         self.parts = [self.part(ms, False)]
@@ -603,6 +649,8 @@ def collect_attempts(records):
             outcome = detail.get('outcome')
             request.update(result_ms=ms, outcome=outcome if outcome in (
                 'decision', 'stale', 'unavailable', 'exhausted') else 'unknown', **closed(detail, **MODEL_FIELDS))
+            if outcome == 'decision':
+                owner.pages.append(page_facts(detail.get('page')))
         elif event in ('agent_admission', 'agent_gate_refused'):
             owner = owners.get(key)
             if owner is None:
@@ -620,6 +668,10 @@ def collect_attempts(records):
             else:
                 reason = closed(detail, gate=GATES).get('gate', 'unknown')
                 gate = dict(ms=ms, gate=reason, **closed(detail, blocker=MODEL_FIELDS['blocker']))
+                if reason == 'model_blocked':
+                    owner.stops.append(dict(ms=ms, blocker=gate.get('blocker', 'unknown'),
+                                            decisions=len(owner.pages),
+                                            page=owner.pages[-1] if owner.pages else None))
                 previous = before.get(detail.get('request_id'))
                 if gate.get('blocker') == 'other' and previous is not None:
                     gate.update(previous_action=previous.get('kind', 'unknown'),
@@ -847,6 +899,7 @@ def trace(report, database):
         holds = queue_holds(records, end_ms)
         presence = presence_losses(db, report, timeline, holds, start, windows)
         reviews = identity_reviews(db, report, index, start, end)
+    stops = model_stops(records)
     if len(seen) != len(index):
         raise ValueError(f'events missing for {len(index)-len(seen)} jobs; check database and retention')
     # A result freezes at observation, but siblings can keep the run open.
@@ -869,8 +922,11 @@ def trace(report, database):
                 events=timeline, snapshot_differences=differences,
                 queued_only=queued_only(report, timeline, end_ms), queue_holds=holds,
                 losses=dict(summary=dict(presence_never_drove=len(presence), verify_identity=len(reviews),
-                                         reviews_by_reason=Counter(r['reason'] for r in reviews)),
-                            presence_never_drove=presence, verify_identity=reviews),
+                                         reviews_by_reason=Counter(r['reason'] for r in reviews),
+                                         model_stops=len(stops),
+                                         stops_by_blocker=Counter(s['blocker'] for s in stops),
+                                         stops_by_kind=Counter(s['kind'] for s in stops)),
+                            presence_never_drove=presence, verify_identity=reviews, model_stops=stops),
                 drives=slot_use(timeline),
                 model_admission=model_admission(report, records, end_ms),
                 claims=claims, paced_opens=paced_opens(timeline, claims),
@@ -896,7 +952,7 @@ def show_job(result, number):
         if hold['job'] == number:
             by = f" by {hold['by']}" if 'by' in hold else ''
             print(f"hold at {hold['ms']} ms: {hold['reason']}, {hold['status']}{by} at {hold['until_ms']} ms")
-    for name in ('presence_never_drove', 'verify_identity'):
+    for name in ('presence_never_drove', 'verify_identity', 'model_stops'):
         for case in result['losses'][name]:
             if case['job'] == number:
                 print(f"{name}: {json.dumps(case)}")

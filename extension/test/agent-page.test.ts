@@ -591,6 +591,61 @@ test("selection keeps access, PDF and content controls ahead of references, rela
   // happy-dom's first style pass over a large page is slow on a busy machine.
 }, 30000);
 
+for (const [crowd, before] of [
+  ["200 other controls", Array.from({ length: 200 }, (_, n) => `<a href="/topic/${n}">Topic ${n}</a>`)],
+  ["200 controls that say PDF", Array.from({ length: 200 }, (_, n) => `<button>Print part ${n} as PDF</button>`)],
+] as const)
+  test(`the work's own file link at the end of a page is observed behind ${crowd}, and links to other DOIs are not`, async () => {
+    // The title words after the DOI, and the block around the link, both look
+    // like something other than the article's file.
+    setup(`<main><h1>The article title</h1>${before.join("")}
+      <a href="/jnls/example/pdf/10.9999/other~a-cited-work">Download PDF</a>
+      <div class="share"><a href="/jnls/example/pdf/10.1234/abc~a-table-of-results">Download PDF</a></div></main>`,
+      "https://publisher.example/doi/10.1234/abc");
+    const observation = await run({ op: "observe", doi: "10.1234/abc" });
+    if (!("revision" in observation)) throw new Error(JSON.stringify(observation));
+    expect(observation.controls).toHaveLength(120);
+    expect(observation.controls.at(-1)).toMatchObject({ role: "link", label: "Download PDF", pdf: true,
+      href: "publisher.example/jnls/example/pdf/10.1234/abc~a-table-of-results" });
+    // The rest keep their document order.
+    const labels = before.map(html => html.replace(/<[^>]*>/g, ""));
+    expect(observation.controls.slice(0, -1).map(control => control.label)).toEqual(labels.slice(0, 119));
+  }, 30000);
+
+for (const [doi, own, others] of [
+  ["10.1234/abc", ["/doi/pdf/10.1234/abc", "/pdf/10.1234/ABC.pdf", "/jnls/example/pdf/10.1234/abc~a-table-of-words", "/pdf/10.1234%2Fabc~title-words",
+    "/doi/10.1234/abc/pdf", "/content/10.1234/abc.full.pdf", "/content/10.1234/abcv2.full.pdf"],
+    ["/pdf/10.1234/abc2.pdf", "/pdf/10.1234/abc.2", "/pdf/10.1234/abc.s001.pdf", "/pdf/10.1234/abc.fuller.pdf", "/pdf/10.1234/abcv2x.pdf",
+      "/doi/suppl/10.1234/abc/suppl_file/one.pdf", "/pdf/10.1234/abc/figures/one.pdf"]],
+  ["10.1002/14651858.cd001234", ["/cdsr/doi/10.1002/14651858.CD001234/pdf/full"], ["/cdsr/doi/10.1002/14651858.CD001234.pub3/pdf/full"]],
+  ["10.1002/9781119000000", ["/doi/pdf/10.1002/9781119000000"], ["/doi/pdf/10.1002/9781119000000.ch1", "/doi/pdf/10.1002/9781119000000.fmatter"]],
+  ["10.1515/9783110255829", ["/document/doi/10.1515/9783110255829/pdf"], ["/document/doi/10.1515/9783110255829-fm/pdf"]],
+  ["10.7554/elife.12345", ["/pdf/10.7554/eLife.12345.pdf"], ["/pdf/10.7554/eLife.12345.sa1.pdf", "/pdf/10.7554/eLife.12345v2.sa1.pdf", "/pdf/10.7554/eLife.12345.full.sa1.pdf"]],
+  ["10.1371/journal.pone.0012345", ["/pdf/10.1371/journal.pone.0012345.pdf"], ["/pdf/10.1371/journal.pone.0012345.g001.pdf"]],
+] as const)
+  test(`only the known continuations of ${doi} are its file; other suffixes, parts and supplements are not listed`, async () => {
+    setup(`<main>${[...own, ...others].map(href => `<a href="${href}">Download PDF</a>`).join("")}</main>`, "https://publisher.example/article");
+    const observation = await run({ op: "observe", doi });
+    if (!("revision" in observation)) throw new Error(JSON.stringify(observation));
+    expect(observation.controls.map(control => control.href)).toEqual(own.map(href => `publisher.example${href}`));
+  });
+
+test("a preview or abstract of the work stays listed but takes no place from other PDF controls on a full page", async () => {
+  const parts = `<a href="/preview/10.1234/abc.pdf">Preview PDF</a><a href="/doi/10.1234/abc/pdf/abstract/en">PDF</a>`;
+  const observed = async (html: string) => {
+    setup(`<main>${html}</main>`, "https://publisher.example/article");
+    const observation = await run({ op: "observe", doi: "10.1234/abc" });
+    if (!("revision" in observation)) throw new Error(JSON.stringify(observation));
+    return observation.controls.map(control => control.label);
+  };
+  expect(await observed(parts)).toEqual(["Preview PDF", "PDF"]);
+  const crowded = await observed(`${Array.from({ length: 200 }, (_, n) => `<button>Print part ${n} as PDF</button>`).join("")}${parts}<a href="/pdf/10.1234/abc.pdf">Full PDF</a>`);
+  expect(crowded).toHaveLength(120);
+  expect(crowded.at(-1)).toBe("Full PDF");
+  expect(crowded).not.toContain("Preview PDF");
+  expect(crowded).not.toContain("PDF");
+}, 30000);
+
 test("open and closed shadow roots are observed in place and their buttons are clickable", async () => {
   for (const mode of ["open", "closed"] as const) {
     const win = setup(fixture, pageURL, mode);

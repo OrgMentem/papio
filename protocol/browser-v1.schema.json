@@ -3172,7 +3172,10 @@
             "additionalProperties": false,
             "required": ["outcome", "final_host"],
             "properties": {
-              "outcome": { "enum": ["stale_sso", "auth_error"] },
+              "outcome": {
+                "description": "route_ended needs handoff_route_ended_v1.",
+                "enum": ["stale_sso", "auth_error", "route_ended"]
+              },
               "final_host": {
                 "type": "string",
                 "pattern": "^[a-z0-9.-]{3,253}$"

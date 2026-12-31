@@ -4,9 +4,11 @@ package job
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,6 +44,7 @@ const (
 	ClaimReleaseHolderCannotBind    = "holder_cannot_bind"
 	ClaimReleaseSignInRevoked       = "sign_in_revoked"
 	ClaimReleaseOperatorOpen        = "operator_open"
+	ClaimReleaseSignInFailed        = "sign_in_failed"
 )
 
 // entryBindingRetention decides what a release does with the binding that
@@ -326,6 +329,206 @@ func (js *Store) ReleaseAuthenticationClaimsHeldByJob(ctx context.Context, jobID
 		return 0, errors.New("job is required")
 	}
 	return js.releaseEntryLeases(ctx, heldByJobPredicate, []any{jobID, jobID}, reason, store.Now())
+}
+
+// HandoffFailedEvent records a handoff tab on a failed sign-in page.
+const HandoffFailedEvent = "browser.handoff_failed"
+
+// HandoffRouteEnded is the HandoffFailedEvent outcome for a sign-in route that
+// ended on an error page after the browser's own retry.
+const HandoffRouteEnded = "route_ended"
+
+// signInRouteEndedHold selects a job's standing HandoffRouteEnded report,
+// recorded after the bound. An open, a retry or later sign-in traffic ends it.
+const signInRouteEndedHold = `EXISTS (
+	SELECT 1 FROM events r
+	 WHERE r.job_id=? AND r.kind='` + HandoffFailedEvent + `'
+	   AND json_extract(r.detail_json,'$.outcome')='` + HandoffRouteEnded + `' AND r.at > ?
+	   AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id=r.job_id AND e.seq > r.seq
+	     AND e.kind IN ('handoff.opened','job.retry_requested','browser.auth_pending','browser.auth_returned')))`
+
+// signInReportEvent selects, for alias e, the events that say where a job's tab
+// stands in its sign-in. The newest one is the tab's current state: a wall that
+// a later report answered or superseded no longer counts.
+const signInReportEvent = `(e.kind IN ('browser.auth_pending','browser.auth_returned','browser.provider_outcome','browser.surface_closed')
+	OR (e.kind='` + HandoffFailedEvent + `' AND json_extract(e.detail_json,'$.outcome')='` + HandoffRouteEnded + `'))`
+
+// EndSignInRoute gives back the institution when jobID's sign-in route ended on
+// an error page. The paper keeps its open action and its tab: a bound claim
+// parks (phase 'parked', see ParkMaterializationBindingForHuman), so it stops
+// holding the safety domain and its earlier sign-in wall stops counting against
+// a shared sign-in. Unlike that park, this one also ends a reservation, because
+// nobody can sign in on an error page. The entry a holder fence left waiting
+// for this job's tab is freed too: the current holder just reported that tab.
+// An unresolved effect keeps its claim live and the entry bound to it.
+//
+// The parked claim and the event carry the same timestamp. That is how
+// lapsedRouteEndedBindingTx tells this park from one for a human step.
+//
+// The caller has fenced the sender as the current holder. Every write names
+// this job, so no report can free another paper's sign-in. The browser repeats
+// the report after each reconnect; a repeat that changes nothing records an
+// event only to keep the hold (SignInRouteEndedJobs) from lapsing.
+//
+// A paper that signs in behind another paper's shared sign-in holds no entry,
+// but its wall opened the institution's login gate. The gate is resolved for
+// both kinds of paper, unless somebody else is still signing in behind it.
+func (js *Store) EndSignInRoute(ctx context.Context, jobID string, holderGeneration int64, finalHost string, now time.Time) error {
+	if err := js.endSignInRoute(ctx, jobID, holderGeneration, finalHost, now); err != nil {
+		return err
+	}
+	return js.resolveEndedLoginGates(ctx, jobID, now)
+}
+
+func (js *Store) endSignInRoute(ctx context.Context, jobID string, holderGeneration int64, finalHost string, now time.Time) error {
+	if strings.TrimSpace(jobID) == "" {
+		return errors.New("job is required")
+	}
+	tx, err := js.S.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	nowText := store.FormatTime(now)
+	parked, err := tx.ExecContext(ctx, `UPDATE materialization_claims
+		   SET phase='parked', lease_until=NULL, updated_at=?
+		 WHERE browser_holder_generation=? AND phase IN ('bound','route_issued','navigated')
+		   AND candidate_id IN (SELECT id FROM browser_candidates WHERE job_id=?)
+		   AND NOT EXISTS (SELECT 1 FROM effect_permits p
+		     WHERE p.claim_id=materialization_claims.id AND p.status IN ('held','unknown_completion'))`,
+		nowText, holderGeneration, jobID)
+	if err != nil {
+		return err
+	}
+	changed, err := parked.RowsAffected()
+	if err != nil {
+		return err
+	}
+	released, err := releaseEntryLeasesTx(ctx, tx, heldByJobPredicate, []any{jobID, jobID},
+		clearBindingUnlessEffect, ClaimReleaseSignInFailed, nowText)
+	if err != nil {
+		return err
+	}
+	fenced, err := tx.ExecContext(ctx, `UPDATE authentication_entry_leases
+		   SET lease_until=NULL, owner_binding_id=NULL, owner_tab_hint=NULL, updated_at=?
+		 WHERE `+fencedSurfacePendingPredicate+` AND owner_id=?`, nowText, jobID)
+	if err != nil {
+		return err
+	}
+	freed, err := fenced.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed+freed == 0 && released == 0 {
+		var recent bool
+		if err := tx.QueryRowContext(ctx, `SELECT `+signInRouteEndedHold, jobID,
+			store.FormatTime(now.Add(-StrandedBoundEntryGrace/2))).Scan(&recent); err != nil {
+			return err
+		}
+		if recent {
+			return nil
+		}
+	}
+	if err := insertClaimEventTx(ctx, tx, jobID, HandoffFailedEvent,
+		map[string]any{"outcome": HandoffRouteEnded, "final_host": finalHost}, nowText); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// loginGateBusy selects a sign-in that another paper than the given one still
+// has behind a gate: a reservation, a fenced tab nobody has explained, or a
+// member whose latest sign-in report is an unanswered wall. A member with
+// claims counts only while one of them has a tab: a live claim, or a parked one
+// in whose tab a person started a sign-in. A wall from before the park does not
+// count, because both kinds of park record a later report.
+const loginGateBusy = `EXISTS (
+	SELECT 1 FROM authentication_entry_leases l
+	 WHERE l.authentication_claim_id=? AND l.owner_id<>?
+	   AND ((l.state='reserved' AND l.lease_until IS NULL) OR (l.state IN ('reserved','expired') AND l.lease_until > ?)))
+	OR EXISTS (
+	SELECT 1 FROM json_each(?) member
+	  JOIN jobs j ON j.id=member.value AND j.state='awaiting_human'
+	  JOIN events wall ON wall.seq=(SELECT MAX(e.seq) FROM events e WHERE e.job_id=j.id
+	       AND ` + signInReportEvent + `)
+	 WHERE j.id<>?
+	   AND (wall.kind='browser.auth_pending' OR (wall.kind='browser.provider_outcome'
+	     AND json_extract(wall.detail_json,'$.outcome')='human_auth_required'))
+	   AND (NOT EXISTS (SELECT 1 FROM materialization_claims m JOIN browser_candidates c ON c.id=m.candidate_id
+	          WHERE c.job_id=j.id)
+	     OR EXISTS (SELECT 1 FROM materialization_claims m JOIN browser_candidates c ON c.id=m.candidate_id
+	          WHERE c.job_id=j.id AND m.phase IN ('claimed','bound','route_issued','navigated','parked')
+	            AND (m.lease_until IS NULL OR m.lease_until > ?))))`
+
+// resolveEndedLoginGates closes the login gates jobID belongs to, so that
+// nothing waits for a sign-in on its error page. The gate's revision fences the
+// write against a wall another paper reports meanwhile.
+func (js *Store) resolveEndedLoginGates(ctx context.Context, jobID string, now time.Time) error {
+	attention, err := js.CurrentHumanAttention(ctx)
+	if err != nil {
+		return err
+	}
+	nowText := store.FormatTime(now)
+	for _, gate := range attention.Gates {
+		members := slices.Concat(gate.ClaimMemberJobIDs, gate.DependentJobIDs)
+		if gate.GateType != HumanGateLogin || !slices.Contains(members, jobID) {
+			continue
+		}
+		encoded, err := json.Marshal(members)
+		if err != nil {
+			return err
+		}
+		var busy bool
+		if err := js.S.DB().QueryRowContext(ctx, `SELECT `+loginGateBusy, gate.ScopeKey, jobID, nowText,
+			string(encoded), jobID, nowText).Scan(&busy); err != nil {
+			return err
+		}
+		if busy {
+			continue
+		}
+		gate.Status = HumanGateResolved
+		if err := js.ResolveHumanGateObservation(ctx, gate); err != nil && !errors.Is(err, ErrConflict) {
+			return err
+		}
+	}
+	return nil
+}
+
+// SignInRouteEndedJobs names the jobs among jobIDs whose sign-in route ended on
+// an error page within StrandedBoundEntryGrace. Their next automatic offer
+// would only take the institution back from the papers it was freed for.
+func (js *Store) SignInRouteEndedJobs(ctx context.Context, jobIDs []string, now time.Time) (map[string]bool, error) {
+	var ended map[string]bool
+	since := store.FormatTime(now.Add(-StrandedBoundEntryGrace))
+	for _, jobID := range jobIDs {
+		var held bool
+		if err := js.S.DB().QueryRowContext(ctx, `SELECT `+signInRouteEndedHold, jobID, since).Scan(&held); err != nil {
+			return nil, err
+		}
+		if held {
+			if ended == nil {
+				ended = map[string]bool{}
+			}
+			ended[jobID] = true
+		}
+	}
+	return ended, nil
+}
+
+// SignInRouteEndedReport reports whether jobID's sign-in route ended on an
+// error page and nothing has started since: no newer sign-in report, offer or
+// attempt. lapsed says that the report is at least StrandedBoundEntryGrace old.
+// An open alone starts nothing: during the hold it only raises the tab.
+func (js *Store) SignInRouteEndedReport(ctx context.Context, jobID string, now time.Time) (ended, lapsed bool, err error) {
+	err = js.S.DB().QueryRowContext(ctx, `SELECT e.kind='`+HandoffFailedEvent+`', e.at <= ?
+		  FROM events e
+		 WHERE e.job_id=? AND (`+signInReportEvent+`
+		    OR e.kind IN ('browser.handoff_offered','browser.direct_route','job.retry_requested'))
+		 ORDER BY e.seq DESC LIMIT 1`, store.FormatTime(now.Add(-StrandedBoundEntryGrace)), jobID).Scan(&ended, &lapsed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	return ended, lapsed, err
 }
 
 // RetireDepartedAuthenticationEntryLeases releases every sign-in whose owner

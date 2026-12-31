@@ -1513,6 +1513,9 @@ const AdapterDownloadReceiptFeature = "adapter_download_receipt_v1"
 // HandoffPermissionYieldFeature gates job_accept.yield_offer_id.
 const HandoffPermissionYieldFeature = "handoff_permission_yield_v1"
 
+// HandoffRouteEndedFeature gates handoff_outcome.outcome="route_ended".
+const HandoffRouteEndedFeature = "handoff_route_ended_v1"
+
 // HostRelayedFeatures names each hello_ack feature that needs the native host:
 // the extension answers it with a new frame type, field or enum value, and the
 // host strictly decodes every inbound frame. A browser can run a host older
@@ -1538,6 +1541,7 @@ var HostRelayedFeatures = []string{
 	HandoffPermissionYieldFeature,
 	MsgQueueHoldV1, // the frame and its feature share one name
 	InstitutionalRouteUnusedFeature,
+	HandoffRouteEndedFeature,
 }
 
 // HelloAckPayload announces the daemon version, supported bridge features and
@@ -1892,9 +1896,12 @@ type JobOfferExpected struct {
 	Title string `json:"title,omitempty"`
 }
 
-// HandoffOutcomePayload reports that a handoff tab terminated on an
-// identity-provider failure page. FinalHost is a bare hostname; no path,
-// query, or page content ever crosses the bridge.
+// HandoffOutcomePayload reports that a handoff tab terminated on a failure page
+// of an identity provider or of a publisher's sign-in server. "stale_sso" and
+// "auth_error" name the page and change nothing: the browser may still retry.
+// "route_ended" (HandoffRouteEndedFeature) says that it will not, so the paper
+// gives its institution back. FinalHost is a bare hostname; no path, query, or
+// page content ever crosses the bridge.
 type HandoffOutcomePayload struct {
 	Outcome   string `json:"outcome"`
 	FinalHost string `json:"final_host"`
@@ -5032,7 +5039,7 @@ func (p *JobOfferPayload) validate() error {
 }
 
 func (p *HandoffOutcomePayload) validate() error {
-	if err := enumRequired("handoff_outcome.outcome", p.Outcome, "stale_sso", "auth_error"); err != nil {
+	if err := enumRequired("handoff_outcome.outcome", p.Outcome, "stale_sso", "auth_error", "route_ended"); err != nil {
 		return err
 	}
 	if p.FinalHost == "" || len(p.FinalHost) > 253 || !hostRE.MatchString(p.FinalHost) {

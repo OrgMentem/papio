@@ -291,7 +291,7 @@ func browserStage(current, kind string, d map[string]any) string {
 		switch d["reason"] {
 		case job.ClaimReleaseOwnerClosed, job.ClaimReleaseSurfaceLost, job.ClaimReleaseSurfaceRetired,
 			job.ClaimReleaseSurfaceStranded, job.ClaimReleaseBindDeadline, job.ClaimReleaseClaimExpired,
-			job.ClaimReleaseHolderCannotBind:
+			job.ClaimReleaseHolderCannotBind, job.ClaimReleaseSignInFailed:
 			return stageWaiting
 		}
 	}
