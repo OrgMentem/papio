@@ -585,6 +585,61 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(summary['jobs_by_finding'], {name: [1] for name in (
             'blocker_other', 'control_page_unchanged', 'other_outcome', 'silent_after_capture')})
 
+    def test_model_stops_name_the_page_of_the_last_decision(self):
+        def page(**facts):
+            return dict(dict(content_type='text/html', http_status=200, controls=5, links_pdf=0,
+                             file_controls=0, text_lines=9, pdf_path=False), **facts)
+
+        cases = [
+            ('mime', page(content_type='application/pdf', controls=0), 'other', 'pdf_shown'),
+            ('path', page(controls=0, pdf_path=True), 'other', 'pdf_shown'),
+            ('file', page(file_controls=2, links_pdf=1), 'other', 'file_control_present'),
+            ('controls', page(), 'no_access', 'controls_only'),
+            ('empty', page(controls=0, text_lines=0), 'other', 'empty'),
+            # An older database records no page.
+            ('old', None, 'other', 'unknown'),
+            ('odd', dict(content_type='text/private', http_status='private', controls='private',
+                         file_controls=['private'], links_pdf=True, pdf_path='private', title='private'),
+             'private', 'unknown')]
+        events = []
+        for job, facts, blocker, _ in cases:
+            answer = dict(kind='blocked', blocker=blocker)
+            if facts is not None:
+                answer['page'] = facts
+            events += [(job, 10, 'job_accept', {}),
+                       # The first page must not describe the stop on the second.
+                       *self.decisions(job, (11, 'one', dict(kind='click', page=page(file_controls=1))),
+                                       (12, 'two', answer)),
+                       (job, 13, 'agent_gate_refused', self.on(job, gate='model_blocked', blocker=blocker))]
+        # Another gate is no model stop.
+        events.append(('mime', 14, 'agent_gate_refused', self.on('mime', gate='save_failed')))
+        offers = [(job, 1, 'provider_drive_epoch_offered', self.on(job)) for job, *_ in cases]
+        result = self.queue_run([(job, 500) for job, *_ in cases], offers + events)
+        self.assertNotIn('private', json.dumps(result))
+        stops, summary = result['losses']['model_stops'], result['losses']['summary']
+        self.assertEqual([(s['job'], s['ms'], s['decisions'], s['kind']) for s in stops],
+                         [(i, 13_000, 2, kind) for i, (*_, kind) in enumerate(cases, 1)])
+        self.assertEqual([s['page'] for s in stops[:6]], [facts for _, facts, *_ in cases[:6]])
+        self.assertEqual(stops[6]['page'], dict(content_type='unknown'))
+        self.assertEqual(summary['model_stops'], 7)
+        self.assertEqual(summary['stops_by_blocker'], dict(other=5, no_access=1, unknown=1))
+        self.assertEqual(summary['stops_by_kind'], dict(
+            pdf_shown=2, file_control_present=1, controls_only=1, empty=1, unknown=2))
+
+    def test_a_late_model_stop_keeps_the_attempt_it_describes(self):
+        shown = dict(content_type='application/pdf', controls=0, file_controls=0)
+        result = self.queue_run([('a', 500), ('bare', 500)], [
+            ('a', 1, 'provider_drive_epoch_offered', self.on('a')),
+            *self.decisions('a', (11, 'one', dict(kind='blocked', blocker='other', page=shown))),
+            ('a', 12, 'job.retry_requested', {}),
+            ('a', 13, 'agent_decision_completed', dict(request_id='private-new', outcome='decision', kind='wait',
+                                                       page=dict(controls=3, file_controls=0))),
+            ('a', 14, 'agent_gate_refused', self.on('a', gate='model_blocked', blocker='other')),
+            ('bare', 15, 'agent_gate_refused', self.on('bare', gate='model_blocked', blocker='other'))])
+        self.assertEqual(result['losses']['model_stops'], [
+            dict(job=1, ms=14_000, blocker='other', decisions=1, page=shown, kind='pdf_shown'),
+            dict(job=2, ms=15_000, blocker='other', decisions=0, page=None, kind='unknown')])
+
     def test_findings_separate_controls_navigation_and_saves(self):
         jobs = ['changed', 'same', 'saves', 'legacy', 'landed', 'opened']
         papers, _ = self.model_run([(job, 500) for job in jobs], [(job, 10, 'job_accept', {}) for job in jobs] + [

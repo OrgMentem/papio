@@ -1729,7 +1729,7 @@ func TestStartNextMaterializationAttemptForSpentCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	started, err := js.StartNextMaterializationAttemptForSpentCandidate(ctx, jobID)
+	started, err := js.StartNextMaterializationAttemptForSpentCandidate(ctx, jobID, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1756,7 +1756,7 @@ func TestStartNextMaterializationAttemptRefusesUnsettledEffect(t *testing.T) {
 		`UPDATE effect_permits SET status='held' WHERE claim_id=?`, claimID); err != nil {
 		t.Fatal(err)
 	}
-	started, err := js.StartNextMaterializationAttemptForSpentCandidate(ctx, jobID)
+	started, err := js.StartNextMaterializationAttemptForSpentCandidate(ctx, jobID, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1778,11 +1778,113 @@ func TestStartNextMaterializationAttemptRefusesDeliveredCandidate(t *testing.T) 
 		candidateID, jobID, store.Now()); err != nil {
 		t.Fatal(err)
 	}
-	started, err := js.StartNextMaterializationAttemptForSpentCandidate(ctx, jobID)
+	started, err := js.StartNextMaterializationAttemptForSpentCandidate(ctx, jobID, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if started {
 		t.Fatalf("a delivered candidate must not start the next attempt")
+	}
+}
+
+// A parked claim has no lease, so only the reason for the park and the age of
+// the report can say that its tab is dead. Every other parked tab still waits
+// for a person, and an unresolved effect still blocks.
+func TestStartNextMaterializationAttemptForAParkedClaim(t *testing.T) {
+	ctx := context.Background()
+	type scene struct {
+		js             *Store
+		jobID, claimID string
+		start          time.Time
+	}
+	routeEnded := func(t *testing.T, s scene, after time.Duration) {
+		t.Helper()
+		if err := s.js.EndSignInRoute(ctx, s.jobID, 3, "connect.publisher.example.test", s.start.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report := func(t *testing.T, s scene, kind string, detail map[string]any) {
+		t.Helper()
+		if err := s.js.RecordEvent(ctx, s.jobID, kind, detail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	permit := func(t *testing.T, s scene, status string) {
+		t.Helper()
+		if _, err := s.js.S.DB().ExecContext(ctx,
+			`UPDATE effect_permits SET status=? WHERE claim_id=?`, status, s.claimID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		park  func(*testing.T, scene)
+		after time.Duration
+		want  bool
+	}{
+		{"hold lapsed", func(t *testing.T, s scene) { routeEnded(t, s, 0) }, StrandedBoundEntryGrace, true},
+		{"hold active", func(t *testing.T, s scene) { routeEnded(t, s, 0) }, StrandedBoundEntryGrace - time.Second, false},
+		{"opened during the hold", func(t *testing.T, s scene) {
+			routeEnded(t, s, 0)
+			report(t, s, "handoff.opened", map[string]any{"principal": "cli"})
+		}, StrandedBoundEntryGrace, true},
+		{"held effect", func(t *testing.T, s scene) {
+			routeEnded(t, s, 0)
+			permit(t, s, "held")
+		}, StrandedBoundEntryGrace, false},
+		{"unknown completion", func(t *testing.T, s scene) {
+			routeEnded(t, s, 0)
+			permit(t, s, "unknown_completion")
+		}, StrandedBoundEntryGrace, false},
+		{"signing in again", func(t *testing.T, s scene) {
+			routeEnded(t, s, 0)
+			report(t, s, "browser.auth_pending", nil)
+		}, StrandedBoundEntryGrace, false},
+		{"terms reached later on the tab", func(t *testing.T, s scene) {
+			routeEnded(t, s, 0)
+			report(t, s, "browser.provider_outcome", map[string]any{"outcome": "terms_acceptance_required"})
+		}, StrandedBoundEntryGrace, false},
+		{"failed again, new hold active", func(t *testing.T, s scene) {
+			routeEnded(t, s, 0)
+			report(t, s, "browser.auth_pending", nil)
+			routeEnded(t, s, 20*time.Minute)
+		}, StrandedBoundEntryGrace, false},
+		{"failed again, new hold lapsed", func(t *testing.T, s scene) {
+			routeEnded(t, s, 0)
+			report(t, s, "browser.auth_pending", nil)
+			routeEnded(t, s, 20*time.Minute)
+		}, StrandedBoundEntryGrace + 20*time.Minute, true},
+		{"parked for terms", func(t *testing.T, s scene) {
+			claim, err := s.js.GetMaterializationClaim(ctx, s.claimID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parked, err := s.js.ParkMaterializationBindingForHuman(ctx, claim.BindingID); err != nil || !parked {
+				t.Fatalf("park for terms = %v, %v", parked, err)
+			}
+			routeEnded(t, s, time.Minute)
+		}, StrandedBoundEntryGrace + time.Hour, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			js := testStore(t)
+			jobID, _, claimID := spentInstitutionalAttempt(t, js, "parked-attempt")
+			s := scene{js: js, jobID: jobID, claimID: claimID, start: time.Now()}
+			tc.park(t, s)
+			started, err := js.StartNextMaterializationAttemptForSpentCandidate(ctx, jobID, s.start.Add(tc.after))
+			if err != nil || started != tc.want {
+				t.Fatalf("started = %v, %v; want %v", started, err, tc.want)
+			}
+			claim, err := js.GetMaterializationClaim(ctx, claimID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPhase := "parked"
+			if tc.want {
+				wantPhase = "abandoned"
+			}
+			if claim.Phase != wantPhase {
+				t.Fatalf("claim phase = %s, want %s", claim.Phase, wantPhase)
+			}
+		})
 	}
 }

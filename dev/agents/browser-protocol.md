@@ -30,6 +30,14 @@ Read this reference before work in this area. Paths in code spans and commands a
   `expected_effect_ordinal`. The daemon advances both ordinals. An unused
   route still consumes a one-time explicit open. Replaying that open after
   restart would bypass the hold that stopped the navigation.
+- **Ending a failed sign-in route.** `handoff_outcome` with `route_ended`
+  needs `handoff_route_ended_v1` from the worker and the native host. It says
+  that the browser stopped retrying an error page. The daemon parks the claim
+  and frees the institution's sign-in (`internal/job/authentication_claim_release.go:EndSignInRoute`).
+  `stale_sso` and `auth_error` come before the retry and free nothing.
+  Nothing answers the frame, so the worker repeats it on each new connection
+  while the page still stands. Never send `auth_pending` for an error page
+  that is a route's first page: it ends a sign-in that other papers share.
 - **Queue observations.** `queue_hold_v1` requires both peers and the native
   host to support it and `handoff_permission_yield_v1`. The worker names
   the offer and one reason from a closed list. A `browser.queue_hold` event

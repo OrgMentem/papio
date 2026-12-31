@@ -560,7 +560,12 @@ func (js *Store) MaterializationAttemptRevision(ctx context.Context, jobID strin
 // flight), a live claim on a fresh attempt, or an artifact winner all make this
 // a no-op, and the decision lands in the event log where an attempt bump
 // belongs.
-func (js *Store) StartNextMaterializationAttemptForSpentCandidate(ctx context.Context, jobID string) (bool, error) {
+//
+// A claim that EndSignInRoute parked is spent too once its hold has lapsed at
+// holdNow, the clock that stamped the report (lapsedRouteEndedBindingTx). It has
+// no lease to lapse, so it is retired here: a parked claim left behind would
+// still read as a tab somebody can sign in on.
+func (js *Store) StartNextMaterializationAttemptForSpentCandidate(ctx context.Context, jobID string, holdNow time.Time) (bool, error) {
 	if strings.TrimSpace(jobID) == "" {
 		return false, nil
 	}
@@ -576,12 +581,25 @@ func (js *Store) StartNextMaterializationAttemptForSpentCandidate(ctx context.Co
 		jobID).Scan(&attempt); err != nil {
 		return false, err
 	}
+	binding, err := lapsedRouteEndedBindingTx(ctx, tx, jobID, attempt, holdNow)
+	if err != nil {
+		return false, err
+	}
+	if binding != "" {
+		if _, err := abandonMaterializationClaimByBindingTx(ctx, tx, binding, now); err != nil {
+			return false, err
+		}
+		if err := consumeCloseAuthorizationsTx(ctx, tx, []string{binding}, now); err != nil {
+			return false, err
+		}
+	}
 	spent, err := spentMaterializationCandidateTx(ctx, tx, jobID, attempt, now)
 	if err != nil {
 		return false, err
 	}
 	if !spent {
-		return false, tx.Commit()
+		// The rollback also keeps a claim retired above parked.
+		return false, nil
 	}
 	detail, _ := json.Marshal(map[string]any{"reason": "explicit_open_spent_attempt", "attempt": attempt})
 	if _, err := tx.ExecContext(ctx,
@@ -590,6 +608,38 @@ func (js *Store) StartNextMaterializationAttemptForSpentCandidate(ctx context.Co
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// lapsedRouteEndedBindingTx returns the binding of the claim that
+// EndSignInRoute parked for the job's attempt, once nothing on its tab is worth
+// keeping: the job's newest sign-in report is still route_ended, and that report
+// is at least StrandedBoundEntryGrace old. It returns "" for every other claim.
+//
+// The claim must carry the timestamp of a route_ended report, which only
+// EndSignInRoute's own transaction gives it; nothing rewrites a parked claim
+// without changing its phase. A claim parked for terms carries another time. A
+// person who has since reached a sign-in, terms or any provider page in that tab
+// has a newer report, and finishes there. An open does not count as a report, so
+// raising the tab during the hold neither ends nor extends it.
+func lapsedRouteEndedBindingTx(ctx context.Context, q dbtx, jobID string, attempt int64, now time.Time) (string, error) {
+	var binding string
+	err := q.QueryRowContext(ctx, `SELECT m.binding_id
+		  FROM materialization_claims m
+		  JOIN browser_candidates c ON c.id=m.candidate_id
+		  JOIN events newest ON newest.seq=(SELECT MAX(e.seq) FROM events e
+		       WHERE e.job_id=c.job_id AND `+signInReportEvent+`)
+		 WHERE c.job_id=? AND c.job_attempt_revision=? AND m.phase='parked'
+		   AND newest.kind='`+HandoffFailedEvent+`' AND newest.at <= ?
+		   AND EXISTS (SELECT 1 FROM events r
+		     WHERE r.job_id=c.job_id AND r.at=m.updated_at AND r.kind='`+HandoffFailedEvent+`'
+		       AND json_extract(r.detail_json,'$.outcome')='`+HandoffRouteEnded+`')
+		   AND NOT EXISTS (SELECT 1 FROM effect_permits p
+		     WHERE p.job_id=c.job_id AND p.status IN ('held','unknown_completion'))
+		 LIMIT 1`, jobID, attempt, store.FormatTime(now.Add(-StrandedBoundEntryGrace))).Scan(&binding)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return binding, err
 }
 
 // SpentMaterializationCandidate reports whether a job's current attempt has a

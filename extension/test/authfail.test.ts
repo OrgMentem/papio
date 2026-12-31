@@ -109,3 +109,27 @@ test("a return target's words never classify a working sign-in page", () => {
   // The identity provider's own error parameter still counts.
   expect(detectAuthFailure("https://login.openathens.net/auth?error=access_denied", "OpenAthens")).toBe("auth_error");
 });
+
+test("a service provider's exception page classifies by its title alone, on any https host", () => {
+  // The address of a page that also works, with words that would read as stale.
+  const page = "https://connect.publisher.example.test/ShibAuth/deliverInstCredentials?assertion=expired";
+  for (const title of [
+    "shibsp::ConfigurationException",
+    " shibsp::ListenerException\n",
+    "opensaml::FatalProfileException",
+    "opensaml::SecurityPolicyException",
+    "opensaml::saml2md::MetadataException",
+    "xmltooling::IOException",
+  ]) expect(detectAuthFailure(page, title), title).toBe("auth_error");
+  expect(detectAuthFailure("https://sso.example.test/Shibboleth.sso/SAML2/POST", "opensaml::BindingException")).toBe("auth_error");
+  for (const title of [
+    "Handling shibsp::ConfigurationException in practice",
+    "shibsp::ConfigurationException | Example Journal",
+    "shibsp::ConfigurationException: a case study",
+    "std::ConfigurationException",
+    "ConfigurationException",
+    "shibsp::Configuration",
+  ]) expect(detectAuthFailure(page, title), title).toBeUndefined();
+  expect(detectAuthFailure(page, undefined)).toBeUndefined();
+  expect(detectAuthFailure(page.replace("https:", "http:"), "shibsp::ConfigurationException")).toBeUndefined();
+});

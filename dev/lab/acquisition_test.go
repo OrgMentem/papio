@@ -204,6 +204,9 @@ type lab struct {
 	began   time.Time
 	present atomic.Bool // the synthetic operator, for watch(away)
 	sawIdle atomic.Bool // worker observed both idle and an outstanding sign-in wall
+
+	// worker is the last report from watch, by job. The server writes it under mu.
+	worker map[string][4]string
 }
 
 // state logs one report from watch.
@@ -222,7 +225,9 @@ func (l *lab) state(t *testing.T, r *http.Request) error {
 	var b strings.Builder
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.worker = make(map[string][4]string, len(s.Jobs))
 	for _, j := range s.Jobs {
+		l.worker[j[0]] = j
 		if f := l.pending[j[0]]; f != nil {
 			fmt.Fprintf(&b, " %s=%s", strings.TrimPrefix(f.doi, doiPrefix), strings.TrimRight(strings.Join(j[1:], ","), ","))
 		}

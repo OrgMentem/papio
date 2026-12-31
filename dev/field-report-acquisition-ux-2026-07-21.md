@@ -52,7 +52,7 @@ expressed. The `openurl_handoff` kind is overloaded across "OA, no auth" and
   `institutional_handoff` (**requires** an authenticated session).
 - Carry the reason on the action: `{ requires_auth: bool, blocked_by:
   "anti_bot" | "paywall" | "landing_page", oa_url?, resolver_url? }` so the UI can
-  say "this is open access, just open it" vs "sign in to UNE first."
+  say "this is open access, just open it" vs "sign in to your library first."
 - When `is_oa` is true (papio already knows this — see W4), never route the user to
   an institutional resolver; route to the OA location and only fall back to
   institutional if the OA fetch fails validation.

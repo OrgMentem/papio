@@ -4,7 +4,9 @@ package browser
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -890,6 +892,74 @@ func TestAgentDecisionV1RefusesV2OnlyAction(t *testing.T) {
 	requested := agentEvents(t, jobs, id, "browser.agent_decision_requested")
 	if len(requested) != 1 || requested[0]["wire"] != float64(1) {
 		t.Fatalf("reservation=%v", requested)
+	}
+}
+
+// Every receipt says what kind of page the model saw, also when the backend
+// fails, and repeats none of that page.
+func TestAgentDecisionRecordsPageFacts(t *testing.T) {
+	fail := agentBackendV2Func(func(context.Context, acquisitionagent.ObservationV2) (acquisitionagent.DecisionV2, error) {
+		return acquisitionagent.DecisionV2{}, errors.New("backend down")
+	})
+	check := func(t *testing.T, jobs *job.Store, id string, want map[string]any) {
+		t.Helper()
+		receipts := agentEvents(t, jobs, id, "browser.agent_decision_completed")
+		if len(receipts) != 1 || receipts[0]["outcome"] != "unavailable" {
+			t.Fatalf("receipts=%v", receipts)
+		}
+		if page, _ := receipts[0]["page"].(map[string]any); !maps.Equal(page, want) {
+			t.Fatalf("page=%v, want %v", receipts[0]["page"], want)
+		}
+		raw, _ := json.Marshal(receipts[0])
+		for _, private := range []string{"publisher.example", "secret"} {
+			if strings.Contains(string(raw), private) {
+				t.Fatalf("receipt holds %q: %s", private, raw)
+			}
+		}
+	}
+	t.Run("v2", func(t *testing.T) {
+		b, jobs, id, request := newAgentAttemptV2(t, fail, handoffWork())
+		request.Observation.Page = acquisitionagent.PageV2{Host: "publisher.example", Path: "/doi/pdf/secret-path",
+			Title: "secret title", ContentType: "Application/PDF; name=secret", HTTPStatus: 200}
+		request.Observation.Text = []string{"secret line", "secret other line"}
+		request.Observation.Controls = []acquisitionagent.ControlV2{
+			{ID: "c1", Role: "button", Label: "secret Download"},
+			{ID: "c2", Role: "link", Label: "secret full text", Href: "publisher.example/secret", PDF: new(true)},
+			{ID: "c3", Role: "link", Label: "secret downloads", PDF: new(false)},
+			{ID: "c4", Role: "link", Label: "secret PDF", PDF: new(true), Disabled: true},
+		}
+		submitAgentV2(t, b, id, request)
+		awaitAgentFrames(t, b)
+		check(t, jobs, id, map[string]any{"content_type": "application/pdf", "http_status": float64(200), "controls": float64(3),
+			"links_pdf": float64(1), "file_controls": float64(2), "text_lines": float64(2), "pdf_path": true})
+	})
+	t.Run("v1", func(t *testing.T) {
+		b, jobs, id, request := newAgentAttempt(t, fail)
+		submitAgent(t, b, id, request)
+		awaitAgent(t, b)
+		check(t, jobs, id, map[string]any{"controls": float64(1), "links_pdf": float64(0), "file_controls": float64(1),
+			"text_lines": float64(0), "pdf_path": false})
+	})
+}
+
+func TestAgentPageFactsMatchWholeNames(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/doi/pdf/10.1000/x": true, "/doi/EPDF/10.1000/x": true, "/article/pdfft": true, "/doi/pdfdirect/10.1000/x": true,
+		"": false, "/article/x.pdf": false, "/pdfs/x": false, "/about-pdf/x": false,
+	} {
+		o := acquisitionagent.ObservationV2{Page: acquisitionagent.PageV2{Path: path}}
+		if got := agentPageFactsOf(&o).PDFPath; got != want {
+			t.Errorf("path %q: pdf_path=%v, want %v", path, got, want)
+		}
+	}
+	for contentType, want := range map[string]string{
+		"text/html;charset=utf-8": "text/html", " application/xhtml+xml ": "application/xhtml+xml",
+		"": "", "secret": "", "secret title/page text": "", "text/html secret": "", "text/a/b": "",
+	} {
+		o := acquisitionagent.ObservationV2{Page: acquisitionagent.PageV2{ContentType: contentType}}
+		if got := agentPageFactsOf(&o).ContentType; got != want {
+			t.Errorf("content type %q: got %q, want %q", contentType, got, want)
+		}
 	}
 }
 

@@ -69,7 +69,7 @@ test("type then click: the typed text reaches the page, history names only its s
   await h.tick();
   const third = await h.decision(3);
   expect(observationOf(third).history).toEqual([typeLine, `click ${controlID(second, "Continue")} -> no page change`]);
-  await h.answer(third, { kind: "blocked", blocker: "other" });
+  await h.answer(third, { kind: "blocked", blocker: "not_found" });
   await h.settle();
   expect(JSON.stringify(h.frames)).not.toContain(typed);
 });
@@ -85,7 +85,7 @@ test("a covered control is not clicked and the history line names the one coveri
   const second = await h.decision(2);
   expect(observationOf(second).history).toEqual([`click ${controlID(first, "Download PDF")} -> covered by button "Reject all"`]);
   expect(clicks).toBe(0);
-  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.answer(second, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -111,7 +111,7 @@ for (const ending of ["html", "interrupted"] as const)
     expect(h.downloads.removedFiles).toEqual([901]);
     expect(h.job()?.generic_drive_epoch?.in_flight_download_id).toBeUndefined();
     expect(h.of("provider_drive_epoch_result_request")).toHaveLength(0);
-    await h.answer(second, { kind: "blocked", blocker: "other" });
+    await h.answer(second, { kind: "blocked", blocker: "not_found" });
     expect((await h.settle()).payload["outcome"]).toBe("unknown");
     expect(h.of("provider_outcome").map(frame => frame.payload["outcome"])).toEqual(["ui_changed"]);
   });
@@ -122,7 +122,7 @@ test("a decision about an older observation revision is not dispatched", async (
   await h.answer(first, { kind: "click", control: controlID(first, "Download PDF") }, "f".repeat(64));
   const second = await h.decision(2);
   expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
-  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.answer(second, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -134,7 +134,7 @@ test("a result for another request id is not dispatched", async () => {
   await flush();
   expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
   expect(h.of("agent_decide_request_v2")).toHaveLength(1);
-  await h.answer(first, { kind: "blocked", blocker: "other" });
+  await h.answer(first, { kind: "blocked", blocker: "not_found" });
   await h.settle();
   expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
 });
@@ -174,7 +174,7 @@ test("a decision about a document the tab left by itself is not applied, and the
   const second = await h.decision(2);
   expect(h.pageCalls.some(call => call.op === "click")).toBe(false);
   expect(gates(h)).toHaveLength(0);
-  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.answer(second, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -213,7 +213,9 @@ for (const [gate, html, followUp] of [
 
 for (const blocker of ["no_access", "sign_in", "challenge", "payment", "terms", "not_found", "other"] as const)
   test(`model blocker ${blocker}: one gate notice naming it and its decision, then its follow-up`, async () => {
-    const h = await harness({ providerHosts: [host], ...(blocker === "sign_in" ? { html: usernameFirstHTML } : {}) });
+    // `other` is accepted at once only where no way to a file is left untried.
+    const h = await harness({ providerHosts: [host], ...(blocker === "sign_in" ? { html: usernameFirstHTML }
+      : blocker === "other" ? { html: "<main><h1>Example article</h1><button>Help</button></main>" } : {}) });
     const first = await firstDecision(h);
     await h.answer(first, { kind: "blocked", blocker });
     // A result delivered twice is answered once.
@@ -262,7 +264,7 @@ test("wait on a page that is still loading observes again as soon as the page ch
   const second = await h.decision(2);
   expect(observationOf(second).controls.map(control => control.label)).toContain("Download");
   expect(observationOf(second).history).toEqual(["wait -> page changed: +1 control"]);
-  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.answer(second, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -347,7 +349,7 @@ test("a click renews the waits, a scroll does not", async () => {
   await h.tick();
   frame = await churnedWait(h, await h.decision(6), 7);
   expect(observationOf(frame).history.at(-1)).toContain(lastWait);
-  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.answer(frame, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -369,7 +371,7 @@ test("a wait that reaches a new page renews the waits, a return to a page alread
   expect(observationOf(frame).history.at(-1)).not.toContain(lastWait);
   frame = await arriveDuringWait(url, 6);
   expect(observationOf(frame).history.at(-1)).toContain(lastWait);
-  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.answer(frame, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -435,7 +437,7 @@ test("a packaged adapter neither classifies nor reports while the agent drives i
   await flush();
   expect(h.counts().plans).toBe(plans);
   expect(h.of("provider_outcome")).toHaveLength(0);
-  await h.answer(first, { kind: "blocked", blocker: "other" });
+  await h.answer(first, { kind: "blocked", blocker: "not_found" });
   await h.settle();
   await until(() => h.of("provider_outcome").length === 1);
   const outcome = h.of("provider_outcome")[0]!.payload;
@@ -590,7 +592,7 @@ for (const [layout, route] of Object.entries(routes)) {
         expect(observationOf(second).history[0]).toContain("+1 control");
         if (layout === "menu") expect(observationOf(second).history[0]).toContain("expanded");
         expect(JSON.stringify(h.frames)).not.toContain("QSECRET");
-        await h.answer(second, { kind: "blocked", blocker: "other" });
+        await h.answer(second, { kind: "blocked", blocker: "not_found" });
         await h.settle();
         expect(h.of("agent_decide_request_v2")).toHaveLength(2);
         expect(admissions(h).map(frame => frame["reason"])).toEqual(mode === "no-telemetry" ? [] : ["adapter_selected", "loop_started"]);
@@ -630,7 +632,7 @@ test("a menu that moves as it expands reports only the controls the model can se
   const second = await h.decisionAfterWaits(2);
   expect(observationOf(second).history).toEqual([`click ${menu} -> page changed: +2 controls, control ${menu} expanded`]);
   expect(observationOf(second).text).toContain(`Control ${menu}: controls ${controlID(second, "Read")}`);
-  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.answer(second, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -649,7 +651,7 @@ test("a redirect during a decision clears the previous page's repeat budget at t
   await h.answer(next, { kind: "click", control: controlID(next, "Continue") });
   const after = await h.decisionAfterWaits(5);
   expect(observationOf(after).history.at(-1)).toBe(`click ${controlID(next, "Continue")} -> no page change`);
-  await h.answer(after, { kind: "blocked", blocker: "other" });
+  await h.answer(after, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -885,7 +887,7 @@ test("save_pdf: a file discarded before the ID arrives does not block the next a
   expect(observationOf(second).history).toContain("download -> not a PDF (unknown type)");
   expect(h.job()?.generic_drive_epoch?.in_flight_download_id).toBeUndefined();
   expect(h.offscreen.open).toBe(false);
-  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.answer(second, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -911,7 +913,7 @@ test("save_pdf: a busy offscreen document costs one call, and the expired turn c
   await h.downloads.onChanged.emit({ id: 901, state: { current: "interrupted" } });
   const third = await h.decisionAfterWaits(3);
   expect(h.offscreen).toMatchObject({ open: false, created: 1, closed: 1 });
-  await h.answer(third, { kind: "blocked", blocker: "other" });
+  await h.answer(third, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -963,7 +965,7 @@ test("a page change after a failed save ends the failure hint even when the PDF 
   expect(controlID(second, "PDF")).toBe(pdf);
   expect(observationOf(second).history.at(-2)).toContain(`save_pdf ${pdf} -> not a PDF`);
   expect(observationOf(second).history.at(-1)).toBe("page changed");
-  await h.answer(second, { kind: "blocked", blocker: "other" });
+  await h.answer(second, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -990,7 +992,7 @@ test("a link whose save_pdf returned HTML is not read again on the unchanged pag
   expect(observationOf(fourth).history.at(-1)).toBe(`open ${pdf} -> navigated to ${host}/article/one/pdf`);
   expect(observationOf(fourth).text.join(" ")).toContain("Purchase access");
   expect(gates(h)).toHaveLength(0);
-  await h.answer(fourth, { kind: "blocked", blocker: "other" });
+  await h.answer(fourth, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -1047,7 +1049,7 @@ test("a save_pdf that keeps failing on a page that churns is refused after three
   expect(observationOf(frame).history).toEqual([...beforeRefusal, expect.stringContaining(`save_pdf ${pdf} -> ${notRun}`)]);
   expect(readsOf(h)).toBe(3);
   expect(gates(h)).toHaveLength(0);
-  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.answer(frame, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -1103,7 +1105,7 @@ for (const route of ["back", "goto", "click", "mixed"] as const)
       expect(observationOf(frame).history.at(-1)).toBe(`click ${formats} -> no page change`);
       expect(gates(h)).toHaveLength(0);
       expect(JSON.stringify(h.frames)).not.toContain("visit=");
-      await h.answer(frame, { kind: "blocked", blocker: "other" });
+      await h.answer(frame, { kind: "blocked", blocker: "not_found" });
       await h.settle();
     });
 
@@ -1128,7 +1130,7 @@ ${Array.from({ length: n + 1 }, (_, i) => `<a href="/issue/${i}">Issue ${i}</a>`
   }
   expect(clicksOf(h)).toBe(5);
   expect(gates(h)).toHaveLength(0);
-  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.answer(frame, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -1153,7 +1155,7 @@ async function pagedList(fixed: number, render: (n: number) => readonly string[]
   };
   const end = async () => {
     expect(gates(h)).toHaveLength(0);
-    await h.answer(frame, { kind: "blocked", blocker: "other" });
+    await h.answer(frame, { kind: "blocked", blocker: "not_found" });
     await h.settle();
   };
   return { h, next, end };
@@ -1213,7 +1215,7 @@ test("goto addresses that differ only in their query have separate repeat budget
   expect(h.pages.get(tabID)!.location.search).toBe("?id=e");
   expect(gates(h)).toHaveLength(0);
   expect(JSON.stringify(h.frames)).not.toContain("?id=");
-  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.answer(frame, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -1242,7 +1244,7 @@ test("goto addresses that differ only in their query have separate tries on a pa
   expect(h.pages.get(tabID)!.location.search).toBe("?id=f");
   expect(gates(h)).toHaveLength(0);
   expect(JSON.stringify(h.frames)).not.toContain("?id=");
-  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.answer(frame, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -1278,7 +1280,7 @@ ${`<button type="button">Details</button>`.repeat(3)}`;
   }
   expect(clicks).toBe(6);
   expect(gates(h)).toHaveLength(0);
-  await h.answer(frame, { kind: "blocked", blocker: "other" });
+  await h.answer(frame, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -1428,7 +1430,7 @@ test("admission: a generic candidate whose download failed hands its started epo
   await classifying;
   await h.started(h.frames.indexOf(h.of("provider_drive_epoch_start_request")[0]!) + 1);
   const first = await h.decision(1);
-  await h.answer(first, { kind: "blocked", blocker: "other" });
+  await h.answer(first, { kind: "blocked", blocker: "not_found" });
   const result = await h.settle();
   expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
   expect(result.payload["detail"]).toContain("browser download initiation failed");

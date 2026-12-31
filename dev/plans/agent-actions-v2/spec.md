@@ -431,4 +431,8 @@ Each place where the build differs from the text above:
   renews while the attempt runs (it ended every attempt after two minutes as
   `authority_lost`). An anchor that the page marks as a file is a link even
   when it claims the button role.
+- **Re-check of `other`.** The first `other` blocker beside an untried file
+  asks once more. If the model gives up again, *papio* tries the PDF in the
+  tab, or the single link that names the work's DOI, once. A preview, an
+  abstract, a supplement or a file under another DOI never qualifies.
 - **Deferred: screenshots and click-at-point**, as section 1 states.

@@ -127,9 +127,10 @@ unknowns. A different page does not prove that a click caused navigation.
 Check `queue_holds` for the event that ended a hold before treating it as
 the reason a job stopped.
 
-Run `jq '.losses' "$PRIVATE_DIR/trace.json"` to inspect two kinds of delay.
-`summary` counts jobs and groups identity reviews by reason. `--job` shows
-the same evidence for one report row.
+Run `jq '.losses' "$PRIVATE_DIR/trace.json"` to inspect two kinds of delay
+and the stops that the model asked for. `summary` counts each list. It groups
+identity reviews by reason, and model stops by blocker and by kind. `--job`
+shows the same evidence for one report row.
 
 - `presence_never_drove` lists jobs with no driving acknowledgement whose
   last hold still said `presence` at cancellation or run end. `duration_ms`
@@ -156,6 +157,31 @@ the same evidence for one report row.
   count as none. Rechecking one candidate replaces its previous report.
 
   A missing table gives `null`. The trace never opens a PDF.
+
+- `model_stops` lists each `model_blocked` gate, so one job can appear more
+  than once. `blocker` is the reason the model gave. `decisions` counts the
+  model's decisions in that attempt up to the stop. A value of 1 means that
+  the model stopped on its first decision.
+
+  `page` describes the page of the last decision: `content_type`,
+  `http_status`, `text_lines`, and counts of enabled controls. `controls`
+  counts all of them and `links_pdf` those that point to a PDF.
+  `file_controls` also counts labels with the word "PDF" or "download".
+  `pdf_path` says that the address has a segment such as `pdf` or `epdf`.
+
+  The daemon stores no address, title, label or page text here. An unfamiliar
+  media type reads `unknown`. Older databases give `null`.
+
+  `kind` takes the first case that applies:
+
+  - `pdf_shown`: the tab held a PDF or stood at a PDF address.
+  - `file_control_present`: the page had an enabled file control.
+  - `controls_only`: it had enabled controls, but no file control.
+  - `empty`: it had no enabled control. Check `text_lines` for text.
+  - `unknown`: the event does not describe the page.
+
+  A kind does not prove that the paper was available. A PDF address can
+  show an error page, and a file control can lead to another document.
 
 `queued_only` explains each paper whose report snapshot says `queued_only`.
 A snapshot counts only the current attempt, and a retry starts a new one.

@@ -352,6 +352,18 @@ func (js *Store) ParkMaterializationBindingForHuman(ctx context.Context, binding
 	return true, tx.Commit()
 }
 
+// ParkedMaterializationSurface reports whether the job's attempt has a parked
+// claim of this holder generation with a browser tab.
+func (js *Store) ParkedMaterializationSurface(ctx context.Context, jobID string, jobAttemptRevision, holderGeneration int64) (bool, error) {
+	var parked bool
+	err := js.S.DB().QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM materialization_claims m
+		  JOIN browser_candidates c ON c.id=m.candidate_id
+		 WHERE c.job_id=? AND c.job_attempt_revision=? AND m.browser_holder_generation=?
+		   AND m.phase='parked' AND m.tab_id > 0)`, jobID, jobAttemptRevision, holderGeneration).Scan(&parked)
+	return parked, err
+}
+
 // abandonMaterializationClaimByBindingTx marks the binding's live claim
 // abandoned and reports whether it actually found one. That boolean is the
 // only honest discriminator between the two ways owner_closed arrives: a

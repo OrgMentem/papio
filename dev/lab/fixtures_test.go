@@ -97,6 +97,12 @@ func (c collection) serve(w http.ResponseWriter, r *http.Request) error {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		// Like a library app, an open page notices a sign-in in another tab.
 		// A stale page would read as signed out and withdraw the session.
+		for _, f := range c {
+			if f.session {
+				http.SetCookie(w, &http.Cookie{Name: "library", Value: "synthetic", Path: "/", Secure: true})
+				break
+			}
+		}
 		_, err := fmt.Fprint(w, `<!doctype html><title>Library</title><a id="account" href="/account"></a><script>
 			const show = () => { account.textContent = document.cookie.includes("library=synthetic") ? "Sign out" : "Sign in" }
 			show(); setInterval(show, 200)</script>`)
@@ -184,10 +190,12 @@ const (
 )
 
 // page replaces one default route: a redirect when location is set, the
-// fixture's own PDF when file is set, else HTML.
+// fixture's own PDF when file is set, else HTML. The first faults requests
+// get a server error with the HTML instead.
 type page struct {
 	location, body string
 	file           bool
+	faults         int
 }
 
 // auth sends the paper through the library's sign-in. signIn is how long the
@@ -199,6 +207,7 @@ type fixture struct {
 	year      int
 	auth      bool
 	late      bool // submitted by the test after the browser starts
+	session   bool // the library's own page is signed in from the start
 	signIn    time.Duration
 	direct    bool // the sign-in returns to the publisher, not the library
 	hold      time.Duration
@@ -248,6 +257,10 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *fixture) respond(w http.ResponseWriter, r *http.Request, route string) (status int, body []byte) {
 	status = 200
 	if custom, ok := f.pages[route]; ok {
+		if f.hits["GET "+route+" 500"] < custom.faults {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			return http.StatusInternalServerError, []byte(custom.body)
+		}
 		if custom.location != "" {
 			w.Header().Set("Location", custom.location)
 			return 302, nil

@@ -313,7 +313,8 @@ export interface JobOfferPayload {
  * page. final_host is a bare hostname; no path, query, or page content ever
  * crosses the bridge. */
 export interface HandoffOutcomePayload {
-  outcome: "stale_sso" | "auth_error";
+  /** "route_ended" needs HANDOFF_ROUTE_ENDED_FEATURE. */
+  outcome: "stale_sso" | "auth_error" | "route_ended";
   final_host: string;
 }
 
@@ -702,6 +703,8 @@ export const INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE =
   "institutional_authentication_claim_v1" as const;
 export const INSTITUTIONAL_ROUTE_UNUSED_FEATURE =
   "institutional_route_unused_v1" as const;
+/** The daemon accepts handoff_outcome "route_ended". */
+export const HANDOFF_ROUTE_ENDED_FEATURE = "handoff_route_ended_v1" as const;
 
 export type EffectPermitKind =
   "generic_drive" | "direct_get" | "pdf_grab" | "terms" | "institutional";
@@ -5126,7 +5129,7 @@ function validatePayload(
         final_host: "required",
       });
       const outcome = str(p, "outcome", "handoff_outcome", 20);
-      if (outcome !== "stale_sso" && outcome !== "auth_error") {
+      if (outcome !== "stale_sso" && outcome !== "auth_error" && outcome !== "route_ended") {
         fail(`invalid handoff outcome ${JSON.stringify(outcome)}`);
       }
       const host = str(p, "final_host", "handoff_outcome", 253);

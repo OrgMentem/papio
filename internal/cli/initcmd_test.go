@@ -759,7 +759,7 @@ func TestInitDisplayDefaultSources(t *testing.T) {
 	if got := initDisplayDefault("https://r.example.edu/openurl", "from Zotero"); got != "from Zotero: https://r.example.edu/openurl" {
 		t.Fatalf("sourced short = %q", got)
 	}
-	long := "https://une.alma.exlibrisgroup.com/view/uresolver/61UNE_INST/openurl?svc_dat=viewit&u.ignore_date_coverage=true"
+	long := "https://example.alma.exlibrisgroup.com/view/uresolver/61EXA_INST/openurl?svc_dat=viewit&u.ignore_date_coverage=true"
 	got := initDisplayDefault(long, "")
 	if !strings.HasPrefix(got, "keep current: ") || strings.Contains(got, "svc_dat=viewit&u.ignore") || !strings.Contains(got, "…") {
 		t.Fatalf("ellipsized = %q", got)

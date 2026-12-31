@@ -2024,7 +2024,7 @@ func TestProviderOutcomeHostRejectsDotEdgeCases(t *testing.T) {
 			t.Errorf("provider_outcome.host %q accepted; want rejected", host)
 		}
 	}
-	for _, host := range []string{"une.primo.exlibrisgroup.com", "www.sciencedirect.com"} {
+	for _, host := range []string{"example.primo.exlibrisgroup.com", "www.sciencedirect.com"} {
 		if _, err := DecodeBrowserMessage([]byte(fmt.Sprintf(frame, host))); err != nil {
 			t.Errorf("provider_outcome.host %q rejected: %v", host, err)
 		}
@@ -2046,7 +2046,7 @@ func TestProviderOutcomeHostSchemaAndValidatorAgree(t *testing.T) {
 	schemaPattern := regexp.MustCompile(`^[a-z0-9.-]{3,128}$`)
 	schemaNot := regexp.MustCompile(`(^\.)|(\.$)|(\.\.)`)
 	for _, host := range []string{
-		"une.primo.exlibrisgroup.com",
+		"example.primo.exlibrisgroup.com",
 		"www.sciencedirect.com",
 		"a.b",
 		"ab",

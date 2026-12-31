@@ -4,6 +4,7 @@ package drive
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -770,6 +771,93 @@ func TestPacerSharedLoginGate(t *testing.T) {
 			}
 			if got := h.browser.openedJobs(); !slices.Equal(got, want) {
 				t.Fatalf("opened %v, want %v; status %+v", got, want, h.status())
+			}
+		})
+	}
+}
+
+// Live run 2026-12-31: the paper that failed used a sign-in another paper had
+// completed, so no lease of its own could end the wait at its login gate.
+func TestPacerContinuesAfterAFailureOnASharedSignIn(t *testing.T) {
+	for _, tc := range []struct{ otherWall, otherParked bool }{{}, {otherWall: true}, {otherWall: true, otherParked: true}} {
+		t.Run(fmt.Sprintf("another paper at a wall %v after its own failure %v", tc.otherWall, tc.otherParked), func(t *testing.T) {
+			h := newHarness(t, true)
+			ctx := t.Context()
+			first := h.park("wr_shared_owner", "10.1000/owner", handoffKind)
+			second := h.park("wr_shared_failed", "10.2000/failed", handoffKind)
+			third := h.park("wr_shared_next", "10.3000/next", handoffKind)
+			h.run()
+			h.settle(first)
+			if tc.otherParked {
+				// The first paper's own route failed earlier, so its tab
+				// belongs to a parked claim when a person signs in there.
+				seedBusyClaim(t, h, first, h.clock.Add(time.Hour))
+				if _, err := h.jobs.S.DB().ExecContext(ctx, `UPDATE materialization_claims SET phase='bound'`); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.jobs.EndSignInRoute(ctx, first, 1, "connect.publisher.example.test", time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				claim, err := h.jobs.MaterializationClaimByBindingID(ctx, "pacer-binding")
+				if err != nil || claim == nil || claim.Phase != "parked" {
+					t.Fatalf("first paper's claim = %+v, %v; want it parked", claim, err)
+				}
+			}
+			if _, err := h.jobs.ReserveAuthenticationEntryLease(ctx, job.AuthenticationEntryLeaseInput{
+				AuthenticationClaimID: "shared", LeaseID: "entry", OwnerID: first,
+				BrowserHolderGeneration: 1, LeaseUntil: time.Now().Add(time.Minute),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.jobs.S.DB().ExecContext(ctx, `UPDATE authentication_entry_leases
+				SET state='human', human_owner_id=owner_id, lease_until=NULL`); err != nil {
+				t.Fatal(err)
+			}
+			before, found, err := h.jobs.GetAuthenticationEntryLease(ctx, "shared")
+			if err != nil || !found {
+				t.Fatalf("shared entry: found=%v err=%v", found, err)
+			}
+			h.run()
+
+			if err := h.jobs.RecordEvent(ctx, second, "browser.auth_pending", nil); err != nil {
+				t.Fatal(err)
+			}
+			now := store.Now()
+			if err := h.jobs.UpsertHumanGateObservation(ctx, job.HumanGateObservation{
+				ID: "login", GateType: job.HumanGateLogin, ScopeClass: string(job.HumanGateScopeAuthenticationClaim),
+				ScopeKey: "shared", ClaimMemberJobIDs: []string{first, second, third}, ObservationRevision: 1,
+				Status: job.HumanGateOpen, DetailJSON: `{"source":"auth_pending"}`, CreatedAt: now, UpdatedAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.otherWall {
+				if err := h.jobs.RecordEvent(ctx, first, "browser.auth_pending", nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.run()
+			if got := h.browser.openedJobs(); !slices.Equal(got, []string{first, second}) {
+				t.Fatalf("opened %v while the second paper signs in", got)
+			}
+
+			if err := h.jobs.EndSignInRoute(ctx, second, 1, "connect.publisher.example.test", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			h.run()
+			want := []string{first, second}
+			if !tc.otherWall {
+				want = append(want, third)
+			}
+			if got := h.browser.openedJobs(); !slices.Equal(got, want) {
+				t.Fatalf("opened %v, want %v; status %+v", got, want, h.status())
+			}
+			attention, err := h.jobs.CurrentHumanAttention(ctx)
+			if err != nil || (len(attention.Gates) == 1) != tc.otherWall {
+				t.Fatalf("open gates = %+v, %v; want the login gate open: %v", attention.Gates, err, tc.otherWall)
+			}
+			after, _, err := h.jobs.GetAuthenticationEntryLease(ctx, "shared")
+			if err != nil || !reflect.DeepEqual(after, before) {
+				t.Fatalf("shared entry = %+v, %v; want it unchanged from %+v", after, err, before)
 			}
 		})
 	}

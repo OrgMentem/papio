@@ -1787,6 +1787,7 @@ test("hello is the first outgoing frame with a valid msg_id and seq 0", async ()
     "handoff_queue_yield_v1",
     "handoff_permission_yield_v1",
     "queue_hold_v1",
+    "handoff_route_ended_v1",
   ]);
 });
 
@@ -4038,7 +4039,7 @@ test("an unreadable auth-required article parks without a sign-in claim", async 
   await h.port.inbound(helloAck({ features: [AUTH_CLAIM] }));
   await h.port.inbound(offer);
   const tabID = findByJob(h.backend.store, jobID)!.tab_id;
-  h.tabs.seed({ id: tabID, url: "https://ebookcentral.proquest.com/lib/une/reader.action" });
+  h.tabs.seed({ id: tabID, url: "https://ebookcentral.proquest.com/lib/example/reader.action" });
   h.tabs.get = async () => { throw new Error("tab cannot be read"); };
   const beforeTimeout = h.frames().length;
   const driveTimeout = h.timers.find((timer) => timer.ms === 180_000);
@@ -36619,7 +36620,7 @@ async function staleCookieSignIn(
     next.clock.now += 5 * 60_000;
     next = restartWorker(next);
     await next.bridge.start();
-    await next.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM], resolver_origins: resolverOrigins }));
+    await next.port.inbound(helloAck({ features: ["handoff_link_v1", AUTH_CLAIM, "handoff_route_ended_v1"], resolver_origins: resolverOrigins }));
   };
   if (opts.restart !== false) await restart();
   const fresh = "https://resolver.example.edu/openurl?fresh=1";
@@ -36818,10 +36819,11 @@ test("a sign-in the person starts while the cookies are checked keeps them", asy
   expect(reissues()).toEqual([]);
 });
 
-/** The page function's answer for every sign-in page read from now on.
- * Undefined: papio cannot read the page. */
-function signInPageReads(h: Harness, page: Partial<AgentPageObservation> | undefined): void {
-  h.deps.scripting.executeScript = async ({ func }) => func.name !== "agentPage" || page === undefined ? [] : [{ result: {
+/** The page function's answer for every sign-in page read from now on, and
+ * whether the page shows a frame or a field. Undefined: papio cannot read it. */
+function signInPageReads(h: Harness, page: Partial<AgentPageObservation> | undefined, embeds = false): void {
+  h.deps.scripting.executeScript = async ({ func }) => func.name === "signInPageEmbeds" && page !== undefined ? [{ result: embeds }]
+    : func.name !== "agentPage" || page === undefined ? [] : [{ result: {
     ok: true, page: { host: "", path: "/", title: "", content_type: "text/html" }, text: [], controls: [], revision: "0".repeat(64),
     has_password: false, has_username: false, username_only_form: false, ...page,
   } satisfies AgentPageObservation }];
@@ -39215,5 +39217,314 @@ describe("held sign-in wake recovery", () => {
       await answered;
       await settle();
       expect(heldCandidateClaims(h)).toBe(dismissed ? 0 : 1);
+    });
+});
+
+// One service provider error page held four other papers of its institution
+// for six minutes (live run, 2026-12-31).
+describe("a sign-in wait on an error page", () => {
+  const FAULT_TITLE = "shibsp::ConfigurationException";
+  const FAULT_URLS = {
+    "a dedicated sign-in host": "https://shibboleth.publisher.example.test/ShibAuth/deliverInstCredentials",
+    "an ordinary publisher host": "https://connect.publisher.example.test/ShibAuth/deliverInstCredentials",
+  } as const;
+  const REDIRECTOR = "https://go.openathens.net/redirector/example.edu?url=https%3A%2F%2Fpublisher.example.test%2Fdoi%2F10.1000%2Fexample";
+  const PROXY = "https://proxy.example.edu";
+  const ERROR_PAGE = { text: ["An error occurred. This link did not open."] };
+  const routeEnds = (h: Harness) => h.frames().filter((frame) =>
+    frame.type === "handoff_outcome" && frame.payload["outcome"] === "route_ended").map((frame) => frame.payload["final_host"]);
+  const authPendings = (h: Harness) => h.frames().filter((frame) => frame.type === "auth_pending").length;
+
+  /** The tab navigates to `url`, which loads under `title`. */
+  async function shows(h: Harness, tab: number, url: string, title: string): Promise<void> {
+    h.clock.now += 1_000;
+    await h.tabs.userNavigate(tab, url);
+    await h.webNavigation.onCommitted.emit({ tabId: tab, frameId: 0, url });
+    h.tabs.patch(tab, { title });
+    await h.tabs.completeNavigation(tab, url);
+    await settle();
+  }
+  async function wakeAfter(h: Harness, ms: number): Promise<void> {
+    h.clock.now += ms;
+    await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
+    await settle();
+    await runSettleChecks(h);
+  }
+  async function offerSibling(h: Harness, id: string): Promise<void> {
+    await h.idle!.set("active");
+    await offerRequiringAuth(h, id, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    await settle();
+  }
+
+  for (const [where, url] of Object.entries(FAULT_URLS))
+    test(`an unreadable exception page on ${where} gets one fresh route, keeps every cookie, and the paper resumes`, async () => {
+      const id = "job_sp_fault_once";
+      const ctx = await staleCookieSignIn(id, { hostPermission: true });
+      await shows(ctx.next, ctx.tabID, url, FAULT_TITLE);
+      // The quiet check of that commit is no return.
+      await runSettleChecks(ctx.next);
+      expect(signInReturns(ctx.next)).toBe(0);
+      await ctx.answerLink();
+      expect(ctx.reissues()).toHaveLength(1);
+      expect(ctx.linkRequests()).toHaveLength(1);
+      expect(ctx.cookies.getAllCalls).toBe(0);
+      expect(ctx.cookies.removed).toEqual([]);
+
+      signInPageReads(ctx.next, { text: ["Example article"] });
+      await shows(ctx.next, ctx.tabID, ONE_SIGNIN_LANDING, "Example article");
+      await runSettleChecks(ctx.next);
+      expect(signInReturns(ctx.next)).toBe(1);
+      expect(findByJob(ctx.next.backend.store, id)).toMatchObject({ tab_id: ctx.tabID });
+      expect(findByJob(ctx.next.backend.store, id)?.status).not.toBe("auth_pending");
+      expect(ctx.reissues()).toHaveLength(1);
+    });
+
+  for (const [where, url] of Object.entries(FAULT_URLS))
+    for (const restart of [false, true])
+      test(`a second exception page on ${where} releases the institution's papers and keeps its tab${restart ? ", also after a worker restart" : ""}`, async () => {
+        const first = "job_sp_fault_twice", second = "job_sp_fault_sibling";
+        const ctx = await staleCookieSignIn(first, { hostPermission: true });
+        await shows(ctx.next, ctx.tabID, url, FAULT_TITLE);
+        await ctx.answerLink();
+        await shows(ctx.next, ctx.tabID, url, FAULT_TITLE);
+        await runSettleChecks(ctx.next);
+        // The first page, and the second before its release, keep the entry.
+        expect(routeEnds(ctx.next)).toEqual([]);
+        const navigations = () => ctx.next.tabs.navigations.filter((navigation) => navigation.tabID === ctx.tabID).length;
+        const before = navigations();
+        if (restart) {
+          await ctx.restart();
+          await settle();
+          await offerSibling(ctx.next, second);
+        } else {
+          await offerSibling(ctx.next, second);
+          expect(findByJob(ctx.next.backend.store, second)).toMatchObject({ status: "queued", tab_id: -1 });
+          await wakeAfter(ctx.next, 60_000);
+        }
+        expect(findByJob(ctx.next.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+        expect(findByJob(ctx.next.backend.store, first)).toMatchObject({ status: "auth_pending", tab_id: ctx.tabID });
+        expect(ctx.next.tabs.snapshot(ctx.tabID)?.url).toBe(url);
+        expect(signInReturns(ctx.next)).toBe(0);
+        expect(ctx.reissues()).toHaveLength(1);
+        expect(navigations()).toBe(before);
+        // The daemon hears it once per connection, again after a reconnect.
+        expect(routeEnds(ctx.next)).toEqual([new URL(url).hostname]);
+        // A tab event that changes no page starts no sign-in there.
+        const reported = authPendings(ctx.next);
+        const dead = ctx.next.tabs.snapshot(ctx.tabID)!;
+        for (const change of [{ groupId: 7 }, { favIconUrl: "https://publisher.example.test/favicon.ico" }, { discarded: true }])
+          await ctx.next.tabs.onUpdated.emit(ctx.tabID, change as never, dead);
+        await settle();
+        expect(authPendings(ctx.next)).toBe(reported);
+        expect(findByJob(ctx.next.backend.store, first)).toMatchObject({ signin_unconfirmed: true });
+        await wakeAfter(ctx.next, 60_000);
+        expect(routeEnds(ctx.next)).toHaveLength(1);
+        await ctx.restart();
+        await settle();
+        expect(routeEnds(ctx.next)).toHaveLength(2);
+        // A sign-in that began while the worker slept is not reported as ended.
+        ctx.next.tabs.patch(ctx.tabID, { url: ONE_SIGNIN_IDP, title: "Example University Login Service" });
+        await ctx.restart();
+        await settle();
+        expect(routeEnds(ctx.next)).toHaveLength(2);
+      });
+
+  test("an older daemon is not told that the route ended", async () => {
+    const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, "job_sp_fault_old_daemon", { windows: true, idle: true });
+    const tab = await firstWaitsAtSignIn(h, "job_sp_fault_old_daemon");
+    signInPageReads(h, ERROR_PAGE);
+    await shows(h, tab, REDIRECTOR, "Example");
+    await wakeAfter(h, 61_000);
+    expect(findByJob(h.backend.store, "job_sp_fault_old_daemon")).toMatchObject({ signin_unconfirmed: true });
+    expect(routeEnds(h)).toEqual([]);
+  });
+
+  test("exception pages that only sleeping workers met get the same one route and the same release", async () => {
+    const first = "job_sp_fault_asleep", second = "job_sp_fault_asleep_sibling";
+    const ctx = await staleCookieSignIn(first, { hostPermission: true });
+    await ctx.next.idle!.set("active");
+    await settle();
+    const missed = { url: FAULT_URLS["an ordinary publisher host"], title: FAULT_TITLE, status: "complete" };
+    ctx.next.tabs.patch(ctx.tabID, missed);
+    await ctx.restart();
+    await settle();
+    await ctx.answerLink();
+    expect(ctx.reissues()).toHaveLength(1);
+    ctx.next.tabs.patch(ctx.tabID, missed);
+    await ctx.restart();
+    await settle();
+    await offerSibling(ctx.next, second);
+    expect(findByJob(ctx.next.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+    expect(findByJob(ctx.next.backend.store, first)).toMatchObject({ status: "auth_pending", tab_id: ctx.tabID });
+    expect(ctx.reissues()).toHaveLength(1);
+    expect(signInReturns(ctx.next)).toBe(0);
+  });
+
+  test("an exception page that is the route's first page gets the fresh route too, and the daemon hears of a sign-in only when one stands", async () => {
+    const id = "job_sp_fault_first_page";
+    const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, id, { windows: true, idle: true });
+    await offerRequiringAuth(h, id, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    const tab = trackedTab(h, id);
+    await shows(h, tab, FAULT_URLS["an ordinary publisher host"], FAULT_TITLE);
+    expect(findByJob(h.backend.store, id)).toMatchObject({ status: "auth_pending", tab_id: tab });
+    expect(h.backend.store.signInWallsByOrigin?.[EVIDENCED_ORIGIN]).toBeUndefined();
+    const request = await h.port.waitForFrame("handoff_link_request");
+    const fresh = "https://resolver.example.edu/openurl?fresh=first";
+    await h.port.inbound(nativeResult("handoff_link_result", { request_id: request.payload["request_id"], outcome: "opened", url: fresh }));
+    await settle();
+    expect(h.tabs.navigations.filter((navigation) => navigation.tabID === tab && navigation.url === fresh)).toHaveLength(1);
+    expect(authPendings(h)).toBe(0);
+    // The fresh route meets the identity provider: that is a wall.
+    await shows(h, tab, ONE_SIGNIN_IDP, "Example University Login Service");
+    expect(authPendings(h)).toBe(1);
+    signInPageReads(h, { text: ["Example article"] });
+    await shows(h, tab, ONE_SIGNIN_LANDING, "Example article");
+    await runSettleChecks(h);
+    expect(signInReturns(h)).toBe(1);
+  });
+
+  test("a claimed paper whose first page is an exception page reports no sign-in for its landing, and the later real one in full", async () => {
+    const ids = { jobID: "job_sp_fault_claimed", candidateID: "cand_sp_fault_claimed", claimID: "claim_sp_fault_claimed", bindingID: "bind_sp_fault_claimed" };
+    const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+    installManagedTabLedger(h, {});
+    await h.bridge.start();
+    await h.port.inbound(helloAck({
+      features: [...CLAIM_SURFACE_FEATURES, "session_evidence_v1", "handoff_route_ended_v1"],
+      resolver_origins: [EVIDENCED_ORIGIN], browser_holder_generation: 1,
+    }));
+    const tab = await navigatedClaimSurface(h, ids, `https://${PROVIDER_HOST}/stable/first`, ["resolver.example.edu", PROVIDER_HOST]);
+    const acked = new Set<string>();
+    const from = h.frames().length;
+    /** Every frame since that says anything about a sign-in. */
+    const reports = () => h.frames().slice(from)
+      .filter((frame) => /^(?:auth|claim_observation|session_evidence|handoff_outcome)/.test(frame.type))
+      .map((frame) => [frame.type, frame.payload["event_kind"] ?? frame.payload["evidence"] ?? frame.payload["outcome"]].filter(Boolean).join(":"));
+
+    await shows(h, tab, FAULT_URLS["an ordinary publisher host"], FAULT_TITLE);
+    expect(findByJob(h.backend.store, ids.jobID)?.status).toBe("auth_pending");
+    signInPageReads(h, { text: ["Example article"] });
+    await shows(h, tab, ONE_SIGNIN_LANDING, "Example article");
+    await runSettleChecks(h);
+    await ackClaimObservations(h, acked);
+    expect(findByJob(h.backend.store, ids.jobID)?.status).not.toBe("auth_pending");
+    expect(reports()).toEqual(["handoff_outcome:auth_error"]);
+
+    // The observation is latched once per surface: the first landing must
+    // not have spent it.
+    signInPageReads(h, undefined);
+    await shows(h, tab, ONE_SIGNIN_IDP, "Example University Login Service");
+    expect(await ackClaimObservations(h, acked)).toContain("wall_observed");
+    signInPageReads(h, { text: ["Example article"] });
+    await shows(h, tab, ONE_SIGNIN_LANDING, "Example article");
+    await runSettleChecks(h);
+    await ackClaimObservations(h, acked);
+    expect(reports()).toEqual(expect.arrayContaining(
+      ["auth_pending", "claim_observation:auth_returned", "auth_returned", "session_evidence:auth_returned"]));
+  });
+
+  test("a landing after a first exception page, with no sign-in between, reports no return", async () => {
+    const id = "job_sp_fault_no_sign_in";
+    const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, id, { windows: true, idle: true });
+    await offerRequiringAuth(h, id, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    const tab = trackedTab(h, id);
+    await shows(h, tab, FAULT_URLS["an ordinary publisher host"], FAULT_TITLE);
+    signInPageReads(h, { text: ["Example article"] });
+    await shows(h, tab, ONE_SIGNIN_LANDING, "Example article");
+    await runSettleChecks(h);
+    expect(findByJob(h.backend.store, id)?.status).not.toBe("auth_pending");
+    expect(authPendings(h)).toBe(0);
+    expect(signInReturns(h)).toBe(0);
+  });
+
+  for (const [label, url, page, opens] of [
+    ["an error page off the identity provider", REDIRECTOR, ERROR_PAGE, true],
+    ["a page that names no failure", REDIRECTOR, { text: ["This link opens in your library."] }, false],
+    ["an error page with a button", REDIRECTOR, { ...ERROR_PAGE, controls: [{ id: "c1", role: "button", label: "Call me", disabled: false }] }, false],
+    ["a login form", REDIRECTOR, { text: ["Sign in"], has_password: true }, false],
+    ["a one-time code page", REDIRECTOR, { controls: [{ id: "c1", role: "textbox", label: "One-time code", disabled: false }] }, false],
+    ["an approval page", REDIRECTOR, { text: ["Approve the sign-in request on your phone."] }, false],
+    ["a challenge", REDIRECTOR, { text: ["Verify you are human"], gate: "challenge_required" }, false],
+    ["a relay", REDIRECTOR, { text: ["You are being redirected. Please wait."] }, false],
+    ["an unreadable unknown page", REDIRECTOR, undefined, false],
+    ["a quiet identity-provider page", ONE_SIGNIN_IDP, { text: ["Choose a method"] }, false],
+  ] as const satisfies readonly (readonly [string, string, unknown, boolean])[])
+    test(`${label} ${opens ? "holds the institution's papers for a minute only" : "still holds the institution's papers"}`, async () => {
+      const first = "job_wait_unanswered", second = "job_wait_unanswered_sibling";
+      const { next, tabID } = await staleCookieSignIn(first, { hostPermission: true });
+      signInPageReads(next, page as unknown as Partial<AgentPageObservation> | undefined);
+      await shows(next, tabID, url, "Example");
+      await runSettleChecks(next);
+      await offerSibling(next, second);
+      await wakeAfter(next, 30_000);
+      expect(findByJob(next.backend.store, second)).toMatchObject({ status: "queued", tab_id: -1 });
+      await wakeAfter(next, 60_000);
+      expect((findByJob(next.backend.store, second)?.tab_id ?? -1) >= 0).toBe(opens);
+      expect(findByJob(next.backend.store, first)).toMatchObject({ status: "auth_pending", tab_id: tabID });
+      expect(signInReturns(next)).toBe(0);
+    });
+
+  test("an error page releases the papers from persisted state, and a later form there holds again", async () => {
+    const first = "job_error_page_asleep", second = "job_error_page_asleep_sibling";
+    const ctx = await staleCookieSignIn(first, { hostPermission: true });
+    signInPageReads(ctx.next, ERROR_PAGE);
+    await shows(ctx.next, ctx.tabID, REDIRECTOR, "Example");
+    const unconfirmed = () => (findByJob(ctx.next.backend.store, first) as { signin_unconfirmed?: true } | undefined)?.signin_unconfirmed;
+    expect(unconfirmed()).toBeUndefined();
+    await ctx.restart();
+    await settle();
+    expect(unconfirmed()).toBe(true);
+    expect(routeEnds(ctx.next)).toEqual(["go.openathens.net"]);
+    await offerSibling(ctx.next, second);
+    expect(findByJob(ctx.next.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+
+    const announced = authPendings(ctx.next);
+    signInPageReads(ctx.next, { has_password: true });
+    await wakeAfter(ctx.next, 60_000);
+    expect(unconfirmed()).toBeUndefined();
+    // The daemon counted the sign-in as ended, so it hears of the new one.
+    expect(ctx.next.frames().filter((frame) => frame.type === "auth_pending" && frame.job_id === first).length).toBeGreaterThan(1);
+    expect(authPendings(ctx.next)).toBeGreaterThan(announced);
+  });
+
+  test("an error page with a frame papio cannot read still holds the institution", async () => {
+    const id = "job_error_page_frame";
+    const { next, tabID } = await staleCookieSignIn(id, { hostPermission: true });
+    signInPageReads(next, ERROR_PAGE, true);
+    await shows(next, tabID, REDIRECTOR, "Example");
+    await wakeAfter(next, 600_000);
+    expect((findByJob(next.backend.store, id) as { signin_unconfirmed?: true } | undefined)?.signin_unconfirmed).toBeUndefined();
+    expect(routeEnds(next)).toEqual([]);
+  });
+
+  for (const [label, page, embeds] of [
+    ["a second factor in a cross-origin frame", { text: ["Two-step login required"] }, true],
+    ["a code field with an unknown label", { controls: [{ id: "c1", role: "textbox", label: "Enter the 6-digit code", disabled: false }] }, true],
+    ["a choice of second factors", { controls: [
+      { id: "c1", role: "button", label: "Send me a push", disabled: false }, { id: "c2", role: "button", label: "Call me", disabled: false },
+    ] }, false],
+  ] as const satisfies readonly (readonly [string, unknown, boolean])[])
+    test(`${label} on the library proxy holds the institution and renews its wall for as long as it stands`, async () => {
+      const ids = { jobID: "job_proxy_factor", candidateID: "cand_proxy_factor", claimID: "claim_proxy_factor", bindingID: "bind_proxy_factor" };
+      const h = makeHarness(undefined, { windows: true, handoffSurface: "in-window" });
+      installManagedTabLedger(h, {});
+      await h.bridge.start();
+      const { tabID, acked } = await signInAtIdP(h, ids);
+      await (h.bridge as unknown as { update(fn: (s: StoreShape) => StoreShape): Promise<void> })
+        .update((store) => patchJob(store, ids.jobID, { ezproxy_origin: PROXY }));
+      signInPageReads(h, page as unknown as Partial<AgentPageObservation>, embeds);
+      await shows(h, tabID, `${PROXY}/login`, "Library proxy");
+      await runSettleChecks(h);
+      await ackClaimObservations(h, acked);
+      const walls = () => h.frames().filter((frame) =>
+        frame.type === "claim_observation" && frame.payload["event_kind"] === "wall_observed").length;
+      const before = walls();
+      for (let i = 1; i <= 2; i += 1) {
+        await wakeAfter(h, 5.5 * 60_000);
+        await ackClaimObservations(h, acked);
+        expect(walls()).toBe(before + i);
+      }
+      const job = findByJob(h.backend.store, ids.jobID) as { status: string; signin_unconfirmed?: true };
+      expect(job.status).toBe("auth_pending");
+      expect(job.signin_unconfirmed).toBeUndefined();
     });
 });

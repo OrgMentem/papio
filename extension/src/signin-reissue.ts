@@ -1,5 +1,5 @@
 import type { AgentPageObservation } from "./agent-page";
-import { detectAuthFailure } from "./authfail";
+import { detectAuthFailure, isServiceProviderFault } from "./authfail";
 import type { TabInfo, WindowInfo } from "./browser-types";
 import { isAuthenticationURL, isEbookCentralSignInRefusalURL, isSignInPathURL } from "./keepalive";
 import type { SignInLifecycle, SignInReissueFence } from "./signin-surface";
@@ -21,10 +21,17 @@ export interface SignInRouteState {
    * host's cookies, by the dead-page re-issue or the stale-request re-drive:
    * at most one removal per occurrence across both. */
   signin_cookies_cleared?: true | undefined;
-  /** An unconfirmed agent wait or a terminal error after the one reissue.
+  /** An unconfirmed agent wait, a terminal error after the one reissue, or a
+   * page off the identity provider that has named a failure for a minute.
    * Keep the tab for the person without holding the institution's latch.
    * A new sign-in page confirms the wait again. */
   signin_unconfirmed?: true | undefined;
+  /** The wait stands on an error page and gave its institution back. The
+   * daemon hears it once per connection (reportSignInEnded). */
+  signin_route_ended?: true | undefined;
+  /** The wait began on a service provider's error page, before any sign-in
+   * page: the daemon was told of no wall, and a landing is no return. */
+  signin_unannounced?: true | undefined;
   /** The wait began at an IdP URL. A completed page off the IdP can
    * recover a missed commit, unlike a wait on a publisher form or a
    * daemon-held park that may still show the original provider page. */
@@ -76,6 +83,16 @@ export function isStaleRequestTab(tab: TabInfo): boolean {
     detectAuthFailure(tab.url, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? "");
 }
 
+/** The error page of a publisher's service provider, still on screen. */
+export function isServiceProviderFaultTab(tab: TabInfo): boolean {
+  return typeof tab.url === "string" && !tab.pendingUrl && isServiceProviderFault(tab.url, tab.title);
+}
+
+/** A terminal page that its title proves, so papio need not read it. */
+export function isTerminalSignInTab(tab: TabInfo): boolean {
+  return isStaleRequestTab(tab) || isServiceProviderFaultTab(tab);
+}
+
 /** The page asks the person for a sign-in step: a password; a username in a
  * sign-in form; a one-time code; on a sign-in address, a second factor that
  * is approved on another device. */
@@ -119,12 +136,42 @@ export function signInPageFailed(page: AgentPageObservation, tab: TabInfo, proxy
       (!signInPageRelays(page) || page.text.some((line) => TROUBLE.test(line.replace(HYPOTHETICAL, " ")))));
 }
 
-/** Whether a fresh route may replace the page the tab shows now. The stale
- * request's title is proof by itself, unless the page shows a prompt or a
- * challenge. Any other failure has to be read on the page. */
+/** A page off the identity provider that says the sign-in failed and shows the
+ * person nothing to do: no gate, no control but links, no words of a second
+ * factor, no progress notice. Trouble named only as a possibility is no proof.
+ * A frame or a field without a readable label can still be a sign-in step, so
+ * the caller also asks the page (signInPageEmbeds). */
+export function signInPageNamesFailure(page: AgentPageObservation, tab: TabInfo, proxyOrigin?: string): boolean {
+  if (tab.url === undefined || tab.pendingUrl || page.gate || page.controls.some((control) => !control.disabled && control.role !== "link") ||
+      signInPagePrompts(page, tab.url, proxyOrigin) || signInPageRelays(page) ||
+      page.text.some((line) => APPROVAL_PROMPT.test(line) || CODE_PROMPT.test(line))) return false;
+  return signInPageFailed(page, tab, proxyOrigin) ||
+    page.text.some((line) => TROUBLE.test(line.replace(HYPOTHETICAL, " ")));
+}
+
+/** Runs in the page: whether it shows a frame or a form field. The agent's
+ * observation drops the frames it cannot read, and a second factor often
+ * stands in one. Self-contained, as an injected function must be. */
+export function signInPageEmbeds(): boolean {
+  const roots: (Document | ShadowRoot)[] = [document];
+  for (const root of roots) {
+    for (const element of Array.from(root.querySelectorAll("*"))) {
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+      if (!/^(?:i?frame|fencedframe|object|embed|input|textarea|select)$/.test(element.localName) ||
+          (element as HTMLInputElement).type === "hidden") continue;
+      const box = element.getBoundingClientRect();
+      if (box.width > 1 && box.height > 1) return true;
+    }
+  }
+  return false;
+}
+
+/** Whether the page the tab shows now is a dead end that a fresh route may
+ * replace. A terminal title is proof by itself, unless the page shows a prompt
+ * or a challenge. Any other failure has to be read on the page. */
 export function signInPageReplaceable(page: AgentPageObservation | undefined, tab: TabInfo, proxyOrigin?: string): boolean {
   if (tab.url === undefined || tab.pendingUrl) return false;
-  if (!isStaleRequestTab(tab)) return page !== undefined && signInPageFailed(page, tab, proxyOrigin);
+  if (!isTerminalSignInTab(tab)) return page !== undefined && signInPageFailed(page, tab, proxyOrigin);
   return page === undefined || (page.gate !== "challenge_required" && !signInPagePrompts(page, tab.url, proxyOrigin));
 }
 

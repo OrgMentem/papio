@@ -97,6 +97,7 @@ import {
   SURFACE_CLOSE_FEATURE,
   ACQUISITION_PAUSE_FEATURE,
   INSTITUTIONAL_AUTHENTICATION_CLAIM_FEATURE,
+  HANDOFF_ROUTE_ENDED_FEATURE,
   INSTITUTIONAL_ROUTE_UNUSED_FEATURE,
   type AuthenticationClaimResponsePayload,
   type ClaimObservationPayload,
@@ -292,10 +293,13 @@ import {
 import {
   checkSignInReissue,
   clearSignInReissue,
+  isServiceProviderFaultTab,
   isSignInStepURL,
   isStaleRequestTab,
+  isTerminalSignInTab,
   signInPageChallenged,
-  signInPageFailed,
+  signInPageEmbeds,
+  signInPageNamesFailure,
   signInPagePrompts,
   signInPageRelays,
   signInPageReplaceable,
@@ -346,6 +350,13 @@ interface SignInPass {
 function signInLandingBound(job: SessionJob): number {
   return Math.max(job.offered_at, job.signin_observed_at ?? 0, job.signin_route_at ?? 0,
     job.auth_started_ms ?? 0, job.signin_progress_at ?? 0);
+}
+
+/** How long a waiting tab has stood without a navigation, from persisted
+ * times, so that a restarted worker reads the same. */
+function signInStoodMs(job: SessionJob, now: number): number {
+  const since = job.signin_progress_at ?? job.auth_started_ms;
+  return since === undefined ? 0 : now - since;
 }
 const QUEUED_HANDOFF_RELEASE_MS = 45_000;
 /** A sign-in wall marker (store.signInWallsByOrigin) lapses after this: a
@@ -552,7 +563,10 @@ const SIGN_IN_WALL_RENEWAL_MS = 5 * 60_000;
 const SIGN_IN_SETTLE_MS = 3_000;
 /** How long after its last navigation a waiting tab may stand on a sign-in
  * address that still loads or cannot be read before the wait ends as it does
- * for any other page. It holds back a return, so it must stay short. */
+ * for any other page. It holds back a return, so it must stay short. After the
+ * same time a readable page off the identity provider that names a failure and
+ * shows nothing to do stops holding its institution (signInDeadEnd): measured
+ * 2026-12-31, one error page held four other papers for six minutes. */
 const SIGN_IN_UNDECIDED_MS = 60_000;
 /** The daemon's final answers to a fresh-link request for a sign-in: asking
  * again cannot help. Any other failure is a daemon that did not answer. */
@@ -1968,6 +1982,74 @@ const AGENT_V2_GATE_DETAIL: Record<AgentGateName, string> = {
   authority_lost: "its page or authority became stale.",
   page_binding_failed: "the tab left the page the agent was bound to.",
 };
+/** What a `model_blocked` stop with the blocker `other` found on the last
+ * page; fixed operator details, never page data. */
+const AGENT_V2_OTHER_DETAIL = {
+  file: `${AGENT_V2_GATE_DETAIL.model_blocked} (other): a PDF or file link was present but could not be read.`,
+  controls: `${AGENT_V2_GATE_DETAIL.model_blocked} (other): the page had controls but none led to the file.`,
+  empty: `${AGENT_V2_GATE_DETAIL.model_blocked} (other): the page showed no usable control.`,
+};
+/** The address of a PDF, or of a page that shows one. */
+const AGENT_V2_PDF_PATH = /(?:\.pdf|\/(?:e?pdf|pdfft|pdfdirect))(?:\/|$)/i;
+/** A control can say PDF or download and still not lead to the paper: an
+ * offer, a consent, or a part of the work (plan.ts excludes the same parts
+ * from its own candidates). */
+const AGENT_V2_NOT_THE_FILE = /\b(?:buy|purchase|subscri\w*|rent|loan|borrow|cart|checkout|pay|order|agree|accept|consent|licen[cs]e|terms|cookies?|sign[ -]?in|log[ -]?in|register|citations?|cite|figures?|slides?|images?|supplement\w*|app|previews?|samples?|excerpts?|abstracts?|summar(?:y|ies)|table[\s_-]*of[\s_-]*contents|toc|front[\s_-]*matter|covers?|full[\s_-]*issue)\b/i;
+/** A whole book, unless the address names the work itself. */
+const AGENT_V2_BOOK_LABEL = /\b(?:full|whole|entire|download)\s+book\b/i;
+/** Path segments of a part of the work (agent-page.ts partPath). */
+const AGENT_V2_PART_PATH = /\/(?:(?:pdf[-_])?(?:previews?|samples?|excerpts?|abstracts?|summar(?:y|ies)|table[-_]?of[-_]?contents|toc|front[-_]?matter|fmatter|covers?)(?:[-_.]pdf)?|media[-_]?\d+(?:\.\w+)?|mediaobjects)(?:\/|$)/i;
+/** Supplements, figures and tables in a path (agent-page.ts secondary). */
+const AGENT_V2_SECONDARY_PATH = /(?:^|[/_.-])(?:supp(?:l|lement(?:al|ary|s)?)?|supporting(?:[-_ ]information)?|appendi(?:x|ces)|figures?|tables?|(?:mo)?esm|mmc)(?:$|[\s/_.-]|\d)/i;
+/** Whose DOI an address (a path, or a control's host and path) names,
+ * undefined when it names none, and whether it is a part or a supplement.
+ * Only a path, `~<title words>`, `.pdf`, `.full` or a version `v2` may follow
+ * the work's DOI; any other suffix names another work. The same rule as
+ * agent-page.ts workOf, which must stay self-contained. */
+function agentV2Address(address: string, doi: string): { work: "own" | "other" | undefined; aside: boolean } {
+  let path = address.slice(Math.max(0, address.indexOf("/")));
+  try { path = decodeURIComponent(path); } catch { /* compare as published */ }
+  const named = /\/(10\.\d{4,9}\/.+)$/.exec(path)?.[1];
+  let work: "own" | "other" | undefined;
+  if (named !== undefined) {
+    const rest = doi !== "" && named.toLowerCase().startsWith(doi) ? named.slice(doi.length) : undefined;
+    if (rest !== undefined && /^(?:v\d+)?(?:\.full)?(?:\.pdf(?:\+html)?)?(?:$|[/~])/i.test(rest)) {
+      work = "own";
+      // The DOI and the title words say nothing about the kind of file.
+      path = path.slice(0, -named.length) + rest.replace(/^~[^/]*/, "");
+    } else work = "other";
+  }
+  return { work, aside: AGENT_V2_PART_PATH.test(path) || AGENT_V2_SECONDARY_PATH.test(path) };
+}
+/** An enabled control that can lead to the paper's file. The paper's own
+ * title inside a label says nothing about what the control does. */
+function agentV2LeadsToFile(control: AgentControlV2, doi: string, title: string): boolean {
+  if (control.disabled || !/^(?:button|link|menuitem|tab)$/.test(control.role)) return false;
+  const label = title === "" ? control.label : control.label.toLowerCase().replace(title.toLowerCase(), " ");
+  if (AGENT_V2_NOT_THE_FILE.test(label) ||
+    !(control.pdf === true || /\b(?:pdf|download)\b/i.test(label) || AGENT_V2_PDF_PATH.test(control.href ?? ""))) return false;
+  const address = control.href === undefined ? undefined : agentV2Address(control.href, doi);
+  return address?.work !== "other" && address?.aside !== true && (address?.work === "own" || !AGENT_V2_BOOK_LABEL.test(label));
+}
+/** A PDF link whose address names the work. */
+function agentV2IsWorkFile(control: AgentControlV2, doi: string, title: string): boolean {
+  return control.role === "link" && control.href !== undefined && (control.pdf === true || AGENT_V2_PDF_PATH.test(control.href)) &&
+    agentV2LeadsToFile(control, doi, title) && agentV2Address(control.href, doi).work === "own";
+}
+/** The page's one work file, or undefined when there is none or when several
+ * addresses compete. An /epdf/ reader beside the file is not a second file. */
+function agentV2WorkFile(controls: readonly AgentControlV2[], doi: string, title: string): AgentControlV2 | undefined {
+  const own = controls.filter(control => agentV2IsWorkFile(control, doi, title));
+  const files = own.filter(control => !/\/epdf\//i.test(control.href!));
+  const candidates = files.length > 0 ? files : own;
+  return candidates.every(control => control.href === candidates[0]!.href)
+    ? candidates.find(control => control.pdf === true) ?? candidates[0] : undefined;
+}
+function agentV2OtherDetail(showsFile: boolean, controls: readonly AgentControlV2[], doi: string, title: string): string {
+  if (showsFile || controls.some(control => control.role === "link" &&
+    (control.pdf === true || AGENT_V2_PDF_PATH.test(control.href ?? "")) && agentV2LeadsToFile(control, doi, title))) return AGENT_V2_OTHER_DETAIL.file;
+  return controls.some(control => !control.disabled) ? AGENT_V2_OTHER_DETAIL.controls : AGENT_V2_OTHER_DETAIL.empty;
+}
 /** The job's DOI as the v2 observation carries it, or undefined when it is
  * not a normalized DOI (the same rule as protocol.ts validateAgentWork). */
 function agentDecisionDOI(raw: string | undefined): string | undefined {
@@ -3600,6 +3682,9 @@ export class Bridge {
   /** The lease deadline the daemon set at a job's last applied report, for a
    * job without a sign-in record (the record keeps it otherwise). */
   private readonly wallLeases = new Map<string, { until: number; seenAt: number }>();
+  /** The connection that last heard a job's sign-in route end
+   * (reportSignInEnded). */
+  private readonly signInEndedReports = new Map<string, NativePort>();
   /** The pending settle check of a waiting tab's last commit (onSignInCommit). */
   private readonly signInSettles = new Map<number, object>();
   /** ADR-0023's seventh surface and the filed-paper reopen batch. */
@@ -6008,10 +6093,14 @@ export class Bridge {
    * still keeps the tab for the person and ends like any other, but it
    * records no wall and holds no institution's latch (`signin_unconfirmed`),
    * so the institution's next papers are woken now, not when this tab moves.
-   * Its page asking for credentials later confirms it (confirmSignInWait). */
+   * Its page asking for credentials later confirms it (confirmSignInWait).
+   *
+   * `announce` false: the page is a service provider's error, the route's
+   * first. The daemon ends a shared sign-in at `auth_pending`, so it hears one
+   * only if a sign-in page follows (confirmSignInWait). */
   private async enterSignInWait(
     jobID: string, pageTabID: number, confirmed = true, observedURL?: string,
-    settled = true, quiet = false, observedAt = this.deps.now(),
+    settled = true, quiet = false, observedAt = this.deps.now(), announce = true,
   ): Promise<void> {
     const job = findByJob(this.store, jobID);
     if (job === undefined) return;
@@ -6061,7 +6150,8 @@ export class Bridge {
       const route: SessionRoute = {
         signin_unconfirmed: confirmed ? undefined : true,
         signin_repeat: live.auth_started_ms === undefined ? undefined : true,
-        signin_idp_wait: undefined, signin_form_wait: undefined, ...seen,
+        signin_idp_wait: undefined, signin_form_wait: undefined,
+        signin_route_ended: undefined, signin_unannounced: announce ? undefined : true, ...seen,
       };
       await Promise.all([wall, this.update((s) => patchJob(s, jobID, {
         status: "auth_pending", auth_started_ms: this.deps.now(), ...route,
@@ -6071,7 +6161,7 @@ export class Bridge {
       if (route.signin_repeat && pageTabID === job.tab_id) {
         await this.signIn.surfaceOpened(jobID, job.tab_id, this.surfaces.tabLedgerCache?.[String(job.tab_id)]?.binding_id);
       }
-      this.send("auth_pending", {}, jobID);
+      if (announce) this.send("auth_pending", {}, jobID);
       await this.noteAuthAttempt(jobID, job.tab_id);
       await this.surfaceWorkTab(pageTabID);
       if (!confirmed) await this.wakeSignInSiblings(origin, jobID, false);
@@ -6087,11 +6177,21 @@ export class Bridge {
 
   /** The page of an unconfirmed sign-in wait asks for credentials after all
    * (an identity-provider page committed, or a credential field showed): the
-   * wait now records its institution's wall and holds its latch. */
+   * wait now records its institution's wall and holds its latch. A wait the
+   * daemon counts as ended, or never heard of, is announced now. */
   private async confirmSignInWait(job: ActiveJob): Promise<void> {
-    if ((job as ActiveJob & SignInRouteState).signin_unconfirmed !== true) return;
-    const confirmed: SignInRouteState = { signin_unconfirmed: undefined };
+    const live: SessionJob | undefined = findByJob(this.store, job.job_id);
+    if (live?.status !== "auth_pending") return;
+    const unheard = live.signin_route_ended === true || live.signin_unannounced === true;
+    const unconfirmed = live.signin_unconfirmed === true;
+    if (!unheard && !unconfirmed) return;
+    const confirmed: SignInRouteState = { signin_unconfirmed: undefined, signin_route_ended: undefined, signin_unannounced: undefined };
     await this.update((s) => patchJob(s, job.job_id, confirmed as Partial<ActiveJob>));
+    if (unheard) {
+      this.signInEndedReports.delete(job.job_id);
+      this.send("auth_pending", {}, job.job_id);
+    }
+    if (!unconfirmed) return;
     const origin = this.jobInstitutionOrigin(job);
     if (origin !== undefined) await this.recordSignInWall(origin, this.deps.now(), job);
   }
@@ -6130,28 +6230,67 @@ export class Bridge {
     await this.update((s) => patchJob(s, job.job_id, progress as Partial<ActiveJob>));
   }
 
-  /** A second terminal error is not a sign-in form. Keep the failed paper
-   * available, but let other papers try under the normal presence and wall
-   * rules. A slow redirect, unreadable page or second factor is not proof. */
-  private async releaseFailedSignIn(job: ActiveJob, url: string): Promise<void> {
+  /** Whether the waiting page is a dead end, not a sign-in step: a terminal
+   * error that a fresh route did not cure (signInPageReplaceable; a terminal
+   * title needs no readable page), or a readable page off the identity
+   * provider that has named a failure for SIGN_IN_UNDECIDED_MS and shows no
+   * frame and no field. The library proxy's own pages stay with its login
+   * check (handleProxyLogin): a second factor stands there too. */
+  private async signInDeadEnd(job: ActiveJob, url: string): Promise<boolean> {
     const epoch = this.staleRecoveryEpochs.get(job.job_id);
     const pageTab = this.signInPageTabs.get(job.job_id) ?? job.tab_id;
     const page = await this.signInPage(pageTab);
-    if (page === undefined) return;
+    const embeds = page === undefined || isAuthenticationURL(url, job.ezproxy_origin) || await this.signInTabEmbeds(pageTab);
     const tab = await this.within(this.deps.tabs.get(pageTab), AGENT_V2_CALL_MS, undefined);
     if (tab?.status !== "complete" || tab.url !== url || this.staleRecoveryEpochs.get(job.job_id) !== epoch ||
         findByJob(this.store, job.job_id) !== job || (this.signInPageTabs.get(job.job_id) ?? job.tab_id) !== pageTab ||
-        this.agentLoops.has(job.job_id) || !this.hasCurrentHello() || !this.holderRole() || !this.hasDelegatedAuthority(job)) return;
-    if (!signInPageFailed(page, tab, job.ezproxy_origin)) return;
-    const failed: SignInRouteState = { signin_unconfirmed: true, signin_route_at: undefined };
+        this.agentLoops.has(job.job_id) || !this.hasCurrentHello() || !this.holderRole() || !this.hasDelegatedAuthority(job)) return false;
+    if (isServiceProviderFaultTab(tab) || isAuthenticationURL(url, job.ezproxy_origin))
+      return signInPageReplaceable(page, tab, job.ezproxy_origin);
+    return page !== undefined && !embeds && !isProxyLogin(job, url) &&
+      signInStoodMs(job, this.deps.now()) >= SIGN_IN_UNDECIDED_MS && signInPageNamesFailure(page, tab, job.ezproxy_origin);
+  }
+
+  /** Whether the page in `tabID` shows a frame or a form field. A page that
+   * does not answer counts as one that does. */
+  private async signInTabEmbeds(tabID: number): Promise<boolean> {
+    try {
+      const results = await this.within(this.deps.scripting.executeScript({
+        target: { tabId: tabID }, func: signInPageEmbeds,
+      }), AGENT_V2_CALL_MS, []);
+      return results[0]?.result !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  /** The sign-in route ended on a dead end. Keep the failed paper and its tab,
+   * but let other papers try under the normal presence and wall rules, here
+   * and in the daemon. */
+  private async releaseFailedSignIn(job: ActiveJob, url: string): Promise<void> {
+    if (!(await this.signInDeadEnd(job, url))) return;
+    const failed: SignInRouteState = { signin_unconfirmed: true, signin_route_at: undefined, signin_route_ended: true };
     await this.update((s) => patchJob(s, job.job_id, failed as Partial<ActiveJob>));
+    this.reportSignInEnded(job, url);
     await this.wakeSignInSiblings(this.jobInstitutionOrigin(job), job.job_id);
   }
 
-  /** The sign-in wait's own tab stands on a terminal identity-provider page:
-   * a "stale request" page, by its title, or, after the sign-in made
-   * progress, a readable page that names a failure and offers nothing to do
-   * (signInPageFailed). A page that asks for a credential, a code or an
+  /** Tell the daemon that this paper's sign-in route ended, so that it frees
+   * the institution's entry too. Nothing answers the frame, so each new
+   * connection hears it again while the page still stands
+   * (recoverSignInWaits). */
+  private reportSignInEnded(job: ActiveJob, url: string): void {
+    const port = this.port;
+    if (port === null || job.requires_auth !== true || this.signInEndedReports.get(job.job_id) === port ||
+        !(this.store.daemonFeatures ?? []).includes(HANDOFF_ROUTE_ENDED_FEATURE)) return;
+    if (this.send("handoff_outcome", { outcome: "route_ended", final_host: new URL(url).hostname }, job.job_id))
+      this.signInEndedReports.set(job.job_id, port);
+  }
+
+  /** The sign-in wait's own tab stands on a terminal page: a "stale request"
+   * page or a service provider's exception page, by its title, or, after the
+   * sign-in made progress, a readable page that names a failure and offers
+   * nothing to do (signInPageFailed). A page that asks for a credential, a code or an
    * approval, a silent relay page and an error page papio cannot read all
    * stay with the person. Re-issue the route once per wait, in
    * the same tab: a fresh link from the daemon, as the stale-on-return
@@ -6160,7 +6299,8 @@ export class Bridge {
    * cookies: an identity provider whose own session cookie is old answers
    * every later sign-in with the same stale page until it goes
    * (clearStaleIdentityProviderCookies). A second dead page keeps the tab and
-   * the wait. Returns whether a re-issue was started. */
+   * the wait, and stops holding the institution (releaseFailedSignIn).
+   * Returns whether a re-issue was started. */
   private async reissueDeadSignInPage(job: ActiveJob, tabID: number, url: string): Promise<boolean> {
     const state = job as ActiveJob & SignInRouteState;
     if (job.tab_id !== tabID || state.signin_dead_reissued === true) return false;
@@ -6170,9 +6310,10 @@ export class Bridge {
     const tab = await this.within(this.deps.tabs.get(tabID), AGENT_V2_CALL_MS, undefined);
     if (tab?.url !== url || !signInPageReplaceable(page, tab, job.ezproxy_origin)) return false;
     const stale = isStaleRequestTab(tab);
-    // A wait can start on the stale page itself. Without progress the
+    // A wait can start on the terminal page itself. Without progress the
     // durable attempt budget bounds it, as it bounds the re-drive.
-    if (state.signin_progress_at === undefined && (!stale || this.authAttemptsFor(job.job_id) >= MAX_AUTH_ATTEMPTS)) return false;
+    if (state.signin_progress_at === undefined &&
+        (!isTerminalSignInTab(tab) || this.authAttemptsFor(job.job_id) >= MAX_AUTH_ATTEMPTS)) return false;
     const current = findByJob(this.store, job.job_id) as (ActiveJob & SignInRouteState) | undefined;
     if (current?.status !== "auth_pending" || current.tab_id !== tabID || current.signin_dead_reissued === true ||
         this.staleRecoveryEpochs.get(job.job_id) !== epoch) return false;
@@ -6188,7 +6329,7 @@ export class Bridge {
     jobID: string, tabID: number, deadURL: string, stale: boolean, epoch: number | undefined,
   ): Promise<void> {
     // The same wait, the same document, still dead by the same proof: the
-    // stale title, or a failure read on the page now. The working login form
+    // terminal title, or a failure read on the page now. The working login form
     // can have the dead page's address, so the address alone proves nothing.
     const stands = async (): Promise<boolean> => {
       const page = await this.signInPage(tabID);
@@ -6500,8 +6641,9 @@ export class Bridge {
 
   /** Finish what a sleep or a worker restart cut short in a sign-in wait,
    * from the state kept on the job: a decided stale re-issue, the settle
-   * check of a page the tab already reached, and the one re-issue of a
-   * stale-request page the daemon did not answer. Runs when the daemon
+   * check of a page the tab already reached, the one re-issue of a terminal
+   * page the daemon did not answer, and the end of the institution's hold when
+   * the wait stands on a dead end (releaseFailedSignIn). Runs when the daemon
    * acknowledges this session, when control changes, when the operator
    * returns, and on every connected keep-alive wake. */
   private async recoverSignInWaits(): Promise<void> {
@@ -6523,7 +6665,10 @@ export class Bridge {
         const tab = await this.within(this.deps.tabs.get(job.tab_id), AGENT_V2_CALL_MS, undefined);
         const url = tab?.url;
         const idp = url && isAuthenticationURL(url, job.ezproxy_origin);
-        if (url && findByJob(this.store, jobID) === job && (idp ||
+        // A service provider's error page can be the route's first page. It
+        // starts a wait, which the next pass repairs; it is no wall.
+        const fault = tab?.status === "complete" && isServiceProviderFaultTab(tab);
+        if (url && findByJob(this.store, jobID) === job && (idp || fault ||
             (tab.status === "complete" && url.startsWith("https://") && !isNonLandingURL(url, job.ezproxy_origin)))) {
           if (running === undefined) {
             const pause = await this.requestSystemPause();
@@ -6532,7 +6677,7 @@ export class Bridge {
           if (!running) return;
           // The ticket may have reached the article or a publisher form
           // during sleep. Only an actual wall starts a second wait.
-          const page = idp ? undefined : await this.signInPage(job.tab_id);
+          const page = idp || fault ? undefined : await this.signInPage(job.tab_id);
           if (!idp) {
             const live = await this.within(this.deps.tabs.get(job.tab_id), AGENT_V2_CALL_MS, undefined);
             if (live?.url !== url || live.status !== "complete") continue;
@@ -6540,8 +6685,9 @@ export class Bridge {
           if (findByJob(this.store, jobID) !== job || this.staleRecoveryEpochs.get(jobID) !== epoch ||
               !this.hasCurrentHello() || !this.holderRole() || !this.hasDelegatedAuthority(job) ||
               this.agentLoops.has(jobID)) continue;
-          if (idp || page?.gate === "credentials_required" || this.pageShowsCredentialField(page, url, job.ezproxy_origin))
-            await this.enterSignInWait(jobID, job.tab_id, true, url, tab.status === "complete", true);
+          if (idp || fault || page?.gate === "credentials_required" || this.pageShowsCredentialField(page, url, job.ezproxy_origin))
+            await this.enterSignInWait(jobID, job.tab_id, true, url, !fault && tab.status === "complete", true,
+              this.deps.now(), !fault);
           else if (!isProxyLogin(job, url) && !tab.pendingUrl) {
             // An untouched route may still show its initial destination.
             // Without a previous wait require a readable, settled result.
@@ -6560,23 +6706,33 @@ export class Bridge {
       }
       if (job.signin_reissue !== undefined) this.signInEvent(this.reissueSignInRoute(jobID));
       if (job.status !== "auth_pending" || this.agentLoops.has(jobID)) continue;
-      const deadPageOwed = job.signin_dead_reissued !== true;
+      // The one re-issue is spent, or the attempt budget refuses it
+      // (reissueDeadSignInPage).
+      const deadPageOwed = job.signin_dead_reissued !== true &&
+        (job.signin_progress_at !== undefined || this.authAttemptsFor(jobID) < MAX_AUTH_ATTEMPTS);
       // A child has no route of its own to reissue. Never navigate its
       // opener to repair it; inspect the child for explicit failure instead.
       const pageTab = this.signInPageTabs.get(jobID) ?? job.tab_id;
-      const checkFailure = (job.signin_dead_reissued || pageTab !== job.tab_id) && !job.signin_unconfirmed &&
-        this.effectGovernorOwner?.jobID !== `signin-dead:${jobID}` && job.signin_progress_at !== undefined &&
-        this.deps.now() - job.signin_progress_at >= SIGN_IN_SETTLE_MS;
-      if (job.signin_settle_owed !== true && !deadPageOwed && !job.signin_idp_wait && !job.signin_form_wait && !checkFailure) continue;
+      const stoodMs = signInStoodMs(job, this.deps.now());
+      const checkFailure = (!deadPageOwed || pageTab !== job.tab_id) && !job.signin_unconfirmed &&
+        this.effectGovernorOwner?.jobID !== `signin-dead:${jobID}` && stoodMs >= SIGN_IN_SETTLE_MS;
+      if (job.signin_settle_owed !== true && !deadPageOwed && !job.signin_idp_wait && !job.signin_form_wait && !checkFailure &&
+          !job.signin_route_ended) continue;
       // A check whose timer still runs in this worker needs no second one.
       if (this.signInSettles.has(pageTab)) continue;
       const tab = await this.within(this.deps.tabs.get(pageTab), AGENT_V2_CALL_MS, undefined);
       if (tab?.url === undefined) continue;
-      // Only the page that says the request is stale: any other identity
+      // A report can be lost with its connection. The page is read again, so
+      // a sign-in begun meanwhile is never reported as ended.
+      if (job.signin_route_ended && job.signin_unconfirmed && this.signInEndedReports.get(jobID) !== this.port &&
+          await this.signInDeadEnd(job, tab.url)) this.reportSignInEnded(job, tab.url);
+      const idp = isAuthenticationURL(tab.url, job.ezproxy_origin);
+      const fault = isServiceProviderFaultTab(tab);
+      // Only a page whose title proves it terminal: any other identity
       // provider page may be one the person is using.
-      const staleRequest = pageTab === job.tab_id && deadPageOwed && tab.status !== "loading" && isAuthenticationURL(tab.url, job.ezproxy_origin) &&
-        isStaleRequestTab(tab) && !this.staleRecoveryInFlightEpochs.has(jobID);
-      let missedReturn = (job.signin_idp_wait || job.signin_form_wait) && tab.status === "complete" &&
+      const terminal = pageTab === job.tab_id && deadPageOwed && tab.status !== "loading" &&
+        (fault || (idp && isStaleRequestTab(tab))) && !this.staleRecoveryInFlightEpochs.has(jobID);
+      let missedReturn = !fault && (job.signin_idp_wait || job.signin_form_wait) && tab.status === "complete" &&
         tab.url.startsWith("https://") && !isNonLandingURL(tab.url, job.ezproxy_origin);
       // The form this wait began on has a landing's address. Only a page read
       // without a prompt shows that the form is gone.
@@ -6585,9 +6741,16 @@ export class Bridge {
         missedReturn = page !== undefined && !signInPagePrompts(page, tab.url, job.ezproxy_origin) &&
           !signInPageChallenged(page, tab.url) && !signInPageRelays(page);
       }
-      const failedRetry = checkFailure && tab.status === "complete" &&
-        isAuthenticationURL(tab.url, job.ezproxy_origin);
-      if (job.signin_settle_owed !== true && !staleRequest && !missedReturn && !failedRetry) continue;
+      const failedRetry = checkFailure && tab.status === "complete" && (fault || idp);
+      // A page no settle check decides, such as the redirector's own error. Its
+      // address proves neither a return nor a sign-in.
+      const undecided = job.signin_settle_owed !== true && !missedReturn && tab.status === "complete" &&
+        !tab.pendingUrl && !fault && !idp;
+      const stood = undecided && !job.signin_unconfirmed && stoodMs >= SIGN_IN_UNDECIDED_MS;
+      // A page that no longer holds the institution can ask for credentials
+      // without a navigation.
+      const recheck = undecided && job.signin_unconfirmed === true;
+      if (job.signin_settle_owed !== true && !terminal && !missedReturn && !failedRetry && !stood && !recheck) continue;
       if (running === undefined) {
         const pause = await this.requestSystemPause();
         running = pause.ok && !pause.paused;
@@ -6597,9 +6760,14 @@ export class Bridge {
       if (current?.status !== "auth_pending" || current.auth_started_ms !== job.auth_started_ms ||
         (this.signInPageTabs.get(jobID) ?? current.tab_id) !== pageTab || this.signInSettles.has(pageTab) ||
         this.agentLoops.has(jobID) || !this.hasDelegatedAuthority(current) || !this.hasCurrentHello() || !this.holderRole()) continue;
-      if (staleRequest) await this.reissueDeadSignInPage(job, pageTab, tab.url);
-      else if (failedRetry) {
+      if (terminal) await this.reissueDeadSignInPage(job, pageTab, tab.url);
+      else if (failedRetry || stood) {
         if (current === job) await this.releaseFailedSignIn(job, tab.url);
+      } else if (recheck) {
+        const page = await this.signInPage(pageTab);
+        if (findByJob(this.store, jobID) === current &&
+            (page?.gate === "credentials_required" || this.pageShowsCredentialField(page, tab.url, job.ezproxy_origin)))
+          await this.confirmSignInWait(current);
       } else await this.onSignInCommit(pageTab, tab.url, signInLandingBound(job));
     }
   }
@@ -16481,6 +16649,7 @@ export class Bridge {
             "handoff_queue_yield_v1",
             PERMISSION_YIELD_FEATURE,
             QUEUE_HOLD_FEATURE,
+            HANDOFF_ROUTE_ENDED_FEATURE,
           ],
         },
         undefined,
@@ -16818,6 +16987,7 @@ export class Bridge {
     this.federatedReDriven.delete(jobID);
     this.resolverRedriveRetryTimers.delete(jobID);
     this.signInPageTabs.delete(jobID);
+    this.signInEndedReports.delete(jobID);
     this.signInReturnLandings.delete(jobID);
     this.earlyLandings.delete(jobID);
     this.wallRenewedAt.delete(jobID);
@@ -18084,9 +18254,10 @@ export class Bridge {
     // auth_returned two seconds after its route and nothing when the
     // operator signed in eight minutes later. `auth_pending` is the durable
     // record of the wall; the latched wall_observed covers a status another
-    // path has already advanced.
+    // path has already advanced. A wait that met only a service provider's
+    // error page (`signin_unannounced`) met no wall.
     if (
-      job.status === "auth_pending" ||
+      (job.status === "auth_pending" && job.signin_unannounced !== true) ||
       this.hasLatchedObservation(job.job_id, job.tab_id, "wall_observed")
     ) {
       void this.emitClaimObservation(job.job_id, job.tab_id, "auth_returned", true);
@@ -21778,12 +21949,14 @@ export class Bridge {
     // page papio most needs to recognize was the one it could silently miss.
     if (change.status === "complete" || change.title !== undefined) {
       const failure = detectAuthFailure(url, tab.title);
+      const fault = isServiceProviderFaultTab({ ...tab, url });
       if (failure !== undefined) {
         // Surface every recognized IdP failure. Only a terminal stale-request
         // signature is safe to navigate away from; password recovery and retry
-        // forms must remain where the human can use them.
+        // forms must remain where the human can use them. A service provider's
+        // exception page has nothing for the human, so it takes no focus.
         const surfacedEpoch = this.staleRecoverySurfacedEpochs.get(job.job_id);
-        if (surfacedEpoch !== staleRecoveryEpoch) {
+        if (!fault && surfacedEpoch !== staleRecoveryEpoch) {
           this.staleRecoverySurfacedEpochs.set(job.job_id, staleRecoveryEpoch);
           this.authFailureSurfaced.add(job.job_id);
           await this.surfaceWorkTab(job.tab_id);
@@ -21806,6 +21979,22 @@ export class Bridge {
         ) {
           return;
         }
+      }
+      // A service provider's exception page is no landing, whatever its host,
+      // and no wall, so the daemon hears of none. Its route gets the one
+      // re-issue at once; recoverSignInWaits retries that and ends the hold.
+      if (fault && (job.status === "auth_pending" || (job.requires_auth === true && !job.download_initiated &&
+          (job.status === "accepted" || job.status === "awaiting_download")))) {
+        if (tab.status === "loading") return;
+        if (job.status !== "auth_pending") {
+          // The route's first page. Charge each such wait: it has no progress
+          // yet, so only the attempt budget bounds its re-issue.
+          await this.chargeAuthAttempt(job.job_id, tabID);
+          await this.enterSignInWait(job.job_id, tabID, true, url, false, true, this.deps.now(), false);
+        }
+        const waiting = findByJob(this.store, job.job_id);
+        if (waiting?.status === "auth_pending") await this.reissueDeadSignInPage(waiting, tabID, url);
+        return;
       }
       // A waiting tab on a terminal identity-provider page (a stale request or
       // named error) that the re-drive above did not handle (it needs the
@@ -21841,6 +22030,7 @@ export class Bridge {
     // provider page, such as a refusal or an organisation chooser, and
     // classification (the article agent) reads it.
     const loginPath = isSignInPathURL(url, job.ezproxy_origin);
+    const pageChanged = change.status !== undefined || change.url !== undefined || change.title !== undefined;
     const returning = job.auth_started_ms !== undefined && job.signin_route_at !== undefined;
     const resolver = job.requires_auth && (location.origin === this.jobInstitutionOrigin(job) ||
       !!proxyPublisher(location, job.ezproxy_origin));
@@ -22044,13 +22234,15 @@ export class Bridge {
       // Only an identity-provider page, or a page that shows a credential
       // field, starts a sign-in wait. Loading an unregistered provider is
       // ordinary navigation, not an IdP visit.
-      if (authURL || credentialSignIn) await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled, false, observedAt);
+      // A favicon, a tab group or a discard changes no page: such an event
+      // must not take the institution back for a dead sign-in page.
+      if ((authURL && pageChanged) || credentialSignIn) await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled, false, observedAt);
       return;
     }
     // The offer names its EZproxy as a provider host, so the proxy's own login
     // form is "on the provider". It is still a sign-in: wait for the person. A
     // rejected password posts back to `/login` without the destination.
-    if ((job.ezproxy_origin && authURL) || credentialSignIn) {
+    if ((job.ezproxy_origin && authURL && pageChanged) || credentialSignIn) {
       await this.enterSignInWait(job.job_id, tabID, true, url, documentSettled, false, observedAt);
       return;
     }
@@ -22227,6 +22419,11 @@ export class Bridge {
     const epoch = this.staleRecoveryEpochs.get(job.job_id);
     const tab = await this.within(this.deps.tabs.get(tabID), AGENT_V2_CALL_MS, undefined);
     if (tab?.url === undefined) return;
+    if (isServiceProviderFaultTab(tab)) {
+      // No return and no sign-in page: the re-issue and the release decide.
+      await this.noteSignInSettleOwed(job.job_id, false);
+      return;
+    }
     if (isNonLandingURL(tab.url, job.ezproxy_origin)) {
       const idp = isAuthenticationURL(tab.url, job.ezproxy_origin);
       await this.noteSignInSettleOwed(job.job_id, false, idp ? { signin_idp_wait: true } : {});
@@ -22310,7 +22507,9 @@ export class Bridge {
     this.signInSettles.delete(tabID);
     const started = job.auth_started_ms ?? this.deps.now();
     const elapsed = Math.max(0, this.deps.now() - started);
-    this.deliverySessionEvidence.set(jobID, "fresh_auth");
+    // No sign-in page stood in this wait, so its landing proves no sign-in.
+    const announced = (job as SessionJob).signin_unannounced !== true;
+    if (announced) this.deliverySessionEvidence.set(jobID, "fresh_auth");
     this.authReturnsInFlight.add(tabID);
     try {
       await this.update((s) =>
@@ -22323,7 +22522,8 @@ export class Bridge {
           ...({ signin_observed_at: landedAfter, signin_route_at: undefined, signin_progress_at: undefined,
             signin_dead_reissued: undefined, signin_cookies_cleared: undefined,
             signin_unconfirmed: undefined, signin_idp_wait: undefined, signin_form_wait: undefined, signin_repeat: undefined,
-            signin_settle_owed: undefined, signin_reissue: undefined } satisfies Partial<SessionJob>),
+            signin_settle_owed: undefined, signin_reissue: undefined,
+            signin_route_ended: undefined, signin_unannounced: undefined } satisfies Partial<SessionJob>),
         }),
       );
     } catch (error) {
@@ -22333,7 +22533,7 @@ export class Bridge {
     // onRemoved consumes this marker synchronously, before its first await.
     // A close during persistence wins over the stale provider landing.
     if (!this.authReturnsInFlight.delete(tabID)) return false;
-    if (this.send("auth_returned", { elapsed_ms: elapsed }, jobID) && pass &&
+    if (announced && this.send("auth_returned", { elapsed_ms: elapsed }, jobID) && pass &&
         pass.returnedAt === undefined && this.currentSignInPass(pass)) {
       pass.tabID = tabID;
       pass.returnedAt = this.deps.now();
@@ -22349,7 +22549,7 @@ export class Bridge {
     // whose drive is still live is unchanged.
     await this.resumeHandoffAfterManual(jobID, true);
     this.noteSignInReturned(jobID);
-    this.emitSessionEvidence("auth_returned", this.jobInstitutionOrigin(job));
+    if (announced) this.emitSessionEvidence("auth_returned", this.jobInstitutionOrigin(job));
     await this.recollapseHandoffGroup(job.tab_id);
     await this.wakeSignInSiblings(this.jobInstitutionOrigin(job), jobID);
     return true;
@@ -24939,7 +25139,7 @@ export class Bridge {
       // so a sibling that holds either one is busy; that does not make this
       // attempt stale. Measured 2026-09-23 on job_6137e775227b19bb52eb79bf5d: a
       // SAGE chapter back from a sign-in hop stopped here as "stale" while
-      // sibling UNE drives were active, and the daemon never saw a start. Wait
+      // sibling library drives were active, and the daemon never saw a start. Wait
       // within this attempt's own deadline. Never hold the slot while the lease
       // is busy: the lease holder can need the slot to finish.
       for (;;) {
@@ -25331,7 +25531,7 @@ export class Bridge {
     const children = new Set<number>();
     // What each observation showed the model (agentV2View): the tab, the
     // host and path, and the view.
-    type View = { tabID: number; place: string; content: string; controls: AgentControlV2[] };
+    type View = { tabID: number; place: string; type: string; content: string; controls: AgentControlV2[] };
     const changedView = (before: View, after: View): string => {
       const delta = after.controls.length - before.controls.length;
       const changes: string[] = [];
@@ -25385,6 +25585,22 @@ export class Bridge {
     // dispatched action may change what the server returns, so each one
     // frees them.
     const failedSaves = new Set<string>();
+    // One second question for a `blocked other` that leaves a way to the
+    // file unused, apart from the sign-in re-checks.
+    let otherRechecked = false;
+    // The ways to the file, by wayKey, that an action of this attempt used,
+    // and the ones whose content was read. The executor's own read (see
+    // unreadFile) takes neither a file already read nor a revision twice.
+    const triedWays = new Set<string>();
+    const readWays = new Set<string>();
+    const executorReads = new Set<string>();
+    // Whether the bound document was reached by the tab's initial route or a
+    // link that names the work, and the same for where the last action leads.
+    // A PDF whose address names no DOI is the work's only then.
+    let onWorkRoute = true;
+    let toWorkRoute = true;
+    // The document, by wayKey, that the model's last decision waited on.
+    let waitedOn: string | undefined;
     let correctedDone = false;
     // Until the first dispatched action, every read must show the record that
     // the resolver scan confirmed. An action may then lead anywhere.
@@ -25457,6 +25673,37 @@ export class Bridge {
         ? { ...current, agent_fallback_pending_until: until } as ActiveJob : current) }
       : store);
     const downloadNamed = (control: { label: string; pdf?: boolean }) => control.pdf === true || /\b(?:pdf|download)\b/i.test(control.label);
+    // A way to the file on the observed page: a link's address, another
+    // control's page and label, or, without an id, the document itself.
+    // Control ids and revisions change on a rerender; these do not.
+    const wayKey = (id?: string): string => {
+      const control = id === undefined ? undefined : view?.controls.find(entry => entry.id === id);
+      return control?.href ?? `${view?.place ?? ""} ${id === undefined ? view?.type ?? "" : control?.label ?? ""}`;
+    };
+    // The tab's own document is the work's file, or stands at its address.
+    // Never another DOI, a supplement or a part.
+    const tabShowsWork = (page: { content_type: string; path: string }): boolean => {
+      const pdf = page.content_type === "application/pdf";
+      if (!pdf && !AGENT_V2_PDF_PATH.test(page.path)) return false;
+      const { work, aside } = agentV2Address(page.path, doi);
+      return !aside && (work === "own" || (work === undefined && pdf && onWorkRoute));
+    };
+    const untriedWay = ({ page, controls }: AgentObservationV2): string | undefined => {
+      if (tabShowsWork(page) && !triedWays.has(wayKey()))
+        return `blocked other -> this ${page.content_type === "application/pdf" ? "tab shows a PDF" : "address is a PDF address"}. Try save_pdf without a control.`;
+      const ways = controls.filter(control => agentV2LeadsToFile(control, doi, title) && !triedWays.has(wayKey(control.id)));
+      const way = agentV2WorkFile(ways, doi, title) ?? ways.find(control => control.pdf === true) ?? ways[0];
+      return way && `blocked other -> untried: control ${way.id} "${agentV2Text(way.label, 60)}". ${
+        way.role === "link" ? "Try save_pdf or open on it." : "Try a click on it."}`;
+    };
+    // The file the executor reads itself when the model gives up beside it:
+    // the tab's own document, else the one PDF link that names the work.
+    const unreadFile = ({ revision, page, controls }: AgentObservationV2): AgentActionV2 | undefined => {
+      if (this.deps.offscreen === undefined || this.deps.runtimeSendMessage === undefined || executorReads.has(revision)) return undefined;
+      if (tabShowsWork(page) && !readWays.has(wayKey())) return { kind: "save_pdf" };
+      const file = agentV2WorkFile(controls, doi, title);
+      return file === undefined || readWays.has(wayKey(file.id)) ? undefined : { kind: "save_pdf", control: file.id };
+    };
     const watch: AgentV2Watch = {
       tabID: bound.tabID,
       committed: (details) => {
@@ -25908,6 +26155,7 @@ export class Bridge {
           ...(action.control === undefined ? {} : { id: action.control, revision }) }, ms);
         if (pageTimedOut) return stopAt("page_binding_failed");
         if (operatorNavigated || !authorized()) return false;
+        if (begin !== undefined && (begin.ok || begin.reason !== "stale")) readWays.add(wayKey(action.control));
         if (this.deps.now() >= until) return failedRead("the PDF took too long to read", true);
         if (begin?.ok === true && "effect" in begin && begin.effect === "download") return await downloadFile(begin.url, "save_pdf", revision);
         if (begin?.ok !== true || !("is_pdf" in begin)) {
@@ -26075,6 +26323,12 @@ export class Bridge {
           return stopAt("authority_lost");
       }
     };
+    const readFile = (file: AgentActionV2, observation: AgentObservationV2): Promise<boolean> => {
+      executorReads.add(observation.revision);
+      triedWays.add(wayKey(file.control));
+      acted = { key: progress.key(file, observation.controls, ""), kind: file.kind };
+      return dispatch(file, observation);
+    };
     try {
       this.agentV2Watches.set(token, watch);
       // The persisted latch holds only the daemon tuple. A restarted worker
@@ -26192,7 +26446,7 @@ export class Bridge {
         navigating = undefined;
         const where = bound.url === undefined ? "" : `${bound.url.hostname}${bound.url.pathname}`;
         const { page: location, text, controls, content } = agentV2View(observed);
-        const seen: View = { tabID: bound.tabID, place: where, content, controls };
+        const seen: View = { tabID: bound.tabID, place: where, type: location.content_type, content, controls };
         // A redirect or stale reply can change the view without dispatching
         // an action. Its old control positions no longer identify this page.
         if (view && (seen.tabID !== view.tabID || seen.place !== view.place || seen.content !== view.content)) {
@@ -26209,6 +26463,7 @@ export class Bridge {
             : seen.content !== before.content ? changedView(before, seen) : "no page change"}`);
           pending = undefined;
         }
+        if (view && (seen.tabID !== view.tabID || seen.place !== view.place || seen.type !== view.type)) onWorkRoute = toWorkRoute;
         view = seen;
         backRequested = false;
         if (observed.gate !== undefined) {
@@ -26306,6 +26561,18 @@ export class Bridge {
           }
           continue;
         }
+        // A wait on a PDF with nothing to act on brings nothing: read it now.
+        // An HTML document at the file's address gets one wait first, for a
+        // page that is still loading or starts its own download.
+        const waitedBefore = waitedOn === wayKey();
+        waitedOn = action.kind === "wait" ? wayKey() : undefined;
+        if (action.kind === "wait" && (location.content_type === "application/pdf" || waitedBefore) && controls.every(control => control.disabled)) {
+          const file = unreadFile(observation);
+          if (file !== undefined) {
+            if (!(await readFile(file, observation))) return;
+            continue;
+          }
+        }
         if (action.kind === "wait" && waits >= AGENT_V2_REPEAT_LIMIT) {
           if (receipt()) continue;
           stopAt("budget_exhausted", "failed", undefined, { detail: AGENT_V2_WAIT_DETAIL });
@@ -26351,6 +26618,21 @@ export class Bridge {
             stopAt("model_blocked", "sign_in", blocked, { unconfirmed: true });
             return;
           }
+          if (blocker === "other") {
+            const untried = otherRechecked ? undefined : untriedWay(observation);
+            if (untried !== undefined) {
+              otherRechecked = true;
+              record(untried);
+              continue;
+            }
+            const file = unreadFile(observation);
+            if (file !== undefined) {
+              if (!(await readFile(file, observation))) return;
+              continue;
+            }
+            stopAt("model_blocked", AGENT_V2_BLOCKER_FOLLOW_UP.other, blocked, { detail: agentV2OtherDetail(tabShowsWork(location), controls, doi, title) });
+            return;
+          }
           stopAt("model_blocked", AGENT_V2_BLOCKER_FOLLOW_UP[blocker], blocked);
           return;
         }
@@ -26373,6 +26655,11 @@ export class Bridge {
         }
         acted = { key: chosen, kind: action.kind };
         waited = action.kind === "wait";
+        if (action.kind === "click" || action.kind === "open" || action.kind === "save_pdf") triedWays.add(wayKey(action.control));
+        if (action.kind !== "wait" && action.kind !== "scroll" && action.kind !== "done" && action.kind !== "save_pdf") {
+          const target = controls.find(control => control.id === action.control);
+          toWorkRoute = target !== undefined && agentV2IsWorkFile(target, doi, title);
+        }
         if (!(await dispatch(action, observation))) return;
       }
     } finally {

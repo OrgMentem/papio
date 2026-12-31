@@ -2304,7 +2304,7 @@ func TestClaimObservationCloseFramesCarryNoRawMaterial(t *testing.T) {
 // job_9f8bec30da97267aa9a7d89462, an open-access ChemRxiv preprint offered as
 // oa:doi.org with requires_auth false, was refused
 // "another sign-in for this institution is in progress" roughly twice a second
-// while it held a claim at une.primo.exlibrisgroup.com. Every candidate is
+// while it held a claim at example.primo.exlibrisgroup.com. Every candidate is
 // minted institutional and FocusHandoffs selects on the action kind, which is
 // openurl_handoff for both routes, so the bind could not tell them apart.
 //

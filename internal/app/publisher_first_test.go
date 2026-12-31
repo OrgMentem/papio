@@ -10,12 +10,12 @@ import (
 	"papio/internal/protocol"
 )
 
-// A packaged publisher adapter drives these DOIs from doi.org, while the UNE
+// A packaged publisher adapter drives these DOIs from doi.org, while the library
 // Primo route lands on the journal homepage (measured 2026-09-23 on AJP:
 // identity_missing through Primo, 3/3 successes through retry-publisher).
 // The first offer is therefore the DOI; the Primo route stays the fallback.
 func TestExhaustedCandidatesOffersPublisherFirstForPackagedDOIPrefix(t *testing.T) {
-	const primo = "https://une.primo.exlibrisgroup.com/nde/openurl?institution=61UNE_INST&vid=61UNE_INST:61UNE_NDE"
+	const primo = "https://example.primo.exlibrisgroup.com/nde/openurl?institution=61EXA_INST&vid=61EXA_INST:61EXA_NDE"
 	for _, tc := range []struct {
 		name, doi, want string
 	}{
@@ -28,10 +28,10 @@ func TestExhaustedCandidatesOffersPublisherFirstForPackagedDOIPrefix(t *testing.
 			ctx := context.Background()
 			svc, jobs := newTestService(t)
 			svc.Config.AccessMode = config.ModeDelegated
-			svc.Config.Browser.Resolvers = map[string]config.Institution{"une": {OpenURLBase: primo}}
+			svc.Config.Browser.Resolvers = map[string]config.Institution{"example": {OpenURLBase: primo}}
 			id, err := svc.Submit(ctx, protocol.WorkRequest{
 				SchemaVersion: protocol.WorkRequestSchemaVersion, RequestID: "wr_publisher_first",
-				Identifiers: &protocol.Identifiers{DOI: tc.doi}, DesiredVersion: "any", Resolver: "une",
+				Identifiers: &protocol.Identifiers{DOI: tc.doi}, DesiredVersion: "any", Resolver: "example",
 			})
 			if err != nil {
 				t.Fatal(err)

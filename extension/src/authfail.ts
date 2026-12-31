@@ -15,6 +15,20 @@ export function ezproxyRefused(text: readonly string[]): boolean {
 const STALE_MARKERS = ["stale", "expired", "assertion"];
 const ERROR_MARKERS = ["error", "unauthorized", "denied"];
 
+/** The whole title is one exception class of the Shibboleth service provider
+ * (`shibsp`, `opensaml` with its nested namespaces, `xmltooling`). The words
+ * around a class name in an article's title keep it from matching. */
+const SERVICE_PROVIDER_EXCEPTION = /^(?:shibsp|opensaml(?:::[a-z]\w*)*|xmltooling)::[A-Z]\w*Exception$/;
+
+/** The error page of a publisher's Shibboleth service provider. It stands on
+ * the publisher's own host, often one papio cannot read, and it offers nothing
+ * to do. Measured 2026-12-31: `shibsp::ConfigurationException` after a sign-in
+ * the identity provider had accepted, on an address that worked a run earlier.
+ * It says nothing about the identity provider's session. */
+export function isServiceProviderFault(url: string, title: string | undefined): boolean {
+  return title !== undefined && url.startsWith("https://") && SERVICE_PROVIDER_EXCEPTION.test(title.trim());
+}
+
 /** True for hosts that are identity-provider / WAYF infrastructure rather
  * than content providers. Deliberately conservative: a publisher page that
  * merely contains the word "error" must never classify. */
@@ -37,7 +51,8 @@ function ownQuery(url: URL): string {
 
 /**
  * Classify a completed handoff-tab navigation as an SSO failure.
- * Returns undefined for anything that is not clearly an IdP failure page.
+ * Returns undefined for anything that is not clearly the failure page of an
+ * IdP or of a publisher's service provider.
  */
 export function detectAuthFailure(url: string, title: string | undefined): AuthFailureOutcome | undefined {
   let parsed: URL;
@@ -46,6 +61,8 @@ export function detectAuthFailure(url: string, title: string | undefined): AuthF
   } catch {
     return undefined;
   }
+  // Before the marker scan: words in the address must not make it stale.
+  if (isServiceProviderFault(url, title)) return "auth_error";
   const host = parsed.hostname.toLowerCase();
   const path = parsed.pathname.toLowerCase();
   // Elsevier's institutional OAuth handoff can end on this opaque session

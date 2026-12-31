@@ -6080,7 +6080,7 @@ func TestProviderOutcomeRecordsHostWithoutAdapterOrCapture(t *testing.T) {
 	if err := b.recordProviderLatch(ctx, id, &protocol.ProviderOutcomePayload{
 		Outcome: "ui_changed",
 		Detail:  "No source-controlled adapter matched this provider page.",
-		Host:    "une.primo.exlibrisgroup.com",
+		Host:    "example.primo.exlibrisgroup.com",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -6097,7 +6097,7 @@ func TestProviderOutcomeRecordsHostWithoutAdapterOrCapture(t *testing.T) {
 	if err := b.recordProviderLatch(ctx, id, &protocol.ProviderOutcomePayload{
 		Outcome: "ui_changed",
 		Detail:  "A second drive on the same page.",
-		Host:    "une.primo.exlibrisgroup.com",
+		Host:    "example.primo.exlibrisgroup.com",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -6118,7 +6118,7 @@ func TestProviderOutcomeRecordsHostWithoutAdapterOrCapture(t *testing.T) {
 		drifts++
 		latchHost, _ = detail["host"].(string)
 	}
-	if latchHost != "une.primo.exlibrisgroup.com" {
+	if latchHost != "example.primo.exlibrisgroup.com" {
 		t.Fatalf("drift latch host = %q, want the reported host to beat the "+
 			"capture scan's %q", latchHost, "stale.example.edu")
 	}

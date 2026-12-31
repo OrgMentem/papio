@@ -5,6 +5,7 @@ package browser
 import (
 	"context"
 	"log"
+	"maps"
 
 	"papio/internal/job"
 	"papio/internal/protocol"
@@ -23,11 +24,45 @@ type permissionOffer struct {
 // PacingHeld excludes work the holder already owns from unattended focus.
 // A tabless queue entry can still benefit from a focus. A permission park
 // needs a grant, not another focus request. Explicit opens are unaffected.
+//
+// An offer stays in offered after its sign-in route ended on an error page, so
+// that a later cancel still reaches the browser, but the browser runs nothing
+// for it. Such a paper is held only for its hold: an open then would just raise
+// the dead tab. The stored report decides, and it is read only for a paper that
+// memory says is held.
 func (b *Bridge) PacingHeld(id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.focusPending[id] || b.offered[id] && !b.queuedOffers[id] ||
-		b.materializationOffered[id].CandidateID != "" || hasSettledDownload(b.pendingDownloads, id)
+	if b.focusPending[id] || b.materializationOffered[id].CandidateID != "" ||
+		hasSettledDownload(b.pendingDownloads, id) {
+		return true
+	}
+	driving := b.offered[id] && !b.queuedOffers[id]
+	if !driving && !b.routeEnded[id] {
+		return false
+	}
+	ended, lapsed, err := b.jobs.SignInRouteEndedReport(context.Background(), id, b.now())
+	if err != nil {
+		log.Printf("papio: reading the ended sign-in route of %s: %v", id, err)
+		return true
+	}
+	if ended {
+		return !lapsed
+	}
+	delete(b.routeEnded, id)
+	return driving
+}
+
+// noteRouteEnded marks papers whose sign-in route ended for PacingHeld. The
+// caller holds b.mu.
+func (b *Bridge) noteRouteEnded(ids map[string]bool) {
+	if len(ids) == 0 {
+		return
+	}
+	if b.routeEnded == nil {
+		b.routeEnded = map[string]bool{}
+	}
+	maps.Copy(b.routeEnded, ids)
 }
 
 func (b *Bridge) resumePermissionOffer(msg *protocol.BrowserMessage) {

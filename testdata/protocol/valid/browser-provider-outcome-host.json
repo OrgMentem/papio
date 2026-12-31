@@ -7,6 +7,6 @@
   "payload": {
     "outcome": "ui_changed",
     "detail": "No source-controlled adapter matched this provider page.",
-    "host": "une.primo.exlibrisgroup.com"
+    "host": "example.primo.exlibrisgroup.com"
   }
 }

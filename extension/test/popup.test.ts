@@ -2495,7 +2495,7 @@ test("an origin that never landed a decisive verdict resolves to its honest prob
 test("session status lines omit degenerate probe detail and retain real evidence", () => {
   const now = Date.now();
   const defaultOrigin = "https://example.primo.exlibrisgroup.com";
-  const uwaOrigin = "https://onesearch.library.example-college.edu";
+  const collegeOrigin = "https://onesearch.library.example-college.edu";
   const base = {
     enabled: true,
     intervalMinutes: 4,
@@ -2545,7 +2545,7 @@ test("session status lines omit degenerate probe detail and retain real evidence
         dirtySince: null,
       },
       {
-        origin: uwaOrigin,
+        origin: collegeOrigin,
         authenticated: false,
         verdict: "out",
         probeSource: "live_tab",
@@ -2571,7 +2571,7 @@ test("session status lines omit degenerate probe detail and retain real evidence
 test("renders independent multi-origin session rows and targets each sign-in origin", async () => {
   const now = Date.now();
   const defaultOrigin = "https://example.primo.exlibrisgroup.com";
-  const uwaOrigin = "https://onesearch.library.example-college.edu";
+  const collegeOrigin = "https://onesearch.library.example-college.edu";
   const state = {
     enabled: true,
     intervalMinutes: 4,
@@ -2603,7 +2603,7 @@ test("renders independent multi-origin session rows and targets each sign-in ori
         dirtySince: null,
       },
       {
-        origin: uwaOrigin,
+        origin: collegeOrigin,
         authenticated: false,
         verdict: "out" as const,
         probeSource: "live_tab" as const,
@@ -2619,7 +2619,7 @@ test("renders independent multi-origin session rows and targets each sign-in ori
   };
   expect(deriveSessionRows(state)).toEqual([
     expect.objectContaining({ origin: defaultOrigin, action: "signin" }),
-    expect.objectContaining({ origin: uwaOrigin, label: "Signed out or expired", action: "signin" }),
+    expect.objectContaining({ origin: collegeOrigin, label: "Signed out or expired", action: "signin" }),
   ]);
 
   const doc = popupDocument();
@@ -2642,7 +2642,7 @@ test("renders independent multi-origin session rows and targets each sign-in ori
   expect(buttons[0]?.id).toBe(
     "institution-session-action-example-primo-exlibrisgroup-com",
   );
-  expect(targets).toEqual([uwaOrigin]);
+  expect(targets).toEqual([collegeOrigin]);
 });
 
 test("the session blocker requests only its own resolver grant", async () => {
@@ -2783,7 +2783,7 @@ test("a session action stays pending across a repaint", async () => {
 test("a settled session action repaints the row the researcher can see", async () => {
   const now = Date.now();
   const defaultOrigin = "https://example.primo.exlibrisgroup.com";
-  const uwaOrigin = "https://onesearch.library.example-college.edu";
+  const collegeOrigin = "https://onesearch.library.example-college.edu";
   const state = {
     enabled: true,
     intervalMinutes: 4,
@@ -2815,7 +2815,7 @@ test("a settled session action repaints the row the researcher can see", async (
         dirtySince: null,
       },
       {
-        origin: uwaOrigin,
+        origin: collegeOrigin,
         authenticated: false,
         verdict: "out" as const,
         probeSource: "live_tab" as const,

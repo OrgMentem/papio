@@ -132,7 +132,9 @@ jobs:
       - name: Test
         # Race detector on the fast runner only: the daemon and browser bridge
         # are concurrent, and the plain suite structurally cannot see races.
-        run: go test ${RACE:+"$RACE"} ./...
+        # internal/browser takes about 10 minutes under -race on this runner,
+        # which is Go's default limit for one package.
+        run: go test -timeout 20m ${RACE:+"$RACE"} ./...
         env:
           RACE: ${{ matrix.os == 'ubuntu-latest' && '-race' || '' }}
 

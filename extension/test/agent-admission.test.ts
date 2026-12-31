@@ -93,7 +93,7 @@ test("a pending navigation with no readiness reply needs the original live revis
   expect(observationOf(third).history.at(-1)).toContain("not run");
   expect(h.tabs.navigations).toHaveLength(1);
   expect(JSON.stringify(h.frames)).not.toContain("PRIVATE");
-  await h.answer(third, { kind: "blocked", blocker: "other" });
+  await h.answer(third, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -124,7 +124,7 @@ for (const changed of [false, true]) test(`a stale read after a rejected goto ${
     const second = await h.decision(2);
     expect(observationOf(second).revision).toBe(observationOf(first).revision);
     expect(observationOf(second).history).toEqual(["goto -> the page did not load"]);
-    await h.answer(second, { kind: "blocked", blocker: "other" });
+    await h.answer(second, { kind: "blocked", blocker: "not_found" });
     await h.settle();
   }
   expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
@@ -153,7 +153,7 @@ test("a new tab lost before the first read cannot reopen the same link on the un
     referrer: `https://${host}/`, startTime: new Date(h.now()).toISOString(), state: "in_progress" });
   expect(h.job()?.generic_drive_epoch?.in_flight_download_id).toBeUndefined();
   expect(JSON.stringify(h.frames)).not.toContain("PRIVATE");
-  await h.answer(third, { kind: "blocked", blocker: "other" });
+  await h.answer(third, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -172,7 +172,7 @@ test("losing the page reply after a download click cannot dispatch the click twi
   const third = await h.decision(3);
   expect(h.pageCalls.filter(call => call.op === "click")).toHaveLength(1);
   expect(observationOf(third).history.at(-1)).toContain("already tried");
-  await h.answer(third, { kind: "blocked", blocker: "other" });
+  await h.answer(third, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 
@@ -212,7 +212,7 @@ test("an interrupted candidate download hands its permit to the agent, which set
   // The same permit, not a second one.
   expect(h.of("provider_drive_epoch_start_request").map(frame => frame.payload["ordinal"])).toEqual([0, 0]);
   expect(h.downloads.started).toHaveLength(1);
-  await h.answer(first, { kind: "blocked", blocker: "other" });
+  await h.answer(first, { kind: "blocked", blocker: "not_found" });
   expect((await h.settle()).payload).toMatchObject({ ...epoch, outcome: "unknown" });
   expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
 });
@@ -321,7 +321,7 @@ for (const answer of ["empty", "exception"] as const)
     const first = await firstDecision(h);
     expect(observationOf(first).controls.some(c => c.label === "Download PDF")).toBe(true);
     expect(outcomes(h)).toEqual([]);
-    await h.answer(first, { kind: "blocked", blocker: "other" });
+    await h.answer(first, { kind: "blocked", blocker: "not_found" });
     await h.settle();
   });
 
@@ -352,7 +352,7 @@ for (const pass of ["adapter", "generic", "generic revalidation"] as const)
     expect(h.downloads.started).toHaveLength(0);
     expect(outcomes(h)).toEqual([]);
     expect(h.of("provider_drive_epoch_start_request")).toHaveLength(1);
-    await h.answer(first, { kind: "blocked", blocker: "other" });
+    await h.answer(first, { kind: "blocked", blocker: "not_found" });
     await h.settle();
     expect(h.of("provider_drive_epoch_result_request")).toHaveLength(1);
   });
@@ -431,7 +431,7 @@ test("a configured account route that already ran leaves a publisher chooser for
   const first = await firstDecision(h);
   expect(h.tabs.navigations).toEqual([]);
   expect(outcomes(h)).toEqual([]);
-  await h.answer(first, { kind: "blocked", blocker: "other" });
+  await h.answer(first, { kind: "blocked", blocker: "not_found" });
   await h.settle();
 });
 

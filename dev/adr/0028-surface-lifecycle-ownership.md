@@ -360,6 +360,46 @@ Consequences, by owner:
 
    A code prompt or a request for phone approval keeps the wait open.
 
+   *Amended 2026-12-31, error pages of the publisher's sign-in server:* a
+   publisher's Shibboleth server can fail after the identity provider
+   succeeds. Its error page shows an exception name such as
+   `shibsp::ConfigurationException` as the title and offers nothing to do.
+   In a live run one such page held four other papers for six minutes. The
+   same address had worked in the run before.
+
+   That title proves the failure, even if *papio* cannot read the page.
+   *papio* retries the route once in the same tab and clears no cookies. If
+   the page fails again, the paper keeps its tab and its open action, and
+   the browser stops holding back the other papers of the institution. The
+   same now applies when a stale request returns after the retry.
+
+   The browser then sends the daemon `handoff_outcome` with `route_ended`,
+   if both sides and the native host support `handoff_route_ended_v1`. The
+   daemon parks the paper's claim and frees the institution's sign-in if this
+   paper held it. It also closes the login gate, so the paced drive goes on,
+   unless another paper is still signing in there. Without the feature, the
+   daemon keeps the sign-in until its own deadline.
+
+   The daemon accepts the report only from the current browser session. The
+   browser repeats it after a reconnect if the page still stands. For up to
+   30 minutes after a report, the daemon does not offer the failed paper
+   again by itself, unless a sign-in succeeds first. In that time,
+   `papio actions open` brings the paper's tab forward. After it, an open
+   starts a new route. So does the paced drive, after its usual backoff for
+   the paper.
+
+   An error page can also be the first page of a route. The browser then
+   reports no sign-in and no return to the daemon until a sign-in page
+   appears. A sign-in that other papers already share stays shared.
+
+   Another page stops holding them back after 60 seconds without a
+   navigation, but only if *papio* can read it and it names a failure. It
+   must not stand on an identity provider's address or on the library's own
+   proxy. A button, a form field, a visible frame, a sign-in prompt, a
+   challenge or a redirect notice keeps the hold. If a sign-in page or a
+   credential field appears in that tab later, the browser holds the other
+   papers back again and tells the daemon.
+
    *Amended 2026-12-11, second note:* that one re-issue failed again, because
    an identity provider whose own session cookie is old answers every later
    sign-in with the same stale page until that host's cookies go. Immediately

@@ -2303,21 +2303,21 @@ test("marker collection ignores logout text in scripts, styles, templates, and a
 
 test("popup check probes a live tab for a second known resolver origin", async () => {
   const defaultOrigin = "https://resolver.example.edu";
-  const uwaOrigin = "https://onesearch.library.example-college.edu";
+  const collegeOrigin = "https://onesearch.library.example-college.edu";
   const h = makeHarness(4, undefined, {
     latestOpenURL: `${defaultOrigin}/openurl`,
-    knownOrigins: [defaultOrigin, uwaOrigin],
+    knownOrigins: [defaultOrigin, collegeOrigin],
   });
   await h.manager.init();
-  const uwaTab = { id: 43, url: `${uwaOrigin}/account` };
-  h.tabs.seed(uwaTab);
-  h.tabs.resolverTabs.push(uwaTab);
+  const collegeTab = { id: 43, url: `${collegeOrigin}/account` };
+  h.tabs.seed(collegeTab);
+  h.tabs.resolverTabs.push(collegeTab);
   const inspected: number[] = [];
   h.api.scripting = {
     executeScript: async ({ target }) => {
       inspected.push(target.tabId);
       return [{
-        result: target.tabId === uwaTab.id
+        result: target.tabId === collegeTab.id
           ? [{ text: "Sign out", label: "" }]
           : [],
       }];
@@ -2326,8 +2326,8 @@ test("popup check probes a live tab for a second known resolver origin", async (
 
   await h.manager.probeForeground();
 
-  expect(inspected).toContain(uwaTab.id);
-  expect(h.manager.getOriginSnapshots().find((snapshot) => snapshot.origin === uwaOrigin)).toMatchObject({
+  expect(inspected).toContain(collegeTab.id);
+  expect(h.manager.getOriginSnapshots().find((snapshot) => snapshot.origin === collegeOrigin)).toMatchObject({
     verdict: "in",
     authenticated: true,
     probeSource: "live_tab",
