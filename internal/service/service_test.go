@@ -145,7 +145,7 @@ func TestLaunchdAgentRestartsOnlyAfterFailure(t *testing.T) {
 		"<key>Label</key>\n\t<string>com.orgmentem.papio</string>",
 		"<key>RunAtLoad</key>\n\t<true/>",
 		"<key>SuccessfulExit</key>\n\t\t<false/>",
-		"<key>ProcessType</key>\n\t<string>Background</string>",
+		"<key>ProcessType</key>\n\t<string>Interactive</string>",
 	} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("plist lacks %q", want)
