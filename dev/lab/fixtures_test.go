@@ -78,7 +78,7 @@ func TestSmallPaperRejected(t *testing.T) {
 const doiPrefix = "10.9999/lab."
 
 var fixtureHosts = map[string]bool{"resolver.test:443": true, "publisher.test:443": true, "idp.test:443": true, "ungranted.test:443": true,
-	"proxy.test:443": true, "publisher-test.proxy.test:443": true}
+	"proxy.test:443": true, "publisher-test.proxy.test:443": true, gatewayHost + ":443": true}
 
 func newFixture(name string, i int) *fixture {
 	doi := fmt.Sprintf("%s%s%02d", doiPrefix, name, i)

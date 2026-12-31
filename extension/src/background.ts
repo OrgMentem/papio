@@ -293,7 +293,7 @@ import {
 import {
   checkSignInReissue,
   clearSignInReissue,
-  isServiceProviderFaultTab,
+  isSignInFaultTab,
   isSignInStepURL,
   isStaleRequestTab,
   isTerminalSignInTab,
@@ -477,6 +477,8 @@ const CHALLENGE_CONFIRM_MS = 8_000;
  * exactly once, late enough for the bounded DOM marker probe to see it. */
 const OPENATHENS_ERROR_RECHECK_MS = 1_500;
 const OPENATHENS_LOGIN_HOST = "login.openathens.net";
+/** A DOI route's first host. It redirects to every publisher and names none. */
+const DOI_RESOLVER_HOST = "doi.org";
 const OPENATHENS_ERROR_TITLE = "Error | OpenAthens";
 const PROVIDER_MULTI_LABEL_SUFFIXES: Record<string, true> = {
   "ac.uk": true,
@@ -6230,24 +6232,25 @@ export class Bridge {
     await this.update((s) => patchJob(s, job.job_id, progress as Partial<ActiveJob>));
   }
 
-  /** Whether the waiting page is a dead end, not a sign-in step: a terminal
-   * error that a fresh route did not cure (signInPageReplaceable; a terminal
-   * title needs no readable page), or a readable page off the identity
-   * provider that has named a failure for SIGN_IN_UNDECIDED_MS and shows no
-   * frame and no field. The library proxy's own pages stay with its login
-   * check (handleProxyLogin): a second factor stands there too. */
+  /** Whether the waiting page is a dead end, not a sign-in step: a page whose
+   * title proves it terminal, or a readable page that names a failure and
+   * shows no frame and no field: on the identity provider by
+   * signInPageFailed, elsewhere once it has stood for SIGN_IN_UNDECIDED_MS.
+   * The library proxy's own pages stay with its login check
+   * (handleProxyLogin): a second factor stands there too. */
   private async signInDeadEnd(job: ActiveJob, url: string): Promise<boolean> {
     const epoch = this.staleRecoveryEpochs.get(job.job_id);
     const pageTab = this.signInPageTabs.get(job.job_id) ?? job.tab_id;
     const page = await this.signInPage(pageTab);
-    const embeds = page === undefined || isAuthenticationURL(url, job.ezproxy_origin) || await this.signInTabEmbeds(pageTab);
+    const embeds = page === undefined || await this.signInTabEmbeds(pageTab);
     const tab = await this.within(this.deps.tabs.get(pageTab), AGENT_V2_CALL_MS, undefined);
     if (tab?.status !== "complete" || tab.url !== url || this.staleRecoveryEpochs.get(job.job_id) !== epoch ||
         findByJob(this.store, job.job_id) !== job || (this.signInPageTabs.get(job.job_id) ?? job.tab_id) !== pageTab ||
         this.agentLoops.has(job.job_id) || !this.hasCurrentHello() || !this.holderRole() || !this.hasDelegatedAuthority(job)) return false;
-    if (isServiceProviderFaultTab(tab) || isAuthenticationURL(url, job.ezproxy_origin))
-      return signInPageReplaceable(page, tab, job.ezproxy_origin);
-    return page !== undefined && !embeds && !isProxyLogin(job, url) &&
+    if (isTerminalSignInTab(tab)) return signInPageReplaceable(page, tab, job.ezproxy_origin);
+    if (page === undefined || embeds) return false;
+    if (isAuthenticationURL(url, job.ezproxy_origin)) return signInPageReplaceable(page, tab, job.ezproxy_origin);
+    return !isProxyLogin(job, url) &&
       signInStoodMs(job, this.deps.now()) >= SIGN_IN_UNDECIDED_MS && signInPageNamesFailure(page, tab, job.ezproxy_origin);
   }
 
@@ -6288,7 +6291,7 @@ export class Bridge {
   }
 
   /** The sign-in wait's own tab stands on a terminal page: a "stale request"
-   * page or a service provider's exception page, by its title, or, after the
+   * page or another error page that its title proves (isSignInFault), or, after the
    * sign-in made progress, a readable page that names a failure and offers
    * nothing to do (signInPageFailed). A page that asks for a credential, a code or an
    * approval, a silent relay page and an error page papio cannot read all
@@ -6667,7 +6670,7 @@ export class Bridge {
         const idp = url && isAuthenticationURL(url, job.ezproxy_origin);
         // A service provider's error page can be the route's first page. It
         // starts a wait, which the next pass repairs; it is no wall.
-        const fault = tab?.status === "complete" && isServiceProviderFaultTab(tab);
+        const fault = tab?.status === "complete" && isSignInFaultTab(tab);
         if (url && findByJob(this.store, jobID) === job && (idp || fault ||
             (tab.status === "complete" && url.startsWith("https://") && !isNonLandingURL(url, job.ezproxy_origin)))) {
           if (running === undefined) {
@@ -6714,8 +6717,12 @@ export class Bridge {
       // opener to repair it; inspect the child for explicit failure instead.
       const pageTab = this.signInPageTabs.get(jobID) ?? job.tab_id;
       const stoodMs = signInStoodMs(job, this.deps.now());
-      const checkFailure = (!deadPageOwed || pageTab !== job.tab_id) && !job.signin_unconfirmed &&
-        this.effectGovernorOwner?.jobID !== `signin-dead:${jobID}` && stoodMs >= SIGN_IN_SETTLE_MS;
+      // An owed re-issue that this pass cannot start (its page has no terminal
+      // title) must not hold the institution for good: read the page anyway
+      // once it has stood for SIGN_IN_UNDECIDED_MS.
+      const owed = deadPageOwed && pageTab === job.tab_id;
+      const checkFailure = !job.signin_unconfirmed && this.effectGovernorOwner?.jobID !== `signin-dead:${jobID}` &&
+        stoodMs >= (owed ? SIGN_IN_UNDECIDED_MS : SIGN_IN_SETTLE_MS);
       if (job.signin_settle_owed !== true && !deadPageOwed && !job.signin_idp_wait && !job.signin_form_wait && !checkFailure &&
           !job.signin_route_ended) continue;
       // A check whose timer still runs in this worker needs no second one.
@@ -6727,7 +6734,7 @@ export class Bridge {
       if (job.signin_route_ended && job.signin_unconfirmed && this.signInEndedReports.get(jobID) !== this.port &&
           await this.signInDeadEnd(job, tab.url)) this.reportSignInEnded(job, tab.url);
       const idp = isAuthenticationURL(tab.url, job.ezproxy_origin);
-      const fault = isServiceProviderFaultTab(tab);
+      const fault = isSignInFaultTab(tab);
       // Only a page whose title proves it terminal: any other identity
       // provider page may be one the person is using.
       const terminal = pageTab === job.tab_id && deadPageOwed && tab.status !== "loading" &&
@@ -6741,7 +6748,8 @@ export class Bridge {
         missedReturn = page !== undefined && !signInPagePrompts(page, tab.url, job.ezproxy_origin) &&
           !signInPageChallenged(page, tab.url) && !signInPageRelays(page);
       }
-      const failedRetry = checkFailure && tab.status === "complete" && (fault || idp);
+      const failedRetry = checkFailure && tab.status === "complete" &&
+        (fault || (idp && (!owed || await this.signInDeadEnd(job, tab.url))));
       // A page no settle check decides, such as the redirector's own error. Its
       // address proves neither a return nor a sign-in.
       const undecided = job.signin_settle_owed !== true && !missedReturn && tab.status === "complete" &&
@@ -8879,6 +8887,17 @@ export class Bridge {
         // (or queued for) at auth_returned.
         this.signInYieldedDrives.add(job.job_id);
         continue;
+      }
+      // The timer of a lane wait died with the worker. Its page is loaded, so
+      // no tab event will read it: taking the slot here would only hold it.
+      // Queue the retry instead; the tuple keeps its original wait limit.
+      const lane = (job as ActiveJob & AgentJobState).agent_lane_wait;
+      if (lane !== undefined && job.drive_deadline_at === undefined) {
+        const laneRetry = { key: lane.key, tabID: job.tab_id, generic: false };
+        if (this.laneRetryCurrent(job.job_id, laneRetry)) {
+          this.pendingLaneRetries.set(job.job_id, laneRetry);
+          continue;
+        }
       }
       if (this.handoffDrives.size >= HANDOFF_DRIVE_LIMIT) {
         governorQueuedAtRestart.push(job.job_id);
@@ -17365,6 +17384,17 @@ export class Bridge {
     return declaredHosts[0];
   }
 
+  /** The host a refusal cools, or undefined. One publisher's check says
+   * nothing about the other papers behind a DOI link, so the publisher that
+   * refused cools, not the DOI resolver. A sign-in dead end cools neither. */
+  private cooldownHostFor(
+    providerHost: string | undefined, currentHost: string, currentURL: string | undefined, proxyOrigin: string | undefined,
+  ): string | undefined {
+    if (providerHost !== DOI_RESOLVER_HOST) return providerHost;
+    if (currentURL !== undefined && isAuthenticationURL(currentURL, proxyOrigin)) return undefined;
+    return registrableProviderHost(currentHost);
+  }
+
   /** Raise a challenge ask only for a check that PERSISTS. A Cloudflare
    * managed challenge clears itself in seconds and announces itself as a
    * title-only update mid-navigation, so the first positive reading is not yet
@@ -17425,6 +17455,7 @@ export class Bridge {
       job.challenge_host === providerHost &&
       job.challenge_kind === kind;
     const expiresAt = now + CHALLENGE_COOLDOWN_MS;
+    const cooled = this.cooldownHostFor(providerHost, currentHost, currentURL, job.ezproxy_origin);
     await this.update((store) => ({
       ...patchJob(store, job.job_id, {
         challenge_blocked: true,
@@ -17433,12 +17464,11 @@ export class Bridge {
         challenge_blocked_at: now,
         unknown_count: 0,
       }),
-      challengeCooldowns: {
-        ...(store.challengeCooldowns ?? {}),
-        [providerHost]: expiresAt,
-      },
+      ...(cooled === undefined ? {} : {
+        challengeCooldowns: { ...(store.challengeCooldowns ?? {}), [cooled]: expiresAt },
+      }),
     }));
-    this.scheduleChallengeCooldownExpiry(providerHost, expiresAt);
+    if (cooled !== undefined) this.scheduleChallengeCooldownExpiry(cooled, expiresAt);
     const outcomeKey = `${job.job_id}:challenge_blocked`;
     if (!alreadyBlocked && !this.challengeBlockedOutcomeSent.has(outcomeKey)) {
       if (
@@ -17513,9 +17543,11 @@ export class Bridge {
     currentURL?: string,
   ): Promise<void> {
     // A host no adapter or offer names still refused the browser itself.
-    const providerHost =
+    const providerHost = this.cooldownHostFor(
       this.challengeHostFor(job, currentHost, currentURL) ??
-      registrableProviderHost(currentHost);
+        registrableProviderHost(currentHost),
+      currentHost, currentURL, job.ezproxy_origin,
+    );
     if (providerHost !== undefined) {
       const expiresAt = this.deps.now() + CHALLENGE_COOLDOWN_MS;
       await this.update((store) => ({
@@ -21949,7 +21981,7 @@ export class Bridge {
     // page papio most needs to recognize was the one it could silently miss.
     if (change.status === "complete" || change.title !== undefined) {
       const failure = detectAuthFailure(url, tab.title);
-      const fault = isServiceProviderFaultTab({ ...tab, url });
+      const fault = isSignInFaultTab({ ...tab, url });
       if (failure !== undefined) {
         // Surface every recognized IdP failure. Only a terminal stale-request
         // signature is safe to navigate away from; password recovery and retry
@@ -22419,7 +22451,7 @@ export class Bridge {
     const epoch = this.staleRecoveryEpochs.get(job.job_id);
     const tab = await this.within(this.deps.tabs.get(tabID), AGENT_V2_CALL_MS, undefined);
     if (tab?.url === undefined) return;
-    if (isServiceProviderFaultTab(tab)) {
+    if (isSignInFaultTab(tab)) {
       // No return and no sign-in page: the re-issue and the release decide.
       await this.noteSignInSettleOwed(job.job_id, false);
       return;
@@ -26802,9 +26834,15 @@ export class Bridge {
       }),
     }));
     if (this.handoffDrives.get(jobID) === drive) this.releaseHandoffDrive(jobID);
+    // A sibling's security check holds the provider until its lease ends. An
+    // earlier retry would only take the drive slot to be refused again.
+    const now = this.deps.now();
+    const lease = this.currentProviderDrainLease(this.providerKeyForJob(job));
+    const delay = lease?.parkedReason === "challenge"
+      ? Math.max(AGENT_LANE_RETRY_MS, Math.min(lease.expiresAt, until) - now) : AGENT_LANE_RETRY_MS;
     this.deps.setTimeout(() => {
       void this.retryAfterEffectLane(jobID, { key, tabID: job.tab_id, generic });
-    }, AGENT_LANE_RETRY_MS);
+    }, delay);
     await this.releaseQueuedHandoffs();
   }
 
@@ -27266,7 +27304,9 @@ export class Bridge {
       const key = this.genericEpochKey(jobID, epoch);
       const wait = (latest as ActiveJob & AgentJobState).agent_lane_wait;
       this.noteAgentAdmission(latest, "lane_wait");
-      if (this.isProviderDrainParked(latest) || (wait?.key === key && this.deps.now() >= wait.until)) {
+      // A provider parked by a sibling's check is a wait too: a parked paper
+      // has no wake, so only the wait limit may end this in a park.
+      if (wait?.key === key && this.deps.now() >= wait.until) {
         await this.parkReadyHandoff(jobID);
         return;
       }

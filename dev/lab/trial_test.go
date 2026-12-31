@@ -65,7 +65,8 @@ func TestTrial(t *testing.T) {
 		{name: "DelayedCover", paper: delayedCover, check: func(t *testing.T, c trial) { c.ready(t) }},
 		{name: "CommentaryBundle", paper: commentaryBundle, check: checkHeld("foreign_doi", siblingDOI)},
 		{name: "ProviderFault", paper: providerFault, check: checkProviderFault},
-		{name: "ProviderFaultStuck", paper: stuckFault, behind: queuedPaper, check: checkProviderFaultStuck},
+		{name: "ProviderFaultStuck", paper: stuckFault, behind: queuedPaper, check: checkFaultStuck("GET ungranted.test" + faultPath + " 500")},
+		{name: "GatewayFaultStuck", paper: stuckGateway, behind: queuedPaper, check: checkFaultStuck("GET " + gatewayHost + "/saml/2/sso 200")},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			f := arm.paper()
@@ -299,43 +300,49 @@ func checkProviderFault(t *testing.T, c trial) {
 	}
 }
 
-// The same run kept four papers of that institution queued behind the error
-// page. One retry is enough: after it the page may keep its own paper, but
-// not the next one.
-func checkProviderFaultStuck(t *testing.T, c trial) {
-	var next trial
-	for _, f := range c.pending {
-		if f != c.paper {
-			next = c.trialOf(f)
+// Live 2026-12-31: one error page kept four papers of its institution queued,
+// and in the next run another kind kept seven. One retry is enough: after it
+// the page may keep its own paper, but not the next one. failure is the
+// request that serves the error page.
+func checkFaultStuck(failure string) func(*testing.T, trial) {
+	return func(t *testing.T, c trial) {
+		var next trial
+		for _, f := range c.pending {
+			if f != c.paper {
+				next = c.trialOf(f)
+			}
 		}
-	}
-	next.until(t, job.StateReady, func(row *job.Row) bool {
-		if len(next.paper.traffic()) != 0 && c.paper.traffic()["GET ungranted.test"+faultPath+" 500"] < 2 {
-			t.Fatalf("%s started before the sign-in ahead of it failed twice", next.paper.doi)
+		next.until(t, job.StateReady, func(row *job.Row) bool {
+			if len(next.paper.traffic()) != 0 && c.paper.traffic()[failure] < 2 {
+				t.Fatalf("%s started before the sign-in ahead of it failed twice", next.paper.doi)
+			}
+			return row.State == job.StateReady
+		})
+		next.ready(t)
+		// The daemon's own open ignores the sign-in ahead, so it would prove
+		// nothing about the queue.
+		if n := next.count(t, `SELECT count(*) FROM events WHERE job_id=? AND kind='drive.paced_open'`, next.jid); n != 0 {
+			t.Errorf("the daemon opened the queued paper itself %d times", n)
 		}
-		return row.State == job.StateReady
-	})
-	next.ready(t)
-	// The daemon's own open ignores the sign-in ahead, so it would prove
-	// nothing about the queue.
-	if n := next.count(t, `SELECT count(*) FROM events WHERE job_id=? AND kind='drive.paced_open'`, next.jid); n != 0 {
-		t.Errorf("the daemon opened the queued paper itself %d times", n)
-	}
-	c.rests(t, job.StateAwaitingHuman, 20*time.Second)
-	h := c.history(t)
-	if h.kinds["browser.auth_pending"] != 1 || h.kinds["browser.auth_returned"] != 0 {
-		t.Errorf("sign-in pending=%d returned=%d, want 1 and 0", h.kinds["browser.auth_pending"], h.kinds["browser.auth_returned"])
-	}
-	if len(h.outcomes) != 0 || len(h.routes) != 0 {
-		t.Errorf("outcomes %v, further attempts %v, want none", h.outcomes, h.routes)
-	}
-	if open := c.openActions(t); len(open) != 1 || open[0].Kind != "openurl_handoff" || !open[0].RequiresAuth {
-		t.Errorf("open actions %+v, want one handoff that needs a sign-in", open)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if got := c.worker[c.jid]; got[1] != "auth_pending" || got[3] != "tab" {
-		t.Errorf("the worker last reported %q, want a sign-in wait with its tab", got[1:])
+		c.rests(t, job.StateAwaitingHuman, 20*time.Second)
+		h := c.history(t)
+		if h.kinds["browser.auth_pending"] != 1 || h.kinds["browser.auth_returned"] != 0 {
+			t.Errorf("sign-in pending=%d returned=%d, want 1 and 0", h.kinds["browser.auth_pending"], h.kinds["browser.auth_returned"])
+		}
+		if n := c.count(t, `SELECT count(*) FROM events WHERE job_id=? AND kind='browser.handoff_failed' AND json_extract(detail_json,'$.outcome')='route_ended'`, c.jid); n != 1 {
+			t.Errorf("the daemon heard %d times that the route ended, want 1", n)
+		}
+		if len(h.outcomes) != 0 || len(h.routes) != 0 {
+			t.Errorf("outcomes %v, further attempts %v, want none", h.outcomes, h.routes)
+		}
+		if open := c.openActions(t); len(open) != 1 || open[0].Kind != "openurl_handoff" || !open[0].RequiresAuth {
+			t.Errorf("open actions %+v, want one handoff that needs a sign-in", open)
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if got := c.worker[c.jid]; got[1] != "auth_pending" || got[3] != "tab" {
+			t.Errorf("the worker last reported %q, want a sign-in wait with its tab", got[1:])
+		}
 	}
 }
 

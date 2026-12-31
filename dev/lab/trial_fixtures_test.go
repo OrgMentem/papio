@@ -132,6 +132,28 @@ func stuckFault() *fixture {
 	return f
 }
 
+// gatewayHost is the real name of the OpenAthens sign-in gateway, because the
+// extension proves that gateway's error page by its address and title. The lab
+// serves it; no request leaves the machine.
+const gatewayHost = "login.openathens.net"
+
+// stuckGateway never reaches a sign-in: the gateway answers each route with
+// its error page, which also reads as a redirect loop.
+func stuckGateway() *fixture {
+	f := newFixture("fault", 0)
+	f.auth, f.session = true, true
+	f.pages = map[string]page{
+		"resolver.test/resolve": {location: "https://" + gatewayHost + "/saml/2/sso?doi=" + f.doi},
+		gatewayHost + "/saml/2/sso": {
+			body: `<!doctype html><title>Error | OpenAthens</title><h1>Too many redirects</h1><p>GA-AP-4021-06</p>`},
+	}
+	f.want = map[string]int{
+		"GET resolver.test/resolve 302":          2,
+		"GET " + gatewayHost + "/saml/2/sso 200": 2,
+	}
+	return f
+}
+
 // queuedPaper needs the same library session as the paper ahead of it.
 func queuedPaper() *fixture {
 	f := newFixture("direct", 1)

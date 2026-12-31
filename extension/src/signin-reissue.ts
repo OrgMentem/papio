@@ -1,5 +1,5 @@
 import type { AgentPageObservation } from "./agent-page";
-import { detectAuthFailure, isServiceProviderFault } from "./authfail";
+import { detectAuthFailure, isSignInFault } from "./authfail";
 import type { TabInfo, WindowInfo } from "./browser-types";
 import { isAuthenticationURL, isEbookCentralSignInRefusalURL, isSignInPathURL } from "./keepalive";
 import type { SignInLifecycle, SignInReissueFence } from "./signin-surface";
@@ -83,14 +83,14 @@ export function isStaleRequestTab(tab: TabInfo): boolean {
     detectAuthFailure(tab.url, tab.title) === "stale_sso" && /\bstale\s+request\b/i.test(tab.title ?? "");
 }
 
-/** The error page of a publisher's service provider, still on screen. */
-export function isServiceProviderFaultTab(tab: TabInfo): boolean {
-  return typeof tab.url === "string" && !tab.pendingUrl && isServiceProviderFault(tab.url, tab.title);
+/** A sign-in error page that its title proves, still on screen. */
+export function isSignInFaultTab(tab: TabInfo): boolean {
+  return typeof tab.url === "string" && !tab.pendingUrl && isSignInFault(tab.url, tab.title);
 }
 
 /** A terminal page that its title proves, so papio need not read it. */
 export function isTerminalSignInTab(tab: TabInfo): boolean {
-  return isStaleRequestTab(tab) || isServiceProviderFaultTab(tab);
+  return isStaleRequestTab(tab) || isSignInFaultTab(tab);
 }
 
 /** The page asks the person for a sign-in step: a password; a username in a

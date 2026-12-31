@@ -34,10 +34,12 @@ for the full pre-split extension history.
   immediately requesting the same file again.
 - A paper that waits for your return checks again if you came back
   just as it entered the queue.
-- If a publisher's sign-in server shows an error page, the extension
+- If a publisher's sign-in server or OpenAthens shows an error page, the extension
   retries the route once. If the page fails again, the paper keeps its tab
   and the extension stops holding back other papers from the same library.
   A matching daemon then lets the next paper start.
+- One publisher's security check no longer strands other papers that open
+  through a DOI link. They wait for it, then continue in their own tabs.
 - The agent no longer gives up on a page that offers the paper's PDF. It
   checks the page again, then tries the file once itself. If it still
   stops, the message says whether the page offered a file.

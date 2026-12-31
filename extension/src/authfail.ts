@@ -20,13 +20,21 @@ const ERROR_MARKERS = ["error", "unauthorized", "denied"];
  * around a class name in an article's title keep it from matching. */
 const SERVICE_PROVIDER_EXCEPTION = /^(?:shibsp|opensaml(?:::[a-z]\w*)*|xmltooling)::[A-Z]\w*Exception$/;
 
-/** The error page of a publisher's Shibboleth service provider. It stands on
- * the publisher's own host, often one papio cannot read, and it offers nothing
- * to do. Measured 2026-12-31: `shibsp::ConfigurationException` after a sign-in
- * the identity provider had accepted, on an address that worked a run earlier.
- * It says nothing about the identity provider's session. */
-export function isServiceProviderFault(url: string, title: string | undefined): boolean {
-  return title !== undefined && url.startsWith("https://") && SERVICE_PROVIDER_EXCEPTION.test(title.trim());
+/** The one title of every OpenAthens error page. Its sign-in pages have others. */
+const OPENATHENS_ERROR = "Error | OpenAthens";
+
+/** An error page that its title alone proves, and that offers nothing to do:
+ * that of a publisher's Shibboleth service provider, on the publisher's own
+ * host, or that of OpenAthens. papio often cannot read either. Measured
+ * 2026-12-31, both on addresses that worked a run earlier:
+ * `shibsp::ConfigurationException` after a sign-in the identity provider had
+ * accepted, and an OpenAthens error as the first page of a route. Neither says
+ * anything about the identity provider's session. */
+export function isSignInFault(url: string, title: string | undefined): boolean {
+  const shown = title?.trim();
+  if (shown === undefined || !url.startsWith("https://")) return false;
+  return SERVICE_PROVIDER_EXCEPTION.test(shown) ||
+    (shown === OPENATHENS_ERROR && url.startsWith("https://login.openathens.net/"));
 }
 
 /** True for hosts that are identity-provider / WAYF infrastructure rather
@@ -62,7 +70,7 @@ export function detectAuthFailure(url: string, title: string | undefined): AuthF
     return undefined;
   }
   // Before the marker scan: words in the address must not make it stale.
-  if (isServiceProviderFault(url, title)) return "auth_error";
+  if (isSignInFault(url, title)) return "auth_error";
   const host = parsed.hostname.toLowerCase();
   const path = parsed.pathname.toLowerCase();
   // Elsevier's institutional OAuth handoff can end on this opaque session

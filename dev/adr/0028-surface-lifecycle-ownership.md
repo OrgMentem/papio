@@ -388,6 +388,18 @@ Consequences, by owner:
    starts a new route. So does the paced drive, after its usual backoff for
    the paper.
 
+   The error page of OpenAthens counts as proof in the same way, by its
+   title `Error | OpenAthens`. In the next live run a route began on that
+   page. *papio* took it for a redirect loop that needs a person, and it held
+   seven other papers until the run ended. The address is a sign-in address,
+   so the daemon can hear of a sign-in before the title loads. The
+   `route_ended` report ends that one too.
+
+   An identity provider's page without such a title gets no retry before the
+   sign-in has made progress. If *papio* can read it, it names a failure and
+   it shows no prompt, button, field or frame, it stops holding back the
+   other papers after 60 seconds.
+
    An error page can also be the first page of a route. The browser then
    reports no sign-in and no return to the daemon until a sign-in page
    appears. A sign-in that other papers already share stays shared.

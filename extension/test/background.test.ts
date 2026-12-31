@@ -26938,6 +26938,134 @@ describe("generic settled-unknown acquisition", () => {
     expect(h.downloads.started).toHaveLength(1);
   });
 
+  // Both papers are DOI routes to different publishers, so they share one
+  // provider lease. The first one's security check parks it.
+  async function genericBehindSiblingCheck(limitMs?: number) {
+    const h = makeHarness();
+    const [walled, waiting] = ["job_lane_walled", "job_lane_behind_check"] as const;
+    const url = "https://articles.example.test/paper.pdf";
+    const starts: unknown[] = [];
+    h.deps.permissions.contains = async () => true;
+    h.deps.scripting.executeScript = async (injection) => {
+      const first = injection.target.tabId === findByJob(h.backend.store, walled)?.tab_id;
+      if (injection.func === assessDrivenPage) return [{ result: { kind: first ? "challenge" : "normal" } }];
+      if (injection.func === planGeneric && !first) return [{ result: {
+        evidence: ["e0:citation-doi=exact"],
+        candidates: [{ strategy_id: "generic-citation-pdf/1", strategy_version: "1", url }],
+      } }];
+      return [];
+    };
+    stubCorrelatedRequests(h.bridge, async (...args: unknown[]) => {
+      if (args[0] === "provider_drive_epoch_start_request") starts.push(args[1]);
+      return { kind: "response", payload: { ...(args[1] as Record<string, unknown>), outcome: "started" } };
+    });
+    await h.bridge.start();
+    await h.port.inbound(helloAck({ features: ["provider_drive_epoch_v1", "effect_permit_v1"] }));
+    for (const id of [walled, waiting]) {
+      const offer = jobOfferForHosts(id, ["doi.org"], `https://doi.org/10.1234/${id}`) as { payload: Record<string, unknown> };
+      Object.assign(offer.payload, {
+        requires_auth: false, expected: { doi: `10.1234/${id}` }, drive_attempt_id: `${id}-attempt`,
+        drive_ordinal: 0, drive_strategy: "generic", drive_revision: "1",
+      });
+      await h.port.inbound(offer);
+    }
+    const settlePage = async (id: string, page: string): Promise<void> => {
+      const tab = trackedTab(h, id);
+      await h.tabs.completeNavigation(tab, page);
+      h.clock.now += 6_000;
+      await h.tabs.completeNavigation(tab, page);
+      await settle();
+    };
+    await settlePage(walled, "https://walled.example.org/article");
+    const checked = h.timers.length;
+    await settleChallengeConfirmation(h);
+    await settle();
+    expect(findByJob(h.backend.store, walled)?.challenge_blocked).toBe(true);
+    const leaseEnds = h.timers.slice(checked).filter(t => t.ms === 60_000);
+    const from = h.timers.length;
+    if (limitMs !== undefined) {
+      const epoch = findByJob(h.backend.store, waiting)!.generic_drive_epoch;
+      const key = Reflect.get(h.bridge, "genericEpochKey").call(h.bridge, waiting, epoch);
+      const update = Reflect.get(h.bridge, "update").bind(h.bridge) as (fn: (s: StoreShape) => StoreShape) => Promise<void>;
+      await update(s => ({ ...s, activeJobs: s.activeJobs.map(job => job.job_id === waiting
+        ? { ...job, agent_lane_wait: { key, until: h.clock.now + limitMs } } as ActiveJob : job) }));
+    }
+    await settlePage(waiting, "https://articles.example.test/article");
+    return { h, waiting, url, starts, leaseEnds, from };
+  }
+
+  test("a generic start refused by a sibling's security check takes its turn when that check's lease ends", async () => {
+    const { h, waiting, url, starts, leaseEnds, from } = await genericBehindSiblingCheck();
+    expect(starts).toEqual([]);
+    expect(findByJob(h.backend.store, waiting)?.parked_with_tab).not.toBe(true);
+    // The slot is free while it waits, and it asks once, at the lease's end.
+    expect((Reflect.get(h.bridge, "handoffDrives") as Map<string, unknown>).has(waiting)).toBe(false);
+    expect(h.timers.slice(from).some(t => t.ms === 5_000)).toBe(false);
+    const retry = h.timers.slice(from).find(t => t.ms === 54_000);
+    expect(retry).toBeDefined();
+
+    h.clock.now += 54_000;
+    for (const lease of leaseEnds) await lease.fn();
+    const again = h.timers.length;
+    await retry!.fn();
+    await settle();
+    await h.timers.slice(again).find(t => t.ms === 2_500)!.fn();
+    expect(starts).toEqual([expect.objectContaining({ drive_attempt_id: `${waiting}-attempt`, ordinal: 0 })]);
+    expect(h.downloads.started.map(item => item.url)).toEqual([url]);
+    expect(h.tabs.created).toHaveLength(2);
+  });
+
+  test("a wait behind a sibling's security check still ends at the lane wait limit", async () => {
+    const { h, waiting, starts, from } = await genericBehindSiblingCheck(0);
+    expect(starts).toEqual([]);
+    expect(findByJob(h.backend.store, waiting)?.parked_with_tab).toBe(true);
+    expect(h.timers.slice(from).some(t => t.ms === 5_000 || t.ms === 54_000)).toBe(false);
+  });
+
+  test("a wait whose limit comes before that lease ends asks once more at the limit, then parks", async () => {
+    const { h, waiting, starts, from } = await genericBehindSiblingCheck(25_000);
+    const retry = h.timers.slice(from).find(t => t.ms === 19_000);
+    expect(retry).toBeDefined();
+    h.clock.now += 19_000;
+    const again = h.timers.length;
+    await retry!.fn();
+    await settle();
+    await h.timers.slice(again).find(t => t.ms === 2_500)!.fn();
+    await settle();
+    expect(starts).toEqual([]);
+    expect(findByJob(h.backend.store, waiting)?.parked_with_tab).toBe(true);
+  });
+
+  test("one publisher's security check on a DOI route does not cool every other DOI route", async () => {
+    const { h } = await genericBehindSiblingCheck();
+    expect(Object.keys(h.backend.store.challengeCooldowns ?? {})).toEqual(["example.org"]);
+  });
+
+  test("a restarted worker retries a lane wait on the retained page without holding the drive slot first", async () => {
+    const h = makeHarness();
+    const id = "job_generic_lane_restart";
+    await genericStartOutcome(h, id, ["stale"], "exact");
+    expect(findByJob(h.backend.store, id)).toMatchObject({ agent_lane_wait: { until: h.clock.now + 600_000 } });
+    const from = h.timers.length;
+    const woken = restartWorker(h);
+    const starts: unknown[] = [];
+    stubCorrelatedRequests(woken.bridge, async (...args: unknown[]) => {
+      if (args[0] === "provider_drive_epoch_start_request") starts.push(args[1]);
+      return { kind: "response", payload: { ...(args[1] as Record<string, unknown>), outcome: "started" } };
+    });
+    await woken.bridge.start();
+    await settle();
+    expect((Reflect.get(woken.bridge, "handoffDrives") as Map<string, unknown>).has(id)).toBe(false);
+    await woken.port.inbound(helloAck({ features: ["provider_drive_epoch_v1", "effect_permit_v1"] }));
+    await settle();
+    const read = h.timers.slice(from).find(t => t.ms === 2_500);
+    expect(read).toBeDefined();
+    await read!.fn();
+    expect(starts).toEqual([expect.objectContaining({ drive_attempt_id: `${id}-attempt`, ordinal: 0 })]);
+    expect(h.downloads.started).toHaveLength(1);
+    expect(h.tabs.created).toHaveLength(1);
+  });
+
   test("busy stale then exact re-offer reacquires the same never-acquired tuple", async () => {
     const h = makeHarness();
     const jobID = "job_generic_busy_reoffer";
@@ -36152,7 +36280,7 @@ test("sign-in: a terminal child releases 18 waiting peers under the presence gat
   await settle();
   expect(peers.every(id => findByJob(h.backend.store, id)?.tab_id === -1)).toBe(true);
   await h.idle!.set("idle");
-  h.deps.scripting.executeScript = async () => [{ result: observed }];
+  h.deps.scripting.executeScript = async ({ func }) => [{ result: func.name === "signInPageEmbeds" ? false : observed }];
   await h.alarms.onAlarm.emit({ name: "papio-keepalive" });
   await settle();
   expect(h.tabs.created).toHaveLength(1);
@@ -39228,6 +39356,11 @@ describe("a sign-in wait on an error page", () => {
     "a dedicated sign-in host": "https://shibboleth.publisher.example.test/ShibAuth/deliverInstCredentials",
     "an ordinary publisher host": "https://connect.publisher.example.test/ShibAuth/deliverInstCredentials",
   } as const;
+  /** Every page that its title alone proves: where, address, title. */
+  const FAULTS = [
+    ...Object.entries(FAULT_URLS).map(([where, url]) => [where, url, FAULT_TITLE] as const),
+    ["OpenAthens", OPENATHENS_ERROR_URL, OPENATHENS_ERROR_TITLE] as const,
+  ];
   const REDIRECTOR = "https://go.openathens.net/redirector/example.edu?url=https%3A%2F%2Fpublisher.example.test%2Fdoi%2F10.1000%2Fexample";
   const PROXY = "https://proxy.example.edu";
   const ERROR_PAGE = { text: ["An error occurred. This link did not open."] };
@@ -39256,11 +39389,11 @@ describe("a sign-in wait on an error page", () => {
     await settle();
   }
 
-  for (const [where, url] of Object.entries(FAULT_URLS))
+  for (const [where, url, title] of FAULTS)
     test(`an unreadable exception page on ${where} gets one fresh route, keeps every cookie, and the paper resumes`, async () => {
       const id = "job_sp_fault_once";
       const ctx = await staleCookieSignIn(id, { hostPermission: true });
-      await shows(ctx.next, ctx.tabID, url, FAULT_TITLE);
+      await shows(ctx.next, ctx.tabID, url, title);
       // The quiet check of that commit is no return.
       await runSettleChecks(ctx.next);
       expect(signInReturns(ctx.next)).toBe(0);
@@ -39279,14 +39412,14 @@ describe("a sign-in wait on an error page", () => {
       expect(ctx.reissues()).toHaveLength(1);
     });
 
-  for (const [where, url] of Object.entries(FAULT_URLS))
+  for (const [where, url, title] of FAULTS)
     for (const restart of [false, true])
       test(`a second exception page on ${where} releases the institution's papers and keeps its tab${restart ? ", also after a worker restart" : ""}`, async () => {
         const first = "job_sp_fault_twice", second = "job_sp_fault_sibling";
         const ctx = await staleCookieSignIn(first, { hostPermission: true });
-        await shows(ctx.next, ctx.tabID, url, FAULT_TITLE);
+        await shows(ctx.next, ctx.tabID, url, title);
         await ctx.answerLink();
-        await shows(ctx.next, ctx.tabID, url, FAULT_TITLE);
+        await shows(ctx.next, ctx.tabID, url, title);
         await runSettleChecks(ctx.next);
         // The first page, and the second before its release, keep the entry.
         expect(routeEnds(ctx.next)).toEqual([]);
@@ -39382,6 +39515,59 @@ describe("a sign-in wait on an error page", () => {
     await runSettleChecks(h);
     expect(signInReturns(h)).toBe(1);
   });
+
+  // Live run, 2026-12-31: a route opened on an OpenAthens error, was marked
+  // as a redirect loop, and held seven papers for fourteen minutes.
+  test("an OpenAthens error as the route's first page takes one fresh route, then releases the institution, and is no challenge", async () => {
+    const first = "job_oa_error_first", second = "job_oa_error_sibling";
+    const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, first, { windows: true, idle: true });
+    await offerRequiringAuth(h, first, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+    const tab = trackedTab(h, first);
+    const loop = openAthensDocument(OPENATHENS_REDIRECT_BODY);
+    const execute = h.deps.scripting.executeScript;
+    h.deps.scripting.executeScript = async (injection) => injection.func === assessDrivenPage
+      ? [{ result: assessDrivenPage(loop, injection.args?.[1] === true) }] : execute(injection);
+    await shows(h, tab, OPENATHENS_ERROR_URL, OPENATHENS_ERROR_TITLE);
+    const request = await h.port.waitForFrame("handoff_link_request");
+    await h.port.inbound(nativeResult("handoff_link_result", {
+      request_id: request.payload["request_id"], outcome: "opened", url: "https://resolver.example.edu/openurl?fresh=first",
+    }));
+    await settle();
+    await shows(h, tab, OPENATHENS_ERROR_URL, OPENATHENS_ERROR_TITLE);
+    await offerSibling(h, second);
+    expect(findByJob(h.backend.store, second)).toMatchObject({ status: "queued", tab_id: -1 });
+    await wakeAfter(h, 60_000);
+    expect(findByJob(h.backend.store, second)?.tab_id).toBeGreaterThanOrEqual(0);
+    expect(findByJob(h.backend.store, first)).toMatchObject({ status: "auth_pending", tab_id: tab });
+    expect(findByJob(h.backend.store, first)?.challenge_blocked).toBeUndefined();
+    expect(h.frames().filter((frame) => frame.type === "error")).toEqual([]);
+    // Its address is a sign-in address until the title arrives.
+    expect(h.frames().filter((frame) => frame.type === "auth_pending").map((frame) => frame.job_id)).toEqual([first]);
+    expect(signInReturns(h)).toBe(0);
+    expect(findByJob(h.backend.store, first)).toMatchObject({ signin_route_ended: true });
+  });
+
+  for (const [label, page, embeds, opens, title] of [
+    ["names a failure", { text: ["An error occurred. Contact the service desk."] }, false, true, "Login Service - Error"],
+    ["names a failure in its text only", { text: ["Authentication failed"] }, false, true, "Login Service"],
+    ["shows a frame", { text: ["An error occurred. Contact the service desk."] }, true, false, "Login Service - Error"],
+    ["asks for a password", { text: ["An error occurred. Try again."], has_password: true }, false, false, "Login Service - Error"],
+  ] as const satisfies readonly (readonly [string, unknown, boolean, boolean, string])[])
+    test(`an identity provider's error as the route's first page that ${label} ${opens ? "holds the institution for a minute only" : "keeps the institution"}`, async () => {
+      const first = "job_idp_error_first", second = "job_idp_error_sibling";
+      const h = await evidencedInstitutionHarness(EVIDENCED_ORIGIN, undefined, first, { windows: true, idle: true });
+      await offerRequiringAuth(h, first, OPEN_AUTH_OFFER_HOSTS, OPENURL);
+      const tab = trackedTab(h, first);
+      signInPageReads(h, page as unknown as Partial<AgentPageObservation>, embeds);
+      await shows(h, tab, STALE_IDP_URL, title);
+      await offerSibling(h, second);
+      await wakeAfter(h, 30_000);
+      expect(findByJob(h.backend.store, second)).toMatchObject({ status: "queued", tab_id: -1 });
+      await wakeAfter(h, 60_000);
+      expect((findByJob(h.backend.store, second)?.tab_id ?? -1) >= 0).toBe(opens);
+      expect(findByJob(h.backend.store, first)).toMatchObject({ status: "auth_pending", tab_id: tab });
+      expect(signInReturns(h)).toBe(0);
+    });
 
   test("a claimed paper whose first page is an exception page reports no sign-in for its landing, and the later real one in full", async () => {
     const ids = { jobID: "job_sp_fault_claimed", candidateID: "cand_sp_fault_claimed", claimID: "claim_sp_fault_claimed", bindingID: "bind_sp_fault_claimed" };
