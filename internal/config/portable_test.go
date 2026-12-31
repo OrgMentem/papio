@@ -71,7 +71,7 @@ func TestPortableLibKeyPreservesOnlyOriginalIdentities(t *testing.T) {
 	cfg.Browser.OpenURLBase = "https://primary.example.test/openurl"
 	cfg.Browser.LibKeyMode, cfg.Browser.LibKeyLibraryID = LibKeyModeAPI, 11
 	cfg.Browser.Resolvers = map[string]Institution{
-		"literal": {OpenURLBase: "https://a.example.test/", LibKeyMode: LibKeyModeAPI, LibKeyLibraryID: 22, LibKeyAPIKey: "SECRET-local"},
+		"literal":   {OpenURLBase: "https://a.example.test/", LibKeyMode: LibKeyModeAPI, LibKeyLibraryID: 22, LibKeyAPIKey: "SECRET-local"},
 		"reference": {OpenURLBase: "https://b.example.test/", LibKeyMode: LibKeyModeAPI, LibKeyLibraryID: 33, LibKeyCredentialRef: "env:LOCAL_LIBKEY"},
 	}
 	for _, shared := range []Source{{Enabled: true, CredentialRef: "env:SHARED_LIBKEY"}, {Enabled: true, APIKey: "SECRET-global"}} {

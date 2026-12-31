@@ -266,7 +266,7 @@ func TestSharedSendFailureGenerationSurvivesWriterLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err := m.RecordSend(ctx, "test", IdentityFor(p)); err == nil {
 		t.Fatal("counter write succeeded behind a second writer")
 	}

@@ -39,7 +39,7 @@ func (r *Result) observeImport(detail *api.JobDetailV3) {
 	for i := len(detail.Events) - 1; i >= 0; i-- {
 		event := detail.Events[i]
 		d, _ := event["detail"].(map[string]any)
-		if event["kind"] != "zotio.auto_import" && !(event["kind"] == "job.transition" && d["to"] == job.StateImported) {
+		if event["kind"] != "zotio.auto_import" && (event["kind"] != "job.transition" || d["to"] != job.StateImported) {
 			continue
 		}
 		r.ImportStatus, _ = d["status"].(string)

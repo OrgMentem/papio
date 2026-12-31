@@ -161,18 +161,18 @@ func (e *WatchMutationError) Unwrap() error { return e.err }
 // HumanAction carries fields needed to display and safely resolve a human
 // action. Quarantine paths and candidate IDs never leave the daemon.
 type HumanAction struct {
-	ActionID        int64  `json:"action_id"`
-	JobID           string `json:"job_id"`
-	ActionKind      string `json:"action_kind"`
-	JobState        string `json:"job_state"`
-	Revision        int64  `json:"revision"`
-	SHA256          string `json:"sha256"`
-	SizeBytes       int64  `json:"size_bytes"`
-	RequiresAuth    *bool  `json:"requires_auth,omitempty"`
-	BlockedBy       string `json:"blocked_by,omitempty"`
-	DiagnosisReason string `json:"-"`
-	CreatedAt       string `json:"-"`
-	DeliveryState   string `json:"-"`
+	ActionID        int64            `json:"action_id"`
+	JobID           string           `json:"job_id"`
+	ActionKind      string           `json:"action_kind"`
+	JobState        string           `json:"job_state"`
+	Revision        int64            `json:"revision"`
+	SHA256          string           `json:"sha256"`
+	SizeBytes       int64            `json:"size_bytes"`
+	RequiresAuth    *bool            `json:"requires_auth,omitempty"`
+	BlockedBy       string           `json:"blocked_by,omitempty"`
+	DiagnosisReason string           `json:"-"`
+	CreatedAt       string           `json:"-"`
+	DeliveryState   string           `json:"-"`
 	ReviewEvidence  *review.Evidence `json:"review_evidence,omitempty"`
 }
 
@@ -260,15 +260,15 @@ func (item *Item) UnmarshalJSON(data []byte) error {
 		Watches     []Watch `json:"watches"`
 		FirstSeenAt string  `json:"first_seen_at"`
 
-		ActionID     int64  `json:"action_id"`
-		JobID        string `json:"job_id"`
-		ActionKind   string `json:"action_kind"`
-		JobState     string `json:"job_state"`
-		Revision     int64  `json:"revision"`
-		SHA256       string `json:"sha256"`
-		SizeBytes    int64  `json:"size_bytes"`
-		RequiresAuth *bool  `json:"requires_auth"`
-		BlockedBy    string `json:"blocked_by"`
+		ActionID       int64            `json:"action_id"`
+		JobID          string           `json:"job_id"`
+		ActionKind     string           `json:"action_kind"`
+		JobState       string           `json:"job_state"`
+		Revision       int64            `json:"revision"`
+		SHA256         string           `json:"sha256"`
+		SizeBytes      int64            `json:"size_bytes"`
+		RequiresAuth   *bool            `json:"requires_auth"`
+		BlockedBy      string           `json:"blocked_by"`
 		ReviewEvidence *review.Evidence `json:"review_evidence"`
 
 		DOI       string    `json:"doi"`
@@ -1873,7 +1873,7 @@ func normalizeRetractionItem(item *Item) error {
 		item.ID = id
 	}
 	if item.ID != id && item.ID != RetractionIDPrefix+key &&
-		!(item.Retraction.Nature == "concern" && item.Retraction.NoticeDOI == "" && item.ID == RetractionItemID(key, "problematic_journal", "")) {
+		(item.Retraction.Nature != "concern" || item.Retraction.NoticeDOI != "" || item.ID != RetractionItemID(key, "problematic_journal", "")) {
 		return errors.New("invalid retraction item ID")
 	}
 	item.Title = bounded(item.Title, 500)

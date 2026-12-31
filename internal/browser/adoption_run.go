@@ -139,7 +139,7 @@ func (b *Bridge) joinAdoption(key browserDownloadKey, download pendingBrowserDow
 	pending, ok := b.pendingDownloads[key]
 	if !ok || !pending.Adopting || pending.run == nil || pending.run.sessionID != download.run.sessionID ||
 		pending.run.attempt != download.run.attempt || pending.Filename != download.Filename || pending.SizeBytes != download.SizeBytes ||
-		!(pending.Producer == nil && download.Producer == nil || artifactProducersMatch(pending.Producer, download.Producer)) {
+		((pending.Producer != nil || download.Producer != nil) && !artifactProducersMatch(pending.Producer, download.Producer)) {
 		return false
 	}
 	return true

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -851,4 +852,12 @@ func TestDownloadCompleteAfterReadyCollectionIsQuiet(t *testing.T) {
 			}
 		})
 	}
+}
+
+// providerDriveEpochResult applies one result as the current holder.
+func (b *Bridge) providerDriveEpochResult(ctx context.Context, jobID string, p *protocol.ProviderDriveEpochResultRequestPayload) ([]json.RawMessage, error) {
+	var downloads downloadReply
+	frames, err := b.providerDriveEpochResultForSession(ctx, jobID, p, true, &downloads)
+	downloads.finish(b, err == nil && ctx.Err() == nil)
+	return frames, err
 }

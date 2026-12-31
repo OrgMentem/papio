@@ -64,7 +64,7 @@ func (js *Store) AdvanceResolver(ctx context.Context, action HumanAction, curren
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	now := store.Now()
 	result, err := tx.ExecContext(ctx, `UPDATE human_actions SET status='resolved',resolved_at=?
 		WHERE id=? AND revision=? AND job_id=? AND kind='openurl_handoff' AND status='open' AND detail=?`, now, action.ID, action.Revision, action.JobID, action.Detail)
@@ -99,6 +99,7 @@ func (js *Store) AdvanceResolver(ctx context.Context, action HumanAction, curren
 	}
 	// Rediscovery marks the end of the whole institutional search, not
 	// just the last attempt. A late browser must not reopen that search.
+	//nolint:gosec // G202: both fragments are package constants.
 	result, err = tx.ExecContext(ctx, `UPDATE jobs AS j SET policy_json=json_set(
 			json_remove(policy_json,(SELECT fullkey FROM json_each(j.policy_json,'$.resolver_choices') WHERE value=?)),
 			'$.resolver',?),updated_at=?

@@ -313,11 +313,11 @@ func (r *Router) request(ctx context.Context, inst config.Institution, policy co
 		return Lookup{Outcome: OutcomeUnavailable}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	switch {
-	case resp.StatusCode == http.StatusOK:
-	case resp.StatusCode == http.StatusNotFound:
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
 		return Lookup{Outcome: OutcomeNotFound}
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	case http.StatusUnauthorized, http.StatusForbidden:
 		scope := budget.IdentityFor(policy)
 		if resp.StatusCode == http.StatusForbidden {
 			// insufficient_scope can name one library on a valid universal key.
@@ -327,7 +327,7 @@ func (r *Router) request(ctx context.Context, inst config.Institution, policy co
 		r.rejected[scope] = true
 		r.mu.Unlock()
 		return Lookup{Outcome: OutcomeCredentialRejected}
-	case resp.StatusCode == http.StatusTooManyRequests:
+	case http.StatusTooManyRequests:
 		until := r.now().Add(rateLimitWait(resp.Header.Get("Retry-After"), r.now()))
 		// A failed write leaves the ordinary pacing in force.
 		_ = r.budgets.Defer(context.WithoutCancel(ctx), config.SourceLibKey, policy, until)

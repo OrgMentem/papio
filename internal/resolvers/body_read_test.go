@@ -84,12 +84,14 @@ func TestResolverWireRefusalSurvivesWithoutTransportDetails(t *testing.T) {
 				}
 				var deferred *budget.ErrDeferred
 				var exceeded *budget.ErrExceeded
-				switch cause.(type) {
-				case *budget.ErrDeferred:
+				var refused *budget.ErrDeferred
+				var spent *budget.ErrExceeded
+				switch {
+				case errors.As(cause, &refused):
 					if !errors.As(err, &deferred) || !deferred.Until.Equal(until) || deferred.Quota {
 						t.Fatalf("lost cooldown: %v", err)
 					}
-				case *budget.ErrExceeded:
+				case errors.As(cause, &spent):
 					if !errors.As(err, &exceeded) || exceeded.Kind != budget.KindCredits || !exceeded.Until.Equal(until) {
 						t.Fatalf("lost credit refusal: %v", err)
 					}

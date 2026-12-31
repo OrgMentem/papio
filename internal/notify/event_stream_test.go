@@ -147,7 +147,7 @@ func TestWebhookEventsUseExistingRetryAndRedactBeforeStorage(t *testing.T) {
 	build := func() *Router {
 		return NewRouter(RouterOptions{Ledger: NewStoreLedger(db), Activity: db,
 			Webhook: NewWebhook(server.URL+"/SECRET-path", "SECRET-token"),
-			Policy: streamPolicy(t, "job.transition", "campaign.completed")})
+			Policy:  streamPolicy(t, "job.transition", "campaign.completed")})
 	}
 	router := build()
 	for _, e := range []struct {

@@ -106,4 +106,3 @@ func bookTitle(titles []string) string {
 	}
 	return ""
 }
-

@@ -1,4 +1,7 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
+
+//go:build darwin
+
 package lab
 
 import (

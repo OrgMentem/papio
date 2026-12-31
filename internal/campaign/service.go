@@ -336,7 +336,7 @@ func (s *Service) status(ctx context.Context, manifest *Manifest) (*Status, erro
 	next := manifest.NextChunk()
 	status := &Status{
 		CampaignID: manifest.ID, Paused: manifest.Paused, ActiveWindow: Window,
-		Submission: Submission{Works: len(manifest.Works), Chunks: len(manifest.Chunks), Complete: next < 0},
+		Submission:  Submission{Works: len(manifest.Works), Chunks: len(manifest.Chunks), Complete: next < 0},
 		Acquisition: progress.acquisition(next < 0),
 	}
 	for _, chunk := range manifest.Chunks {

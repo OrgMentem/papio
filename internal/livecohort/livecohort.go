@@ -357,7 +357,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 					report.Results = append(report.Results, result)
 					continue
 				}
-				jobID, existing, err = recovered, false, nil
+				jobID, err = recovered, nil
 				if result.AuditedImport {
 					// The lookup recovers a job, not the missing Existing bit.
 					result.ImportReason = "ambiguous_submission"
