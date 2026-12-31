@@ -4039,7 +4039,7 @@ test("an unreadable auth-required article parks without a sign-in claim", async 
   await h.port.inbound(helloAck({ features: [AUTH_CLAIM] }));
   await h.port.inbound(offer);
   const tabID = findByJob(h.backend.store, jobID)!.tab_id;
-  h.tabs.seed({ id: tabID, url: "https://ebookcentral.proquest.com/lib/une/reader.action" });
+  h.tabs.seed({ id: tabID, url: "https://ebookcentral.proquest.com/lib/example/reader.action" });
   h.tabs.get = async () => { throw new Error("tab cannot be read"); };
   const beforeTimeout = h.frames().length;
   const driveTimeout = h.timers.find((timer) => timer.ms === 180_000);

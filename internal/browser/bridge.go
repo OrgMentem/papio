@@ -2082,7 +2082,7 @@ func materializationRevision(key []byte, values ...string) int64 {
 // minted a SECOND claim for one library: two sign-in slots where the
 // cardinality invariant promises one, and evidence for one that proves
 // nothing for the other. Measured live 2026-08-20 on the operator's own
-// config: `default` keyed on its entity, `une` keyed on the string "une".
+// config: `default` keyed on its entity, `example` keyed on the string "example".
 func authenticationEntryIdentity(cfg *config.Config, name string, inst config.Institution) string {
 	if inst.ShibbolethEntityID != "" {
 		return inst.ShibbolethEntityID
@@ -2629,7 +2629,7 @@ func (b *Bridge) institutionalBind(ctx context.Context, jobID string, p *protoco
 	//
 	// Measured live 2026-08-23: job_9f8bec30da97267aa9a7d89462, an open-access
 	// ChemRxiv preprint offered as oa:doi.org with requires_auth false, held a
-	// materialization claim at une.primo.exlibrisgroup.com while the daemon
+	// materialization claim at example.primo.exlibrisgroup.com while the daemon
 	// refused a waiting sibling roughly twice a second. actionSafetyDomain
 	// already trusts this exact predicate to answer "oa" instead of
 	// "institution"; the claim path simply never consulted it.

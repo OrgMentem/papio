@@ -8,6 +8,6 @@
     "outcome": "ui_changed",
     "adapter_id": "primo",
     "adapter_version": "primo/0.4.0",
-    "host": "une.primo.exlibrisgroup.com."
+    "host": "example.primo.exlibrisgroup.com."
   }
 }

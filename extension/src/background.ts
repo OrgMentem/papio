@@ -25139,7 +25139,7 @@ export class Bridge {
       // so a sibling that holds either one is busy; that does not make this
       // attempt stale. Measured 2026-09-23 on job_6137e775227b19bb52eb79bf5d: a
       // SAGE chapter back from a sign-in hop stopped here as "stale" while
-      // sibling UNE drives were active, and the daemon never saw a start. Wait
+      // sibling library drives were active, and the daemon never saw a start. Wait
       // within this attempt's own deadline. Never hold the slot while the lease
       // is busy: the lease holder can need the slot to finish.
       for (;;) {

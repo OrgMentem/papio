@@ -91,7 +91,7 @@ var routeTable = []routeTemplate{
 // is the fallback. It is compiled-in data, like routeTable: an entry is a claim
 // about a packaged adapter, not a user preference.
 //
-// Measured 2026-09-23: UNE Primo sent AJP (10.1176) to the psychiatryonline
+// Measured 2026-09-23: one library's Primo sent AJP (10.1176) to the psychiatryonline
 // journal homepage (identity_missing), while `papio actions retry-publisher`
 // reached the correct PDF through doi.org 3/3 times. ACS (10.1021) now has the
 // packaged `acs` adapter for the same DOI landing page. The same day Primo sent

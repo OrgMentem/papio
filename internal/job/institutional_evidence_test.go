@@ -1447,7 +1447,7 @@ func TestStrandedBoundLeaseGraceRestartsOnObservedProgress(t *testing.T) {
 // frame (or an earlier applied observation) already promoted the entry, so
 // there is nothing left to promote — but the return itself still happened
 // and the claim is still live. Rejecting it discards drive evidence the
-// follow-up paths read, which is how two live UNE Primo sign-ins stranded on
+// follow-up paths read, which is how two live Primo sign-ins stranded on
 // 2026-09-23 with "no live reserved entry for this owner" while their tabs
 // stood on the provider.
 //

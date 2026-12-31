@@ -237,13 +237,13 @@ parked on 2026-08-11 with a `job.latch` event carrying
 `{"adapter_id":"","adapter_version":"","host":"","kind":"drift"}` and a provider
 outcome reading "No source-controlled adapter matched this provider page." Its
 only route evidence is the offer's `safety_domain`,
-`institution:une.primo.exlibrisgroup.com`.
+`institution:example.primo.exlibrisgroup.com`.
 
 So papio recorded a drift with no host, no adapter, and no capture. That is not a
 historical gap: host matching is suffix-based
 (`extension/src/adapters/types.ts:1376`, `page.hostname === host ||
 page.hostname.endsWith('.' + host)`), and the `primo` adapter shipped 2026-08-03
-in `258727d`, eight days before this park — so `une.primo.exlibrisgroup.com`
+in `258727d`, eight days before this park — so `example.primo.exlibrisgroup.com`
 should have matched. Either the browser ended up on a fourth host nobody
 recorded, or the lookup did not run. **The record cannot distinguish those, and
 that is the defect.** Until a drift names its host, the ranked repair queue is
