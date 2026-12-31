@@ -666,15 +666,25 @@ func TestZoteroWaitingNoticeIsSupersededOnceNoPaperWaits(t *testing.T) {
 		return state
 	}
 
-	// One paper still waits because Zotero is not running.
+	// One paper with a verified PDF still waits because Zotero is not running.
 	if _, err := system.Store.DB().ExecContext(ctx, `
 		INSERT INTO work_requests (id, created_at, title) VALUES ('wr_waiting', ?, 'Example paper')`, now.Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := system.Store.DB().ExecContext(ctx, `
-		INSERT INTO jobs (id, work_request_id, state, policy_json, created_at, updated_at)
-		VALUES ('job_waiting', 'wr_waiting', ?, '{"auto_import":true}', ?, ?)`,
+		INSERT INTO artifacts (sha256, size_bytes, mime, path, created_at)
+		VALUES ('sha_waiting', 1, 'application/pdf', '/tmp/waiting.pdf', ?)`, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := system.Store.DB().ExecContext(ctx, `
+		INSERT INTO jobs (id, work_request_id, state, policy_json, artifact_sha256, created_at, updated_at)
+		VALUES ('job_waiting', 'wr_waiting', ?, '{"auto_import":true}', 'sha_waiting', ?, ?)`,
 		job.StateReady, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := system.Store.DB().ExecContext(ctx, `
+		INSERT INTO job_artifacts (job_id, artifact_sha256, role, identity_result, created_at)
+		VALUES ('job_waiting', 'sha_waiting', 'main', 'pass', ?)`, now.Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := system.Store.DB().ExecContext(ctx, `

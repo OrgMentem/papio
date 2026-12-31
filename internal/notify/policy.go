@@ -87,7 +87,7 @@ type Policy struct {
 	CompletionMaxHold time.Duration
 	StallAfter        time.Duration
 	webhookEvents     []string
-	webhookByRef bool
+	webhookByRef      bool
 }
 
 func defaultPolicy(preset string) map[Category]CategoryPolicy {

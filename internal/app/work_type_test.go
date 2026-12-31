@@ -120,7 +120,9 @@ func TestChapterFirstHandoffKeepsTheExactDOI(t *testing.T) {
 				"relation":{"is-part-of":[{"id-type":"doi","id":"10.5555/volume"}]}}}`)
 			row := processChapter(t, svc, jobs, chapterRequest("wr_first_chapter", doi))
 			actions := handoffActionsForJob(t, jobs, row.ID)
-			if len(actions) != 1 || actions[0].Detail != job.PublisherFirstHandoffDetail || *calls != 1 {
+			// One request checks the submitted citation. One reads the version
+			// relations, and its record also settles the work type.
+			if len(actions) != 1 || actions[0].Detail != job.PublisherFirstHandoffDetail || *calls != 2 {
 				t.Fatalf("first handoff = %+v after %d metadata requests", actions, *calls)
 			}
 			link, ok := ResolveHumanActionURL(actions[0], *row, svc.Config.InstitutionFor)
@@ -135,7 +137,9 @@ func TestChapterLookupReusesMissingVersionRecord(t *testing.T) {
 	svc, jobs := exhaustionService(t)
 	calls := crossrefFixture(t, svc, http.StatusNotFound, "")
 	row := processChapter(t, svc, jobs, chapterRequest("wr_missing_chapter", testChapterDOI))
-	if *calls != 1 || row.Work.Book.Type != work.WorkTypeUnknown || row.State != job.StateAwaitingHuman {
+	// The citation check, then the version relations. No third request asks
+	// for the work type.
+	if *calls != 2 || row.Work.Book.Type != work.WorkTypeUnknown || row.State != job.StateAwaitingHuman {
 		t.Fatalf("missing record: calls=%d, type=%q, state=%s", *calls, row.Work.Book.Type, row.State)
 	}
 }

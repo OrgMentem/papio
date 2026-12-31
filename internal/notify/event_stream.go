@@ -60,7 +60,7 @@ func (r *Router) configureEvents(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if r.webhook != nil && len(kinds) > 0 && !r.eventSync.tail.Valid {
 		if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(seq), 0) FROM events`).Scan(&r.eventSync.tail); err != nil {
 			return err
@@ -130,7 +130,7 @@ func (l *StoreLedger) queueEvents(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var tail, after int64
 	if err := tx.QueryRowContext(ctx, `SELECT (SELECT coalesce(max(seq), 0) FROM events),
 		min(after_seq) FROM webhook_event_cursors`).Scan(&tail, &after); err != nil {

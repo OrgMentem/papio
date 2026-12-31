@@ -96,7 +96,7 @@ func (s *storeInspector) jobForCallerRequest(ctx context.Context, request protoc
 	if err != nil {
 		return "", "", false, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	id, state, found, err := latestJob(ctx, tx, request.RequestID)
 	if err != nil || !found {
 		return "", "", false, err

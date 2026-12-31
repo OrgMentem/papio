@@ -1329,7 +1329,8 @@ func (js *Store) AcquireInstitutionalEffectPermit(ctx context.Context, in Instit
 			return nil, EffectPermitStaleOutcome, ErrEffectPermitStale
 		}
 		outcome := EffectPermitDuplicate
-		if p.Status == Held {
+		switch p.Status {
+		case Held:
 			current, currentErr := institutionalEffectPermitReplayCurrent(ctx, tx, p, in)
 			if currentErr != nil {
 				return nil, EffectPermitStaleOutcome, currentErr
@@ -1341,7 +1342,7 @@ func (js *Store) AcquireInstitutionalEffectPermit(ctx context.Context, in Instit
 			// AcquireEffectPermit: the first commit may have landed while its
 			// response was lost.
 			outcome = EffectPermitAcquired
-		} else if p.Status == Settled {
+		case Settled:
 			returned, err := institutionalPermitReturned(ctx, tx, p.ID)
 			if err != nil {
 				return nil, EffectPermitStaleOutcome, err

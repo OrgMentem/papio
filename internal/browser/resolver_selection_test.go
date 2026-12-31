@@ -300,7 +300,7 @@ func TestResolverFallbackConcurrent(t *testing.T) {
 			results <- ok
 		}()
 	}
-	if <-results == <-results {
+	if first, second := <-results, <-results; first == second {
 		t.Fatal("concurrent refusals must commit exactly one new attempt")
 	}
 	row, err := b.jobs.Get(ctx, id)

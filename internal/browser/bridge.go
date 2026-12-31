@@ -4708,13 +4708,6 @@ func (b *Bridge) providerDriveEpochStart(ctx context.Context, jobID string, p *p
 	return []json.RawMessage{frame}, nil
 }
 
-func (b *Bridge) providerDriveEpochResult(ctx context.Context, jobID string, p *protocol.ProviderDriveEpochResultRequestPayload) ([]json.RawMessage, error) {
-	var downloads downloadReply
-	frames, err := b.providerDriveEpochResultForSession(ctx, jobID, p, true, &downloads)
-	downloads.finish(b, err == nil && ctx.Err() == nil)
-	return frames, err
-}
-
 func (b *Bridge) providerDriveEpochResultForSession(ctx context.Context, jobID string, p *protocol.ProviderDriveEpochResultRequestPayload, currentHolder bool, downloads *downloadReply) ([]json.RawMessage, error) {
 	var requestID, driveAttemptID, strategy, revision string
 	var ordinal int64

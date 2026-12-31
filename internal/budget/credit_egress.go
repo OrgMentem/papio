@@ -637,6 +637,7 @@ func (m *Manager) jobShareTaken(ctx context.Context, tx *sql.Tx, jobID, source, 
 // work, which produces a different job id.
 func (m *Manager) chargeJobShare(ctx context.Context, tx *sql.Tx, jobID, source, day string, credits int) error {
 	_, err := tx.ExecContext(ctx,
+		//nolint:gosec // G202: shareTable returns one of two literals.
 		`INSERT INTO `+m.shareTable()+` (job_id, source, utc_day, credits_committed)
 		 VALUES (?, ?, ?, ?)
 		 ON CONFLICT(job_id, source, utc_day)
@@ -745,6 +746,7 @@ func (m *Manager) RefundEgress(ctx context.Context, req EgressRequest) error {
 		return err
 	}
 	if req.JobID != "" {
+		//nolint:gosec // G202: shareTable returns one of two literals.
 		if _, err := tx.ExecContext(ctx, `UPDATE `+m.shareTable()+`
 			SET credits_committed = MAX(credits_committed - ?, 0)
 			WHERE job_id = ? AND source = ? AND utc_day = ?`, req.Credits, req.JobID, req.Source, day); err != nil {

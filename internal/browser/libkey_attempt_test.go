@@ -41,7 +41,7 @@ func parkLibKeyAttempt(t *testing.T, detail string) (*Bridge, *fakeLibKeyRoutes,
 func TestLibKeyRefusalFollowsOfferedRoute(t *testing.T) {
 	for _, tc := range []struct {
 		name, stored, offered, target, next string
-		hot                               bool
+		hot                                 bool
 	}{
 		{"maintenance warmed OpenURL", app.InstitutionalOpenURLHandoffDetail, job.LibKeyLandingDetail, attemptLanding, job.LibKeyResolverDetail, true},
 		{"refresh lost full text", job.LibKeyHandoffDetail, job.LibKeyLandingDetail, attemptLanding, job.LibKeyResolverDetail, true},

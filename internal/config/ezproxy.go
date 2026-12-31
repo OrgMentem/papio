@@ -2,6 +2,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -33,12 +34,12 @@ func ValidateEZproxyPrefix(prefix string) error {
 	const shape = "must be an HTTPS prefix such as https://ezproxy.example.edu/login?url= or https://ezproxy.example.edu/login?auth=sso&qurl="
 	u, err := url.Parse(prefix)
 	if err != nil || len(prefix) > maxEZproxyPrefixBytes || u.RawQuery == "" || ezproxyQuery.FindString(u.RawQuery) != u.RawQuery {
-		return fmt.Errorf(shape)
+		return errors.New(shape)
 	}
 	// Rebuilding the value from its host refuses userinfo, a fragment, another
 	// path or scheme and any escaped spelling of them.
 	if prefix != "https://"+u.Host+"/login?"+u.RawQuery {
-		return fmt.Errorf(shape)
+		return errors.New(shape)
 	}
 	if _, err := protocol.ResolverOrigin(prefix); err != nil {
 		return fmt.Errorf("names a host the browser cannot use: %w", err)
