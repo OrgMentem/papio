@@ -46,7 +46,10 @@ func renderLaunchd(spec Spec) ([]byte, error) {
 	b.WriteString("\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n")
 	fmt.Fprintf(&b, "\t<key>ThrottleInterval</key>\n\t<integer>%d</integer>\n", retrySeconds)
 	fmt.Fprintf(&b, "\t<key>ExitTimeOut</key>\n\t<integer>%d</integer>\n", stopSeconds)
-	b.WriteString("\t<key>ProcessType</key>\n\t<string>Background</string>\n")
+	// The CLI and the browser wait for this daemon. launchd throttles the CPU
+	// and disk of a Background job so far that a busy Mac made it miss a
+	// 2-second status deadline and check its database for over 15 minutes.
+	b.WriteString("\t<key>ProcessType</key>\n\t<string>Interactive</string>\n")
 	for _, key := range []string{"StandardOutPath", "StandardErrorPath"} {
 		fmt.Fprintf(&b, "\t<key>%s</key>\n\t<string>%s</string>\n", key, escapeXML(spec.LogPath))
 	}
