@@ -28532,6 +28532,30 @@ export class Bridge {
     });
   }
 
+  /** One download that the browser started from the job's tab, and that papio
+   * neither requested nor needs the tab for. Chrome closes a tab whose first
+   * navigation becomes a download when its window has another tab. Measured live
+   * 2027-01-02: the tab closed 17 ms after the download began, papio reported
+   * the operator's cancellation, and the complete PDF arrived for a cancelled
+   * paper. Every other download has a page that only the operator closes. */
+  private browserStartedDownload(jobID: string): DownloadTrack | undefined {
+    const track = this.downloads.get(jobID);
+    return track !== undefined && track.ids.size === 1 && !track.ambiguous && track.completion !== "settled" &&
+      track.apiBound !== true && !track.directOffer && track.delivery !== true && track.adapter === undefined &&
+      track.generic === undefined && track.native === undefined && track.agentDocument === undefined &&
+      track.agentReceipt === undefined ? track : undefined;
+  }
+
+  /** The download of a job without a tab failed. There is no viewer to point
+   * at and no page to retry, so the daemon takes the paper to its next route. */
+  private async failDetachedDownload(job: ActiveJob, downloadID: number, detail: string): Promise<boolean> {
+    if (job.tab_id >= 0 || this.browserStartedDownload(job.job_id) === undefined) return false;
+    await this.discardDownload(job.job_id, downloadID);
+    if (this.send("provider_outcome", { outcome: "ui_changed", detail }, job.job_id))
+      await this.settleHandoffAfterOutcome(job.job_id, "ui_changed");
+    return true;
+  }
+
   // A quit or window close counts as an operator close per ADR-0028: the browser cannot distinguish them.
   private async onTabRemoved(tabID: number): Promise<void> {
     const authReturnInterrupted = this.authReturnsInFlight.delete(tabID);
@@ -28645,6 +28669,8 @@ export class Bridge {
     // Erasing the record waits for the owner_closed below to be durable; see
     // forgetLedgeredTabOnceReported.
     let ownerClosedReported: Promise<boolean> | undefined;
+    // Decided once: the download can end while the cleanup below waits.
+    const downloadOutlivesTab = !authReturnInterrupted && this.browserStartedDownload(job.job_id) !== undefined;
     // Slice 3 owner_closed: the owning surface closed without success — a
     // deliberate daemon-authorized close (surface_close_request already told
     // the daemon under its own disposition) and a job that already reached
@@ -28654,6 +28680,7 @@ export class Bridge {
       !authorizedClose &&
       !deliberate &&
       ownerBindingID !== undefined &&
+      !downloadOutlivesTab &&
       (job.status !== "awaiting_download" || authReturnInterrupted)
     ) {
       const grant = this.claimGrants.get(job.job_id);
@@ -28718,6 +28745,15 @@ export class Bridge {
       await this.update((s) => patchJob(s, job.job_id, { tab_id: -1 }));
       await this.releaseQueuedHandoffs();
 
+      return;
+    }
+    if (downloadOutlivesTab || this.browserStartedDownload(job.job_id) !== undefined) {
+      // Nothing is lost, so there is no toast. The job stays, because the end
+      // of the download is reported only for a job that is still active. Its
+      // status keeps a restarted worker from opening the page again.
+      await this.update((s) => findByJob(s, job.job_id)?.tab_id === tabID
+        ? patchJob(s, job.job_id, { tab_id: -1, status: "awaiting_download" }) : s);
+      await this.releaseQueuedHandoffs();
       return;
     }
 
@@ -29536,6 +29572,8 @@ export class Bridge {
               await this.parkFinishedDrive(job.job_id, drive);
             return;
           }
+          if (track?.ids.has(delta.id) &&
+            await this.failDetachedDownload(job, delta.id, "the browser download was interrupted after its tab closed")) return;
           if (track?.viewerRefetch !== undefined && track.ids.has(delta.id)) {
             const code = delta.error?.current;
             await this.failViewerRefetch(job.job_id, track, delta.id,
@@ -29742,6 +29780,8 @@ export class Bridge {
       await this.parkFinishedDrive(owner.job_id, downloadDrive);
       return;
     }
+    if ((mime === "text/html" || mime === "application/xhtml+xml") &&
+      await this.failDetachedDownload(owner, delta.id, "the browser download was HTML instead of the PDF")) return;
     if (track.viewerRefetch !== undefined && (mime === "text/html" || mime === "application/xhtml+xml")) {
       await this.failViewerRefetch(owner.job_id, track, delta.id, track.viewerRefetch.ruled === true
         ? "the signed viewer response downloaded as HTML instead of the PDF"

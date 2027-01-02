@@ -272,6 +272,29 @@ func delayedCover() *fixture {
 	return f
 }
 
+// waitingPaper keeps its tab open on a sign-in page that nobody completes.
+func waitingPaper() *fixture {
+	f := newFixture("signin", 0)
+	f.auth, f.session = true, true
+	f.pages = map[string]page{"resolver.test/resolve": {location: "https://idp.test/login?doi=" + f.doi}}
+	return f
+}
+
+// signedLanding has no page at all: the open link redirects to a signed PDF.
+// papio turns that response into a download, and Chrome then closes the tab,
+// because the tab never showed a page and is not the last one in its window.
+func signedLanding() *fixture {
+	f := newFixture("signed", 0)
+	f.handoff, f.late = openHandoff, true // the waiting tab must be there first
+	f.land = publisher + "/article-pdf?doi=" + f.doi
+	f.pages = map[string]page{
+		"publisher.test/article-pdf": {location: publisher + "/signed.pdf?token=synthetic&doi=" + f.doi},
+		"publisher.test/signed.pdf":  {file: true, trickle: 3 * time.Second},
+	}
+	f.want = map[string]int{"GET publisher.test/article-pdf 302": 1, "GET publisher.test/signed.pdf 200": 1}
+	return f
+}
+
 // Unlike a repository cover, a commentary citing the requested title is
 // itself a different publication. Even the complete article on page two
 // must not override the first publication's DOI.

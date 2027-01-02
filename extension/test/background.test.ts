@@ -14947,6 +14947,40 @@ for (const chrome of [false, true]) {
   }
 }
 
+// Live 2027-01-02 (job_7c9e55): Chrome closes a tab whose first navigation
+// becomes a download. papio read that as the operator's cancellation 11 ms
+// after it bound the download, and the PDF arrived for a cancelled paper.
+for (const signed of [true, false]) {
+  for (const ending of ["complete", "interrupted", "html"] as const) {
+    test(`a tab that closes under its paper's own download is not a cancellation: ${signed ? "signed" : "plain"} ${ending}`, async () => {
+      const { h } = await captureHarness({ chrome: true, viewerCaptureRecord: true });
+      // One paper per provider host, so a plain download names its paper.
+      await h.port.inbound(daemonCancel("job_rule_b", 9));
+      await settle();
+      const url = signed ? SIGNED_VIEWER : "https://www.sciencedirect.com/science/article/pii/A/pdf";
+      const outcomes = () => h.frames().filter((f) => f.type === "provider_outcome").map((f) => f.payload["outcome"]);
+      await h.webNavigation.onBeforeNavigate.emit({ tabId: 100, frameId: 0, url });
+      const item: DownloadItemLike = { id: 4445, url, finalUrl: url, mime: "application/pdf", state: "in_progress", filename: "" };
+      h.downloads.items.set(item.id, item);
+      await h.downloads.onCreated.emit(item);
+      await h.tabs.userClose(100);
+      await settle();
+      expect(outcomes()).toEqual([]);
+      expect(findByJob(h.backend.store, "job_rule_a")).toMatchObject({ tab_id: -1, status: "awaiting_download" });
+      const end = async (state: "complete" | "interrupted", mime: string) => {
+        h.downloads.items.set(item.id, { ...item, state, mime, filename: "/Downloads/papio/job_rule_a/paper.pdf", fileSize: 4096 });
+        await h.downloads.onChanged.emit({ id: item.id, state: { current: state } });
+        await settle();
+      };
+      await end(ending === "interrupted" ? "interrupted" : "complete", ending === "html" ? "text/html" : "application/pdf");
+      const completed = h.frames().filter((f) => f.type === "download_complete").map((f) => [f.job_id, f.payload["download_id"]]);
+      // A failure sends the paper to its next route, never to cancelled.
+      expect(outcomes()).toEqual(ending === "complete" ? [] : ["ui_changed"]);
+      expect(completed).toEqual(ending === "complete" ? [["job_rule_a", item.id]] : []);
+    });
+  }
+}
+
 /** Replays job_cb931061ba (2026-09-24): an institutional route reaches the
  * library's sign-in wall, the operator signs in somewhere else first, and the
  * three-minute drive runs out with the tab on the wall. The daemon's

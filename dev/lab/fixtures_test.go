@@ -191,11 +191,13 @@ const (
 
 // page replaces one default route: a redirect when location is set, the
 // fixture's own PDF when file is set, else HTML. The first faults requests
-// get a server error with the HTML instead.
+// get a server error with the HTML instead. A trickle sends half of the
+// response at once and the rest after that time.
 type page struct {
 	location, body string
 	file           bool
 	faults         int
+	trickle        time.Duration
 }
 
 // auth sends the paper through the library's sign-in. signIn is how long the
@@ -237,10 +239,10 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	route := r.Host + r.URL.Path
 	w.Header().Set("Cache-Control", "no-store")
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	status, body := f.respond(w, r, route)
 	key := fmt.Sprintf("%s %s %d", r.Method, route, status)
 	f.hits[key]++
@@ -248,7 +250,22 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
-	w.WriteHeader(status)
+	if trickle := f.pages[route].trickle; trickle > 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		w.WriteHeader(status)
+		n, _ := w.Write(body[:len(body)/2])
+		f.bytes += n
+		body = body[len(body)/2:]
+		_ = http.NewResponseController(w).Flush()
+		f.mu.Unlock()
+		select {
+		case <-time.After(trickle):
+		case <-r.Context().Done():
+		}
+		f.mu.Lock()
+	} else {
+		w.WriteHeader(status)
+	}
 	n, _ := w.Write(body)
 	f.bytes += n
 }

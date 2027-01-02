@@ -38,6 +38,9 @@ for the full pre-split extension history.
   retries the route once. If the page fails again, the paper keeps its tab
   and the extension stops holding back other papers from the same library.
   A matching daemon then lets the next paper start.
+- If Chrome closes a paper's tab because the link opened straight into a
+  download, the extension no longer cancels the paper. It waits for the
+  download to finish.
 - One publisher's security check no longer strands other papers that open
   through a DOI link. They wait for it, then continue in their own tabs.
 - The agent no longer gives up on a page that offers the paper's PDF. It

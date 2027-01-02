@@ -38,6 +38,7 @@ func TestTrial(t *testing.T) {
 	run, root, ext, id := setup(t)
 	digests := map[string]string{}
 	ready := func(t *testing.T, c trial) { digests[t.Name()] = c.ready(t) }
+	signed := signedLanding()
 	for _, arm := range []struct {
 		name    string
 		paper   func() *fixture
@@ -63,6 +64,7 @@ func TestTrial(t *testing.T) {
 		{name: "C2", paper: swappedChapter, check: checkHeld("foreign_doi", siblingDOI)},
 		{name: "C3", paper: closedChapter, check: func(t *testing.T, c trial) { c.refused(t, job.OAFallbackReason) }},
 		{name: "DelayedCover", paper: delayedCover, check: func(t *testing.T, c trial) { c.ready(t) }},
+		{name: "SignedLanding", paper: waitingPaper, behind: func() *fixture { return signed }, check: checkSignedLanding(signed)},
 		{name: "CommentaryBundle", paper: commentaryBundle, check: checkHeld("foreign_doi", siblingDOI)},
 		{name: "ProviderFault", paper: providerFault, check: checkProviderFault},
 		{name: "ProviderFaultStuck", paper: stuckFault, behind: queuedPaper, check: checkFaultStuck("GET ungranted.test" + faultPath + " 500")},
@@ -283,6 +285,43 @@ func checkHeld(reason, found string) func(*testing.T, trial) {
 			t.Errorf("the held file is not the served one: %d bytes, sha256=%s", len(held), reviews[0].Action.QuarantineSHA256)
 		}
 		c.settled(t, 1)
+	}
+}
+
+// Live 2027-01-02: Chrome closed the tab 11 ms after the download began, and
+// papio reported that as the operator's cancellation.
+func checkSignedLanding(f *fixture) func(*testing.T, trial) {
+	return func(t *testing.T, waiting trial) {
+		waiting.until(t, "sign-in tab", func(*job.Row) bool { return waiting.history(t).kinds["browser.auth_pending"] > 0 })
+		c := trial{lab: waiting.lab, paper: f, jid: waiting.submit(t, f)}
+		worker := func() (got [4]string, held bool) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			got, held = c.worker[c.jid]
+			return got, held
+		}
+		tabless := false
+		row := c.until(t, job.StateReady, func(row *job.Row) bool {
+			got, held := worker()
+			tabless = tabless || held && got[1] == "awaiting_download" && got[3] == ""
+			return row.State == job.StateReady
+		})
+		c.verify(t, row, f)
+		if !tabless {
+			t.Error("the tab stayed open during the download, so this run shows nothing")
+		}
+		if h := c.history(t); len(h.outcomes) != 0 || len(h.routes) != 0 {
+			t.Errorf("outcomes %v, further attempts %v, want none", h.outcomes, h.routes)
+		}
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(250 * time.Millisecond) {
+			got, held := worker()
+			if !held {
+				break
+			}
+			if time.Now().After(end) {
+				t.Fatalf("the worker still holds the finished paper: %q", got[1:])
+			}
+		}
 	}
 }
 
