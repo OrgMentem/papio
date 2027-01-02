@@ -1062,6 +1062,8 @@ type landingSeed struct {
 type landingRead struct {
 	pdfURL    string
 	retryable bool
+	// refused names the HTTP answer behind a retryable read, if there was one.
+	refused *resolver.StatusError
 }
 
 // landingDerivedEventKind durably records that a landing page produced a
@@ -1101,6 +1103,7 @@ func (s *Service) expandLandingSeeds(ctx context.Context, row *job.Row, live map
 			}
 			if delay, temporary := resolver.Temporary(err); temporary {
 				read.retryable = true
+				errors.As(err, &read.refused)
 				plan.observeCandidateTemporary(s.Now(), delay, s.RetryDelay)
 			} else if err == nil {
 				// Cache the page, not route eligibility. The live candidate
@@ -1109,9 +1112,13 @@ func (s *Service) expandLandingSeeds(ctx context.Context, row *job.Row, live map
 			}
 			reads[seed.parent.Landing] = read
 		}
-		if err := s.Jobs.RecordEvent(ctx, row.ID, landingReadEventKind, map[string]any{
+		event := map[string]any{
 			"parent_url_key": seed.parentKey, "retryable": read.retryable, "review_alternate": seed.reviewAlternate,
-		}); err != nil {
+		}
+		if read.refused != nil {
+			event["http_status"], event["host"] = read.refused.Status, read.refused.Host
+		}
+		if err := s.Jobs.RecordEvent(ctx, row.ID, landingReadEventKind, event); err != nil {
 			return inserted, err
 		}
 		if read.pdfURL == "" {

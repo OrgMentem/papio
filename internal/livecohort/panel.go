@@ -189,7 +189,7 @@ func SelectPanel(source bench.Cohort, prior *Report, opts PanelOptions) (PanelSe
 
 // A missing job ID alone does not rule out a lost submit response.
 func cancelledBeforeSubmit(row *Result) bool {
-	return row != nil && row.Outcome == TimedOut && !row.CreatedByRun &&
-		row.JobID == "" && row.CorrectedJobID == "" &&
-		row.StopDetail == "run cancelled before this work was submitted"
+	return row != nil && !row.CreatedByRun && row.JobID == "" && row.CorrectedJobID == "" &&
+		(row.Outcome == Withheld ||
+			row.Outcome == TimedOut && row.StopDetail == "run cancelled before this work was submitted")
 }

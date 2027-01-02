@@ -149,6 +149,8 @@ func rowProblem(row livecohort.Result, resolver string, budget time.Duration) st
 		if row.ElapsedSeconds < int64(budget.Seconds()) {
 			return "the run stopped before the work used its budget"
 		}
+	case livecohort.Withheld:
+		return "the stop rule cancelled the work before it settled"
 	case livecohort.SubmitFailed, livecohort.SubmitAmbiguous:
 		submitted = false
 	default:

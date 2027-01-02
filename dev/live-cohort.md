@@ -265,6 +265,31 @@ run always measures the daemon you meant. Flags worth knowing:
 | `-journal` | path to the durable submission journal. The default is `<data-dir>/live-cohort-journal.json`. Keep it with the data directory across interrupted runs. |
 | `-json` / `-out` | machine form, and write the report to a path as well as stdout. |
 
+### The stop rule
+
+Every run watches the store for signs that a publisher wants *papio* to stop.
+No flag turns this off, and `-keep` does not keep a job that the rule cancels.
+The rule ends with the run: jobs that `-keep` leaves are no longer watched.
+
+| sign | effect |
+|---|---|
+| The browser meets a block page or a rate-limit page (`provider_outcome` `rate_limited`), or a request outside the browser for a PDF or an article page gets HTTP 429 | The run stops. It submits nothing more, cancels every job without a paper, writes the report, and exits 1. |
+| A security check stays open for 5 minutes | The run cancels that publisher's other papers. Papers from other publishers continue. |
+| The runner cannot read the store for 1 minute | The run stops. |
+
+Requests already on their way can still finish, and the run keeps any paper
+that arrives first. Papers that the rule cancels get the outcome `withheld`.
+They count neither as met nor as missed. `stop_rule` in the report names the
+cause. `live-cohort-compare` rejects a report with withheld papers.
+
+Papers belong to the same publisher if their DOI prefixes share a site, such as
+10.1002 and 10.1111. An unlisted prefix counts as its own publisher.
+
+HTTP 403 on a direct download does not stop a run, because several hosts give
+that answer to every client that is not a browser. `direct_refusals` counts
+these answers for each host. Read it after each run: a new host or a higher
+count is a warning.
+
 The journal records a work's request ID before its submit call. If a response
 goes missing, *papio* reads the store for that request ID, including terminal
 jobs. A later run checks unresolved journal entries before it submits the same

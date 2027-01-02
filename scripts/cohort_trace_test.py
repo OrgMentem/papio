@@ -94,7 +94,8 @@ class BaselineTest(unittest.TestCase):
             self.assertEqual(valid.returncode, 0, valid.stderr)
             for change in (dict(audited_import=True), dict(auto_import=True),
                            dict(request_id='request-a'), dict(corrected_job_id='job-a'),
-                           dict(request_id=None), dict(job_id=None, created_by_run=False)):
+                           dict(request_id=None), dict(job_id=None, created_by_run=False),
+                           dict(outcome='withheld')):
                 report['results'] = [rows[0], {**rows[1], **change}]
                 self.assertEqual(preview().returncode, 2, change)
 
@@ -194,9 +195,23 @@ class TraceTest(unittest.TestCase):
         result = trace(self.report, self.db)
         self.assertEqual(result['rows_without_job_id'], [1, 2])
         self.assertEqual(result['events'], [])
+        self.assertIsNone(result['stop_rule'])
         cancelled['stop_detail'] = 'run cancelled before this job settled'
         with self.assertRaisesRegex(ValueError, 'missing or duplicate'):
             trace(self.report, self.db)
+
+    def test_stop_rule_names_rows_and_closed_reasons_only(self):
+        self.report['results'][0].update(key='private-key')
+        self.report['results'].append(dict(key='other-key', outcome='withheld'))
+        self.report['stop_rule'] = dict(
+            stopped=dict(reason='http_429', key='private-key', host='private.example', job_id='private-job'),
+            held_publishers=[dict(reason='private reason', key='gone')])
+        result = trace(self.report, self.db)
+        last = len(self.report['results'])
+        self.assertEqual(result['stop_rule'], dict(
+            stopped=dict(reason='http_429', job=1), held=[dict(reason='unknown', job=None)], withheld=[last]))
+        self.assertEqual(result['rows_without_job_id'], [last])
+        self.assertNotIn('private', json.dumps(result['stop_rule']))
 
     def test_corrected_work_has_one_number_and_the_replacement_snapshot(self):
         self.report['results'] = [dict(job_id='private', corrected_job_id='other',

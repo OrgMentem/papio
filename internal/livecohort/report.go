@@ -106,6 +106,11 @@ type Result struct {
 	// parked sighting can be confirmed before it is recorded. Zeroed again
 	// if the job leaves that state, which is the case this field exists for.
 	parkedSince time.Time
+	// withdrawn means the stop rule has nothing left to cancel.
+	withdrawn bool
+	// withholdSince is when the stop rule first failed to confirm a
+	// cancellation.
+	withholdSince time.Time
 }
 
 func (r *Result) importRequested() bool { return r.AutoImport || r.AuditedImport }
@@ -141,6 +146,16 @@ func (r *Result) finish(at time.Time, outcome Outcome, detail *api.JobDetailV3) 
 	} else {
 		r.observeBrowser(detail)
 	}
+}
+
+// completeLate records a paper that arrived after the run recorded a stop.
+func (r *Result) completeLate(detail *api.JobDetailV3) {
+	r.LateCompletion = true
+	if r.AuditedImport {
+		r.ImportReason = "late_completion"
+	}
+	r.observeArtifact(detail)
+	r.SpentUSD = r.originalSpend + detail.Job.SpentUSD
 }
 
 // Skip is a cohort work the run did not measure, and why. Every skip is
@@ -193,6 +208,13 @@ type Report struct {
 	// ParkSettle records the window a parked observation was confirmed over,
 	// because it bounds how wrong the human-boundary counts below can be.
 	ParkSettle string `json:"park_settle"`
+
+	// StopRule is nil on reports from a run that had no stop rule.
+	StopRule *StopReport `json:"stop_rule,omitempty"`
+	// DirectRefusals counts refused downloads outside the browser. They do not
+	// stop a run, so the report has to show them.
+	DirectRefusals     []DirectRefusal `json:"direct_refusals,omitempty"`
+	DirectRefusalsNote string          `json:"direct_refusals_note,omitempty"`
 
 	Results   []Result `json:"results"`
 	Skipped   []Skip   `json:"skipped,omitempty"`
@@ -317,7 +339,7 @@ func (r *Report) summarize() {
 			} else {
 				r.FreshVerified++
 			}
-		} else if row.Expected == bench.AutonomousReady || row.Expected == bench.ReadyAfterHumanBoundary {
+		} else if row.Outcome != Withheld && (row.Expected == bench.AutonomousReady || row.Expected == bench.ReadyAfterHumanBoundary) {
 			r.AcquisitionMisses++
 		}
 		if row.Delivered {
@@ -388,6 +410,23 @@ func (r Report) Render(w io.Writer) error {
 	fmt.Fprintf(&b, "started %s  finished %s\n", r.StartedAt, r.FinishedAt)
 	fmt.Fprintf(&b, "per-work budget %s   park window %s (up to 1m for a confirmed manual review)\n\n", r.PerWorkBudget, r.ParkSettle)
 
+	if r.StopRule != nil {
+		withheld := 0
+		for i := range r.Results {
+			if r.Results[i].Outcome == Withheld {
+				withheld++
+			}
+		}
+		if stop := r.StopRule.Stopped; stop != nil {
+			fmt.Fprintf(&b, "STOPPED EARLY      %s\n", stop)
+		}
+		for _, held := range r.StopRule.Held {
+			fmt.Fprintf(&b, "PUBLISHER HELD     %s %s\n", held.Publisher, held)
+		}
+		if withheld > 0 {
+			fmt.Fprintf(&b, "withheld           %d of %d   cancelled by the stop rule, so the counts below are incomplete\n", withheld, len(r.Results))
+		}
+	}
 	if r.Resolver != "" {
 		fmt.Fprintf(&b, "requested resolver %s\n", r.Resolver)
 	}
@@ -437,6 +476,15 @@ func (r Report) Render(w io.Writer) error {
 		for _, bucket := range r.StopReasons {
 			fmt.Fprintf(&b, "  %3d  %s\n", bucket.Count, bucket.Label)
 		}
+	}
+
+	if len(r.DirectRefusals) > 0 {
+		b.WriteString("\nREFUSED DIRECT DOWNLOADS (outside the browser; only HTTP 429 stops a run)\n")
+		for _, refusal := range r.DirectRefusals {
+			fmt.Fprintf(&b, "  HTTP %d  requests=%d papers=%d  %s\n", refusal.Status, refusal.Requests, refusal.Papers, refusal.Host)
+		}
+	} else if r.DirectRefusalsNote != "" {
+		fmt.Fprintf(&b, "\nREFUSED DIRECT DOWNLOADS not counted: %s\n", r.DirectRefusalsNote)
 	}
 
 	if q := r.BrowserQueue; q != (queueSummary{}) {

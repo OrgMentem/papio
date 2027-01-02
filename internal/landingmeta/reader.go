@@ -97,8 +97,12 @@ func (r *Reader) PDFURLFor(ctx context.Context, landingURL string) (string, erro
 
 	if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests ||
 		(resp.StatusCode >= 500 && resp.StatusCode <= 599) {
+		host := parsed.Hostname()
+		if resp.Request != nil && resp.Request.URL != nil {
+			host = resp.Request.URL.Hostname()
+		}
 		return "", &resolver.TemporaryError{
-			Err:        fmt.Errorf("landingmeta: returned HTTP %d", resp.StatusCode),
+			Err:        fmt.Errorf("landingmeta: %w", &resolver.StatusError{Status: resp.StatusCode, Host: host}),
 			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 		}
 	}

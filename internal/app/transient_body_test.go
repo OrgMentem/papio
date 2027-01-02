@@ -179,7 +179,7 @@ func TestLandingExpansionSettlesCompletedRead(t *testing.T) {
 	svc.RetryDelay = time.Millisecond
 	svc.Fetch = landingExpansionFetch("https://publisher.example/never.pdf")
 	svc.Validate = passValidation()
-	reader := &fakeLandingReader{err: &resolver.TemporaryError{Err: io.ErrUnexpectedEOF}}
+	reader := &fakeLandingReader{err: &resolver.TemporaryError{Err: &resolver.StatusError{Status: 429, Host: "publisher.example"}}}
 	svc.LandingReader = reader
 	id, err := svc.Submit(ctx, doiRequest("wr_landing_read_settled"))
 	if err != nil {
@@ -204,5 +204,14 @@ func TestLandingExpansionSettlesCompletedRead(t *testing.T) {
 	}
 	if reader.calls != 2 {
 		t.Fatalf("landing reads = %d, want one failed read, one complete read, and no third read", reader.calls)
+	}
+	// The stop rule of a live cohort reads these fields.
+	var named int
+	if err := jobs.S.DB().QueryRowContext(ctx, `SELECT count(*) FROM events WHERE job_id = ? AND kind = 'job.landing_read'
+		AND json_extract(detail_json, '$.http_status') = 429 AND json_extract(detail_json, '$.host') = 'publisher.example'`, id).Scan(&named); err != nil {
+		t.Fatal(err)
+	}
+	if named != 1 {
+		t.Fatalf("landing reads that name their HTTP 429 = %d, want only the refused one", named)
 	}
 }

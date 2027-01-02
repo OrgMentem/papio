@@ -347,6 +347,7 @@ func wireSafety(opts *livecohort.Options, dataDir, journalPath string, noStore b
 	}
 	opts.Lookup = inspector
 	opts.Evidence = inspector
+	opts.StopSignals = inspector
 	if !noStore {
 		opts.Inspector = inspector
 	}

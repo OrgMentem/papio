@@ -335,8 +335,9 @@ func Summarize(rows []Result) OutcomeSummary {
 			continue
 		}
 		raise(browser, jobID, browserRank(r))
-		// An interrupted run leaves zero, which is not an elapsed time.
-		if r.Outcome != SubmitFailed && r.Outcome != SubmitAmbiguous && (r.Outcome != TimedOut || r.ElapsedSeconds > 0) {
+		// An interrupted run leaves zero, which is not an elapsed time. The
+		// stop rule, not the work, decided when a withheld work ended.
+		if r.Outcome != Withheld && r.Outcome != SubmitFailed && r.Outcome != SubmitAmbiguous && (r.Outcome != TimedOut || r.ElapsedSeconds > 0) {
 			elapsed[jobID] = max(elapsed[jobID], r.ElapsedSeconds)
 			if r.Outcome == TimedOut {
 				timedOut[jobID] = true

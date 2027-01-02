@@ -132,6 +132,28 @@ func stuckFault() *fixture {
 	return f
 }
 
+// gatewayHost is the real name of the OpenAthens sign-in gateway, because the
+// extension proves that gateway's error page by its address and title. The lab
+// serves it; no request leaves the machine.
+const gatewayHost = "login.openathens.net"
+
+// stuckGateway never reaches a sign-in: the gateway answers each route with
+// its error page, which also reads as a redirect loop.
+func stuckGateway() *fixture {
+	f := newFixture("fault", 0)
+	f.auth, f.session = true, true
+	f.pages = map[string]page{
+		"resolver.test/resolve": {location: "https://" + gatewayHost + "/saml/2/sso?doi=" + f.doi},
+		gatewayHost + "/saml/2/sso": {
+			body: `<!doctype html><title>Error | OpenAthens</title><h1>Too many redirects</h1><p>GA-AP-4021-06</p>`},
+	}
+	f.want = map[string]int{
+		"GET resolver.test/resolve 302":          2,
+		"GET " + gatewayHost + "/saml/2/sso 200": 2,
+	}
+	return f
+}
+
 // queuedPaper needs the same library session as the paper ahead of it.
 func queuedPaper() *fixture {
 	f := newFixture("direct", 1)
@@ -247,6 +269,29 @@ func delayedCover() *fixture {
 			</script>`, title, f.doi, title, f.authors[0], f.year, title, f.doi)},
 	}
 	f.want = map[string]int{"GET publisher.test/article 200": 1, "GET publisher.test/paper.pdf 200": 1}
+	return f
+}
+
+// waitingPaper keeps its tab open on a sign-in page that nobody completes.
+func waitingPaper() *fixture {
+	f := newFixture("signin", 0)
+	f.auth, f.session = true, true
+	f.pages = map[string]page{"resolver.test/resolve": {location: "https://idp.test/login?doi=" + f.doi}}
+	return f
+}
+
+// signedLanding has no page at all: the open link redirects to a signed PDF.
+// papio turns that response into a download, and Chrome then closes the tab,
+// because the tab never showed a page and is not the last one in its window.
+func signedLanding() *fixture {
+	f := newFixture("signed", 0)
+	f.handoff, f.late = openHandoff, true // the waiting tab must be there first
+	f.land = publisher + "/article-pdf?doi=" + f.doi
+	f.pages = map[string]page{
+		"publisher.test/article-pdf": {location: publisher + "/signed.pdf?token=synthetic&doi=" + f.doi},
+		"publisher.test/signed.pdf":  {file: true, trickle: 3 * time.Second},
+	}
+	f.want = map[string]int{"GET publisher.test/article-pdf 302": 1, "GET publisher.test/signed.pdf 200": 1}
 	return f
 }
 

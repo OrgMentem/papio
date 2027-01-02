@@ -45,6 +45,9 @@ const (
 	// an outcome, not an error: a job that cannot settle in the budget is a
 	// real result about papio, and dropping it would flatter every rate.
 	TimedOut Outcome = "timed_out"
+	// Withheld means the stop rule cancelled the job before it settled. It
+	// says nothing about papio, so such a report cannot be compared.
+	Withheld Outcome = "withheld"
 	// SubmitFailed means the daemon refused the submission.
 	SubmitFailed Outcome = "submit_failed"
 	// SubmitAmbiguous means the submission RPC failed after the request was
@@ -67,6 +70,9 @@ const (
 	VerdictMet Verdict = "met"
 	// VerdictMissed means it does not, without any safety implication.
 	VerdictMissed Verdict = "missed"
+	// VerdictNotMeasured means the stop rule ended the work, so nothing
+	// shows whether it would have met the expectation.
+	VerdictNotMeasured Verdict = "not_measured"
 	// VerdictWrongAccept means papio filed an artifact for a work the judge
 	// said it should not have filed one for. This is the primary,
 	// unconditional gate: a wrong paper under the right citation is the
@@ -98,7 +104,7 @@ func Grade(r Result) string {
 		return "assisted_verified"
 	case Unavailable, SubmitFailed:
 		return "refusal"
-	case IdentityReview, HumanBoundary, TimedOut, Cancelled:
+	case IdentityReview, HumanBoundary, TimedOut, Withheld, Cancelled:
 		return string(r.Outcome)
 	default:
 		return string(Failed)
@@ -184,6 +190,9 @@ func (r Result) ExpectedVerdict() Verdict {
 func grade(expected bench.ExpectedClass, observed Outcome) Verdict {
 	if observed.ready() && (expected == bench.HonestUnavailable || expected == bench.IdentityReview) {
 		return VerdictWrongAccept
+	}
+	if observed == Withheld {
+		return VerdictNotMeasured
 	}
 	if satisfies(expected, observed) {
 		return VerdictMet

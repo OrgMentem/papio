@@ -76,7 +76,9 @@ if [[ -n $baseline ]]; then
             .per_work_budget == $budget and .poll == "2s" and .rpc_timeout == "30s" and
             .park_settle == (if $mode == "" then "1m0s" else "15m0s" end) and
             (.skipped | length) == 0 and (.journal_failures | length) == 0 and
+            .stop_rule.stopped == null and
             .measured == ($panel[0].works | length) and
+            all(.results[]; .outcome != "withheld") and
             all(.results[]; .auto_import == false and
                 ((has("audited_import") | not) or .audited_import == false) and
                 .created_by_run == true and
