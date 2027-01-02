@@ -1,6 +1,6 @@
 // Copyright 2026 OrgMentem. Licensed under MIT. See LICENSE.
 
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
 import { Window } from "happy-dom";
@@ -12,6 +12,14 @@ import { MANAGED_STATE_VERSION, PAGE_CAPTURE_CONSENT_KEY, STORAGE_KEY } from "..
 
 const ALL_SITES_ORIGIN = "https://*/*";
 let importSerial = 0;
+
+// Test files share one process, and their order differs between machines. The
+// publisher history in this fake storage must not reach another file's worker.
+const originalChrome = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+afterAll(() => {
+  if (originalChrome === undefined) Reflect.deleteProperty(globalThis, "chrome");
+  else Object.defineProperty(globalThis, "chrome", originalChrome);
+});
 
 interface OptionsPage {
   document: Document;
