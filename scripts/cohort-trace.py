@@ -99,6 +99,10 @@ REVIEW_REASONS = set('foreign_doi ambiguous_doi title_mismatch no_text low_text 
 DRIVE_TIMEOUT_MS = (175_000, 200_000)
 
 
+# SignalKind in internal/livecohort/stoprule.go.
+STOP_REASONS = frozenset(('browser_refused', 'http_429', 'challenge_open', 'signals_unreadable'))
+
+
 def stamp(value):
     """Return integer nanoseconds. Let datetime parse only the whole seconds and zone."""
     nanos = 0
@@ -817,6 +821,22 @@ def model_admission(report, records, end_ms):
                                    if p['stage'] == 'model_decided' and p['when'] != 'report_attempt']))
 
 
+def stop_rule(report):
+    """Why the run cancelled papers itself. Null on a report without the rule."""
+    rule = report.get('stop_rule')
+    if rule is None:
+        return None
+    numbers = {row.get('key'): i for i, row in enumerate(report['results'], 1)}
+
+    def event(found):
+        reason = found.get('reason')
+        return dict(reason=reason if reason in STOP_REASONS else 'unknown', job=numbers.get(found.get('key')))
+    stopped = rule.get('stopped')
+    return dict(stopped=event(stopped) if stopped else None,
+                held=[event(found) for found in rule.get('held_publishers') or []],
+                withheld=[i for i, row in enumerate(report['results'], 1) if row.get('outcome') == 'withheld'])
+
+
 def trace(report, database):
     start, end = stamp(report['started_at']), stamp(report['finished_at'])
     if end < start:
@@ -832,7 +852,7 @@ def trace(report, database):
         before_submit = (row.get('outcome') == 'timed_out' and
                          row.get('stop_detail') == 'run cancelled before this work was submitted')
         if not job and not corrected and (before_submit or row.get('outcome') in (
-                'submit_failed', 'submit_ambiguous', 'cancelled')):
+                'submit_failed', 'submit_ambiguous', 'cancelled', 'withheld')):
             unsubmitted.append(number)
             continue
         for identifier in (job, corrected) if corrected else (job,):
@@ -919,7 +939,7 @@ def trace(report, database):
             if type(value) is int and value != count[event]:
                 differences.append(dict(job=i, event=event, snapshot=value, run=count[event]))
     return dict(schema=1, jobs=len(index), rows=len(counts), rows_without_job_id=unsubmitted,
-                events=timeline, snapshot_differences=differences,
+                stop_rule=stop_rule(report), events=timeline, snapshot_differences=differences,
                 queued_only=queued_only(report, timeline, end_ms), queue_holds=holds,
                 losses=dict(summary=dict(presence_never_drove=len(presence), verify_identity=len(reviews),
                                          reviews_by_reason=Counter(r['reason'] for r in reviews),

@@ -60,7 +60,7 @@ func DecodeHistory(data []byte) (HistoricalRun, error) {
 			return h, fmt.Errorf("run %q: inconsistent or duplicate work %q", h.RunID, r.Key)
 		}
 		switch r.Outcome {
-		case AutonomousReady, AssistedReady, HumanBoundary, IdentityReview, Unavailable, Failed, Cancelled, TimedOut, SubmitFailed, SubmitAmbiguous:
+		case AutonomousReady, AssistedReady, HumanBoundary, IdentityReview, Unavailable, Failed, Cancelled, TimedOut, Withheld, SubmitFailed, SubmitAmbiguous:
 		default:
 			return h, fmt.Errorf("unknown outcome %q", r.Outcome)
 		}
@@ -82,7 +82,7 @@ func DecodeHistory(data []byte) (HistoricalRun, error) {
 		missingPrior := r.CorrectedJobID != "" && (e.Predecessor.Requests == nil || e.Predecessor.Decisions == nil)
 		// On interruption or an unreadable final poll the runner still emits
 		// zero-valued fields. Only a job snapshot establishes measured usage.
-		unobserved := r.Outcome == TimedOut && r.FinalState == "" && !r.LateCompletion
+		unobserved := (r.Outcome == TimedOut || r.Outcome == Withheld) && r.FinalState == "" && !r.LateCompletion
 		if unobserved || missingPrior || e.Spent == nil || e.Queue.Requests == nil || e.Queue.Decisions == nil {
 			h.missing[r.Key] = true
 		}

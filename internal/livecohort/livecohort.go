@@ -110,6 +110,9 @@ type Options struct {
 	// ambiguity: this run never resubmits on a guess, because the daemon
 	// would mint a second acquisition once the hidden job is terminal.
 	Lookup JobLookup
+	// StopSignals lets the run stop when a publisher refuses it. Nil turns the
+	// stop rule off, and the report then has no stop_rule section.
+	StopSignals StopSignalReader
 	// Journal durably associates this run's cohort works with the request
 	// ids it submitted, so a LATER run can reconcile an unaccounted
 	// submission instead of asking for the same paper again. Optional; a
@@ -284,6 +287,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	// are still settled, cleaned up, and reported; the error is returned with
 	// the report at the end.
 	var intentErr error
+	rule := newStopRule(opts)
 	pending := make([]*Result, 0, len(opts.Cohort.Works))
 	for _, work := range opts.Cohort.Works {
 		result := Result{Key: work.Key, Expected: work.ExpectedClass, Request: describeRequest(work.Request)}
@@ -299,6 +303,12 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			result.Outcome = TimedOut
 			result.StopDetail = "run cancelled before this work was submitted"
 			result.Verdict = VerdictMissed
+			report.Results = append(report.Results, result)
+			continue
+		}
+		rule.check(ctx, opts, pending)
+		if reason := rule.reason(&result); reason != "" {
+			result.Outcome, result.StopDetail = Withheld, reason+", not submitted"
 			report.Results = append(report.Results, result)
 			continue
 		}
@@ -413,8 +423,10 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		}
 	}
 	filing := startAuditedFiling(ctx, opts, citations)
-	settle(ctx, opts, pending, budget, poll, parkSettle, filing)
+	settle(ctx, opts, pending, budget, poll, parkSettle, filing, rule)
 	filing.join()
+	var stopErr error
+	report.StopRule, stopErr = rule.result()
 	inspectCandidates(ctx, opts, pending)
 	report.Cancelled, report.Kept = cleanup(ctx, opts, pending)
 	if filing != nil {
@@ -435,6 +447,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		}
 	}
 	if opts.Evidence != nil {
+		if report.DirectRefusals, err = opts.Evidence.directRefusals(context.WithoutCancel(ctx), pending); err != nil {
+			report.DirectRefusalsNote = err.Error()
+		}
 		for _, row := range pending {
 			if row.ArtifactSHA256 != "" && row.Audit == nil {
 				row.Audit = opts.Evidence.AuditRetained(ctx, row.ArtifactSHA256, citations[row.Key])
@@ -444,9 +459,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	report.FinishedAt = opts.now().UTC().Format(time.RFC3339)
 	report.summarize()
 	if intentErr != nil {
-		return report, fmt.Errorf("%w; %d work(s) already submitted are settled and reported", intentErr, len(pending))
+		return report, errors.Join(fmt.Errorf("%w; %d work(s) already submitted are settled and reported", intentErr, len(pending)), stopErr)
 	}
-	return report, nil
+	return report, stopErr
 }
 
 // submit sends one work and returns its job id.
@@ -812,13 +827,20 @@ func requestIDSafe(s string) bool {
 // than no instrument, so the parked observation is confirmed before it is
 // believed. Unchanged evidence of a human-only stop is confirmed sooner; see
 // definitivePark.
-func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, parkSettle time.Duration, filing *auditedFiling) {
+func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, parkSettle time.Duration, filing *auditedFiling, rule *stopRule) {
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	watches := make(map[*Result]*parkWatch)
 	for {
 		remaining := 0
+		rule.check(ctx, opts, pending)
 		for _, row := range pending {
+			if done, waiting := rule.withhold(ctx, opts, row); done {
+				if waiting {
+					remaining++
+				}
+				continue
+			}
 			if row.Outcome != "" && !row.importPending() {
 				continue
 			}
@@ -895,6 +917,11 @@ func settle(ctx context.Context, opts Options, pending []*Result, budget, poll, 
 			}
 		}
 		if remaining == 0 {
+			// This pass may have found a corrected job, or a signal may have
+			// arrived since it began.
+			if rule.check(ctx, opts, pending) {
+				continue
+			}
 			return
 		}
 		select {
@@ -994,8 +1021,14 @@ func inspectCandidates(ctx context.Context, opts Options, pending []*Result) {
 // the queue less legible — the exact complaint this instrument exists to
 // measure.
 func cleanup(ctx context.Context, opts Options, pending []*Result) (cancelled, kept []string) {
+	// The stop rule cancels its jobs without Cleanup, so name them first.
+	for _, row := range pending {
+		if row.CleanedUp {
+			cancelled = append(cancelled, row.measuredJobID())
+		}
+	}
 	if !opts.Cleanup {
-		return nil, nil
+		return cancelled, nil
 	}
 	// An interrupted run still cancels: the measurement context is
 	// already done on exactly the path that needs cleanup most, so this
@@ -1007,7 +1040,7 @@ func cleanup(ctx context.Context, opts Options, pending []*Result) (cancelled, k
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	for _, row := range pending {
-		if !row.CreatedByRun || row.JobID == "" {
+		if !row.CreatedByRun || row.JobID == "" || row.CleanedUp {
 			continue
 		}
 		id := row.measuredJobID()
@@ -1026,12 +1059,7 @@ func cleanup(ctx context.Context, opts Options, pending []*Result) (cancelled, k
 			continue
 		}
 		if detail.Job.State == job.StateReady || detail.Job.State == job.StateImported {
-			row.LateCompletion = true
-			if row.AuditedImport {
-				row.ImportReason = "late_completion"
-			}
-			row.observeArtifact(detail)
-			row.SpentUSD = row.originalSpend + detail.Job.SpentUSD
+			row.completeLate(detail)
 			kept = append(kept, id)
 			continue
 		}

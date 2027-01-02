@@ -198,6 +198,28 @@ func PublisherFirstAdapter(w work.Work, institutionalLogin, delegated bool) (str
 	return "", false
 }
 
+// PublisherSite names the packaged adapter whose site serves a registrant
+// prefix, or "" when no table lists the prefix. Prefixes that share a site,
+// such as 10.1002 and 10.1111, share the name.
+func PublisherSite(prefix string) string {
+	for _, route := range publisherFirstTable {
+		if prefix == route.doiPrefix {
+			return route.adapterID
+		}
+	}
+	for _, route := range openAthensFirstTable {
+		if prefix == route.doiPrefix {
+			return route.adapterID
+		}
+	}
+	for _, route := range chapterFirstTable {
+		if prefix == route.doiPrefix {
+			return route.adapterID
+		}
+	}
+	return ""
+}
+
 // DOIRegistrantPrefix reports the registrant prefix ("10.1016") of a valid
 // DOI. Route memory is scoped by it: a publisher's access for an institution
 // is a property of the registrant, not of one work. A DOI that does not

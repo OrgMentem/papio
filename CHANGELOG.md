@@ -24,6 +24,10 @@ execution records kept during the initial build.
   another copy. Each new PDF must pass the same identity check.
   *papio* reports a version or license only if it can confirm that
   detail for the new copy.
+- **Stop a cohort run when a publisher refuses it.** `live-cohort` cancels
+  the remaining papers after a block page or an HTTP 429 answer. If a
+  security check stays open for five minutes, it leaves that publisher
+  alone. The report also counts refused direct downloads for each host.
 - **Move on after a failed sign-in page.** When the extension reports that
   a paper's sign-in ended on an error page, *papio* lets the next paper from
   the same library start. The failed paper stays open. This needs a matching

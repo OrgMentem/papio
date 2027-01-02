@@ -183,6 +183,15 @@ type TemporaryError struct {
 func (e *TemporaryError) Error() string { return e.Err.Error() }
 func (e *TemporaryError) Unwrap() error { return e.Err }
 
+// StatusError is an HTTP answer that a caller may need to name. Host is the
+// one that answered, after redirects.
+type StatusError struct {
+	Status int
+	Host   string
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("returned HTTP %d", e.Status) }
+
 // Temporary reports whether err is retryable and its suggested wait.
 func Temporary(err error) (time.Duration, bool) {
 	var te *TemporaryError

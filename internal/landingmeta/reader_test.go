@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"papio/internal/resolver"
 	"papio/internal/resolvers/resolvertest"
 )
 
@@ -258,4 +259,24 @@ func TestPDFURLForReturnsErrorOnNilBodyWithoutPanicking(t *testing.T) {
 
 func TestParseRetryAfterClampsHugeValues(t *testing.T) {
 	resolvertest.CheckParseRetryAfterClampsHugeValues(t, parseRetryAfter)
+}
+
+func TestPDFURLForNamesTheHostThatRateLimited(t *testing.T) {
+	publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/doi" {
+			// The same server under another name stands in for the publisher.
+			http.Redirect(w, r, "https://localhost:"+r.URL.Query().Get("port")+"/article", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer publisher.Close()
+	client := publisher.Client()
+	client.Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify = true
+	_, port, _ := strings.Cut(strings.TrimPrefix(publisher.URL, "https://"), ":")
+	_, err := NewReader(client, 1<<20).PDFURLFor(context.Background(), publisher.URL+"/doi?port="+port)
+	var status *resolver.StatusError
+	if !errors.As(err, &status) || status.Status != http.StatusTooManyRequests || status.Host != "localhost" {
+		t.Fatalf("err = %v, want HTTP 429 from the redirect target", err)
+	}
 }
